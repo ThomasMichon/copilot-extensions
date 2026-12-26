@@ -18,15 +18,50 @@ from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 
 class _ColdResumeTestClient(QueueBackedClient):
-    def __init__(self, queue: OwnerResultQueue, *, guarded_rollback: bool = True) -> None:
+    def __init__(
+        self,
+        queue: OwnerResultQueue,
+        *,
+        guarded_rollback: bool = True,
+        continuation_state: bool = True,
+    ) -> None:
         super().__init__(queue)
         self._guarded_rollback = guarded_rollback
+        self._continuation_state = continuation_state
 
     def health(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"status": "ok"}
         if self._guarded_rollback:
             payload["cold_rollback_require_suspended"] = True
+        if self._continuation_state:
+            payload["cold_continuation_state"] = True
         return payload
+
+    def record_spawn(
+        self,
+        key: str,
+        *,
+        session_handle: str | None = None,
+        worktree: str | None = None,
+        startup_complete: bool | None = None,
+        startup_revision: int | None = None,
+        cold_continuation_state: str | None = None,
+        ordinary_redrive: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return asdict(
+                self._q.record_spawn(
+                    key,
+                    session_handle=session_handle,
+                    worktree=worktree,
+                    startup_complete=startup_complete,
+                    startup_revision=startup_revision,
+                    cold_continuation_state=cold_continuation_state,
+                    ordinary_redrive=ordinary_redrive,
+                )
+            )
+        except TaskError as exc:
+            raise DispatchError(409, str(exc)) from exc
 
     def record_cold(
         self,
@@ -676,37 +711,132 @@ def test_cold_resume_preserves_pending_continuation_when_wake_response_lost(
         local_body_target_dir_fn=lambda _sid: None,
     )
     assert sup.release_resumed_cold_tasks(now=100.0) == 0
-    # Body is LIVE, so reservation stays SPAWNED (startup_complete=False) and task stays SUSPENDED.
+    # Body is LIVE, so reservation stays SPAWNED (startup_complete=False),
+    # durable cold_continuation_state stays "pending", and task stays SUSPENDED.
     mid_task = queue.get(task.id)
     mid_res = queue.get_reservation(res.key)
     assert mid_task is not None and mid_task.status == Status.SUSPENDED
     assert mid_task.resume_requested is True
     assert mid_res is not None and mid_res.state == SpawnState.SPAWNED
     assert mid_res.startup_complete is False
+    assert mid_res.cold_continuation_state == "pending"
 
-    # Backdate updated_at past reserving_timeout so stranded repair inspects it.
+    # Backdate updated_at past reserving_timeout and recreate a fresh Supervisor
+    # (simulating process restart or repair by another eligible supervisor).
     with queue._connect() as conn:
         conn.execute(
             "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
             (100.0, res.key),
         )
         conn.commit()
-    sup._resume_retry_after.clear()
 
-    # Phase 2: Repair sees LIVE, MUST NOT clear resume_requested while delivery still fails.
+    restarted_sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+
+    # Phase 2: Recreated supervisor sees durable "pending", MUST NOT clear resume_requested while busy.
     step[0] = "still_busy"
-    assert sup.release_resumed_cold_tasks(now=800.0) == 0
+    assert restarted_sup.release_resumed_cold_tasks(now=800.0) == 0
     still_waiting = queue.get(task.id)
+    still_res = queue.get_reservation(res.key)
     assert still_waiting is not None and still_waiting.status == Status.SUSPENDED
     assert still_waiting.resume_requested is True
+    assert still_res is not None and still_res.cold_continuation_state == "pending"
 
-    # Phase 3: Once delivery succeeds, repair delivers the steering prompt and finalizes.
-    sup._resume_retry_after.clear()
+    # Phase 3: Once delivery succeeds, repair delivers the steering prompt, finalizes, and clears state.
+    restarted_sup._resume_retry_after.clear()
     step[0] = "deliver_ok"
-    assert sup.release_resumed_cold_tasks(now=1200.0) == 1
+    assert restarted_sup.release_resumed_cold_tasks(now=1200.0) == 1
     done_task = queue.get(task.id)
     done_res = queue.get_reservation(res.key)
     assert done_task is not None and done_task.status == Status.STARTED
     assert done_task.resume_requested is False
     assert done_res is not None and done_res.startup_complete is True
+    assert done_res.cold_continuation_state is None
     assert any(task.id in text for text in delivered[1:])
+
+
+def test_cold_resume_does_not_replay_after_unknown_prompt_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from agent_procutil.startup import StartupExpiry, StartupTimeouts
+    from agent_dispatch import bridge
+    from agent_dispatch.startup_process import StartupOutcomeUnknown
+
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
+
+    send_attempts: list[list[str]] = []
+
+    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        send_attempts.append(list(cmd))
+        if len(send_attempts) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 69, "", "Session sess-1 is dormant; explicitly resume it before sending"
+            )
+        raise StartupOutcomeUnknown(
+            StartupExpiry(clock="communication", elapsed=30.0, silence=30.0, phase="send"),
+            StartupTimeouts(communication=30.0, process=300.0),
+        )
+
+    monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle"}', ""
+        ),
+    )
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_resume_fn=lambda sid, prompt: bridge.resume_worker(sid, prompt),
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=100.0) == 0
+    assert len(send_attempts) == 2
+    mid_res = queue.get_reservation(res.key)
+    mid_task = queue.get(task.id)
+    assert mid_res is not None and mid_res.state == SpawnState.SPAWNED
+    assert mid_res.startup_complete is False
+    assert mid_res.cold_continuation_state == "ambiguous"
+    assert mid_task is not None and mid_task.status == Status.SUSPENDED
+    assert mid_task.resume_requested is True
+
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
+            (100.0, res.key),
+        )
+        conn.commit()
+
+    # Recreated supervisor must NEVER replay the unkeyed prompt or silently clear resume_requested.
+    restarted = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_resume_fn=lambda *_args: pytest.fail("must not replay after unknown prompt admission"),
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert restarted.release_resumed_cold_tasks(now=800.0) == 0
+    after_res = queue.get_reservation(res.key)
+    after_task = queue.get(task.id)
+    assert after_res is not None and after_res.cold_continuation_state == "ambiguous"
+    assert after_res.startup_complete is False
+    assert after_task is not None and after_task.status == Status.SUSPENDED
+    assert after_task.resume_requested is True

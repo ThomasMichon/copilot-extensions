@@ -478,6 +478,7 @@ def run_queue_schema_migrations(
         "  startup_complete INTEGER NOT NULL DEFAULT 0,"
         "  startup_revision INTEGER NOT NULL DEFAULT 1,"
         "  startup_fenced INTEGER NOT NULL DEFAULT 0,"
+        "  cold_continuation_state TEXT,"
         "  cooling_token TEXT,"
         "  worktree TEXT,"
         "  inherited_worktree TEXT,"
@@ -573,6 +574,7 @@ def run_queue_schema_migrations(
         ("startup_complete", "INTEGER NOT NULL DEFAULT 0"),
         ("startup_revision", "INTEGER NOT NULL DEFAULT 1"),
         ("startup_fenced", "INTEGER NOT NULL DEFAULT 0"),
+        ("cold_continuation_state", "TEXT"),
         ("cooling_token", "TEXT"),
         ("allocation_revision", "INTEGER NOT NULL DEFAULT 1"),
         ("creation_key", "TEXT"),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from typing import Any
 
 from .queue_records import SpawnReservation, SpawnState, Status, TaskError
 from .queue_spawn_cooling import SpawnCoolingMixin, require_no_cooling
@@ -57,10 +58,11 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
         worktree: str | None = None,
         startup_complete: bool | None = None,
         startup_revision: int | None = None,
+        cold_continuation_state: str | None = None,
         now: float | None = None,
-        authority_expected: tuple | None = None,
-        ordinary_redrive: dict | None = None,
-        pool_startup_retry: dict | None = None,
+        authority_expected: tuple[Any, ...] | None = None,
+        ordinary_redrive: dict[str, Any] | None = None,
+        pool_startup_retry: dict[str, Any] | None = None,
         cold_admission: Callable[[sqlite3.Connection], None] | None = None,
         cold_restarted: Callable[[sqlite3.Connection], None] | None = None,
     ) -> SpawnReservation:
@@ -83,10 +85,17 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
             raise TaskError("startup completion requires the current startup revision")
         if startup_complete and not (isinstance(session_handle, str) and session_handle.strip()):
             raise TaskError("startup completion requires an exact session handle")
+        if cold_continuation_state is not None:
+            if cold_continuation_state not in {"pending", "ambiguous"}:
+                raise TaskError("cold_continuation_state must be 'pending' or 'ambiguous'")
+            if startup_complete is True:
+                raise TaskError("cannot set cold_continuation_state when completing startup")
+            if type(startup_revision) is not int or startup_revision < 1:
+                raise TaskError("cold_continuation_state requires the current startup revision")
         if ordinary_redrive is not None:
             from .ordinary_native_redrive import record_redrive
 
-            if startup_complete is None or authority_expected is not None:
+            if startup_complete is None or authority_expected is not None or startup_revision is None:
                 raise TaskError("retained native redrive requires an explicit startup operation")
             return record_redrive(
                 self, key, ordinary_redrive=ordinary_redrive,
@@ -121,7 +130,7 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
 
                 with self._connect() as probe:
                     task = self._fetch(probe, row["task_id"])
-                    if authority_snapshot(probe, task) != authority_expected:
+                    if task is None or authority_snapshot(probe, task) != authority_expected:
                         raise TaskError("CI repair authority changed before spawn publication")
             if row["state"] == SpawnState.COLD:
                 from .queue_pool_recovery import admit_cold_lane
@@ -129,6 +138,26 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
                     with self._connect() as probe:
                         cold_admission(probe)
                 admit_cold_lane(self, row)
+            if (
+                startup_complete is None
+                and cold_continuation_state is not None
+                and (row["state"] != SpawnState.SPAWNED or row["startup_complete"])
+            ):
+                raise TaskError("cold_continuation_state update requires an incomplete spawned startup")
+
+        def _tx_hook(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+            if cold_restarted is not None and row["state"] == SpawnState.COLD:
+                cold_restarted(conn)
+            if startup_complete is True:
+                conn.execute(
+                    "UPDATE spawn_reservations SET cold_continuation_state = NULL WHERE key = ?",
+                    (key,),
+                )
+            elif cold_continuation_state is not None:
+                conn.execute(
+                    "UPDATE spawn_reservations SET cold_continuation_state = ? WHERE key = ?",
+                    (cold_continuation_state, key),
+                )
 
         return self._update_reservation(
             key,
@@ -146,7 +175,5 @@ class SpawnCompletionMixin(SpawnCoolingMixin):
             now=now,
             guard=authority_guard,
             pool_startup_retry=pool_startup_retry,
-            in_transaction=None if cold_restarted is None else (
-                lambda conn, row: cold_restarted(conn) if row["state"] == SpawnState.COLD else None
-            ),
+            in_transaction=_tx_hook,
         )

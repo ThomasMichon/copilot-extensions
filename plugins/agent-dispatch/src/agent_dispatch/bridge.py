@@ -707,18 +707,20 @@ def resume_worker(
             except (subprocess.SubprocessError, OSError) as exc:
                 if retry_trace:
                     retry_trace.finish(error=exc)
-                raise BridgeContinuationPending(
-                    f"Bridge continuation interrupted after waking dormant session "
-                    f"{session_id}; existing session may be live without confirmed prompt delivery"
-                ) from exc
+                raise
             if retry_trace:
                 retry_trace.finish(result=completed)
             if completed.returncode == 0:
                 return True
-            raise BridgeContinuationPending(
-                f"Bridge continuation failed (exit {completed.returncode}) after waking "
-                f"dormant session {session_id}; existing session may be live and "
-                "replacement is not authorized"
+            if completed.returncode in {69, 75}:
+                raise BridgeContinuationPending(
+                    f"Bridge continuation refused pre-admission (exit {completed.returncode}) "
+                    f"after waking dormant session {session_id}; existing session may be live "
+                    "and replacement is not authorized"
+                )
+            raise BridgeUnavailable(
+                f"Bridge continuation exited {completed.returncode} after waking dormant "
+                f"session {session_id}; admission outcome is unproven and replacement is not authorized"
             )
     if completed.returncode == 2:
         raise BridgeUnavailable(

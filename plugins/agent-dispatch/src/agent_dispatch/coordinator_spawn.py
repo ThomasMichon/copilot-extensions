@@ -62,6 +62,7 @@ class RecordSpawnBody(BaseModel):
     session_info: Json | None = None
     startup_complete: bool | None = Field(default=None, strict=True)
     startup_revision: int | None = Field(default=None, ge=1, strict=True)
+    cold_continuation_state: Literal["pending", "ambiguous"] | None = None
     ordinary_redrive: Json | None = None
 
 class FenceSpawnStartupBody(BaseModel):
@@ -464,6 +465,7 @@ def register_spawn_routes(
                 key, session_handle=body.session_handle, worktree=body.worktree,
                 startup_complete=body.startup_complete,
                 startup_revision=body.startup_revision,
+                cold_continuation_state=body.cold_continuation_state,
                 ordinary_redrive=body.ordinary_redrive,
             )
         )
