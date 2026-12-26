@@ -26,7 +26,7 @@ _native_capture_check_signal() {
 }
 
 _native_capture_settle() {
-    local probe empty=0 deadline=$((SECONDS + 5))
+    local probe unavailable='' empty=0 deadline=$((SECONDS + 5))
     __native_capture_settlement_reason=lifetime-release
     printf '%s\n' "${1:-cancel}" >&8
     exec 8>&-
@@ -34,8 +34,14 @@ _native_capture_settle() {
     while (( SECONDS < deadline && empty < 2 )); do
         if probe="$(LC_ALL=C builtin kill -0 -- "-$__native_capture_pid" 2>&1)"; then
             empty=0
+            unavailable=''
         elif [[ "$probe" == *"No such process"* ]]; then
             empty=$((empty + 1))
+        elif [[ "$probe" == *"Operation not permitted" ]]; then
+            # A retiring group can briefly be unobservable. Require two fresh
+            # absence probes within the original deadline, never signal it again.
+            empty=0
+            unavailable="group-observation-unavailable: $probe"
         else
             __native_capture_settlement_reason="group-observation-unavailable: $probe"
             return 1
@@ -43,7 +49,7 @@ _native_capture_settle() {
         (( empty == 2 )) || sleep .02 || return 1
     done
     if (( empty != 2 )); then
-        __native_capture_settlement_reason=group-present-at-cleanup-deadline
+        __native_capture_settlement_reason="${unavailable:-group-present-at-cleanup-deadline}"
         return 1
     fi
     wait "$__native_capture_pid" 2>/dev/null || :
