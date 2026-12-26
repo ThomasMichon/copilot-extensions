@@ -485,6 +485,7 @@ def test_guarded_cold_rollback_works_through_resolving_client_and_fails_closed_o
     )
     assert sup2.release_resumed_cold_tasks(now=1000.0) == 0
     after2 = queue2.get_reservation(res2.key)
-    # Retained untouched instead of issuing an unguarded cold write.
+    # Retained untouched instead of issuing an unguarded cold write, with backoff preserved.
     assert after2 is not None and after2.state == SpawnState.SPAWNED
     assert after2.startup_complete is False
+    assert sup2._resume_retry_after.get(res2.key, 0.0) > 1000.0

@@ -339,7 +339,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 log.exception("failed to return stranded cold-resume %s to COLD", key)
                 continue
             if not cooled:
-                supervisor._resume_retry_after.pop(key, None)
+                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 continue
             supervisor._cooled_reservations.add(key)
             supervisor._cold_retry_after.pop(key, None)
