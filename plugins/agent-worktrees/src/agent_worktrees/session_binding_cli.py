@@ -448,6 +448,7 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             initial_projection=source == "hook:new",
             source_identity=source_identity,
         )
+        session_liveness.clear_session_non_interactive_prompt(session_id)
         worktree_trust.ensure_record_trusted(tracking.load_record(tracking._owning_tracking_dir(wt_id) / f"{wt_id}.yaml"))
         if candidate_token:
             yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"

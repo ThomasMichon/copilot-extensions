@@ -377,20 +377,83 @@ def test_resident_reconciler_and_backfill_preserve_vacant_worktree_for_prompt_se
     record = tracking.load_record(path)
     assert record.sessions == []
     assert record.resolved_head_session is None
+    assert liveness.is_marked_non_interactive_prompt(session_dir)
 
-    if phase != "before-hook-marker-live":
-        assert session_backfill.backfill_sessions([record], strict=False) == {}
-        assert session_backfill.backfill_sessions([record], strict=True) == {}
+    if phase == "before-hook-marker-live":
+        # Once the catalog saw the live prompt and persisted its marker, a later sweep
+        # after the prompt exits must still skip registration without re-probing argv.
+        monkeypatch.setattr(session_catalog, "_session_live_pid", lambda entry: None)
+        monkeypatch.setattr(liveness, "_process_argv", lambda pid: pytest.fail("must not probe after marker"))
+        outcome_after_exit = reconciler._reconcile_session(observation)
+        assert outcome_after_exit["registered"] == 0
+        assert path.read_bytes() == before
+        assert tracking.load_record(path).resolved_head_session is None
+
+    assert session_backfill.backfill_sessions([record], strict=False) == {}
+    assert session_backfill.backfill_sessions([record], strict=True) == {}
 
 
-def test_explicit_bind_clears_non_interactive_marker(
+def test_reconciler_classifies_prompt_outside_record_lock(
     checkout: tuple[str, Path, Path],
     tmp_session_state_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import os
+    from agent_worktrees import session_catalog
+
+    wt_id, cwd, path = checkout
+    session_dir = tmp_session_state_dir / "prompt-lock-order"
+    session_dir.mkdir()
+    (session_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        f"cwd: {json.dumps(str(cwd))}\ncreated_at: '2026-12-26T10:00:00Z'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(session_catalog, "_session_live_pid", lambda entry: 42)
+    key = os.path.normcase(os.path.abspath(path))
+    probes = 0
+
+    def observe_outside_lock(pid: int) -> list[str]:
+        nonlocal probes
+        probes += 1
+        assert tracking._thread_sidecar_counts().get(key, 0) == 0
+        return ["copilot", "-p", "probe"]
+
+    monkeypatch.setattr(liveness, "_process_argv", observe_outside_lock)
+    monkeypatch.setattr(
+        liveness,
+        "session_is_non_interactive_prompt",
+        lambda *a, **kw: pytest.fail("must reuse live_pid without rescanning session locks"),
+    )
+
+    reconciler = session_catalog.ResidentSessionReconciler()
+    reconciler._paths[session_catalog._path_key(str(cwd))] = ("example", wt_id, path, str(cwd))
+    observation = session_catalog._session_observation(session_dir)
+    assert observation is not None
+    assert reconciler._reconcile_session(observation)["registered"] == 0
+    assert probes == 1
+    assert reconciler._reconcile_session(observation)["registered"] == 0
+    assert probes == 1
+
+
+@pytest.mark.parametrize("transition", ["bind", "interactive-resume", "handoff"])
+def test_authorized_registration_clears_non_interactive_marker_for_backfill(
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+) -> None:
+    from agent_worktrees import session_backfill
+
     wt_id, cwd, path = checkout
     session_dir = tmp_session_state_dir / "starting"
     session_dir.mkdir()
+    (session_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        f"cwd: {json.dumps(str(cwd))}\nupdated_at: '2026-12-26T10:00:00Z'\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
     monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
 
@@ -398,6 +461,19 @@ def test_explicit_bind_clears_non_interactive_marker(
     assert liveness.is_marked_non_interactive_prompt(session_dir)
     assert tracking.load_record(path).resolved_head_session is None
 
-    assert cli.cmd_bind_session(argparse.Namespace(session_id="starting", worktree_id=wt_id, pid=42)) == 0
+    if transition == "bind":
+        assert cli.cmd_bind_session(argparse.Namespace(session_id="starting", worktree_id=wt_id, pid=42)) == 0
+    elif transition == "interactive-resume":
+        monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "--resume", "starting"])
+        assert cli.cmd_register_session(_start(cwd)) == 0
+    else:
+        tracking_session_registry.register_session(wt_id, "predecessor")
+        tracking_lifecycle.open_handoff(tracking.load_record(path), "predecessor", "handoff-token")
+        assert cli.cmd_register_session(_start(cwd, handoff_token="handoff-token")) == 0
+
     assert not liveness.is_marked_non_interactive_prompt(session_dir)
     assert tracking.load_record(path).resolved_head_session == "starting"
+    empty_view = tracking.load_record(path)
+    empty_view.sessions = []
+    assert session_backfill.backfill_sessions([empty_view], strict=False) == {wt_id: ["starting"]}
+    assert session_backfill.backfill_sessions([empty_view], strict=True) == {wt_id: ["starting"]}

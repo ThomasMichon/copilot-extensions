@@ -349,6 +349,14 @@ def _hook_ancestors(payload: dict[str, Any] | None) -> list[int]:
     return chain
 
 
+def pid_is_non_interactive_prompt(pid: int) -> bool:
+    """Check one already-verified Copilot PID without rescanning session locks."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    argv = _process_argv(pid)
+    return argv is not None and argv_is_non_interactive_prompt(argv)
+
+
 def session_is_non_interactive_prompt(
     session_id: str | None, *,
     pid: int | None = None,
@@ -375,8 +383,7 @@ def session_is_non_interactive_prompt(
     if exact_pid is None and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         exact_pid = pid
     if exact_pid is not None:
-        argv = _process_argv(exact_pid)
-        return argv is not None and argv_is_non_interactive_prompt(argv)
+        return pid_is_non_interactive_prompt(exact_pid)
 
     for ancestor in ancestors:
         argv = _process_argv(ancestor)

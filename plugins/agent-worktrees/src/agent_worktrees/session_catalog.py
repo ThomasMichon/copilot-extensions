@@ -638,6 +638,16 @@ class ResidentSessionReconciler:
             return result
         project, worktree_id, yaml_path, _worktree_path = match
         cfg.set_active_project(project)
+        entry_dir = observation["entry"]
+        live_pid = _session_live_pid(entry_dir)
+        marked_non_interactive = session_liveness.is_marked_non_interactive_prompt(entry_dir)
+        if (
+            not marked_non_interactive
+            and live_pid is not None
+            and session_liveness.pid_is_non_interactive_prompt(live_pid)
+        ):
+            session_liveness.mark_session_non_interactive_prompt(observation["session_id"])
+            marked_non_interactive = True
         try:
             with tracking._RecordLock(yaml_path, blocking=False) as lock:
                 if not lock.acquired:
@@ -658,15 +668,7 @@ class ResidentSessionReconciler:
                 protected_head = record.resolved_head_session
                 entry = record.session_entry(observation["session_id"])
                 if entry is None:
-                    live_pid = _session_live_pid(observation["entry"])
-                    if session_liveness.is_marked_non_interactive_prompt(
-                        observation["entry"]
-                    ) or (
-                        live_pid is not None
-                        and session_liveness.session_is_non_interactive_prompt(
-                            observation["session_id"], pid=live_pid, resident=True,
-                        )
-                    ):
+                    if marked_non_interactive:
                         if changed:
                             tracking.save_record(record, yaml_path)
                         return result
@@ -690,7 +692,6 @@ class ResidentSessionReconciler:
                     result["registered"] = 1
                     changed = True
                 else:
-                    live_pid = _session_live_pid(observation["entry"])
                     if live_pid is not None and (
                         entry.pid != live_pid or entry.ended_at is not None
                     ):
