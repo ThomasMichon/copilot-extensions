@@ -33,6 +33,7 @@ class _ExecArgs:
     inherit_env: list[str] = field(default_factory=list)
     workdir: str | None = None
     interactive: bool = False
+    tty: bool = False
     unsupported: list[str] = field(default_factory=list)
 
 
@@ -61,9 +62,14 @@ def _parse_docker_exec(argv: list[str]) -> _ExecArgs | None:
             continue
         if option.startswith("-"):
             letters = option[1:] if not option.startswith("--") else ""
-            if option == "--interactive" or (letters and set(letters) <= {"i", "t"}):
-                parsed.interactive = parsed.interactive or "i" in letters or option == "--interactive"
-            elif option != "--tty":
+            if option == "--interactive":
+                parsed.interactive = True
+            elif option == "--tty":
+                parsed.tty = True
+            elif letters and set(letters) <= {"i", "t"}:
+                parsed.interactive = parsed.interactive or "i" in letters
+                parsed.tty = parsed.tty or "t" in letters
+            else:
                 parsed.unsupported.append(option)
             index += 1
             continue
@@ -145,6 +151,11 @@ def stream_routed(argv: list[str]) -> list[str]:
     route = _owner_of(parsed.target)
     if route is None:
         return argv
+    if parsed.tty and not getattr(route.driver, "supports_interactive_tty", False):
+        raise RuntimeError(
+            f"runtime driver '{route.driver.name}' streams stdio without allocating an "
+            "interactive terminal (-t/--tty) and cannot run interactive TTY commands"
+        )
     if parsed.unsupported:
         raise RuntimeError(
             f"runtime driver '{route.driver.name}' cannot express docker exec "
