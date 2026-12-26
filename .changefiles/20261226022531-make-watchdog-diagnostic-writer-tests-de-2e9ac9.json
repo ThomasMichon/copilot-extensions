@@ -1,0 +1,9 @@
+{
+  "comment": "Make watchdog diagnostic writer tests deterministic without changing lossy admission",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
