@@ -272,22 +272,60 @@ def test_slow_wake_filter_respects_cycle_budget(
     # After 2 filters (20s >= 15s budget), the 3rd task is deferred to the next cycle.
     assert len(evaluated) == 2
 
+    # Next cycle prioritizes the deferred 3rd task first (no starvation).
+    assert sup.nudge_idle_headless_tasks(now=1005.0) == 0
+    assert len(set(evaluated)) == 3
 
-def test_wake_filter_propagates_owned_cleanup_error(tmp_path: Path) -> None:
+
+def test_wake_filter_retains_owned_cleanup_error_and_settles_before_relaunch(
+    tmp_path: Path,
+) -> None:
     from agent_procutil.owned_process import OwnedCleanupError
 
     _queue, client, _task, _res = _started_idle_task(tmp_path)
+    retry_outcomes = iter([False, True])
+    retry_calls: list[float] = []
 
-    def cleanup_failed(_t: dict[str, Any], _r: dict[str, Any]) -> WakeDecision:
-        raise OwnedCleanupError(None, phase="terminate", cause=RuntimeError("job cleanup unresolved"))
+    def retry_fn(deadline: float) -> None:
+        retry_calls.append(deadline)
+        if not next(retry_outcomes):
+            raise TimeoutError("still terminating")
+
+    retained_err = OwnedCleanupError(
+        None,
+        phase="terminate",
+        cause=RuntimeError("job cleanup unresolved"),
+        cleanup_retry=retry_fn,
+    )
+    filter_calls = [0]
+
+    def flaky_filter(_t: dict[str, Any], _r: dict[str, Any]) -> WakeDecision:
+        filter_calls[0] += 1
+        if filter_calls[0] == 1:
+            raise retained_err
+        return WakeDecision(wake=False, reason="ok")
 
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("no spawn"),
         repo=TEST_REPO,
         labels=["review"],
-        wake_filter_fn=cleanup_failed,
+        wake_filter_fn=flaky_filter,
         local_body_activity_fn=lambda _sid: "IDLE",
     )
-    with pytest.raises(OwnedCleanupError):
-        sup.nudge_idle_headless_tasks(now=1000.0)
+    # Cycle 1: filter raises OwnedCleanupError -> retained on supervisor.
+    assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
+    assert filter_calls[0] == 1
+    assert getattr(sup, "_pending_wake_filter_cleanup", None) is retained_err
+
+    # Cycle 2: retry_cleanup fails -> NO new filter launch while unsettled.
+    assert sup.nudge_idle_headless_tasks(now=1010.0) == 0
+    assert len(retry_calls) == 1
+    assert filter_calls[0] == 1
+    assert getattr(sup, "_pending_wake_filter_cleanup", None) is retained_err
+
+    # Cycle 3: retry_cleanup succeeds -> custody clears and filter launches again.
+    assert sup.nudge_idle_headless_tasks(now=1020.0) == 0
+    assert len(retry_calls) == 2
+    assert getattr(sup, "_pending_wake_filter_cleanup", None) is None
+    assert filter_calls[0] == 2

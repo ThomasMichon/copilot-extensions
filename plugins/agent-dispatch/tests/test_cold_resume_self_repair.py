@@ -248,3 +248,55 @@ def test_stranded_repair_backs_off_unknown_verdict(tmp_path: Path) -> None:
     assert probes == ["sess-1"]
     assert sup.release_resumed_cold_tasks(now=810.0) == 0
     assert probes == ["sess-1"]
+
+
+def test_interrupted_resume_finalization_reconciles_started_incomplete_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_dispatch.client_errors import DispatchError
+
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    real_record_spawn = client.record_spawn
+    fail_final_publish = [True]
+
+    def flaky_record_spawn(key: str, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("startup_complete") is True and fail_final_publish[0]:
+            fail_final_publish[0] = False
+            raise DispatchError(500, "transient coordinator error after resume")
+        return real_record_spawn(key, **kwargs)
+
+    monkeypatch.setattr(client, "record_spawn", flaky_record_spawn)
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_resume_fn=lambda _sid, _prompt: True,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    # First attempt: resume() transitions task to STARTED, but final record_spawn fails.
+    assert sup.release_resumed_cold_tasks(now=100.0) == 0
+    mid_task = queue.get(task.id)
+    mid_res = queue.get_reservation(res.key)
+    assert mid_task is not None and mid_task.status == "started"
+    assert mid_task.resume_requested is False
+    assert mid_res is not None and mid_res.state == SpawnState.SPAWNED
+    assert mid_res.startup_complete is False
+
+    # Backdate updated_at past reserving_timeout to simulate supervisor restart/retry.
+    with queue._connect() as conn:
+        conn.execute(
+            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
+            (100.0, res.key),
+        )
+        conn.commit()
+    sup._resume_retry_after.clear()
+
+    # Repair sweep reconciles the STARTED + startup_complete=False intermediate state.
+    assert sup.release_resumed_cold_tasks(now=800.0) == 1
+    final_res = queue.get_reservation(res.key)
+    assert final_res is not None
+    assert final_res.state == SpawnState.SPAWNED
+    assert final_res.startup_complete is True

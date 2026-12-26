@@ -94,8 +94,25 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
     filter_budget = float(
         getattr(supervisor, "wake_filter_cycle_budget", DEFAULT_WAKE_FILTER_CYCLE_BUDGET)
     )
+    pending_cleanup = getattr(supervisor, "_pending_wake_filter_cleanup", None)
+    if pending_cleanup is not None:
+        try:
+            pending_cleanup.retry_cleanup(
+                deadline=time.monotonic() + min(2.0, max(0.5, filter_budget))
+            )
+        except Exception:
+            log.warning(
+                "retained wake-filter cleanup remains unsettled; deferring idle filter launches",
+                exc_info=True,
+            )
+            return 0
+        supervisor._pending_wake_filter_cleanup = None
     filter_elapsed = 0.0
-    for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
+    reservations = list(supervisor._pool_reservations(state=SpawnState.SPAWNED))
+    reservations.sort(
+        key=lambda r: float(supervisor._last_idle_nudge.get(str(r.get("task_id") or ""), 0.0))
+    )
+    for res in reservations:
         try:
             task = supervisor.client.get(res["task_id"])
         except DispatchError:
@@ -159,8 +176,13 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
             started = time.monotonic()
             try:
                 decision = wake_filter_fn(task, res)
-            except OwnedCleanupError:
-                raise
+            except OwnedCleanupError as cleanup_err:
+                supervisor._pending_wake_filter_cleanup = cleanup_err
+                log.warning(
+                    "wake filter cleanup unresolved for task %s; retaining custody before further launches",
+                    tid,
+                )
+                return nudged
             except Exception:
                 filter_elapsed += time.monotonic() - started
                 log.exception("wake filter raised for task %s; suppressing wake this interval", tid)

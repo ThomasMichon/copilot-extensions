@@ -134,7 +134,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
     repaired = 0
     probed = 0
     stale_after = float(getattr(supervisor, "reserving_timeout", 600.0))
-    for res in supervisor._pool_reservations(state=SpawnState.SPAWNED, resume_requested=True):
+    for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
         if probed >= _MAX_STRANDED_REPAIRS_PER_CYCLE:
             break
         key = str(res.get("key") or "")
@@ -157,11 +157,11 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
         except DispatchError:
             continue
         owner = task.get("owner")
-        if (
-            not supervisor._matches_pool(task)
-            or task.get("status") != Status.SUSPENDED
-            or not owner
-            or not task.get("resume_requested")
+        status = task.get("status")
+        is_suspended_resume = status == Status.SUSPENDED and bool(task.get("resume_requested"))
+        is_started_unfinalized = status == Status.STARTED
+        if not supervisor._matches_pool(task) or not owner or not (
+            is_suspended_resume or is_started_unfinalized
         ):
             continue
         try:
@@ -178,7 +178,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             or current.get("startup_fenced")
             or current.get("release_requested")
             or _is_pool_bound_with_assignment(current)
-            or supervisor_resume_inhibited(supervisor, task, current)
+            or (is_suspended_resume and supervisor_resume_inhibited(supervisor, task, current))
         ):
             continue
         local_sid = _parse_local_body_handle(current.get("session_handle"))
@@ -192,6 +192,35 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             log.exception("failed to probe stranded cold-resume body %s", local_sid)
             continue
         revision = current.get("startup_revision")
+        if is_started_unfinalized:
+            if verdict in {tracking.LIVE, tracking.GONE}:
+                try:
+                    supervisor.client.record_spawn(
+                        key,
+                        session_handle=current.get("session_handle"),
+                        worktree=current.get("worktree"),
+                        startup_complete=True,
+                        startup_revision=revision,
+                    )
+                except DispatchError:
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    log.exception(
+                        "failed to finalize interrupted startup_complete for started task %s (%s)",
+                        task.get("id"),
+                        key,
+                    )
+                    continue
+                supervisor._resume_retry_after.pop(key, None)
+                repaired += 1
+                log.info(
+                    "finalized interrupted cold-resume startup_complete for started task %s (%s, verdict=%s)",
+                    task.get("id"),
+                    key,
+                    verdict,
+                )
+            else:
+                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+            continue
         if verdict == tracking.LIVE:
             try:
                 supervisor.client.resume(
