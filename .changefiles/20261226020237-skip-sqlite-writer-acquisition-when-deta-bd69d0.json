@@ -1,0 +1,9 @@
+{
+  "comment": "Skip SQLite writer acquisition when detached waiter recovery and due-wake polls find no candidates.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

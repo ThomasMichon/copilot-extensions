@@ -688,6 +688,12 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
     ) -> int:
         ts = self._now(now)
         with self._connect() as conn:
+            # Idle polls must not queue behind unrelated task writers. Never
+            # use a preflight row as authority to recover or deliver a wake.
+            if conn.execute(
+                "SELECT 1 FROM run_waiter_wakes WHERE status = 'delivering' LIMIT 1"
+            ).fetchone() is None:
+                return 0
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT * FROM run_waiter_wakes WHERE status = 'delivering'"
@@ -714,6 +720,11 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
     ) -> RunWaiterWakeOperation | None:
         ts = self._now(now)
         with self._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM run_waiter_wakes WHERE status = 'pending' AND not_before <= ? LIMIT 1",
+                (ts,),
+            ).fetchone() is None:
+                return None
             conn.execute("BEGIN IMMEDIATE")
             while True:
                 row = conn.execute(
