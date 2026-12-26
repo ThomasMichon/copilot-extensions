@@ -2,14 +2,14 @@
   "baselines": {
     "all_plugins": {
       "agents_chars": 2325,
-      "rules_bytes": 28145,
+      "rules_bytes": 28140,
       "skills_formatted_chars": 70819,
-      "total_bytes": 101299
+      "total_bytes": 101294
     },
     "default_enabled": {
-      "rules_bytes": 23697,
+      "rules_bytes": 23692,
       "skills_formatted_chars": 66810,
-      "total_bytes": 91600
+      "total_bytes": 91595
     },
     "plugins": {
       "agent-bridge": {
@@ -81,7 +81,7 @@
       },
       "customizing-copilot": {
         "skills_formatted_chars": 7291,
-        "total_bytes": 7631
+        "total_bytes": 7626
       },
       "efforts": {
         "rules_bytes": 1062,
