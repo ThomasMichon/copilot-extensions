@@ -1,11 +1,14 @@
 """Actual Index construction keeps managed selection separate from helper Python."""
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -13,6 +16,41 @@ from agent_procutil import no_window_kwargs
 from test_install_engine_adoption import function, stage_index_installer
 from test_managed_bootstrap_reader_ps1 import quote, reader_environment, run, shell
 from test_managed_bootstrap_reader_sh import prepared_helper as prepared_helper
+
+
+def _stage_signed_python(installation: Path, private: Path) -> None:
+    # Keep the full private Unicode-path installation. Bound both concurrent
+    # file copies and queued work before launching the construction harness.
+    pending: deque[Future[str]] = deque()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        def copy(source: str, target: str) -> str:
+            if len(pending) >= 32:
+                pending.popleft().result()
+            pending.append(pool.submit(shutil.copy2, source, target))
+            return target
+
+        shutil.copytree(installation, private / installation.name, symlinks=True, copy_function=copy)
+        for future in pending:
+            future.result()
+
+
+def test_signed_staging_waits_for_nested_files_and_reports_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "installation"
+    (source / "Lib").mkdir(parents=True)
+    (source / "Lib" / "module.py").write_bytes(b"pass\n")
+    private = tmp_path / "managed-\u00e9"
+    _stage_signed_python(source, private)
+    staged = private / source.name / "Lib" / "module.py"
+    assert staged.read_bytes() == b"pass\n" and not staged.samefile(source / "Lib" / "module.py")
+
+    def fail_copy(source: str, target: str) -> str:
+        raise OSError("fixture copy failed")
+
+    monkeypatch.setattr(shutil, "copy2", fail_copy)
+    with pytest.raises(OSError, match="fixture copy failed"):
+        _stage_signed_python(source, tmp_path / "failed")
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
@@ -40,11 +78,14 @@ def test_native_construction_retains_managed_selection_and_slot_custody(
     )
     support = payload / "scripts" if materialized else payload.parents[1] / "libs/installer-engine"
     env = reader_environment(tmp_path, prepared_helper, scenario)
+    staging_seconds = 0.0
     if scenario == "signed":
         base = Path(probe.stdout.strip()).resolve()
         installation = base.parent if os.name == "nt" else base.parent.parent
         private = tmp_path / "managed-\u00e9"
-        shutil.copytree(installation, private / installation.name, symlinks=True)
+        started = time.monotonic()
+        _stage_signed_python(installation, private)
+        staging_seconds = time.monotonic() - started
         env["UV_PYTHON_INSTALL_DIR"] = str(private)
     env.update(
         UV_WORKING_DIR=str(tmp_path / "missing-working-directory"),
@@ -173,6 +214,7 @@ for ($cycle=0; $cycle -lt $(if ($success) {{2}} else {{1}}); $cycle++) {{
         "host": host, "scenario": scenario, "layout": "packaged" if materialized else "raw",
         "status": "measured", "completed": len(details["samples_seconds"]),
         "samples_seconds": details["samples_seconds"], "uv_calls": len(expected_calls),
+        "interpreter_staging_seconds": staging_seconds,
         "network": "disabled", "runtime_python": "3.12", "helper_python": "3.12.16",
         "signature_policy": "controlled", "cache": "fresh/retained private UV cache",
         "unavailable": ["full package install latency", "child CPU", "tail qualification"],
