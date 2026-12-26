@@ -25,7 +25,10 @@ not a full tracked-PR record.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from . import claim_history, config as cfg, obligations, pr_config, pr_ops, tracking
 from .codename import is_valid_handle
@@ -39,6 +42,89 @@ from .pr_ops import _ensure_pr_claim
 #: verbatim, never the cross-provider "open" literal every other provider
 #: uses, so an unnormalized ADO PR would silently open unclaimed.
 _OPEN_STATE_ALIASES = {"active": "open"}
+
+_INELIGIBLE_CLAIMANT_STATUSES = frozenset({"finalizing", "finalized", "orphaned", "archived"})
+
+
+def _claimant_ineligibility_reason(
+    worktree_id: str,
+    fresh: tracking.WorktreeRecord | None,
+    pre_record: tracking.WorktreeRecord | None,
+    *,
+    require_record: bool,
+) -> str | None:
+    if fresh is None:
+        if pre_record is not None or require_record:
+            return (
+                f"Selected claimant worktree {worktree_id!r} no longer has a "
+                "tracking record; refusing foreign PR creation before calling the provider."
+            )
+        return None
+    if pre_record is not None:
+        if (fresh.worktree_id, fresh.repo, fresh.branch, fresh.worktree_path) != (
+            pre_record.worktree_id, pre_record.repo, pre_record.branch, pre_record.worktree_path,
+        ):
+            return (
+                f"Selected claimant worktree {worktree_id!r} identity changed "
+                "before PR creation; reload it before retrying."
+            )
+        if (fresh.machine, fresh.execution_machine, fresh.creation_nonce) != (
+            pre_record.machine, pre_record.execution_machine, pre_record.creation_nonce,
+        ):
+            return (
+                f"Selected claimant worktree {worktree_id!r} incarnation changed "
+                "before PR creation; reload it before retrying."
+            )
+    if getattr(fresh, "reaped_at", None):
+        return (
+            f"Selected claimant worktree {worktree_id!r} is retired/reaped; "
+            "refusing foreign PR creation before calling the provider."
+        )
+    if fresh.status in _INELIGIBLE_CLAIMANT_STATUSES or (
+        fresh.kind in tracking.MANAGED_KINDS and fresh.status in {"complete", "completed"}
+    ):
+        return (
+            f"Selected claimant worktree {worktree_id!r} is {fresh.status} "
+            "and ineligible to accept a new PR claim; refusing foreign PR "
+            "creation before calling the provider."
+        )
+    return None
+
+
+def _revalidate_claimant_before_create(
+    rec_path: Path,
+    worktree_id: str,
+    pre_record: tracking.WorktreeRecord | None,
+    *,
+    require_record: bool,
+) -> str | None:
+    """Re-check claimant identity and eligibility at the short record-lock boundary.
+
+    Always releases ``_RecordLock`` before returning so no local lock is ever
+    held across the provider network call.
+    """
+    if pre_record is None and not require_record and not rec_path.exists():
+        return None
+    if not rec_path.parent.exists():
+        return _claimant_ineligibility_reason(
+            worktree_id, None, pre_record, require_record=require_record,
+        )
+    try:
+        with tracking._RecordLock(rec_path, require_sidecar=True):
+            fresh = tracking.load_record(rec_path) if rec_path.exists() else None
+            return _claimant_ineligibility_reason(
+                worktree_id, fresh, pre_record, require_record=require_record,
+            )
+    except TimeoutError:
+        return (
+            f"Selected claimant worktree {worktree_id!r} record is busy; "
+            "refusing foreign PR creation before calling the provider."
+        )
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+        return (
+            f"Selected claimant worktree {worktree_id!r} record could not be "
+            f"verified before PR creation: {exc}"
+        )
 
 
 def create_foreign_pr_from_branch(
@@ -278,6 +364,14 @@ def create_foreign_pr_from_branch(
                     )
                 except ValueError as exc:
                     return {"error": str(exc), "repo": target_repo}
+            claimant_err = _revalidate_claimant_before_create(
+                rec_path,
+                worktree_id,
+                pre_record,
+                require_record=bool(source_workspace and expected_head is not None),
+            )
+            if claimant_err is not None:
+                return {"error": claimant_err, "repo": target_repo}
             creation_attempted = True
             pull = provider.create_pull(scope, token=token)
     except (providers.ProviderError, OSError) as e:
