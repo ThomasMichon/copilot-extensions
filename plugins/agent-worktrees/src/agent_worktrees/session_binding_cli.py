@@ -386,6 +386,7 @@ def cmd_register_session(args: argparse.Namespace) -> int:
                 return 1
 
     if non_interactive_prompt:
+        session_liveness.mark_session_non_interactive_prompt(session_id)
         if getattr(args, "emit_context", False):
             if wt_id and not cfg.active_project():
                 _activate_project_for_worktree_id(wt_id)
@@ -649,6 +650,7 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
             ),
         )
         bound_record = tracking.load_record(tracking._owning_tracking_dir(wt_id) / f"{wt_id}.yaml")
+        session_liveness.clear_session_non_interactive_prompt(session_id)
         worktree_trust.ensure_record_trusted(bound_record)
         from . import promoted_footprint_overlay
 

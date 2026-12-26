@@ -31,6 +31,9 @@ from agent_worktrees import session_liveness as liveness
     (["copilot", "-p=hi"], True),
     (["copilot", "-sp", "hi"], True),
     (["copilot", "-phi"], True),
+    (["copilot", "-panswer=42"], True),
+    (["copilot", "-spanswer=42"], True),
+    (["copilot", "-p=answer=42"], True),
     ([r"C:\Program Files\Copilot\COPILOT.EXE.OLD-1", "-p", "hi"], True),
     (["node", "/app/@github/copilot/npm-loader.js", "-p", "hi"], True),
     (["nodejs.exe", "--require", "setup.js", "--no-warnings", "--",
@@ -50,6 +53,11 @@ from agent_worktrees import session_liveness as liveness
     (["copilot", "-p", "do it", "-i", "seed"], False),
     (["copilot", "-i", "seed", "-p", "do it"], False),
     (["copilot", "-p=do it", "-i=seed"], False),
+    (["copilot", "-p", "hi", "-iseed=42"], False),
+    (["copilot", "-iseed=42", "-p", "hi"], False),
+    (["copilot", "-p=hi", "-i=seed=42"], False),
+    (["copilot", "-s=p"], False),
+    (["copilot", "-sCfoo=p"], False),
     (["copilot", "-si", "seed", "-p", "do it"], False),
     (["copilot", "-p", "do it", "-si", "seed"], False),
     (["copilot", "-p", "do it", "--acp"], False),
@@ -322,3 +330,74 @@ def test_prompt_guard_does_not_block_authorized_registration(
         assert record.resolved_head_session == "starting"
         if mode == "handoff":
             assert record.handoffs[0].state == "linked"
+
+
+@pytest.mark.parametrize("phase", ["after-hook-live", "after-prompt-exit", "before-hook-marker-live"])
+def test_resident_reconciler_and_backfill_preserve_vacant_worktree_for_prompt_sessions(
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    from agent_worktrees import session_backfill, session_catalog
+
+    wt_id, cwd, path = checkout
+    before = path.read_bytes()
+    session_dir = tmp_session_state_dir / "prompt-sid"
+    session_dir.mkdir()
+    (session_dir / "events.jsonl").write_text("", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        f"cwd: {json.dumps(str(cwd))}\ncreated_at: '2026-12-26T10:00:00Z'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
+
+    if phase != "before-hook-marker-live":
+        payload = _payload(42)
+        payload.update(sessionId="prompt-sid", cwd=str(cwd), source="new")
+        assert cli.cmd_register_session(
+            argparse.Namespace(hook_payload=payload, resident_environment=True, emit_context=False),
+        ) == 0
+        assert liveness.is_marked_non_interactive_prompt(session_dir)
+
+    live_pid = 42 if phase != "after-prompt-exit" else None
+    monkeypatch.setattr(session_catalog, "_session_live_pid", lambda entry: live_pid)
+    if phase == "after-prompt-exit":
+        # After exit, process argv is unavailable; reconciliation must rely on the persisted marker.
+        monkeypatch.setattr(liveness, "_process_argv", lambda pid: None)
+
+    reconciler = session_catalog.ResidentSessionReconciler()
+    reconciler._paths[session_catalog._path_key(str(cwd))] = ("example", wt_id, path, str(cwd))
+    observation = session_catalog._session_observation(session_dir)
+    assert observation is not None
+    outcome = reconciler._reconcile_session(observation)
+    assert outcome["registered"] == 0
+    assert path.read_bytes() == before
+    record = tracking.load_record(path)
+    assert record.sessions == []
+    assert record.resolved_head_session is None
+
+    if phase != "before-hook-marker-live":
+        assert session_backfill.backfill_sessions([record], strict=False) == {}
+        assert session_backfill.backfill_sessions([record], strict=True) == {}
+
+
+def test_explicit_bind_clears_non_interactive_marker(
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_id, cwd, path = checkout
+    session_dir = tmp_session_state_dir / "starting"
+    session_dir.mkdir()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
+
+    assert cli.cmd_register_session(_start(cwd)) == 0
+    assert liveness.is_marked_non_interactive_prompt(session_dir)
+    assert tracking.load_record(path).resolved_head_session is None
+
+    assert cli.cmd_bind_session(argparse.Namespace(session_id="starting", worktree_id=wt_id, pid=42)) == 0
+    assert not liveness.is_marked_non_interactive_prompt(session_dir)
+    assert tracking.load_record(path).resolved_head_session == "starting"

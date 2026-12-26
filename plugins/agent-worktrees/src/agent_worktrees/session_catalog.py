@@ -12,6 +12,7 @@ from typing import Any, Callable, Protocol
 from . import config as cfg
 from . import installer
 from . import session_dir_cache
+from . import session_liveness
 from . import session_projection
 from . import sessions
 from . import tracking
@@ -657,13 +658,25 @@ class ResidentSessionReconciler:
                 protected_head = record.resolved_head_session
                 entry = record.session_entry(observation["session_id"])
                 if entry is None:
+                    live_pid = _session_live_pid(observation["entry"])
+                    if session_liveness.is_marked_non_interactive_prompt(
+                        observation["entry"]
+                    ) or (
+                        live_pid is not None
+                        and session_liveness.session_is_non_interactive_prompt(
+                            observation["session_id"], pid=live_pid, resident=True,
+                        )
+                    ):
+                        if changed:
+                            tracking.save_record(record, yaml_path)
+                        return result
                     observed_at = observation["started_at"] or _canonical_timestamp(
                         datetime.now()
                     )
                     entry = tracking.SessionEntry(
                         session_id=observation["session_id"],
                         started_at=observed_at,
-                        pid=_session_live_pid(observation["entry"]),
+                        pid=live_pid,
                         activations=[tracking.SessionActivation(
                             ordinal=1,
                             started_at=observed_at,

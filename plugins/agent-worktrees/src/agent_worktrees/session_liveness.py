@@ -9,6 +9,7 @@ without a process-identity probe is ``unknown``, never ``dead``.
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import platform
@@ -23,6 +24,9 @@ from . import locks, sessions
 
 Liveness = Literal["live", "dead", "unknown"]
 NATIVE_BINDING_PROOF = "inuse-hold-v1"
+NON_INTERACTIVE_PROMPT_MARKER = "agent-worktrees-non-interactive.json"
+_MAX_PROMPT_MARKER_BYTES = 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _MAX_BINDING_DESCRIPTORS = 1024
 
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess on a PID that doesn't exist
@@ -281,8 +285,10 @@ def argv_is_non_interactive_prompt(argv: Sequence[str]) -> bool:
                 idx += 1
         elif flag_name == "--acp":
             saw_interactive_or_acp = True
-        elif tok.startswith("-") and not tok.startswith("--") and not has_eq:
+        elif tok.startswith("-") and not tok.startswith("--"):
             for offset, flag in enumerate(tok[1:], start=1):
+                if flag == "=":
+                    break
                 if flag == "p":
                     saw_prompt = True
                 elif flag == "i":
@@ -380,6 +386,82 @@ def session_is_non_interactive_prompt(
         if _copilot_cli_args_from_argv(argv) is not None:
             return argv_is_non_interactive_prompt(argv)
     return False
+
+
+def _is_reparse_or_link(info: os.stat_result) -> bool:
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or (getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
+def mark_session_non_interactive_prompt(session_id: str | None) -> bool:
+    """Persist the skipped prompt classification in the session's own directory."""
+    from . import terminal_identity
+
+    try:
+        session_dir = terminal_identity._safe_session_dir(session_id)
+        if session_dir is None:
+            return False
+        dir_info = session_dir.lstat()
+        if _is_reparse_or_link(dir_info) or not stat.S_ISDIR(dir_info.st_mode):
+            return False
+        target = session_dir / NON_INTERACTIVE_PROMPT_MARKER
+        try:
+            target_info = target.lstat()
+        except FileNotFoundError:
+            target_info = None
+        if target_info is not None and (
+            _is_reparse_or_link(target_info) or not stat.S_ISREG(target_info.st_mode)
+        ):
+            return False
+        temporary = session_dir / f".{NON_INTERACTIVE_PROMPT_MARKER}.{os.getpid()}.tmp"
+        temporary.write_text(
+            json.dumps({"version": 1, "mode": "non-interactive-prompt"}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+        return True
+    except Exception:
+        return False
+
+
+def clear_session_non_interactive_prompt(session_id: str | None) -> None:
+    """Remove a skipped prompt marker after an explicit bind or handoff."""
+    from . import terminal_identity
+
+    try:
+        session_dir = terminal_identity._safe_session_dir(session_id)
+        if session_dir is None:
+            return
+        target = session_dir / NON_INTERACTIVE_PROMPT_MARKER
+        info = target.lstat()
+        if not _is_reparse_or_link(info) and stat.S_ISREG(info.st_mode):
+            target.unlink()
+    except Exception:
+        return
+
+
+def is_marked_non_interactive_prompt(session_dir: Path) -> bool:
+    """True when the session directory carries our skipped prompt marker."""
+    try:
+        target = session_dir / NON_INTERACTIVE_PROMPT_MARKER
+        info = target.lstat()
+        if (
+            _is_reparse_or_link(info)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_size > _MAX_PROMPT_MARKER_BYTES
+        ):
+            return False
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        return (
+            isinstance(loaded, dict)
+            and type(loaded.get("version")) is int
+            and loaded["version"] == 1
+            and loaded.get("mode") == "non-interactive-prompt"
+        )
+    except Exception:
+        return False
 
 
 def _has_electron_subprocess_flag(cmdline: str) -> bool:
