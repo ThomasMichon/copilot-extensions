@@ -13,9 +13,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from agent_procutil import no_window_flags
+from repository_policy import require_agent_hosting
 from ssh_manager import SSHProfileSource
 
-from agent_bridge import carrier, remote_operations, transport, worktree_owner_operation
+from agent_bridge import carrier, hosting_policy, remote_operations, transport, worktree_owner_operation
 from agent_bridge.routes import worktrees
 from agent_bridge.topology import SshEnvironment
 
@@ -103,12 +104,19 @@ async def test_acp_connection_preserves_profile_user(
     _profile_source(monkeypatch, transport, ssh_profile)
     monkeypatch.setattr(transport, "get_default_manager", lambda: manager)
 
-    await transport.spawn_ssh(
-        transport.SpawnTarget(
-            type="ssh", cwd=".", host="profile-host", user="agent-user",
-        )
-    )
+    policy = AsyncMock(return_value={
+        "allowed": True, **require_agent_hosting(ssh_profile.parent).to_dict(),
+    })
+    monkeypatch.setattr(hosting_policy, "query_ssh_policy", policy)
 
+    target = transport.SpawnTarget(
+        type="ssh", project="fixture-project", cwd=str(ssh_profile.parent),
+        explicit_cwd=True, host="profile-host", user="agent-user",
+    )
+    await transport.spawn_ssh(target)
+
+    policy.assert_any_await(target, operation="launch")
+    assert "fixture-project agent-policy check" in manager.open_stdio_channel.await_args.args[1]
     source = manager.ensure_connected.await_args.args[1]
     config = source.get_ssh_config()
     _assert_profile(config.effective_config)
