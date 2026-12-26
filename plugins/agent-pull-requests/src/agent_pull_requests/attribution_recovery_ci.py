@@ -214,6 +214,8 @@ def checker_code(
                 raise RecoveryRefusal("Required attribution workflow has a working-directory override")
             if _effective_shell(document, job, step) != "bash":
                 raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
+            if "strategy" in job:
+                raise RecoveryRefusal("Required attribution workflow must use a single job without a strategy")
             if index != 0 or "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
                 raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
             if not _declared_status_writable(document, job):

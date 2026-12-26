@@ -412,13 +412,14 @@ def test_requesting_pre_edit_scheduling_proof_refuses_before_provider_access(
     assert not forge.writes and forge.observed_reads == 0
 
 
-@pytest.mark.parametrize("revision,claimed_by,expected", [
-    (0, "fixture", "completed-create-ledger"),
-    (2, "fixture", "marker was absent"),
-    (0, "other", "does not identify this original, owned PR open"),
+@pytest.mark.parametrize("opening,claimed_by,expected", [
+    ("absent", "fixture", "completed-create-ledger"),
+    ("missing", "fixture", "marker was absent"),
+    ("removed", "fixture", "already contains source attribution"),
+    ("absent", "other", "does not identify this original, owned PR open"),
 ])
-def test_completed_create_ledger_proves_opening_head_but_not_missing_policy_or_edited_body(
-    forge: Forge, capsys: pytest.CaptureFixture[str], revision: int, claimed_by: str, expected: str,
+def test_completed_create_ledger_requires_independent_absence_even_at_revision_zero(
+    forge: Forge, capsys: pytest.CaptureFixture[str], opening: str, claimed_by: str, expected: str,
 ) -> None:
     ledger = forge.event_path.with_name("idempotency.sqlite3")
     with sqlite3.connect(ledger) as db:
@@ -432,9 +433,15 @@ def test_completed_create_ledger_proves_opening_head_but_not_missing_policy_or_e
             })),
         )
     before = ledger.read_bytes()
-    forge.pull["content_version"] = revision
+    forge.pull["content_version"] = 0
     args = [*_ARGS, "--creation-ledger", str(ledger), "--creation-key", "original-create"]
-    if revision == 0 and claimed_by == "fixture":
+    if opening != "missing":
+        args += ["--opening-event", str(forge.event_path)]
+    if opening == "removed":
+        event = json.loads(forge.event_path.read_bytes())
+        event["pull_request"]["body"] = _BODY + _MARKER + "\n"
+        forge.event_path.write_text(json.dumps(event), encoding="utf-8")
+    if opening == "absent" and claimed_by == "fixture":
         forge.checker_bytes = forge.checker_bytes.replace("content_version'] == 3", "content_version'] == 1")
         assert cli.main(args) == 0
         preview = json.loads(capsys.readouterr().out)
@@ -489,6 +496,7 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("unknown_checker_env", "unsupported checker inputs"),
     ("missing_run_url", "lacks the supported RUN_URL binding"),
     ("dependent_job", "conditional or non-blocking checker"),
+    ("matrix_job", "single job without a strategy"),
     ("actions_disabled", "Actions is not enabled"),
     ("workflow_disabled", "workflow is not enabled"),
     ("missing_checkout", "unique isolated Python failure gate"),
@@ -575,6 +583,8 @@ def test_refusals_do_not_write(
         )
     elif reason == "dependent_job":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "needs: other\n    steps:")
+    elif reason == "matrix_job":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("steps:", "strategy: {matrix: {mode: [one, two]}}\n    steps:")
     elif reason == "actions_disabled":
         forge.actions_enabled = False
     elif reason == "workflow_disabled":

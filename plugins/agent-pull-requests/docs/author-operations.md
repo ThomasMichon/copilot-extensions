@@ -171,7 +171,7 @@ If Docker was invoked, this command verifies
 the exact container name or ID and owner label on the local Docker endpoint
 before removal. An unreadable receipt or a same-boot native cleanup remains
 fenced; this command does not kill a host process or guess ownership.
-Recovery verifies the workflow is enabled and has no job dependencies or
+Recovery verifies the workflow is enabled and has no job strategy, dependencies or
 steps preceding the checker. Recovery also requires
 an open same-repository PR, explicit plaintext policy, affirmative private
 visibility, and one active PR claim on the selected worktree.
@@ -204,11 +204,11 @@ For a native APR open, supply `--creation-ledger <absolute-path>
 --creation-key <key>` to read the matching completed create receipt without
 changing its ledger. This is preferred original-head evidence and must match
 the exact provider PR and claimant; it does not establish plaintext policy.
-A marker-free description at native revision zero also establishes absence
-at opening. For an edited description, provide separate opening-body
-evidence; an old creation receipt without a recorded body cannot establish
-that a marker was never present. Current tips and reflogs are not opening
-evidence.
+A matching ledger receipt also does not establish marker absence. Supply
+an acknowledged Worktrees creation record that proves absence or the
+original provider opened event. Native revision zero does not prove
+absence: migrated PRs can have prior edits even at revision zero.
+Current tips and reflogs are not opening evidence.
 
 Dry run verifies the exact proposed description with the selected checker and
 returns a JSON preview with `expected_revision` and `confirmation`, which

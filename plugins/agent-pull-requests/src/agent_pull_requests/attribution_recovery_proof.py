@@ -225,15 +225,13 @@ def prove(
         if observed_head is not None and head != observed_head:
             raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
         candidates.append((head, "retained-opened-event", fingerprint))
+    if not candidates:
+        raise RecoveryRefusal("Original opening evidence does not establish that the marker was absent")
     if ledger_proof is not None:
         head, fingerprint = ledger_proof
         if observed_head is not None and head != observed_head:
             raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
-        # Revision zero proves this marker-free body has never been edited.
-        if candidates or live.get("content_version") == 0:
-            candidates.insert(0, (head, "completed-create-ledger", fingerprint))
-    if not candidates:
-        raise RecoveryRefusal("Original opening evidence does not establish that the marker was absent")
+        candidates.insert(0, (head, "completed-create-ledger", fingerprint))
     if creation_path is not None:
         head, fingerprint = _original_create_proof(
             creation_path, record, repo=repo, number=number, branch=branch, url=url,
