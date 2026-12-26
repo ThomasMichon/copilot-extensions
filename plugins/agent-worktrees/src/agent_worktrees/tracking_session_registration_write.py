@@ -155,6 +155,16 @@ def _to_utc(raw: str, *, naive_domain: str) -> datetime | None:
     return min(parsed.replace(tzinfo=timezone.utc), local_utc)
 
 
+def _activation_domain(act: tracking.SessionActivation | None, stamp: str) -> str:
+    if act is None or act.start_source == "legacy":
+        return "ambiguous"
+    if act.start_source.startswith("hook"):
+        if act.started_at == stamp and act.started_at != act.start_recorded_at:
+            return "utc"
+        return "ambiguous"
+    return "local"
+
+
 def _head_timestamp_and_domain(
     record: tracking.WorktreeRecord, current_head: str,
 ) -> tuple[str | None, str]:
@@ -170,26 +180,13 @@ def _head_timestamp_and_domain(
         and transition.reason != "legacy-import"
     ):
         head_at = transition.at
-        if transition.reason == "rebind" or (
-            latest_act is not None
-            and latest_act.start_source != "legacy"
-            and not latest_act.start_source.startswith("hook")
-        ):
+        if latest_act is not None and latest_act.started_at == head_at:
+            return head_at, _activation_domain(latest_act, head_at)
+        if latest_act is not None and latest_act.start_source != "legacy" and not latest_act.start_source.startswith("hook"):
             return head_at, "local"
-        if (
-            latest_act is not None
-            and latest_act.start_source.startswith("hook")
-            and latest_act.started_at == head_at
-            and latest_act.started_at != latest_act.start_recorded_at
-        ):
-            return head_at, "utc"
         return head_at, "ambiguous"
     if latest_act is not None and latest_act.started_at:
-        if latest_act.start_source.startswith("hook") and latest_act.started_at != latest_act.start_recorded_at:
-            return latest_act.started_at, "utc"
-        if latest_act.start_source != "legacy" and not latest_act.start_source.startswith("hook"):
-            return latest_act.started_at, "local"
-        return latest_act.started_at, "ambiguous"
+        return latest_act.started_at, _activation_domain(latest_act, latest_act.started_at)
     return (head_entry.started_at if head_entry is not None else None), "ambiguous"
 
 

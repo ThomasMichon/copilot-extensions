@@ -625,3 +625,48 @@ class TestStaleLaunchBindingsOnSwitch:
         assert updated.resolved_head_session == "resumed-b"
         transition = updated.replayed_head_transition
         assert transition is not None and transition.reason == "reclaim"
+
+    def test_hook_driven_rebind_preserves_utc_domain_on_negative_offset_host(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from datetime import timedelta, timezone
+        from agent_worktrees import tracking_session_registration_write as reg_write
+
+        path = _save_record(tmp_tracking_dir, "wt-rebind-tz", str(tmp_tracking_dir / "wt-rebind-tz"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        # Simulate a UTC-05 host: a hook-driven rebind of a yielded session records
+        # reason="rebind" with a naive UTC timestamp (10:00:00Z, not 10:00 local).
+        monkeypatch.setattr(reg_write, "_local_tz", lambda: timezone(timedelta(hours=-5)))
+        monkeypatch.setattr(tracking, "_now_iso", lambda: "2026-06-01T05:00:00")
+        for sid in ("yielded-a", "resumed-b"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        tracking_session_registry.register_session(
+            "wt-rebind-tz", "yielded-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T09:50:00", source="hook:startup",
+        )
+        tracking_lifecycle.open_handoff(load_record(path), "yielded-a", "stale-tok")
+        # Yielded session reclaims its own vacant head via hook:resume -> reason="rebind" at 10:00Z.
+        tracking_session_registry.register_session(
+            "wt-rebind-tz", "yielded-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:00:00", source="hook:resume",
+        )
+        rebound = load_record(path)
+        assert rebound.resolved_head_session == "yielded-a"
+        assert rebound.replayed_head_transition is not None
+        assert rebound.replayed_head_transition.reason == "rebind"
+
+        # Genuine shared-process switch at 10:01Z must not be blocked by misreading 10:00Z as 15:00Z.
+        tracking_session_registry.register_session(
+            "wt-rebind-tz", "resumed-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:01:00", source="hook:resume",
+        )
+        updated = load_record(path)
+        assert updated.resolved_head_session == "resumed-b"
+        transition = updated.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"
