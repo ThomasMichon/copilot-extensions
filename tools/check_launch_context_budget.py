@@ -249,9 +249,13 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, int]:
 
 def audit_repo(repo: Path = REPO) -> dict[str, Any]:
     plugins_dir = repo / "plugins"
-    defaults = _marketplace_defaults(repo)
-    rows: list[dict[str, Any]] = []
     audit_errors: list[str] = []
+    try:
+        defaults = _marketplace_defaults(repo)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        defaults = {}
+        audit_errors.append(f".github/plugin/marketplace.json: launch-context-budget audit failed: {exc}")
+    rows: list[dict[str, Any]] = []
     for manifest in sorted(plugins_dir.glob("*/plugin.json")):
         try:
             rows.append(audit_plugin(manifest.parent, defaults))
@@ -549,6 +553,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     if args.init_baseline or args.refresh_baseline:
+        if audit.get("audit_errors"):
+            for err in audit["audit_errors"]:
+                print(f"ERROR {err}", file=sys.stderr)
+            print("ERROR refusing to write baseline while plugin audit errors exist.", file=sys.stderr)
+            return 1
         refreshed = build_refreshed_config(audit, existing, initialize=args.init_baseline)
         baseline_path.write_text(json.dumps(refreshed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Updated {baseline_path}")
