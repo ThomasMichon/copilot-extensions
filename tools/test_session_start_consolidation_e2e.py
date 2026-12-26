@@ -630,7 +630,9 @@ class TestPhase3StaticCatalogSingleHookE2E(unittest.TestCase):
             )
             pointer = (pdir / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
             self.assertIn("alwaysApply: true", pointer)
-            self.assertIn(f".local/bin/{plugin}", pointer)
+            self.assertIn("PATH", pointer)
+            self.assertIn(plugin, pointer)
+            self.assertNotIn("session-guidance.instructions.md", pointer)
 
     def test_single_hook_consolidator_materializes_launchers_and_catalogs_e2e(self) -> None:
         consolidator_script = (

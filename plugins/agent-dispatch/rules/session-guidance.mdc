@@ -4,4 +4,3 @@ alwaysApply: true
 ---
 
 Prefer `agent-dispatch` on PATH for durable tasks, not live conversations. `list`, `show <id>` and `card show` reveal work and custody. Claim before acting on queued work; `focus` advertises your goal.
-Read `instructions/agent-dispatch/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

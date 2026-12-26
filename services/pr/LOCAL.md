@@ -136,6 +136,11 @@ outcome, oldest observed age, known local backlog, a normalized limiting reason
 and next eligible UTC time when supplied by the existing admission owner.
 Unknown values are `null`; older native peers can report an unclassified
 reason and no retry time. An ambiguous native failure is not provider throttle.
+An unsettled native admission gives `unsettled_native_admission` without a
+promised retry time. An admitted stale-pending recovery can report
+`native_recovery_cooldown` and the earliest eligible time from durable state.
+Neither is a credential-budget deferral or a promise that the provider will
+be reached at that time. The next ordinary observation still owns the retry.
 
 Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
 --target example-github` (optionally `--number`) for

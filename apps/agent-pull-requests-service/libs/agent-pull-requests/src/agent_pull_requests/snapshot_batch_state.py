@@ -8,13 +8,14 @@ import json
 import math
 import re
 import uuid
-from urllib.parse import urlsplit
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from time import monotonic
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
-from .repository_contract import RepositoryIdentity
 from .native_command import NativeCommandNotStarted
+from .repository_contract import RepositoryIdentity
 
 if TYPE_CHECKING:
     from .watch_replay_store import ReplayStore
@@ -26,6 +27,32 @@ MAX_SCOPES = 64
 SCOPE_FIELDS = {"key", "pending", "primary_until", "secondary_until", "observed_at"}
 Document = dict[str, Any]
 _T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class BatchDeferral:
+    """The durable admission owner refused before launching a native query."""
+
+    reason: Literal[
+        "native-admission-pending",
+        "native-admission-recovery-cooldown",
+        "provider_retry_after_cooldown",
+    ]
+    retry_at: float | None = None
+
+
+def recovery_owns_cooldown(row: Document, history: Iterable[Document]) -> bool:
+    """Distinguish a recovery-owned hold from inherited or later provider limits."""
+    if row["pending"] is not None:
+        return False
+    return any(
+        receipt["key"] == row["key"]
+        and receipt["recorded_at"] == row["observed_at"]
+        and row["secondary_until"] > max(
+            row["primary_until"], receipt["primary_until"], receipt["secondary_until"],
+        )
+        for receipt in history
+    )
 
 
 def scope(identity: RepositoryIdentity) -> str:
@@ -190,6 +217,15 @@ class BatchAdmission:
         self, key: str, *, expires_at: int, checkpoint: Callable[[], None] | None = None,
         native_deadline: float | None = None,
     ) -> str | None:
+        result = self.begin_outcome(
+            key, expires_at=expires_at, checkpoint=checkpoint, native_deadline=native_deadline,
+        )
+        return result if isinstance(result, str) else None
+
+    def begin_outcome(
+        self, key: str, *, expires_at: int, checkpoint: Callable[[], None] | None = None,
+        native_deadline: float | None = None,
+    ) -> str | BatchDeferral:
         reserved: str | None = None
         recovered_at: float | None = None
         cooldown = self.store.stale_pending_cooldown_seconds
@@ -202,7 +238,7 @@ class BatchAdmission:
             if recovered_at is not None and not recovered_at <= self.store.clock():
                 raise ValueError("snapshot batch clock moved backwards")
 
-        def reserve(document: Document) -> str | None:
+        def reserve(document: Document) -> str | BatchDeferral:
             nonlocal reserved, recovered_at
             admitted()
             rows = document[STATE_FIELD]["scopes"]
@@ -219,15 +255,22 @@ class BatchAdmission:
             if row["pending"] is not None:
                 if cooldown is not None:
                     from .snapshot_batch_recovery import (
-                        apply_stale_pending_recovery, stale_pending_eligible,
+                        apply_stale_pending_recovery,
+                        stale_pending_eligible,
                     )
                     stale = stale_pending_eligible(document, key, now, cooldown_seconds=cooldown)
                     if stale is not None:
                         recovered_at = now
                         apply_stale_pending_recovery(document, key, stale, now)
-                return None
-            if now < max(row["observed_at"], row["primary_until"], row["secondary_until"]):
-                return None
+                if row["pending"] is not None:
+                    return BatchDeferral("native-admission-pending")
+            backoff_until = max(row["primary_until"], row["secondary_until"])
+            if now < backoff_until:
+                if recovery_owns_cooldown(row, document[STATE_FIELD].get("recoveries", ())):
+                    return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
+                return BatchDeferral("provider_retry_after_cooldown", backoff_until)
+            if recovered_at is not None or now < row["observed_at"]:
+                return BatchDeferral("native-admission-pending")
             reserved = uuid.uuid4().hex
             row["pending"] = reserved
             row["observed_at"] = now
