@@ -548,3 +548,80 @@ class TestStaleLaunchBindingsOnSwitch:
         # B is associated with the worktree, while A keeps head because Q still runs A.
         assert record.session_entry("resumed-session") is not None
         assert record.resolved_head_session == "target-session"
+
+    def test_legacy_record_live_head_same_process_resume_ignores_synthetic_import_time(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_worktrees.tracking import SessionEntry
+
+        path = _save_record(tmp_tracking_dir, "wt-legacy-live", str(tmp_tracking_dir / "wt-legacy-live"))
+        record = load_record(path)
+        record.sessions = [SessionEntry(session_id="old-live", started_at="2026-06-01T09:00:00", pane_id="%0")]
+        record.head_session = "old-live"
+        record.head_transitions = []
+        record.lifecycle_revision = 0
+        save_record(record, path)
+
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(tracking, "_now_iso", lambda: "2026-12-26T18:00:00")
+        for sid in ("old-live", "resumed-live"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        # Hook timestamp is newer than old-live's 09:00 start, but earlier than
+        # the synthetic legacy-import timestamp 2026-12-26T18:00:00.
+        tracking_session_registry.register_session(
+            "wt-legacy-live", "resumed-live", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:00:00", source="hook:resume",
+        )
+
+        updated = load_record(path)
+        assert updated.resolved_head_session == "resumed-live"
+        transition = updated.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"
+
+    def test_non_utc_host_bind_to_same_process_hook_resume_normalizes_timestamps(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from datetime import timedelta, timezone
+        from agent_worktrees import tracking_session_registration_write as reg_write
+
+        path = _save_record(tmp_tracking_dir, "wt-tz", str(tmp_tracking_dir / "wt-tz"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        # Simulate a UTC+02 host where tracking._now_iso() stamps naive local time 12:00:00
+        # (= 10:00:00Z), and hook payloads stamp naive UTC.
+        monkeypatch.setattr(reg_write, "_local_tz", lambda: timezone(timedelta(hours=2)))
+        monkeypatch.setattr(tracking, "_now_iso", lambda: "2026-06-01T12:00:00")
+        for sid in ("bound-head", "resumed-b"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        tracking_session_registry.register_session(
+            "wt-tz", "bound-head", pane_id="%0", pid=1001, source="bind",
+        )
+        assert load_record(path).resolved_head_session == "bound-head"
+
+        # Delayed older hook event from 11:58 local (09:58 UTC) must be rejected.
+        tracking_session_registry.register_session(
+            "wt-tz", "resumed-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T09:58:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "bound-head"
+
+        # Genuine same-process resume at 12:01 local (10:01 UTC) must reclaim head.
+        tracking_session_registry.register_session(
+            "wt-tz", "resumed-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:01:00", source="hook:resume",
+        )
+        updated = load_record(path)
+        assert updated.resolved_head_session == "resumed-b"
+        transition = updated.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"

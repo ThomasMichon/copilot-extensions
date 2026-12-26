@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -136,27 +136,82 @@ def _collect_replacement_evidence(
     return _ReplacementEvidence(head, head_revision, False, head_probe, switcher_pid)
 
 
+def _local_tz() -> tzinfo:
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _to_utc(raw: str, *, naive_domain: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    if naive_domain == "utc":
+        return parsed.replace(tzinfo=timezone.utc)
+    local_utc = parsed.replace(tzinfo=_local_tz()).astimezone(timezone.utc)
+    if naive_domain == "local":
+        return local_utc
+    return min(parsed.replace(tzinfo=timezone.utc), local_utc)
+
+
+def _head_timestamp_and_domain(
+    record: tracking.WorktreeRecord, current_head: str,
+) -> tuple[str | None, str]:
+    transition = record.replayed_head_transition
+    head_entry = record.session_entry(current_head)
+    latest_act = (
+        max(head_entry.activations, key=lambda item: item.ordinal, default=None)
+        if head_entry is not None else None
+    )
+    if (
+        transition is not None
+        and transition.session_id == current_head
+        and transition.reason != "legacy-import"
+    ):
+        head_at = transition.at
+        if transition.reason == "rebind" or (
+            latest_act is not None
+            and latest_act.start_source != "legacy"
+            and not latest_act.start_source.startswith("hook")
+        ):
+            return head_at, "local"
+        if (
+            latest_act is not None
+            and latest_act.start_source.startswith("hook")
+            and latest_act.started_at == head_at
+            and latest_act.started_at != latest_act.start_recorded_at
+        ):
+            return head_at, "utc"
+        return head_at, "ambiguous"
+    if latest_act is not None and latest_act.started_at:
+        if latest_act.start_source.startswith("hook") and latest_act.started_at != latest_act.start_recorded_at:
+            return latest_act.started_at, "utc"
+        if latest_act.start_source != "legacy" and not latest_act.start_source.startswith("hook"):
+            return latest_act.started_at, "local"
+        return latest_act.started_at, "ambiguous"
+    return (head_entry.started_at if head_entry is not None else None), "ambiguous"
+
+
 def _event_not_older_than_head(
-    record: tracking.WorktreeRecord, current_head: str, event_at: str | None,
+    record: tracking.WorktreeRecord,
+    current_head: str,
+    event_at: str | None,
+    *,
+    started_at_explicit: bool,
+    source: str,
 ) -> bool:
     if not event_at:
         return True
-    transition = record.replayed_head_transition
-    head_at = transition.at if transition is not None and transition.session_id == current_head else None
-    if not head_at:
-        head_entry = record.session_entry(current_head)
-        head_at = head_entry.started_at if head_entry is not None else None
+    head_at, head_domain = _head_timestamp_and_domain(record, current_head)
     if not head_at:
         return True
-    try:
-        incoming_dt = datetime.fromisoformat(event_at)
-        head_dt = datetime.fromisoformat(head_at)
-        if (incoming_dt.tzinfo is None) != (head_dt.tzinfo is None):
-            incoming_dt = incoming_dt.replace(tzinfo=None)
-            head_dt = head_dt.replace(tzinfo=None)
-        return incoming_dt >= head_dt
-    except (TypeError, ValueError):
+    incoming_domain = "utc" if started_at_explicit and source.startswith("hook") else "local"
+    incoming_utc = _to_utc(event_at, naive_domain=incoming_domain)
+    head_utc = _to_utc(head_at, naive_domain=head_domain)
+    if incoming_utc is None or head_utc is None:
         return True
+    return incoming_utc >= head_utc
 
 
 def _head_is_replaced(
@@ -166,6 +221,7 @@ def _head_is_replaced(
     source: str = "hook",
     activation_added: bool = True,
     event_at: str | None = None,
+    started_at_explicit: bool = False,
 ) -> bool:
     if (
         not current_head or current_head == session_id
@@ -183,7 +239,13 @@ def _head_is_replaced(
         and head_probe.liveness(exclude_pids=(switcher,)) == "dead"
         and (
             source == "bind"
-            or (activation_added and _event_not_older_than_head(record, current_head, event_at))
+            or (
+                activation_added
+                and _event_not_older_than_head(
+                    record, current_head, event_at,
+                    started_at_explicit=started_at_explicit, source=source,
+                )
+            )
         )
     ):
         return True
@@ -541,6 +603,7 @@ def _commit_session_register_locked(
                 and _head_is_replaced(
                     record, current_head, session_id, pane_id=pane_id, evidence=evidence,
                     source=source, activation_added=activation_added, event_at=event_at,
+                    started_at_explicit=started_at is not None,
                 )
             )
             if (
@@ -583,6 +646,7 @@ def _commit_session_register_locked(
         replaced_head = _head_is_replaced(
             record, current_head, session_id, pane_id=pane_id, evidence=evidence,
             source=source, activation_added=True, event_at=event_at,
+            started_at_explicit=started_at is not None,
         )
         had_active_head = current_head is not None and not replaced_head
         new_entry = tracking.SessionEntry(
