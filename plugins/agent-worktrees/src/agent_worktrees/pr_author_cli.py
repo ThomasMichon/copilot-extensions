@@ -129,6 +129,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "qualified-create": all_providers,
             "metadata-update": all_providers,
             "source-push": all_providers, "remote-evidence": False,
+            "source-push-diagnostics": all_providers,
             "source-push-observe-credentials": pr.enabled and pr.provider == "azure-devops",
             "worker-policy-config": thread_supported,
             "worker-policy-export": True,

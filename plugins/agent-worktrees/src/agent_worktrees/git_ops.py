@@ -830,6 +830,10 @@ class PushResult:
 
     ``__bool__`` returns ``ok`` so every existing ``if git_ops.push(...)`` /
     ``pushed = git_ops.push(...)`` call keeps working unchanged.
+    ``returncode`` is the last completed Git push's exit status, or ``None``
+    when no exit status was observed (for example admission refusal or timeout).
+    ``timeout_streams`` preserves partial streams separately without changing
+    the combined timeout message consumed by existing publishers.
     """
 
     ok: bool
@@ -839,6 +843,8 @@ class PushResult:
     published_head_sha: str = ""
     head_repo: str = ""
     head_identity: str = ""
+    returncode: int | None = None
+    timeout_streams: tuple[str, str] | None = None
 
     def __bool__(self) -> bool:
         return self.ok

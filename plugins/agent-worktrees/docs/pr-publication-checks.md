@@ -54,6 +54,46 @@ including binary changes, without confusing unrelated base changes with branch
 scope. JSON includes a `PROGRESS scope=...` line for milestone consumers.
 An allow-list checks paths, not whether a change is a good idea.
 
+## Source-push failure diagnostics
+
+The selected runtime's schema-1 `pr-author-capabilities` response advertises
+`operations.source-push-diagnostics: true` when source-push failures retain
+both streams. This is diagnostic support, not permission to push or retry.
+Older runtimes without the declaration retain their existing publication
+behavior; do not run a push just to discover diagnostic support.
+
+A failed `pr-push --workspace ...` transport returns an additive `diagnostics`
+object with `schema: agent-worktrees.source-push-diagnostics`, `version: 1`,
+`stage: push`, `returncode`, `timed_out`, independent `stdout` / `stderr` strings and
+`stdout_truncated` / `stderr_truncated` booleans. The stage names the owning
+push operation, not a proven failing hook or validation task. `returncode`
+is Git's actual exit status when available, otherwise `null` (for example
+when transport admission failed or the process timed out).
+Timeouts preserve separately captured partial streams and prepend a timeout
+notice to `error`, not to either captured stream. They do not retry the transport.
+
+Streams are independently redacted before truncation to at most 4,096
+characters each; oversized streams keep their beginning and end. URLs,
+recognized credential assignments/headers, private-key blocks and known
+GitHub-token, JWT and cloud-access-key shapes are masked. Length alone does
+not classify paths, Git refs, commit SHAs or identifiers as secrets.
+Detection removes ANSI/C1 terminal sequences and
+recognizes Git's `remote: ` wrapper on folded headers. An unfinished or
+structured secret value, including an unclosed quoted value or shell-traced
+assignment or a YAML block scalar, conservatively masks the rest of that stream.
+These are diagnostic excerpts, not raw-log exports
+or a guarantee that arbitrary application output is safe to publish.
+Review excerpts before sharing them outside their authorized audience.
+The existing `error` string includes both sanitized excerpts for older readers.
+Readers may ignore the additive object; diagnostic-aware readers must tolerate
+its absence after rollback or when a failure occurred outside the push stage.
+
+No retry, hook, lease, readback or publication-outcome semantics change:
+an unsuccessful transport still reports `publication_state: unknown`.
+Neither an advisory nor a captured error proves which stage failed, whether
+the server changed, or that repeating the mutation is safe. Reconcile the
+same source and invocation before any separately authorized retry.
+
 ## Delivering policy to a worker
 
 `--workspace` selects the Git checkout, not the configuration source. Installing

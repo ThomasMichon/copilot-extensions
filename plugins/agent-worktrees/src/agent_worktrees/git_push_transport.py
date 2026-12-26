@@ -24,6 +24,10 @@ _destination: ContextVar[
 REMOTE_TRANSPORT_SETTINGS = ("receivepack", "uploadpack", "proxy", "proxyauthmethod", "vcs", "mirror", "pushoption")
 
 
+def _partial_output(raw: str | bytes | None) -> str:
+    return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or ""
+
+
 def _auth_attempts(auth: list[str]) -> list[list[str]]:
     if auth and isinstance(auth, GitAuthArgs) and auth.allow_ambient_retry:
         return [auth, []]
@@ -152,6 +156,7 @@ def push(
         return git_ops.PushResult(ok=False, stderr=exc.stderr)
     attempts = _auth_attempts(auth_args)
     last_stderr = last_stdout = ""
+    returncode = None
     for prefix in attempts:
         try:
             aliases = [(url, f"{transport_remote}-url-{index}") for index, url in enumerate(destinations)]
@@ -171,7 +176,10 @@ def push(
                     isolated_repository=True,
                 )
         except subprocess.TimeoutExpired as exc:
-            return git_ops.PushResult(ok=False, stderr=push_timeout.message(exc, timeout))
+            return git_ops.PushResult(
+                ok=False, stderr=push_timeout.message(exc, timeout),
+                timeout_streams=(_partial_output(exc.stdout), _partial_output(exc.stderr)),
+            )
         if result.returncode == 0:
             warning = ""
             if pinned and pinned[0] == remote:
@@ -186,9 +194,10 @@ def push(
                     warning = (f"Push succeeded, but local remote-tracking refresh failed: "
                                f"{type(exc).__name__}: {detail.strip() or 'no further diagnostic details'}.")
                     logging.getLogger("agent-worktrees").warning(warning)
-            return git_ops.PushResult(ok=True, stderr=warning)
+            return git_ops.PushResult(ok=True, stderr=warning, returncode=0)
         last_stderr, last_stdout = result.stderr or last_stderr, result.stdout or last_stdout
-    return git_ops.PushResult(ok=False, stderr=last_stderr, stdout=last_stdout)
+        returncode = result.returncode
+    return git_ops.PushResult(ok=False, stderr=last_stderr, stdout=last_stdout, returncode=returncode)
 
 
 def observed_ref(remote: str, destinations: tuple[str, ...], target: str,

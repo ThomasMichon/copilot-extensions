@@ -21,6 +21,7 @@ from .providers.pr_source import same_repository
 from .providers.base import ProviderError
 from .providers.azure_devops import AzureDevOpsProvider
 from .providers.observation_credentials import CredentialSource
+from .pr_push_diagnostics import source_push_failure
 
 
 class SourcePublicationError(pr_publication_checks.CheckError):
@@ -247,7 +248,7 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                     timeout=timeout, repo=repo, validate_source=validate_transport_source,
                 )
             if not pushed:
-                return {**result, "error": pushed.stderr or pushed.stdout or "Source push failed"}
+                return {**result, **source_push_failure(pushed)}
             result.update(publication_state="pushed", warning=pushed.stderr)
             actual = observed_ref(remote, evidence["push_urls"], f"refs/heads/{branch}", root)
             if actual != expected_head:
