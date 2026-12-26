@@ -3,4 +3,4 @@ description: 'Load context-handoff skill for session rollovers or handoffs'
 alwaysApply: true
 ---
 
-[owner: context-handoff] For session rollovers, context resets, or `/consume-handoff` pickups, load the `context-handoff` skill (prefer native `session_artifacts` + `new_context` for same-owner rollovers; only `mode: auto` arms live cutover).
+[owner: context-handoff] For session rollovers, context resets, or `/consume-handoff` pickups, load the `context-handoff` skill (prefer native `session_artifacts` + `new_context` for same-owner rollovers; only `mode: auto` arms live cutover; CLI fallback: `node <plugin-root>/extensions/context-handoff/handoff-cli.mjs help`).

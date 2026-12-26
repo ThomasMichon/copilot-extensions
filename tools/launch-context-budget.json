@@ -2,14 +2,14 @@
   "baselines": {
     "all_plugins": {
       "agents_chars": 2325,
-      "rules_bytes": 25537,
+      "rules_bytes": 25815,
       "skills_formatted_chars": 70819,
-      "total_bytes": 98691
+      "total_bytes": 98969
     },
     "default_enabled": {
-      "rules_bytes": 21089,
+      "rules_bytes": 21367,
       "skills_formatted_chars": 66810,
-      "total_bytes": 88992
+      "total_bytes": 89270
     },
     "plugins": {
       "agent-bridge": {

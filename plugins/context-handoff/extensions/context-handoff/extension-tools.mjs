@@ -498,6 +498,7 @@ export function createExtensionTools(ctx) {
       name: "trigger_handoff",
       description:
         "Signal handoff pickup without process management (only `mode: auto` arms live cutover; It NEVER checks panes or PIDs). " +
+        "Call only after user consent or autopilot/prior authorization (except required context-pressure handoffs with remaining work, which trigger directly). " +
         "First quiesce owned background work (always stop owned `manage_schedule` entries; this exception never applies to schedules -- unless neither is safe under urgent pressure for agents/shells, note what remains) and sync the worktree per the `context-handoff` skill. " +
         "Relay the returned final short handoff prompt/seed to the user VERBATIM.",
       skipPermission: true,

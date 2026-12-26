@@ -5,7 +5,7 @@
     {
       "id": "tools-unavailable-fallback",
       "summary": "A session is told to invoke context-handoff's tools (generate/save/trigger/consume_handoff) but they aren't present this session.",
-      "pointer": "`handoff-fallback` rule's CLI fallback + find-it-yourself sections",
+      "pointer": "`awareness` rule's CLI fallback pointer + `context-handoff` skill",
       "markers": ["CLI fallback", "If the extension tools failed to load"]
     }
   ]
