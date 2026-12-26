@@ -1,9 +1,0 @@
-{
-  "comment": "Supplementary planning reads each registration independently: an unreadable entry or project keeps its parsed namespace claims and readable siblings are still evaluated.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

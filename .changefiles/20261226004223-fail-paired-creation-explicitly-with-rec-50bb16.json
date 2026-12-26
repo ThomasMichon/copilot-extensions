@@ -1,9 +1,0 @@
-{
-  "comment": "Fail paired creation explicitly with recoverable allocation on carve error and ensure repo-scoped Windows longpaths across paired carve and recovery",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
