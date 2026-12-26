@@ -47,6 +47,7 @@ import logging
 import ntpath
 import os
 import posixpath
+import re
 import shlex
 import signal
 import subprocess
@@ -113,6 +114,10 @@ class _Census(list[CoordProc]):
     ) -> None:
         super().__init__(procs)
         self.unclassified = frozenset(unclassified)
+
+
+class _CensusUnavailable(RuntimeError):
+    """The native inventory did not establish any process identities."""
 
 
 def _unclassified(procs: list[CoordProc]) -> frozenset[int]:
@@ -421,6 +426,8 @@ def _iter_proc(proc_root: Path = Path("/proc")) -> _Census | None:
         names = [name for name in os.listdir(proc_root) if name.isdigit()]
     except OSError:
         return None
+    if not names:
+        return None
     procs: list[CoordProc] = []
     unclassified: list[int] = []
     for name in names:
@@ -440,6 +447,17 @@ def _iter_proc(proc_root: Path = Path("/proc")) -> _Census | None:
     return _Census(procs, unclassified)
 
 
+def _checked_listing(out: subprocess.CompletedProcess[str], *, windows: bool) -> str:
+    # Even a system with no coordinators must list the enumerator itself.
+    # Never include the captured command lines or diagnostics in an error.
+    if out.returncode != 0:
+        raise _CensusUnavailable(f"process census failed with exit code {out.returncode}")
+    row = r"(?m)^[ \t]*[0-9]+\t" if windows else r"(?m)^[ \t]*[0-9]+[ \t]+\S"
+    if not out.stdout or not re.search(row, out.stdout):
+        raise _CensusUnavailable("process census returned no usable rows")
+    return out.stdout
+
+
 def _iter_posix() -> list[CoordProc]:
     procs = _iter_proc()
     if procs is not None:
@@ -448,14 +466,13 @@ def _iter_posix() -> list[CoordProc]:
     out = subprocess.run(  # noqa: S603 -- fixed argv, no shell; ps via PATH by design
         argv, capture_output=True, text=True, timeout=_ENUM_TIMEOUT_S, check=False,
     )
-    return _Census(*_scan_ps(out.stdout or ""))
+    return _Census(*_scan_ps(_checked_listing(out, windows=False)))
 
 
 def _iter_windows() -> list[CoordProc]:
-    # Enumerate via CIM (the same source the installers use). Best-effort: any
-    # failure yields an empty list, so the reaper simply no-ops on Windows.
+    # A non-terminating CIM error must not leave a successful empty pipeline.
     ps_script = (
-        "Get-CimInstance Win32_Process | "
+        "Get-CimInstance Win32_Process -ErrorAction Stop | "
         "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
     )
     argv = [powershell_host(), "-NoProfile", "-NonInteractive", "-Command", ps_script]
@@ -463,7 +480,7 @@ def _iter_windows() -> list[CoordProc]:
         argv, capture_output=True, text=True, timeout=_ENUM_TIMEOUT_S, check=False,
         **no_window_kwargs(),
     )
-    return _Census(*_scan_win(out.stdout or ""))
+    return _Census(*_scan_win(_checked_listing(out, windows=True)))
 
 
 def iter_coordinator_processes() -> list[CoordProc]:
@@ -481,7 +498,7 @@ def _iter_coordinator_processes_strict() -> list[CoordProc]:
     needs this distinction: if it were handed the fail-soft version, a
     transient ``ps``/CIM failure would look identical to "enumerated fine,
     pid not found" -- and get misread as *confirmed* pid reuse rather than an
-    indeterminate probe, silently sparing a genuine straggler from escalation.
+    indeterminate probe, falsely reporting a successful retirement.
     """
     return _iter_windows() if os.name == "nt" else _iter_posix()
 
@@ -514,13 +531,10 @@ def _confirmed_gone_or_reused(
     """True only when enumeration *succeeded* and confirms ``pid`` is no
     longer our coordinator (already gone, or the OS recycled the number to
     an unrelated process). ``False`` -- meaning "do not skip escalation" --
-    covers "it's still our coordinator" and a failed enumeration (e.g. a
-    transient ``ps``/CIM error). A failed probe must never be read as proof of
-    a safe-to-skip pid reuse, or a flaky enumeration call would silently spare
-    a genuine straggler and recreate the very false-"reaped" result this module
-    exists to prevent.
+    covers "it's still our coordinator" and unexpected enumerator exceptions.
+    A failed probe must never be read as proof of pid reuse.
 
-    ``None`` means the census saw ``pid`` but could not classify it (an
+    ``None`` means the native listing was unusable or the census could not classify ``pid`` (an
     unreadable command line, a refused ``ps`` listing): its identity is
     unknown. The number may have been recycled to an unrelated process (for
     example a leased launch that a ``ps`` listing cannot parse), so the caller
@@ -535,6 +549,9 @@ def _confirmed_gone_or_reused(
     """
     try:
         procs = list_procs()
+    except (_CensusUnavailable, OSError, subprocess.SubprocessError, UnicodeError):
+        log.debug("coordinator process census unavailable")
+        return None
     except Exception:  # best-effort; indeterminate, not a confirmed mismatch
         log.debug("coordinator enumeration failed", exc_info=True)
         return False
