@@ -57,7 +57,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import config_authority, obligations, retained_record_writer, tracking, tracking_write
+from . import config_authority, obligations, retained_record_writer, session_liveness, tracking, tracking_write
 from . import tracking_claims as claims, tracking_lifecycle as lifecycle
 from .execution_spaces import ExecutionSpaceError
 from .tracking_session_activations import activation_token
@@ -320,6 +320,7 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                 if activation_added and linked_handoff is None:
                     lifecycle._next_lifecycle_revision(record, session_id)
                 tracking.save_record(record, yaml_path)
+                session_liveness.clear_session_non_interactive_prompt(session_id)
                 if linked_handoff is not None:
                     assert linked_handoff.successor is not None
                     lifecycle.record_pr_claims_reassigned(
@@ -389,6 +390,7 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
             elif activation_added:
                 lifecycle._next_lifecycle_revision(record, session_id)
             tracking.save_record(record, yaml_path)
+            session_liveness.clear_session_non_interactive_prompt(session_id)
             return {"ok": True, "linked_handoff": None}
 
         current_head = record.resolved_head_session
@@ -440,6 +442,7 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                 at=event_at,
             )
         tracking.save_record(record, yaml_path)
+        session_liveness.clear_session_non_interactive_prompt(session_id)
         if linked_handoff is not None:
             assert linked_handoff.successor is not None
             lifecycle.record_pr_claims_reassigned(
