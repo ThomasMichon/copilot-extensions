@@ -72,6 +72,73 @@ def test_an_unrelated_unavailable_source_does_not_block_complete_installables(fx
     assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
 
 
+# The per-row fields documented for `plan --json` and `install --json` (README, "Supplementary
+# installables"); `generation` accompanies `reused`/`recover`, `error` a roster-reported error.
+ROW_FIELDS = {
+    "id", "name", "state", "action", "source", "project", "commands", "dependencies", "steps", "reasons",
+    "unresolved_sources",
+}
+
+
+def test_plan_json_emits_every_documented_row_field(fx: Fixture, capsys: pytest.CaptureFixture[str]) -> None:
+    tool(fx.source, "plugins/gamma", "gamma", deps=LATE)
+    # delta's registration is malformed (unsupported version), so its row carries the roster error.
+    names = ["alpha", "beta", "gamma", "delta"]
+    write(fx.source / ".github/plugin/marketplace.json", {
+        "name": "adopter-local", "plugins": [{"name": n, "source": f"./plugins/{n}"} for n in names],
+    })
+    write(fx.source / "plugins/delta/plugin.json", {"name": "delta"})
+    write(fx.source / "plugins/delta/scripts/service.yaml", TOOL.format(
+        name="delta", project="delta", commands="delta", dependencies="",
+    ).replace("version: 1", "version: 9"))
+    commit(fx.source)
+    settings_path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["enabledPlugins"]["delta@adopter-local"] = True
+    write(settings_path, settings)
+    fx.put_installed("alpha", fx.declaration("alpha"))
+    assert supplementary.main(["plan", "--harness", str(fx.harness), "--json"], context=fx.ctx) == supplementary.EXIT_BLOCKED
+    report = json.loads(capsys.readouterr().out)
+    assert report["complete"] is False and report["unresolved"] == ["delta@adopter-local", "late@late-local"]
+    rows = {row["id"]: row for row in report["installables"]}
+    for row in rows.values():
+        assert ROW_FIELDS <= set(row), sorted(ROW_FIELDS - set(row))
+    source = {"repository": "owner/adopter", "ref": "refs/remotes/origin/main", "commit": fx.commit}
+    gamma = rows[GAMMA]
+    assert gamma["unresolved_sources"] == ["late@late-local"]
+    assert {k: gamma[k] for k in ("name", "state", "action", "project", "commands", "dependencies", "steps")} == {
+        "name": "gamma", "state": "missing-dependency", "action": "blocked", "project": "gamma",
+        "commands": ["gamma"], "dependencies": [LATE], "steps": [],
+    }
+    assert "dependency closure touches unresolved source late@late-local" in gamma["reasons"]
+    delta = rows["delta@adopter-local"]  # a malformed registration keeps its selection id
+    assert (delta["state"], delta["action"], delta["name"], delta["commands"]) == ("malformed", "blocked", "delta", ["delta"])
+    assert "version" in delta["error"] and delta["error"] in " ".join(delta["reasons"])
+    assert source.items() <= gamma["source"].items()
+    assert gamma["source"]["registration"] == "plugins/gamma/scripts/service.yaml"
+    beta = rows[BETA]
+    assert (beta["action"], beta["dependencies"], beta["unresolved_sources"], beta["reasons"]) == ("install", [ALPHA], [], [])
+    assert beta["steps"] and "generation" not in beta and "error" not in beta
+    # The CLI qualifies alpha with real readiness; the same serialized report with the installed
+    # generation qualified carries `generation` on the recoverable row.
+    assert rows[ALPHA]["action"] == "install" and "generation" not in rows[ALPHA]
+    warm = json.loads(json.dumps(supplementary.build_plan(fx.ctx, fx.harness, qualify=ready).report()))
+    (alpha,) = [row for row in warm["installables"] if row["id"] == ALPHA]
+    assert ROW_FIELDS <= set(alpha)
+    assert (alpha["action"], alpha["generation"], alpha["steps"]) == ("recover", "1.0", ["recover-receipt"])
+
+
+def test_converge_rows_name_their_unresolved_sources(fx: Fixture) -> None:
+    from worktree_manager import supplementary_update as update
+
+    tool(fx.source, "plugins/gamma", "gamma", deps=LATE)
+    commit(fx.source)
+    report = update.converge(fx.ctx, fx.harness, dry_run=True, install=lambda *a, **k: (0, {}), retire=lambda *a, **k: (0, {}))
+    rows = {row["id"]: row for row in cast("list[dict[str, object]]", report["installables"])}
+    assert rows[GAMMA]["unresolved_sources"] == ["late@late-local"] and rows[GAMMA]["result"] == "blocked"
+    assert "unresolved_sources" not in rows[ALPHA]
+
+
 def test_which_names_why_a_registered_command_cannot_be_installed(fx: Fixture) -> None:
     tool(fx.source, "plugins/gamma", "gamma", deps=LATE)
     commit(fx.source)

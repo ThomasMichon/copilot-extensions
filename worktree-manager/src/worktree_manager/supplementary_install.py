@@ -105,14 +105,17 @@ class Item:
             "reused": ["reuse"], "recover": ["recover-receipt"],
             "install": list(_INSTALL_STEPS[:3] if stage else _INSTALL_STEPS),
         }.get(self.action, [])
+        # The documented per-row contract of plan/install --json; lists are always present.
         record: dict[str, object] = {
-            "id": self.id, "state": self.state, "action": self.action, "source": self.source,
-            "name": self.name, "commands": list(self.commands), "steps": steps,
+            "id": self.id, "name": self.name, "state": self.state, "action": self.action,
+            "source": self.source, "project": self.project, "commands": list(self.commands),
+            "dependencies": list(self.dependencies), "steps": steps, "reasons": list(self.reasons),
+            "unresolved_sources": list(self.unresolved),
         }
-        if self.reasons:
-            record["reasons"] = list(self.reasons)
         if self.generation is not None:
             record["generation"] = self.generation
+        if self.error:
+            record["error"] = self.error
         return record
 
 

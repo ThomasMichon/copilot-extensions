@@ -152,7 +152,11 @@ install. `worktree-manager supplementary plan --harness <worktree> [--repository
 reports, read-only, whether each required registration is `reused`, `recover`
 (installed generation matches but its receipt is missing or stale), `install`
 or `blocked` (with reasons, including the roster's malformed-registration
-error). Canonical first-party application names and commands are reserved
+error). Each `plan --json` and `install --json` row always carries `id`, `name`,
+`state`, `action`, `source`, `project`, `commands`, `dependencies`, `steps`,
+`reasons` and `unresolved_sources` (empty lists when none), plus `generation`
+for a `reused` or `recover` row and `error` when the roster reported one;
+`converge` rows add `unresolved_sources` when their closure touches one. Canonical first-party application names and commands are reserved
 even when not installed; project keys are scoped to their source repository.
 Planning also applies the canonical producer's project requirements (static
 version, `plugin.json` name and version agreement, setuptools build backend and

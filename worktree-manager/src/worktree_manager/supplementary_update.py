@@ -117,6 +117,8 @@ def converge(
     for key in si._topological(required, plan.items):
         item = plan.items[key]
         outcome: dict[str, object] = {"id": key, "action": item.action}
+        if item.unresolved:
+            outcome["unresolved_sources"] = list(item.unresolved)
         outcomes.append(outcome)
         if item.action == "reused":
             outcome["result"] = "current"
@@ -144,7 +146,10 @@ def converge(
                 outcome["reasons"] = [str(report["error"])]
     for key, item in plan.items.items():
         if item.state != "required" and item.action == "blocked":
-            outcomes.append({"id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons)})
+            outcomes.append({
+                "id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons),
+                **({"unresolved_sources": list(item.unresolved)} if item.unresolved else {}),
+            })
     try:
         retire_code, retired = retire(ctx, harness, repositories, dry_run=dry_run, derive=derive)
         retirement: object = retired.get("installables", [])

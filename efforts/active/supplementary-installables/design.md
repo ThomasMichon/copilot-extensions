@@ -167,6 +167,9 @@ explicit, already-synchronized inputs. It never consults installed inventory.
 8. Output (`worktree-manager.supplementary-roster` v1): per-installable
    `{id, name, state, source:{repository, ref, commit, marketplace, plugin,
    registration}, project, commands, dependencies}` plus per-source outcomes.
+   `plan`/`install --json` rows carry every one of these plus `action`,
+   `steps`, `reasons` and `unresolved_sources` (always present), `generation`
+   (reused/recover) and the roster `error` when present.
 
 Identity includes the canonical source, so a rebound marketplace alias is a
 different owner, not a silent takeover.
