@@ -1,0 +1,9 @@
+{
+  "comment": "Keep a managed worktree head in sync when a pane switches Copilot sessions without displacing a head still running elsewhere.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

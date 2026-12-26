@@ -327,7 +327,23 @@ def test_get_worktree_anchor_and_session_resolution_parity(
     assert fn_bound is not None and fn_bound() == 0
     assert capsys.readouterr().out.strip() == str(wt_path)
 
-    # 4. Unresolved session from neutral HOME cwd fails worktree-state-dir with exit 1
+    (local / "worktrees" / "wt-1234.yaml").write_text(yaml.safe_dump({
+        "worktree_id": "wt-1234", "branch": "worktree/wt-1234", "repo": "sample",
+        "sessions": [{"session_id": "sess-resumed", "started_at": "t"}],
+    }), encoding="utf-8")
+    cfg.set_active_project("other")
+    assert entry._activate_session_binding_lightweight("sess-unrelated") is None
+    assert cfg.active_project() == "other"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sessions, "session_cwd", lambda _sid: pytest.fail("binding should resolve"))
+        fn_switched = entry.select_identity_read(
+            ["get", "worktree-id", "--session-id", "sess-resumed"],
+        )
+        assert fn_switched is not None and fn_switched() == 0
+        assert capsys.readouterr().out.strip() == "wt-1234"
+        assert cfg.active_project() == "sample"
+
+    # Unresolved session from neutral HOME cwd fails worktree-state-dir with exit 1
     monkeypatch.delenv("AGENT_WORKTREES_BIND_SESSION_ID", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_BIND_WORKTREE_ID", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_BIND_PROJECT", raising=False)
