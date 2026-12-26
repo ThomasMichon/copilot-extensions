@@ -7,8 +7,8 @@ import os
 import sys
 from typing import Any, Callable, cast
 
-from . import activity, launch_native_observation, native_lifecycle_source, output, profile_assignment, related_briefing, sessions, tracking, worktree_identity, worktree_trust
-from . import config as cfg, hook_ipc, session_context as session_context_mod
+from . import activity, launch_native_observation, native_lifecycle_source, output, profile_assignment, sessions, tracking, worktree_identity, worktree_trust
+from . import config as cfg, hook_ipc, session_liveness, session_registration_context
 from . import retained_record_writer, session_tracking_cli, status_monitor_runtime, status_updater_cli, tracking_session_registration_write as _session_register_write
 from .session_title import capture_session_title as _capture_session_title
 
@@ -332,7 +332,7 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     cwd = getattr(args, "cwd", None)
     pid = getattr(args, "pid", None)
     event_at = None
-    source = "hook"
+    source = getattr(args, "source", None) or "hook"
     resident_environment = getattr(args, "resident_environment", False)
     pane_id = getattr(args, "pane", None)
     if not pane_id and not resident_environment:
@@ -348,14 +348,23 @@ def cmd_register_session(args: argparse.Namespace) -> int:
         cwd = cwd or payload.get("cwd")
         event_at = _hook_event_timestamp(payload)
         hook_source = payload.get("source")
-        if isinstance(hook_source, str) and hook_source.strip():
+        if source.startswith("hook") and isinstance(hook_source, str) and hook_source.strip():
             source = f"hook:{hook_source.strip()}"
 
     if not session_id and not resident_environment:
         session_id = os.environ.get("COPILOT_AGENT_SESSION_ID") or None
     if not session_id:
         return 0
-    if not retained_record_writer.active() and _status_monitor_enabled():
+    candidate_token = getattr(args, "handoff_candidate_token", None) or (
+        None if resident_environment else os.environ.get(_session_handoff_token())
+    ) or None
+    non_interactive_prompt = (
+        source.startswith("hook") and not getattr(args, "handoff_token", None) and not candidate_token
+        and session_liveness.session_is_non_interactive_prompt(
+            session_id, pid=pid, payload=payload, resident=resident_environment,
+        )
+    )
+    if not non_interactive_prompt and not retained_record_writer.active() and _status_monitor_enabled():
         _ensure_status_monitor()
 
     if not wt_id:
@@ -369,12 +378,19 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             wt_id = tracking.find_worktree_id_by_cwd(cwd)
         except Exception:
             wt_id = None
-        if not wt_id:
+        if not wt_id and not non_interactive_prompt:
             try:
                 wt_id = _core()._adopt_linked_worktree(cwd, identity_mode="tuple-v1")
             except (OSError, ValueError, RuntimeError) as exc:
                 output.err(f"Failed to adopt linked worktree: {exc}")
                 return 1
+
+    if non_interactive_prompt:
+        if getattr(args, "emit_context", False):
+            if wt_id and not cfg.active_project():
+                _activate_project_for_worktree_id(wt_id)
+            _emit_register_session_result(args, session_registration_context.prompt_context(args, wt_id, pane_id=pane_id))
+        return 0
 
     mux_binding = None
     if not wt_id or not pane_id:
@@ -411,9 +427,6 @@ def cmd_register_session(args: argparse.Namespace) -> int:
         pane_id = pane_id or recovered_mux.get("pane_id")
         pid = pid or recovered_mux.get("copilot_pid")
 
-    candidate_token = getattr(args, "handoff_candidate_token", None) or (
-        None if resident_environment else os.environ.get(_session_handoff_token())
-    ) or None
     candidate_associated = False
     candidate_predecessor = None
     linked_handoff = None
@@ -539,44 +552,10 @@ def cmd_register_session(args: argparse.Namespace) -> int:
         _spawn_status_updater(wt_id, upd_path)
 
     if getattr(args, "emit_context", False):
-        target_cwd = record.worktree_path if record is not None else cwd or "<unknown>"
-        message = ""
-        if record is not None:
-            try:
-                context_config = cfg.load_config(include_control_plane_related_pr=False)
-                registry_context = session_context_mod.render_registry_context(
-                    context_config,
-                    record,
-                    cwd=target_cwd,
-                    pane_id=pane_id,
-                    mux_session=(recovered_mux.get("session_name") if recovered_mux else None),
-                    plugin_related_anchors=getattr(args, "plugin_related_anchors", None),
-                )
-                message = f"[agent-worktrees] This Copilot session is bound.\n{registry_context}"
-                message = related_briefing.augment_session_message(
-                    message, context_config, record, cwd=target_cwd, session_id=session_id)
-            except Exception:
-                message = ""
-        if not message and recovered_mux:
-            message = (
-                f"[agent-worktrees] This Copilot session is inside mux session "
-                f"{recovered_mux['session_name']}, pane {pane_id} (recovered "
-                "from the session lock PID and process ancestry). Its authoritative "
-                f"worktree id is {wt_id}; run task commands from {target_cwd}. "
-                "Treat this binding as authoritative even when TMUX/PSMUX "
-                "environment variables or the session payload cwd are absent."
-            )
-        elif not message and pane_id:
-            message = (
-                f"[agent-worktrees] This Copilot session reports mux pane "
-                f"{pane_id} and is bound to worktree {wt_id}; run task commands "
-                f"from {target_cwd}."
-            )
-        elif not message:
-            message = (
-                f"[agent-worktrees] This Copilot session is bound to worktree "
-                f"{wt_id}; run task commands from {target_cwd}."
-            )
+        message = session_registration_context.bound_context(
+            args, wt_id, session_id, record, cwd=cwd, pane_id=pane_id,
+            mux_session=(recovered_mux.get("session_name") if recovered_mux else None),
+        )
         if candidate_associated:
             message += (
                 "\n[agent-worktrees] This started session is associated with "
