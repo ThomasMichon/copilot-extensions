@@ -162,7 +162,8 @@ Native handles do not transfer across CLI exit. Caller-death containment
 does not prove that Docker has settled the request.
 A name `not found` after unconfirmed container creation does not release
 this receipt, even after the client reboots: the Docker engine may still
-finish creating it.
+finish creating it. If native process creation definitively failed before
+Docker could run, recovery releases the fence without an engine lookup.
 `attribution reclaim-checker --owner <owner>` can retire a matching unstarted
 or settled receipt on the same boot after acquiring the exclusive owner lock.
 The settled receipt remains until scratch cleanup completes; the command

@@ -215,6 +215,9 @@ def test_recovery_marker_uses_only_the_proven_opening_head(
 def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_opening_head(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observed_head: str, stored_body: str | None,
 ) -> None:
+    from machine_transport import LocalExecutionContext
+    from agent_worktrees import record_reporting
+
     record, config = fixture(True)
     record.worktree_path = str(tmp_path)
     config.repo_name = record.repo
@@ -222,7 +225,10 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
                                attribution_mode="true", attribution_explicit=True)
     record.prs.append(target)
     monkeypatch.setattr(cfg, "tracking_dir", lambda *a: tmp_path)
+    context = LocalExecutionContext("host", "opening-machine", "linux", "opening-machine")
+    monkeypatch.setattr(record_reporting, "local_context", lambda *a: context)
     tracking.save_record(record, tmp_path / "private-tree.yaml")
+    assert record.execution_machine == "opening-machine"
     url = "https://forge.example.test/example/app/pulls/7"
     provider = GiteaProvider()
     monkeypatch.setattr(provider, "_curl", lambda *a, **k: (201, json.dumps({
@@ -232,15 +238,16 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
         PRScope("example/app", "topic", "dev", "Title", api_base="https://forge.example.test"),
         token="synthetic-fixture",
     )
+    context = LocalExecutionContext("host", "renamed-machine", "linux", "renamed-machine")
     pr_publication_state.persist_pull(
         config, record, target, pull, head_sha="a" * 40, marker_published=True, session="",
     )
     saved = tracking.load_record(record.yaml_path)
-    assert saved is not None
+    assert saved is not None and saved.execution_machine == "renamed-machine"
     receipt = saved.prs[0].creation
     expected = {
         "opening_number": "7", "opening_url": url, "opening_policy": "plaintext",
-        "opening_worktree": record.worktree_id, "opening_machine": saved.execution_machine,
+        "opening_worktree": record.worktree_id, "opening_machine": "opening-machine",
         "opening_observed_head": observed_head,
         "opening_marker_state": (
             "absent" if stored_body == "original description" else "present-or-invalid" if stored_body else "unknown"

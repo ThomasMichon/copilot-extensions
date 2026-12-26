@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from agent_procutil import SyncProcessLaunchError
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from update_driver.boot import kernel_boot_identity
 
@@ -69,6 +70,11 @@ sys.exit(result.returncode)
 
 def docker_command(source_root: Path) -> str:
     return trusted_command("docker", source_root)
+
+
+def _require_create_executable(docker: str) -> None:
+    if not Path(docker).is_file():
+        raise RecoveryRefusal("Local Docker executable is unavailable before checker creation; no PR write attempted")
 
 
 def _docker_endpoint() -> str:
@@ -197,6 +203,8 @@ def check_isolated(
             raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
+        _require_create_executable(docker)
+
         def settle_container(*, creation_unconfirmed: bool = False) -> None:
             if lease.native_pending:
                 raise CheckerCleanupPending("Checker native cleanup is unconfirmed; ownership retained")
@@ -239,6 +247,13 @@ def check_isolated(
                 run = docker_call("start", "--attach", "--interactive", container, stdin_stream=input_stream, timeout=75)
         except CheckerCleanupPending:
             raise
+        except SyncProcessLaunchError:
+            lease.native_settled()
+            if container:
+                settle_container()
+            else:
+                lease.record(phase="settled")
+            raise RecoveryRefusal("Docker could not launch the checker command; no PR write attempted") from None
         except KeyboardInterrupt:
             settle_container(creation_unconfirmed=not container)
             raise

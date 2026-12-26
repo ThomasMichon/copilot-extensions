@@ -84,15 +84,15 @@ def persist_pull(
         if (
             current.provider == "gitea" and marker_published
             and current.attribution_mode == "true" and current.attribution_explicit
-            and pull.number and pull.url and fresh.execution_machine
+            and pull.number and pull.url and record.execution_machine
         ):
             current.creation = {
                 **current.creation,
                 "opening_number": str(pull.number),
                 "opening_url": pull.url,
                 "opening_policy": "plaintext",
-                "opening_worktree": fresh.worktree_id,
-                "opening_machine": fresh.execution_machine,
+                "opening_worktree": record.worktree_id,
+                "opening_machine": record.execution_machine,
                 "opening_marker_state": (
                     "absent" if missing_source else "present-or-invalid" if opening_marker is False else "unknown"
                 ),

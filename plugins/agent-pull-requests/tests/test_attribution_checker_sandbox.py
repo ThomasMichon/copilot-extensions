@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from agent_procutil import SyncProcessLaunchError
 from agent_procutil.owned_process import OwnedCleanupError
 from agent_pull_requests import attribution_checker_custody as custody
 from agent_pull_requests import attribution_checker_sandbox as sandbox
@@ -22,6 +23,7 @@ _IMAGE = "sha256:" + "d" * 64
 _CONTAINER = "e" * 64
 _HEAD = "a" * 40
 _BASE = "b" * 40
+_REQUIRE_CREATE_EXECUTABLE = sandbox._require_create_executable
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +34,7 @@ def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
         archive.write_bytes(b"synthetic-checkout")
 
     monkeypatch.setattr(sandbox, "checker_checkout", export)
+    monkeypatch.setattr(sandbox, "_require_create_executable", lambda docker: None)
 
 
 @pytest.mark.parametrize(
@@ -226,6 +229,46 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
     exists = True
     sandbox.reclaim_checker(tmp_path, tmp_path, owner)
     assert calls[-1] == ["rm", "--force", _CONTAINER] and not receipt_path.exists()
+
+
+@pytest.mark.parametrize("case", ["path_missing", "proven_no_launch", "ambiguous_os_error"])
+def test_only_proven_native_no_launch_releases_create_fence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
+) -> None:
+    calls: list[str] = []
+    docker = str(tmp_path / "absent-docker")
+
+    def run(argv: list[str], *, on_settled: Callable[[], None], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        command = argv[3]
+        calls.append(command)
+        if command == "image":
+            return subprocess.CompletedProcess(argv, 0, "linux null", "")
+        if command == "create":
+            error = FileNotFoundError(2, "fixture")
+            if case == "proven_no_launch":
+                raise SyncProcessLaunchError(error)
+            on_settled()
+            raise error
+        assert command == "container"
+        return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[-1]}")
+
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: docker)
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    if case == "path_missing":
+        monkeypatch.setattr(sandbox, "_require_create_executable", _REQUIRE_CREATE_EXECUTABLE)
+    with pytest.raises(RecoveryRefusal, match={
+        "path_missing": "unavailable before checker creation",
+        "proven_no_launch": "could not launch",
+        "ambiguous_os_error": "ownership receipt retained",
+    }[case]):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    assert calls == {
+        "path_missing": ["image"],
+        "proven_no_launch": ["image", "create"],
+        "ambiguous_os_error": ["image", "create", "container"],
+    }[case]
+    assert (tmp_path / "attribution-checker-inflight").exists() is (case == "ambiguous_os_error")
 
 
 @pytest.mark.parametrize("terminal", [True, False])

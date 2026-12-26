@@ -140,6 +140,7 @@ class Forge:
     change_visibility_on_final_marker: bool = False
     release_claim_on_final_marker: bool = False
     release_claim_on_final_pull_read: bool = False
+    change_opening_machine_on_final_pull_read: bool = False
     rewrite_opening_evidence_on_final_marker: bool = False
     marker_reads: int = 0
     actions_enabled: bool = True
@@ -184,6 +185,9 @@ class Forge:
         assert path == f"/repos/{_REPO}/pulls/7"
         if self.release_claim_on_final_pull_read and self.marker_reads == 2:
             self.record["resources"] = []
+            self.save_record()
+        if self.change_opening_machine_on_final_pull_read and self.marker_reads == 2:
+            self.record["prs"][0]["creation"]["opening_machine"] = "renamed-worker"
             self.save_record()
         return 200, copy.deepcopy(self.pull), {}
 
@@ -815,12 +819,20 @@ def test_title_only_edit_after_preflight_refuses_without_a_write(
     ("visibility", "not affirmatively private"),
     ("claim", "unique active PR claim"),
     ("claim_during_final_pull_read", "unique active PR claim"),
+    ("machine_during_final_pull_read", "opening evidence changed"),
     ("evidence", "opening evidence changed"),
 ])
 def test_target_change_during_final_reads_refuses_without_a_write(
     forge: Forge, capsys: pytest.CaptureFixture[str], change: str, detail: str,
 ) -> None:
     args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
+    if change == "machine_during_final_pull_read":
+        forge.record["prs"][0]["creation"] = {
+            "opening_policy": "plaintext", "opening_number": "7", "opening_url": _URL,
+            "opening_worktree": "fixture", "opening_machine": "worker", "opening_marker_state": "unknown",
+            "opening_observed_head": _OPENING,
+        }
+        forge.save_record()
     assert cli.main(args) == 0
     preview = json.loads(capsys.readouterr().out)
     forge.marker_reads = 0
@@ -828,6 +840,7 @@ def test_target_change_during_final_reads_refuses_without_a_write(
     forge.change_visibility_on_final_marker = change == "visibility"
     forge.release_claim_on_final_marker = change == "claim"
     forge.release_claim_on_final_pull_read = change == "claim_during_final_pull_read"
+    forge.change_opening_machine_on_final_pull_read = change == "machine_during_final_pull_read"
     forge.rewrite_opening_evidence_on_final_marker = change == "evidence"
     assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
     assert detail in capsys.readouterr().err

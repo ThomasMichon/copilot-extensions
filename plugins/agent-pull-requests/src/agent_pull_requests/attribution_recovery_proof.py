@@ -190,6 +190,8 @@ def prove(
         item for item in claim if isinstance(item, dict) and url_key(item.get("ref")) == expected_url
     ] if isinstance(claim, list) else []
     creation = mapping(entry.get("creation"))
+    if any(not isinstance(key, str) or not isinstance(value, str) for key, value in creation.items()):
+        raise RecoveryRefusal("Worktree creation evidence has an invalid format")
     if any(key.startswith("opening_") for key in creation):
         if creation.get("opening_policy") != "plaintext" or creation.get("opening_marker_state") not in ("absent", "unknown"):
             raise RecoveryRefusal("Original creation acknowledged a source marker or has inconsistent marker evidence")
@@ -242,8 +244,16 @@ def prove(
         candidates.append((head, "retained-worktrees-create", fingerprint))
     if len({item[0] for item in candidates}) != 1:
         raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
-    # Bind confirmation to all supplied evidence, not just the selected source.
-    provenance = candidates[0][2] if len(candidates) == 1 else hashlib.sha256(
-        json.dumps(candidates, separators=(",", ":")).encode(),
+    provenance = hashlib.sha256(
+        json.dumps({
+            "opening_evidence": candidates,
+            "creation": creation,
+            "attribution": [mode, entry["attribution_explicit"], str(entry.get("pr_id", ""))],
+            "owner": [str(record.get(key, "")) for key in (
+                "repo", "worktree_id", "id", "worktree_path", "branch", "creation_nonce",
+                "machine", "platform", "execution_machine",
+            )],
+            "claim": [exact_claims[0].get("claim_nonce", ""), str(exact_claims[0].get("created_at", ""))],
+        }, sort_keys=True, separators=(",", ":")).encode(),
     ).hexdigest()
     return candidates[0][0], candidates[0][1], provenance
