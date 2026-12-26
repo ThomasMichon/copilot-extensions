@@ -92,16 +92,20 @@ class TestPaneHeadReplacement:
             tmp_tracking_dir, "wt-1", str(tmp_tracking_dir / "wt-1"), platform="wsl",
         )
         session_locks("old", 1001)
-        tracking_session_registry.register_session("wt-1", "old", pane_id="%0")
+        tracking_session_registry.register_session(
+            "wt-1", "old", pane_id="%0", started_at="2026-06-01T10:00:00",
+        )
         if previous is not None:
-            tracking_session_registry.register_session("wt-1", "new")
+            tracking_session_registry.register_session(
+                "wt-1", "new", started_at="2026-06-01T10:01:00",
+            )
             if previous == "concluded":
                 tracking_lifecycle.conclude_session(load_record(path), "new", state="concluded")
             assert load_record(path).resolved_head_session == "old"
 
         session_locks("new", 1001)
         tracking_session_registry.register_session(
-            "wt-1", "new", pane_id="%0", source="hook:resume",
+            "wt-1", "new", pane_id="%0", started_at="2026-06-01T10:02:00", source="hook:resume",
         )
 
         record = load_record(path)
