@@ -66,10 +66,14 @@ _KNOWN_BODY_KEYS = frozenset(
         "type",
         "agent",
         "charter",
+        "model",
+        "reasoning_effort",
         "headless_labels",
         "cli_labels",
         "disposable_cli_labels",
         "idle_nudge_exempt_labels",
+        "idle_nudge_interval",
+        "wake_filter",
         "steering_disallowed_labels",
         "no_pair",
     }
@@ -125,10 +129,14 @@ class Body:
     type: str = "headless"
     agent: str = "task-worker"
     charter: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
     headless_labels: tuple[str, ...] = ()
     cli_labels: tuple[str, ...] = ()
     disposable_cli_labels: tuple[str, ...] = ()
     idle_nudge_exempt_labels: tuple[str, ...] = ()
+    idle_nudge_interval: float | None = None
+    wake_filter: tuple[str, ...] = ()
     """Labels exempt from the generic idle-confirm nudge (see
     ``Supervisor.idle_nudge_exempt_labels``): a task type that owns its own
     resume path (an in-process evaluator, or an external one driven entirely
@@ -170,6 +178,11 @@ class Body:
             raise RegistrarError(
                 "body.charter: not supported with any body.cli_labels -- "
                 "agent-worktrees embody has no charter-binding flag"
+            )
+        if (self.model or self.reasoning_effort) and self.cli_labels:
+            raise RegistrarError(
+                "body.model/reasoning_effort: not supported with any body.cli_labels -- "
+                "CLI acquisition does not support model or reasoning_effort overrides"
             )
 
 
@@ -337,6 +350,10 @@ class ProfileDeclaration:
             args += ["--disposable-cli-label", label]
         for label in self.body.idle_nudge_exempt_labels:
             args += ["--idle-nudge-exempt-label", label]
+        if self.body.idle_nudge_interval is not None:
+            args += ["--idle-nudge-interval", _num(self.body.idle_nudge_interval)]
+        if self.body.wake_filter:
+            args += ["--wake-filter-command", json.dumps(list(self.body.wake_filter))]
         # NOTE: body.steering_disallowed_labels is deliberately NOT emitted
         # here. This method renders the *foreground* `agent-dispatch
         # supervise` argv, whose parser never registered
@@ -352,6 +369,10 @@ class ProfileDeclaration:
             args += ["--headless-agent", self.body.agent]
         if self.body.charter:
             args += ["--charter", self.body.charter]
+        if self.body.model:
+            args += ["--model", self.body.model]
+        if self.body.reasoning_effort:
+            args += ["--reasoning-effort", self.body.reasoning_effort]
         if self.evaluator:
             args += ["--evaluator", self.evaluator]
         return args
@@ -516,10 +537,44 @@ def _load_body(data: object) -> Body:
     charter = data.get("charter")
     if charter is not None and (not isinstance(charter, str) or not charter):
         raise RegistrarError(f"body.charter: expected a non-empty string, got {charter!r}")
+    model = data.get("model")
+    if model is not None:
+        if not isinstance(model, str) or not model.strip():
+            raise RegistrarError(f"body.model: expected a non-empty string, got {model!r}")
+        model = model.strip()
+    reasoning_effort = data.get("reasoning_effort")
+    if reasoning_effort is not None:
+        if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+            raise RegistrarError(
+                f"body.reasoning_effort: expected a non-empty string, got {reasoning_effort!r}"
+            )
+        reasoning_effort = reasoning_effort.strip()
+    idle_nudge_interval = None
+    if data.get("idle_nudge_interval") is not None:
+        from .wake_filter import validate_idle_nudge_interval
+
+        try:
+            idle_nudge_interval = validate_idle_nudge_interval(
+                data.get("idle_nudge_interval"), field="body.idle_nudge_interval"
+            )
+        except ValueError as exc:
+            raise RegistrarError(str(exc)) from None
+    wake_filter: tuple[str, ...] = ()
+    if data.get("wake_filter") is not None:
+        from .wake_filter import validate_wake_filter_command
+
+        try:
+            wake_filter = validate_wake_filter_command(
+                data.get("wake_filter"), field="body.wake_filter"
+            )
+        except ValueError as exc:
+            raise RegistrarError(str(exc)) from None
     return Body(
         type=btype,
         agent=agent,
         charter=charter,
+        model=model,
+        reasoning_effort=reasoning_effort,
         headless_labels=_as_str_tuple(data.get("headless_labels"), key="body.headless_labels"),
         cli_labels=_as_str_tuple(data.get("cli_labels"), key="body.cli_labels"),
         disposable_cli_labels=_as_str_tuple(
@@ -530,6 +585,8 @@ def _load_body(data: object) -> Body:
             data.get("idle_nudge_exempt_labels"),
             key="body.idle_nudge_exempt_labels",
         ),
+        idle_nudge_interval=idle_nudge_interval,
+        wake_filter=wake_filter,
         steering_disallowed_labels=_as_str_tuple(
             data.get("steering_disallowed_labels"),
             key="body.steering_disallowed_labels",
@@ -817,16 +874,19 @@ def load_declaration(
     # A headless local profile whose headless labels are a subset that doesn't
     # intersect the watched labels supervises nothing headless -- catch the typo.
     if decl.body.type == "embody" and not decl.fleet.headless and decl.body.charter:
-        # Mirrors to_supervise_args's effective-mode mapping: body.type ==
-        # "embody" means CLI-embodied UNLESS a fleet declaration pairs it with
-        # fleet.headless: true (a headless fleet lane). Only the genuinely
-        # CLI-embodied case is charter-incompatible (agent-worktrees embody
-        # has no charter-binding flag) -- validated here, not in
-        # Body.__post_init__, since it needs Fleet visibility.
         raise RegistrarError(
             "body.charter: not supported with a CLI-embodied body "
             "(body.type: embody without fleet.headless: true) -- "
             "agent-worktrees embody has no charter-binding flag"
+        )
+    if (
+        decl.body.type == "embody"
+        and not decl.fleet.headless
+        and (decl.body.model or decl.body.reasoning_effort)
+    ):
+        raise RegistrarError(
+            "body.model/reasoning_effort: not supported with a CLI-embodied body "
+            "(body.type: embody without fleet.headless: true)"
         )
     if decl.body.headless_labels and not decl.fleet.enabled:
         stray = set(decl.body.headless_labels) - set(decl.labels)

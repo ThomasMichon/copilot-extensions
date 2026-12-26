@@ -155,6 +155,8 @@ def can_run_local_headless_lane_v2(
         return False
     if getattr(args, "evaluator", None):
         return False
+    if getattr(args, "wake_filter_command", None) or getattr(args, "idle_nudge_interval", None) is not None:
+        return False
     if getattr(args, "reject_label", None) or getattr(args, "label_max_attempts", None):
         return False
     labels = [label for label in (getattr(args, "label", None) or []) if label]
@@ -378,7 +380,18 @@ def run_local_headless_lane_v2(
 
     charter = getattr(args, "charter", None)
     charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
-    copilot_args = ["--agent", charter_name] if charter_name is not None else None
+    model = getattr(args, "model", None)
+    model_name = model.strip() if isinstance(model, str) and model.strip() else None
+    effort = getattr(args, "reasoning_effort", None)
+    effort_name = effort.strip() if isinstance(effort, str) and effort.strip() else None
+    copilot_args_list: list[str] = []
+    if charter_name is not None:
+        copilot_args_list += ["--agent", charter_name]
+    if model_name is not None:
+        copilot_args_list += ["--model", model_name]
+    if effort_name is not None:
+        copilot_args_list += ["--reasoning-effort", effort_name]
+    copilot_args = copilot_args_list or None
     lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
     cli_authority_flag = "--local"
     eff_governance = governance if governance is not None else LoopGovernance()
@@ -423,6 +436,8 @@ def run_local_headless_lane_v2(
         ),
         workspace_no_pair=bool(getattr(args, "no_pair", False)),
         bridge_copilot_args=copilot_args,
+        bridge_model=model_name,
+        bridge_effort=effort_name,
     )
     print(
         f"agent-dispatch supervise (core_v2): supervisor_id={supervisor_id} "
@@ -522,6 +537,8 @@ def _structurally_eligible_for_v2_lane(
         return False
     if getattr(args, "evaluator", None):
         return False
+    if getattr(args, "wake_filter_command", None) or getattr(args, "idle_nudge_interval", None) is not None:
+        return False
     if getattr(args, "reject_label", None) or getattr(args, "label_max_attempts", None):
         return False
     labels = [label for label in (getattr(args, "label", None) or []) if label]
@@ -579,6 +596,12 @@ def mixed_v2_reconciler(
     if not active_scopes:
         yield (lambda: None), base_capacity_gate
         return
+    if getattr(args, "wake_filter_command", None) or getattr(args, "idle_nudge_interval", None) is not None:
+        raise ValueError(
+            "agent-dispatch supervise: --wake-filter-command and --idle-nudge-interval "
+            "are not supported while retained V2 work exists in this lane; settle retained "
+            "V2 tasks before enabling V1 wake controls."
+        )
 
     exempt_labels = [
         label for label in (getattr(args, "idle_nudge_exempt_label", None) or []) if label
@@ -601,7 +624,18 @@ def mixed_v2_reconciler(
     )
     charter = getattr(args, "charter", None)
     charter_name = charter.strip() if isinstance(charter, str) and charter.strip() else None
-    copilot_args = ["--agent", charter_name] if charter_name is not None else None
+    model = getattr(args, "model", None)
+    model_name = model.strip() if isinstance(model, str) and model.strip() else None
+    effort = getattr(args, "reasoning_effort", None)
+    effort_name = effort.strip() if isinstance(effort, str) and effort.strip() else None
+    copilot_args_list = []
+    if charter_name is not None:
+        copilot_args_list += ["--agent", charter_name]
+    if model_name is not None:
+        copilot_args_list += ["--model", model_name]
+    if effort_name is not None:
+        copilot_args_list += ["--reasoning-effort", effort_name]
+    copilot_args = copilot_args_list or None
     lane_agents = tuple(dict.fromkeys(a for a in ("acp", target_agent, charter_name) if a))
     cli_authority_flag = "--local"
     eff_governance = governance if governance is not None else LoopGovernance()
@@ -664,6 +698,8 @@ def mixed_v2_reconciler(
             only_v2_managed=True,
             workspace_no_pair=bool(getattr(args, "no_pair", False)),
             bridge_copilot_args=copilot_args,
+            bridge_model=model_name,
+            bridge_effort=effort_name,
         )
         stores.append(st)
         supervisors.append(sup)

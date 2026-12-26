@@ -274,6 +274,8 @@ def spawn_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str | None = None,
     route: str = "",
@@ -369,9 +371,9 @@ def spawn_worker(
             project if isinstance(record, dict) and not _record_is_direct_spawn_target(record)
             else record.get("project") if isinstance(record, dict) else None
         )
-        if local_path is not None:
+        if isinstance(local_path, str):
             require_execution_harness(path=local_path, timeout=timeout)
-        elif selected:
+        elif isinstance(selected, str) and selected:
             require_execution_harness(project=selected, timeout=timeout)
     if prompt is None:
         prompt = worker_prompt(task_id, worker_id=worker_id, route=route)
@@ -390,6 +392,11 @@ def spawn_worker(
         and isinstance(record, dict)
         and not _record_is_direct_spawn_target(record)
     ):
+        if model or reasoning_effort:
+            raise BridgeUnavailable(
+                "spawn_worker: model/reasoning_effort overrides are not supported "
+                f"for worktree-backed charter profile {agent!r}"
+            )
         return _spawn_worker_via_worktree(
             exe=exe,
             task_id=task_id,
@@ -427,6 +434,10 @@ def spawn_worker(
     cmd += [agent, prompt]
     if charter:
         cmd += ["--charter", charter]
+    if model:
+        cmd += ["--model", model]
+    if reasoning_effort:
+        cmd += ["--effort", reasoning_effort]
     cmd += ["--caller", f"agent-dispatch:{worker_id}"]
     if not wait:
         cmd.append("--no-wait")
@@ -441,6 +452,8 @@ def spawn_or_resume_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str,
     prior_session_id: str | None = None,
@@ -491,6 +504,8 @@ def spawn_or_resume_worker(
         task_id,
         agent=agent,
         charter=charter,
+        model=model,
+        reasoning_effort=reasoning_effort,
         worker_id=worker_id,
         prompt=prompt,
         project=project,

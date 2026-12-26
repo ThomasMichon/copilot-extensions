@@ -90,6 +90,7 @@ def register_status_routes(
         return {
             "status": "draining" if gate.draining else "ok",
             "version": __version__,
+            "cold_rollback_require_suspended": True,
             "diagnostic_logging": file_logging_status(),
             "consumer_telemetry_contract": capability(),
             "consumer_telemetry": (

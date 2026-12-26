@@ -39,7 +39,7 @@ from .client_verification import VerificationClientMixin
 from .client_worktree_status import WorktreeStatusClientMixin
 
 
-class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceFinalizeFirstClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, PoolStarvationClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin, LazyControlTokenMixin):
+class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceFinalizeFirstClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, PoolStarvationClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin, LazyControlTokenMixin):  # type: ignore[misc]
     """A synchronous client for one coordinator base URL."""
 
     def __init__(
@@ -777,6 +777,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
     def record_cold(
         self, key: str, *, release_exclusive: bool = False,
         startup_revision: int | None = None, cooling_token: str | None = None,
+        require_suspended: bool = False,
     ) -> dict[str, Any]:
         return cast(dict[str, Any], self._unwrap(
             self._http.post(
@@ -785,6 +786,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
                     "release_exclusive": release_exclusive,
                     **({"startup_revision": startup_revision} if startup_revision is not None else {}),
                     **({"cooling_token": cooling_token} if cooling_token is not None else {}),
+                    **({"require_suspended": True} if require_suspended else {}),
                 },
             )
         ))

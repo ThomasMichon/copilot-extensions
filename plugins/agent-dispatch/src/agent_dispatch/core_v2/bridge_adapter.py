@@ -172,17 +172,14 @@ class HttpKeyedBridgeClient:
     """Concrete ``KeyedBridgeClient`` backed by ``agent-bridge``'s ``/api/v1`` HTTP API."""
 
     def __init__(
-        self,
-        *,
-        base_url: str | None = None,
-        token: str | None = None,
-        config_dir: Path | str | None = None,
-        timeout_s: float = _DEFAULT_TIMEOUT_S,
+        self, *, base_url: str | None = None, token: str | None = None,
+        config_dir: Path | str | None = None, timeout_s: float = _DEFAULT_TIMEOUT_S,
         discovery_ttl_s: float = _DEFAULT_DISCOVERY_TTL_S,
         cutover_settle_s: float = _DEFAULT_CUTOVER_SETTLE_S,
         http_opener: HttpOpener | None = None,
         session_key_lookup: SessionKeyLookup | None = None,
         copilot_args: Sequence[str] | None = None,
+        model: str | None = None, effort: str | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -195,6 +192,8 @@ class HttpKeyedBridgeClient:
         self._http_opener = http_opener or _default_http_opener
         self._session_key_lookup = session_key_lookup
         self._copilot_args = tuple(str(a) for a in copilot_args) if copilot_args else ()
+        self._model = model.strip() if isinstance(model, str) and model.strip() else None
+        self._effort = effort.strip() if isinstance(effort, str) and effort.strip() else None
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
         self._conn_lock = threading.Lock()
@@ -655,6 +654,10 @@ class HttpKeyedBridgeClient:
                 payload["creation_prompt"] = prompt
             if eff_args:
                 payload["copilot_args"] = list(eff_args)
+            if self._model is not None:
+                payload["model"] = self._model
+            if self._effort is not None:
+                payload["effort"] = self._effort
             try:
                 _status, created = self._request_json(
                     "POST", "/api/v1/sessions/workspace-creations", body=payload,

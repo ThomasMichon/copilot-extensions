@@ -172,6 +172,18 @@ def synthesize_pr_service_reviewer_loop(data: Mapping[str, Any]) -> dict[str, An
     body.setdefault("type", "headless")
     if "charter" in body and not isinstance(body["charter"], str):
         raise RegistrarError("reviewer-loop pool.body.charter: expected a string")
+    if "model" in body and (not isinstance(body["model"], str) or not body["model"].strip()):
+        raise RegistrarError("reviewer-loop pool.body.model: expected a non-empty string")
+    if "reasoning_effort" in body and (
+        not isinstance(body["reasoning_effort"], str) or not body["reasoning_effort"].strip()
+    ):
+        raise RegistrarError(
+            "reviewer-loop pool.body.reasoning_effort: expected a non-empty string"
+        )
+    if "wake_filter" in emitter and "wake_filter" not in body:
+        body["wake_filter"] = emitter.pop("wake_filter")
+    elif "wake_filter" in emitter:
+        emitter.pop("wake_filter")
     pool["body"] = body
     pool.setdefault("concurrency", 1)
 
