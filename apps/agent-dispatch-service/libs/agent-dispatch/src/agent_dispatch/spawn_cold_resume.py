@@ -16,15 +16,21 @@ handled here while preserving all startup-completion and cooling guards.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 from .admission_holds import supervisor_resume_inhibited
 from .client_errors import DispatchError
+from .config import default_db_path
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_local_body_handle, _target_directory_missing
+from .windows_replace_retry import replace_with_retry
 
 log = logging.getLogger("agent-dispatch.supervisor")
 
@@ -33,6 +39,171 @@ _COLD_RESUME_RETRY_SECONDS = 300
 _MAX_STRANDED_REPAIRS_PER_CYCLE = 10
 _MAX_STRANDED_INSPECTIONS_PER_CYCLE = 25
 _MAX_STRANDED_SWEEP_SECONDS = 10.0
+_COLD_RESUME_KEY_RETENTION_SECONDS = 7 * 86_400
+
+
+def _cold_resume_prompt(task_id: str) -> str:
+    return (
+        f"Task {task_id} has new durable steering. Resume this same "
+        "task and ACP conversation, run `agent-dispatch steer take "
+        f"{task_id} --all`, and continue from the recorded progress. "
+        "Do not create a replacement task or worktree."
+    )
+
+
+def _cold_resume_idempotency_key(reservation_key: str, task: dict[str, Any]) -> str:
+    """Deterministic key scoped to this reservation and ``(generation, suspended_at)`` cycle."""
+    basis = json.dumps(
+        [reservation_key, task.get("generation"), task.get("suspended_at")],
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+    return f"cold-resume:{digest}"
+
+
+def _cold_resume_keys_dir(supervisor: Any) -> Path:
+    queue_obj = getattr(supervisor.client, "_q", None)
+    db_path = getattr(queue_obj, "db_path", None)
+    base = Path(db_path).parent if db_path is not None else default_db_path().parent
+    return base / "cold-resume-keys"
+
+
+def _cold_resume_key_path(supervisor: Any, reservation_key: str, revision: int) -> Path:
+    digest = hashlib.sha256(f"{reservation_key}:{revision}".encode("utf-8")).hexdigest()[:32]
+    return _cold_resume_keys_dir(supervisor) / f"{digest}.json"
+
+
+def _verify_cold_resume_keys_writable(supervisor: Any) -> bool:
+    """Verify marker directory writability via a private per-PID probe without touching revision files."""
+    keys_dir = _cold_resume_keys_dir(supervisor)
+    probe = keys_dir / f".write-probe.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        keys_dir.mkdir(parents=True, exist_ok=True)
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except OSError:
+        log.exception("cold-resume delivery marker directory %s is not writable", keys_dir)
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _record_cold_resume_key(
+    supervisor: Any,
+    reservation_key: str,
+    revision: int | None,
+    idempotency_key: str,
+    *,
+    published_at: float | None = None,
+) -> bool:
+    """Persist the exact keyed delivery mode bound to a successful publication before wake/send."""
+    if type(revision) is not int or revision < 1:
+        return False
+    path = _cold_resume_key_path(supervisor, reservation_key, revision)
+    tmp = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
+    payload = json.dumps(
+        {
+            "key": reservation_key,
+            "revision": revision,
+            "updated_at": published_at,
+            "idempotency_key": idempotency_key,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(payload, encoding="utf-8")
+        replace_with_retry(tmp, path)
+    except OSError:
+        log.exception("failed to persist cold-resume delivery key for %s (rev %s)", reservation_key, revision)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _read_cold_resume_key(
+    supervisor: Any,
+    reservation_key: str,
+    revision: int | None,
+    *,
+    expected_updated_at: float | None = None,
+) -> tuple[str, str | None]:
+    """Read the persisted keyed-delivery marker bound to ``(reservation_key, revision, updated_at)``.
+
+    Returns ``("key", idempotency_key)`` when present, valid, and matching the
+    published reservation timestamp, ``("absent", None)`` when no marker file
+    exists (pre-upgrade attempt or crash/write-failure before marker write), and
+    ``("invalid", None)`` on unreadable/corrupt/mismatched storage. Both
+    ``"absent"`` and ``"invalid"`` cause keyed LIVE repair to fail closed with
+    backoff rather than clearing ``resume_requested`` or resending blindly.
+    """
+    if type(revision) is not int or revision < 1:
+        return ("invalid", None)
+    path = _cold_resume_key_path(supervisor, reservation_key, revision)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ("absent", None)
+    except (OSError, UnicodeDecodeError):
+        log.exception("unreadable cold-resume delivery marker for %s (rev %s)", reservation_key, revision)
+        return ("invalid", None)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        log.warning("corrupt cold-resume delivery marker for %s (rev %s)", reservation_key, revision)
+        return ("invalid", None)
+    if (
+        isinstance(data, dict)
+        and data.get("key") == reservation_key
+        and data.get("revision") == revision
+        and isinstance(data.get("idempotency_key"), str)
+        and data["idempotency_key"]
+        and (
+            expected_updated_at is None
+            or data.get("updated_at") == expected_updated_at
+        )
+    ):
+        return ("key", str(data["idempotency_key"]))
+    log.warning("invalid or mismatched cold-resume delivery marker for %s (rev %s)", reservation_key, revision)
+    return ("invalid", None)
+
+
+def _clear_cold_resume_key(supervisor: Any, reservation_key: str, revision: int | None) -> None:
+    if type(revision) is not int or revision < 1:
+        return
+    try:
+        _cold_resume_key_path(supervisor, reservation_key, revision).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _supports_idempotency_key(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "idempotency_key" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invoke_local_resume(
+    local_resume_fn: Any,
+    session_id: str,
+    prompt: str,
+    *,
+    idempotency_key: str,
+) -> bool:
+    if _supports_idempotency_key(local_resume_fn):
+        return bool(local_resume_fn(session_id, prompt, idempotency_key=idempotency_key))
+    return bool(local_resume_fn(session_id, prompt))
 
 
 def _coordinator_supports_guarded_cold_rollback(supervisor: Any) -> bool:
@@ -97,6 +268,29 @@ def _is_pool_bound_with_assignment(reservation: dict[str, Any]) -> bool:
         reservation.get("reservation_pool_assignment") is not None
         or "reservation_pool_assignment" not in reservation
     )
+
+
+def _eligible_for_cold_resume(
+    supervisor: Any,
+    task: dict[str, Any],
+    reservation: dict[str, Any],
+) -> bool:
+    """Return True if this supervisor lane may resume or repair ``reservation``.
+
+    ``_matches_pool`` stays ownership-preserving for accounting and cleanup when
+    a lane gains a reject filter. Cold-resume and stranded-resume sweeps reject
+    tasks carrying a rejected label unless this exact supervisor created the
+    reservation (``reserved_by == supervisor_id``), preventing sibling catch-all
+    lanes from touching another lane's cold body while keeping owned tasks intact.
+    """
+    if not supervisor._matches_pool(task):
+        return False
+    rejected = getattr(supervisor, "reject_labels", None)
+    if rejected and (rejected & set(task.get("labels") or [])):
+        sup_id = getattr(supervisor, "supervisor_id", None)
+        if not sup_id or reservation.get("reserved_by") != sup_id:
+            return False
+    return True
 
 
 def _rollback_failed_cold_resume(
@@ -234,7 +428,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
         status = task.get("status")
         is_suspended_resume = status == Status.SUSPENDED and bool(task.get("resume_requested"))
         is_started_unfinalized = status == Status.STARTED
-        if not supervisor._matches_pool(task) or not owner or not (
+        if not _eligible_for_cold_resume(supervisor, task, res) or not owner or not (
             is_suspended_resume or is_started_unfinalized
         ):
             continue
@@ -296,6 +490,69 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             continue
         if verdict == tracking.LIVE:
+            if _supports_idempotency_key(supervisor.local_resume_fn):
+                expected_key = _cold_resume_idempotency_key(key, task)
+                marker_status, recorded_key = _read_cold_resume_key(
+                    supervisor,
+                    key,
+                    revision,
+                    expected_updated_at=current.get("updated_at"),
+                )
+                if marker_status != "key" or recorded_key is None:
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    log.warning(
+                        "deferring stranded live cold-resume repair for %s (task %s, rev %s): "
+                        "keyed delivery marker %s; continuation delivery is unproven",
+                        key,
+                        task.get("id"),
+                        revision,
+                        marker_status,
+                    )
+                    continue
+                if recorded_key != expected_key:
+                    try:
+                        supervisor.client.record_spawn(
+                            key,
+                            session_handle=current.get("session_handle"),
+                            worktree=current.get("worktree"),
+                            startup_complete=True,
+                            startup_revision=revision,
+                        )
+                    except DispatchError:
+                        supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                        log.exception(
+                            "failed to close stale startup_complete for advanced suspension cycle %s (task %s)",
+                            key,
+                            task.get("id"),
+                        )
+                        continue
+                    _clear_cold_resume_key(supervisor, key, revision)
+                    supervisor._resume_retry_after.pop(key, None)
+                    repaired += 1
+                    log.info(
+                        "closed stale startup_complete for %s (task %s) after suspension cycle changed; "
+                        "preserved new resume_requested",
+                        key,
+                        task.get("id"),
+                    )
+                    continue
+                try:
+                    delivered = _invoke_local_resume(
+                        supervisor.local_resume_fn,
+                        local_sid,
+                        _cold_resume_prompt(task["id"]),
+                        idempotency_key=recorded_key,
+                    )
+                except Exception:
+                    delivered = False
+                    log.exception(
+                        "failed to confirm keyed continuation delivery for live body %s (task %s)",
+                        local_sid,
+                        task.get("id"),
+                    )
+                if not delivered:
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    continue
             try:
                 supervisor.client.resume(
                     task["id"],
@@ -316,6 +573,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 log.exception("failed to finalize live stranded cold-resume %s", key)
                 continue
+            _clear_cold_resume_key(supervisor, key, revision)
             supervisor._resume_retry_after.pop(key, None)
             repaired += 1
             log.info(
@@ -341,6 +599,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             if not cooled:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 continue
+            _clear_cold_resume_key(supervisor, key, revision)
             supervisor._cooled_reservations.add(key)
             supervisor._cold_retry_after.pop(key, None)
             supervisor._resume_retry_after.pop(key, None)
@@ -372,7 +631,11 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
         except DispatchError:
             continue
         owner = task.get("owner")
-        if task.get("status") != Status.SUSPENDED or not owner:
+        if (
+            not _eligible_for_cold_resume(supervisor, task, res)
+            or task.get("status") != Status.SUSPENDED
+            or not owner
+        ):
             continue
         try:
             current = supervisor.client.get_reservation(key)
@@ -434,12 +697,12 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             continue
         if supervisor_resume_inhibited(supervisor, task, current):
             continue
-        prompt = (
-            f"Task {task['id']} has new durable steering. Resume this same "
-            "task and ACP conversation, run `agent-dispatch steer take "
-            f"{task['id']} --all`, and continue from the recorded progress. "
-            "Do not create a replacement task or worktree."
-        )
+        prompt = _cold_resume_prompt(task["id"])
+        idempotency_key = _cold_resume_idempotency_key(key, task)
+        keyed = _supports_idempotency_key(supervisor.local_resume_fn)
+        if keyed and not _verify_cold_resume_keys_writable(supervisor):
+            supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+            continue
         pending: dict[str, Any] | None = None
         try:
             pending = supervisor.client.record_spawn(
@@ -451,8 +714,27 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             )
             supervisor._cooled_reservations.discard(str(res["key"]))
             supervisor._cold_retry_after.pop(str(res["key"]), None)
+            pending_rev = pending.get("startup_revision")
+            if keyed:
+                if not _record_cold_resume_key(
+                    supervisor,
+                    key,
+                    pending_rev,
+                    idempotency_key,
+                    published_at=pending.get("updated_at"),
+                ):
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    _rollback_failed_cold_resume(
+                        supervisor, key, res, task, local_sid, pending_rev,
+                    )
+                    continue
             try:
-                process_resumed = supervisor.local_resume_fn(local_sid, prompt)
+                process_resumed = _invoke_local_resume(
+                    supervisor.local_resume_fn,
+                    local_sid,
+                    prompt,
+                    idempotency_key=idempotency_key,
+                )
             except Exception:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 log.exception(
@@ -460,15 +742,17 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
                     local_sid,
                     task.get("id"),
                 )
-                _rollback_failed_cold_resume(
-                    supervisor, key, res, task, local_sid, pending.get("startup_revision"),
-                )
+                if _rollback_failed_cold_resume(
+                    supervisor, key, res, task, local_sid, pending_rev,
+                ):
+                    _clear_cold_resume_key(supervisor, key, pending_rev)
                 continue
             if not process_resumed:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                _rollback_failed_cold_resume(
-                    supervisor, key, res, task, local_sid, pending.get("startup_revision"),
-                )
+                if _rollback_failed_cold_resume(
+                    supervisor, key, res, task, local_sid, pending_rev,
+                ):
+                    _clear_cold_resume_key(supervisor, key, pending_rev)
                 continue
             current = supervisor.client.get_reservation(key)
             if current.get("state") == SpawnState.RELEASING:
@@ -477,8 +761,9 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
                     session_handle=res.get("session_handle"),
                     worktree=res.get("worktree"),
                     startup_complete=True,
-                    startup_revision=pending.get("startup_revision"),
+                    startup_revision=pending_rev,
                 )
+                _clear_cold_resume_key(supervisor, key, pending_rev)
                 supervisor._resume_retry_after.pop(key, None)
                 continue
             supervisor.client.resume(
@@ -494,8 +779,9 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
                 session_handle=res.get("session_handle"),
                 worktree=res.get("worktree"),
                 startup_complete=True,
-                startup_revision=pending.get("startup_revision"),
+                startup_revision=pending_rev,
             )
+            _clear_cold_resume_key(supervisor, key, pending_rev)
             supervisor._resume_retry_after.pop(key, None)
             handled += 1
             log.info(
@@ -506,9 +792,10 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
         except DispatchError as exc:
             supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             if pending is not None:
-                _rollback_failed_cold_resume(
+                if _rollback_failed_cold_resume(
                     supervisor, key, res, task, local_sid, pending.get("startup_revision"),
-                )
+                ):
+                    _clear_cold_resume_key(supervisor, key, pending.get("startup_revision"))
             if "cannot reacquire its exclusive_key" in str(exc):
                 log.info(
                     "deferring resume of cold task %s: exclusive_key "

@@ -154,6 +154,7 @@ class SessionInfo(BaseModel):
     at_rest: bool = False
     stopping: bool = False
     resume_queued: bool = False
+    client_running: bool | None = None
     remote_relationship: dict[str, Any] | None = None
     dispatch_origin: dict[str, Any] | None = None
     active_background_tasks: list[str] = Field(default_factory=list)

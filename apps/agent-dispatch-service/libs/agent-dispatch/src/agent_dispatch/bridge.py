@@ -614,15 +614,25 @@ def resume_worker(
     wait: bool = False,
     timeout: float | None = 30.0,
     startup_process: float = 300.0,
+    idempotency_key: str | None = None,
 ) -> bool:
     """Send once; observe startup with renewable silence and a fixed startup cap.
 
     ``timeout`` is the compatibility alias for communication silence (None uses
     the default). Readiness ends both startup clocks, not a subsequent turn.
-    Unknown observation outcomes raise rather than authorize a replacement.
+    When ``idempotency_key`` is supplied, uses Bridge's durable keyed
+    managed-message queue (``send --bridge --all-projects --idempotency-key``)
+    so retries across crashes, lost responses, and overlapping repairs never
+    enqueue duplicate turns. Unknown observation outcomes raise rather than
+    authorize a replacement.
     """
     from agent_procutil.startup import StartupTimeouts
-    from .bridge_continuation_cli import continuation_arguments
+    from .bridge_continuation_cli import (
+        continuation_arguments,
+        is_dormant_resume_required,
+        resume_worker_keyed,
+        strict_resume_dormant_session,
+    )
 
     policy = StartupTimeouts(
         communication=30.0 if timeout is None else timeout, process=startup_process,
@@ -630,6 +640,16 @@ def resume_worker(
     exe = _agent_bridge_launch_prefix()
     if exe is None:
         return False
+    if idempotency_key is not None:
+        return resume_worker_keyed(
+            exe,
+            session_id,
+            prompt,
+            idempotency_key=idempotency_key,
+            policy=policy,
+            run_startup_fn=run_startup,
+            unavailable_exc=BridgeUnavailable,
+        )
     argv = continuation_arguments(
         session_id, wait=wait, communication=policy.communication, process=policy.process,
     )
@@ -650,6 +670,32 @@ def resume_worker(
         raise
     if trace:
         trace.finish(result=completed)
+    if completed.returncode == 69 and is_dormant_resume_required(completed):
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
+        )
+        if wake == "resumed":
+            retry_trace = begin(
+                exe, argv, prompt_input=prompt, input_reference=session_id,
+                timeout=policy.communication, input_source="continuation_prompt",
+                startup_policy=policy,
+            )
+            try:
+                completed = run_startup(
+                    [*exe, *argv], input_text=prompt, policy=policy,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                if retry_trace:
+                    retry_trace.finish(error=exc)
+                raise
+            if retry_trace:
+                retry_trace.finish(result=completed)
+            if completed.returncode == 0:
+                return True
+            raise BridgeUnavailable(
+                f"Bridge continuation failed (exit {completed.returncode}) after waking "
+                f"dormant session {session_id}; existing session is live and replacement is not authorized"
+            )
     if completed.returncode == 2:
         raise BridgeUnavailable(
             "Bridge continuation CLI refused its arguments; existing session "
