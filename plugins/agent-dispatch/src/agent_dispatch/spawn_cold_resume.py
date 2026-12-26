@@ -491,6 +491,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             continue
         if verdict == tracking.LIVE:
             if _supports_idempotency_key(supervisor.local_resume_fn):
+                expected_key = _cold_resume_idempotency_key(key, task)
                 marker_status, recorded_key = _read_cold_resume_key(
                     supervisor,
                     key,
@@ -506,6 +507,33 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                         task.get("id"),
                         revision,
                         marker_status,
+                    )
+                    continue
+                if recorded_key != expected_key:
+                    try:
+                        supervisor.client.record_spawn(
+                            key,
+                            session_handle=current.get("session_handle"),
+                            worktree=current.get("worktree"),
+                            startup_complete=True,
+                            startup_revision=revision,
+                        )
+                    except DispatchError:
+                        supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                        log.exception(
+                            "failed to close stale startup_complete for advanced suspension cycle %s (task %s)",
+                            key,
+                            task.get("id"),
+                        )
+                        continue
+                    _clear_cold_resume_key(supervisor, key, revision)
+                    supervisor._resume_retry_after.pop(key, None)
+                    repaired += 1
+                    log.info(
+                        "closed stale startup_complete for %s (task %s) after suspension cycle changed; "
+                        "preserved new resume_requested",
+                        key,
+                        task.get("id"),
                     )
                     continue
                 try:

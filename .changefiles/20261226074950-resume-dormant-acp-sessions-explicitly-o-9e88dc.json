@@ -1,6 +1,10 @@
 {
-  "comment": "Resume dormant ACP sessions explicitly on exit-69 resume_required and scope cold-resume loops to matching supervisor pools.",
+  "comment": "Expose client_running status in agent-bridge, resume dormant ACP sessions explicitly via keyed continuations, and scope cold-resume loops to matching supervisor pools.",
   "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
     {
       "plugin": "agent-dispatch",
       "type": "patch"

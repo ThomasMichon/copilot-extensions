@@ -1416,3 +1416,97 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
     still_t2 = queue2.get(task2.id)
     assert still_t2 is not None and still_t2.status == Status.SUSPENDED
     assert still_t2.resume_requested is True
+
+
+def test_cold_resume_stale_marker_after_failed_final_publish_preserves_new_suspension_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+    from agent_dispatch import bridge
+
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
+
+    seen_keys: list[str] = []
+
+    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        idem = cmd[cmd.index("--idempotency-key") + 1]
+        seen_keys.append(idem)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": idem,
+                    "outcome": "queued" if len(seen_keys) == 1 else "duplicate",
+                    "delivery_state": "queued",
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+        ),
+    )
+
+    real_record_spawn = client.record_spawn
+    fail_final_once = [True]
+
+    def flaky_record_spawn(key: str, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("startup_complete") is True and fail_final_once[0]:
+            fail_final_once[0] = False
+            raise DispatchError(500, "transient error on final startup_complete=True")
+        return real_record_spawn(key, **kwargs)
+
+    monkeypatch.setattr(client, "record_spawn", flaky_record_spawn)
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    # Cycle 1: continuation delivered and client.resume() transitions task to STARTED,
+    # but final record_spawn(startup_complete=True) fails, leaving cycle-1 marker on disk.
+    assert sup.release_resumed_cold_tasks(now=100.0) == 0
+    assert len(seen_keys) == 1
+    mid_task = queue.get(task.id)
+    mid_res = queue.get_reservation(res.key)
+    assert mid_task is not None and mid_task.status == Status.STARTED
+    assert mid_res is not None and mid_res.startup_complete is False
+
+    # Worker takes cycle-1 steering, suspends again (cycle 2 with newer suspended_at), and receives new steering.
+    queue.take_steer(task.id, "host/wt-1", all_pending=True)
+    queue.suspend(task.id, "host/wt-1", reason="awaiting second steer")
+    queue.submit_steer(task.id, fields={"decision": "second-round"}, sender="operator")
+    cycle2_task = queue.get(task.id)
+    assert cycle2_task is not None and cycle2_task.status == Status.SUSPENDED
+    assert cycle2_task.resume_requested is True
+
+    # Repair sees stale cycle-1 marker != cycle-2 key: must NOT replay cycle-1 key or clear
+    # cycle-2 resume_requested; closes only stale startup_complete=True so cycle 2 remains deliverable.
+    restarted = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert restarted.release_resumed_cold_tasks(now=mid_res.updated_at + 700.0) == 1
+    assert len(seen_keys) == 1
+    after_task = queue.get(task.id)
+    after_res = queue.get_reservation(res.key)
+    assert after_task is not None and after_task.status == Status.SUSPENDED
+    assert after_task.resume_requested is True
+    assert after_res is not None and after_res.startup_complete is True
