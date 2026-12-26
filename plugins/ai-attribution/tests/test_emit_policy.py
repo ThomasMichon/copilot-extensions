@@ -1619,15 +1619,14 @@ def test_setup_skill_structurally_owns_fallback_and_policy_setup() -> None:
     assert "owned_account=github.com/example-owner" in source
     assert "hook-less launch paths" in source
     assert not (PLUGIN / "instructions").exists()
-    for rule in (PUBLICATION_SAFETY_RULE, SESSION_GUIDANCE_RULE):
-        text = rule.read_text(encoding="utf-8")
-        assert text.startswith("---\ndescription: '")
-        assert "\nalwaysApply: true\n---\n" in text
-        assert "](" not in text
-    pointer = SESSION_GUIDANCE_RULE.read_text(encoding="utf-8")
-    assert "ai-attribution" in pointer
-    assert "session-guidance.instructions.md" not in pointer
-    assert "~/.copilot/session-state" not in pointer
+    assert not SESSION_GUIDANCE_RULE.exists()
+    text = PUBLICATION_SAFETY_RULE.read_text(encoding="utf-8")
+    assert text.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in text
+    assert "](" not in text
+    assert "ai-attribution" in text
+    assert "session-guidance.instructions.md" not in text
+    assert "~/.copilot/session-state" not in text
 
 
 @pytest.mark.guard

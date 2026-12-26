@@ -66,8 +66,9 @@ def _rule(rule_id: str) -> str:
 
 
 def test_session_guidance_rule_points_to_hook_written_file() -> None:
-    for rule_id in ("head-claim-fallback", "cli-fallback", "ownership-boundary-fallback"):
+    for rule_id in ("head-claim-fallback", "cli-fallback", "worktree-context-guide"):
         assert "projected" not in _rule(rule_id)
+    assert not (_PLUGIN / "rules" / "ownership-boundary-fallback.mdc").exists()
     assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
     assert not (
         _PLUGIN / "instructions" / "worktree-context-guide.instructions.md"
@@ -79,8 +80,8 @@ def test_session_guidance_rule_points_to_hook_written_file() -> None:
     assert "session-guidance.instructions.md" not in rule
     assert "~/.copilot/session-state" not in rule
     guide = _rule("worktree-context-guide")
-    assert "Related:" in guide
     assert "agent-worktrees related list" in guide
+    assert "never edit installed copies" in guide
 
 
 def _run(command: str, shell: str, home: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
