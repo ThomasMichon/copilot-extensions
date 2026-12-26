@@ -40,6 +40,11 @@ def keyed_continuation_arguments(
     ]
 
 
+def strict_resume_arguments(session_id: str) -> list[str]:
+    """Exact-session legacy strict resume arguments (no --all-projects without --bridge)."""
+    return ["--json", "resume", session_id, "--require-agent-hosting", "--strict"]
+
+
 def observation_environment() -> dict[str, str]:
     """Retain the prior wait contract without new syntax on an older executable."""
     return {**os.environ, "AGENT_BRIDGE_LEGACY_OBSERVATION": "1"}
@@ -51,22 +56,32 @@ def is_dormant_resume_required(completed: subprocess.CompletedProcess[str]) -> b
     return "resume_required" in diag or "explicitly resume" in diag
 
 
-def is_keyed_send_accepted(
+def _parse_keyed_send_receipt(
     completed: subprocess.CompletedProcess[str], *, idempotency_key: str
-) -> bool:
-    """Verify durable managed-message acceptance or deduplicated replay receipt."""
+) -> dict[str, object] | None:
+    """Verify durable managed-message acceptance and reject terminal non-delivery states."""
     if completed.returncode != 0:
-        return False
+        return None
     try:
         payload = json.loads(completed.stdout or "")
     except ValueError:
-        return False
-    return (
+        return None
+    if (
         isinstance(payload, dict)
         and payload.get("accepted") is True
         and payload.get("idempotency_key") == idempotency_key
         and payload.get("outcome") in {"queued", "duplicate"}
-    )
+        and payload.get("delivery_state") in {"queued", "handoff_committed"}
+    ):
+        return payload
+    return None
+
+
+def is_keyed_send_accepted(
+    completed: subprocess.CompletedProcess[str], *, idempotency_key: str
+) -> bool:
+    """Verify durable managed-message acceptance or deduplicated replay receipt."""
+    return _parse_keyed_send_receipt(completed, idempotency_key=idempotency_key) is not None
 
 
 def is_keyed_session_stopped(completed: subprocess.CompletedProcess[str]) -> bool:
@@ -80,6 +95,29 @@ def is_keyed_session_stopped(completed: subprocess.CompletedProcess[str]) -> boo
     return isinstance(payload, dict) and payload.get("reason") == "session_stopped"
 
 
+def _probe_session_status(
+    exe: list[str], session_id: str, *, timeout: float
+) -> str | None:
+    """Read current Bridge session status without mutating it."""
+    from .procutil import run_background_capture
+
+    probed = run_background_capture(
+        [*exe, "--json", "status", session_id],
+        timeout=timeout,
+    )
+    if probed is None or probed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(probed.stdout or "")
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("session_id") == session_id:
+        status = payload.get("status")
+        if isinstance(status, str) and status:
+            return status.casefold()
+    return None
+
+
 def strict_resume_dormant_session(
     exe: list[str], session_id: str, *, timeout: float
 ) -> Literal["resumed", "ambiguous", "refused"]:
@@ -87,10 +125,7 @@ def strict_resume_dormant_session(
     from .procutil import run_background_capture
 
     resumed = run_background_capture(
-        [
-            *exe, "--json", "resume", session_id,
-            "--all-projects", "--require-agent-hosting", "--strict",
-        ],
+        [*exe, *strict_resume_arguments(session_id)],
         timeout=timeout,
     )
     if resumed is None:
@@ -104,6 +139,35 @@ def strict_resume_dormant_session(
     if isinstance(payload, dict) and payload.get("session_id") == session_id:
         return "resumed"
     return "refused"
+
+
+def _ensure_queued_duplicate_awake(
+    exe: list[str],
+    session_id: str,
+    *,
+    policy: StartupTimeouts,
+    unavailable_exc: type[Exception],
+) -> None:
+    """Ensure a session holding a queued duplicate receipt is actually running, not stopped."""
+    status = _probe_session_status(
+        exe, session_id, timeout=min(policy.communication, policy.process),
+    )
+    if status in {"idle", "busy", "running", "starting"}:
+        return
+    if status == "stopped":
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
+        )
+        if wake == "resumed":
+            return
+        raise unavailable_exc(
+            f"Bridge queued duplicate receipt on stopped session {session_id} could not be "
+            "woken; replacement is not authorized"
+        )
+    raise unavailable_exc(
+        f"Bridge session {session_id} status ({status!r}) unproven for queued duplicate "
+        "receipt; replacement is not authorized"
+    )
 
 
 def resume_worker_keyed(
@@ -137,8 +201,21 @@ def resume_worker_keyed(
             trace.finish(result=result)
         return result
 
+    def _accept(result: subprocess.CompletedProcess[str]) -> bool:
+        receipt = _parse_keyed_send_receipt(result, idempotency_key=idempotency_key)
+        if receipt is None:
+            return False
+        if (
+            receipt.get("outcome") == "duplicate"
+            and receipt.get("delivery_state") == "queued"
+        ):
+            _ensure_queued_duplicate_awake(
+                exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
+            )
+        return True
+
     completed = _send_once()
-    if is_keyed_send_accepted(completed, idempotency_key=idempotency_key):
+    if _accept(completed):
         return True
     if is_keyed_session_stopped(completed):
         wake = strict_resume_dormant_session(
@@ -146,7 +223,7 @@ def resume_worker_keyed(
         )
         if wake in {"resumed", "ambiguous"}:
             completed = _send_once()
-            if is_keyed_send_accepted(completed, idempotency_key=idempotency_key):
+            if _accept(completed):
                 return True
         raise unavailable_exc(
             f"Bridge keyed continuation failed (exit {completed.returncode}) for dormant "

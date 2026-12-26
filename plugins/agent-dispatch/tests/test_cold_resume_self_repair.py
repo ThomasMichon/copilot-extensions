@@ -571,13 +571,7 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     assert bridge.resume_worker("sess-1", "continue") is True
     assert len(send_calls) == 2
     assert resume_calls == [
-        (
-            [
-                "agent-bridge", "--json", "resume", "sess-1",
-                "--all-projects", "--require-agent-hosting", "--strict",
-            ],
-            180.0,
-        )
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0)
     ]
 
     # Process ceiling strictly caps the wake timeout even when communication > process.
@@ -585,13 +579,7 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     resume_calls.clear()
     assert bridge.resume_worker("sess-1", "continue", timeout=30.0, startup_process=5.0) is True
     assert resume_calls == [
-        (
-            [
-                "agent-bridge", "--json", "resume", "sess-1",
-                "--all-projects", "--require-agent-hosting", "--strict",
-            ],
-            5.0,
-        )
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 5.0)
     ]
 
     # Non-dormant exit 69 still fails closed without calling resume.
@@ -664,12 +652,21 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         return subprocess.CompletedProcess(
             cmd,
             0,
-            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "queued"}),
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": "k-1",
+                    "outcome": "queued",
+                    "delivery_state": "queued",
+                }
+            ),
             "",
         )
 
     def fake_capture(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         resume_calls.append((list(argv), kwargs.get("timeout")))
+        if "status" in argv:
+            return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"stopped"}', "")
         return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
@@ -680,33 +677,73 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
     assert "--bridge" in send_calls[0] and "--all-projects" in send_calls[0]
     assert "--idempotency-key" in send_calls[0] and "k-1" in send_calls[0]
     assert resume_calls == [
-        (
-            [
-                "agent-bridge", "--json", "resume", "sess-1",
-                "--all-projects", "--require-agent-hosting", "--strict",
-            ],
-            180.0,
-        )
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0)
     ]
 
-    # Deduplicated replay receipt also confirms delivery.
+    # Queued duplicate receipt on a stopped session probes status and wakes before returning True.
+    resume_calls.clear()
     monkeypatch.setattr(
         bridge,
         "run_startup",
         lambda cmd, **_k: subprocess.CompletedProcess(
             cmd,
             0,
-            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "duplicate"}),
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": "k-1",
+                    "outcome": "duplicate",
+                    "delivery_state": "queued",
+                }
+            ),
             "",
         ),
     )
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert [argv for argv, _t in resume_calls] == [
+        ["agent-bridge", "--json", "status", "sess-1"],
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
+    ]
 
-    # Older/incompatible bridge (exit 2 or 69 or malformed JSON) fails closed without unkeyed fallback.
+    # Already handoff_committed duplicate succeeds without probing status/waking.
+    resume_calls.clear()
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": "k-1",
+                    "outcome": "duplicate",
+                    "delivery_state": "handoff_committed",
+                }
+            ),
+            "",
+        ),
+    )
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert resume_calls == []
+
+    # Terminal non-delivery states (removed, target_changed) and incompatible bridges fail closed.
     for bad in (
         subprocess.CompletedProcess(["agent-bridge"], 2, "", "unrecognized arguments: --bridge"),
         subprocess.CompletedProcess(["agent-bridge"], 69, '{"reason":"unsupported_durable_acceptance"}', ""),
         subprocess.CompletedProcess(["agent-bridge"], 0, '{"accepted":false}', ""),
+        subprocess.CompletedProcess(
+            ["agent-bridge"],
+            0,
+            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "duplicate", "delivery_state": "removed"}),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            ["agent-bridge"],
+            0,
+            json.dumps({"accepted": True, "idempotency_key": "k-1", "outcome": "duplicate", "delivery_state": "target_changed"}),
+            "",
+        ),
     ):
         monkeypatch.setattr(bridge, "run_startup", lambda _cmd, _b=bad, **_k: _b)
         with pytest.raises(bridge.BridgeUnavailable):
@@ -736,7 +773,14 @@ def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
         return subprocess.CompletedProcess(
             cmd,
             0,
-            json.dumps({"accepted": True, "idempotency_key": idem, "outcome": "queued"}),
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": idem,
+                    "outcome": "queued",
+                    "delivery_state": "queued",
+                }
+            ),
             "",
         )
 
@@ -834,12 +878,23 @@ def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_roll
                     "accepted": True,
                     "idempotency_key": idem,
                     "outcome": "duplicate" if already else "queued",
+                    "delivery_state": "queued",
                 }
             ),
             "",
         )
 
+    woke_on_stopped_dup: list[list[str]] = []
+
+    def fake_capture_dup(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        if "status" in argv:
+            st = "stopped" if not woke_on_stopped_dup else "idle"
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"session_id": "sess-1", "status": st}), "")
+        woke_on_stopped_dup.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture_dup)
 
     # 1. Initial send commits server-side, loses response (StartupOutcomeUnknown), then body stops (GONE)
     #    and rolls back to COLD.
@@ -909,6 +964,7 @@ def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_roll
     assert sup3.release_resumed_cold_tasks(now=1200.0) == 1
     assert sup4.release_resumed_cold_tasks(now=1200.0) == 0
     assert len(accepted_prompts) == 1
+    assert len(woke_on_stopped_dup) == 1
     done_task = queue.get(task.id)
     done_res = queue.get_reservation(res.key)
     assert done_task is not None and done_task.status == Status.STARTED
@@ -931,7 +987,14 @@ def test_cold_resume_keyed_closes_startup_when_released_during_send(
         return subprocess.CompletedProcess(
             cmd,
             0,
-            json.dumps({"accepted": True, "idempotency_key": idem, "outcome": "queued"}),
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": idem,
+                    "outcome": "queued",
+                    "delivery_state": "queued",
+                }
+            ),
             "",
         )
 
@@ -948,3 +1011,40 @@ def test_cold_resume_keyed_closes_startup_when_released_during_send(
     final_res = queue.get_reservation(res.key)
     assert final_res is not None and final_res.state == SpawnState.RELEASING
     assert final_res.startup_complete is True
+
+
+def test_cold_resume_upgrade_does_not_resend_pre_upgrade_unkeyed_live_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_dispatch import bridge
+
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    # Simulate a pre-upgrade supervisor that delivered unkeyed and failed finalization:
+    # reservation is SPAWNED (startup_complete=False), body is LIVE, no keyed-delivery file exists.
+    queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda *_a, **_k: pytest.fail("upgraded supervisor must not resend to legacy unkeyed LIVE reservation"),
+    )
+    upgraded = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert upgraded.release_resumed_cold_tasks(now=800.0) == 1
+    done_task = queue.get(task.id)
+    done_res = queue.get_reservation(res.key)
+    assert done_task is not None and done_task.status == Status.STARTED
+    assert done_res is not None and done_res.startup_complete is True
