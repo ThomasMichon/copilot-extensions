@@ -44,6 +44,7 @@ on:
     types: [opened, edited]
 jobs:
   metadata:
+    runs-on: ubuntu-latest
     env:
       GIT_HOST: forge.example.test
       REPO: ${{{{ github.repository }}}}
@@ -283,7 +284,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
         },
         {
             "worktree_id": "fixture", "worktree_path": str(root), "repo": "app",
-            "resources": [{"kind": "pr", "state": "active", "ref": _URL}],
+            "resources": [{"kind": "pr", "ref": _URL, "created_at": "2026-03-01T10:00:00Z"}],
             "prs": [{"repo": _REPO, "number": 7, "url": _URL, "branch": "topic",
                      "state": "open", "provider": "gitea", "head_sha": _HEAD,
                      "attribution_mode": "true", "attribution_explicit": True}],
@@ -568,11 +569,14 @@ def test_write_does_not_retry_or_echo_provider_content(
 
 @pytest.mark.parametrize("reason,detail", [
     ("no_claim", "unique active PR claim"), ("no_opening", "marker was absent"),
+    ("other_claim", "unique active PR claim"), ("duplicate_claim", "unique active PR claim"),
     ("wrong_action", "does not match this PR's identity"), ("ambiguous", "opening head is ambiguous"),
     ("older", "revision contract"), ("public", "configured private repository"),
     ("checker", "checker rejected"), ("untrusted_checker", "identical workflow and checker"),
     ("no_revision", "native content revision"), ("different_author", "authenticated author"),
     ("released", "unique active PR claim"), ("frozen_false", "frozen attribution policy"),
+    ("invalid_claim_state", "unique active PR claim"), ("opaque_claim", "unique active PR claim"),
+    ("invalid_claim_nonce", "unique active PR claim"),
     ("frozen_codename", "frozen attribution policy"), ("legacy_non_plaintext", "frozen attribution policy"),
     ("backfilled", "PR-specific plaintext policy"), ("status_not_required", "require the selected CI status"),
     ("unrelated_checker", "unique isolated Python failure gate"),
@@ -582,7 +586,13 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("wrong_status_sha", "not bound to the configured repository"),
     ("skipped_job", "conditional or non-blocking checker"),
     ("skipped_step", "conditional or non-blocking checker"),
-    ("preceding_step", "conditional or non-blocking checker"),
+    ("preceding_step", "exactly one checker/publisher step"),
+    ("following_step", "exactly one checker/publisher step"),
+    ("second_job", "exactly one job"), ("duplicate_job", "Cannot parse"),
+    ("container_job", "unsupported job or step shape"),
+    ("environment_job", "unsupported job or step shape"),
+    ("dynamic_runner", "unsupported job or step shape"),
+    ("invalid_step_env", "unsupported checker inputs"),
     ("unknown_checker_env", "unsupported checker inputs"),
     ("missing_run_url", "lacks the supported RUN_URL binding"),
     ("dependent_job", "conditional or non-blocking checker"),
@@ -621,6 +631,16 @@ def test_refusals_do_not_write(
         args += ["--opening-event", str(forge.event_path)]
     if reason == "no_claim":
         forge.record["resources"] = []
+    elif reason == "other_claim":
+        forge.record["resources"][0]["ref"] = _URL.replace("/7", "/8")
+    elif reason == "duplicate_claim":
+        forge.record["resources"].append({**forge.record["resources"][0], "state": "released"})
+    elif reason == "invalid_claim_state":
+        forge.record["resources"][0]["state"] = None
+    elif reason == "opaque_claim":
+        forge.record["resources"][0]["metadata_opaque"] = True
+    elif reason == "invalid_claim_nonce":
+        forge.record["resources"][0]["claim_nonce"] = 17
     elif reason == "wrong_action":
         forge.save_opened_event(action="synchronized")
     elif reason in ("ambiguous", "released"):
@@ -667,6 +687,19 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- if: false\n        shell: bash")
     elif reason == "preceding_step":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- run: exit 1\n      - shell: bash")
+    elif reason == "following_step":
+        forge.workflow_bytes += "      - run: exit 1\n"
+    elif reason in ("second_job", "duplicate_job"):
+        name = "metadata" if reason == "duplicate_job" else "secondary"
+        forge.workflow_bytes += f"  {name}:\n    runs-on: ubuntu-latest\n    steps: [{{run: 'exit 1'}}]\n"
+    elif reason == "container_job":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("    env:", "    container: python:3.12\n    env:")
+    elif reason == "environment_job":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("    env:", "    environment: protected\n    env:")
+    elif reason == "dynamic_runner":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("ubuntu-latest", "${{ vars.RECOVERY_RUNNER }}")
+    elif reason == "invalid_step_env":
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace("- shell: bash", "- env: ['not a mapping']\n        shell: bash")
     elif reason == "unknown_checker_env":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("GIT_HOST:", "POLICY_MODE: development\n      GIT_HOST:")
     elif reason == "missing_run_url":

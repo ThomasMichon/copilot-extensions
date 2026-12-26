@@ -100,7 +100,7 @@ def _remove_owned(
     if _not_found(found, container or name):
         if creation_unconfirmed:
             raise CheckerCleanupPending(
-                "Checker creation remains unconfirmed after immediate not-found; ownership receipt retained",
+                "Checker creation remains unconfirmed after name not-found; ownership receipt retained",
             )
         return
     match = re.fullmatch(r"([a-f0-9]{64}) ([a-f0-9]{32})", found.stdout.strip())
@@ -138,7 +138,10 @@ def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
                 lease.record(phase=phase, container=container)
             return result
 
-        _remove_owned(docker_call, owner=owner, name=lease.container_name, container=container)
+        _remove_owned(
+            docker_call, owner=owner, name=lease.container_name, container=container,
+            creation_unconfirmed=phase == "creating",
+        )
         lease.record(phase="settled")
 
 

@@ -186,10 +186,8 @@ def prove(
     ):
         raise RecoveryRefusal("Tracked PR association does not match the open source branch")
     claim = record.get("resources")
-    active_claims = [
-        item for item in claim
-        if isinstance(item, dict) and item.get("kind") == "pr" and item.get("state") == "active"
-        and url_key(item.get("ref")) == expected_url
+    exact_claims = [
+        item for item in claim if isinstance(item, dict) and url_key(item.get("ref")) == expected_url
     ] if isinstance(claim, list) else []
     creation = mapping(entry.get("creation"))
     if any(key.startswith("opening_") for key in creation):
@@ -215,7 +213,12 @@ def prove(
             raise RecoveryRefusal("Original opening head is ambiguous; current head is not evidence")
         fingerprint = hashlib.sha256(f"{url}\n{head}".encode()).hexdigest()
         candidates.append((head, "worktrees-creation", fingerprint))
-    if len(active_claims) != 1:
+    if (
+        len(exact_claims) != 1 or exact_claims[0].get("kind") != "pr"
+        or exact_claims[0].get("state", "active") != "active"
+        or exact_claims[0].get("metadata_opaque", False) is not False
+        or not isinstance(exact_claims[0].get("claim_nonce", ""), str)
+    ):
         raise RecoveryRefusal("Worktree lacks a unique active PR claim")
     mode = entry.get("attribution_mode")
     if mode != "true" or entry.get("attribution_explicit") is not True:

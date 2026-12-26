@@ -160,8 +160,9 @@ later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
 Native handles do not transfer across CLI exit. Caller-death containment
 does not prove that Docker has settled the request.
-An immediate `not found` after unconfirmed container creation does not
-release this receipt: the Docker daemon may still finish creating it.
+A name `not found` after unconfirmed container creation does not release
+this receipt, even after the client reboots: the Docker engine may still
+finish creating it.
 `attribution reclaim-checker --owner <owner>` can retire a matching unstarted
 or settled receipt on the same boot after acquiring the exclusive owner lock.
 The settled receipt remains until scratch cleanup completes; the command
@@ -171,8 +172,10 @@ If Docker was invoked, this command verifies
 the exact container name or ID and owner label on the local Docker endpoint
 before removal. An unreadable receipt or a same-boot native cleanup remains
 fenced; this command does not kill a host process or guess ownership.
-Recovery verifies the workflow is enabled and has no job strategy, dependencies or
-steps preceding the checker. Recovery also requires
+Recovery requires an enabled workflow with one job and one supported Bash
+checker/publisher step. Job containers, environments, strategies,
+dependencies and additional steps are not modeled and are refused.
+Recovery also requires
 an open same-repository PR, explicit plaintext policy, affirmative private
 visibility, and one active PR claim on the selected worktree.
 

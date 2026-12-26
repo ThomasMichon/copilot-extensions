@@ -32,6 +32,9 @@ _STATUS_ENV = {
     "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
 }
+_JOB_FIELDS = {"name", "runs-on", "steps", "env", "permissions", "defaults"}
+_STEP_FIELDS = {"name", "id", "run", "env", "shell"}
+_RUNNER_LABEL = re.compile(r"[A-Za-z0-9_.-]+")
 _CHECKOUT = (
     'cd "$WORK"\n'
     'git fetch --filter=tree:0 --no-tags origin "$BASE_SHA" "$HEAD_SHA"\n'
@@ -50,6 +53,14 @@ _SETUP = re.compile(
     r"(?:PYTHON=python3\n)?"
     r'''(?:command -v "\$PYTHON" >/dev/null 2>&1 \|\| PYTHON=python\n)?$'''
 )
+
+
+class _WorkflowLoader(yaml.BaseLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[object, object]:
+        data = super().construct_mapping(node, deep=deep)
+        if len(data) != len(node.value):
+            raise yaml.YAMLError("Duplicate workflow key")
+        return data
 
 
 def _validate_path(path: Path) -> None:
@@ -96,6 +107,21 @@ def _effective_shell(document: dict[str, object], job: dict[str, object], step: 
         **mapping(mapping(job.get("defaults")).get("run")),
     }
     return step.get("shell", defaults.get("shell"))
+
+
+def _modeled_runner(value: object) -> bool:
+    labels = value if isinstance(value, list) else [value]
+    return bool(labels) and all(isinstance(label, str) and _RUNNER_LABEL.fullmatch(label) for label in labels)
+
+
+def _modeled_defaults(layer: dict[str, object]) -> bool:
+    if "defaults" not in layer:
+        return True
+    defaults = layer["defaults"]
+    if not isinstance(defaults, dict) or defaults.keys() != {"run"}:
+        return False
+    run = defaults["run"]
+    return isinstance(run, dict) and run.keys() == {"shell"} and run["shell"] == "bash"
 
 
 def _declared_status_writable(document: dict[str, object], job: dict[str, object]) -> bool:
@@ -186,7 +212,7 @@ def checker_code(
         raise RecoveryRefusal("Expected a Gitea workflow, a Python checker and its exact required status context")
     workflow_bytes = _paired_file(driver, config, token, workflow, head=head, base=base)
     try:
-        document = mapping(yaml.load(workflow_bytes, Loader=yaml.BaseLoader))
+        document = mapping(yaml.load(workflow_bytes, Loader=_WorkflowLoader))
     except yaml.YAMLError:
         raise RecoveryRefusal("Cannot parse the trusted attribution workflow") from None
     triggers = mapping(document.get("on"))
@@ -200,49 +226,58 @@ def checker_code(
         raise RecoveryRefusal("Trusted workflow must explicitly validate pull request description edits")
     if "paths" in trigger or "paths-ignore" in trigger:
         raise RecoveryRefusal("Required attribution workflow cannot filter description edits by changed paths")
-    status = re.compile(r'"context"\s*:\s*"' + re.escape(context) + r'"')
-    matches: list[str | None] = []
-    for data in mapping(document.get("jobs")).values():
-        job = mapping(data)
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
-        for index, value in enumerate(steps):
-            step = mapping(value)
-            run = step.get("run")
-            if not isinstance(run, str) or not status.search(run):
-                continue
-            if any(_working_directory_override(layer) for layer in (document, job, step)):
-                raise RecoveryRefusal("Required attribution workflow has a working-directory override")
-            if _effective_shell(document, job, step) != "bash":
-                raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
-            if "strategy" in job:
-                raise RecoveryRefusal("Required attribution workflow must use a single job without a strategy")
-            if index != 0 or "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
-                raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
-            if not _declared_status_writable(document, job):
-                raise RecoveryRefusal("Required attribution workflow explicitly lacks code write permission")
-            endpoint = urlsplit(config.api_base)
-            trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}
-            bindings = {**mapping(document.get("env")), **mapping(job.get("env")), **mapping(step.get("env"))}
-            if any(bindings.get(key) != value for key, value in trusted_env.items()):
-                raise RecoveryRefusal("Required status is not bound to the configured repository and edited PR head")
-            opaque = {
-                "GH_TOKEN": "${{ github.token }}",
-                "RUN_URL": "${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}",
-            }
-            legacy_url = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            if bindings.get("RUN_URL") == legacy_url:
-                # Legacy workflow remains locally checkable, but its noncanonical run URL cannot confirm an edit.
-                opaque["RUN_URL"] = legacy_url
-            if "$RUN_URL" in run and bindings.get("RUN_URL") != opaque["RUN_URL"]:
-                raise RecoveryRefusal("Required attribution status publisher lacks the supported RUN_URL binding")
-            if bindings.get("GH_TOKEN") != opaque["GH_TOKEN"] or any(
-                key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()
-            ):
-                raise RecoveryRefusal("Required attribution workflow declares unsupported checker inputs")
-            matches.append(_checker_for_status(run, context))
-    if matches != [checker.as_posix()]:
+    jobs = mapping(document.get("jobs"))
+    if len(jobs) != 1:
+        raise RecoveryRefusal("Required attribution workflow must use exactly one job")
+    job = mapping(next(iter(jobs.values())))
+    steps = job.get("steps")
+    if not isinstance(steps, list) or len(steps) != 1:
+        raise RecoveryRefusal("Required attribution workflow must use exactly one checker/publisher step")
+    step = mapping(steps[0])
+    layers = (document, job, step)
+    if any(_working_directory_override(layer) for layer in layers):
+        raise RecoveryRefusal("Required attribution workflow has a working-directory override")
+    if "strategy" in job:
+        raise RecoveryRefusal("Required attribution workflow must use a single job without a strategy")
+    if "needs" in job or any(key in layer for layer in (job, step) for key in ("if", "continue-on-error")):
+        raise RecoveryRefusal("Required attribution workflow has a conditional or non-blocking checker")
+    if (
+        job.keys() - _JOB_FIELDS or step.keys() - _STEP_FIELDS
+        or not _modeled_runner(job.get("runs-on"))
+        or not all(_modeled_defaults(layer) for layer in (document, job))
+    ):
+        raise RecoveryRefusal("Required attribution workflow uses an unsupported job or step shape")
+    if _effective_shell(document, job, step) != "bash":
+        raise RecoveryRefusal("Required attribution workflow must use the supported Bash checkout step")
+    if not _declared_status_writable(document, job):
+        raise RecoveryRefusal("Required attribution workflow explicitly lacks code write permission")
+    endpoint = urlsplit(config.api_base)
+    trusted_env = {**_STATUS_ENV, "GIT_HOST": endpoint.netloc + endpoint.path.rstrip("/")}
+    bindings: dict[str, str] = {}
+    for layer in layers:
+        env = layer.get("env", {})
+        if not isinstance(env, dict) or any(not isinstance(key, str) or not isinstance(value, str)
+                                            for key, value in env.items()):
+            raise RecoveryRefusal("Required attribution workflow declares unsupported checker inputs")
+        bindings.update(env)
+    if any(bindings.get(key) != value for key, value in trusted_env.items()):
+        raise RecoveryRefusal("Required status is not bound to the configured repository and edited PR head")
+    opaque = {
+        "GH_TOKEN": "${{ github.token }}",
+        "RUN_URL": "${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}",
+    }
+    legacy_url = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    if bindings.get("RUN_URL") == legacy_url:
+        # Its noncanonical URL cannot be used to correlate an edit.
+        opaque["RUN_URL"] = legacy_url
+    run = step.get("run")
+    if isinstance(run, str) and "$RUN_URL" in run and bindings.get("RUN_URL") != opaque["RUN_URL"]:
+        raise RecoveryRefusal("Required attribution status publisher lacks the supported RUN_URL binding")
+    if bindings.get("GH_TOKEN") != opaque["GH_TOKEN"] or any(
+        key not in trusted_env and opaque.get(key) != value for key, value in bindings.items()
+    ):
+        raise RecoveryRefusal("Required attribution workflow declares unsupported checker inputs")
+    if not isinstance(run, str) or _checker_for_status(run, context) != checker.as_posix():
         raise RecoveryRefusal("Checker is not the unique isolated Python failure gate for the required CI status")
     return (
         _paired_file(driver, config, token, checker, head=head, base=base),

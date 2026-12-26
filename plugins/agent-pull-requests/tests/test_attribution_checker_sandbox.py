@@ -203,7 +203,7 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
-    with pytest.raises(custody.CheckerCleanupPending, match="immediate not-found; ownership receipt retained"):
+    with pytest.raises(custody.CheckerCleanupPending, match="name not-found; ownership receipt retained"):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
                                checker_path=Path("checks/checker.py"), state_root=tmp_path)
     receipt_path = tmp_path / "attribution-checker-inflight/receipt.json"
@@ -211,12 +211,19 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
     assert receipt["phase"] == "creating" and receipt["owner"] == owner and receipt["container_name"] == name
     assert [call[0] for call in calls] == ["image", "create", "container"]
 
-    exists = True
     with pytest.raises(custody.CheckerCleanupPending, match="not proven settled"):
         sandbox.reclaim_checker(tmp_path, tmp_path, owner)
     assert receipt_path.is_file() and len(calls) == 3
     monkeypatch.setattr(custody, "kernel_boot_identity", lambda: second)
     monkeypatch.setattr(sandbox, "kernel_boot_identity", lambda: second)
+    with pytest.raises(custody.CheckerCleanupPending, match="name not-found; ownership receipt retained"):
+        sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+    assert json.loads(receipt_path.read_bytes())["boot"] == first
+    assert calls[-1][0] == "container" and calls[-1][-1] == name
+    with pytest.raises(custody.CheckerCleanupPending, match="still owns its state receipt"):
+        with custody.checker_lease(tmp_path):
+            pytest.fail("new checker launched while engine create was uncertain")
+    exists = True
     sandbox.reclaim_checker(tmp_path, tmp_path, owner)
     assert calls[-1] == ["rm", "--force", _CONTAINER] and not receipt_path.exists()
 
@@ -240,7 +247,7 @@ def test_only_proven_preallocation_rejection_releases_missing_container_receipt(
 
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
-    message = "pinned image was missing" if terminal else "immediate not-found; ownership receipt retained"
+    message = "pinned image was missing" if terminal else "name not-found; ownership receipt retained"
     with pytest.raises(RecoveryRefusal, match=message):
         sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
                                checker_path=Path("checks/checker.py"), state_root=tmp_path)
