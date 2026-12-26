@@ -143,9 +143,7 @@ def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLea
             raise CheckerCleanupPending("Checker receipt contains an invalid container handle")
         if (data["phase"] == "starting") != (container is not None):
             raise CheckerCleanupPending("Checker receipt has contradictory container evidence")
-        lease = CheckerLease(directory, owner, current_boot)
-        # Reclamation itself now owns the record if Docker cleanup is interrupted.
-        lease.record(phase=data["phase"], container=container or "")
+        lease = CheckerLease(directory, owner, boot)
         yield lease, data["phase"], container or ""
         shutil.rmtree(directory)
 

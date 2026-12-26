@@ -54,16 +54,16 @@ def _native_executable(path: Path) -> str | None:
     return None
 
 
-def _windows_powershell() -> str | None:
-    selected = shutil.which("pwsh")
-    if selected is None:
+def _windows_powershell(environment: dict[str, str] | None = None) -> str | None:
+    selected = shutil.which("pwsh") if environment is None else None
+    if selected is None and environment is None:
         return None
-    candidate = _native_executable(Path(selected))
+    candidate = _native_executable(Path(selected)) if selected is not None else None
     if candidate is not None:
         return candidate
 
     # Store aliases and package images cannot run through this native Job boundary.
-    directories = [Path(item.strip('"')) for item in os.get_exec_path() if item]
+    directories = [Path(item.strip('"')) for item in os.get_exec_path(environment) if item]
     for variable in ("ProgramW6432", "ProgramFiles"):
         root = os.environ.get(variable)
         if root:
@@ -90,7 +90,7 @@ def run_command(
     if exclude_executables_under is not None:
         _require_external_executable(argv[0], exclude_executables_under)
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
-        interpreter = _windows_powershell()
+        interpreter = _windows_powershell(env) if exclude_executables_under is not None and env is not None else _windows_powershell()
         if not interpreter:
             raise NativeCommandNotStarted(
                 "the attributed Worktrees PowerShell command requires a native PowerShell "

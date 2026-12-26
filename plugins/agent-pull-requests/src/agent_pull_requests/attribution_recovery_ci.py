@@ -23,7 +23,7 @@ _GATE = re.compile(
 _STATUS_ENDPOINT = '"https://${GIT_HOST}/api/v1/repos/${REPO}/statuses/${HEAD_SHA}"'
 _CORRELATION_EXTRACT = (
     """  local edit\n"""
-    """  edit="$(python3 -I -c 'import json, os, re; body = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["pull_request"]["body"]; ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] if len(ids) == 1 else "")')"\n"""
+    """  edit="$(python3 -I -c 'import hashlib, json, os, re; event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); body = event["pull_request"]["body"]; previous = (event.get("changes") or {}).get("body", {}).get("from"); ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] + ":" + hashlib.sha256(previous.encode()).hexdigest() if event.get("action") == "edited" and isinstance(previous, str) and previous != body and len(ids) == 1 else "")')"\n"""
 )
 _STATUS_ENV = {
     "REPO": "${{ github.repository }}",
@@ -233,8 +233,12 @@ def checker_code(
                 raise RecoveryRefusal("Required status is not bound to the configured repository and edited PR head")
             opaque = {
                 "GH_TOKEN": "${{ github.token }}",
-                "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                "RUN_URL": "${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}",
             }
+            legacy_url = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            if bindings.get("RUN_URL") == legacy_url:
+                # Legacy workflow remains locally checkable, but its noncanonical run URL cannot confirm an edit.
+                opaque["RUN_URL"] = legacy_url
             if "$RUN_URL" in run and bindings.get("RUN_URL") != opaque["RUN_URL"]:
                 raise RecoveryRefusal("Required attribution status publisher lacks the supported RUN_URL binding")
             if bindings.get("GH_TOKEN") != opaque["GH_TOKEN"] or any(

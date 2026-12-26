@@ -224,20 +224,28 @@ After a confirmed write, the command reports `applied: true` and a separate
 `required_status: pending` receipt while it observes the native provider.
 For `success` or `failure`, the required context on the exact commit must
 link to the selected Gitea Actions run for this PR and include the edit's
-correlation value. The workflow should read `edit=<hex>` from the recovery
-audit comment in the edited event and publish `attribution-recovery:<hex>`
-as the status description (the status target remains the native run URL).
+correlation value and the digest of the provider's original body. The
+workflow uses the native `changes.body.from` field, not the fact that the
+current body contains a marker. That prevents a later title-only edit from
+proving this edit. The status target must be the canonical native run URL:
+`${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}`
+(Gitea includes the trailing slash in `server_url`).
 The supported optional publisher fragment goes immediately after
 `local state="$1" desc="$2"`:
 
 ```bash
   local edit
-  edit="$(python3 -I -c 'import json, os, re; body = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["pull_request"]["body"]; ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] if len(ids) == 1 else "")')"
+  edit="$(python3 -I -c 'import hashlib, json, os, re; event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); body = event["pull_request"]["body"]; previous = (event.get("changes") or {}).get("body", {}).get("from"); ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] + ":" + hashlib.sha256(previous.encode()).hexdigest() if event.get("action") == "edited" and isinstance(previous, str) and previous != body and len(ids) == 1 else "")')"
   if [ -n "$edit" ]; then desc="attribution-recovery:$edit"; fi
 ```
 
 A pre-existing green status, an unrelated run, or a status without the
-correlation never confirms recovery. If evidence is missing at
+correlation never confirms recovery. The qualified versions support
+revision-fenced writes, not necessarily authoritative CI readback: for
+example, stock Gitea 28.0.0 and 28.3.0 Actions do not include the previous
+body, and some status responses omit the publishing Actions identity. In
+those cases the command cannot confirm CI; it does not infer success from
+the same head or a linked run. If evidence is missing at
 `--status-timeout` (default 30 seconds, maximum 120), the result is
 `applied: true`, `required_status.state: unverified`, and exit 3. An
 observed failure also exits 3. Neither result repeats the description write.

@@ -15,12 +15,12 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from .attribution_checker_sandbox import check_isolated, reclaim_checker
-from .attribution_checker_executable import qualified_git
+from .attribution_checker_executable import qualified_git, worktrees_read_env
 from .attribution_recovery_ci import checker_code
 from .attribution_recovery_proof import (
     FIELD, RecoveryRefusal, mapping, prove, require_missing_source, sha, source_record, target_url, url_key,
 )
-from .attribution_recovery_status import observe_edit_status
+from .attribution_recovery_status import EditSubject, observe_edit_status
 from .attribution_recovery_ledger import opening_from_ledger
 from .create_attribution import source_comments
 from .github_contract import validate_repo_slug
@@ -95,6 +95,7 @@ def _live_pr(
 
 def _marker(
     args: argparse.Namespace, root: Path, project: str, repo: str, number: int, opening_head: str,
+    *, git: Path,
 ) -> str:
     try:
         prefix = resolve_worktrees_prefix(
@@ -111,6 +112,7 @@ def _marker(
              *(["--recovery-creation-receipt", str(args.creation_receipt)] if args.creation_receipt else [])],
             cwd=root, timeout=30, max_stdout_bytes=8192,
             exclude_executables_under=root,
+            env=worktrees_read_env(root, git),
         )
         prepared = mapping(json.loads(proc.stdout)) if proc.returncode == 0 else {}
     except RecoveryRefusal:
@@ -187,7 +189,8 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
             "Pre-edit CI scheduling cannot be proven by the author API: effective Actions permissions and skip policy unavailable",
         )
     cwd = Path.cwd()
-    with bind_config_git(qualified_git(_find_git_root(cwd) or cwd)):
+    git = qualified_git(_find_git_root(cwd) or cwd)
+    with bind_config_git(git):
         repo, number, config = resolve_pr_target(args, verb="update")
     if config.protocol != "gitea":
         raise RecoveryRefusal("This provider has no supported atomic PR description update; no recovery write is available")
@@ -235,7 +238,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         creation_path=args.creation_receipt, ledger_proof=ledger_evidence(),
     )
     opening_head, proof, fingerprint = evidence
-    marker = _marker(args, root, config.project, repo, number, opening_head)
+    marker = _marker(args, root, config.project, repo, number, opening_head, git=git)
     edit = hashlib.sha256(json.dumps(
         [url, repo_id, live["id"], revision, head, marker, fingerprint, at], separators=(",", ":"),
     ).encode()).hexdigest()
@@ -298,7 +301,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         raise RecoveryRefusal("PR or ownership evidence changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
     _require_enabled_workflow(driver, path, config, token, fresh_repo, args.checker_workflow)
-    if _marker(args, root, config.project, repo, number, opening_head) != marker:
+    if _marker(args, root, config.project, repo, number, opening_head, git=git) != marker:
         raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
     fresh = _read(driver, pull_path, config, token)
     if (
@@ -331,9 +334,12 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     branch = mapping(live.get("head"))["ref"]
     try:
         required = observe_edit_status(
-            driver, config, token, repo_id=repo_id, number=number, pr_id=live["id"], head=head, branch=branch,
-            workflow=args.checker_workflow.name, context=args.required_check, edit=edit,
-            body_digest=hashlib.sha256(composed.encode()).hexdigest(), revision=result["content_version"],
+            driver, config, token, subject=EditSubject(
+                repo_id=repo_id, number=number, pr_id=live["id"], head=head, branch=branch,
+                workflow=args.checker_workflow.name, context=args.required_check, edit=edit,
+                previous_digest=hashlib.sha256(body.encode()).hexdigest(),
+                body_digest=hashlib.sha256(composed.encode()).hexdigest(), revision=result["content_version"],
+            ),
             timeout=args.status_timeout,
         )
     except KeyboardInterrupt:

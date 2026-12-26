@@ -9,10 +9,12 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
+from update_driver.boot import kernel_boot_identity
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .attribution_checker_checkout import checker_checkout, valid_checker_path
@@ -104,14 +106,27 @@ def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
         docker = docker_command(source_root)
 
         def docker_call(*args: str) -> subprocess.CompletedProcess[Any]:
+            current = replace(lease, boot=kernel_boot_identity())
+            mutating = args[0] == "rm"
+            if mutating:
+                current.record(phase=phase, container=container)
             try:
-                return run_caller_owned(
+                result = run_caller_owned(
                     [docker, "--host", _docker_endpoint(), *args], cwd=lease.scratch,
                     env=_docker_env(lease.scratch), timeout=15, max_stdout_bytes=8192, max_stderr_bytes=8192,
                 )
             except OwnedCleanupError as error:
-                settle_native(error, lease.scratch, container or lease.container_name)
+                try:
+                    settle_native(error, lease.scratch, container or lease.container_name)
+                except CheckerCleanupPending:
+                    current.record(phase=phase, container=container)
+                    raise
+                if mutating:
+                    lease.record(phase=phase, container=container)
                 raise CheckerCleanupPending("Checker reclamation interrupted during native cleanup") from None
+            if mutating and result.returncode:
+                lease.record(phase=phase, container=container)
+            return result
 
         _remove_owned(docker_call, owner=owner, name=lease.container_name, container=container)
 

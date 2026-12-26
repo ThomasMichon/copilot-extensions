@@ -335,6 +335,63 @@ def test_real_lazy_dispatch_exposes_provider_neutral_command(tmp_path: Path) -> 
     assert "--tag" in result.stdout
 
 
+def test_shipped_attribution_command_reads_committed_policy_with_pinned_git(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    qualified = shutil.which("git")
+    assert qualified is not None
+    git = str(Path(qualified).resolve())
+    root, home = tmp_path / "source", tmp_path / "home"
+    policy = root / ".copilot-extensions/agent-worktrees/config.yaml"
+    policy.parent.mkdir(parents=True)
+    policy.write_text('pr:\n  source_attribution: true\n', encoding="utf-8")
+    state = home / ".producer"
+    (state / "worktrees").mkdir(parents=True)
+    config = state / "config.yaml"
+    config.write_text(json.dumps({
+        "repo_name": "producer", "repos": {"producer": {"anchor": str(root), "worktree_root": str(root)}},
+    }), encoding="utf-8")
+    head = "a" * 40
+    url = "https://forge.example.test/example/app/pulls/7"
+    (state / "worktrees/selected.yaml").write_text(json.dumps({
+        "worktree_id": "selected", "branch": "worktree/selected", "repo": "producer",
+        "machine": "fixture-machine", "platform": "linux", "worktree_path": str(root),
+        "prs": [{"number": 7, "repo": "example/app", "provider": "gitea", "state": "open", "url": url,
+                 "attribution_mode": "true", "attribution_explicit": True, "creation": {
+                     "opening_machine": "fixture-machine", "opening_policy": "plaintext", "opening_number": "7",
+                     "opening_url": url, "opening_worktree": "selected", "opening_marker_state": "absent",
+                     "opening_observed_head": head,
+                 }}],
+    }), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("GIT_", "AGENT_GIT_", "PYTHON", "COPILOT_EXTENSIONS_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), AGENT_HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
+    for args in (
+        ["init", "--template=", "-b", "main"], ["add", "."],
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture policy"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"], ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+    ):
+        subprocess.run([git, *args], cwd=root, env=env, check=True, capture_output=True, timeout=15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    policy.unlink()  # The policy must be read from the committed local ref, not the working tree.
+    shadow = root / ("git.exe" if os.name == "nt" else "git")
+    shadow.write_text("not a valid executable", encoding="utf-8")
+    shadow.chmod(0o700)
+    env.update(AGENT_GIT_EXECUTABLE=git, GIT_NO_LAZY_FETCH="1", NoDefaultCurrentDirectoryInExePath="1",
+               PATH=str(root) + os.pathsep + str(Path(git).parent))
+    process = subprocess.run(
+        [sys.executable, "-I", "-m", "agent_worktrees", "--project", "producer",
+         "attribution-prepare", "--config", str(config), "--json",
+         "--recovery-opening-head", head, "--recovery-number", "7", "--recovery-repo", "example/app"],
+        cwd=root, env=env, capture_output=True, text=True, timeout=25,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert process.returncode == 0, (process.stdout, process.stderr)
+    assert json.loads(process.stdout)["opening_plaintext"] is True
+
+
 def test_cli_error_is_explicit_and_tag_output_is_not_discarded(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:

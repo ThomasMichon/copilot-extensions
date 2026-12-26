@@ -226,7 +226,10 @@ def test_failed_initial_receipt_releases_unstarted_checker_lease(
         assert lease.scratch.is_dir()
 
 
-@pytest.mark.parametrize("case", ["previous_boot", "same_boot", "wrong_label", "preparing", "unstarted"])
+@pytest.mark.parametrize("case", [
+    "previous_boot", "same_boot", "wrong_label", "preparing", "unstarted",
+    "missing_docker", "unsettled_remove",
+])
 def test_reclaim_proves_boot_and_exact_container_ownership(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str,
 ) -> None:
@@ -245,15 +248,35 @@ def test_reclaim_proves_boot_and_exact_container_ownership(
 
     owner = pending[0]
     monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first if case in ("same_boot", "unstarted") else second)
+    monkeypatch.setattr(sandbox, "kernel_boot_identity", lambda: second)
     calls: list[list[str]] = []
 
     def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv[3:])
+        if argv[3] == "rm" and case == "unsettled_remove":
+            raise OwnedCleanupError(None)
         label = "a" * 32 if case == "wrong_label" else owner
         return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {label}", "")
 
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    if case == "missing_docker":
+        def missing(root: Path) -> str:
+            raise RecoveryRefusal("Docker unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sandbox, "docker_command", missing)
+            with pytest.raises(RecoveryRefusal, match="Docker unavailable"):
+                sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+        receipt = json.loads((tmp_path / "attribution-checker-inflight/receipt.json").read_text(encoding="utf-8"))
+        assert receipt["boot"] == first and receipt["container_id"] == _CONTAINER and calls == []
+    if case == "unsettled_remove":
+        monkeypatch.setattr(custody, "_PENDING", [])
+        with pytest.raises(custody.CheckerCleanupPending, match="cleanup remains unconfirmed"):
+            sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+        receipt = json.loads((tmp_path / "attribution-checker-inflight/receipt.json").read_text(encoding="utf-8"))
+        assert receipt["boot"] == second and receipt["container_id"] == _CONTAINER
+        return
     if case in ("same_boot", "wrong_label"):
         with pytest.raises(custody.CheckerCleanupPending):
             sandbox.reclaim_checker(tmp_path, tmp_path, owner)

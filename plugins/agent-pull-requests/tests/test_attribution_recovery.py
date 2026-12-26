@@ -168,8 +168,8 @@ class Forge:
         assert path == f"/repos/{_REPO}/pulls/7"
         return 200, copy.deepcopy(self.pull), {}
 
-    def status_http(self, method: str, url: str, **kwargs: Any) -> tuple[int, object, dict[str, str]]:
-        assert method == "GET" and self.writes, "observation is read-only and follows the confirmed edit"
+    def status_http(self, url: str, headers: dict[str, str], deadline: float) -> dict[str, Any]:
+        assert self.writes, "observation follows the confirmed edit"
         self.observed_reads += 1
         path = url.removeprefix(f"{_FORGE}/api/v1/repos/{_REPO}")
         target = f"{_FORGE}/{_REPO}/actions/runs/9"
@@ -179,20 +179,28 @@ class Forge:
             state = "failure" if self.observed_status == "failure" else "success"
             if self.observed_pending_first and self.observed_reads == 1:
                 state = "pending"
-            return 200, {"sha": _HEAD, "repository": {"id": 11}, "statuses": [{
+            status_row = {
                 "id": 7, "context": _CONTEXT, "status": state, "target_url": target,
-                "creator": {"id": -2, "login": "gitea-actions"},
-                "description": "old green status" if self.observed_status == "stale" else "attribution-recovery:" + edit,
-            }]}, {}
-        if path.startswith("/actions/workflows/"):
-            return 200, {"workflow_runs": [{
-                "html_url": target, "run_number": 9, "run_attempt": 1, "event": "pull_request",
-                "head_sha": _HEAD, "repository_id": 11, "path": "metadata.yml@refs/pull/7/head",
+                "creator": None if self.observed_status == "creator_missing" else {"id": -2, "login": "gitea-actions"},
+                "description": {
+                    "stale": "old green status", "title_only": "attribution-recovery:" + edit,
+                    "wrong_previous": "attribution-recovery:" + edit + ":" + "0" * 64,
+                }.get(self.observed_status, "attribution-recovery:" + edit + ":" + hashlib.sha256(_BODY.encode()).hexdigest()),
+            }
+            return {"sha": _HEAD, "repository": {"id": 11},
+                    "statuses": [status_row, status_row] if self.observed_status == "duplicate" else [status_row]}
+        if path == "/actions/runs/9":
+            return {
+                "id": "9" if self.observed_status == "malformed_run" else 9,
+                "html_url": target, "run_number": 47, "run_attempt": 1, "event": "pull_request",
+                "head_sha": _HEAD, "repository": {"id": 11}, "path": "metadata.yml@refs/pull/7/head",
                 "status": "completed", "conclusion": "failure" if self.observed_status == "failure" else "success",
                 "pull_requests": [{"id": 42, "number": 8 if self.observed_status == "foreign" else 7,
                                    "head": {"sha": _HEAD}}],
-            }]}, {}
-        return self.http(method, url, headers=kwargs["headers"])
+            }
+        _, body, _ = self.http("GET", url, headers=headers)
+        assert isinstance(body, dict)
+        return body
 
     def save_record(self) -> None:
         self.record_path.write_text(json.dumps(self.record), encoding="utf-8")
@@ -273,11 +281,13 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     monkeypatch.setattr(cli, "_watch_request", watch)
     monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda config: ResolvedToken("synthetic-fixture"))
     monkeypatch.setattr(attribution_recovery_ci, "http_request", instance.raw)
-    monkeypatch.setattr(attribution_recovery_status, "http_json_request", instance.status_http)
+    monkeypatch.setattr(attribution_recovery_status, "read_json", instance.status_http)
     peer = tmp_path / "installed" / "fixture-worktrees"
     monkeypatch.setattr(recovery, "resolve_worktrees_prefix", lambda *a, **k: [str(peer)])
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[0] == str(peer):
+            assert Path(kwargs["env"]["AGENT_GIT_EXECUTABLE"]).is_absolute()
+            assert kwargs["env"]["NoDefaultCurrentDirectoryInExePath"] == "1"
             assert argv[1:11] == ["--project", "app", "attribution-prepare", "--json",
                                 "--recovery-opening-head", _OPENING, "--recovery-number", "7",
                                 "--recovery-repo", _REPO]
@@ -336,6 +346,7 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert forge.observed_reads >= 5
     assert receipt["applied"] is True and receipt["content_version"] == 3
     assert receipt["required_status"]["state"] == "success"
+    assert receipt["required_status"]["run_id"] == 9 and receipt["required_status"]["run_number"] == 47
     assert receipt["at"] == preview["at"] and receipt["confirmation"] == preview["confirmation"]
     assert receipt["cache_invalidated"] is True
     assert forge.invalidations == [("pr_cache_invalidate", {
@@ -350,7 +361,11 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert len(forge.writes) == 1
 
 
-@pytest.mark.parametrize("status,expected", [("stale", "unverified"), ("foreign", "unverified"), ("failure", "failure")])
+@pytest.mark.parametrize("status,expected", [
+    ("stale", "unverified"), ("foreign", "unverified"), ("failure", "failure"),
+    ("title_only", "unverified"), ("creator_missing", "unverified"), ("wrong_previous", "unverified"),
+    ("duplicate", "unverified"), ("malformed_run", "unverified"),
+])
 def test_confirmed_write_reports_missing_or_failed_ci_without_replaying(
     forge: Forge, capsys: pytest.CaptureFixture[str], status: str, expected: str,
 ) -> None:
