@@ -204,9 +204,14 @@ API-host override cannot redirect that URL. Explicit tokens override all public
 and Enterprise aliases; absent tokens preserve ambient authentication. Missing,
 mismatched or malformed refs refuse qualification.
 Both tips are fenced before and after the local checks and read again after PR
-creation. A changed or unreadable post-create tip retains the PR identity for
-reconciliation, never automatic recreation. Local Git state alone is not
-authoritative remote evidence.
+creation. Immediately before provider PR creation, the selected claimant record
+is also revalidated under its short record lock (which is released before the
+network call) so a claimant that began finalizing or otherwise became ineligible
+during qualification is refused before any create call; if a race still occurs
+afterward, the separate post-create reconciliation retains the numbered PR
+identity rather than replaying creation. A changed or unreadable post-create
+tip retains the PR identity for reconciliation, never automatic recreation.
+Local Git state alone is not authoritative remote evidence.
 
 The checks do not replace validation hooks, provider review/merge gates,
 repository authority or native approval freshness. A receipt is auditable
