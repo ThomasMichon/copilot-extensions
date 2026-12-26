@@ -547,6 +547,28 @@ def test_a_malformed_registration_under_another_selection_retains_the_identity(f
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
 
+
+def test_a_malformed_dependent_identity_still_protects_its_readable_providers(fx: Fixture) -> None:
+    # beta's installed generation recorded no edges; its readable registration now declares alpha.
+    # An enabled alias selection of beta that cannot be read makes beta's merged verdict malformed,
+    # but its parsed edge still holds disabled alpha.
+    with_beta(fx)
+    edit_receipt(fx, BETA, dependencies=[])
+    alias = fx.source / "alias"
+    write(alias / ".github/plugin/marketplace.json", {"name": "adopter-alias", "plugins": []})
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(alias)}}
+    settings["enabledPlugins"] = {"alpha@adopter-local": False, "beta@adopter-local": True, "beta@adopter-alias": True}
+    write(path, settings)
+    remover = Remover()
+    for code, report in (retire(fx, dry_run=True), retire(fx, remover)):
+        assert code == supplementary.EXIT_OK and row(report, BETA)["action"] == "retain"
+        assert row(report)["action"] == "retain", report
+        assert f"still installed: {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+    assert remover.calls == [] and set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
+
 @pytest.mark.parametrize("enabled_alias", ["adopter-alias", "adopter-local"])
 def test_an_identity_selected_inconsistently_is_not_installed(fx: Fixture, enabled_alias: str) -> None:
     aliased(fx, {

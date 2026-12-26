@@ -1,0 +1,9 @@
+{
+  "comment": "supplementary: retirement holder checks keep every parsed dependency edge of an identity whatever its merged verdict; adopter paths with control characters or lone surrogates are rejected per source; an unexpected prefetch error never aborts planning",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

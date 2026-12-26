@@ -78,7 +78,8 @@ through the same owners as first-party applications.
    Every path taken from adopter data (catalog `source` and
    `metadata.pluginRoot`, registration paths, project locations) must be
    relative and normalized. An empty, absolute, `.`/`..`, `-`-leading,
-   NUL- or line-break-containing path is rejected for that source before
+   NUL-, line-break- or other control-character-containing path, or one that
+   is not valid UTF-8 text (such as a lone surrogate), is rejected for that source before
    it reaches Git. An enabled selection whose plugin directory is unsafe is
    `source-unavailable`, a disabled one stays `disabled`, and a path inside a
    registration makes that registration `malformed`. Unrelated sources still

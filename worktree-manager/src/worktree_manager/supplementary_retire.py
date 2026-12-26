@@ -367,15 +367,16 @@ def _finalize(
 def _dependencies(receipt: Mapping[str, Any], rows: Sequence[Mapping[str, object]]) -> set[str] | None:
     """An installed receipt's dependency edges, or ``None`` when neither it nor a row can say.
 
-    The installed generation's recorded edges always count; every readable registration of the
-    same identity (one per selection alias) adds its own.
+    The installed generation's recorded edges always count; every parsed registration of the same
+    identity (one per selection alias) adds its own, whatever its merged verdict: a malformed or
+    conflicting identity's readable edges still protect its providers.
     """
     edges: set[str] | None = None
     recorded = receipt.get("dependencies")
     if isinstance(recorded, list):
         edges = {str(dependency) for dependency in recorded}
     for row in rows:
-        if row.get("state") != "malformed" and isinstance(row.get("dependencies"), list):
+        if isinstance(row.get("dependencies"), list):
             edges = (edges or set()) | {str(dependency) for dependency in cast("list[object]", row["dependencies"])}
     return edges
 

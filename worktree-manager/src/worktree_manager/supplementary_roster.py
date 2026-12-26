@@ -380,9 +380,16 @@ def _binding(path: Path, cache: dict[str, object]) -> SourceBinding:
 
 
 def _prefetch(paths: Mapping[SourceBinding, Iterable[str]]) -> None:
-    """List and read every path a planning phase needs in one batch per pinned commit."""
+    """List and read every path a planning phase needs in one batch per pinned commit.
+
+    Prefetching only batches reads: whatever it leaves unread, ``_show`` reads and reports for the
+    selection that owns the path, so one repository's batch can never abort its peers' planning.
+    """
     for binding, wanted in paths.items():
-        _reader(binding).prefetch(wanted)
+        try:
+            _reader(binding).prefetch(wanted)
+        except Exception:  # noqa: BLE001 -- backstop; failures resurface per selection in ``_show``
+            continue
 
 
 def _prefetch_projects(registrations: Mapping[SourceBinding, Iterable[str]], cache: dict[str, object]) -> None:

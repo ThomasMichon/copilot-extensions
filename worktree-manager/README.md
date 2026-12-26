@@ -166,7 +166,8 @@ unresolved source blocks and then reports `partial` (exit 3). Committed source
 bytes are read in batches per pinned commit (one tree listing and one
 `git cat-file --batch` per planning phase) and cached for the process.
 Adopter-supplied paths that are unsafe as Git input (empty, absolute, `.`/`..`,
-leading `-`, NUL or line break) never reach Git: they make only their own
+leading `-`, control characters, or text that is not valid UTF-8) never reach
+Git: they make only their own
 selection `source-unavailable` (or `disabled`) or registration `malformed`.
 A Git read failure (failed listing, missing object, dying or garbled batch
 reader) is retried once on a fresh process, then scoped the same way: the owning
@@ -210,8 +211,8 @@ of one repository) merges by one rule in `plan`, `install`, `which` and
 `retire`: all disabled is `disabled`; any malformed or unavailable selection
 makes it `malformed` (dependents are blocked naming that selection); any other
 mix, such as one enabled and one disabled, is a `conflict`. Retire retains a
-merged `malformed` or `conflict` identity, every readable registration's
-dependencies protect its providers, and `install` never installs it. Every
+merged `malformed` or `conflict` identity, every parsed registration's
+dependencies protect its providers whatever the identity's merged verdict, and `install` never installs it. Every
 registration applicable to this platform that parsed a name or commands claims
 them in namespace checks, whatever its state, so a command shared with a
 conflicted, malformed or disabled registration blocks every claimant.

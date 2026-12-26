@@ -37,7 +37,8 @@ extensions:
   peers and never an implicit removal. A malformed row keeps the metadata that
   parsed (name, commands, dependencies) so `plan` and `which` attribute it.
 - Adopter-supplied paths unsafe as Git argv or batch input (empty, absolute,
-  `.`/`..` segments, leading `-`, NUL or line break) are rejected per source
+  `.`/`..` segments, leading `-`, NUL, line break or other control character,
+  or text that is not valid UTF-8 such as a lone surrogate) are rejected per source
   before reaching Git: an unsafe plugin directory makes that selection
   `source-unavailable` (or `disabled`), and an unsafe registration path makes
   the registration `malformed`.

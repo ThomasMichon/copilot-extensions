@@ -198,7 +198,7 @@ def test_registration_templates_stay_valid(adopter: tuple[Path, Path]) -> None:
     assert by_id(plan(harness, platform="linux"))["plugin:alpha@owner/adopter/alpha"]["state"] == "required"
 
 
-UNSAFE = ["x\0y", "x\ny", "x\ry", "-x", "x/-y", "/x", "C:/x", "x//y", "x/./y", "x/../y", ""]
+UNSAFE = ["x\0y", "x\ny", "x\ry", "x\ty", "x\x7fy", "x\x85y", "x\ud800y", "x\udfff", "-x", "x/-y", "/x", "C:/x", "x//y", "x/./y", "x/../y", ""]
 
 
 @pytest.mark.parametrize("path", UNSAFE)
@@ -223,6 +223,7 @@ def test_unsafe_paths_never_reach_git(adopter: tuple[Path, Path], monkeypatch: p
 @pytest.mark.parametrize("field, value", [
     ("source", "./plugins/x\0y"), ("source", "./plugins/x\ny"), ("source", "./-x"),
     ("pluginRoot", "plugins\0"), ("pluginRoot", "-plugins"),
+    ("source", "./plugins/x\ud800y"), ("source", "./plugins/x\ty"), ("pluginRoot", "plugins\udc80"),
 ])
 def test_an_unsafe_catalog_path_is_isolated_to_its_selection(
     adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, field: str, value: str,

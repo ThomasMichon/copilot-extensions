@@ -143,6 +143,27 @@ def test_a_batch_reader_that_dies_once_is_restarted(
     assert len(calls) <= 20, calls
 
 
+@pytest.mark.parametrize("scope", ["one-source", "every-source"])
+def test_an_unexpected_prefetch_error_never_aborts_planning(
+    adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str,
+) -> None:
+    # Prefetching only batches reads: if a batch raises something unforeseen, the per-path reads
+    # that follow produce the same plan.
+    harness, _source = adopter
+    bad = bad_source(tmp_path, harness, enabled=True)
+    committed.clear()
+    clean = plan(harness, [bad], platform="linux")
+    assert by_id(clean)["plugin:bad@owner/bad/bad"]["state"] == "required"
+
+    def broken(self: committed.CommitReader, paths: object) -> None:
+        if scope == "every-source" or _same(self.root, bad):
+            raise RuntimeError("unforeseen prefetch failure")
+
+    committed.clear()
+    monkeypatch.setattr(committed.CommitReader, "prefetch", broken)
+    assert plan(harness, [bad], platform="linux") == clean
+
+
 def test_merged_state_is_one_rule() -> None:
     merged_state = roster.merged_state
     assert merged_state(["candidate"]) == ("candidate", None)

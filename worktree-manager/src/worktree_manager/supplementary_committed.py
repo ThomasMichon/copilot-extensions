@@ -66,6 +66,12 @@ def path_violation(path: str) -> str | None:
         return "is empty"
     if any(character in path for character in "\0\n\r"):
         return "contains a NUL or line break"
+    if any(ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in path):
+        return "contains a control character"
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return "is not valid UTF-8 text"
     if PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive or PureWindowsPath(path).is_absolute():
         return "is absolute"
     for part in path.split("/"):
@@ -115,6 +121,12 @@ class CommitReader:
 
         Never raises: a failed listing or batch leaves its paths unread, for ``show`` to retry once.
         """
+        try:
+            self._prefetch(paths)
+        except _GIT_ERRORS:
+            pass  # prefetching is only batching; ``show`` reads and reports each path itself
+
+    def _prefetch(self, paths: Iterable[str]) -> None:
         pending = sorted({path for path in paths if path_violation(path) is None and path not in self._entries})
         chunk: list[str] = []
         size = 0
