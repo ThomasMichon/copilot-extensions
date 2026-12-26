@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -239,8 +240,32 @@ def installed_item(source: str, home: Path, cache: Path) -> dict[str, Any]:
     }
 
 
+def _github_origin(source: dict[str, Any]) -> dict[str, Any] | None:
+    """Express a GitHub ``github`` or ``git`` HTTPS origin as one comparable form."""
+    if source.get("source") == "github":
+        repo = source.get("repo")
+        return {**source, "repo": repo.casefold()} if isinstance(repo, str) else None
+    url = source.get("url")
+    if source.get("source") != "git" or not isinstance(url, str):
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path.strip("/").removesuffix(".git")
+    if (
+        parsed.scheme.casefold() != "https" or (parsed.hostname or "").casefold() != "github.com"
+        or parsed.port is not None or parsed.username or parsed.password
+        or parsed.query or parsed.fragment or path.count("/") != 1 or not all(path.split("/"))
+    ):
+        return None
+    rest = {key: value for key, value in source.items() if key not in {"source", "url"}}
+    return {**rest, "source": "github", "repo": path.casefold()}
+
+
 def _same_marketplace_definition(registration: Any, definition: Any) -> bool:
-    """Compare marketplace definitions, treating GitHub owner/repo case-insensitively."""
+    """Compare marketplace definitions, treating one GitHub origin's spellings as equal.
+
+    ``github`` owner/repo is case-insensitive, and an ``https://github.com/owner/repo``
+    ``git`` URL names the same origin.
+    """
     if registration == definition:
         return True
     if not isinstance(registration, dict) or not isinstance(definition, dict):
@@ -248,15 +273,11 @@ def _same_marketplace_definition(registration: Any, definition: Any) -> bool:
     left, right = registration.get("source"), definition.get("source")
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
-    if left.get("source") != "github" or right.get("source") != "github":
-        return False
-    left_repo, right_repo = left.get("repo"), right.get("repo")
-    if not isinstance(left_repo, str) or not isinstance(right_repo, str):
-        return False
-    if left_repo.casefold() != right_repo.casefold():
+    left_origin, right_origin = _github_origin(left), _github_origin(right)
+    if left_origin is None or left_origin != right_origin:
         return False
     return (
-        {**registration, "source": {**left, "repo": right_repo}} == definition
+        {**registration, "source": right} == definition
     )
 
 
