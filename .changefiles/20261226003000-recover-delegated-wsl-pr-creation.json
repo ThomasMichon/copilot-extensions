@@ -1,0 +1,13 @@
+{
+  "comment": "Resolve delegated Windows-to-WSL PR credential helpers in the target execution environment with pre-push validation, and support guarded reconciliation and retained finalization for unnumbered pushed-only publishing attempts.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

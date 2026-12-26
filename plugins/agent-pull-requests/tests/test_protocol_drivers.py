@@ -820,6 +820,144 @@ def test_review_fixes_gitea_automerge_refusal_pagination_and_wip_listing() -> No
         srv.close()
 
 
+def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mismatch(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.protocol_token_command import resolve_token_command
+
+    root = tmp_path / ".agent-vault"
+    slot = root / "versions" / "1.9.0" / "bin"
+    slot.mkdir(parents=True)
+    (root / "current-version").write_text("1.9.0\n", encoding="utf-8")
+
+    cmd = (
+        'v=$(cat "C:\\Users\\O\'Connor\\.agent-vault\\current-version") && '
+        "C:/Users/alice/.agent-vault/versions/$v/Scripts/agent-vault.exe get --entry forge/pr"
+    )
+    resolved, env = resolve_token_command(
+        cmd,
+        env={
+            "HOME": "/home/synthetic-wsl",
+            "AGENT_VAULT_HOME": r"C:\Users\alice\.agent-vault",
+            "USERPROFILE": r"C:\Users\alice",
+        },
+        execution_os="posix",
+        home=tmp_path,
+    )
+    assert f'"{root.as_posix()}/current-version"' in resolved
+    assert '"$v"' in resolved and "'$v'" not in resolved
+    assert "O'Connor" not in resolved and "C:/Users/alice" not in resolved
+    assert "AGENT_VAULT_HOME" not in env and "USERPROFILE" not in env
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    with pytest.raises(ProtocolError) as exc_info:
+        resolve_token_command(
+            cmd,
+            env={"HOME": empty_home.as_posix()},
+            execution_os="posix",
+            home=empty_home,
+        )
+    assert "alice" not in str(exc_info.value) and "Alice Smith" not in str(exc_info.value) and "C:\\" not in str(exc_info.value)
+
+    with pytest.raises(ProtocolError) as ctx_err:
+        resolve_token_command(
+            "agent-vault get forge/token",
+            env={
+                "HOME": tmp_path.as_posix(),
+                "COPILOT_EXTENSIONS_CONTEXT": r"C:\Users\alice\.copilot-extensions\cell\install.json",
+            },
+            execution_os="posix",
+            home=tmp_path,
+        )
+    assert "alice" not in str(ctx_err.value) and "C:\\" not in str(ctx_err.value)
+
+
+def test_standalone_run_create_new_refuses_before_push_when_helper_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    from agent_pull_requests import standalone_create_merge as scm
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    pushed: list[Any] = []
+    fake_cfg = ResolvedRepoConfig(
+        repo="org/app",
+        protocol="gitea",
+        perspective="author",
+        api_base="https://forge.example/gitea",
+        token_command="nonexistent-helper-for-test-99999 get token",
+        default_branch="main",
+    )
+    monkeypatch.setattr(scm, "resolve_cwd", lambda _args: repo_dir)
+    monkeypatch.setattr(scm, "resolve_project", lambda _args: None)
+    monkeypatch.setattr(scm, "resolve_local_worktree_id", lambda *_a, **_k: None)
+    monkeypatch.setattr(scm, "resolve_target_with_master", lambda *_a, **_k: ("org/app", None, fake_cfg, None))
+    monkeypatch.setattr(scm, "validate_checkout_push_binding", lambda *_a, **_k: None)
+    monkeypatch.setattr(scm, "current_git_branch", lambda *_a, **_k: "feature/work")
+    monkeypatch.setattr(scm, "current_git_head_sha", lambda *_a, **_k: "a" * 40)
+    monkeypatch.setattr(scm, "latest_git_commit_subject", lambda *_a, **_k: "Feature work")
+    monkeypatch.setattr(scm, "git_push_branch", lambda *a, **k: pushed.append((a, k)))
+
+    args = argparse.Namespace(
+        command="create",
+        repo="org/app",
+        head=None,
+        base=None,
+        title="Feature work",
+        body="",
+        body_file=None,
+        draft=False,
+        new=True,
+        no_open=False,
+        no_attribution=True,
+        branch="feature/work",
+        topic="",
+        dry_run=False,
+        json=True,
+        key="",
+        allow_mentions=False,
+        confirm_fork=False,
+        claimant_dir=None,
+        source_workspace=None,
+        expected_head=None,
+        config=None,
+    )
+    rc = scm.run_create(args, state_root=tmp_path / "state")
+    assert rc != 0
+    assert not pushed
+    out = capsys.readouterr().out
+    assert "token" in out.lower() or "error" in out.lower()
+
+    # A completed create --key receipt must replay cleanly even when the helper is unavailable.
+    from agent_pull_requests.cli_idempotency import IdempotencyLedger
+
+    ledger_db = tmp_path / "idempotency.db"
+
+    class _TestLedger(IdempotencyLedger):
+        def __init__(self) -> None:
+            super().__init__(ledger_db)
+
+    monkeypatch.setattr(scm, "IdempotencyLedger", _TestLedger)
+    scope = "create:gitea:https://forge.example/gitea:org/app"
+    fp = IdempotencyLedger.fingerprint({
+        "repo": "org/app", "api_base": "https://forge.example/gitea",
+        "head": "feature/work", "source_head_sha": "a" * 40,
+        "base": "main", "title": "Feature work", "body": "", "draft": False,
+    })
+    seeded = _TestLedger()
+    tok_id, _ = seeded.acquire_or_wait(scope, "replay-key-1", fp)
+    seeded.complete(scope, "replay-key-1", tok_id, {
+        "repo": "org/app", "number": 88, "url": "https://forge.example/gitea/org/app/pulls/88",
+    })
+    args.key = "replay-key-1"
+    assert scm.run_create(args, state_root=tmp_path / "state") == 0
+    assert not pushed
+    replay_payload = json.loads(capsys.readouterr().out)
+    assert replay_payload["number"] == 88
+
+
 def test_review_fixes_ado_commented_preserves_vote_commit_binding_and_inline_comments() -> None:
     reviewer_puts = 0
     posted_threads: list[dict[str, Any]] = []
