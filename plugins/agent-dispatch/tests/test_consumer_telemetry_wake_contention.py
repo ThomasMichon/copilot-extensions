@@ -13,7 +13,7 @@ from tests._helpers import RepoDefaultingQueue
 
 
 @pytest.mark.parametrize("operation", ["recover", "claim"])
-@pytest.mark.parametrize("outbox", ["wake", "verification"])
+@pytest.mark.parametrize("outbox", ["wake", "verification", "run-waiter"])
 def test_empty_wake_poll_does_not_wait_for_unrelated_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, outbox: str,
 ) -> None:
@@ -25,11 +25,48 @@ def test_empty_wake_poll_does_not_wait_for_unrelated_writer(
             assert queue.recover_inflight_verification_requests(now=1000.0) == 0
         elif outbox == "verification":
             assert queue.claim_due_verification_request(now=1000.0) is None
+        elif outbox == "run-waiter" and operation == "recover":
+            assert queue.recover_inflight_run_waiter_wakes(now=1000.0) == 0
+        elif outbox == "run-waiter":
+            assert queue.claim_due_run_waiter_wake(now=1000.0) is None
         elif operation == "recover":
             assert queue.recover_inflight_wakes(now=1000.0) == 0
         else:
             assert queue.claim_due_wake(now=1000.0) is None
         assert writer.in_transaction
+
+
+def test_detached_waiter_poll_rechecks_due_time_and_lease_after_idle_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = RepoDefaultingQueue(tmp_path / "tasks.db")
+    owner = "host-a/workspace-a"
+    task = queue.create("fixture")
+    queue.claim_one(owner, task_id=task.id)
+    queue.start(task.id, owner, owner_session_id="session-a")
+    queue.suspend(task.id, owner, reason="fixture")
+    waiter = queue.register_run_waiter(
+        task.id, pid=101, host="host-a", start_token="fixture", resume_worktree=owner,
+        command=["sleep", "1"], now=1000.0,
+    )
+    queue.recover_dead_run_waiter(
+        task.id, generation=waiter["generation"], reason="fixture", message="wake",
+        sender="agent-dispatch-run-waiter-recovery", now=1001.0,
+    )
+    monkeypatch.setattr(queue_module, "_BUSY_TIMEOUT_MS", 100)
+    with queue._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert queue.claim_due_run_waiter_wake(now=1000.0) is None
+        assert writer.in_transaction
+    claimed = queue.claim_due_run_waiter_wake(now=1001.0)
+    assert claimed is not None
+    with queue._connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert queue.recover_inflight_run_waiter_wakes(now=1060.0) == 0
+        assert writer.in_transaction
+    assert queue.recover_inflight_run_waiter_wakes(now=1061.0) == 1
+    recovered = queue.claim_due_run_waiter_wake(now=1061.0)
+    assert recovered is not None and recovered.id == claimed.id and recovered.attempts == 2
 
 
 def test_empty_observations_do_not_hide_a_later_wake(tmp_path: Path) -> None:
