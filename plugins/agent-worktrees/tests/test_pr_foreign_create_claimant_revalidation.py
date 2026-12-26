@@ -379,3 +379,68 @@ def test_refuses_when_claimant_record_lock_times_out_before_create(
     assert "busy" in result["error"]
     assert "publication_state" not in result
     assert backend.calls == []
+
+
+def test_refuses_nonce_free_legacy_claimant_replaced_with_different_started_at(
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: tuple[Path, str],
+) -> None:
+    tracking_d, wid = _tracking_setup
+    rec_path = tracking_d / f"{wid}.yaml"
+    rec = tracking.load_record(rec_path)
+    rec.creation_nonce = ""
+    rec.started_at = "2026-12-25T00:00:00"
+    rec_path.unlink()
+    tracking.save_record(rec, rec_path)
+
+    resolution = _foreign_resolution(
+        publication_checks=PublicationChecksConfig(), source_attribution=False,
+    )
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", lambda *_: resolution)
+    backend = _FakeProvider(result=_FakePull(url="https://forge.invalid/84", number=84))
+    monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
+
+    def replace_legacy_incarnation(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        replacement = tracking.load_record(rec_path)
+        replacement.started_at = "2026-12-26T00:00:00"
+        rec_path.unlink()
+        tracking.save_record(replacement, rec_path)
+        return {"ok": True, "head": "a" * 40}
+
+    monkeypatch.setattr(pr_foreign_checks, "qualify", replace_legacy_incarnation)
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="fix",
+        attribution=False, source_workspace="source", expected_head="a" * 40,
+    )
+    assert "incarnation changed" in result["error"]
+    assert "publication_state" not in result
+    assert backend.calls == []
+
+
+def test_refuses_when_claimant_record_becomes_malformed_with_overflow_during_qualification(
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: tuple[Path, str],
+) -> None:
+    tracking_d, wid = _tracking_setup
+    rec_path = tracking_d / f"{wid}.yaml"
+    resolution = _foreign_resolution(publication_checks=PublicationChecksConfig())
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", lambda *_: resolution)
+    backend = _FakeProvider(result=_FakePull(url="https://forge.invalid/85", number=85))
+    monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
+
+    def corrupt_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raw = rec_path.read_text(encoding="utf-8")
+        rec_path.write_text(
+            raw.replace("resume_count: 0", "resume_count: .inf"),
+            encoding="utf-8",
+        )
+        return {"ok": True, "head": "a" * 40}
+
+    monkeypatch.setattr(pr_foreign_checks, "qualify", corrupt_record)
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="fix",
+        source_workspace="source", expected_head="a" * 40,
+    )
+    assert "could not be verified before PR creation" in result["error"]
+    assert "publication_state" not in result
+    assert backend.calls == []

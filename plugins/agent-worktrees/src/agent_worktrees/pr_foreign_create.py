@@ -68,8 +68,10 @@ def _claimant_ineligibility_reason(
                 f"Selected claimant worktree {worktree_id!r} identity changed "
                 "before PR creation; reload it before retrying."
             )
-        if (fresh.machine, fresh.execution_machine, fresh.creation_nonce) != (
-            pre_record.machine, pre_record.execution_machine, pre_record.creation_nonce,
+        if (
+            fresh.machine, fresh.execution_machine, fresh.creation_nonce, fresh.started_at,
+        ) != (
+            pre_record.machine, pre_record.execution_machine, pre_record.creation_nonce, pre_record.started_at,
         ):
             return (
                 f"Selected claimant worktree {worktree_id!r} incarnation changed "
@@ -120,7 +122,7 @@ def _revalidate_claimant_before_create(
             f"Selected claimant worktree {worktree_id!r} record is busy; "
             "refusing foreign PR creation before calling the provider."
         )
-    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, yaml.YAMLError) as exc:
         return (
             f"Selected claimant worktree {worktree_id!r} record could not be "
             f"verified before PR creation: {exc}"
