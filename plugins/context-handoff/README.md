@@ -300,10 +300,11 @@ handoffs, intent records, the extension or the payload-local CLI.
 
 ## Verify
 
-Check `/instructions` for `context-handoff:awareness` and
-`context-handoff:handoff-fallback` in a fresh session. They carry the
-native-first decision and the fallback procedure. Do not expect a generated
-guidance file. Discovery alone does not prove model use or tool readiness.
+Check `/instructions` for `context-handoff:awareness` in a fresh session. It
+points to the `context-handoff` skill (which owns the native-first rollover and
+fallback procedures) plus the payload-local CLI fallback. Do not expect a
+generated guidance file. Discovery alone does not prove model use or tool
+readiness.
 
 A loaded extension exposes `generate_handoff_prompt`, `save_handoff_prompt`,
 `consume_handoff`, and `trigger_handoff`, plus `/handoff-continue` and

@@ -1,6 +1,0 @@
----
-description: 'Locate the source owner before editing'
-alwaysApply: true
----
-
-[owner: agent-worktrees] A local tool index covers only that repo. For plugin or external tools use `agent-worktrees related resolve <name>` and `working-cross-repo`; never edit installed copies.

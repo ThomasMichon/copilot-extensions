@@ -10,7 +10,7 @@ from typing import Any
 
 from . import config as cfg, creation_repair_identity as identity
 from . import creation_tail_repair as creation, execution_spaces, finalize_lock
-from . import git_ops, launch_admission, paired_allocation_location
+from . import git_longpaths, git_ops, launch_admission, paired_allocation_location
 from . import paired_claims, procs, repos, sessions, state_root, tracking, worktree_creation
 from . import worktree_lifecycle
 from . import checkout_hydration_catalog
@@ -147,6 +147,7 @@ def recover(
         if not apply:
             return report
         paired_retained_checkout.require_local_checkout_support(root.path)
+        git_longpaths.ensure_repository(root.path)
         receiving = cfg.load_project_config(root.repo, include_control_plane_related_pr=False)
         child_path = cfg.project_dir(root.repo) / "worktrees" / f"{worktree_id}-k.yaml"
         initial = (record.creation_nonce, record.worktree_path, record.branch, record.pair_id, record.pair_ref)

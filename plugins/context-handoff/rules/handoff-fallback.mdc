@@ -1,8 +1,0 @@
----
-description: 'Transfer unfinished work without losing custody'
-alwaysApply: true
----
-
-[owner: context-handoff] For a real transfer use the `context-handoff` skill. Quiesce first: capture results, stop owned shells (`stop_powershell`/`stop_bash`), wait out agents; if unsafe under pressure record what remains running and why. Always stop owned schedules, no exception. THEN sync via the guarded `sync-worktree`, not raw rebase; record any failure.
-Audit unresolved work. Preserve source references, authority limits, holds and external state; the brief grants nothing. Use `generate_handoff_prompt`, `save_handoff_prompt`, then `trigger_handoff` directly for required pressure; ask first for turn-end follow-ups unless pre-authorized. Relay the seed verbatim. Transfer is not completion. Only `auto` signals live pickup; default `manual-only` stores a seed, never manages processes.
-CLI fallback: `node <plugin-root>/extensions/context-handoff/handoff-cli.mjs help` for `save`, `trigger` and `consume --locator <kind>:<id>`. Report an existing claimant; verify lineage and head before continuing. Never kill panes manually. If no store or Node, save a private session brief for manual pickup.

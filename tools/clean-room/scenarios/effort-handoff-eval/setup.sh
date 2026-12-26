@@ -68,7 +68,7 @@ for plugin in agent-worktrees agent-logger context-handoff efforts; do
     fi
 done
 
-for rule in awareness handoff-fallback; do
+for rule in awareness; do
     path="$PAYLOAD_ROOT/context-handoff/rules/$rule.mdc"
     if grep -qx 'alwaysApply: true' "$path" && grep -qF '[owner: context-handoff]' "$path"; then
         pass "context-handoff $rule rule present; the decision probe checks model visibility"
