@@ -131,7 +131,9 @@ normal non-admin Gitea author identity. Select the exact branch-required
 status and its Gitea workflow. The trusted workflow must run on PR edits, and
 one step must run `if ! python3 -I …; then` (or use `"$PYTHON"` initialized
 to `python3`) and immediately post the protected status as failed and exit
-nonzero on checker failure. The step must fetch the base and head and verify
+nonzero on checker failure. The same writer posts success directly after
+the gate; workflows whose status depends on another checker are unsupported.
+The step must fetch the base and head and verify
 its detached checkout of the exact PR head before running the checker, with
 no working-directory override or path filters on the edit trigger.
 The job and step must be unconditional and blocking; the status POST binds

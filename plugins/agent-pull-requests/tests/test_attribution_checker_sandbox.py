@@ -204,6 +204,33 @@ def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
     assert calls[-1] == ["rm", "--force", _CONTAINER] and not receipt_path.exists()
 
 
+@pytest.mark.parametrize("terminal", [True, False])
+def test_only_proven_preallocation_rejection_releases_missing_container_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal: bool,
+) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        command = argv[3]
+        calls.append(command)
+        if command == "image":
+            return subprocess.CompletedProcess(argv, 0, "linux null", "")
+        if command == "create":
+            error = f"Error response from daemon: No such image: {_IMAGE}" if terminal else "connection reset"
+            return subprocess.CompletedProcess(argv, 1, "", error)
+        assert command == "container"
+        return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[-1]}")
+
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    message = "pinned image was missing" if terminal else "immediate not-found; ownership receipt retained"
+    with pytest.raises(RecoveryRefusal, match=message):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    assert calls == ["image", "create", "container"]
+    assert (tmp_path / "attribution-checker-inflight").exists() is not terminal
+
+
 def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

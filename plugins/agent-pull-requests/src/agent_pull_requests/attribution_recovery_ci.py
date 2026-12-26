@@ -117,17 +117,9 @@ def _drop_comments(text: str) -> str:
 
 
 def _posts_success_after_gate(tail: str, function: str) -> bool:
-    status = re.escape(function)
-    remaining = _drop_comments(tail)
     return bool(re.fullmatch(
-        status + r' "success" "[^"\n]+"\n'
-        r'|set \+e\n'
-        r'"\$PYTHON" [A-Za-z0-9_./-]+ --base "\$BASE_SHA" \\'
-        r'\n[ \t]+--rules [A-Za-z0-9_,.-]+\n'
-        r'RC=\$\?\nset -e\nif \[ "\$RC" -eq 0 \]; then\n'
-        r'[ \t]+' + status + r' "success" "[^"\n]+"\n'
-        r'else\n[ \t]+' + status + r' "failure" "[^"\n]+"\nfi\nexit "\$RC"\n',
-        remaining,
+        re.escape(function) + r' "success" "[^"\n]+"\n',
+        _drop_comments(tail),
     ))
 
 

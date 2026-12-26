@@ -197,6 +197,7 @@ def check_isolated(
             except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 raise CheckerCleanupPending("Checker container cleanup is unconfirmed; no PR write attempted") from None
 
+        create_rejected = False
         try:
             lease.record(phase="creating")
             created = docker_call(
@@ -211,6 +212,12 @@ def check_isolated(
             )
             candidate = created.stdout.strip()
             if created.returncode or not re.fullmatch(r"[a-f0-9]{64}", candidate):
+                # With --pull=never, the daemon's exact missing-image rejection
+                # happens before allocating a container. Other errors can be post-create.
+                create_rejected = (
+                    created.returncode != 0 and not candidate
+                    and created.stderr.strip() == f"Error response from daemon: No such image: {image}"
+                )
                 raise OSError
             container = candidate
             lease.record(phase="starting", container=container)
@@ -222,9 +229,11 @@ def check_isolated(
             settle_container(creation_unconfirmed=not container)
             raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            settle_container(creation_unconfirmed=not container)
+            settle_container(creation_unconfirmed=not container and not create_rejected)
             message = (
                 "Checker sandbox did not finish; no PR write attempted" if container else
+                "Docker daemon rejected checker creation because its pinned image was missing; no PR write attempted"
+                if create_rejected else
                 "Checker container creation was not confirmed; no checker or PR write started"
             )
             raise RecoveryRefusal(message) from None

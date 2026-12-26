@@ -88,6 +88,8 @@ assert event['repository']['id'] == 11 and event['sender']['id'] == 29
 assert event['repository']['permissions'] == {{'admin': False, 'push': False, 'pull': False}}
 assert event['sender']['email'] == '' and event['sender']['is_admin'] is False
 pr = event['pull_request']
+for side in ('head', 'base'):
+    assert pr[side]['repo']['permissions'] == {{'admin': False, 'push': False, 'pull': False}}
 assert pr['title'] == 'Original title' and pr['content_version'] == 3
 assert pr['head']['sha'] == {_HEAD!r}
 assert pr['body'].startswith({_BODY!r})
@@ -271,8 +273,8 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             "number": 7, "id": 42, "user": _ACTOR, "merged": False, "state": "open",
             "title": "Original title", "created_at": "2026-03-01T10:00:00Z", "html_url": _URL,
             "body": _BODY, "content_version": 2,
-            "head": {"ref": "topic", "sha": _HEAD, "repo": {"id": 11, "private": True}},
-            "base": {"ref": "main", "sha": _BASE, "repo": {"id": 11, "private": True}},
+            "head": {"ref": "topic", "sha": _HEAD, "repo": {"id": 11, "private": True, "permissions": {"push": True}}},
+            "base": {"ref": "main", "sha": _BASE, "repo": {"id": 11, "private": True, "permissions": {"push": True}}},
         },
         {
             "worktree_id": "fixture", "worktree_path": str(root), "repo": "app",
@@ -698,6 +700,34 @@ def test_checkout_local_worktrees_command_is_not_launched(
     monkeypatch.setattr(recovery, "run_observation_command", lambda *a, **k: pytest.fail("checkout tool launched"))
     assert cli.main([*_ARGS, "--opening-event", str(forge.event_path)]) == 2
     assert "outside the source checkout" in capsys.readouterr().err
+    assert not forge.writes
+
+
+def test_preflight_refuses_second_checker_even_if_the_first_would_pass(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = [*_ARGS, "--opening-event", str(forge.event_path)]
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    second = tmp_path / "other.py"
+    second.write_text("raise SystemExit(9)\n", encoding="utf-8")
+    forge.workflow_bytes = _WORKFLOW_CONTENT.replace(
+        '          post_status "success" "Required checker passed"\n',
+        '          set +e\n'
+        '          "$PYTHON" other.py --base "$BASE_SHA" \\\n'
+        '            --rules fixture-rules\n'
+        '          RC=$?\n'
+        '          set -e\n'
+        '          if [ "$RC" -eq 0 ]; then\n'
+        '            post_status "success" "All checks passed"\n'
+        '          else\n'
+        '            post_status "failure" "Secondary policy check failed"\n'
+        '          fi\n'
+        '          exit "$RC"\n',
+    )
+    monkeypatch.setattr(recovery, "check_isolated", lambda *a, **k: pytest.fail("unsupported workflow was executed"))
+    assert cli.main(args) == 2
+    assert "unique isolated Python failure gate" in capsys.readouterr().err
     assert not forge.writes
 
 

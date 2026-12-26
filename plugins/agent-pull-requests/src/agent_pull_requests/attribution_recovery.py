@@ -153,6 +153,14 @@ def _actions_actor(value: object) -> dict[str, Any]:
     return {**fields, **_ACTIONS_PRIVATE_USER_FIELDS} if fields else {}
 
 
+def _actions_repo(value: object) -> dict[str, Any]:
+    repo = mapping(value)
+    return {
+        **repo, "owner": _actions_actor(repo.get("owner")),
+        "permissions": {"admin": False, "push": False, "pull": False},
+    }
+
+
 def _require_enabled_workflow(
     driver: GiteaProtocolDriver, path: str, config: ResolvedRepoConfig, token: ResolvedToken,
     repository: dict[str, Any], workflow: Path,
@@ -264,11 +272,12 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         "pull_request": {
             **live, "user": _actions_actor(live.get("user")), "body": composed,
             "content_version": revision + 1, "updated_at": at,
+            **{
+                key: {**ref, "repo": _actions_repo(ref.get("repo"))}
+                for key in ("head", "base") if (ref := mapping(live.get(key)))
+            },
         },
-        "repository": {
-            **repository, "owner": _actions_actor(repository.get("owner")),
-            "permissions": {"admin": False, "push": False, "pull": False},
-        },
+        "repository": _actions_repo(repository),
         "sender": _actions_actor(actor),
     }, source_root=root, head=head, base=base, host=endpoint.netloc + endpoint.path.rstrip("/"),
        checker_path=args.checker, state_root=state_root)
