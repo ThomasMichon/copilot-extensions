@@ -663,10 +663,15 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
             "",
         )
 
+    session_state = ["stopped"]
+
     def fake_capture(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         resume_calls.append((list(argv), kwargs.get("timeout")))
         if "status" in argv:
-            return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"stopped"}', "")
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"session_id": "sess-1", "status": session_state[0]}), ""
+            )
+        session_state[0] = "idle"
         return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
@@ -677,11 +682,61 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
     assert "--bridge" in send_calls[0] and "--all-projects" in send_calls[0]
     assert "--idempotency-key" in send_calls[0] and "k-1" in send_calls[0]
     assert resume_calls == [
-        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0)
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0),
+        (["agent-bridge", "--json", "status", "sess-1"], 30.0),
+    ]
+
+    # First-time queued receipt on a disconnected IDLE session probes status and wakes via strict resume.
+    resume_calls.clear()
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "accepted": True,
+                    "idempotency_key": "k-1",
+                    "outcome": "queued",
+                    "delivery_state": "queued",
+                }
+            ),
+            "",
+        ),
+    )
+
+    def fake_capture_disconnected_idle_first(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kw.get("timeout")))
+        if "status" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "session_id": "sess-1",
+                        "status": "idle",
+                        "inspection": {"layers": {"copilot_child": {"state": "exited"}}},
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        fake_capture_disconnected_idle_first,
+    )
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert [argv for argv, _t in resume_calls] == [
+        ["agent-bridge", "--json", "status", "sess-1"],
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
     ]
 
     # Queued duplicate receipt on a stopped session probes status and wakes before returning True.
     resume_calls.clear()
+    session_state[0] = "stopped"
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
     monkeypatch.setattr(
         bridge,
         "run_startup",
@@ -707,6 +762,7 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
 
     # Committed duplicate on a stopped session also probes status and wakes without replaying.
     resume_calls.clear()
+    session_state[0] = "stopped"
     monkeypatch.setattr(
         bridge,
         "run_startup",
@@ -845,7 +901,11 @@ def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
     monkeypatch.setattr(
         "agent_dispatch.procutil.run_background_capture",
-        lambda _argv, **_k: None,  # lost/timed-out wake response while daemon woke session
+        lambda argv, **_k: (
+            None
+            if step[0] == "lost_wake"
+            else subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+        ),
     )
 
     # Uses default keyed _default_local_resume (local_resume_fn=None).
@@ -1047,6 +1107,12 @@ def test_cold_resume_keyed_closes_startup_when_released_during_send(
         )
 
     monkeypatch.setattr(bridge, "run_startup", release_mid_send)
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle"}', ""
+        ),
+    )
     sup = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
@@ -1061,14 +1127,15 @@ def test_cold_resume_keyed_closes_startup_when_released_during_send(
     assert final_res.startup_complete is True
 
 
-def test_cold_resume_upgrade_does_not_resend_pre_upgrade_unkeyed_live_reservation(
+def test_cold_resume_missing_marker_live_reservation_defers_without_losing_or_resending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_dispatch import bridge
+    from agent_dispatch import bridge, spawn_cold_resume
 
     queue, client, task, res = _suspended_cold_task(tmp_path)
-    # Simulate a pre-upgrade supervisor that delivered unkeyed and failed finalization:
-    # reservation is SPAWNED (startup_complete=False), body is LIVE, no keyed-delivery file exists.
+    # 1. Pre-upgrade unkeyed publication (or crash before marker write) leaves LIVE reservation
+    #    with no delivery marker: upgraded repair must defer rather than resending OR clearing
+    #    resume_requested without proven delivery.
     queue.record_spawn(
         res.key,
         session_handle="local-body:sess-1",
@@ -1080,7 +1147,7 @@ def test_cold_resume_upgrade_does_not_resend_pre_upgrade_unkeyed_live_reservatio
     monkeypatch.setattr(
         bridge,
         "run_startup",
-        lambda *_a, **_k: pytest.fail("upgraded supervisor must not resend to legacy unkeyed LIVE reservation"),
+        lambda *_a, **_k: pytest.fail("upgraded supervisor must not resend without a delivery marker"),
     )
     upgraded = Supervisor(
         client,
@@ -1091,11 +1158,53 @@ def test_cold_resume_upgrade_does_not_resend_pre_upgrade_unkeyed_live_reservatio
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert upgraded.release_resumed_cold_tasks(now=800.0) == 1
-    done_task = queue.get(task.id)
-    done_res = queue.get_reservation(res.key)
-    assert done_task is not None and done_task.status == Status.STARTED
-    assert done_res is not None and done_res.startup_complete is True
+    assert upgraded.release_resumed_cold_tasks(now=800.0) == 0
+    still_task = queue.get(task.id)
+    still_res = queue.get_reservation(res.key)
+    assert still_task is not None and still_task.status == Status.SUSPENDED
+    assert still_task.resume_requested is True
+    assert still_res is not None and still_res.startup_complete is False
+    assert upgraded._resume_retry_after.get(res.key, 0.0) > 800.0
+
+    # 2. Marker write failure after record_spawn while body is LIVE also fails closed on restart
+    #    repair instead of silently clearing resume_requested with an undelivered prompt.
+    fail_dir = tmp_path / "marker-write-fail"
+    fail_dir.mkdir()
+    queue2, client2, task2, res2 = _suspended_cold_task(fail_dir)
+    monkeypatch.setattr(spawn_cold_resume, "_record_cold_resume_key", lambda *_a, **_k: False)
+    sup2 = Supervisor(
+        client2,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup2.release_resumed_cold_tasks(now=100.0) == 0
+    mid_res2 = queue2.get_reservation(res2.key)
+    assert mid_res2 is not None and mid_res2.startup_complete is False
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda *_a, **_k: pytest.fail("must not resend when marker write failed"),
+    )
+    restarted2 = Supervisor(
+        client2,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert restarted2.release_resumed_cold_tasks(now=mid_res2.updated_at + 700.0) == 0
+    after_task2 = queue2.get(task2.id)
+    after_res2 = queue2.get_reservation(res2.key)
+    assert after_task2 is not None and after_task2.status == Status.SUSPENDED
+    assert after_task2.resume_requested is True
+    assert after_res2 is not None and after_res2.startup_complete is False
 
 
 def test_cold_resume_storage_failures_defer_and_fail_closed(
@@ -1182,7 +1291,7 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
     assert not race_marker.exists()
 
     # Pre-upgrade supervisor then publishes next_rev unkeyed and fails finalization;
-    # upgraded repair sees absent marker and finalizes WITHOUT resending a second turn.
+    # upgraded repair sees absent marker and defers (neither resending nor clearing resume_requested).
     monkeypatch.undo()
     queue2.record_spawn(
         res2.key,
@@ -1206,5 +1315,7 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert upgraded_repair.release_resumed_cold_tasks(now=800.0) == 1
-    assert queue2.get(task2.id) is not None and queue2.get(task2.id).status == Status.STARTED  # type: ignore[union-attr]
+    assert upgraded_repair.release_resumed_cold_tasks(now=800.0) == 0
+    still_t2 = queue2.get(task2.id)
+    assert still_t2 is not None and still_t2.status == Status.SUSPENDED
+    assert still_t2.resume_requested is True

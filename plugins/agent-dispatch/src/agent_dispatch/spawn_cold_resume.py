@@ -138,10 +138,11 @@ def _read_cold_resume_key(
     """Read the persisted keyed-delivery marker bound to ``(reservation_key, revision, updated_at)``.
 
     Returns ``("key", idempotency_key)`` when present, valid, and matching the
-    published reservation timestamp, ``("absent", None)`` only when the marker
-    file does not exist (legacy pre-upgrade attempt), and ``("invalid", None)``
-    on unreadable/corrupt/mismatched storage so repair fails closed instead of
-    clearing ``resume_requested``.
+    published reservation timestamp, ``("absent", None)`` when no marker file
+    exists (pre-upgrade attempt or crash/write-failure before marker write), and
+    ``("invalid", None)`` on unreadable/corrupt/mismatched storage. Both
+    ``"absent"`` and ``"invalid"`` cause keyed LIVE repair to fail closed with
+    backoff rather than clearing ``resume_requested`` or resending blindly.
     """
     if type(revision) is not int or revision < 1:
         return ("invalid", None)
@@ -489,20 +490,24 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             continue
         if verdict == tracking.LIVE:
-            marker_status, recorded_key = _read_cold_resume_key(
-                supervisor,
-                key,
-                revision,
-                expected_updated_at=current.get("updated_at"),
-            )
-            if marker_status == "invalid":
-                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                continue
-            if (
-                marker_status == "key"
-                and recorded_key is not None
-                and _supports_idempotency_key(supervisor.local_resume_fn)
-            ):
+            if _supports_idempotency_key(supervisor.local_resume_fn):
+                marker_status, recorded_key = _read_cold_resume_key(
+                    supervisor,
+                    key,
+                    revision,
+                    expected_updated_at=current.get("updated_at"),
+                )
+                if marker_status != "key" or recorded_key is None:
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    log.warning(
+                        "deferring stranded live cold-resume repair for %s (task %s, rev %s): "
+                        "keyed delivery marker %s; continuation delivery is unproven",
+                        key,
+                        task.get("id"),
+                        revision,
+                        marker_status,
+                    )
+                    continue
                 try:
                     delivered = _invoke_local_resume(
                         supervisor.local_resume_fn,

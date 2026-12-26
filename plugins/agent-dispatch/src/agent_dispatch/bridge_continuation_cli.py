@@ -173,25 +173,25 @@ def strict_resume_dormant_session(
     return "refused"
 
 
-def _ensure_queued_duplicate_awake(
+def _ensure_continuation_recipient_awake(
     exe: list[str],
     session_id: str,
     *,
     policy: StartupTimeouts,
     unavailable_exc: type[Exception],
 ) -> None:
-    """Ensure a session holding a duplicate receipt is running, not stopping or disconnected."""
+    """Ensure a session holding an accepted continuation receipt is running, not stopping or disconnected."""
     payload = _probe_session_status(
         exe, session_id, timeout=min(policy.communication, policy.process),
     )
     if payload is None:
         raise unavailable_exc(
-            f"Bridge session {session_id} status unproven for duplicate receipt; "
+            f"Bridge session {session_id} status unproven for continuation receipt; "
             "replacement is not authorized"
         )
     if _session_is_stopping(payload):
         raise unavailable_exc(
-            f"Bridge session {session_id} is stopping; refusing to finalize duplicate receipt"
+            f"Bridge session {session_id} is stopping; refusing to finalize continuation receipt"
         )
     raw_status = payload.get("status")
     status = raw_status.casefold() if isinstance(raw_status, str) else None
@@ -202,13 +202,13 @@ def _ensure_queued_duplicate_awake(
         if wake == "resumed":
             return
         raise unavailable_exc(
-            f"Bridge duplicate receipt on {status} session {session_id} could not be "
+            f"Bridge continuation receipt on {status} session {session_id} could not be "
             "woken; replacement is not authorized"
         )
     if status in {"idle", "busy", "running", "starting"}:
         return
     raise unavailable_exc(
-        f"Bridge session {session_id} status ({status!r}) unproven for duplicate "
+        f"Bridge session {session_id} status ({status!r}) unproven for continuation "
         "receipt; replacement is not authorized"
     )
 
@@ -248,10 +248,9 @@ def resume_worker_keyed(
         receipt = _parse_keyed_send_receipt(result, idempotency_key=idempotency_key)
         if receipt is None:
             return False
-        if receipt.get("outcome") == "duplicate":
-            _ensure_queued_duplicate_awake(
-                exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
-            )
+        _ensure_continuation_recipient_awake(
+            exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
+        )
         return True
 
     completed = _send_once()
