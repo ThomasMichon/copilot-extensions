@@ -1,9 +1,0 @@
-{
-  "comment": "Revalidate the selected claimant worktree identity and eligibility at the short record-lock boundary immediately before foreign PR creation without holding a local lock across the provider call.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Document the supplementary installables adapter and which contracts, with an adapter fixture whose artifact digests are derived at build time and contract tests covering the 'which' resolution and install action",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Document pending native inventory and recovery cooldown in passive repository coverage.",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

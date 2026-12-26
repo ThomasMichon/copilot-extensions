@@ -1,9 +1,0 @@
-{
-  "comment": "Supplementary aliases not applicable to this platform are excluded before alias merging, and a bare install defers every blocked installable (including conflicts) and reports partial instead of refusing everything.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}
