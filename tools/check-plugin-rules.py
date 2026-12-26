@@ -213,6 +213,14 @@ def main() -> int:
     for rule in rules:
         for error in rule_errors(rule.read_text(encoding="utf-8")):
             failures.append(f"{rule.relative_to(REPO).as_posix()}: {error}")
+    budget_file = REPO / "tools" / "launch-context-budget.json"
+    if budget_file.is_file():
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import check_launch_context_budget
+
+        failures.extend(check_launch_context_budget.check_repo(REPO, budget_file))
     for failure in failures:
         print(f"ERROR {failure}")
     print(f"check-plugin-rules: {len(failures)} error(s) across {len(rules)} rule(s).")
