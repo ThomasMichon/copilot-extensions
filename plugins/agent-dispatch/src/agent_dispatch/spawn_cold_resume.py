@@ -117,7 +117,7 @@ def _read_cold_resume_key(
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ("absent", None)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         log.exception("unreadable cold-resume delivery marker for %s (rev %s)", reservation_key, revision)
         return ("invalid", None)
     try:
@@ -714,9 +714,7 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             )
         except DispatchError as exc:
             supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-            if pending is None and keyed:
-                _clear_cold_resume_key(supervisor, key, expected_next_rev)
-            elif pending is not None:
+            if pending is not None:
                 if _rollback_failed_cold_resume(
                     supervisor, key, res, task, local_sid, pending.get("startup_revision"),
                 ):

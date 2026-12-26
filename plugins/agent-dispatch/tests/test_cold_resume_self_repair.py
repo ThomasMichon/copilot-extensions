@@ -1092,7 +1092,7 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
     assert still_cold is not None and still_cold.state == SpawnState.COLD
     assert sup._resume_retry_after.get(res.key, 0.0) > 100.0
 
-    # 2. Corrupt/unreadable marker on disk causes LIVE repair to back off without clearing resume_requested.
+    # 2. Corrupt JSON and invalid UTF-8 markers cause LIVE repair to back off without raising.
     pending = queue.record_spawn(
         res.key,
         session_handle="local-body:sess-1",
@@ -1103,21 +1103,47 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
     )
     marker_path = spawn_cold_resume._cold_resume_key_path(sup, res.key, pending.startup_revision)
     marker_path.parent.mkdir(parents=True, exist_ok=True)
-    marker_path.write_text("{corrupt-json", encoding="utf-8")
+    for bad_bytes in (b"{corrupt-json", b"\xff\xfe\xfd"):
+        marker_path.write_bytes(bad_bytes)
+        restarted = Supervisor(
+            client,
+            spawn_fn=lambda _: pytest.fail("must not spawn"),
+            repo=TEST_REPO,
+            labels=["review"],
+            reserving_timeout=600.0,
+            local_body_verdict_fn=lambda _sid: tracking.LIVE,
+            local_body_target_dir_fn=lambda _sid: None,
+        )
+        assert restarted.release_resumed_cold_tasks(now=800.0) == 0
+        after_task = queue.get(task.id)
+        after_res = queue.get_reservation(res.key)
+        assert after_task is not None and after_task.status == Status.SUSPENDED
+        assert after_task.resume_requested is True
+        assert after_res is not None and after_res.startup_complete is False
+        assert restarted._resume_retry_after.get(res.key, 0.0) > 800.0
 
-    restarted = Supervisor(
-        client,
+    # 3. A competing supervisor whose record_spawn fails (revision conflict) must NOT delete
+    #    the winning supervisor's marker for the same next revision.
+    monkeypatch.undo()
+    race_dir = tmp_path / "race"
+    race_dir.mkdir()
+    queue2, client2, _task2, res2 = _suspended_cold_task(race_dir)
+    next_rev = res2.startup_revision + 1
+    sup_win = Supervisor(
+        client2,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
-        reserving_timeout=600.0,
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert restarted.release_resumed_cold_tasks(now=800.0) == 0
-    after_task = queue.get(task.id)
-    after_res = queue.get_reservation(res.key)
-    assert after_task is not None and after_task.status == Status.SUSPENDED
-    assert after_task.resume_requested is True
-    assert after_res is not None and after_res.startup_complete is False
-    assert restarted._resume_retry_after.get(res.key, 0.0) > 800.0
+    assert spawn_cold_resume._record_cold_resume_key(sup_win, res2.key, next_rev, "cold-resume:winner")
+    win_marker = spawn_cold_resume._cold_resume_key_path(sup_win, res2.key, next_rev)
+    assert win_marker.exists()
+
+    def _conflict(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise DispatchError(409, "startup revision changed")
+
+    monkeypatch.setattr(client2, "record_spawn", _conflict)
+    assert sup_win.release_resumed_cold_tasks(now=100.0) == 0
+    assert win_marker.exists()
