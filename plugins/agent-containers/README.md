@@ -860,15 +860,16 @@ fleets:
 ```
 
 This reads the configured account's **live** Copilot CLI login from this
-host's own `~/.copilot/config.json` (`authTokens`/`loggedInUsers` --
-completely separate storage from `gh`'s own OAuth store, so `gh auth
-status` is unaffected) at every launch -- never the vault, never minted or
-refreshed by agent-containers itself. The operator keeps it current simply
-by running `copilot login` as that account on this host; agent-containers
-only ever reads whatever is currently there, and fails closed (refuses to
-launch, naming the exact fallback command below) if that account has no
-live login yet. An unset `copilot_cli_account` is an admission failure in the
-default host-Copilot mode, not a request to use repository credentials.
+host's own `~/.copilot/config.json` (`authTokens`, with Windows Credential
+Manager fallback when the config path is not overridden) at every launch.
+This is separate from `gh`'s OAuth store, so `gh auth status` is unaffected.
+If no token is available, the launch is refused. Run `copilot login` on the
+host if the account is absent. If the config lists the account as signed in
+under `loggedInUsers` but the token is unavailable, check the host credential
+store or use the manual fallback below. Repeating `copilot login` will not fix
+a credential storage compatibility gap. An unset `copilot_cli_account` is an
+admission failure in the default host-Copilot mode, not a request to use
+repository credentials.
 Restricted fleets never receive this (or any) host credential,
 same hard boundary as `forward_gh_token`.
 
@@ -960,11 +961,10 @@ per-launch source rereads, child argv/environment isolation and fail-closed
 behavior, not live OAuth or inference success. Restricted native-proxy
 launches remain separate and never receive a host inference token.
 
-**Worst case: no live login exists anywhere for the configured account yet.**
-Run the device-code flow INSIDE a running container of the target fleet
-instead of on the bare host (useful when the host itself can't run an
-interactive OAuth flow, or you'd rather not touch the host's own default
-login):
+**Manual fallback: the host cannot provide a token for the configured account.**
+From an interactive terminal, run the device-code flow in a running trusted
+container whose runtime supports an interactive TTY. A runtime that only
+streams stdin and stdout cannot run this command:
 
 ```bash
 agent-containers copilot-login myrepo-1 --account inference-user

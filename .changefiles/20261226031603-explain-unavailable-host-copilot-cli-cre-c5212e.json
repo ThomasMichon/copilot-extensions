@@ -1,0 +1,9 @@
+{
+  "comment": "Explain unavailable host Copilot CLI credentials and refuse device-code login when an interactive terminal is unavailable.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}
