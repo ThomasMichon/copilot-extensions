@@ -1625,8 +1625,8 @@ def test_setup_skill_structurally_owns_fallback_and_policy_setup() -> None:
         assert "\nalwaysApply: true\n---\n" in text
         assert "](" not in text
     pointer = SESSION_GUIDANCE_RULE.read_text(encoding="utf-8")
-    assert "already-disclosed session folder" in pointer
-    assert "instructions/ai-attribution/session-guidance.instructions.md" in pointer
+    assert "ai-attribution" in pointer
+    assert "session-guidance.instructions.md" not in pointer
     assert "~/.copilot/session-state" not in pointer
 
 

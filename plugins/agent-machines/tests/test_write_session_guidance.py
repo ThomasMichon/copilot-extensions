@@ -196,7 +196,6 @@ def test_hook_and_rule_contracts() -> None:
     assert pointer.startswith("---\ndescription: '")
     assert "\nalwaysApply: true\n---\n" in pointer
     assert "](" not in pointer
-    assert "already-disclosed session folder" in pointer
-    assert "instructions/agent-machines/session-guidance.instructions.md" in pointer
-    assert ".local/bin/agent-machines" in pointer
+    assert "agent-machines plan" in pointer
+    assert "session-guidance.instructions.md" not in pointer
     assert "~/.copilot/session-state" not in pointer

@@ -4,4 +4,3 @@ alwaysApply: true
 ---
 
 Prefer `agent-mcp` on PATH for configured MCP bridges: `status`, `diagnose <bridge>`, `call` or `materialize`. Keep the bound identity and scope.
-In the already-disclosed session folder use `instructions/agent-mcp/session-guidance.instructions.md` if present; fallback `.local/bin/agent-mcp` or PATH.
