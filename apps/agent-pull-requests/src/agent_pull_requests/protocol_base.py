@@ -271,24 +271,32 @@ def http_json_request(
 
 def _run_token_command(command: str) -> str | None:
     """Execute a configured ``pr.token_command`` string headlessly."""
+    from .protocol_token_command import resolve_token_command
+
     stripped = command.strip()
     if not stripped:
         return None
+    resolved, helper_env = resolve_token_command(stripped)
     shell_command: str | list[str]
     if os.name == "nt":
         prefix = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c"])
         # CMD strips the outer pair with /s; its program is not a Windows argv item.
-        shell_command = f'{prefix} "{stripped}"'
+        shell_command = f'{prefix} "{resolved}"'
     else:
-        shell_command = ["/bin/sh", "-c", stripped]
+        shell_command = ["/bin/sh", "-c", resolved]
+    run_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "check": False,
+        "timeout": TOKEN_COMMAND_TIMEOUT_S,
+        **no_window_kwargs(),
+    }
+    if helper_env != os.environ:
+        run_kwargs["env"] = helper_env
     try:
         proc = subprocess.run(  # noqa: S603 - explicit user-configured token_command
             shell_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=TOKEN_COMMAND_TIMEOUT_S,
-            **no_window_kwargs(),
+            **run_kwargs,
         )
     except (OSError, subprocess.SubprocessError):
         return None

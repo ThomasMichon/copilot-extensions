@@ -11,6 +11,7 @@ _SECRET_FIELD = re.compile(
 
 def stderr_tail(stderr: str | bytes | None, *private: str | bytes | None) -> str:
     from .._lifecycle_human.redact import redact
+    from .token_command import redact_private_paths
 
     def text(value: str | bytes | None) -> str:
         return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
@@ -26,4 +27,4 @@ def stderr_tail(stderr: str | bytes | None, *private: str | bytes | None) -> str
     # Discard shell xtrace lines, which can include expanded command arguments.
     diagnostic = "\n".join(line for line in diagnostic.splitlines()
                            if not re.match(r"\s*\++\s", line))
-    return _SECRET_FIELD.sub(r"\1***", redact(diagnostic)).strip()[-400:]
+    return redact_private_paths(_SECRET_FIELD.sub(r"\1***", redact(diagnostic))).strip()[-400:]
