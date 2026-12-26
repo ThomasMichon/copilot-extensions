@@ -184,11 +184,15 @@ def test_create_json_fails_explicitly_on_carve_error_preserves_and_recovers_orig
     from collections.abc import Callable
     import test_creation_tail_repair as fixture_source
     from agent_worktrees import (
-        activity, config as cfg, context_cli, creation_tail_repair as repair, git_ops,
-        launch_seed_state, local_cache_refresh, output, permissions, procs,
+        activity, config as cfg, context_cli, creation_tail_repair as repair, git_longpaths,
+        git_ops, launch_seed_state, local_cache_refresh, output, permissions, procs,
         promoted_footprint_overlay, sessions, state_root, tracking, worktree_creation,
         worktree_ops_cli,
     )
+
+    global_cfg = tmp_path / "global.gitconfig"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     # Build a real Git harness + knowledge fixture without any pre-existing seed.
     seed_dir = tmp_path / "seed"
@@ -265,6 +269,16 @@ def test_create_json_fails_explicitly_on_carve_error_preserves_and_recovers_orig
 
     # Restore real carve and recover the EXACT original allocation via `knowledge repair-pair`.
     monkeypatch.setattr(worktree_creation._core(), "_carve_paired_knowledge", real_carve)
+    knowledge_anchor = fixture.anchors["knowledge"]
+
+    def _local_longpaths() -> str:
+        return git_ops.git(
+            "config", "--local", "--get", "core.longpaths",
+            cwd=knowledge_anchor, check=False, isolated_repository=True,
+        ).stdout.strip()
+
+    assert _local_longpaths() == ""
+
     with output.capture_json_output() as inspect_stream:
         inspect_rc = context_cli.cmd_knowledge_dispatch([
             "repair-pair", "--worktree-id", wid, "--json",
@@ -273,6 +287,25 @@ def test_create_json_fails_explicitly_on_carve_error_preserves_and_recovers_orig
     assert inspect_rc == 0
     assert inspect_report["action"] == "allocate"
     assert inspect_report["creation_nonce"] == retained.creation_nonce
+    assert _local_longpaths() == ""
+
+    # Prove `repair-pair --apply` configures repo-local core.longpaths=true before record
+    # locks while keeping global Git configuration untouched.
+    monkeypatch.setattr(git_longpaths, "applies", lambda: True)
+    lock_order: list[str] = []
+    real_ensure = git_longpaths.ensure_repository
+    real_lock_enter = tracking._RecordLock.__enter__
+
+    def tracked_ensure(repository: str | Path) -> str:
+        lock_order.append("ensure_repository")
+        return real_ensure(repository)
+
+    def tracked_lock_enter(self: tracking._RecordLock) -> tracking._RecordLock:
+        lock_order.append("record_lock")
+        return real_lock_enter(self)
+
+    monkeypatch.setattr(git_longpaths, "ensure_repository", tracked_ensure)
+    monkeypatch.setattr(tracking._RecordLock, "__enter__", tracked_lock_enter)
 
     with output.capture_json_output() as apply_stream:
         apply_rc = context_cli.cmd_knowledge_dispatch([
@@ -282,6 +315,10 @@ def test_create_json_fails_explicitly_on_carve_error_preserves_and_recovers_orig
     apply_report = json.loads(apply_stream.getvalue())
     assert apply_rc == 0, json.dumps(apply_report)
     assert apply_report["applied"] is True
+    assert _local_longpaths() == "true"
+    assert not global_cfg.exists() or "longpaths" not in global_cfg.read_text(encoding="utf-8")
+    assert "ensure_repository" in lock_order and "record_lock" in lock_order
+    assert lock_order.index("ensure_repository") < lock_order.index("record_lock")
 
     recovered_record = tracking.load_record(retained.yaml_path)
     assert recovered_record.creation_nonce == retained.creation_nonce
