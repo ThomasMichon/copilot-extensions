@@ -156,6 +156,8 @@ client's private state root before invoking Git or Docker. It releases that
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
+An immediate `not found` after unconfirmed container creation does not
+release this receipt: the Docker daemon may still finish creating it.
 `attribution reclaim-checker --owner <owner>` can retire a matching unstarted
 receipt on the same boot after acquiring the exclusive owner lock. After a
 reboot of the same host, it can also retire a receipt for work that started.
@@ -244,7 +246,8 @@ correlation never confirms recovery. Neither does a matching custom status:
 Gitea accepts its text and URL from the publisher, and its author API does
 not authenticate the link to the publishing job. The qualified versions
 therefore support revision-fenced writes but not authoritative CI
-confirmation for this check. At
+confirmation for this check. Every confirmed edit is reported separately
+from diagnostic-only CI observations. At
 `--status-timeout` (default 30 seconds, maximum 120), the result is
 `applied: true`, `required_status.state: unverified`, and exit 3. The
 diagnostic distinguishes a matching but unauthenticated candidate from

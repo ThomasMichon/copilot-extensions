@@ -156,6 +156,54 @@ def test_owned_cleanup_settles_before_another_docker_call(
     }[stage]
 
 
+def test_unconfirmed_create_keeps_receipt_for_container_appearing_after_inspect(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    first = "linux:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    second = "linux:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: first)
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    calls: list[list[str]] = []
+    owner = name = ""
+    exists = False
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal owner, name
+        command = argv[3:]
+        calls.append(command)
+        if command[0] == "image":
+            return subprocess.CompletedProcess(argv, 0, "linux null", "")
+        if command[0] == "create":
+            owner = command[command.index("--label") + 1].split("=", 1)[1]
+            name = command[command.index("--name") + 1]
+            raise subprocess.TimeoutExpired(argv, 15)
+        if command[0] == "container":
+            assert command[-1] == name
+            if not exists:
+                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {name}")
+            return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner}", "")
+        assert command == ["rm", "--force", _CONTAINER]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    with pytest.raises(custody.CheckerCleanupPending, match="immediate not-found; ownership receipt retained"):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    receipt_path = tmp_path / "attribution-checker-inflight/receipt.json"
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["phase"] == "creating" and receipt["owner"] == owner and receipt["container_name"] == name
+    assert [call[0] for call in calls] == ["image", "create", "container"]
+
+    exists = True
+    with pytest.raises(custody.CheckerCleanupPending, match="not proven settled"):
+        sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+    assert receipt_path.is_file() and len(calls) == 3
+    monkeypatch.setattr(custody, "kernel_boot_identity", lambda: second)
+    monkeypatch.setattr(sandbox, "kernel_boot_identity", lambda: second)
+    sandbox.reclaim_checker(tmp_path, tmp_path, owner)
+    assert calls[-1] == ["rm", "--force", _CONTAINER] and not receipt_path.exists()
+
+
 def test_unretryable_native_cleanup_blocks_removal_without_relaunch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

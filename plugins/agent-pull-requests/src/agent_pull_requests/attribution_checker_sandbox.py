@@ -81,6 +81,7 @@ def _docker_env(scratch: Path) -> dict[str, str]:
 
 def _remove_owned(
     call: Callable[..., subprocess.CompletedProcess[Any]], *, owner: str, name: str, container: str,
+    creation_unconfirmed: bool = False,
 ) -> None:
     found = call(
         "container", "inspect", "--format", '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}',
@@ -90,6 +91,10 @@ def _remove_owned(
         f"Error: No such container: {container or name}", f"Error: No such object: {container or name}",
         f"Error response from daemon: No such container: {container or name}",
     }:
+        if creation_unconfirmed:
+            raise CheckerCleanupPending(
+                "Checker creation remains unconfirmed after immediate not-found; ownership receipt retained",
+            )
         return
     match = re.fullmatch(r"([a-f0-9]{64}) ([a-f0-9]{32})", found.stdout.strip())
     if found.returncode or match is None or match[2] != owner or (container and match[1] != container):
@@ -181,9 +186,12 @@ def check_isolated(
             raise RecoveryRefusal("Local Docker checker sandbox is unavailable") from None
         if inspect.returncode or inspect.stdout.strip() not in ("linux null", "linux {}"):
             raise RecoveryRefusal("The selected image is not locally installed Linux Python without declared volumes")
-        def settle_container() -> None:
+        def settle_container(*, creation_unconfirmed: bool = False) -> None:
             try:
-                _remove_owned(docker_call, owner=owner, name=name, container=container)
+                _remove_owned(
+                    docker_call, owner=owner, name=name, container=container,
+                    creation_unconfirmed=creation_unconfirmed,
+                )
             except CheckerCleanupPending:
                 raise
             except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):
@@ -211,10 +219,10 @@ def check_isolated(
         except CheckerCleanupPending:
             raise
         except KeyboardInterrupt:
-            settle_container()
+            settle_container(creation_unconfirmed=not container)
             raise
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            settle_container()
+            settle_container(creation_unconfirmed=not container)
             message = (
                 "Checker sandbox did not finish; no PR write attempted" if container else
                 "Checker container creation was not confirmed; no checker or PR write started"
