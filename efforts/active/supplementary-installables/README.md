@@ -82,41 +82,41 @@ installation trigger policy, is in [request.md](request.md).
 Details per phase: [design.md](design.md#phases).
 
 ### Phase 0 — Plan
-- [ ] Land this effort and claim the umbrella issue.
+- [x] Land this effort and claim the umbrella issue.
 
 ### Phase 1 — Registration contract and roster planner
-- [ ] P1a: `extensions.installable` v1 in `service.yaml` + repository contribution manifest; strict parser with explicit outcomes. [design](design.md#registration-contract)
-- [ ] P1b: `worktree_manager.supplementary_roster.plan`: one composed plugin selection -> canonical source binding -> committed registration bytes, plus repository manifests; qualified identity, precedence, disabling, dependencies, applicability, conflicts. [design](design.md#roster-planner)
+- [x] P1a: `extensions.installable` v1 in `service.yaml` + repository contribution manifest; strict parser with explicit outcomes. [design](design.md#registration-contract)
+- [x] P1b: `worktree_manager.supplementary_roster.plan`: one composed plugin selection -> canonical source binding -> committed registration bytes, plus repository manifests; qualified identity, precedence, disabling, dependencies, applicability, conflicts. [design](design.md#roster-planner)
 
 ### Phase 2 — Install handler on the modern path
-- [ ] P2a: Adopter-commit admission mode in the canonical producer, packaged in the Manager input provider. [design](design.md#install-handler)
-- [ ] P2b: Canonical exporter + `application_footprints` stage/activate; namespace reservation; receipt; explicit `install`/`status`/`which`; warm reuse of qualified ready generations; busy-only convergence.
-- [ ] P2c: Service applications: app-owned setup/start/readiness via `[tool.copilot-extensions.application]`; single installation owner ([design](design.md#service-ownership)); staged != ready.
+- [x] P2a: Adopter-commit admission mode in the canonical producer, packaged in the Manager input provider. [design](design.md#install-handler)
+- [x] P2b: Canonical exporter + `application_footprints` stage/activate; namespace reservation; receipt; explicit `install`/`status`/`which`; warm reuse of qualified ready generations; busy-only convergence.
+- [x] P2c: Service applications: app-owned setup/start/readiness via `[tool.copilot-extensions.application]`; single installation owner ([design](design.md#service-ownership)); staged != ready.
 
 ### Phase 3 — Update integration and scoped retirement
-- [ ] P3a: After managed-anchor sync, the update derives the roster and installs the required supplementary set; failures stay per-installable.
-- [ ] P3b: Receipt-scoped retirement only for validly absent/disabled registrations; malformed/unavailable sources retain installations.
+- [x] P3a: After managed-anchor sync, the update derives the roster and installs the required supplementary set; failures stay per-installable.
+- [x] P3b: Receipt-scoped retirement only for validly absent/disabled registrations; malformed/unavailable sources retain installations.
 
 ### Phase 4 — Packaging-neutral boundary
-- [ ] P4a: Document and test a thin Python packaging adapter that carries prebuilt non-Python artifacts and their lifecycle faithfully. [design](design.md#packaging-neutral-boundary)
-- [ ] P4b: Installation-aware tool guidance: docs and a skill-facing resolution contract (resolve installed or report absence + install command).
+- [x] P4a: Document and test a thin Python packaging adapter that carries prebuilt non-Python artifacts and their lifecycle faithfully. [design](design.md#packaging-neutral-boundary)
+- [x] P4b: Installation-aware tool guidance: docs and a skill-facing resolution contract (resolve installed or report absence + install command).
 
 ### Phase 5 — Adoption fixes
-- [ ] P5a: An unavailable or malformed source blocks only installables whose dependency closure touches it; `plan`, `install`, `converge` and `which` report it per installable. [design](design.md#roster-planner)
-- [ ] P5b: Batched, cached committed reads with a constant Git-process count per plan.
-- [ ] P5c: Producer project requirements (version agreement, key/name, build backend, build requirements) are `malformed` at planning time.
-- [ ] P5d (follow-up): Evaluate building other PEP 517 backends through the governed toolchain.
+- [x] P5a: An unavailable or malformed source blocks only installables whose dependency closure touches it; `plan`, `install`, `converge` and `which` report it per installable. [design](design.md#roster-planner)
+- [x] P5b: Batched, cached committed reads with a constant Git-process count per plan.
+- [x] P5c: Producer project requirements (version agreement, key/name, build backend, build requirements) are `malformed` at planning time.
+- [ ] P5d (follow-up, #17408): Evaluate building other PEP 517 backends through the governed toolchain.
 
 ## Validation Plan
 
-- [ ] V1: Parser/roster unit tests: disabled, local override precedence, unknown/malformed/unavailable sources, duplicate/conflicting identities, dependency cycles, platform exclusion.
-- [ ] V2: Isolated-root end-to-end: missing runtime -> `which` reports absence -> explicit install -> installed CLI runs from its slot (not source).
-- [ ] V3: Warm reuse (no producer/uv resolution on unchanged inputs), changed source and changed lock inputs each produce a new generation; timed cold/warm/changed entry points recorded.
-- [ ] V4: Concurrent install requests converge on one installation.
-- [ ] V5: Error paths: producer failure, setup failure, readiness failure are attributed to phase/owner; no replay; staged-only never reported ready.
-- [ ] V6: Service fixture: setup/start/readiness via app callbacks; config/data preserved across update and retirement.
-- [ ] V7: Packaging-neutral fixture: non-Python artifact carried by an adapter installs, runs and retires.
-- [ ] V8: Downstream adopter consumer check (tracked privately; result summarized here without naming it).
+- [x] V1: Parser/roster unit tests: disabled, local override precedence, unknown/malformed/unavailable sources, duplicate/conflicting identities, dependency cycles, platform exclusion.
+- [x] V2: Isolated-root end-to-end: missing runtime -> `which` reports absence -> explicit install -> installed CLI runs from its slot (not source).
+- [ ] V3: Warm reuse (no producer/uv resolution on unchanged inputs), changed source and changed lock inputs each produce a new generation; timed cold/warm/changed entry points recorded. Warm reuse is tested; changed-input generations and recorded timings remain (#17408).
+- [ ] V4: Concurrent install requests converge on one installation. Busy retry and receipt merging are tested; an overlapping same-installable request test remains (#17408).
+- [x] V5: Error paths: producer failure, setup failure, readiness failure are attributed to phase/owner; no replay; staged-only never reported ready.
+- [ ] V6: Service fixture: setup/start/readiness via app callbacks; config/data preserved across update and retirement. Callback ownership and configuration preservation are tested; a service start/readiness fixture remains (#17408).
+- [ ] V7: Packaging-neutral fixture: non-Python artifact carried by an adapter installs, runs and retires. Install and run are tested; an owned `remove` callback and retirement test remain (#17408).
+- [x] V8: Downstream adopter consumer check (tracked privately; result summarized here without naming it).
 
 ## Proposal
 
@@ -135,3 +135,5 @@ See [design.md](design.md).
   read (minutes on a large repository), and that producer requirements and
   an unsupported build backend surfaced only during installation. P5 fixes
   the first three; other build backends are deferred to a follow-up.
+
+- 2026-12-26 — [P1-P5 delivery and consumer check](journal/2026/12.26%20P1-P5%20delivery.md)
