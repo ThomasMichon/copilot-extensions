@@ -121,6 +121,7 @@ class RecordColdBody(BaseModel):
     release_exclusive: bool = False
     startup_revision: int | None = Field(default=None, ge=1, strict=True)
     cooling_token: str | None = Field(default=None, min_length=1)
+    require_suspended: bool = False
 
 
 class RequestSpawnReleaseBody(BaseModel):
@@ -606,6 +607,7 @@ def register_spawn_routes(
                 key, release_exclusive=body.release_exclusive,
                 startup_revision=body.startup_revision,
                 cooling_token=body.cooling_token,
+                require_suspended=body.require_suspended,
             )
         )
         bus.publish({"type": "spawn.cold", "reservation": result})

@@ -284,6 +284,8 @@ class FleetSpawner:
         headless: bool = False,
         agent: str = embody.DEFAULT_HEADLESS_AGENT,
         charter: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
         route: str | None = None,
         all_repos: bool = False,
         verify_timeout: int = 0,
@@ -302,19 +304,22 @@ class FleetSpawner:
         self.headless = bool(headless)
         self.agent = agent
         self.charter = charter
+        self.model = model
+        self.reasoning_effort = reasoning_effort
         if route is None:
             from .client_authority import default_authority
 
             route = {"legacy": "", "local": " --local", "central": " --shared"}[default_authority()]
         self.route = validate_fleet_route(route)
         if self.charter and not self.headless:
-            # agent-worktrees embody has no charter-binding flag; the CLI-embody
-            # fleet worker (spawn_fleet_embodied_worker) has no charter parameter
-            # at all. Fail fast at construction rather than silently launching
-            # every task on the bare venue with the requested charter dropped.
             raise embody.EmbodyUnavailable(
                 "FleetSpawner: --charter is only supported for a headless fleet "
                 "lane (agent-worktrees embody has no charter-binding flag)"
+            )
+        if (self.model or self.reasoning_effort) and not self.headless:
+            raise embody.EmbodyUnavailable(
+                "FleetSpawner: --model/--reasoning-effort are only supported for a "
+                "headless fleet lane"
             )
         self.all_repos = bool(all_repos)
         self.verify_timeout = verify_timeout
@@ -508,6 +513,8 @@ class FleetSpawner:
                     machine=host,
                     agent=host if self.agent == HOST_AGENT_SENTINEL else self.agent,
                     charter=self.charter,
+                    **({"model": self.model} if self.model else {}),
+                    **({"reasoning_effort": self.reasoning_effort} if self.reasoning_effort else {}),
                     repo=None if self.all_repos else task.get("repo"),
                     all_repos=self.all_repos,
                     **routing,

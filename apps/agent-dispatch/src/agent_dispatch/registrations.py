@@ -586,6 +586,50 @@ def _validate_steering_disallowed_labels(spec: dict[str, Any]) -> None:
         )
 
 
+def _validate_lane_preferences_and_wake_filter(spec: dict[str, Any]) -> None:
+    has_pref = False
+    for field in ("model", "reasoning_effort"):
+        value = spec.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise RegistrationError(f"'{field}' must be a non-empty string")
+            has_pref = True
+    if has_pref:
+        fleet = spec.get("fleet")
+        fleet_pool = isinstance(fleet, dict) and bool(fleet.get("pool"))
+        fleet_headless = isinstance(fleet, dict) and bool(fleet.get("headless"))
+        backend = spec.get("embody_backend")
+        if fleet_pool:
+            if backend == "cli" and not fleet_headless:
+                raise RegistrationError(
+                    "'model'/'reasoning_effort' require a headless fleet lane"
+                )
+        elif backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
+            raise RegistrationError(
+                "'model'/'reasoning_effort' are only supported for a fully headless lane"
+            )
+        if spec.get("restricted_worker") is not None or spec.get("ci_repair_bindings") is not None:
+            raise RegistrationError(
+                "'model'/'reasoning_effort' are not supported with restricted_worker or ci_repair_bindings lanes"
+            )
+    interval = spec.get("idle_nudge_interval")
+    if interval is not None and (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval < 1.0
+    ):
+        raise RegistrationError("'idle_nudge_interval' must be a finite number >= 1")
+    wake_filter = spec.get("wake_filter")
+    if wake_filter is not None:
+        from .wake_filter import validate_wake_filter_command
+
+        try:
+            validate_wake_filter_command(wake_filter, field="'wake_filter'")
+        except ValueError as exc:
+            raise RegistrationError(str(exc)) from exc
+
+
 def _schedule_entry(spec: dict[str, Any], *, strict: bool) -> dict[str, Any]:
     """The single schedule entry a schedule registration carries.
 
@@ -685,6 +729,7 @@ def validate_registration(kind: str, spec: dict[str, Any]) -> None:
         _validate_disposable_cli_labels(spec)
         _validate_idle_nudge_exempt_labels(spec)
         _validate_steering_disallowed_labels(spec)
+        _validate_lane_preferences_and_wake_filter(spec)
         if kind == RegistrationKind.PLACED_LANE:
             _validate_placement(spec)
     elif kind == RegistrationKind.SCHEDULE:

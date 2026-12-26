@@ -146,16 +146,14 @@ def _validate_spec_charter_mode(spec: dict[str, Any]) -> None:
             raise SystemExit("CI repair bindings require a local headless lane")
         if spec.get("cli_labels") or spec.get("script_labels") or spec.get("labels") != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a dedicated label-gated headless lane")
-    if not spec.get("charter"):
-        return
-    backend = spec.get("embody_backend")
-    if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
-        raise SystemExit(
-            "supervise register: --spec charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no "
-            "charter-binding flag) -- drop embody_backend cli/script and any "
-            "cli_labels/script_labels, or drop charter."
-        )
+    if (spec.get("model") or spec.get("reasoning_effort")) and (
+        spec.get("restricted_worker") is not None or spec.get("ci_repair_bindings") is not None
+    ):
+        raise SystemExit("supervise register: --spec model/reasoning_effort unsupported with restricted_worker/ci_repair_bindings.")
+    if spec.get("charter") or spec.get("model") or spec.get("reasoning_effort"):
+        backend = spec.get("embody_backend")
+        if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
+            raise SystemExit("supervise register: --spec charter/model/reasoning_effort require a fully headless lane.")
 
 
 def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
@@ -245,11 +243,6 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
         spec["restricted_worker"] = configuration(args.restricted_worker)
         validate_lane(spec)
     if getattr(args, "charter", None):
-        # Mirrors _cmd_supervise's own runtime guard (and registrar.py's
-        # load_declaration for the YAML-declaration path): agent-worktrees
-        # embody has no charter-binding flag, so reject the combination here
-        # too rather than persisting a registration the daemon can never
-        # actually start.
         if backend in ("cli", "script") or cli or script:
             raise SystemExit(
                 "supervise register: --charter is only supported for a fully "
@@ -258,6 +251,14 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
                 "any --cli-label/--script-label, or drop --charter."
             )
         spec["charter"] = args.charter
+    from .wake_filter import apply_cli_lane_preferences_to_spec, validate_headless_only_overrides
+    try:
+        validate_headless_only_overrides(
+            args, backend=backend, cli_labels=cli, script_labels=script, context="supervise register",
+        )
+        apply_cli_lane_preferences_to_spec(args, spec)
+    except ValueError as exc:
+        raise SystemExit(f"supervise register: {exc}") from exc
     if getattr(args, "evaluator", None):
         if kind != "evaluator":
             raise SystemExit(
@@ -753,13 +754,18 @@ def _run_supervise(args: argparse.Namespace) -> int:
         if getattr(args, "pool", None) or backend != "headless" or cli_labels or script_labels or args.label != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a local label-gated headless lane")
     if charter and (backend in ("cli", "script") or cli_labels or script_labels):
-        print(
-            "agent-dispatch supervise: --charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no charter-binding "
-            "flag yet) -- drop --embody-backend cli/script and any "
-            "--cli-label/--script-label, or drop --charter.",
-            file=sys.stderr,
-        )
+        print("agent-dispatch supervise: --charter requires a fully headless lane.", file=sys.stderr)
+        return 2
+    from .wake_filter import validate_headless_only_overrides, validate_idle_nudge_interval
+    try:
+        if not pool:
+            validate_headless_only_overrides(
+                args, backend=backend, cli_labels=cli_labels, script_labels=script_labels, context="agent-dispatch supervise",
+            )
+        if getattr(args, "idle_nudge_interval", None) is not None:
+            validate_idle_nudge_interval(args.idle_nudge_interval)
+    except ValueError as exc:
+        print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
     if getattr(args, "placement_provider", None) and not pool:
         print("agent-dispatch supervise: --placement-provider requires --pool", file=sys.stderr)
@@ -795,10 +801,9 @@ def _run_supervise(args: argparse.Namespace) -> int:
         redrive_fn = make_redrive_sender(route=route)
         headless_spawn = make_headless_spawn(
             agent=getattr(args, "headless_agent", None) or "task-worker",
-            charter=getattr(args, "charter", None),
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
+            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            route=route, all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
         )
         if getattr(args, "restricted_worker", None):
             from .restricted_spawn import make_spawn
@@ -815,10 +820,8 @@ def _run_supervise(args: argparse.Namespace) -> int:
             all_repos=all_repos,
         )
         embody_spawn = make_embody_spawn(
-            verify_timeout=getattr(args, "verify_timeout", 0) or 0,
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
+            verify_timeout=getattr(args, "verify_timeout", 0) or 0, route=route,
+            all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
             charter=getattr(args, "charter", None),
         )
         watched = set(args.label or [])
@@ -934,66 +937,59 @@ def _run_supervise(args: argparse.Namespace) -> int:
             )
         from .core_v2.lane_runner import mixed_v2_reconciler
         from .loop_governance import LoopGovernance
+        from .wake_filter import wake_filter_from_args
 
         lane_gov = LoopGovernance()
-        with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov) as (v2_reconcile, eff_capacity_gate):
-            sup = Supervisor(
-                c,
-                machine=_registration_scope(args)[0],
-                spawn_fn=spawn_fn,
-                repo=repo,
-                labels=args.label or None,
-                reject_labels=getattr(args, "reject_label", None),
-                max_concurrent=args.max_concurrent,
-                max_attempts=args.max_attempts,
-                label_max_attempts=_parse_label_max_attempts(
-                    getattr(args, "label_max_attempts", None)
-                ),
-                heartbeat=not args.no_heartbeat,
-                publish_activity=True,
-                reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
-                reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
-                supervisor_id=getattr(args, "supervisor_id", None),
-                pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
-                pool_allocation_enabled=allocation_enabled(),
-                disposable_cli_labels=disposable_cli_labels,
-                idle_nudge_exempt_labels=idle_nudge_exempt_labels,
-                capacity_gate=eff_capacity_gate,
-                evaluator=evaluator,
-                redrive_fn=redrive_fn,
-                evaluator_ref=getattr(args, "evaluator_ref", None),
-                reserving_timeout=max(
-                    600.0,
-                    float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
-                ),
-                # A one-shot poll exits before any grace window could expire.
-                dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
-            )
-            sup._governance = lane_gov
-            if args.once:
-                spawned = sup.poll_once()
-                v2_reconcile()
-                from .supervisor_relevance_finalize_first import drain as drain_finalize_first
-
-                return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
-
-            def _on_cycle(spawned: list[str]) -> None:
-                v2_reconcile()
-                if spawned:
-                    print(
-                        f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
-                        f"{', '.join(spawned)}",
-                        file=sys.stderr,
-                    )
-
-            profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
-            profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
-            if profile:
-                from .supervisor_lane_status import serve_classic
-
-                serve_classic(
-                    sup, args.interval, Path(profile), profile_generation, _on_cycle,
+        try:
+            wake_filter_fn = wake_filter_from_args(args)
+        except ValueError as exc:
+            print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
+            return 2
+        try:
+            mixed_ctx = mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov)
+            with mixed_ctx as (v2_reconcile, eff_capacity_gate):
+                sup = Supervisor(
+                    c, machine=_registration_scope(args)[0], spawn_fn=spawn_fn, repo=repo,
+                    labels=args.label or None, reject_labels=getattr(args, "reject_label", None),
+                    max_concurrent=args.max_concurrent, max_attempts=args.max_attempts,
+                    label_max_attempts=_parse_label_max_attempts(getattr(args, "label_max_attempts", None)),
+                    heartbeat=not args.no_heartbeat, publish_activity=True,
+                    reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
+                    reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
+                    supervisor_id=getattr(args, "supervisor_id", None),
+                    pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
+                    pool_allocation_enabled=allocation_enabled(),
+                    disposable_cli_labels=disposable_cli_labels,
+                    idle_nudge_exempt_labels=idle_nudge_exempt_labels,
+                    idle_nudge_interval=getattr(args, "idle_nudge_interval", None),
+                    wake_filter_fn=wake_filter_fn, capacity_gate=eff_capacity_gate,
+                    evaluator=evaluator, redrive_fn=redrive_fn,
+                    evaluator_ref=getattr(args, "evaluator_ref", None),
+                    reserving_timeout=max(600.0, float(getattr(args, "verify_timeout", 0) or 0) + 120.0),
+                    dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
                 )
-            else:
-                sup.serve(interval=args.interval, on_cycle=_on_cycle)
+                sup._governance = lane_gov
+                if args.once:
+                    spawned = sup.poll_once()
+                    v2_reconcile()
+                    from .supervisor_relevance_finalize_first import drain as drain_finalize_first
+
+                    return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
+
+                def _on_cycle(spawned: list[str]) -> None:
+                    v2_reconcile()
+                    if spawned:
+                        print(f"agent-dispatch supervise: spawned {len(spawned)} task(s): {', '.join(spawned)}", file=sys.stderr)
+
+                profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
+                profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
+                if profile:
+                    from .supervisor_lane_status import serve_classic
+
+                    serve_classic(sup, args.interval, Path(profile), profile_generation, _on_cycle)
+                else:
+                    sup.serve(interval=args.interval, on_cycle=_on_cycle)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     return 0
