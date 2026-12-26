@@ -5,27 +5,19 @@ import argparse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import subprocess
 import sys
-from typing import cast
+from typing import Any, cast
 
-from agent_procutil import no_window_kwargs
 from plugin_resolve import (
     MARKETPLACE_MANIFEST_RELS, PLUGIN_MANIFEST_RELS, MarketplaceSourceKind, local_marketplace_path,
     marketplace_manifest_name, marketplace_source_kind, split_source,
 )
-import yaml
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
-
-from .git_routing import checkout_environment
+from . import supplementary_committed as committed, supplementary_documents as documents, supplementary_identity as effective, supplementary_project_rules as rules
+from .supplementary_identity import UNRESOLVED_STATES as UNRESOLVED_STATES, merged_state as merged_state
 from .repository_suite_roster import _directory, composed_settings
 
 SCHEMA = "worktree-manager.supplementary-roster"
@@ -41,12 +33,25 @@ _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platform
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
 
 
+def _version_one(value: object) -> bool:
+    """Exactly the integer 1: ``true`` and ``1.0`` compare equal to it but are not schema version 1."""
+    return type(value) is int and value == 1
+
+
 def _strings(row: dict[str, object], key: str) -> list[str]:
     return cast("list[str]", row[key])
 
 
 class Malformed(ValueError):
-    """One registration is invalid; peers are still planned."""
+    """One registration is invalid; peers are still planned.
+
+    ``parsed`` keeps every field that did validate, so a malformed registration still claims its
+    name and commands and still reports them to ``which``.
+    """
+
+    def __init__(self, message: str, parsed: Mapping[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.parsed: dict[str, object] = dict(parsed or {})
 
 
 @dataclass(frozen=True)
@@ -63,14 +68,7 @@ class SourceBinding:
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
-    result = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, timeout=60, check=False,
-        env=checkout_environment(os.environ), **no_window_kwargs(),
-    )
-    if check and result.returncode:
-        detail = result.stderr.decode("utf-8", "replace").strip()
-        raise ValueError(f"git {' '.join(args)} failed in {root}: {detail}")
-    return result
+    return committed.run_git(root, *args, check=check)
 
 
 def _repository_identity(root: Path) -> str:
@@ -95,27 +93,29 @@ def bind_source(path: Path) -> SourceBinding:
     raise ValueError(f"Repository has no fetched default branch: {top}")
 
 
+def _reader(binding: SourceBinding) -> committed.CommitReader:
+    return committed.reader(binding.root, binding.commit)
+
+
 def _show(binding: SourceBinding, relative: str) -> bytes | None:
     """A committed regular file's bytes, or ``None`` when absent; any other entry is malformed."""
-    if not relative:
-        return None
-    listed = _git(binding.root, "ls-tree", "-z", binding.commit, "--", relative).stdout
-    meta, _, path = listed.partition(b"\0")[0].partition(b"\t")
-    fields = meta.split()
-    if not listed or path != relative.encode("utf-8"):
-        return None
-    if len(fields) != 3 or fields[0] not in (b"100644", b"100755"):
-        raise Malformed(f"{relative} is not a regular committed file")
-    return _git(binding.root, "cat-file", "blob", fields[2].decode("ascii")).stdout
+    try:
+        return _reader(binding).show(relative)
+    except committed.NotRegular as error:
+        raise Malformed(str(error)) from None
 
 
 def _under(base: str, name: str) -> str:
     return f"{base}/{name}" if base else name
 
 
+def _candidates(base: str, rels: tuple[tuple[str, ...], ...]) -> list[str]:
+    return [_under(base, "/".join(rel)) for rel in rels]
+
+
 def _first(binding: SourceBinding, base: str, rels: tuple[tuple[str, ...], ...]) -> bytes | None:
-    for rel in rels:
-        raw = _show(binding, _under(base, "/".join(rel)))
+    for relative in _candidates(base, rels):
+        raw = _show(binding, relative)
         if raw is not None:
             return raw
     return None
@@ -123,17 +123,30 @@ def _first(binding: SourceBinding, base: str, rels: tuple[tuple[str, ...], ...])
 
 def _json(raw: bytes | None, label: str) -> dict[str, object]:
     try:
-        data = json.loads(raw.decode("utf-8")) if raw is not None else None
-    except (ValueError, UnicodeDecodeError):
+        data = documents.load_json(raw) if raw is not None else None
+    except documents.Unparsable:
         data = None
     if not isinstance(data, dict):
         raise ValueError(f"committed {label} is absent or invalid")
     return data
 
 
-def _committed_plugin(binding: SourceBinding, market: str, plugin: str, expected: str) -> str:
-    """Resolve ``plugin``'s repository-relative directory from the pinned catalog and manifest."""
-    catalog = _json(_first(binding, market, MARKETPLACE_MANIFEST_RELS), "marketplace manifest")
+def _catalog(binding: SourceBinding, market: str, cache: dict[str, object]) -> dict[str, object] | ValueError:
+    """The pinned catalog of ``market``, parsed once per plan however many plugins it hosts."""
+    key = f"catalog:{binding.root}:{binding.commit}:{market}"
+    if key not in cache:
+        try:
+            cache[key] = _json(_first(binding, market, MARKETPLACE_MANIFEST_RELS), "marketplace manifest")
+        except ValueError as error:
+            cache[key] = error
+    return cast("dict[str, object] | ValueError", cache[key])
+
+
+def _plugin_directory(binding: SourceBinding, market: str, plugin: str, expected: str, cache: dict[str, object]) -> str:
+    """Resolve ``plugin``'s repository-relative directory from the pinned catalog."""
+    catalog = _catalog(binding, market, cache)
+    if isinstance(catalog, ValueError):
+        raise ValueError(str(catalog))
     name = catalog.get("name")
     if not isinstance(name, str) or name.strip() != expected:
         raise ValueError("committed marketplace is renamed")
@@ -157,17 +170,23 @@ def _committed_plugin(binding: SourceBinding, market: str, plugin: str, expected
         not market or joined == market or joined.startswith(market + "/")
     ):
         raise ValueError("plugin source escapes its marketplace")
+    # Catalog strings become Git paths: an unsafe one is this selection's error, never a Git argument.
+    violation = committed.path_violation(joined) if joined else None
+    if violation is not None:
+        raise ValueError(f"plugin directory {joined!r} {violation}")
+    return joined
+
+
+def _check_manifest(binding: SourceBinding, joined: str, plugin: str) -> None:
     manifest = _json(_first(binding, joined, PLUGIN_MANIFEST_RELS), "plugin manifest")
     if not isinstance(manifest.get("name"), str) or str(manifest["name"]).strip() != plugin:
         raise ValueError("committed plugin manifest does not match its marketplace entry")
-    return joined
 
 
 def _relative(value: object, label: str) -> str:
     if (
-        not isinstance(value, str) or not value or "\\" in value or ":" in value or "\0" in value
-        or PurePosixPath(value).is_absolute()
-        or any(part.lower() in {"", ".", "..", ".git"} for part in value.split("/"))
+        not isinstance(value, str) or "\\" in value or ":" in value or committed.path_violation(value) is not None
+        or any(part.lower() == ".git" for part in value.split("/"))
     ):
         raise Malformed(f"{label} must be a contained relative path")
     return value
@@ -184,60 +203,99 @@ def _names(value: object, label: str) -> list[str]:
 def parse_registration(data: bytes) -> dict[str, object] | None:
     """Strict ``extensions.installable`` v1; ``None`` when the file registers nothing."""
     try:
-        document = yaml.safe_load(data)
-    except yaml.YAMLError:
-        raise Malformed("registration is not valid YAML") from None
+        document = documents.load_yaml(data)
+    except documents.Unparsable as error:
+        raise Malformed(f"registration is {error}") from None
     if not isinstance(document, dict):
         raise Malformed("registration must be a mapping")
     extensions = document.get("extensions")
     if extensions is None or (isinstance(extensions, dict) and "installable" not in extensions):
         return None
-    if not isinstance(extensions, dict) or not isinstance(extensions["installable"], dict):
-        raise Malformed("extensions.installable must be a mapping")
-    entry = extensions["installable"]
+    # Each field validates on its own: an invalid one makes the registration malformed, but every
+    # valid one is kept so the row still claims its name and commands (and ``which`` can name it).
+    errors: list[str] = []
+    parsed: dict[str, object] = {}
+    name = document.get("name")
+    if isinstance(name, str) and _NAME.fullmatch(name):
+        parsed["name"] = name
+    else:
+        errors.append("registration name must be a lowercase name")
+    entry = extensions["installable"] if isinstance(extensions, dict) else None
+    if not isinstance(entry, dict):
+        raise Malformed("extensions.installable must be a mapping", parsed)
     unknown = sorted(str(key) for key in set(entry) - _FIELDS)
     if unknown:
-        raise Malformed(f"unknown installable fields: {', '.join(unknown)}")
-    name = document.get("name")
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise Malformed("registration name must be a lowercase name")
-    if entry.get("version") != 1 or isinstance(entry.get("version"), bool):
-        raise Malformed("unsupported installable version")
+        errors.append(f"unknown installable fields: {', '.join(unknown)}")
+    if not _version_one(entry.get("version")):
+        errors.append("unsupported installable version")
     project = entry.get("project")
-    if not isinstance(project, str) or not _NAME.fullmatch(project):
-        raise Malformed("installable project must be a lowercase name")
-    commands = _names(entry.get("commands"), "commands")
-    if name not in commands:
-        raise Malformed("commands must include the registration name")
+    if isinstance(project, str) and _NAME.fullmatch(project):
+        parsed["project"] = project
+    else:
+        errors.append("installable project must be a lowercase name")
+    raw_commands = entry.get("commands")
+    # Every well-formed command is a claim even when its list is otherwise invalid.
+    commands = list(dict.fromkeys(
+        command for command in (raw_commands if isinstance(raw_commands, list) else [])
+        if isinstance(command, str) and _NAME.fullmatch(command)
+    ))
+    if commands:
+        parsed["commands"] = commands
+    try:
+        _names(raw_commands, "commands")
+    except Malformed as error:
+        errors.append(str(error))
+    if "name" in parsed and isinstance(raw_commands, list) and parsed["name"] not in commands:
+        errors.append("commands must include the registration name")
+    # Dependencies are all-or-nothing: a partial list would understate what the row may depend on.
     dependencies = entry.get("dependencies", [])
-    if not isinstance(dependencies, list) or not all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
-        raise Malformed("dependencies must be qualified installable or first-party ids")
+    if isinstance(dependencies, list) and all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
+        parsed["dependencies"] = sorted(set(dependencies))
+    else:
+        if isinstance(dependencies, list):
+            # Retirement still honours every entry that could name a provider.
+            parsed["dependency_hints"] = sorted({d for d in dependencies if isinstance(d, str)})
+        errors.append("dependencies must be qualified installable or first-party ids")
+    # Invalid platforms are omitted, so the row is treated as applicable everywhere and claims.
     platforms = entry.get("platforms", list(PLATFORMS))
     if (
-        not isinstance(platforms, list) or not platforms
-        or not all(isinstance(platform, str) and platform in PLATFORMS for platform in platforms)
+        isinstance(platforms, list) and platforms
+        and all(isinstance(platform, str) and platform in PLATFORMS for platform in platforms)
     ):
-        raise Malformed("platforms must be a non-empty subset of windows, linux, darwin")
-    return {
-        "name": name, "project": project, "commands": commands,
-        "dependencies": sorted(set(dependencies)), "platforms": sorted(set(platforms)),
-    }
+        parsed["platforms"] = sorted(set(platforms))
+    else:
+        errors.append("platforms must be a non-empty subset of windows, linux, darwin")
+    if errors:
+        raise Malformed("; ".join(errors), parsed)
+    return parsed
 
 
 def _projects(binding: SourceBinding, cache: dict[str, object]) -> dict[str, str]:
-    key = f"projects:{binding.root}"
+    key = f"projects:{binding.root}:{binding.commit}"
     if key not in cache:
-        raw = _show(binding, "pyproject.toml")
         try:
-            metadata = tomllib.loads(raw.decode("utf-8")) if raw is not None else {}
+            raw = _show(binding, "pyproject.toml")
+            metadata = cast("dict[str, Any]", documents.load_toml(raw) if raw is not None else {})
             table = metadata.get("tool", {}).get("copilot-extensions", {}).get("python-projects", {})
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
+        except committed.ReadFailed:
+            raise
+        except (documents.Unparsable, AttributeError, Malformed):
             table = None
+        if not isinstance(table, dict):
+            table = "repository python-projects declaration is invalid"
+        else:
+            violation = rules.location_violation(table)
+            if violation is not None:
+                table = f"repository python-projects declaration is invalid: {violation}"
         cache[key] = table
     table = cache[key]
-    if not isinstance(table, dict):
-        raise Malformed("repository python-projects declaration is invalid")
-    return table
+    if isinstance(table, str):
+        raise Malformed(table)
+    return cast("dict[str, str]", table)
+
+
+def _project_files(location: str) -> tuple[str, str]:
+    return f"{location}/pyproject.toml", f"{location}/plugin.json"
 
 
 def _resolve_project(
@@ -250,14 +308,18 @@ def _resolve_project(
     location = _relative(location, "project location")
     if within and not (location == within or location.startswith(within + "/")):
         raise Malformed(f"project {project} is outside the registering plugin")
-    raw = _show(binding, f"{location}/pyproject.toml")
+    manifest_path, plugin_path = _project_files(location)
+    raw = _show(binding, manifest_path)
     try:
-        metadata = tomllib.loads(raw.decode("utf-8")).get("project", {}) if raw else None
+        document = documents.load_toml(raw) if raw else None
+        metadata = document.get("project", {}) if isinstance(document, dict) else None
         scripts = metadata.get("scripts", {}) if isinstance(metadata, dict) else None
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
-        metadata, scripts = None, None
-    if not isinstance(metadata, dict) or not isinstance(scripts, dict) or not scripts:
+    except (documents.Unparsable, AttributeError):
+        document, metadata, scripts = None, None, None
+    if not isinstance(document, dict) or not isinstance(metadata, dict) or not isinstance(scripts, dict) or not scripts:
         raise Malformed(f"project {project} has no readable entry points")
+    if not all(isinstance(value, str) and value for value in scripts.values()):
+        raise Malformed(f"project {project}'s [project.scripts] entries must be non-empty strings")
     if set(scripts) != set(_strings(registration, "commands")):
         raise Malformed(f"commands must equal project {project}'s declared entry points")
     # The emitted application is named by its primary command: the distribution name when it is
@@ -271,6 +333,10 @@ def _resolve_project(
             f"registration name {registration['name']} must be project {project}'s primary command "
             f"{primary} (the distribution name when it is a command, else the first declared script)"
         )
+    # The producer's own admission rules: violations would otherwise surface only mid-install.
+    violation = rules.project_violation(project, document, _show(binding, plugin_path))
+    if violation is not None:
+        raise Malformed(violation)
     return location
 
 
@@ -283,6 +349,9 @@ def _registration_rows(
     within: str | None, enabled: bool, cache: dict[str, object], fallback: str,
 ) -> dict[str, object] | None:
     source = {**binding.describe(), **origin, "registration": relative}
+    # A registration whose fields or project failed validation keeps every field that did parse,
+    # so plan and ``which`` attribute its commands and it claims them; its id stays the fallback.
+    parsed: dict[str, object] = {}
     try:
         raw = _show(binding, relative)
         if raw is None:
@@ -290,9 +359,26 @@ def _registration_rows(
         registration = parse_registration(raw)
         if registration is None:
             return None
+        parsed = dict(registration)
         location = _resolve_project(binding, registration, within, cache)
     except Malformed as error:
-        return _row(fallback, "malformed" if enabled else "disabled", source, error=str(error))
+        fields = parsed or error.parsed
+        return _row(fallback, "malformed" if enabled else "disabled", source, **fields, error=str(error), unnamed=True)
+    except committed.ReadFailed as error:
+        if not parsed:
+            raise
+        # The registration parsed but a file it names could not be read: its claims are known, so
+        # it stays a (blocked) claimant; ``read_failed`` tells the caller its source is unavailable.
+        detail = f"registration {relative} could not be fully read: {error}"
+        return _row(
+            fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail, unnamed=True,
+            read_failed=True,
+        )
+    except (TypeError, AttributeError, KeyError, RecursionError) as error:
+        # Defense in depth: an unanticipated shape in adopter bytes is this registration's
+        # problem, never a reason to abort planning for its peers.
+        detail = f"registration {relative} could not be evaluated: {type(error).__name__}: {error}"
+        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail, unnamed=True)
     return _row(
         f"{owner}/{registration['name']}", "candidate" if enabled else "disabled", source,
         name=registration["name"], project=registration["project"], project_path=location,
@@ -308,10 +394,45 @@ def _binding(path: Path, cache: dict[str, object]) -> SourceBinding:
     return cast(SourceBinding, cache[key])
 
 
+def _prefetch(paths: Mapping[SourceBinding, Iterable[str]]) -> None:
+    """List and read every path a planning phase needs in one batch per pinned commit.
+
+    Prefetching only batches reads: whatever it leaves unread, ``_show`` reads and reports for the
+    selection that owns the path, so one repository's batch can never abort its peers' planning.
+    """
+    for binding, wanted in paths.items():
+        try:
+            _reader(binding).prefetch(wanted)
+        except Exception:  # noqa: BLE001 -- backstop; failures resurface per selection in ``_show``
+            continue
+
+
+def _prefetch_projects(registrations: Mapping[SourceBinding, Iterable[str]], cache: dict[str, object]) -> None:
+    """Batch-read the project files that the listed registrations will resolve."""
+    wanted: dict[SourceBinding, list[str]] = {}
+    for binding, relatives in registrations.items():
+        try:
+            locations = _projects(binding, cache)
+        except (Malformed, committed.ReadFailed):
+            continue
+        for relative in relatives:
+            try:
+                raw = _show(binding, relative)
+                registration = parse_registration(raw) if raw is not None else None
+            except (Malformed, committed.ReadFailed, TypeError, AttributeError, KeyError, RecursionError):
+                continue  # reported per registration (or source) when its row is evaluated
+            location = locations.get(str(registration["project"])) if registration else None
+            if isinstance(location, str) and committed.path_violation(location) is None:
+                wanted.setdefault(binding, []).extend(_project_files(location))
+    _prefetch(wanted)
+
+
 def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
     settings = composed_settings(harness)
     rows: list[dict[str, object]] = []
     outcomes: dict[str, dict[str, object]] = {}
+    # (key, plugin, marketplace, enabled, expected, binding, market): local selections to read.
+    selected: list[tuple[str, str, str, bool, str, SourceBinding, str]] = []
     for identity, enabled in sorted(settings.enabled.items()):
         if not isinstance(identity, str) or not isinstance(enabled, bool) or "@" not in identity:
             continue  # bare keys are built-in selections, not marketplace plugins
@@ -336,31 +457,87 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
                 raise ValueError("local marketplace is unavailable")
             binding = _binding(location, cache)
             market = location.resolve().relative_to(binding.root.resolve()).as_posix()
-            within = _committed_plugin(binding, "" if market == "." else market, plugin, expected)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             outcomes[key] = {"state": unavailable, "error": str(error)}
             continue
-        origin = {"marketplace": marketplace, "plugin": plugin}
+        selected.append((key, plugin, marketplace, enabled, expected, binding, "" if market == "." else market))
+    # Phase reads: every catalog (and the root project table), then every plugin's manifest and
+    # registration candidates, then every registered project's files -- a constant number of Git
+    # processes per pinned commit however many plugins and registrations are selected.
+    catalogs: dict[SourceBinding, list[str]] = {}
+    for _key, _plugin, _market_name, _enabled, _expected, binding, market in selected:
+        catalogs.setdefault(binding, ["pyproject.toml"]).extend(_candidates(market, MARKETPLACE_MANIFEST_RELS))
+    _prefetch(catalogs)
+    directories: dict[str, str] = {}
+    members: dict[SourceBinding, list[str]] = {}
+    for key, plugin, _market_name, enabled, expected, binding, market in selected:
+        try:
+            directories[key] = within = _plugin_directory(binding, market, plugin, expected, cache)
+        except ValueError as error:
+            outcomes[key] = _unreadable(binding, enabled, error)
+            continue
+        members.setdefault(binding, []).extend(
+            _candidates(within, PLUGIN_MANIFEST_RELS) + [_under(within, name) for name in REGISTRATION_RELS]
+        )
+    _prefetch(members)
+    registrations: dict[str, str | None] = {}
+    for key, plugin, _market_name, enabled, _expected, binding, _market in selected:
+        if key not in directories:
+            continue
+        try:
+            _check_manifest(binding, directories[key], plugin)
+            registrations[key] = None
+            for name in REGISTRATION_RELS:
+                relative = _under(directories[key], name)
+                try:
+                    if _show(binding, relative) is None:
+                        continue
+                except Malformed:
+                    pass
+                registrations[key] = relative
+                break
+        except ValueError as error:  # includes a committed.ReadFailed
+            outcomes[key] = _unreadable(binding, enabled, error)
+            del directories[key]
+            continue
+    pending: dict[SourceBinding, list[str]] = {}
+    for key, _plugin, _market_name, _enabled, _expected, binding, _market in selected:
+        if registrations.get(key):
+            pending.setdefault(binding, []).append(cast(str, registrations[key]))
+    _prefetch_projects(pending, cache)
+    for key, plugin, marketplace, enabled, _expected, binding, _market in selected:
+        if key not in directories:
+            continue
         found = []
-        for name in REGISTRATION_RELS:
-            relative = _under(within, name)
+        registered = registrations[key]
+        if registered is not None:
             try:
-                if _show(binding, relative) is None:
-                    continue
-            except Malformed:
-                pass
-            row = _registration_rows(
-                binding, relative, f"plugin:{plugin}@{binding.repository}", origin,
-                within=within, enabled=enabled, cache=cache, fallback=key,
-            )
+                row = _registration_rows(
+                    binding, registered, f"plugin:{plugin}@{binding.repository}",
+                    {"marketplace": marketplace, "plugin": plugin},
+                    within=directories[key], enabled=enabled, cache=cache, fallback=key,
+                )
+            except committed.ReadFailed as error:
+                outcomes[key] = _unreadable(binding, enabled, error)
+                continue
+            if row is not None and row.pop("read_failed", False):
+                # Unavailable selection, but its parsed name and commands still claim the namespace.
+                rows.append(row)
+                outcomes[key] = _unreadable(binding, enabled, str(row["error"]))
+                continue
             if row is not None:
                 found.append(row)
-            break
         rows.extend(found)
         outcomes[key] = {
             "state": "enabled" if enabled else "disabled", **binding.describe(), "installables": len(found),
         }
     return rows, outcomes
+
+def _unreadable(binding: SourceBinding, enabled: bool, error: Exception | str) -> dict[str, object]:
+    """A bound selection whose committed source could not be read (or resolved) at its commit."""
+    if not enabled:
+        return {"state": "disabled", "error": str(error)}
+    return {"state": "source-unavailable", "repository": binding.repository, "error": str(error)}
 
 
 def _repository_rows(
@@ -368,13 +545,21 @@ def _repository_rows(
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
     rows: list[dict[str, object]] = []
     outcomes: dict[str, dict[str, object]] = {}
+    bindings: list[tuple[str, SourceBinding]] = []
     for path in repositories:
         binding = _binding(_directory(path), cache)
         key = f"repository:{binding.repository}"
-        if key in outcomes:
+        if key in outcomes or any(key == seen for seen, _ in bindings):
             raise ValueError(f"Repository listed twice: {binding.repository}")
+        bindings.append((key, binding))
+    _prefetch({binding: (MANIFEST, "pyproject.toml") for _key, binding in bindings})
+    listed: list[tuple[str, SourceBinding, list[str], list[dict[str, object]]]] = []
+    for key, binding in bindings:
         try:
             raw = _show(binding, MANIFEST)
+        except committed.ReadFailed as error:
+            outcomes[key] = {"state": "source-unavailable", **binding.describe(), "error": str(error)}
+            continue
         except Malformed as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
@@ -382,48 +567,113 @@ def _repository_rows(
             outcomes[key] = {"state": "none", **binding.describe()}
             continue
         try:
-            document = yaml.safe_load(raw)
+            document = documents.load_yaml(raw)
             if (
                 not isinstance(document, dict) or set(document) != {"schema", "version", "registrations"}
-                or document["schema"] != MANIFEST_SCHEMA or document["version"] != 1
+                or document["schema"] != MANIFEST_SCHEMA or not _version_one(document["version"])
                 or not isinstance(document["registrations"], list)
             ):
                 raise Malformed("repository installables manifest is not schema v1")
-            relatives = [_relative(entry, "registration path") for entry in document["registrations"]]
-            if len(set(relatives)) != len(relatives):
-                raise Malformed("repository installables manifest lists a registration twice")
-        except (yaml.YAMLError, Malformed) as error:
+        except (documents.Unparsable, Malformed) as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
-        count = 0
-        for relative in relatives:
+        # Entries validate one by one: an unsafe or repeated path is its own malformed row (which
+        # keeps the repository's other installables retained), never a reason to drop the valid
+        # registrations' name and command claims.
+        relatives: list[str] = []
+        invalid: list[dict[str, object]] = []
+        for index, entry in enumerate(document["registrations"]):
+            try:
+                relatives.append(_relative(entry, "registration path"))
+            except Malformed as error:
+                invalid.append(_row(
+                    f"{key}:#{index}", "malformed", {**binding.describe(), "registration": f"#{index}"},
+                    error=f"registrations[{index}]: {error}",
+                ))
+        listed.append((key, binding, relatives, invalid))
+    _prefetch({binding: relatives for _key, binding, relatives, _invalid in listed})
+    _prefetch_projects({binding: relatives for _key, binding, relatives, _invalid in listed}, cache)
+    for key, binding, relatives, invalid in listed:
+        found: list[dict[str, object]] = list(invalid)
+        failures: list[str] = []
+        # Entries are read one by one: an unreadable entry is its own malformed row (keeping any
+        # claims it parsed), and its siblings are still read and keep theirs.
+        for relative in dict.fromkeys(relatives):
+            fallback = f"{key}:{relative}"
             try:
                 row = _registration_rows(
-                    binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=f"{key}:{relative}",
+                    binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=fallback,
                 )
                 if row is None:
                     raise Malformed(f"registration {relative} declares no installable")
             except Malformed as error:
-                row = _row(f"{key}:{relative}", "malformed", {**binding.describe(), "registration": relative}, error=str(error))
-            rows.append(row)
-            count += 1
-        outcomes[key] = {"state": "listed", **binding.describe(), "installables": count}
+                row = _row(fallback, "malformed", {**binding.describe(), "registration": relative}, error=str(error))
+            except committed.ReadFailed as error:
+                row = _row(
+                    fallback, "malformed", {**binding.describe(), "registration": relative},
+                    error=f"registration {relative} could not be read: {error}",
+                )
+                row["read_failed"] = True
+            if row.pop("read_failed", False):
+                failures.append(str(row["error"]))
+            if relatives.count(relative) > 1:
+                # Evaluated once, but blocked: which listing was meant is ambiguous.
+                row["state"], row["error"] = "malformed", f"repository installables manifest lists {relative} twice"
+            found.append(row)
+        rows.extend(found)
+        if failures:
+            # Partly read: the repository stays unavailable (its receipts are retained), while the
+            # readable registrations keep their own verdicts and claims.
+            outcomes[key] = {
+                "state": "source-unavailable", **binding.describe(), "error": "; ".join(failures),
+                "installables": len(found),
+            }
+        else:
+            outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
+def _exclude_platform(rows: list[dict[str, object]], platform: str) -> None:
+    for row in rows:
+        if row["state"] == "candidate" and not effective.applicable(row, platform):
+            row["state"] = "not-applicable"
 
-def _mark_conflicts(active: list[dict[str, object]], reserved_names: frozenset[str], reserved_commands: frozenset[str]) -> None:
+
+def _mark_conflicts(
+    rows: list[dict[str, object]], platform: str, reserved_names: frozenset[str], reserved_commands: frozenset[str],
+) -> None:
+    """Every row applicable to ``platform`` that names an application or commands is a claimant.
+
+    Platform-exclusive variants never coexist on one host, so a row whose parsed platforms exclude
+    this one claims nothing. A malformed, conflicted or disabled registration still claims what it parsed, so
+    a shared name or command blocks every claimant rather than letting the remaining one install.
+    Rows of one group (aliases of one registration) are one claimant; a duplicated
+    identity among candidates is itself a claim conflict. Only candidates change state; every
+    claimant records the claim.
+    """
     claims: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for row in active:
-        claims.setdefault(("id", str(row["id"])), []).append(row)
-        claims.setdefault(("name", str(row["name"])), []).append(row)
-        for command in _strings(row, "commands"):
-            claims.setdefault(("command", command), []).append(row)
+    for row in rows:
+        if not effective.applicable(row, platform):
+            continue
+        if row["state"] == "candidate":
+            claims.setdefault(("id", str(row["id"])), []).append(row)
+        names = row.get("claimed_names") if isinstance(row.get("claimed_names"), list) else [row.get("name")]
+        for name in dict.fromkeys(str(name) for name in cast("list[object]", names) if name):
+            claims.setdefault(("name", name), []).append(row)
+        commands = row.get("commands")
+        for command in commands if isinstance(commands, list) else []:
+            claims.setdefault(("command", str(command)), []).append(row)
     for (kind, value), owners in claims.items():
         reserved = (kind == "name" and value in reserved_names) or (kind == "command" and value in reserved_commands)
-        if len({id(o) for o in owners}) > 1 or reserved:
+        claimants: set[object] = (
+            {id(o) for o in owners} if kind == "id" else {str(o.get("group", o["id"])) for o in owners}
+        )
+        if len(claimants) > 1 or reserved:
             for owner in owners:
-                owner["state"] = "conflict"
-                cast("list[str]", owner.setdefault("conflicts", [])).append(f"{kind}:{value}")
+                if owner["state"] == "candidate":
+                    owner["state"] = "conflict"
+                recorded = cast("list[str]", owner.setdefault("conflicts", []))
+                if f"{kind}:{value}" not in recorded:
+                    recorded.append(f"{kind}:{value}")
 
 
 def _cycles(active: dict[str, dict[str, object]]) -> set[str]:
@@ -470,11 +720,9 @@ def resolve(
     """
     first_party = frozenset(first_party)
     providers = {f"first-party:{name}" for name in first_party}
-    for row in rows:
-        if row["state"] == "candidate" and platform not in _strings(row, "platforms"):
-            row["state"] = "not-applicable"
+    _exclude_platform(rows, platform)
     _mark_conflicts(
-        [row for row in rows if row["state"] == "candidate"],
+        rows, platform,
         frozenset(reserved_names) | first_party, frozenset(reserved_commands) | first_party,
     )
     while True:
@@ -497,6 +745,71 @@ def resolve(
             row["state"] = "required"
 
 
+def _attribute_unresolved(
+    rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]],
+    repository_outcomes: Mapping[str, Mapping[str, object]],
+) -> None:
+    """Record, on each missing-dependency row, the unresolved sources its dependency closure touches.
+
+    An unavailable or malformed source only blocks the installables that could depend on it; every
+    other row keeps its own verdict. Unavailable plugins are matched by plugin name because their
+    repository identity is unknown until their source can be read.
+    """
+    plugins: dict[str, list[tuple[str | None, str]]] = {}
+    repositories: dict[str, list[str]] = {}
+    for key, outcome in plugin_outcomes.items():
+        if outcome["state"] in UNRESOLVED_STATES:
+            plugins.setdefault(key.split("@", 1)[0], []).append((None, key))
+    for key, outcome in repository_outcomes.items():
+        if outcome["state"] in UNRESOLVED_STATES:
+            repositories.setdefault(key.removeprefix("repository:"), []).append(key)
+    for row in rows:
+        if row["state"] != "malformed":
+            continue
+        source = cast("dict[str, object]", row.get("source", {}))
+        repository = str(source.get("repository", ""))
+        members = row.get("unresolved_members")
+        attributed = [str(m) for m in cast("list[object]", members)] if isinstance(members, list) and members else [str(row["id"])]
+        for key in attributed:
+            if "plugin" in source:
+                plugins.setdefault(str(source["plugin"]), []).append((repository, key))
+            else:
+                repositories.setdefault(repository, []).append(key)
+    # A disabled alias of an identity is not a provider: only rows that took part in resolution make
+    # a dependency known, so a malformed enabled selection still owns its dependents' attribution.
+    # Rows not applicable here are as good as absent.
+    by_id = {str(row["id"]): row for row in rows if row["state"] not in {"malformed", "disabled", "not-applicable"}}
+
+    def direct(dependency: str) -> set[str]:
+        if dependency in by_id:
+            return set()
+        kind, _, rest = dependency.partition(":")
+        if kind == "plugin":
+            plugin, _, owner = rest.partition("@")
+            repository = owner.rsplit("/", 1)[0]
+            return {key for found, key in plugins.get(plugin, []) if found in (None, repository)}
+        if kind == "repository":
+            return set(repositories.get(rest.rsplit("/", 1)[0], []))
+        return set()
+
+    touched = {
+        identity: {key for dependency in _strings(row, "dependencies") for key in direct(dependency)}
+        for identity, row in by_id.items() if row["state"] == "missing-dependency"
+    }
+    changed = True
+    while changed:
+        changed = False
+        for identity, keys in touched.items():
+            for dependency in _strings(by_id[identity], "dependencies"):
+                inherited = touched.get(dependency, set()) - keys
+                if inherited:
+                    keys |= inherited
+                    changed = True
+    for identity, keys in touched.items():
+        if keys:
+            by_id[identity]["unresolved_sources"] = sorted(keys)
+
+
 def plan(
     harness: Path, repositories: Sequence[Path] = (), *, platform: str, first_party: Iterable[str] = (),
     reserved_names: Iterable[str] = (), reserved_commands: Iterable[str] = (),
@@ -505,17 +818,20 @@ def plan(
     if platform not in PLATFORMS:
         raise ValueError(f"Unsupported platform: {platform}")
     cache: dict[str, object] = {}
-    plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
-    repository_rows, repository_outcomes = _repository_rows(repositories, cache)
-    rows = plugin_rows + repository_rows
+    with committed.retained():
+        plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
+        repository_rows, repository_outcomes = _repository_rows(repositories, cache)
+    # One effective identity per id: platform exclusion first, then the alias merge rule.
+    rows = effective.identities(plugin_rows + repository_rows, plugin_outcomes, platform)
     resolve(
         rows, platform=platform, first_party=first_party,
         reserved_names=reserved_names, reserved_commands=reserved_commands,
     )
-    rows.sort(key=lambda row: str(row["id"]))
+    _attribute_unresolved(rows, plugin_outcomes, repository_outcomes)
+    rows = effective.unique(rows)
     unresolved = sorted(
-        [key for key, outcome in plugin_outcomes.items() if outcome["state"] in {"source-unavailable", "malformed"}]
-        + [key for key, outcome in repository_outcomes.items() if outcome["state"] == "malformed"]
+        [key for key, outcome in plugin_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]
+        + [key for key, outcome in repository_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]
         + [str(row["id"]) for row in rows if row["state"] == "malformed"]
     )
     return {

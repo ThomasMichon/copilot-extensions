@@ -697,10 +697,7 @@ class _SessionStartMixin:
                     self._db.update_session_target(session_id, target.to_json(), base_ws)
                     if not parity_fault:
                         from .session_host.codespace_transport import codespace_child_preparer
-                        cs_spawner.prepare_child = cast(
-                            Callable[..., Callable[[list[str]], Awaitable[list[str]]]],
-                            codespace_child_preparer,
-                        )(
+                        cs_spawner.prepare_child = codespace_child_preparer(
                             cs_target, cs_spawner.transport, prelude=relay_prelude,
                             controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                             append_plugin_dirs=_append_plugin_dirs,
