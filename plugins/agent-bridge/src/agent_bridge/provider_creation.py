@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Any
 from .acquisition_contract import AcquisitionRefused
 from .acquisition_executor import executor
 from .creation_custody import legacy_creation
-from .models import SessionStatus
-from .transport import SpawnTarget
+from .privileged_plugins import CONTEXT_KEY
+from .session_status import SessionStatus
+from .spawn_target import REQUEST_OVERRIDES_KEY, SpawnTarget
 from .workspace_creation import creation_fact_options
 
 if TYPE_CHECKING:
@@ -19,14 +20,12 @@ if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
 
-def _placement(target: SpawnTarget) -> dict:
-    from .session_manager import _REQUEST_OVERRIDES_KEY
-
-    facts = json.loads(target.to_json())
+def _placement(target: SpawnTarget) -> dict[str, Any]:
+    facts: dict[str, Any] = json.loads(target.to_json())
     facts.pop("caller_worktree", None)
     facts.pop("caller_owner_ref", None)
     if isinstance(facts.get("venue"), dict):
-        facts["venue"].pop(_REQUEST_OVERRIDES_KEY, None)
+        facts["venue"].pop(REQUEST_OVERRIDES_KEY, None)
     return facts
 
 
@@ -130,8 +129,12 @@ async def start(
             "UPDATE provider_embodiments SET state='complete',native_session_id=? WHERE key_digest=?",
             (session.acp_session_id, digest),
         )
+        public_venue = {
+            key: value for key, value in venue.items()
+            if key != CONTEXT_KEY and not key.startswith("_agent_bridge_")
+        }
         return session, {
-            "version": 1, "status": "complete", "venue": dict(venue),
+            "version": 1, "status": "complete", "venue": public_venue,
             "native_session_id": session.acp_session_id, "turn_index": None,
             "replayed": replayed,
         }
