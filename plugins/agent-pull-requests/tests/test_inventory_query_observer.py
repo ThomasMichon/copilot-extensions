@@ -16,6 +16,7 @@ import pytest
 import test_snapshot_batch_observer as batch_fixtures
 
 from agent_pull_requests import repository_native, watch_observer
+from agent_pull_requests.filtered_state import Authority
 from agent_pull_requests.inventory_query_native import PROTOCOL
 from agent_pull_requests.native_command import NativeCommandNotStarted, NativeCommandUnavailable
 from agent_pull_requests.repository_passive import PassiveRepositoryView
@@ -180,7 +181,7 @@ def test_inventory_reports_pending_and_recovery_cooldown_without_launching(
         )
 
     owner.passive_view = passive()
-    authority = {"expires_at": int(now) + 1000, "checkpoint": None}
+    authority: Authority = {"expires_at": int(now) + 1000, "checkpoint": None}
     assert BatchAdmission(store).begin(scope(identity), **authority) is not None
 
     for elapsed, reason, limit, retry_at in (
@@ -195,15 +196,27 @@ def test_inventory_reports_pending_and_recovery_cooldown_without_launching(
         assert not coverage["complete"]
         assert (coverage["limiting_reason"], coverage["next_eligible_at"]) == (limit, retry_at)
         assert control["queries"] == 0
-        if elapsed == 301:
-            recovered, = passive().coverage(**authority)
-            assert (recovered["limiting_reason"], recovered["next_eligible_at"]) == (limit, retry_at)
+        recovered, = passive().coverage(**authority)
+        assert (recovered["limiting_reason"], recovered["next_eligible_at"]) == (limit, retry_at)
 
     clock[0] = now + 361
     assert owner.cycle(**authority)["observed"] == 2
     assert control["queries"] == 1
     coverage, = owner.passive_view.coverage(**authority)
     assert coverage["complete"] and coverage["next_eligible_at"] is None
+
+    clock[0] = now + 362
+    operation = BatchAdmission(store).begin(scope(identity), **authority)
+    assert operation is not None
+    BatchAdmission(store).finish(
+        scope(identity), operation,
+        {"resource": "shared-secondary", "not_before": now + 500, "reason": "secondary"},
+        **authority,
+    )
+    later, = passive().coverage(**authority)
+    assert (later["limiting_reason"], later["next_eligible_at"]) == (
+        "provider_throttle", int(now) + 500,
+    )
 
 
 @pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])

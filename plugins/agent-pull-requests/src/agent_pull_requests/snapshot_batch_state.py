@@ -8,7 +8,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -39,6 +39,20 @@ class BatchDeferral:
         "provider_retry_after_cooldown",
     ]
     retry_at: float | None = None
+
+
+def recovery_owns_cooldown(row: Document, history: Iterable[Document]) -> bool:
+    """Distinguish a recovery-owned hold from inherited or later provider limits."""
+    if row["pending"] is not None:
+        return False
+    return any(
+        receipt["key"] == row["key"]
+        and receipt["recorded_at"] == row["observed_at"]
+        and row["secondary_until"] > max(
+            row["primary_until"], receipt["primary_until"], receipt["secondary_until"],
+        )
+        for receipt in history
+    )
 
 
 def scope(identity: RepositoryIdentity) -> str:
@@ -252,13 +266,7 @@ class BatchAdmission:
                     return BatchDeferral("native-admission-pending")
             backoff_until = max(row["primary_until"], row["secondary_until"])
             if now < backoff_until:
-                recovery = next((
-                    receipt for receipt in reversed(document[STATE_FIELD].get("recoveries", ()))
-                    if receipt["key"] == key and receipt["recorded_at"] == row["observed_at"]
-                ), None)
-                if recovery is not None and backoff_until > max(
-                    recovery["primary_until"], recovery["secondary_until"],
-                ):
+                if recovery_owns_cooldown(row, document[STATE_FIELD].get("recoveries", ())):
                     return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
                 return BatchDeferral("provider_retry_after_cooldown", backoff_until)
             if recovered_at is not None or now < row["observed_at"]:
