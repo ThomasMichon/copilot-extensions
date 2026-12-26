@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -394,6 +395,58 @@ def _record_signals(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
 def _empty_census() -> list[CoordProc]:
     return []
+
+
+def test_empty_procfs_cannot_prove_absence(tmp_path: Path) -> None:
+    assert _iter_proc(tmp_path) is None
+
+
+@pytest.mark.parametrize("failure", [OSError(), subprocess.TimeoutExpired("enumerator", 1)])
+def test_unavailable_native_enumerator_leaves_identity_unknown(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception,
+) -> None:
+    monkeypatch.setattr(reap_mod, "_iter_proc", lambda: None)
+    monkeypatch.setattr(reap_mod, "powershell_host", lambda: "powershell.exe")
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=failure))
+    assert _confirmed_gone_or_reused(123) is None
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["ps", "cim"])
+@pytest.mark.parametrize(("code", "output"), [
+    (1, ""), (1, "12\tunrelated\n"), (0, " \r\n"), (0, "no usable rows\n"),
+])
+def test_failed_process_listing_cannot_confirm_absence_or_authorize_a_signal(
+    monkeypatch: pytest.MonkeyPatch, windows: bool, code: int, output: str,
+) -> None:
+    monkeypatch.setattr(reap_mod, "_iter_proc", lambda: None)
+    monkeypatch.setattr(reap_mod, "powershell_host", lambda: "powershell.exe")
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess(
+        ["enumerator"], code, stdout=output, stderr="private diagnostic",
+    )))
+    enumerate_procs = reap_mod._iter_windows if windows else reap_mod._iter_posix
+    sent = _record_signals(monkeypatch)
+    with pytest.raises(RuntimeError, match="process census") as failure:
+        enumerate_procs()
+    assert "private diagnostic" not in str(failure.value)
+    assert not reap_mod.terminate_pid(
+        123, is_windows=windows,
+        confirmed_gone_or_reused=lambda pid: _confirmed_gone_or_reused(pid, list_procs=enumerate_procs),
+    )
+    assert sent == []
+    assert reap_mod.iter_coordinator_processes() == []
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["ps", "cim"])
+def test_successful_listing_with_no_coordinators_can_confirm_absence(
+    monkeypatch: pytest.MonkeyPatch, windows: bool,
+) -> None:
+    monkeypatch.setattr(reap_mod, "_iter_proc", lambda: None)
+    monkeypatch.setattr(reap_mod, "powershell_host", lambda: "powershell.exe")
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess(
+        ["enumerator"], 0, stdout="12\tunrelated\n",
+    )))
+    enumerate_procs = reap_mod._iter_windows if windows else reap_mod._iter_posix
+    assert _confirmed_gone_or_reused(123, list_procs=enumerate_procs) is True
 
 
 _REUSED_BY_A_LEASED_LAUNCH = f"123 python -c {_LEASED_BOOTSTRAP} /tmp/site -m unrelated serve\n"

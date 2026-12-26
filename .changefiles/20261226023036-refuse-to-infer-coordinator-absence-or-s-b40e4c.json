@@ -1,0 +1,9 @@
+{
+  "comment": "Refuse to infer coordinator absence or signal a process when the native process listing fails or contains no usable rows.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
