@@ -92,6 +92,12 @@ constraints, never private feed identities, credentials or third-party bytes.
 Private feed-compatibility evidence remains adopter-owned. Public approval
 cannot certify that a private mirror carries a wheel or permits its acquisition.
 
+The [Torch CPU wheel lock](torch-cpu-cp312-linux-x86_64.lock) records a
+verified Torch dependency subset for CPython 3.12 on Linux x86_64. It is
+validation evidence, not an authority-selected profile: it does not bind a
+first-party release, cover the engine's other dependencies, or qualify native
+execution. Source and admission evidence stay with the adopter.
+
 ## Closed input and selected result
 
 The inert implementation versions a single profile record, validated before
