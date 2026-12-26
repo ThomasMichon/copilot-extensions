@@ -52,11 +52,18 @@ def test_audit_ratchet_blocks_growth_and_refresh_only_tightens(tmp_path: Path) -
     growth_errors = budget.check_budget(grown, cfg)
     assert any("plugin heavy rules_bytes=1,010 exceeds baseline 1,000" in err for err in growth_errors)
 
-    # Refreshing baseline must NEVER raise an existing ceiling.
+    # Refreshing baseline must NEVER raise an existing ceiling or grandfather new oversized plugins.
+    _make_plugin(tmp_path, "new-oversized", rule="n" * 1000)
+    grown = budget.audit_repo(tmp_path)
     refreshed_grown = budget.build_refreshed_config(grown, cfg)
     assert refreshed_grown["baselines"]["plugins"]["heavy"]["rules_bytes"] == 1000
+    assert "new-oversized" not in refreshed_grown["baselines"]["plugins"]
+    assert any("plugin new-oversized rules_bytes=1,000 exceeds target 800" in err
+               for err in budget.check_budget(grown, refreshed_grown))
 
-    # Shrinking below target removes the plugin baseline entry permanently.
+    # Remove new-oversized and shrink heavy below target: clears baseline permanently.
+    import shutil
+    shutil.rmtree(tmp_path / "plugins" / "new-oversized")
     (tmp_path / "plugins" / "heavy" / "rules" / "core.mdc").write_text(
         f"---\ndescription: 'Core rule'\nalwaysApply: true\n---\n\n{'x' * 500}\n",
         encoding="utf-8",
@@ -65,6 +72,25 @@ def test_audit_ratchet_blocks_growth_and_refresh_only_tightens(tmp_path: Path) -
     refreshed_shrunk = budget.build_refreshed_config(shrunk, cfg)
     assert "heavy" not in refreshed_shrunk["baselines"]["plugins"]
     assert budget.check_budget(shrunk, refreshed_shrunk, strict_target=True) == []
+
+
+def test_total_bytes_uses_utf8_byte_length_for_multibyte_metadata(tmp_path: Path) -> None:
+    _make_plugin(tmp_path, "uni", skill_desc="\u2014" * 10, agent_desc="\u2014" * 5)
+    row = budget.audit_repo(tmp_path)["plugins"]["uni"]
+    assert row["skills_formatted_bytes"] > row["skills_formatted_chars"]
+    assert row["agents_bytes"] > row["agents_chars"]
+    assert row["total_bytes"] == row["rules_bytes"] + row["skills_formatted_bytes"] + row["agents_bytes"]
+
+
+def test_check_repo_returns_error_instead_of_raising_on_malformed_manifest(tmp_path: Path) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "launch-context-budget.json").write_text("{}", encoding="utf-8")
+    broken = tmp_path / "plugins" / "broken"
+    broken.mkdir(parents=True)
+    (broken / "plugin.json").write_text("{", encoding="utf-8")
+    errors = budget.check_repo(tmp_path)
+    assert len(errors) == 1
+    assert "launch-context-budget audit failed:" in errors[0]
 
 
 def test_disable_model_invocation_skills_excluded_from_launch_catalog(tmp_path: Path) -> None:
@@ -103,3 +129,16 @@ def test_wire_snapshot_gate_enforces_thresholds_and_forbids_session_guidance(tmp
     assert summary["wire_bytes"] == 90_000
     assert len(errors) == 4
     assert any("session-guidance loaded on wire" in err for err in errors)
+
+    # Without complete match_evidence + selected_session inventory, absence cannot pass.
+    incomplete = tmp_path / "incomplete.json"
+    incomplete.write_text(json.dumps({
+        "schema": "copilot-extensions.client-request-analysis",
+        "version": 1,
+        "request": {"original_wire_utf8_bytes": 10_000, "message_text_utf8_bytes": 5_000},
+        "builtin_prompt": {"system_message_utf8_bytes": 4_000},
+        "instruction_files": {"present_paths": ["AGENTS.md"], "match_evidence": {"complete": False}},
+        "inventory_coverage": {"session_instruction_inventory": "not_requested"},
+    }), encoding="utf-8")
+    _, cov_errors = budget.check_wire_snapshot(incomplete, forbid_session_guidance=True)
+    assert any("cannot verify absence of session-guidance" in err for err in cov_errors)

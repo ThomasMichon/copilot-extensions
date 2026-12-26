@@ -177,6 +177,7 @@ def audit_plugin(plugin_root: Path, marketplace_defaults: dict[str, bool]) -> di
 
     skills_raw_chars = 0
     skills_formatted_chars = 0
+    skills_formatted_bytes = 0
     skills_count = 0
     seen_skills: set[Path] = set()
     for sdir in _declared_dirs(plugin_root, manifest, "skills", "skills"):
@@ -195,9 +196,13 @@ def audit_plugin(plugin_root: Path, marketplace_defaults: dict[str, bool]) -> di
             raw_len = len(sname) + len(sdesc)
             skills_raw_chars += raw_len
             skills_formatted_chars += raw_len + SKILL_ENTRY_OVERHEAD
+            skills_formatted_bytes += (
+                len(sname.encode("utf-8")) + len(sdesc.encode("utf-8")) + SKILL_ENTRY_OVERHEAD
+            )
             skills_count += 1
 
     agents_chars = 0
+    agents_bytes = 0
     agents_count = 0
     seen_agents: set[Path] = set()
     for adir in _declared_dirs(plugin_root, manifest, "agents", "agents"):
@@ -212,9 +217,10 @@ def audit_plugin(plugin_root: Path, marketplace_defaults: dict[str, bool]) -> di
             aname = str(fm.get("name") or agent.stem.removesuffix(".agent"))
             adesc = str(fm.get("description") or "").strip()
             agents_chars += len(aname) + len(adesc)
+            agents_bytes += len(aname.encode("utf-8")) + len(adesc.encode("utf-8"))
             agents_count += 1
 
-    total_bytes = rules_bytes + skills_formatted_chars + agents_chars
+    total_bytes = rules_bytes + skills_formatted_bytes + agents_bytes
     return {
         "name": name,
         "default_enabled": default_enabled,
@@ -224,8 +230,10 @@ def audit_plugin(plugin_root: Path, marketplace_defaults: dict[str, bool]) -> di
         "skills_count": skills_count,
         "skills_raw_chars": skills_raw_chars,
         "skills_formatted_chars": skills_formatted_chars,
+        "skills_formatted_bytes": skills_formatted_bytes,
         "agents_count": agents_count,
         "agents_chars": agents_chars,
+        "agents_bytes": agents_bytes,
         "total_bytes": total_bytes,
     }
 
@@ -233,8 +241,8 @@ def audit_plugin(plugin_root: Path, marketplace_defaults: dict[str, bool]) -> di
 def _aggregate(rows: list[dict[str, Any]]) -> dict[str, int]:
     keys = (
         "rules_count", "rules_bytes", "session_guidance_rule_bytes",
-        "skills_count", "skills_raw_chars", "skills_formatted_chars",
-        "agents_count", "agents_chars", "total_bytes",
+        "skills_count", "skills_raw_chars", "skills_formatted_chars", "skills_formatted_bytes",
+        "agents_count", "agents_chars", "agents_bytes", "total_bytes",
     )
     return {key: sum(int(row[key]) for row in rows) for key in keys}
 
@@ -326,9 +334,9 @@ def build_refreshed_config(
             target = int(per_target[metric])
             if actual <= target:
                 continue
-            if initialize or metric not in old_p:
+            if initialize:
                 kept[metric] = actual
-            else:
+            elif metric in old_p:
                 kept[metric] = min(int(old_p[metric]), actual)
         if kept:
             new_plugins[name] = kept
@@ -343,9 +351,9 @@ def build_refreshed_config(
             target = int(s_target[metric])
             if actual <= target:
                 continue
-            if initialize or metric not in old_s:
+            if initialize:
                 kept_s[metric] = actual
-            else:
+            elif metric in old_s:
                 kept_s[metric] = min(int(old_s[metric]), actual)
         if kept_s:
             new_baselines[scope] = kept_s
@@ -369,16 +377,25 @@ def check_wire_snapshot(
     wire_bytes = int(req.get("original_wire_utf8_bytes") or req.get("canonical_json_utf8_bytes") or 0)
     msg_bytes = int(req.get("message_text_utf8_bytes") or 0)
     sys_bytes = int(report.get("builtin_prompt", {}).get("system_message_utf8_bytes") or 0)
-    present_paths = report.get("instruction_files", {}).get("present_paths", [])
+    inst = report.get("instruction_files", {})
+    present_paths = inst.get("present_paths", [])
     sg_paths = [
         p for p in present_paths
         if isinstance(p, str) and "session-guidance.instructions.md" in p.replace("\\", "/")
     ]
+    match_complete = inst.get("match_evidence", {}).get("complete") is True
+    inv_cov = report.get("inventory_coverage")
+    session_inv_ok = (
+        isinstance(inv_cov, dict)
+        and inv_cov.get("session_instruction_inventory") == "selected_session"
+    )
     summary = {
         "wire_bytes": wire_bytes,
         "message_text_bytes": msg_bytes,
         "system_message_bytes": sys_bytes,
         "session_guidance_paths": sg_paths,
+        "match_evidence_complete": match_complete,
+        "session_inventory_selected": session_inv_ok,
     }
     errors: list[str] = []
     if max_wire_bytes is not None and wire_bytes > max_wire_bytes:
@@ -387,8 +404,15 @@ def check_wire_snapshot(
         errors.append(f"message_text_bytes={msg_bytes:,} exceeds threshold {max_message_text_bytes:,}")
     if max_system_bytes is not None and sys_bytes > max_system_bytes:
         errors.append(f"system_message_bytes={sys_bytes:,} exceeds threshold {max_system_bytes:,}")
-    if forbid_session_guidance and sg_paths:
-        errors.append(f"session-guidance loaded on wire: {', '.join(sg_paths)}")
+    if forbid_session_guidance:
+        if sg_paths:
+            errors.append(f"session-guidance loaded on wire: {', '.join(sg_paths)}")
+        elif not match_complete or not session_inv_ok:
+            errors.append(
+                "cannot verify absence of session-guidance: requires "
+                "instruction_files.match_evidence.complete=true and "
+                "inventory_coverage.session_instruction_inventory='selected_session'"
+            )
     return summary, errors
 
 
@@ -424,7 +448,10 @@ def check_repo(repo: Path = REPO, baseline_path: Path | None = None) -> list[str
     cfg_path = baseline_path or (repo / "tools" / "launch-context-budget.json")
     if not cfg_path.is_file():
         return []
-    return check_budget(audit_repo(repo), load_config(cfg_path))
+    try:
+        return check_budget(audit_repo(repo), load_config(cfg_path))
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return [f"launch-context-budget audit failed: {exc}"]
 
 
 def main(argv: list[str] | None = None) -> int:
