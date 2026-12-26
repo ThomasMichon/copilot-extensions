@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from itertools import combinations_with_replacement, permutations
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ REPO = "owner/adopter"
 X = f"plugin:x@{REPO}/x"
 Y = f"plugin:y@{REPO}/y"
 D = f"plugin:d@{REPO}/d"
+Z = f"plugin:z@{REPO}/z"
 PLATFORMS = {"this": ["linux"], "other": ["windows"], "all": ["linux", "windows"]}
 # (state, platform): a parsed enabled, disabled or malformed alias, or an enabled unreadable one.
 VARIANTS = [(state, where) for state in ("enabled", "disabled", "malformed") for where in PLATFORMS] + [("unavailable", "")]
@@ -79,13 +81,36 @@ class Host:
         self.ctx = supplementary.Context.for_home(tmp_path / "home", "linux")
         write(tmp_path / "home" / ".copilot-extensions" / "install-footprint", "new\n")
         self.current: tuple[list[dict[str, object]], dict[str, dict[str, object]]] = ([], {})
+        # Installed generations by name: a warm path needs a selected declaration, launchers and
+        # (for reuse) a matching receipt.
+        self.installed: dict[str, tuple[str, dict[str, Any]]] = {}
+        monkeypatch.setattr(supplementary, "selected_declaration", lambda _ctx, name: self.installed.get(name))
+        monkeypatch.setattr(supplementary, "launcher_for", lambda _ctx, _command: self.harness)
         monkeypatch.setattr(roster, "_directory", lambda path: path)
         monkeypatch.setattr(roster, "_plugin_rows", lambda _harness, _cache: copy.deepcopy(self.current))
         monkeypatch.setattr(roster, "_repository_rows", lambda _repositories, _cache: ([], {}))
 
-    def plan(self, rows: list[dict[str, object]], outcomes: dict[str, dict[str, object]]) -> supplementary.Plan:
+    def plan(
+        self, rows: list[dict[str, object]], outcomes: dict[str, dict[str, object]], receipts: dict[str, Any] | None = None,
+    ) -> supplementary.Plan:
         self.current = (rows, outcomes)
+        if receipts is not None:
+            write(self.ctx.receipts_path, {"schema": supplementary.RECEIPTS_SCHEMA, "version": 1, "receipts": receipts})
         return supplementary.build_plan(self.ctx, self.harness, qualify=ready)
+
+    def install(
+        self, rows: list[dict[str, object]], outcomes: dict[str, dict[str, object]], receipts: dict[str, Any],
+    ) -> tuple[int, dict[str, object]]:
+        """A bare dry-run install over ``receipts``."""
+        self.current = (rows, outcomes)
+        write(self.ctx.receipts_path, {"schema": supplementary.RECEIPTS_SCHEMA, "version": 1, "receipts": receipts})
+        return supplementary.install(self.ctx, self.harness, dry_run=True, qualify=ready)
+
+    def put(self, name: str, commands: list[str], commit: str) -> None:
+        self.installed[name] = ("g1", {
+            "name": name, "commands": commands,
+            "construction": {"identity": {"runtime_source": {"source_commit": commit}}},
+        })
 
     def retire(
         self, rows: list[dict[str, object]], outcomes: dict[str, dict[str, object]], receipts: dict[str, Any],
@@ -96,11 +121,43 @@ class Host:
         return {str(row["id"]): str(row["action"]) for row in cast("list[dict[str, object]]", report["installables"])}
 
 
-def receipt(name: str, commit: str, dependencies: list[str]) -> dict[str, object]:
+def receipt(
+    name: str, commit: str, dependencies: list[str], *, repository: str = REPO, registration: str = "r",
+) -> dict[str, object]:
     return {
-        "name": name, "source": {"repository": REPO, "ref": "main", "commit": commit, "registration": "r"},
+        "name": name, "source": {"repository": repository, "ref": "main", "commit": commit, "registration": registration},
         "generation": "g1", "commands": [name], "dependencies": dependencies,
     }
+
+
+def _plugin(name: str, commit: str, dependencies: list[str]) -> dict[str, object]:
+    """An enabled, healthy registration of plugin ``name`` from marketplace ``m<name>``."""
+    return {
+        "id": f"plugin:{name}@{REPO}/{name}", "state": "candidate", "source": _source(f"m{name}", name, commit),
+        "name": name, "project": name, "project_path": f"plugins/{name}/app", "commands": [name],
+        "dependencies": dependencies,
+    }
+
+
+def _reuse(host: Host, receipts: dict[str, Any], row: Mapping[str, object]) -> None:
+    """Make ``row``'s registration installed and qualified for reuse (a receipt and its generation)."""
+    source = cast("dict[str, str]", row["source"])
+    host.put(str(row["name"]), cast("list[str]", row["commands"]), source["commit"])
+    receipts[str(row["id"])] = receipt(
+        str(row["name"]), source["commit"], cast("list[str]", row.get("dependencies", [])),
+        registration=source["registration"],
+    )
+
+
+REFUSED = "refused"
+
+
+def _bare(host: Host, rows: list[dict[str, object]], outcomes: dict[str, dict[str, object]], receipts: dict[str, Any]) -> str:
+    """A bare dry-run install's verdict: ``ok``, ``partial`` or ``refused`` (nothing installed)."""
+    code, report = host.install(rows, outcomes, receipts)
+    if code == supplementary.EXIT_OK:
+        return "ok"
+    return "partial" if report.get("result") == "partial" else REFUSED
 
 
 def outcome(plan: supplementary.Plan) -> dict[str, tuple[object, ...]]:
@@ -225,3 +282,73 @@ def test_partly_invalid_dependencies_still_hold_their_providers(tmp_path: Path, 
     # A declaration whose dependencies are not even a list may need any provider.
     rows[0].pop("dependency_hints")
     assert host.retire(rows, outcomes, {D: receipt("d", "cd", []), X: receipt("x", "c0", [])})[D] == "retain"
+
+
+def test_a_reused_dependent_never_readmits_a_blocked_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # beta is installed and unchanged, but its provider alpha is now blocked by another owner's
+    # retained receipt. Reuse must not pull alpha back into a bare install's closure (which would
+    # refuse everything): beta is deferred with alpha, and unrelated gamma still installs.
+    host = Host(tmp_path, monkeypatch)
+    alpha, beta, gamma = _plugin("alpha", "ca", []), _plugin("beta", "cb", [f"plugin:alpha@{REPO}/alpha"]), _plugin("gamma", "cg", [])
+    rows = [alpha, beta, gamma]
+    outcomes = {f"{name}@m{name}": _outcome("enabled", commit) for name, commit in (("alpha", "ca"), ("beta", "cb"), ("gamma", "cg"))}
+    receipts: dict[str, Any] = {"plugin:alpha@owner/other/alpha": receipt("alpha", "co", [], repository="owner/other")}
+    _reuse(host, receipts, beta)
+    plan = host.plan(rows, outcomes, receipts)
+    assert plan.items[str(alpha["id"])].action == "blocked"
+    assert plan.items[str(beta["id"])].action == "blocked"
+    assert f"dependency {alpha['id']} is blocked" in plan.items[str(beta["id"])].reasons
+    assert plan.items[str(gamma["id"])].action == "install"
+    code, report = host.install(rows, outcomes, receipts)
+    assert code == supplementary.EXIT_BLOCKED and report.get("result") == "partial", report
+    planned = {str(row["id"]): str(row["action"]) for row in cast("list[dict[str, object]]", report["installables"])}
+    assert planned[str(gamma["id"])] == "install" and planned[str(beta["id"])] == "blocked"
+
+
+WARM = ("reused", "recover")
+
+
+def test_warm_paths_keep_the_effective_identity_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """(c) and blocking over warm paths: x's aliases as before, the peer y installed (reused or
+    recoverable), z installed and depending on x, and optionally another owner's receipt for x."""
+    host = Host(tmp_path, monkeypatch)
+    failures: dict[str, list[str]] = {}
+    z = _plugin("z", "cz", [X])
+    for combination in scenarios():
+        for warm in WARM:
+            for foreign in (False, True):
+                for shared in (False, True):
+                    case = repr((combination, warm, foreign, shared))
+                    host.installed.clear()
+                    rows, outcomes = members(list(enumerate(combination)), shared=shared, deps=False)
+                    rows.append(copy.deepcopy(z))
+                    outcomes["z@mz"] = _outcome("enabled", "cz")
+                    receipts: dict[str, Any] = {}
+                    if foreign:
+                        receipts["plugin:x@owner/other/x"] = receipt("x", "co", [], repository="owner/other")
+                    _reuse(host, receipts, rows[-1])
+                    peer = next(row for row in rows if row["id"] == Y)
+                    cold = host.plan(rows, outcomes, receipts).items
+                    warmed: list[dict[str, object]] = [peer]
+                    if X in cold:
+                        warmed.append({"id": X, "name": "x", "commands": list(cold[X].commands), "source": cold[X].source})
+                    for row in warmed:
+                        if warm == "reused":
+                            _reuse(host, receipts, row)
+                        else:
+                            source = cast("dict[str, str]", row["source"])
+                            host.put(str(row["name"]), cast("list[str]", row["commands"]), source["commit"])
+                    items = host.plan(rows, outcomes, receipts).items
+                    claimed = shared and any(applicable(v) and v[0] != "unavailable" for v in combination)
+                    # (c) the unrelated peer is blocked only by an applicable claimant, warm or cold.
+                    if (items[Y].action == "blocked") != claimed or (not claimed and items[Y].action != warm):
+                        failures.setdefault("c", []).append(case)
+                    # A dependent is never reused, recovered or installed over a blocked provider.
+                    usable = {"reused", "recover", "install"}
+                    if items[Z].action in usable and (X not in items or items[X].action not in usable):
+                        failures.setdefault("closure", []).append(case)
+                    # A bare install never refuses: blocked rows are deferred, the rest proceed.
+                    if _bare(host, rows, outcomes, receipts) == REFUSED:
+                        failures.setdefault("refused", []).append(case)
+    summary = {key: (len(cases), cases[:3]) for key, cases in sorted(failures.items())}
+    assert not failures, json.dumps(summary, indent=1)

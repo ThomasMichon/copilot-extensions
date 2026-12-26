@@ -17,7 +17,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, cast
 
-from . import supplementary_install as si
+from . import supplementary_documents as documents, supplementary_install as si
 from . import supplementary_retire as sr
 from . import supplementary_roster as roster
 
@@ -60,7 +60,7 @@ def enrollment_path(ctx: si.Context) -> Path:
 def load_enrollment(ctx: si.Context) -> tuple[Path, list[Path]] | None:
     """The enrolled ``(harness, repositories)``, or ``None`` when not enrolled."""
     try:
-        document = json.loads(enrollment_path(ctx).read_bytes())
+        document = documents.load_json(enrollment_path(ctx).read_bytes())
     except FileNotFoundError:
         return None
     if (

@@ -70,7 +70,9 @@ through the same owners as first-party applications.
 
    Parsing is strict. Unknown keys, bad names or versions make that one
    registration `malformed`; they never hide its peers or read as a removal.
-   A wrong-typed value is a reason, never an exception. A `malformed` row keeps
+   A wrong-typed value is a reason, never an exception, and so is any document
+   its parser rejects, whatever the parser raises (for example an impossible
+   YAML timestamp such as `2026-99-99`). A `malformed` row keeps
    the name, commands and dependencies that did parse, so `plan` and `which`
    attribute the command to that registration's real reason.
    Packaging metadata alone never selects anything.
@@ -165,10 +167,16 @@ through the same owners as first-party applications.
    only the installables whose dependency closure touches it: such a row
    names the unresolved source (`unresolved_sources`) and stays blocked, while
    installables whose source and whole dependency closure were read are
-   still installed. Retirement is owner-scoped: a receipt is retained while
-   any selection of its plugin name, or its owner repository, is unavailable,
-   malformed or not supplied, so a source that might own it never authorizes
-   its removal; an unrelated unresolved source does not block it. Namespace
+   still installed. Blocking, including a dependency blocked by another
+   owner's retained receipt, is decided before an installed generation is
+   reused, so a reused dependent never brings a blocked provider back into the
+   install. Retirement is owner-scoped: a receipt is retained while any
+   selection of its plugin name, or its owner repository, is unavailable,
+   malformed or not supplied, and a receipt is retired as absent only when its
+   owner (that plugin from that repository, or the repository itself)
+   produced no malformed or unavailable row of any id. A renamed registration
+   that is malformed (for example listed twice) therefore keeps the old
+   receipt. An unrelated unresolved source does not block it. Namespace
    checks run against every readable registration and every installed owner;
    an unavailable source cannot be checked until it is readable, so it may
    later declare a name or command that an installed application already

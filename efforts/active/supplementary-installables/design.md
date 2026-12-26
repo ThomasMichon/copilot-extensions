@@ -34,7 +34,9 @@ extensions:
   (repository-owned). Packaging metadata alone never selects anything.
 - Strict v1 parsing: unknown keys, bad names or versions produce a
   `malformed` outcome for that registration, never an exception that hides
-  peers and never an implicit removal. Each registration field (name,
+  peers and never an implicit removal. Every YAML, JSON and TOML parse goes
+  through one guarded loader (`supplementary_documents`) that turns any
+  parser or constructor exception into that source's malformed outcome. Each registration field (name,
   project, commands, dependencies, platforms) validates independently: one
   invalid field makes the row malformed, but every valid field is kept so
   `plan` and `which` attribute it and its name and commands still claim the
@@ -152,9 +154,13 @@ explicit, already-synchronized inputs. It never consults installed inventory.
 7. **Per-installable blocking.** An unavailable or malformed source makes the
    plan incomplete. Retirement is owner-scoped: it retains every receipt that
    source might own (any selection of the receipt's plugin name, or its owner
-   repository), while unrelated receipts still retire. Installation is blocked
+   repository), while unrelated receipts still retire. A receipt is retired as
+   absent only when its owner selection or repository produced no malformed or
+   unavailable row of any id, never by matching ids or id prefixes (a rename
+   can keep a malformed row under another id). Installation is blocked
    only for rows whose dependency closure touches it; such rows carry
-   `unresolved_sources`. Complete rows stay installable. The residual risk is
+   `unresolved_sources`. Complete rows stay installable. Blocking is decided
+   before warm reuse, so a reused row never readmits a blocked provider. The residual risk is
    that an unavailable source later declares a name or command an installed
    application owns; that is detected once it is readable, as a `conflict`,
    and never re-owns the installed receipt or launchers.

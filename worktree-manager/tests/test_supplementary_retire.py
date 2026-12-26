@@ -544,7 +544,7 @@ def test_a_malformed_registration_under_another_selection_retains_the_identity(f
     remover = Remover()
     for code, report in (retire(fx, dry_run=True), retire(fx, remover)):
         assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
-        assert "plugin alpha's registration is malformed; retained" in cast("list[str]", row(report)["reasons"])
+        assert "plugin alpha's registration is malformed or unavailable; retained" in cast("list[str]", row(report)["reasons"])
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
 

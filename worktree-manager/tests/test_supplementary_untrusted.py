@@ -86,6 +86,8 @@ VALID = "name: alpha\nextensions:\n  installable:\n    version: 1\n    project: 
     ("name: alpha\nextensions:\n  installable: [1]\n", "extensions.installable must be a mapping"),
     (VALID.replace("name: alpha", "name: 1"), "registration name must be"),
     (VALID + "    ? [a, b]\n    : 1\n", "not valid YAML"),
+    # PyYAML's constructor raises a plain ValueError for an impossible timestamp.
+    ("created: 2026-99-99\n" + VALID, "not valid YAML (ValueError)"),
     ("[" * 5000 + "]" * 5000, ""),
     ("- " * 5000 + "x\n", ""),
     ("k: " + "[" * 5000 + "]" * 5000 + "\n", ""),
@@ -322,3 +324,47 @@ def test_repository_manifest_entries_are_validated_one_by_one(adopter: tuple[Pat
     # A repeated path is evaluated once and blocked, keeping its claims.
     dup = rows["repository:owner/adopter/dup"]
     assert dup["state"] == "malformed" and "twice" in str(dup["error"]) and dup["commands"] == ["dup"]
+
+
+def test_an_invalid_yaml_timestamp_in_a_repository_manifest_is_that_source_malformed(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    write(source / ".copilot-extensions/worktree-manager/installables.yaml", (
+        "schema: copilot-extensions.repository-installables\nversion: 1\ncreated: 2026-99-99\nregistrations: []\n"
+    ))
+    commit(source)
+    result = plan(harness, (source,), platform="linux")
+    outcome = result["sources"]["repository:owner/adopter"]  # type: ignore[index]
+    assert outcome["state"] == "malformed" and "not valid YAML (ValueError)" in outcome["error"]
+    # The healthy plugin selections are still planned.
+    assert by_id(result)[BETA]["state"] == "required"
+
+
+@pytest.mark.parametrize("listings", [1, 2])
+def test_a_renamed_registration_listed_twice_retains_the_old_receipt(
+    adopter: tuple[Path, Path], tmp_path: Path, listings: int,
+) -> None:
+    # The installed "old" registration was renamed to "dup". Listed twice, the evaluated row keeps
+    # its qualified id but is malformed, so "old" cannot be confirmed absent: retained. Listed
+    # once, the owner is fully readable and "old" is authoritatively absent.
+    from test_supplementary_install import write as write_json
+
+    from worktree_manager import supplementary_install as si, supplementary_retire as retirement
+
+    harness, source = adopter
+    tool(source, "tools/dup", "dup")
+    write(source / "pyproject.toml", (source / "pyproject.toml").read_text(encoding="utf-8") + 'dup = "tools/dup/app"\n')
+    write(source / ".copilot-extensions/worktree-manager/installables.yaml", (
+        "schema: copilot-extensions.repository-installables\nversion: 1\nregistrations:\n"
+        + "  - tools/dup/scripts/service.yaml\n" * listings
+    ))
+    commit(source)
+    ctx = si.Context.for_home(tmp_path / "home", "linux")
+    write(tmp_path / "home" / ".copilot-extensions" / "install-footprint", "new\n")
+    old = {
+        "name": "old", "generation": "g1", "commands": ["old"], "dependencies": [],
+        "source": {"repository": "owner/adopter", "ref": "main", "commit": "c0", "registration": "tools/dup/scripts/service.yaml"},
+    }
+    write_json(ctx.receipts_path, {"schema": si.RECEIPTS_SCHEMA, "version": 1, "receipts": {"repository:owner/adopter/old": old}})
+    _code, report = retirement.retire(ctx, harness, (source,), dry_run=True)
+    (row,) = cast("list[dict[str, object]]", report["installables"])
+    assert row["action"] == ("retain" if listings == 2 else "retire"), row

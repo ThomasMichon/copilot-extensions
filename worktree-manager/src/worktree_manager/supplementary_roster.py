@@ -10,20 +10,13 @@ import posixpath
 import re
 import subprocess
 import sys
-from typing import cast
+from typing import Any, cast
 
 from plugin_resolve import (
     MARKETPLACE_MANIFEST_RELS, PLUGIN_MANIFEST_RELS, MarketplaceSourceKind, local_marketplace_path,
     marketplace_manifest_name, marketplace_source_kind, split_source,
 )
-import yaml
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
-
-from . import supplementary_committed as committed, supplementary_identity as effective, supplementary_project_rules as rules
+from . import supplementary_committed as committed, supplementary_documents as documents, supplementary_identity as effective, supplementary_project_rules as rules
 from .supplementary_identity import UNRESOLVED_STATES as UNRESOLVED_STATES, merged_state as merged_state
 from .repository_suite_roster import _directory, composed_settings
 
@@ -38,10 +31,6 @@ _REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?"
 _ID = re.compile(rf"(?:(?:plugin:[a-z0-9]+(?:-[a-z0-9]+)*@|repository:){_REPOSITORY}/|first-party:)[a-z0-9]+(?:-[a-z0-9]+)*")
 _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platforms"})
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
-
-
-# Parsed adopter documents can hold any type, and deeply nested ones exhaust the parsers' recursion.
-_PARSE_ERRORS = (ValueError, UnicodeDecodeError, RecursionError)
 
 
 def _version_one(value: object) -> bool:
@@ -134,8 +123,8 @@ def _first(binding: SourceBinding, base: str, rels: tuple[tuple[str, ...], ...])
 
 def _json(raw: bytes | None, label: str) -> dict[str, object]:
     try:
-        data = json.loads(raw.decode("utf-8")) if raw is not None else None
-    except _PARSE_ERRORS:
+        data = documents.load_json(raw) if raw is not None else None
+    except documents.Unparsable:
         data = None
     if not isinstance(data, dict):
         raise ValueError(f"committed {label} is absent or invalid")
@@ -214,9 +203,9 @@ def _names(value: object, label: str) -> list[str]:
 def parse_registration(data: bytes) -> dict[str, object] | None:
     """Strict ``extensions.installable`` v1; ``None`` when the file registers nothing."""
     try:
-        document = yaml.safe_load(data)
-    except (yaml.YAMLError, RecursionError):
-        raise Malformed("registration is not valid YAML") from None
+        document = documents.load_yaml(data)
+    except documents.Unparsable as error:
+        raise Malformed(f"registration is {error}") from None
     if not isinstance(document, dict):
         raise Malformed("registration must be a mapping")
     extensions = document.get("extensions")
@@ -286,11 +275,11 @@ def _projects(binding: SourceBinding, cache: dict[str, object]) -> dict[str, str
     if key not in cache:
         try:
             raw = _show(binding, "pyproject.toml")
-            metadata = tomllib.loads(raw.decode("utf-8")) if raw is not None else {}
+            metadata = cast("dict[str, Any]", documents.load_toml(raw) if raw is not None else {})
             table = metadata.get("tool", {}).get("copilot-extensions", {}).get("python-projects", {})
         except committed.ReadFailed:
             raise
-        except (*_PARSE_ERRORS, AttributeError, Malformed):
+        except (documents.Unparsable, AttributeError, Malformed):
             table = None
         if not isinstance(table, dict):
             table = "repository python-projects declaration is invalid"
@@ -322,10 +311,10 @@ def _resolve_project(
     manifest_path, plugin_path = _project_files(location)
     raw = _show(binding, manifest_path)
     try:
-        document = tomllib.loads(raw.decode("utf-8")) if raw else None
+        document = documents.load_toml(raw) if raw else None
         metadata = document.get("project", {}) if isinstance(document, dict) else None
         scripts = metadata.get("scripts", {}) if isinstance(metadata, dict) else None
-    except (*_PARSE_ERRORS, AttributeError):
+    except (documents.Unparsable, AttributeError):
         document, metadata, scripts = None, None, None
     if not isinstance(document, dict) or not isinstance(metadata, dict) or not isinstance(scripts, dict) or not scripts:
         raise Malformed(f"project {project} has no readable entry points")
@@ -563,14 +552,14 @@ def _repository_rows(
             outcomes[key] = {"state": "none", **binding.describe()}
             continue
         try:
-            document = yaml.safe_load(raw)
+            document = documents.load_yaml(raw)
             if (
                 not isinstance(document, dict) or set(document) != {"schema", "version", "registrations"}
                 or document["schema"] != MANIFEST_SCHEMA or not _version_one(document["version"])
                 or not isinstance(document["registrations"], list)
             ):
                 raise Malformed("repository installables manifest is not schema v1")
-        except (yaml.YAMLError, RecursionError, Malformed) as error:
+        except (documents.Unparsable, Malformed) as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
         # Entries validate one by one: an unsafe or repeated path is its own malformed row (which

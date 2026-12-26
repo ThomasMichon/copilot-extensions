@@ -26,7 +26,7 @@ import subprocess
 import sys
 from typing import Any, cast
 
-from . import supplementary_install as si
+from . import supplementary_documents as documents, supplementary_install as si
 from . import supplementary_identity as effective, supplementary_roster as roster
 
 _OWNER = "owner.json"
@@ -105,11 +105,10 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
             return False, f"repository {owner_repository} could not be read; retained"
         if state == "none":
             return True, f"repository {owner_repository} lists no installables"
+        if _unresolved_owned(by_id, "", owner_repository):
+            return False, f"a registration of {owner_repository} is malformed or unavailable; retained"
         if key in by_id:
             return _row_decision(by_id[key])
-        prefix = f"repository:{owner_repository}:"
-        if any(row_id.startswith(prefix) and row["state"] == "malformed" for row_id, row in by_id.items()):
-            return False, f"a registration of {owner_repository} is malformed; retained"
         return True, f"registration absent from repository {owner_repository}"
     # Plugin receipts: every composed selection of this plugin name must be authoritative.
     if any("@" not in outcome_key or not outcome_key.split("@", 1)[0] for outcome_key in sources
@@ -133,12 +132,30 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
         return True, f"plugin {plugin} is no longer selected from {owner_repository}"
     if all(outcome.get("state") == "disabled" for outcome in bound.values()):
         return True, f"plugin {plugin} is disabled"
-    # A malformed registration under any bound selection may be this identity, so it decides first.
-    if any(row["state"] == "malformed" and set(_selections(row)) & set(bound) for row in by_id.values()):
-        return False, f"plugin {plugin}'s registration is malformed; retained"
+    if _unresolved_owned(by_id, plugin, owner_repository):
+        return False, f"plugin {plugin}'s registration is malformed or unavailable; retained"
     if key in by_id:
         return _row_decision(by_id[key])
     return True, f"registration absent from plugin {plugin}"
+
+
+def _unresolved_owned(rows: Rows, plugin: str, repository: str) -> bool:
+    """Whether the owner (``plugin`` from ``repository``, or the repository itself when ``plugin``
+    is empty) produced any malformed or unavailable applicable row, of any id.
+
+    Such a row may be the receipt's own registration under another name (a rename, a repeated
+    manifest path, a field that failed to parse), so the owner's other receipts cannot be
+    confirmed absent: retirement is owner-scoped, never decided by id or id prefix.
+    """
+    for row in rows.values():
+        source = row.get("source")
+        source = cast("Mapping[str, object]", source) if isinstance(source, dict) else {}
+        owned = source.get("repository") == repository and (
+            source.get("plugin") == plugin if plugin else "plugin" not in source
+        )
+        if owned and (row["state"] in effective.UNRESOLVED_STATES or row.get("unresolved_members")):
+            return True
+    return False
 
 
 def _selections(row: Mapping[str, object]) -> list[str]:
@@ -177,7 +194,7 @@ def _workspace(ctx: si.Context, key: str, receipt: Mapping[str, Any]) -> Path:
 def _owner_record(generation_dir: Path) -> dict[str, str] | None:
     """The ``{id, generation}`` a removal recorded before it ran, or ``None`` when unreadable."""
     try:
-        document = json.loads((generation_dir / _OWNER).read_text(encoding="utf-8"))
+        document = documents.load_json((generation_dir / _OWNER).read_bytes())
     except (OSError, ValueError):
         return None
     if not isinstance(document, dict) or not all(isinstance(document.get(k), str) for k in ("id", "generation")):
@@ -256,7 +273,7 @@ def default_remove(
         raise RuntimeError(f"{name} removal exited {completed.returncode}: {detail[-1] if detail else ''}")
     lines = completed.stdout.strip().splitlines()
     try:
-        result = json.loads(lines[-1]) if lines else {}
+        result = documents.load_json(lines[-1]) if lines else {}
     except ValueError:
         result = {}
     return result if isinstance(result, dict) else {}

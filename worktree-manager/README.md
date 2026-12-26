@@ -177,6 +177,9 @@ reader) is retried once on a fresh process, then scoped the same way: the owning
 selection is `source-unavailable` (or `disabled`) and an unreadable repository
 manifest or registration makes that repository `source-unavailable`. Failures
 are remembered for one plan only, so a later plan retries them.
+Every adopter YAML, JSON and TOML document is parsed through one guarded
+loader: anything its parser raises (including constructor errors such as an
+impossible timestamp) makes only that source `malformed`.
 Wrong-typed manifest values are likewise `malformed`, never an exception, and
 each registration field validates on its own: a malformed row keeps every
 field that did parse (its name and commands still claim the namespace, and
@@ -191,7 +194,9 @@ activated generation (otherwise the result is `incomplete`, exit 1), and are
 merged under a lock into
 `~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
 Already-qualified dependencies are inputs, not rebuilt, and keep their root
-bindings for setup; `--stage` never writes receipts.
+bindings for setup. Blocking (including a provider blocked by another owner's
+receipt) is decided before reuse, so a reused dependent is deferred with its
+blocked provider rather than readmitting it; `--stage` never writes receipts.
 `status` checks each receipt against its selected installed generation.
 `which <command> [--harness <worktree>] [--repository <checkout>]...` prints the
 installed launcher, or names the complete `supplementary install <id> --harness
@@ -210,7 +215,10 @@ absent or disabled for the recorded owner repository (including a plugin no
 longer selected from that owner). Malformed, unavailable, conflicting or
 unknown sources, and installations other live registrations still depend on,
 are retained, as owner-scoped decisions: a receipt is retained while any
-selection of its plugin name or its owner repository is unresolved, while an
+selection of its plugin name or its owner repository is unresolved, and a
+receipt is retired as absent only when its owner (that plugin from that
+repository, or the repository itself) produced no malformed or unavailable row
+of any id, so a renamed but malformed registration keeps the old receipt; an
 unrelated unresolved source does not block it. Also retained is a receipt whose recorded name is not its identity's. An
 identity registered by more than one selection (for example, two marketplaces
 of one repository) merges by one rule in `plan`, `install`, `which` and

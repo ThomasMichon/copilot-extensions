@@ -26,13 +26,14 @@ Tests read the producer's constants to keep these mirrors from drifting.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 from pathlib import PurePosixPath
 import re
 
 from packaging.markers import InvalidMarker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+
+from . import supplementary_documents as documents
 
 # tools/standalone_python_artifacts.COMPONENTS: suite components an adopter cannot select.
 SUITE_COMPONENTS = frozenset({
@@ -66,15 +67,6 @@ def location_violation(locations: Mapping[object, object]) -> str | None:
     return None
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate key {key}")
-        result[key] = value
-    return result
-
-
 def project_violation(key: str, metadata: Mapping[str, object], plugin_manifest: bytes | None) -> str | None:
     """Why the producer would refuse project ``key``, given its parsed ``pyproject.toml``.
 
@@ -90,8 +82,8 @@ def project_violation(key: str, metadata: Mapping[str, object], plugin_manifest:
         return f"project {key} must declare a static [project].version string"
     if plugin_manifest is not None:
         try:
-            manifest = json.loads(plugin_manifest.decode("utf-8"), object_pairs_hook=_unique)
-        except (ValueError, UnicodeDecodeError, RecursionError):
+            manifest = documents.load_json(plugin_manifest, unique_keys=True)
+        except documents.Unparsable:
             manifest = None
         if not isinstance(manifest, dict):
             return f"project {key}'s plugin.json is not a JSON object"

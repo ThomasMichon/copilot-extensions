@@ -31,7 +31,7 @@ import time
 from typing import Any, Protocol, cast
 import uuid
 
-from . import supplementary_identity as effective, supplementary_roster as roster
+from . import supplementary_documents as documents, supplementary_identity as effective, supplementary_roster as roster
 from .supplementary_which import install_command as install_command, which as which
 
 EXIT_OK = 0
@@ -128,7 +128,7 @@ def _current(root: Path) -> str | None:
 
 def _declaration(slot: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads((slot / "application.json").read_bytes())
+        data = documents.load_json((slot / "application.json").read_bytes())
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -240,7 +240,7 @@ def load_receipts(ctx: Context) -> dict[str, dict[str, Any]]:
         raw = ctx.receipts_path.read_bytes()
     except FileNotFoundError:
         return {}
-    document = json.loads(raw)
+    document = documents.load_json(raw)
     if (
         not isinstance(document, dict) or document.get("schema") != RECEIPTS_SCHEMA
         or document.get("version") != 1 or not isinstance(document.get("receipts"), dict)
@@ -423,17 +423,11 @@ def build_plan(
         selected = selected_declaration(ctx, item.name)
         commit = item.source["commit"]
         reason = qualify(ctx, item.name, item.commands, commit)
+        # Blocking is decided before either warm path: a legacy profile, another owner's receipt
+        # or a blocked dependency blocks an installed generation too, so reusing it can never
+        # pull a blocked provider back into a bare install's closure.
         if selector is not None:
-            # Refuse before either warm path: a legacy profile neither reuses nor recovers.
             item.reasons.append(selector)
-        if (
-            not item.reasons and receipt is not None and selected is not None and reason is None
-            and receipt.get("name") == item.name and receipt.get("generation") == selected[0]
-            and receipt.get("source", {}).get("commit") == commit
-            and receipt.get("source", {}).get("registration") == item.source.get("registration")
-        ):
-            item.action, item.generation = "reused", selected[0]
-            continue
         for other_id, other in receipts.items():
             if other_id == key:
                 continue
@@ -446,6 +440,14 @@ def build_plan(
         for dependency in item.dependencies:
             if dependency in items and items[dependency].action == "blocked":
                 item.reasons.append(f"dependency {dependency} is blocked")
+        if (
+            not item.reasons and receipt is not None and selected is not None and reason is None
+            and receipt.get("name") == item.name and receipt.get("generation") == selected[0]
+            and receipt.get("source", {}).get("commit") == commit
+            and receipt.get("source", {}).get("registration") == item.source.get("registration")
+        ):
+            item.action, item.generation = "reused", selected[0]
+            continue
         # A receipt left from this owner's previous generation is stale, not proof against recovery.
         if (
             (receipt is None or receipt.get("name") == item.name) and selected is not None and reason is None
@@ -552,7 +554,7 @@ def _checkouts(harness: Path, repositories: Sequence[Path], items: Iterable[Item
 
 
 def _validate_footprint(footprint: Path, build: Sequence[Item], items: Mapping[str, Item]) -> dict[str, dict[str, Any]]:
-    record = json.loads((footprint / "footprint.json").read_bytes())
+    record = cast("dict[str, Any]", documents.load_json((footprint / "footprint.json").read_bytes()))
     rows = {str(row["name"]): row for row in record["apps"]}
     if sorted(rows) != sorted(item.name for item in build):
         raise ValueError("exported footprint applications differ from the registrations")
