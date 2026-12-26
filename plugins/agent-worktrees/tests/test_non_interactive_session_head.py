@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from agent_worktrees import __main__ as cli
-from agent_worktrees import config, config_authority, locks, procs, profile_assignment, sessions, tracking
+from agent_worktrees import (
+    config,
+    config_authority,
+    locks,
+    procs,
+    profile_assignment,
+    sessions,
+    tracking,
+    tracking_lifecycle,
+    tracking_session_registry,
+)
 from agent_worktrees import session_liveness as liveness
 
 
@@ -26,9 +38,23 @@ from agent_worktrees import session_liveness as liveness
     (["copilot", "--resume", "-p", "hi"], True),
     (["copilot", "-sr", "-p", "hi"], True),
     (["copilot", "--resume", "previous", "-p", "hi"], True),
+    (["copilot", "--prompt", "--interactive"], True),
+    (["copilot", "-p", "--acp"], True),
     (["copilot"], False),
     (["copilot", "--interactive", "seed"], False),
     (["copilot", "--interactive", "--prompt"], False),
+    (["copilot", "--prompt", "do it", "--interactive", "seed"], False),
+    (["copilot", "--interactive", "seed", "--prompt", "do it"], False),
+    (["copilot", "--prompt=do it", "--interactive=seed"], False),
+    (["copilot", "--interactive=seed", "--prompt=do it"], False),
+    (["copilot", "-p", "do it", "-i", "seed"], False),
+    (["copilot", "-i", "seed", "-p", "do it"], False),
+    (["copilot", "-p=do it", "-i=seed"], False),
+    (["copilot", "-si", "seed", "-p", "do it"], False),
+    (["copilot", "-p", "do it", "-si", "seed"], False),
+    (["copilot", "-p", "do it", "--acp"], False),
+    (["copilot", "--acp", "-p", "do it"], False),
+    (["copilot", "--prompt=do it", "--acp"], False),
     (["copilot", "--acp", "--stdio"], False),
     (["copilot", "--model", "-p"], False),
     (["copilot", "-sC", "-p"], False),
@@ -39,7 +65,7 @@ from agent_worktrees import session_liveness as liveness
     (["node", "--require", "/app/@github/copilot/npm-loader.js", "other.js", "-p"], False),
     (["node", "--eval", "/app/@github/copilot/npm-loader.js", "-p"], False),
 ])
-def test_prompt_options(argv, expected):
+def test_prompt_options(argv: list[str], expected: bool) -> None:
     assert liveness.argv_is_non_interactive_prompt(argv) is expected
 
 
@@ -49,7 +75,9 @@ def test_prompt_options(argv, expected):
     ("darwin", ["/bin/copilot", "--prompt=hi"]),
     ("unsupported", None),
 ])
-def test_process_argv(monkeypatch, platform, expected):
+def test_process_argv(
+    monkeypatch: pytest.MonkeyPatch, platform: str, expected: list[str] | None,
+) -> None:
     monkeypatch.setattr(liveness, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(liveness, "_windows_process_cmdline",
                         lambda pid: r'"C:\Program Files\copilot.exe" --prompt "say \"hi\""')
@@ -60,8 +88,8 @@ def test_process_argv(monkeypatch, platform, expected):
     assert liveness._process_argv(42) == expected
 
 
-def test_unreadable_process_argv(monkeypatch):
-    def denied(pid):
+def test_unreadable_process_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(pid: int) -> str | None:
         raise PermissionError
 
     monkeypatch.setattr(liveness, "sys", SimpleNamespace(platform="win32"))
@@ -69,7 +97,9 @@ def test_unreadable_process_argv(monkeypatch):
     assert liveness._process_argv(42) is None
 
 
-def test_local_ancestry_is_bounded_and_stops_at_cycles(monkeypatch, _isolate_hook_ancestry):
+def test_local_ancestry_is_bounded_and_stops_at_cycles(
+    monkeypatch: pytest.MonkeyPatch, _isolate_hook_ancestry: Callable[[], list[int]],
+) -> None:
     monkeypatch.setattr(liveness, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(liveness, "os", SimpleNamespace(getpid=lambda: 100))
     monkeypatch.setattr(procs, "parent_pid", lambda pid: pid - 1)
@@ -78,7 +108,7 @@ def test_local_ancestry_is_bounded_and_stops_at_cycles(monkeypatch, _isolate_hoo
     assert _isolate_hook_ancestry() == [99]
 
 
-def _payload(*pids):
+def _payload(*pids: int) -> dict[str, Any]:
     return {"_agentWorktrees": {"terminal": {"ancestors": list(pids)}}}
 
 
@@ -87,11 +117,16 @@ def _payload(*pids):
     (["copilot", "-p", "inner"], ["copilot"], True),
     (None, ["copilot", "-p", "outer"], False),
 ])
-def test_ancestor_search_never_classifies_using_outer_copilot(monkeypatch, inner, outer, expected):
-    process_argv = {40: ["shell"], 41: inner, 42: outer}
-    inspected = []
+def test_ancestor_search_never_classifies_using_outer_copilot(
+    monkeypatch: pytest.MonkeyPatch,
+    inner: list[str] | None,
+    outer: list[str],
+    expected: bool,
+) -> None:
+    process_argv: dict[int, list[str] | None] = {40: ["shell"], 41: inner, 42: outer}
+    inspected: list[int] = []
 
-    def observe(pid):
+    def observe(pid: int) -> list[str] | None:
         inspected.append(pid)
         return process_argv[pid]
 
@@ -109,8 +144,14 @@ def test_ancestor_search_never_classifies_using_outer_copilot(monkeypatch, inner
     ([], [40, 42], 41, ["copilot", "--prompt", "inner"], True),
 ])
 def test_exact_session_pid_precedes_other_ancestry(
-    monkeypatch, tmp_session_state_dir, locks_present, ancestors, explicit_pid, inner, expected,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_session_state_dir: Path,
+    locks_present: list[int],
+    ancestors: list[int],
+    explicit_pid: int | None,
+    inner: list[str] | None,
+    expected: bool,
+) -> None:
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
     monkeypatch.setattr(locks, "process_start_time", lambda pid: "123")
     monkeypatch.setattr(sessions, "_is_copilot_process", lambda pid: True)
@@ -118,14 +159,14 @@ def test_exact_session_pid_precedes_other_ancestry(
     session_dir.mkdir()
     for pid in locks_present:
         (session_dir / f"inuse.{pid}.lock").touch()
-    inspected = []
+    inspected: list[int] = []
 
-    def observe(pid):
+    def observe(pid: int) -> list[str] | None:
         inspected.append(pid)
         return inner if pid == 41 else ["copilot", "-p", "outer"]
 
     monkeypatch.setattr(liveness, "_process_argv", observe)
-    payload = {
+    payload: dict[str, Any] = {
         "_agentWorktrees": {
             "nativeSource": {
                 "ancestors": [
@@ -141,7 +182,7 @@ def test_exact_session_pid_precedes_other_ancestry(
     assert inspected == [41]
 
 
-def test_resident_hooks_never_inspect_service_ancestry(monkeypatch):
+def test_resident_hooks_never_inspect_service_ancestry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(liveness, "_current_process_ancestors", lambda: [42])
     monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
     assert liveness.session_is_non_interactive_prompt(None, payload={})
@@ -150,7 +191,12 @@ def test_resident_hooks_never_inspect_service_ancestry(monkeypatch):
 
 
 @pytest.fixture
-def checkout(monkeypatch_config, tmp_tracking_dir, tmp_path, monkeypatch):
+def checkout(
+    monkeypatch_config: Any,
+    tmp_tracking_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[str, Path, Path]:
     # Use the actual registry and renderer while avoiding platform-dependent trust/setup.
     wt_id = "wt-example"
     cwd = tmp_path / "checkouts" / wt_id
@@ -177,7 +223,7 @@ def checkout(monkeypatch_config, tmp_tracking_dir, tmp_path, monkeypatch):
     return wt_id, cwd, tmp_tracking_dir / f"{wt_id}.yaml"
 
 
-def _start(cwd: Path, **kwargs) -> argparse.Namespace:
+def _start(cwd: Path, **kwargs: Any) -> argparse.Namespace:
     payload = _payload(42)
     payload.update(sessionId="starting", cwd=str(cwd), source="new")
     return argparse.Namespace(hook_payload=payload, resident_environment=True, **kwargs)
@@ -185,14 +231,18 @@ def _start(cwd: Path, **kwargs) -> argparse.Namespace:
 
 @pytest.mark.parametrize("head_state", ["live", "dead", "vacant", "yielded-pending"])
 def test_prompt_start_preserves_worktree_bytes_and_read_only_context(
-    checkout, tmp_session_state_dir, monkeypatch, capsys, head_state,
-):
+    checkout: tuple[str, Path, Path],
+    tmp_session_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    head_state: str,
+) -> None:
     wt_id, cwd, path = checkout
     head = "head-live" if head_state == "live" else "predecessor"
     if head_state != "vacant":
-        tracking.register_session(wt_id, head)
+        tracking_session_registry.register_session(wt_id, head)
     if head_state == "yielded-pending":
-        tracking.open_handoff(tracking.load_record(path), head, "handoff-token")
+        tracking_lifecycle.open_handoff(tracking.load_record(path), head, "handoff-token")
     before = path.read_bytes()
     session_dir = tmp_session_state_dir / "starting"
     session_dir.mkdir()
@@ -200,7 +250,7 @@ def test_prompt_start_preserves_worktree_bytes_and_read_only_context(
     monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"])
     monkeypatch.setattr(liveness, "session_liveness", lambda sid: "live" if head_state == "live" else "dead")
 
-    def unexpected(*args, **kwargs):
+    def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("prompt registration must not run worktree write paths")
 
     monkeypatch.setattr(cli, "_status_monitor_enabled", lambda: True)
@@ -217,11 +267,15 @@ def test_prompt_start_preserves_worktree_bytes_and_read_only_context(
     assert "did not register against the worktree or claim its head" in message
 
 
-def test_prompt_start_does_not_adopt_an_untracked_checkout(checkout, monkeypatch, capsys):
+def test_prompt_start_does_not_adopt_an_untracked_checkout(
+    checkout: tuple[str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     _, cwd, _ = checkout
     monkeypatch.setattr(liveness, "_process_argv", lambda pid: ["copilot", "--prompt=probe"])
 
-    def unexpected(*args, **kwargs):
+    def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("prompt start must not adopt a checkout")
 
     monkeypatch.setattr(cli, "_adopt_linked_worktree", unexpected)
@@ -229,14 +283,24 @@ def test_prompt_start_does_not_adopt_an_untracked_checkout(checkout, monkeypatch
     assert json.loads(capsys.readouterr().out) == {}
 
 
-@pytest.mark.parametrize("mode", ["bind", "programmatic", "handoff", "candidate", "interactive"])
-def test_prompt_guard_does_not_block_authorized_registration(checkout, monkeypatch, mode):
+@pytest.mark.parametrize("mode", [
+    "bind", "programmatic", "handoff", "candidate", "interactive", "prompt-with-interactive", "prompt-with-acp",
+])
+def test_prompt_guard_does_not_block_authorized_registration(
+    checkout: tuple[str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
     wt_id, cwd, path = checkout
-    argv = ["copilot", "--interactive", "seed"] if mode == "interactive" else ["copilot", "-p", "probe"]
+    argv = {
+        "interactive": ["copilot", "--interactive", "seed"],
+        "prompt-with-interactive": ["copilot", "--prompt", "do it", "--interactive", "seed"],
+        "prompt-with-acp": ["copilot", "--prompt", "do it", "--acp"],
+    }.get(mode, ["copilot", "-p", "probe"])
     monkeypatch.setattr(liveness, "_process_argv", lambda pid: argv)
     if mode in {"handoff", "candidate"}:
-        tracking.register_session(wt_id, "predecessor")
-        tracking.open_handoff(tracking.load_record(path), "predecessor", "handoff-token")
+        tracking_session_registry.register_session(wt_id, "predecessor")
+        tracking_lifecycle.open_handoff(tracking.load_record(path), "predecessor", "handoff-token")
     args = _start(cwd)
     if mode == "handoff":
         args.handoff_token = "handoff-token"

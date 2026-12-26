@@ -259,21 +259,34 @@ def _copilot_cli_args_from_argv(argv: Sequence[str]) -> list[str] | None:
 
 
 def argv_is_non_interactive_prompt(argv: Sequence[str]) -> bool:
-    """Recognize prompt options, excluding values of other options and literals."""
+    """Recognize prompt-only options; interactive/ACP modes take precedence."""
     cli_args = _copilot_cli_args_from_argv(argv)
     if cli_args is None:
         return False
+    saw_prompt = False
+    saw_interactive_or_acp = False
     idx = 0
     while idx < len(cli_args):
         tok = cli_args[idx]
         if tok == "--":
             break
-        if tok.partition("=")[0] in {"-p", "--prompt"}:
-            return True
-        if tok.startswith("-") and not tok.startswith("--") and "=" not in tok:
+        flag_name, has_eq, _ = tok.partition("=")
+        if flag_name in {"-p", "--prompt"}:
+            saw_prompt = True
+            if not has_eq:
+                idx += 1
+        elif flag_name in {"-i", "--interactive"}:
+            saw_interactive_or_acp = True
+            if not has_eq:
+                idx += 1
+        elif flag_name == "--acp":
+            saw_interactive_or_acp = True
+        elif tok.startswith("-") and not tok.startswith("--") and not has_eq:
             for offset, flag in enumerate(tok[1:], start=1):
                 if flag == "p":
-                    return True
+                    saw_prompt = True
+                elif flag == "i":
+                    saw_interactive_or_acp = True
                 if flag in _COPILOT_SHORT_VALUE_FLAGS:
                     if offset == len(tok) - 1 and (
                         flag != "r"
@@ -287,7 +300,7 @@ def argv_is_non_interactive_prompt(argv: Sequence[str]) -> bool:
         elif tok in _COPILOT_VALUE_OPTIONS:
             idx += 1
         idx += 1
-    return False
+    return saw_prompt and not saw_interactive_or_acp
 
 
 def _current_process_ancestors() -> list[int]:
