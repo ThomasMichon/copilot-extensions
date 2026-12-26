@@ -1380,8 +1380,10 @@ A finite in-group guardian holds the original group leader alive. Caller
 termination, lost lifetime writer or the admission deadline retires that same
 group, with a one-second TERM grace before KILL. Completed commands need no
 grace. Only the guardian sends terminating signals, to its own live group,
-never a saved numeric identity. Two absent-group kernel null-signal probes
-precede reaping and return; permission or unknown errors never count as absence.
+never a saved numeric identity. Two consecutive absent-group kernel null-signal
+probes precede reaping and return. A transient permission error resets that
+count and retries observation within the original five-second deadline.
+Persistent permission errors or unknown errors never count as absence.
 This needs neither a process-table scan nor a potentially privileged `ps` child.
 Unconfirmed settlement refuses with status 125 and never invokes the application.
 Its diagnostic distinguishes an unavailable group observation, a still-present
