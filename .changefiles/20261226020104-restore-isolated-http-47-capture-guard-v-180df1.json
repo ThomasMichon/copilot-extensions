@@ -1,0 +1,9 @@
+{
+  "comment": "Restore isolated HTTP-47 capture guard validation from retained fixture evidence",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

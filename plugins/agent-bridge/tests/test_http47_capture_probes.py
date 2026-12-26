@@ -7,12 +7,15 @@ import json
 import os
 from pathlib import Path
 import sys
+from typing import Any, cast
 
 import httpx
 import pytest
 from zdd import process_exit
 
 import bridge_http47_evidence as evidence
+from agent_bridge_contract_git import sha256_bytes
+from agent_bridge_contract_paths import safe
 from agent_bridge import cold_outages
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.db import Database
@@ -23,7 +26,7 @@ from test_cold_drain import NATIVE, api, cleanup, live_session, messages
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def bound_request() -> dict | None:
+def bound_request() -> dict[str, Any] | None:
     raw = os.environ.get("BRIDGE_HTTP47_CAPTURE_REQUEST")
     if raw is None:
         return None
@@ -31,64 +34,69 @@ def bound_request() -> dict | None:
     relative = path.relative_to(ROOT).as_posix()
     if not relative.startswith(".test-venvs/http47-capture-"):
         raise ValueError("capture probe request escaped its owned directory")
-    source = evidence.safe(ROOT, relative)
+    source = safe(ROOT, relative)
     data = source.read_bytes()
     if evidence.digest(data) != os.environ.get("BRIDGE_HTTP47_CAPTURE_REQUEST_SHA256"):
         raise ValueError("capture probe request digest changed")
-    request = json.loads(data)
+    request = cast(dict[str, Any], json.loads(data))
     if request["root"] != str(ROOT) or Path(request["report"]) != path.parent / "observed.json":
         raise ValueError("capture probe report escaped its owned directory")
     for name, key in (
         (evidence.INPUT, "input_sha256"),
         (evidence.CONTROL_INPUT, "control_sha256"),
     ):
-        if evidence.digest(evidence.safe(ROOT, name).read_bytes()) != request[key]:
+        if evidence.digest(safe(ROOT, name).read_bytes()) != request[key]:
             raise ValueError("independent capture input changed")
     for name, proof in request["source_proof"].items():
         if (
-            evidence.git_evidence.sha256_bytes(evidence.safe(ROOT, name).read_bytes())
+            sha256_bytes(safe(ROOT, name).read_bytes())
             != proof["sha256"]
         ):
             raise ValueError("capture probe source changed")
     return request
 
 
-def loaded_source_proof(proof: dict) -> None:
+def loaded_source_proof(proof: dict[str, Any]) -> None:
     """Bind imported local production bytes, including copies installed in the test venv."""
-    modules = {}
+    modules: dict[str, set[str]] = {}
     for path, identity in proof.items():
         if "/src/" not in path or not path.endswith(".py"):
             continue
-        module = path.split("/src/", 1)[1][:-3].replace("/", ".")
-        if module.endswith(".__init__"):
-            module = module[:-9]
-        modules.setdefault(module, set()).add(identity["sha256"])
+        name = path.split("/src/", 1)[1][:-3].replace("/", ".")
+        modules.setdefault(name.removesuffix(".__init__"), set()).add(identity["sha256"])
     for name, module in tuple(sys.modules.items()):
         if name not in modules:
             continue
+        expected = modules[name]
+        if name.startswith("agent_bridge.session_host."):
+            canonical = "agent_remote_driver." + name.removeprefix("agent_bridge.")
+            if module is sys.modules.get(canonical) and getattr(module, "__name__", None) == canonical:
+                expected = modules.get(canonical, set())
         origin = getattr(module, "__file__", None)
         if (
             origin is None
-            or evidence.git_evidence.sha256_bytes(Path(origin).read_bytes()) not in modules[name]
+            or sha256_bytes(Path(origin).read_bytes()) not in expected
         ):
             raise ValueError(f"capture imported unproven production bytes: {name}")
 
 
 @pytest.mark.asyncio
-async def test_http47_capture_actual_observations(session_manager, tmp_path, monkeypatch):
+async def test_http47_capture_actual_observations(
+    session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     request = bound_request()
-    vector = json.loads(evidence.safe(ROOT, evidence.INPUT).read_bytes())
+    vector = json.loads(safe(ROOT, evidence.INPUT).read_bytes())
     bodies = vector["requests"]
     manager = session_manager
     successor = None
     transport_api = api(manager)
-    observed = {}
+    observed: dict[str, Any] = {}
     try:
         session, transcript = await live_session(manager, tmp_path, monkeypatch)
         target = session.target.to_json()
         execution = owned_execution(manager, session, manager._host_index.get(session.session_id))
 
-        def alive():
+        def alive() -> bool:
             return all(
                 not process_exit.observe_original_exit(v["pid"], v["start_time"])
                 for v in execution.values()
@@ -158,9 +166,12 @@ async def test_http47_capture_actual_observations(session_manager, tmp_path, mon
         resumed = await successor.resume_session(
             session.session_id, drain=False, allow_recreate=False
         )
-        await asyncio.wait_for(asyncio.shield(resumed._prompt_task), timeout=10)
+        prompt_task = resumed._prompt_task
+        assert prompt_task is not None
+        await asyncio.wait_for(asyncio.shield(prompt_task), timeout=10)
         repeat = await cold_outages.recover(successor)
         journal = cold_outages.latest(manager.db, session.session_id)
+        assert journal is not None
         delivery = json.loads(journal["reconnect_evidence_json"])
         transcript_rows = messages(transcript)
         loads = [
@@ -229,7 +240,7 @@ async def test_http47_capture_actual_observations(session_manager, tmp_path, mon
         assert json.dumps(observed, sort_keys=True) == json.dumps(expected, sort_keys=True)
         if request is not None:
             loaded_source_proof(request["source_proof"])
-            report = evidence.safe(ROOT, Path(request["report"]).relative_to(ROOT).as_posix())
+            report = safe(ROOT, Path(request["report"]).relative_to(ROOT).as_posix())
             with report.open("xb") as stream:
                 stream.write(evidence.encode(observed))
     finally:
