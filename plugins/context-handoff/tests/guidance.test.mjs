@@ -478,29 +478,19 @@ test("quiescing owned background work is required before composing, in every sur
     "README turn-end section must quiesce before syncing",
   );
 
-  // The handoff-fallback rule (always loaded, for when the extension itself
-  // fails to register) carry a compact but semantically-accurate version
-  // of the same requirement: shells can be stopped directly, agents have
-  // no stop primitive and must be waited out, and schedules are always
-  // stopped unconditionally (never deferred to an "escape hatch").
-  const fallback = readFileSync(
-    join(plugin, "rules", "handoff-fallback.mdc"),
-    "utf8",
-  ).replace(/\s+/g, " ");
-  assert.match(fallback, /quiesc/i);
-  assert.match(fallback, /stop_powershell/);
-  assert.match(fallback, /stop_bash/);
-  assert.match(fallback, /wait.*out.*agent|agent.*no stop/i);
-  assert.match(fallback, /always stop owned schedules, no exception/i);
-  // The escape hatch (unsafe under time pressure -> note left-running) is
-  // attached to agents/shells only, never to the unconditional schedule stop.
-  assert.match(fallback, /unsafe under pressure/i);
-  assertOrdered(
-    fallback,
-    "Quiesce",
-    "THEN sync",
-    "fallback instructions must quiesce before syncing",
+  // The collapsed awareness rule points directly to the context-handoff skill
+  // (handoff-fallback.mdc is retired in favor of the skill and tool guidance).
+  assert.equal(
+    readFileSync(join(plugin, "rules", "awareness.mdc"), "utf8").includes("context-handoff"),
+    true,
   );
+  let fallbackMissing = false;
+  try {
+    readFileSync(join(plugin, "rules", "handoff-fallback.mdc"), "utf8");
+  } catch {
+    fallbackMissing = true;
+  }
+  assert.equal(fallbackMissing, true, "handoff-fallback.mdc should be retired");
 
   // The explicit human-invoked /handoff-continue command's generated prompt
   // also mentions quiescing, with the capture-before-stop ordering and
@@ -545,26 +535,18 @@ test("quiescing owned background work is required before composing, in every sur
   // exception.
   assert.match(triggerDesc, /unless neither is safe/i);
   assert.match(triggerDesc, /this exception never applies to schedules/i);
-
-  assert.match(fallback, /alwaysApply: true/);
-  assert.match(fallback, /ask first for turn-end follow-ups unless pre-authorized/);
-  assert.match(fallback, /`trigger_handoff` directly for required pressure/);
-  assert.match(fallback, /Transfer is not completion/);
-  assert.match(fallback, /default `manual-only` stores a seed, never manages processes/);
 });
 
-test("fresh sessions discover native-first continuity without a startup file or extension nudge", () => {
+test("fresh sessions discover context-handoff via one terse rule pointing to the skill", () => {
   const awareness = readFileSync(join(plugin, "rules", "awareness.mdc"), "utf8");
   const manifest = JSON.parse(readFileSync(join(plugin, "plugin.json"), "utf8"));
   assert.equal(manifest.hooks, undefined);
   assert.equal(manifest.sessionContext, undefined);
   assert.match(awareness, /^---\r?\ndescription: .+\r?\nalwaysApply: true\r?\n---/);
-  assert.match(awareness, /\[owner: context-handoff\].*available from turn one/);
-  assert.match(awareness, /all four tools are present without explicit false/);
-  assert.match(awareness, /Unknown metadata does not prove unavailability/);
-  assertOrdered(awareness, "current-owner `session_artifacts`", "terminal `new_context`",
+  assert.match(awareness, /\[owner: context-handoff\]/);
+  assert.match(awareness, /context-handoff` skill/);
+  assertOrdered(awareness, "`session_artifacts`", "`new_context`",
     "checkpoint before native rollover");
-  assert.match(awareness, /authority and limits, holds, obligations and one next action/);
-  assert.match(awareness, /only `auto` arms cutover/);
+  assert.match(awareness, /only `mode: auto` arms live cutover/);
   assert.doesNotMatch(awareness, /session-guidance\.instructions\.md/);
 });

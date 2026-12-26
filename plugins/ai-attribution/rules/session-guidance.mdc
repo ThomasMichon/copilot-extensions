@@ -1,6 +1,0 @@
----
-description: 'Locate publication context'
-alwaysApply: true
----
-
-Prefer `ai-attribution` before publishing: classify audience, sanitize, disclose as required and verify the live result.

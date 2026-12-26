@@ -93,17 +93,8 @@ export function createExtensionTools(ctx) {
     {
       name: "generate_handoff_prompt",
       description:
-        "Generate structured session facts for creating a continuation " +
-        "prompt. Returns session metadata, files modified, git status, " +
-        "and key tool invocations. Compose the compact effort-backed shape " +
-        "when a valid open active effort exists; otherwise compose the full " +
-        "standalone shape. In either mode, preserve the parent completion gate " +
-        "rather than treating the latest completed phase as the objective, and " +
-        "carry forward any outstanding background flows (watches, polls, " +
-        "scheduled prompts) or external state (open PRs, held claims/leases, " +
-        "peer-agent coordination) this session owns -- never silently drop them. " +
-        "Preserve original approval evidence/limits and current holds; " +
-        "this tool does not collect or grant operator authorization.",
+        "Gather structured session facts (metadata, modified files, git status, tool history) to compose a handoff brief. " +
+        "Follow the `context-handoff` skill; preserve the parent completion gate, outstanding background flows/external state, and original approval evidence/holds (never grants authority).",
       skipPermission: true,
       parameters: {
         type: "object",
@@ -321,23 +312,7 @@ export function createExtensionTools(ctx) {
     {
       name: "save_handoff_prompt",
       description:
-        "Store the composed handoff markdown and return the short prompt/seed " +
-        "that a human or control system can use to resume it later. This is the " +
-        "routine, non-committal step: safe to call whenever you reach a natural " +
-        "stopping point. Use it both for context-pressure handoffs that will " +
-        "trigger immediately and for turn-end follow-up handoffs where you want " +
-        "to preserve the baton before offering the user a low-friction yes/no " +
-        "choice. When an agent-dispatch coordinator is reachable, " +
-        "the handoff is stored as a *proposed, handoff-labeled task* pinned to " +
-        "this worktree (payload = the markdown, no session file) and resumed via " +
-        "/resume-handoff; otherwise it falls back to a one-time file in this " +
-        "worktree's agent-worktrees state directory outside the repo checkout. " +
-        "Call this after composing the handoff from generate_handoff_prompt " +
-        "data. Pass the markdown as `prompt_text` (the `prompt` alias is also " +
-        "accepted); an optional short `title` labels the task. Returns the short " +
-        "handoff prompt plus exact `HANDOFF_SEED:` / `HANDOFF_TOKEN:` lines for " +
-        "later manual or tool-driven pickup. The handoff is NEVER loaded " +
-        "automatically by a future session.",
+        "Durably store the composed handoff markdown (`prompt_text`) without triggering pickup, returning `HANDOFF_SEED:` / `HANDOFF_TOKEN:` for later resume (never auto-loaded). See the `context-handoff` skill.",
       skipPermission: true,
       parameters: {
         type: "object",
@@ -442,12 +417,7 @@ export function createExtensionTools(ctx) {
     {
       name: "consume_handoff",
       description:
-        "Consume a stored context handoff exactly once. For agent-dispatch " +
-        "handoffs, pass task_id; for file-backed handoffs, pass handoff_id " +
-        "(or path). The tool loads the handoff, marks file-backed handoffs " +
-        "consumed so they do not replay, updates the predecessor session-state " +
-        "marker when present, and returns the stored continuation without " +
-        "performing any process management.",
+        "Consume a stored handoff exactly once by `task_id` (agent-dispatch) or `handoff_id`/`path` (file-backed) and return the continuation brief without process management.",
       skipPermission: true,
       parameters: {
         type: "object",
@@ -527,48 +497,9 @@ export function createExtensionTools(ctx) {
     {
       name: "trigger_handoff",
       description:
-        "Signal that THIS session is ready for a handoff pickup, without " +
-        "performing any process management. Before calling this, quiesce " +
-        "owned background work (stop/wait out owned agents and shells after " +
-        "capturing their results -- unless neither is safe to do in the time " +
-        "available for an urgent context-pressure handoff, in which case note " +
-        "what was left running and why instead of delaying; this exception " +
-        "never applies to schedules -- always stop owned `manage_schedule` " +
-        "entries) and sync the worktree -- in that order -- per the " +
-        "context-handoff skill's quiescing and sync sections. Call this only " +
-        "after the user said " +
-        "yes to continuing via handoff, or when autopilot / prior explicit " +
-        "authorization already permits it -- EXCEPT for context-pressure-driven " +
-        "handoffs with work still left to do, which should trigger immediately " +
-        "without asking. The tool may either reuse the current " +
-        "session's most recently saved handoff or store fresh markdown passed as " +
-        "`prompt_text` / `prompt`. It always: (1) drops the full handoff " +
-        "markdown in this session's session-state folder; (2) durably stores " +
-        "it (agent-dispatch task or worktree-state file); (3) notes it in the " +
-        "worktree's own record (creates a pending-handoff entry so a " +
-        "manually-consuming successor can still be promoted to head later -- " +
-        "this step runs under ANY mode except `off`). ONLY when " +
-        "`.context-handoff/config.yaml`'s `mode` is `auto` does that same note " +
-        "additionally arm live-cutover (the default, `manual-only`, records " +
-        "the entry but never arms it): (4) the pending-handoff entry becomes " +
-        "one agent-worktrees' resident monitor may discover and claim on its " +
-        "own, and worktree-visible PENDING-HANDOFF state refreshes when " +
-        "agent-worktrees is available; (5) best-effort ping agent-bridge if " +
-        "present; (6) wait up to 30 seconds for the CUTOVER to start (a " +
-        "status-monitor `handoff_cutover_spawn` acknowledgement) -- not for " +
-        "the successor to fully finish cold-starting and consume the " +
-        "handoff, which legitimately takes longer and is not worth blocking " +
-        "on. Regardless of mode, it always: (7) checks once whether a " +
-        "cutover is already under way, already fully picked up, or neither " +
-        "(under `manual-only` this is a single check, not a polling wait -- " +
-        "steps 4-6 are the only ones actually skipped); and (8) prints " +
-        "manual fallback guidance -- distinctly worded when automatic " +
-        "cutover is simply disabled by mode versus when it was attempted " +
-        "and nothing happened -- and (9) ALWAYS ends with the final short " +
-        "handoff prompt/seed, with an explicit instruction that YOU MUST " +
-        "relay that seed to the user VERBATIM (never paraphrase, summarize, " +
-        "or invent your own wording for it). It NEVER checks panes or PIDs, " +
-        "spawns or retires sessions, or performs any cutover itself.",
+        "Signal handoff pickup without process management (only `mode: auto` arms live cutover; It NEVER checks panes or PIDs). " +
+        "First quiesce owned background work (always stop owned `manage_schedule` entries; this exception never applies to schedules -- unless neither is safe under urgent pressure for agents/shells, note what remains) and sync the worktree per the `context-handoff` skill. " +
+        "Relay the returned final short handoff prompt/seed to the user VERBATIM.",
       skipPermission: true,
       parameters: {
         type: "object",
@@ -707,17 +638,7 @@ export function createExtensionTools(ctx) {
     {
       name: "handoff_pressure",
       description:
-        "Inspect or quiet THIS session's automatic context-pressure handling " +
-        "(soft/hard handoff nudges and the force-tier auto-handoff). Use it ONLY " +
-        "when the operator explicitly asks you to pause or relax handoff nudges -- " +
-        "never on your own initiative to avoid or postpone a handoff. Allowed " +
-        "actions: 'status', 'pause', or 'set' with HIGHER thresholds (soft/hard/" +
-        "force as a percent like '65' / '65%', or tokens like '160k' / '160000t'). " +
-        "Lowering thresholds, resuming, and clearing are operator-only via the " +
-        "/handoff-pressure command. Changes last for this session only and are " +
-        "never written to config. Manual handoff tools are unaffected. 'status' " +
-        "also reports this session's events.jsonl size as a read-only diagnostic, " +
-        "without size-based rollover guidance.",
+        "Inspect (`status`) or operator-requested quiet (`pause`, `set` higher thresholds only) for this session's automatic context-pressure nudges. Never call on your own initiative to postpone a handoff; session-scoped only.",
       skipPermission: true,
       parameters: {
         type: "object",
