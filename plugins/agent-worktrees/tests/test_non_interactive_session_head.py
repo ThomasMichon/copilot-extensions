@@ -444,7 +444,7 @@ def test_authorized_registration_clears_non_interactive_marker_for_backfill(
     monkeypatch: pytest.MonkeyPatch,
     transition: str,
 ) -> None:
-    from agent_worktrees import session_backfill
+    from agent_worktrees import session_backfill, session_catalog
 
     wt_id, cwd, path = checkout
     session_dir = tmp_session_state_dir / "starting"
@@ -473,6 +473,17 @@ def test_authorized_registration_clears_non_interactive_marker_for_backfill(
 
     assert not liveness.is_marked_non_interactive_prompt(session_dir)
     assert tracking.load_record(path).resolved_head_session == "starting"
+
+    # A subsequent resident sweep while the authorized process still carries -p in argv
+    # must not recreate the opt-out marker or exclude the session from backfill.
+    monkeypatch.setattr(session_catalog, "_session_live_pid", lambda entry: 42)
+    reconciler = session_catalog.ResidentSessionReconciler()
+    reconciler._paths[session_catalog._path_key(str(cwd))] = ("example", wt_id, path, str(cwd))
+    observation = session_catalog._session_observation(session_dir)
+    assert observation is not None
+    reconciler._reconcile_session(observation)
+    assert not liveness.is_marked_non_interactive_prompt(session_dir)
+
     empty_view = tracking.load_record(path)
     empty_view.sessions = []
     assert session_backfill.backfill_sessions([empty_view], strict=False) == {wt_id: ["starting"]}
