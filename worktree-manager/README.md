@@ -152,8 +152,46 @@ install. `worktree-manager supplementary plan --harness <worktree> [--repository
 reports, read-only, whether each required registration is `reused`, `recover`
 (installed generation matches but its receipt is missing or stale), `install`
 or `blocked` (with reasons, including the roster's malformed-registration
-error). Canonical first-party application names and commands are reserved
+error). Each `plan --json` and `install --json` row always carries `id`, `name`,
+`state`, `action`, `source`, `project`, `commands`, `dependencies`, `steps`,
+`reasons` and `unresolved_sources` (empty lists when none), plus `generation`
+for a `reused` or `recover` row and `error` when the roster reported one;
+`converge` rows add `unresolved_sources` when their closure touches one. Canonical first-party application names and commands are reserved
 even when not installed; project keys are scoped to their source repository.
+Planning also applies the canonical producer's project requirements (static
+version, `plugin.json` name and version agreement, setuptools build backend and
+bare locked build requirements without a direct URL or extras), so a violating registration is `malformed` with the
+reason rather than failing during installation. An unavailable or malformed
+source makes the plan incomplete (`plan` exits 3) but blocks only the
+installables whose dependency closure touches it; those name the unresolved
+source. An explicit `install <ID>` whose closure is complete proceeds; a bare
+`install` installs every complete required installable, skips every blocked
+one (an unresolved source, a conflict, a missing dependency) and then reports
+`partial` (exit 3); rows not applicable to this platform are skipped without
+making the result partial, and aliases of a plugin are excluded by platform
+before they merge, so they are never a conflict. Committed source
+bytes are read in batches per pinned commit (one tree listing and one
+`git cat-file --batch` per planning phase) and cached for the process.
+Adopter-supplied paths that are unsafe as Git input (empty, absolute, `.`/`..`,
+leading `-`, control characters, or text that is not valid UTF-8) never reach
+Git: they make only their own
+selection `source-unavailable` (or `disabled`) or registration `malformed`.
+A Git read failure (failed listing, missing object, dying or garbled batch
+reader) is retried once on a fresh process, then scoped the same way: the owning
+selection is `source-unavailable` (or `disabled`) and an unreadable repository
+manifest or registration makes that repository `source-unavailable`. Each
+entry is still evaluated on its own: the unreadable one is a blocked row that
+keeps any name and commands it parsed, and readable siblings keep their own
+verdicts and claims. Failures are remembered for one plan only, so a later plan
+retries them.
+Every adopter YAML, JSON and TOML document is parsed through one guarded
+loader: anything its parser raises (including constructor errors such as an
+impossible timestamp) makes only that source `malformed`.
+Wrong-typed manifest values are likewise `malformed`, never an exception, and
+each registration field validates on its own: a malformed row keeps every
+field that did parse (its name and commands still claim the namespace, and
+`which` reports its reason). Repository manifest entries validate one by one,
+so one unsafe or repeated entry does not hide its peers' claims.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
 constructs the dependency closure through the same application-footprint
 driver. It only installs into the new footprint and refuses while the
@@ -163,13 +201,18 @@ activated generation (otherwise the result is `incomplete`, exit 1), and are
 merged under a lock into
 `~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
 Already-qualified dependencies are inputs, not rebuilt, and keep their root
-bindings for setup; `--stage` never writes receipts.
+bindings for setup. Blocking (including a provider blocked by another owner's
+receipt) is decided before reuse, so a reused dependent is deferred with its
+blocked provider rather than readmitting it; `--stage` never writes receipts.
 `status` checks each receipt against its selected installed generation.
 `which <command> [--harness <worktree>] [--repository <checkout>]...` prints the
 installed launcher, or names the complete `supplementary install <id> --harness
 ... [--repository ...]` action (using the enrolled sources when `--harness` is
 omitted, and quoted literally for the platform shell: single-quoted PowerShell
-literals on Windows); it never falls back to source. A registration's `name` must be its
+literals on Windows), or names why a registered command cannot be installed
+(its state, details and any unresolved source); suggestions come from the same
+installation-aware plan as `install`, so installed first-party providers and
+namespace reservations apply. It never falls back to source. A registration's `name` must be its
 project's primary command (the distribution name when it is a script, else the
 first declared script); any other name is reported `malformed`.
 
@@ -178,11 +221,29 @@ retires an installation only when its receipt's registration is authoritatively
 absent or disabled for the recorded owner repository (including a plugin no
 longer selected from that owner). Malformed, unavailable, conflicting or
 unknown sources, and installations other live registrations still depend on,
-are retained, as is a receipt whose recorded name is not its identity's. An
+are retained, as owner-scoped decisions: a receipt is retained while any
+selection of its plugin name or its owner repository is unresolved, and a
+receipt is retired as absent only when its owner (that plugin from that
+repository, or the repository itself) produced no malformed or unavailable row
+of any id, so a renamed but malformed registration keeps the old receipt; an
+unrelated unresolved source does not block it. Also retained is a receipt whose recorded name is not its identity's. An
 identity registered by more than one selection (for example, two marketplaces
-of one repository, one enabled and one disabled) is ambiguous: retire retains
-it, every readable registration's dependencies protect its providers, and
-`install` reports it as a conflict instead of installing it.
+of one repository) merges by one rule in `plan`, `install`, `which` and
+`retire`: all disabled is `disabled`; any malformed or unavailable selection
+makes it `malformed` (dependents are blocked naming that selection); any other
+mix, such as one enabled and one disabled, is a `conflict`. Selections not
+applicable to this host are set aside before that merge and contribute
+nothing. Every consumer reads only the resulting effective identity: one
+deterministic representative selection supplies installation's source,
+commands and dependencies, whatever the selection order. Retire retains a
+merged `malformed` or `conflict` identity, every applicable parsed
+registration's dependency entries (even from a partly invalid list) protect
+its providers whatever the identity's merged verdict, and `install` never installs it. Every
+registration applicable to this platform that parsed a name or commands claims
+them in namespace checks, whatever its state, so a command shared with a
+conflicted, malformed or disabled registration blocks every claimant.
+Platform-exclusive variants (for example a Windows-only and a Linux-only
+registration of one tool) may share a command.
 Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt
@@ -234,8 +295,10 @@ may have partly run, including an exit 0 without the completion contract, is
 never replayed. Each outcome is reported and
 none of them changes the update's exit code. The step reports `ok` only when
 the roster is complete, no row is blocked, failed or skipped, and retirement
-succeeded. `converge [--dry-run]` runs the same step on demand. Exit codes:
-0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+succeeded; an incomplete roster still converges every complete installable and
+reports `partial` with the unresolved sources. `converge [--dry-run]` runs the
+same step on demand. Exit codes: 0 success, 1 failure, 2 usage error, 3
+blocked, incomplete or partial.
 
 [Supplementary installables](../docs/patterns/supplementary-installables.md)
 documents the adopter registration contract end to end, the thin Python adapter

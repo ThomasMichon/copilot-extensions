@@ -48,7 +48,7 @@ def commit(root: Path) -> None:
 
 def tool(root: Path, base: str, name: str, *, deps: str = "") -> None:
     write(root / base / "scripts/service.yaml", TOOL.format(name=name, project=name, commands=name, dependencies=deps))
-    write(root / base / "app/pyproject.toml", f'[project]\nname = "{name}"\n[project.scripts]\n{name} = "x:main"\n')
+    write(root / base / "app/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\n')
 
 
 class Fixture:
@@ -329,7 +329,7 @@ def test_canonical_first_party_names_are_reserved_without_an_installation(fx: Fi
     write(fx.source / "plugins/gamma/scripts/service.yaml", TOOL.format(
         name="agent-vault", project="gamma", commands="agent-vault", dependencies="",
     ))
-    write(fx.source / "plugins/gamma/app/pyproject.toml", '[project]\nname = "gamma"\n[project.scripts]\nagent-vault = "x:main"\n')
+    write(fx.source / "plugins/gamma/app/pyproject.toml", '[project]\nname = "gamma"\nversion = "1.0"\n[project.scripts]\nagent-vault = "x:main"\n')
     commit(fx.source)
     assert not fx.ctx.apps_root.exists()
     plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
@@ -367,7 +367,7 @@ def test_project_keys_are_scoped_to_their_source_repository(fx: Fixture, tmp_pat
     write(other / "plugins/delta/scripts/service.yaml", TOOL.format(
         name="delta", project="alpha", commands="delta", dependencies="",
     ))
-    write(other / "plugins/delta/app/pyproject.toml", '[project]\nname = "delta"\n[project.scripts]\ndelta = "x:main"\n')
+    write(other / "plugins/delta/app/pyproject.toml", '[project]\nname = "alpha"\nversion = "1.0"\n[project.scripts]\ndelta = "x:main"\n')
     write(other / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nalpha = "plugins/delta/app"\n')
     commit(other)
     settings = json.loads((fx.harness / ".github/copilot/settings.json").read_text(encoding="utf-8"))

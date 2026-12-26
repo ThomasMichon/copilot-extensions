@@ -6,9 +6,13 @@ exports the dependency closure as an application footprint and constructs it
 through ``application_footprints`` under the explicit-request driver. Receipts
 are written only after activation.
 
-Exit codes: 0 success, 1 failure, 2 usage error, 3 blocked or incomplete plan.
+Exit codes: 0 success, 1 failure, 2 usage error, 3 blocked, incomplete or partial.
 (The read-only roster planner reports an incomplete plan as 2; this command
-keeps 2 for argparse usage errors, so a blocked plan is 3.)
+keeps 2 for argparse usage errors, so a blocked plan is 3.) An unavailable or
+malformed source blocks only the installables whose dependency closure touches
+it. A bare ``install`` defers every blocked installable (unresolved, conflict,
+missing dependency, ...), installs every other required installable and then
+reports ``partial`` (exit 3); rows not applicable to this platform are skipped.
 """
 from __future__ import annotations
 
@@ -27,7 +31,8 @@ import time
 from typing import Any, Protocol, cast
 import uuid
 
-from . import supplementary_roster as roster
+from . import supplementary_documents as documents, supplementary_identity as effective, supplementary_roster as roster
+from .supplementary_which import install_command as install_command, which as which
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -93,20 +98,24 @@ class Item:
     reasons: list[str] = field(default_factory=list)
     generation: str | None = None
     error: str = ""
+    unresolved: tuple[str, ...] = ()
 
     def report(self, *, stage: bool = False) -> dict[str, object]:
         steps: list[str] = {
             "reused": ["reuse"], "recover": ["recover-receipt"],
             "install": list(_INSTALL_STEPS[:3] if stage else _INSTALL_STEPS),
         }.get(self.action, [])
+        # The documented per-row contract of plan/install --json; lists are always present.
         record: dict[str, object] = {
-            "id": self.id, "state": self.state, "action": self.action, "source": self.source,
-            "name": self.name, "commands": list(self.commands), "steps": steps,
+            "id": self.id, "name": self.name, "state": self.state, "action": self.action,
+            "source": self.source, "project": self.project, "commands": list(self.commands),
+            "dependencies": list(self.dependencies), "steps": steps, "reasons": list(self.reasons),
+            "unresolved_sources": list(self.unresolved),
         }
-        if self.reasons:
-            record["reasons"] = list(self.reasons)
         if self.generation is not None:
             record["generation"] = self.generation
+        if self.error:
+            record["error"] = self.error
         return record
 
 
@@ -122,7 +131,7 @@ def _current(root: Path) -> str | None:
 
 def _declaration(slot: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads((slot / "application.json").read_bytes())
+        data = documents.load_json((slot / "application.json").read_bytes())
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -234,7 +243,7 @@ def load_receipts(ctx: Context) -> dict[str, dict[str, Any]]:
         raw = ctx.receipts_path.read_bytes()
     except FileNotFoundError:
         return {}
-    document = json.loads(raw)
+    document = documents.load_json(raw)
     if (
         not isinstance(document, dict) or document.get("schema") != RECEIPTS_SCHEMA
         or document.get("version") != 1 or not isinstance(document.get("receipts"), dict)
@@ -307,22 +316,13 @@ def _item(row: Mapping[str, object]) -> Item:
         commands=tuple(cast("list[str]", row.get("commands", []))),
         dependencies=tuple(cast("list[str]", row.get("dependencies", []))),
         error=str(row.get("error", "")),
+        unresolved=tuple(cast("list[str]", row.get("unresolved_sources", []))),
     )
 
 
 def _items(rows: Sequence[Mapping[str, object]]) -> dict[str, Item]:
-    """Items by id; an identity registered by several selection aliases never installs on one."""
-    grouped: dict[str, list[Item]] = {}
-    for row in rows:
-        item = _item(row)
-        grouped.setdefault(item.id, []).append(item)
-    items: dict[str, Item] = {}
-    for key, group in grouped.items():
-        item = items[key] = group[0]
-        if len(group) > 1:
-            states = ", ".join(sorted({other.state for other in group}))
-            item.state, item.error = "conflict", f"registered by {len(group)} selections ({states})"
-    return items
+    """Items by id, from the roster's effective identities only (one representative row each)."""
+    return {str(row["id"]): _item(row) for row in effective.unique(rows)}
 
 
 def _owned(ctx: Context, item: Item, receipts: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -364,7 +364,14 @@ class Plan:
         }
 
     def blocked(self, selected: Iterable[str]) -> bool:
-        return not self.complete or any(self.items[key].action == "blocked" for key in selected)
+        return any(self.items[key].action == "blocked" for key in selected)
+
+    def deferred(self, key: str) -> bool:
+        """Blocked for any reason: a bare install skips it, installs the rest and reports partial.
+
+        Not-applicable rows are never eligible, so they never make a bare install partial.
+        """
+        return self.items[key].action == "blocked"
 
 
 def build_plan(
@@ -419,19 +426,11 @@ def build_plan(
         selected = selected_declaration(ctx, item.name)
         commit = item.source["commit"]
         reason = qualify(ctx, item.name, item.commands, commit)
+        # Blocking is decided before either warm path: a legacy profile, another owner's receipt
+        # or a blocked dependency blocks an installed generation too, so reusing it can never
+        # pull a blocked provider back into a bare install's closure.
         if selector is not None:
-            # Refuse before either warm path: a legacy profile neither reuses nor recovers.
             item.reasons.append(selector)
-        if (
-            not item.reasons and receipt is not None and selected is not None and reason is None
-            and receipt.get("name") == item.name and receipt.get("generation") == selected[0]
-            and receipt.get("source", {}).get("commit") == commit
-            and receipt.get("source", {}).get("registration") == item.source.get("registration")
-        ):
-            item.action, item.generation = "reused", selected[0]
-            continue
-        if not complete:
-            item.reasons.append(f"roster is incomplete: {', '.join(unresolved)}")
         for other_id, other in receipts.items():
             if other_id == key:
                 continue
@@ -444,6 +443,14 @@ def build_plan(
         for dependency in item.dependencies:
             if dependency in items and items[dependency].action == "blocked":
                 item.reasons.append(f"dependency {dependency} is blocked")
+        if (
+            not item.reasons and receipt is not None and selected is not None and reason is None
+            and receipt.get("name") == item.name and receipt.get("generation") == selected[0]
+            and receipt.get("source", {}).get("commit") == commit
+            and receipt.get("source", {}).get("registration") == item.source.get("registration")
+        ):
+            item.action, item.generation = "reused", selected[0]
+            continue
         # A receipt left from this owner's previous generation is stale, not proof against recovery.
         if (
             (receipt is None or receipt.get("name") == item.name) and selected is not None and reason is None
@@ -465,6 +472,7 @@ def build_plan(
                     if dependency.startswith("first-party:") and dependency[12:] not in first_party
                 ]
                 item.reasons.extend(f"{dependency} is not installed" for dependency in missing)
+                item.reasons.extend(f"dependency closure touches unresolved source {key}" for key in item.unresolved)
     return Plan(complete, unresolved, items, selector, result)
 
 
@@ -549,7 +557,7 @@ def _checkouts(harness: Path, repositories: Sequence[Path], items: Iterable[Item
 
 
 def _validate_footprint(footprint: Path, build: Sequence[Item], items: Mapping[str, Item]) -> dict[str, dict[str, Any]]:
-    record = json.loads((footprint / "footprint.json").read_bytes())
+    record = cast("dict[str, Any]", documents.load_json((footprint / "footprint.json").read_bytes()))
     rows = {str(row["name"]): row for row in record["apps"]}
     if sorted(rows) != sorted(item.name for item in build):
         raise ValueError("exported footprint applications differ from the registrations")
@@ -635,15 +643,19 @@ def install(
             report = plan.report(stage=stage)
             report["error"] = f"not a required installable: {', '.join(unknown)}"
             return EXIT_BLOCKED, report
-        selected = list(ids) or eligible
+        # A bare install defers every blocked installable (an unresolved source, a conflict, a
+        # missing dependency, ...) and installs the rest; an explicit request for one still refuses.
+        deferred = [] if ids else [key for key in eligible if plan.deferred(key)]
+        selected = list(ids) or [key for key in eligible if key not in deferred]
         closure = _reach(selected, plan.items)
-        report = plan.report(stage=stage, selected=closure)
+        report = plan.report(stage=stage, selected=[*closure, *deferred])
         report["dry_run"] = dry_run
+        partial = not ids and (bool(deferred) or not plan.complete)
         # Before ordering: a blocked closure may hold a dependency cycle.
         if plan.blocked(closure):
             return EXIT_BLOCKED, report
         if dry_run:
-            return EXIT_OK, report
+            return _settle(EXIT_OK, report, partial)
         ordered = _topological(closure, plan.items)
         from . import supplementary_ownership as ownership
 
@@ -674,12 +686,20 @@ def install(
             if held is not None:
                 ownership.release(ctx, held)
         if code is not None:
-            return code, report
+            return _settle(code, report, partial)
         if clock() + _RETRY_DELAY >= deadline:
             report["result"] = "failed"
             report["error"] = "construction stayed busy until the deadline; no request was admitted"
             return EXIT_FAILED, report
         sleep(_RETRY_DELAY)
+
+
+def _settle(code: int, report: dict[str, object], partial: bool) -> tuple[int, dict[str, object]]:
+    """A successful bare install that left unresolved installables behind is partial (exit 3)."""
+    if code == EXIT_OK and partial:
+        report["result"] = "partial"
+        return EXIT_BLOCKED, report
+    return code, report
 
 
 def _recovered(ctx: Context, items: Sequence[Item]) -> dict[str, dict[str, Any]]:
@@ -835,56 +855,6 @@ def status(ctx: Context, *, qualify: Qualify = qualify_installed) -> dict[str, o
     return {"receipts_path": str(ctx.receipts_path), "installables": rows}
 
 
-def install_command(
-    key: str, harness: Path | None, repositories: Sequence[Path] = (), *, windows: bool | None = None,
-) -> str:
-    """The complete explicit install action for ``key``: install requires its source context.
-
-    Windows renders PowerShell literal strings (no ``$`` or backtick expansion); elsewhere POSIX sh.
-    """
-    import re
-    import shlex
-
-    powershell = os.name == "nt" if windows is None else windows
-
-    def quoted(path: Path | str) -> str:
-        text = str(path)
-        if powershell:
-            # Barewords stay readable; a leading ``-`` or ``@`` would be a parameter or a splat.
-            safe = re.fullmatch(r"[A-Za-z0-9_.:/\\@-]+", text) and text[0] not in "-@"
-            return text if safe else "'" + text.replace("'", "''") + "'"
-        return shlex.quote(text)
-
-    return " ".join([
-        "worktree-manager", "supplementary", "install", quoted(key),
-        "--harness", quoted(harness) if harness is not None else "<harness-checkout>",
-        *(part for path in repositories for part in ("--repository", quoted(path))),
-    ])
-
-
-def which(
-    ctx: Context, command: str, harness: Path | None = None, repositories: Sequence[Path] = (),
-) -> tuple[int, str]:
-    """The installed launcher for ``command``; never installs and never falls back to source."""
-    for key, receipt in sorted(load_receipts(ctx).items()):
-        if command in receipt.get("commands", []):
-            path = launcher_for(ctx, command)
-            if path is not None:
-                return EXIT_OK, str(path)
-            return EXIT_FAILED, (
-                f"{command} is owned by {key} but its launcher is not installed; run "
-                f"`{install_command(key, harness, repositories)}`"
-            )
-    if harness is not None:
-        result = roster.plan(harness, repositories, platform=ctx.platform)
-        for row in cast("list[dict[str, object]]", result["installables"]):
-            if command in cast("list[str]", row.get("commands", [])):
-                return EXIT_FAILED, (
-                    f"{command} is not installed; run `{install_command(str(row['id']), harness, repositories)}`"
-                )
-    return EXIT_FAILED, f"{command} is not provided by any installed supplementary installable"
-
-
 # --- CLI ---------------------------------------------------------------------------------------
 
 
@@ -965,7 +935,7 @@ def main(argv: list[str] | None = None, *, context: Context | None = None) -> in
         if args.command == "plan":
             plan = build_plan(ctx, args.harness, args.repository)
             report = plan.report()
-            code = EXIT_BLOCKED if plan.blocked(plan.items) else EXIT_OK
+            code = EXIT_BLOCKED if plan.blocked(plan.items) or not plan.complete else EXIT_OK
         else:
             if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
                 parser.error("--timeout must be finite seconds in (0, 7200]")

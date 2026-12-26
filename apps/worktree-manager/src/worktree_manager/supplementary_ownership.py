@@ -22,7 +22,7 @@ import time
 from typing import Any, cast
 import uuid
 
-from . import supplementary_install as si
+from . import supplementary_documents as documents, supplementary_install as si
 
 SCHEMA = "copilot-extensions/supplementary-ownership"
 Holders = Callable[[Mapping[str, Mapping[str, Any]]], "list[str]"]
@@ -36,7 +36,7 @@ def _path(ctx: si.Context) -> Path:
 def _load(ctx: si.Context, now: float) -> Document:
     """Live records only; a missing document is empty and never created by reading."""
     try:
-        document = json.loads(_path(ctx).read_bytes())
+        document = documents.load_json(_path(ctx).read_bytes())
     except FileNotFoundError:
         document = {"schema": SCHEMA}
     if not isinstance(document, dict) or document.get("schema") != SCHEMA:
