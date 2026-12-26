@@ -204,6 +204,9 @@ For a native APR open, supply `--creation-ledger <absolute-path>
 --creation-key <key>` to read the matching completed create receipt without
 changing its ledger. This is preferred original-head evidence and must match
 the exact provider PR and claimant; it does not establish plaintext policy.
+A PR opened directly by `agent-pull-requests` without frozen Worktrees
+attribution policy is not recoverable, even if its ledger and opened event
+are valid.
 A matching ledger receipt also does not establish marker absence. Supply
 an acknowledged Worktrees creation record that proves absence or the
 original provider opened event. Native revision zero does not prove
@@ -211,13 +214,15 @@ absence: migrated PRs can have prior edits even at revision zero.
 Current tips and reflogs are not opening evidence.
 
 Dry run verifies the exact proposed description with the selected checker and
-returns a JSON preview with `expected_revision` and `confirmation`, which
-binds the target, original body revision, evidence, checker and the complete
-proposed description. Pass `at` from the receipt as `--preview-at` to retain
-the exact previewed audit line.
+returns a JSON receipt with `expected_revision` and `confirmation`, not the
+plaintext append. Confirmation binds the target, original body revision,
+evidence, checker, checker-visible event and proposed description. Pass `at`
+from the receipt as `--preview-at` to retain the checked audit line.
 Confirm repeats these checks and uses Gitea's native `content_version`
 precondition to append the marker and audit line without rewriting any
-existing text or other PR field. The line
+existing text or other PR field. Before applying, recovery rereads and
+compares the checker-visible event; the native precondition fences only the
+description revision, not later label or other metadata changes. The line
 records the authenticated author, UTC time and evidence fingerprint in the
 description's native history; the `agent-pull-requests.attribution-recovery.v1`
 receipt also identifies the validated opening head and checker digest.
@@ -229,23 +234,19 @@ job token has effective code-write permission. `--require-scheduling-proof`
 refuses before any write when native policy is not available to the author;
 an explicitly read-only workflow is refused even without this option.
 After a confirmed write, the command reports `applied: true` and a separate
-`required_status: pending` receipt while it observes the native provider.
+`required_status: pending` receipt before attempting cache invalidation
+or observing the native provider. Cache invalidation is best effort; if it
+is interrupted, the final result still reports the edit and unverified CI.
 Candidate diagnostics require the exact context and commit, a matching
 Gitea Actions run for this PR, the edit's correlation value, and the
-digest of the provider's original body. The
-workflow uses the native `changes.body.from` field, not the fact that the
-current body contains a marker. That prevents a later title-only edit from
-proving this edit. The status target must be the canonical native run URL:
+digest of the provider's original body. The original body must come from
+the native `changes.body.from` field, not from the current body containing
+a marker. Gitea's stock Actions edit notifications on the qualified
+releases do not supply that field, so they cannot produce a matching
+diagnostic this way. Where the field is available, the status target must
+be the canonical native run URL:
 `${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}`
 (Gitea includes the trailing slash in `server_url`).
-The supported optional publisher fragment goes immediately after
-`local state="$1" desc="$2"`:
-
-```bash
-  local edit
-  edit="$(python3 -I -c 'import hashlib, json, os, re; event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); body = event["pull_request"]["body"]; previous = (event.get("changes") or {}).get("body", {}).get("from"); ids = re.findall(r"(?m)^<!-- agent-pull-requests:attribution-recovery edit=([0-9a-f]{64}) -->$", body); print(ids[0] + ":" + hashlib.sha256(previous.encode()).hexdigest() if event.get("action") == "edited" and isinstance(previous, str) and previous != body and len(ids) == 1 else "")')"
-  if [ -n "$edit" ]; then desc="attribution-recovery:$edit"; fi
-```
 
 A pre-existing green status, an unrelated run, or a status without the
 correlation never confirms recovery. Neither does a matching custom status:

@@ -134,6 +134,7 @@ class Forge:
     modified_checker_on_head: bool = False
     object_type: str = "file"
     edit_title_during_preflight: bool = False
+    remove_label_during_preflight: bool = False
     change_head_on_final_marker: bool = False
     change_visibility_on_final_marker: bool = False
     release_claim_on_final_marker: bool = False
@@ -339,6 +340,8 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             raise RecoveryRefusal("The required CI attribution checker rejected the proposed description")
         if instance.edit_title_during_preflight:
             instance.pull["title"] = "Concurrent title"
+        if instance.remove_label_during_preflight:
+            instance.pull["labels"] = []
         return hashlib.sha256(code).hexdigest()
 
     monkeypatch.setattr(recovery, "run_observation_command", run)
@@ -367,7 +370,7 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert receipt["required_status"]["state"] == "unverified"
     assert "does not authenticate their publishing-job link" in receipt["required_status"]["reason"]
     assert receipt["at"] == preview["at"] and receipt["confirmation"] == preview["confirmation"]
-    assert receipt["cache_invalidated"] is True
+    assert receipt["cache_invalidation"] == "best_effort"
     assert forge.invalidations == [("pr_cache_invalidate", {
         "repo": _REPO, "number": 7, "protocol": "gitea", "api_base": _FORGE,
     })]
@@ -378,6 +381,89 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert forge.pull["title"] == "Original title" and forge.pull["head"]["sha"] == _HEAD
     assert cli.main(confirmed) == 2
     assert len(forge.writes) == 1
+
+
+def test_confirmed_receipt_precedes_interruptible_cache_work(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = [*_ARGS, "--opening-event", str(forge.event_path)]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        receipt = json.loads(capsys.readouterr().err)
+        assert receipt["applied"] is True and receipt["content_version"] == 3
+        assert receipt["cache_invalidation"] == "not_attempted"
+        assert receipt["required_status"]["state"] == "pending"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(recovery, "invalidate_pr_state_cache", interrupt)
+    confirm = [*args, "--confirm", "--expected-revision", "2",
+               "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
+    assert cli.main(confirm) == 3
+    result = json.loads(capsys.readouterr().out)
+    assert result["applied"] is True and result["cache_invalidation"] == "interrupted"
+    assert result["required_status"]["state"] == "unverified"
+    assert forge.observed_reads == 0 and len(forge.writes) == 1
+    assert cli.main(confirm) == 2 and len(forge.writes) == 1
+
+
+@pytest.mark.parametrize("mode", ["--dry-run", "--confirm"])
+def test_composed_description_mention_refuses_before_checker(
+    forge: Forge, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str,
+) -> None:
+    forge.pull["body"] += "@copilot"
+    monkeypatch.setattr(recovery, "check_isolated", lambda *a, **k: pytest.fail("checker ran"))
+    args = [*_ARGS, "--opening-event", str(forge.event_path), mode]
+    if mode == "--confirm":
+        args += ["--expected-revision", "2", "--confirmation", "fixture", "--preview-at", "2026-03-01T10:00:00+00:00"]
+    assert cli.main(args) == 2
+    assert "containing '@copilot'" in capsys.readouterr().err
+    assert forge.writes == []
+
+
+@pytest.mark.parametrize("change", ["before_confirm", "during_checker"])
+def test_checker_visible_label_drift_refuses_without_revision_change(
+    forge: Forge, capsys: pytest.CaptureFixture[str], change: str,
+) -> None:
+    forge.pull["labels"] = [{"id": 1, "name": "required-label"}]
+    if change == "during_checker":
+        forge.checker_bytes += "assert any(label['name'] == 'required-label' for label in pr['labels'])\n"
+    args = [*_ARGS, "--opening-event", str(forge.event_path)]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    if change == "during_checker":
+        forge.remove_label_during_preflight = True
+    else:
+        forge.pull["labels"] = []
+    confirm = [*args, "--confirm", "--expected-revision", "2",
+               "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
+    assert cli.main(confirm) == 2
+    reason = "Checker-visible event changed" if change == "during_checker" else "differs from preview"
+    assert reason in capsys.readouterr().err
+    assert forge.pull["content_version"] == 2 and not forge.writes
+
+
+@pytest.mark.parametrize("target_field,run_url", [(True, False), (False, True), (True, True)])
+def test_status_target_format_and_run_url_argument_must_match(
+    forge: Forge, capsys: pytest.CaptureFixture[str], target_field: bool, run_url: bool,
+) -> None:
+    workflow = _WORKFLOW_CONTENT.replace(
+        "    steps:", "      RUN_URL: ${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}\n"
+        "    steps:",
+    )
+    if target_field:
+        workflow = workflow.replace('"description":"%s"}', '"description":"%s","target_url":"%s"}')
+    if run_url:
+        workflow = workflow.replace('"$state" "$description")', '"$state" "$description" "$RUN_URL")')
+    forge.workflow_bytes = workflow
+    status = cli.main([*_ARGS, "--opening-event", str(forge.event_path)])
+    if target_field and run_url:
+        assert status == 0
+    else:
+        assert status == 2
+        assert "unique isolated Python failure gate" in capsys.readouterr().err
+    assert forge.writes == []
 
 
 @pytest.mark.parametrize("status", [

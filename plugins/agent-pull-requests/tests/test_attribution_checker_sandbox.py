@@ -35,7 +35,10 @@ def fake_pinned_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "behavior", ["pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner", "interrupted", "interrupt_rm"],
+    "behavior", [
+        "pass", "volumes", "timeout", "lost_create", "failed_start", "wrong_owner", "interrupted", "interrupt_rm",
+        "auto_removed", "rm_missing_short_id",
+    ],
 )
 def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, behavior: str,
@@ -60,6 +63,9 @@ def test_checker_never_mounts_host_state_or_uses_network(
         if argv[3] == "rm":
             if behavior == "interrupt_rm":
                 raise KeyboardInterrupt
+            if behavior in ("auto_removed", "rm_missing_short_id"):
+                missing = _CONTAINER if behavior == "auto_removed" else _CONTAINER[:-1]
+                return subprocess.CompletedProcess(argv, 1, "", f"Error response from daemon: No such container: {missing}")
             return subprocess.CompletedProcess(argv, 0, "", "")
         stream = kwargs["stdin_stream"]
         packet.update(json.loads(stream.readline()))
@@ -77,7 +83,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     monkeypatch.setattr(sandbox, "docker_command", lambda root: "/fixture/docker")
     monkeypatch.setattr(sandbox, "run_caller_owned", run)
     monkeypatch.setenv("FIXTURE_SECRET", "synthetic")
-    if behavior == "pass":
+    if behavior in ("pass", "auto_removed"):
         assert sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
                                       head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
                                       state_root=tmp_path)
@@ -91,12 +97,15 @@ def test_checker_never_mounts_host_state_or_uses_network(
             "volumes": "declared volumes", "timeout": "did not finish",
             "lost_create": "creation was not confirmed", "failed_start": "rejected",
             "wrong_owner": "identity or ownership could not be verified", "interrupt_rm": "cleanup is unconfirmed",
+            "rm_missing_short_id": "container removal could not be verified",
         }[behavior]
         with pytest.raises(RecoveryRefusal, match=detail):
             sandbox.check_isolated(_IMAGE, b"pass", {"action": "edited"}, source_root=tmp_path,
                                    head=_HEAD, base=_BASE, host="forge.test", checker_path=Path("checks/checker.py"),
                                    state_root=tmp_path)
-    assert (tmp_path / "attribution-checker-inflight").exists() is (behavior in ("wrong_owner", "interrupt_rm"))
+    assert (tmp_path / "attribution-checker-inflight").exists() is (
+        behavior in ("wrong_owner", "interrupt_rm", "rm_missing_short_id")
+    )
     if behavior == "volumes":
         assert len(calls) == 1
         return
@@ -115,7 +124,7 @@ def test_checker_never_mounts_host_state_or_uses_network(
     assert start[3:] == ["start", "--attach", "--interactive", _CONTAINER]
     assert "FIXTURE_SECRET" not in options["env"]
     assert packet["head"] == _HEAD and packet["checker"] == "checks/checker.py"
-    if behavior in ("timeout", "failed_start", "interrupted", "interrupt_rm"):
+    if behavior in ("timeout", "failed_start", "interrupted", "interrupt_rm", "auto_removed", "rm_missing_short_id"):
         assert calls[3][0][3:5] == ["container", "inspect"]
         assert calls[3][0][-1] == _CONTAINER
         assert calls[4][0][3:] == ["rm", "--force", _CONTAINER]

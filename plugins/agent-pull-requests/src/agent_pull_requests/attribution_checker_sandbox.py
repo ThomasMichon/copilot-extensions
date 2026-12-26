@@ -29,12 +29,15 @@ from pathlib import Path
 signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
 signal.alarm(65)
 packet = json.loads(sys.stdin.buffer.readline())
-workspace = Path('/tmp/workspace')
-workspace.mkdir()
+root = Path.cwd()
+runner_workspace = root / 'runner-workspace'
+runner_workspace.mkdir()
+checkout = root / 'checkout'
+checkout.mkdir()
 def git(*args, **kwargs):
-    return subprocess.run(['git', *args], cwd=workspace, check=True, timeout=35, **kwargs)
+    return subprocess.run(['git', *args], cwd=checkout, check=True, timeout=35, **kwargs)
 git('init', '--quiet')
-with subprocess.Popen(['git', 'index-pack', '--stdin'], cwd=workspace, stdin=subprocess.PIPE) as unpack:
+with subprocess.Popen(['git', 'index-pack', '--stdin'], cwd=checkout, stdin=subprocess.PIPE) as unpack:
     try:
         shutil.copyfileobj(sys.stdin.buffer, unpack.stdin, length=1024 * 1024)
         unpack.stdin.close()
@@ -45,19 +48,19 @@ with subprocess.Popen(['git', 'index-pack', '--stdin'], cwd=workspace, stdin=sub
             unpack.kill()
 git('checkout', '--quiet', '--detach', packet['head'])
 git('cat-file', '-e', packet['base'] + '^{commit}')
-checker = workspace / packet['checker']
+checker = checkout / packet['checker']
 assert not checker.is_symlink() and hashlib.sha256(checker.read_bytes()).hexdigest() == packet['digest']
-event_path = Path('/tmp/event.json')
-event_path.write_text(json.dumps(packet['event']), encoding='utf-8')
+event_path = root / 'event.json'
+event_path.write_text(json.dumps(packet['event'], sort_keys=True), encoding='utf-8')
 os.environ.update(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='pull_request', CI='true',
-                  GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(workspace),
+                  GITHUB_EVENT_PATH=str(event_path), GITHUB_WORKSPACE=str(runner_workspace),
                   GITHUB_SHA=packet['head'], GITHUB_REPOSITORY=packet['repo'],
                   GITEA_ACTIONS='true', GITEA_EVENT_NAME='pull_request',
-                  GITEA_EVENT_PATH=str(event_path), GITEA_WORKSPACE=str(workspace),
+                  GITEA_EVENT_PATH=str(event_path), GITEA_WORKSPACE=str(runner_workspace),
                   HEAD_SHA=packet['head'], BASE_SHA=packet['base'], REPO=packet['repo'],
                   GIT_HOST=packet['host'])
 try:
-    result = subprocess.run([sys.executable, '-I', packet['checker']], cwd=workspace, timeout=20)
+    result = subprocess.run([sys.executable, '-I', packet['checker']], cwd=checkout, timeout=20)
 except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(result.returncode)
@@ -79,6 +82,13 @@ def _docker_env(scratch: Path) -> dict[str, str]:
     return env
 
 
+def _not_found(result: subprocess.CompletedProcess[Any], container: str) -> bool:
+    return bool(result.returncode) and str(result.stderr).strip() in {
+        f"Error: No such container: {container}", f"Error: No such object: {container}",
+        f"Error response from daemon: No such container: {container}",
+    }
+
+
 def _remove_owned(
     call: Callable[..., subprocess.CompletedProcess[Any]], *, owner: str, name: str, container: str,
     creation_unconfirmed: bool = False,
@@ -87,10 +97,7 @@ def _remove_owned(
         "container", "inspect", "--format", '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}',
         container or name,
     )
-    if found.returncode and str(found.stderr).strip() in {
-        f"Error: No such container: {container or name}", f"Error: No such object: {container or name}",
-        f"Error response from daemon: No such container: {container or name}",
-    }:
+    if _not_found(found, container or name):
         if creation_unconfirmed:
             raise CheckerCleanupPending(
                 "Checker creation remains unconfirmed after immediate not-found; ownership receipt retained",
@@ -100,7 +107,7 @@ def _remove_owned(
     if found.returncode or match is None or match[2] != owner or (container and match[1] != container):
         raise CheckerCleanupPending("Checker container identity or ownership could not be verified")
     removed = call("rm", "--force", match[1])
-    if removed.returncode:
+    if removed.returncode and not _not_found(removed, match[1]):
         raise CheckerCleanupPending("Checker container removal could not be verified")
 
 

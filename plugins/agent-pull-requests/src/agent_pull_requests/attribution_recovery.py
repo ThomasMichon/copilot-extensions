@@ -26,7 +26,7 @@ from .create_attribution import source_comments
 from .github_contract import validate_repo_slug
 from .native_command import run_observation_command
 from .pr_state_cache_ops import invalidate_pr_state_cache
-from .protocol_base import ProtocolError, ResolvedToken
+from .protocol_base import ProtocolError, ResolvedToken, reject_disallowed_mention
 from .protocol_gitea import GiteaProtocolDriver
 from .repo_config import ResolvedRepoConfig, _find_git_root
 from .scoped_config_git import bind_config_git
@@ -161,6 +161,30 @@ def _actions_repo(value: object) -> dict[str, Any]:
     }
 
 
+def _actions_event(
+    pull: dict[str, Any], repository: dict[str, Any], actor: dict[str, Any],
+    *, body: str, revision: int, at: str,
+) -> dict[str, Any]:
+    # The Actions notifier omits webhook-only changes.body.from.
+    return {
+        "action": "edited", "number": pull["number"], "requested_reviewer": None,
+        "pull_request": {
+            **pull, "user": _actions_actor(pull.get("user")), "body": body,
+            "content_version": revision + 1, "updated_at": at,
+            **{
+                key: {**ref, "repo": _actions_repo(ref.get("repo"))}
+                for key in ("head", "base") if (ref := mapping(pull.get(key)))
+            },
+        },
+        "repository": _actions_repo(repository),
+        "sender": _actions_actor(actor),
+    }
+
+
+def _event_digest(event: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _require_enabled_workflow(
     driver: GiteaProtocolDriver, path: str, config: ResolvedRepoConfig, token: ResolvedToken,
     repository: dict[str, Any], workflow: Path,
@@ -257,6 +281,10 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     composed = f"{body}\n\n{marker}\n\n{audit}\n" if body else f"{marker}\n\n{audit}\n"
     if source_comments(composed) != [marker]:
         raise RecoveryRefusal("Description cannot expose a standalone recovery marker")
+    try:
+        reject_disallowed_mention(composed, what="PR description")
+    except ProtocolError as exc:
+        raise RecoveryRefusal(str(exc)) from None
     base_ref = mapping(live.get("base")).get("ref")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
     _require_enabled_workflow(driver, path, config, token, repository, args.checker_workflow)
@@ -266,26 +294,17 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     )
     endpoint = urlsplit(config.api_base)
     state_root = args.state_root_resolver() if args.state_root_resolver is not None else resolve_state_root()
-    # Gitea Actions' IssueChangeContent notifier omits webhook-only changes.body.from.
-    checker = check_isolated(args.checker_image, checker_bytes, {
-        "action": "edited", "number": number, "requested_reviewer": None,
-        "pull_request": {
-            **live, "user": _actions_actor(live.get("user")), "body": composed,
-            "content_version": revision + 1, "updated_at": at,
-            **{
-                key: {**ref, "repo": _actions_repo(ref.get("repo"))}
-                for key in ("head", "base") if (ref := mapping(live.get(key)))
-            },
-        },
-        "repository": _actions_repo(repository),
-        "sender": _actions_actor(actor),
-    }, source_root=root, head=head, base=base, host=endpoint.netloc + endpoint.path.rstrip("/"),
-       checker_path=args.checker, state_root=state_root)
+    event = _actions_event(live, repository, actor, body=composed, revision=revision, at=at)
+    event_digest = _event_digest(event)
+    checker = check_isolated(
+        args.checker_image, checker_bytes, event, source_root=root, head=head, base=base,
+        host=endpoint.netloc + endpoint.path.rstrip("/"), checker_path=args.checker, state_root=state_root,
+    )
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
         revision, hashlib.sha256(composed.encode()).hexdigest(), title, head, base, evidence,
         args.required_check, args.checker_workflow.as_posix(), workflow_digest, args.checker.as_posix(), checker,
-        args.checker_image,
+        args.checker_image, event_digest,
     ], separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
     receipt: dict[str, object] = {
         "schema": _RECEIPT_SCHEMA, "repo": repo, "number": number, "actor": login, "at": at,
@@ -296,15 +315,22 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     if not args.confirm:
         return receipt
     if args.confirmation != confirmation:
-        raise RecoveryRefusal("Recovery evidence or verified checker differs from preview; run a fresh dry run")
+        raise RecoveryRefusal("Recovery verification differs from preview; run a fresh dry run")
 
+    if _marker(args, root, config.project, repo, number, opening_head, git=git) != marker:
+        raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
+    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
     fresh_repo = _read(driver, path, config, token)
     if fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id:
         raise RecoveryRefusal("PR repository changed during verification; no recovery applied")
     _required_branch(driver, path, config, token, base_ref=base_ref, base=base, context=args.required_check)
     _require_enabled_workflow(driver, path, config, token, fresh_repo, args.checker_workflow)
-    if _marker(args, root, config.project, repo, number, opening_head, git=git) != marker:
-        raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
+    fresh_actor = _read(driver, "/user", config, token)
+    if (
+        fresh_actor.get("id") != actor["id"] or fresh_actor.get("login") != login
+        or fresh_actor.get("is_admin") is not False
+    ):
+        raise RecoveryRefusal("Authenticated author changed during verification; no recovery applied")
     fresh = _read(driver, pull_path, config, token)
     if (
         fresh.get("id") != live["id"] or fresh.get("created_at") != live["created_at"]
@@ -313,7 +339,10 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         or mapping(fresh.get("base")).get("ref") != base_ref
     ):
         raise RecoveryRefusal("PR changed during verification; no recovery applied")
-    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
+    if _event_digest(_actions_event(
+        fresh, fresh_repo, fresh_actor, body=composed, revision=revision, at=at,
+    )) != event_digest:
+        raise RecoveryRefusal("Checker-visible event changed during verification; no recovery applied")
     if (
         (root_after, path_after) != (root, record_path)
         or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,
@@ -329,18 +358,23 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         if isinstance(exc, ProtocolError) and exc.http_status == 409:
             raise RecoveryRefusal("PR description revision changed; no recovery applied") from None
         raise RecoveryRefusal("Recovery write not confirmed; inspect the PR before retrying") from None
-    cache_invalidated = True
+    applied = {**receipt, "applied": True, "content_version": result["content_version"]}
+    pending = {"state": "pending", "head": head, "context": args.required_check, "edit": edit}
+    print(json.dumps({**applied, "required_status": pending, "cache_invalidation": "not_attempted"},
+                     sort_keys=True), file=sys.stderr, flush=True)
     try:
         invalidate_pr_state_cache(
             repo, number, config=config, watch_request=args.watch_request,
             state_root=state_root,
         )
+        cache_invalidation = "best_effort"
+    except KeyboardInterrupt:
+        return {
+            **applied, "cache_invalidation": "interrupted",
+            "required_status": {**pending, "state": "unverified", "reason": "cache work interrupted after confirmed edit"},
+        }
     except (OSError, RuntimeError, ValueError):
-        cache_invalidated = False
-    applied = {**receipt, "applied": True, "content_version": result["content_version"],
-               "cache_invalidated": cache_invalidated}
-    pending = {"state": "pending", "head": head, "context": args.required_check, "edit": edit}
-    print(json.dumps({**applied, "required_status": pending}, sort_keys=True), file=sys.stderr, flush=True)
+        cache_invalidation = "failed"
     branch = mapping(live.get("head"))["ref"]
     try:
         required = observe_edit_status(
@@ -354,7 +388,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         )
     except KeyboardInterrupt:
         required = {**pending, "state": "unverified", "reason": "observation interrupted after confirmed edit"}
-    return {**applied, "required_status": required}
+    return {**applied, "required_status": required, "cache_invalidation": cache_invalidation}
 
 
 def _cmd(args: argparse.Namespace) -> int:

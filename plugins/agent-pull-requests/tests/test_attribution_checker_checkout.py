@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -46,7 +48,14 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     git(root, "commit", "-qm", "base", "--allow-empty")
     base = git(root, "rev-parse", "HEAD").decode().strip()
     checker = Path("checker.py")
-    code = b"assert True\n"
+    code = b"""\
+import os
+from pathlib import Path
+workspace = Path(os.environ["GITHUB_WORKSPACE"])
+assert workspace == Path(os.environ["GITEA_WORKSPACE"])
+assert workspace.is_dir() and not (workspace / "policy.txt").exists()
+assert Path("policy.txt").read_bytes() == b"head"
+"""
     (root / checker).write_bytes(code)
     (root / "policy.txt").write_bytes(b"head")
     git(root, "add", "checker.py", "policy.txt")
@@ -74,6 +83,17 @@ def test_pack_contains_base_history_and_enforces_streaming_cap(
     git(restored, "checkout", "--quiet", "--detach", head)
     assert (restored / "policy.txt").read_bytes() == b"head"
     assert git(restored, "show", f"{base}:policy.txt") == b"base"
+    if os.name != "nt":
+        from agent_pull_requests.attribution_checker_sandbox import _BOOTSTRAP
+
+        packet = {
+            "head": head, "base": base, "checker": checker.as_posix(), "event": {},
+            "repo": "example/app", "host": "forge.test", "digest": hashlib.sha256(code).hexdigest(),
+        }
+        subprocess.run(
+            [sys.executable, "-I", "-c", _BOOTSTRAP], cwd=restored, check=True, timeout=35,
+            input=json.dumps(packet).encode() + b"\n" + output.read_bytes(),
+        )
 
 
 def test_native_git_cleanup_refuses_without_dropping_scratch_custody(

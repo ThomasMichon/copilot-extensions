@@ -158,8 +158,8 @@ def _checker_for_status(run: str, context: str) -> str | None:
         r'''[ \t]+curl -fsS -X POST[ \t]*\\\n[ \t]+''' + re.escape(_STATUS_ENDPOINT)
         + r'''[ \t]*\\\n(?:[ \t]+-H "[A-Za-z0-9 ${}:_/-]+"[ \t]*\\\n)*'''
         r'''[ \t]+-d "\$\(printf '\{"state":"%s","context":"''' + re.escape(context)
-        + r'''","description":"%s"(?:,"target_url":"%s")?}'(?:[ \t]+|[ \t]*\\\n[ \t]*)'''
-        r'''"\$state" "\$(?P=desc)"(?: "\$RUN_URL")?\)"(?:[ \t]*\\\n[ \t]+>/dev/null)?\n''',
+        + r'''","description":"%s"(?P<target>,"target_url":"%s")?}'(?:[ \t]+|[ \t]*\\\n[ \t]*)'''
+        r'''"\$state" "\$(?P=desc)"(?(target) "\$RUN_URL")\)"(?:[ \t]*\\\n[ \t]+>/dev/null)?\n''',
         status_body,
     ):
         return None
