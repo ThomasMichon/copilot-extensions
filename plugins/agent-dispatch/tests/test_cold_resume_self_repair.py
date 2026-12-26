@@ -741,6 +741,50 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
     assert [argv for argv, _t in resume_calls] == [["agent-bridge", "--json", "status", "sess-1"]]
 
+    # Duplicate receipt while recipient is stopping (projected as idle + busy_reasons=["stopping"]) fails closed.
+    resume_calls.clear()
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"session_id": "sess-1", "status": "idle", "busy_reasons": ["stopping"]}),
+            "",
+        ),
+    )
+    with pytest.raises(bridge.BridgeUnavailable):
+        bridge.resume_worker("sess-1", "continue", idempotency_key="k-1")
+
+    # Duplicate receipt on a disconnected legacy IDLE session wakes it via strict resume.
+    resume_calls.clear()
+
+    def fake_capture_disconnected_idle(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kw.get("timeout")))
+        if "status" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "session_id": "sess-1",
+                        "status": "idle",
+                        "inspection": {"layers": {"copilot_child": {"state": "exited"}}},
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        fake_capture_disconnected_idle,
+    )
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert [argv for argv, _t in resume_calls] == [
+        ["agent-bridge", "--json", "status", "sess-1"],
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
+    ]
+
     # Terminal non-delivery states (removed, target_changed) and incompatible bridges fail closed.
     for bad in (
         subprocess.CompletedProcess(["agent-bridge"], 2, "", "unrecognized arguments: --bridge"),
@@ -821,14 +865,7 @@ def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
     assert mid_task.resume_requested is True
     assert mid_res is not None and mid_res.startup_complete is False
 
-    with queue._connect() as conn:
-        conn.execute(
-            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
-            (100.0, res.key),
-        )
-        conn.commit()
-
-    # Recreated supervisor retries with the exact same deterministic key and finalizes.
+    # Recreated supervisor retries after reserving_timeout with the exact same key and finalizes.
     step[0] = "deliver_ok"
     restarted = Supervisor(
         client,
@@ -839,7 +876,7 @@ def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert restarted.release_resumed_cold_tasks(now=800.0) == 1
+    assert restarted.release_resumed_cold_tasks(now=mid_res.updated_at + 700.0) == 1
     assert len(set(seen_keys)) == 1
     assert seen_keys[0].startswith("cold-resume:")
     done_task = queue.get(task.id)
@@ -949,12 +986,9 @@ def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_roll
     assert sup2.release_resumed_cold_tasks(now=500.0) == 0
     assert len(accepted_prompts) == 1
 
-    with queue._connect() as conn:
-        conn.execute(
-            "UPDATE spawn_reservations SET updated_at = ? WHERE key = ?",
-            (500.0, res.key),
-        )
-        conn.commit()
+    mid_res2 = queue.get_reservation(res.key)
+    assert mid_res2 is not None and mid_res2.startup_complete is False
+    later = mid_res2.updated_at + 700.0
 
     # 3. Two overlapping supervisors repair the same LIVE reservation; server deduplicates to 1 prompt.
     sup3 = Supervisor(
@@ -975,8 +1009,8 @@ def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_roll
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert sup3.release_resumed_cold_tasks(now=1200.0) == 1
-    assert sup4.release_resumed_cold_tasks(now=1200.0) == 0
+    assert sup3.release_resumed_cold_tasks(now=later) == 1
+    assert sup4.release_resumed_cold_tasks(now=later) == 0
     assert len(accepted_prompts) == 1
     assert len(woke_on_stopped_dup) == 1
     done_task = queue.get(task.id)
@@ -1071,12 +1105,12 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
 
     queue, client, task, res = _suspended_cold_task(tmp_path)
 
-    # 1. Marker write failure defers BEFORE publishing an incomplete reservation or calling bridge.
-    monkeypatch.setattr(spawn_cold_resume, "_record_cold_resume_key", lambda *_a, **_k: False)
+    # 1. Unwritable marker directory defers BEFORE publishing an incomplete reservation or calling bridge.
+    monkeypatch.setattr(spawn_cold_resume, "_verify_cold_resume_keys_writable", lambda *_a, **_k: False)
     monkeypatch.setattr(
         bridge,
         "run_startup",
-        lambda *_a, **_k: pytest.fail("must defer before bridge call when marker write fails"),
+        lambda *_a, **_k: pytest.fail("must defer before bridge call when marker dir is unwritable"),
     )
     sup = Supervisor(
         client,
@@ -1122,28 +1156,55 @@ def test_cold_resume_storage_failures_defer_and_fail_closed(
         assert after_res is not None and after_res.startup_complete is False
         assert restarted._resume_retry_after.get(res.key, 0.0) > 800.0
 
-    # 3. A competing supervisor whose record_spawn fails (revision conflict) must NOT delete
-    #    the winning supervisor's marker for the same next revision.
+    # 3. Failed record_spawn writes NO marker (so a subsequent pre-upgrade unkeyed publication at
+    #    that revision is never mistaken for keyed delivery) AND never deletes a winner's marker.
     monkeypatch.undo()
     race_dir = tmp_path / "race"
     race_dir.mkdir()
-    queue2, client2, _task2, res2 = _suspended_cold_task(race_dir)
+    queue2, client2, task2, res2 = _suspended_cold_task(race_dir)
     next_rev = res2.startup_revision + 1
-    sup_win = Supervisor(
+    sup_race = Supervisor(
         client2,
         spawn_fn=lambda _: pytest.fail("must not spawn"),
         repo=TEST_REPO,
         labels=["review"],
+        reserving_timeout=600.0,
         local_body_verdict_fn=lambda _sid: tracking.LIVE,
         local_body_target_dir_fn=lambda _sid: None,
     )
-    assert spawn_cold_resume._record_cold_resume_key(sup_win, res2.key, next_rev, "cold-resume:winner")
-    win_marker = spawn_cold_resume._cold_resume_key_path(sup_win, res2.key, next_rev)
-    assert win_marker.exists()
+    race_marker = spawn_cold_resume._cold_resume_key_path(sup_race, res2.key, next_rev)
 
     def _conflict(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise DispatchError(409, "startup revision changed")
 
     monkeypatch.setattr(client2, "record_spawn", _conflict)
-    assert sup_win.release_resumed_cold_tasks(now=100.0) == 0
-    assert win_marker.exists()
+    assert sup_race.release_resumed_cold_tasks(now=100.0) == 0
+    assert not race_marker.exists()
+
+    # Pre-upgrade supervisor then publishes next_rev unkeyed and fails finalization;
+    # upgraded repair sees absent marker and finalizes WITHOUT resending a second turn.
+    monkeypatch.undo()
+    queue2.record_spawn(
+        res2.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res2.startup_revision,
+        now=100.0,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda *_a, **_k: pytest.fail("must not resend after pre-upgrade unkeyed publication"),
+    )
+    upgraded_repair = Supervisor(
+        client2,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert upgraded_repair.release_resumed_cold_tasks(now=800.0) == 1
+    assert queue2.get(task2.id) is not None and queue2.get(task2.id).status == Status.STARTED  # type: ignore[union-attr]

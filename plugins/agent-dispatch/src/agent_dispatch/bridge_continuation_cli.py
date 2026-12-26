@@ -97,8 +97,8 @@ def is_keyed_session_stopped(completed: subprocess.CompletedProcess[str]) -> boo
 
 def _probe_session_status(
     exe: list[str], session_id: str, *, timeout: float
-) -> str | None:
-    """Read current Bridge session status without mutating it."""
+) -> dict[str, object] | None:
+    """Read current Bridge session status payload without mutating it."""
     from .procutil import run_background_capture
 
     probed = run_background_capture(
@@ -112,10 +112,42 @@ def _probe_session_status(
     except ValueError:
         return None
     if isinstance(payload, dict) and payload.get("session_id") == session_id:
-        status = payload.get("status")
-        if isinstance(status, str) and status:
-            return status.casefold()
+        return payload
     return None
+
+
+def _session_is_stopping(payload: dict[str, object]) -> bool:
+    """Whether Bridge reports an in-progress stop (even when status projects as idle)."""
+    if payload.get("stopping") is True:
+        return True
+    status = payload.get("status")
+    if isinstance(status, str) and status.casefold() == "stopping":
+        return True
+    reasons = payload.get("busy_reasons")
+    if isinstance(reasons, list):
+        for reason in reasons:
+            if isinstance(reason, str) and "stopping" in reason.casefold():
+                return True
+    return False
+
+
+def _session_is_disconnected_idle(payload: dict[str, object]) -> bool:
+    """Whether an IDLE session's inspection or liveness proves its client is disconnected/exited."""
+    dead_states = {"exited", "disconnected", "dead", "stopped"}
+    liveness = payload.get("liveness")
+    if isinstance(liveness, str) and liveness.casefold() in dead_states:
+        return True
+    inspection = payload.get("inspection")
+    if isinstance(inspection, dict):
+        layers = inspection.get("layers")
+        if isinstance(layers, dict):
+            for layer_name in ("copilot_child", "session_host"):
+                layer = layers.get(layer_name)
+                if isinstance(layer, dict):
+                    state = layer.get("state")
+                    if isinstance(state, str) and state.casefold() in dead_states:
+                        return True
+    return False
 
 
 def strict_resume_dormant_session(
@@ -148,24 +180,35 @@ def _ensure_queued_duplicate_awake(
     policy: StartupTimeouts,
     unavailable_exc: type[Exception],
 ) -> None:
-    """Ensure a session holding a queued duplicate receipt is actually running, not stopped."""
-    status = _probe_session_status(
+    """Ensure a session holding a duplicate receipt is running, not stopping or disconnected."""
+    payload = _probe_session_status(
         exe, session_id, timeout=min(policy.communication, policy.process),
     )
-    if status in {"idle", "busy", "running", "starting"}:
-        return
-    if status == "stopped":
+    if payload is None:
+        raise unavailable_exc(
+            f"Bridge session {session_id} status unproven for duplicate receipt; "
+            "replacement is not authorized"
+        )
+    if _session_is_stopping(payload):
+        raise unavailable_exc(
+            f"Bridge session {session_id} is stopping; refusing to finalize duplicate receipt"
+        )
+    raw_status = payload.get("status")
+    status = raw_status.casefold() if isinstance(raw_status, str) else None
+    if status == "stopped" or (status == "idle" and _session_is_disconnected_idle(payload)):
         wake = strict_resume_dormant_session(
             exe, session_id, timeout=min(policy.process, 180.0),
         )
         if wake == "resumed":
             return
         raise unavailable_exc(
-            f"Bridge queued duplicate receipt on stopped session {session_id} could not be "
+            f"Bridge duplicate receipt on {status} session {session_id} could not be "
             "woken; replacement is not authorized"
         )
+    if status in {"idle", "busy", "running", "starting"}:
+        return
     raise unavailable_exc(
-        f"Bridge session {session_id} status ({status!r}) unproven for queued duplicate "
+        f"Bridge session {session_id} status ({status!r}) unproven for duplicate "
         "receipt; replacement is not authorized"
     )
 
