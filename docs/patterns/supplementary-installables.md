@@ -24,6 +24,25 @@ through the same owners as first-party applications.
    example-tool = "plugins/example/app"
    ```
 
+   The canonical producer builds the project, so planning applies its rules
+   and reports a violating registration `malformed` with the precise reason,
+   instead of failing late during installation:
+
+   - The whole `python-projects` table must map ordinary lowercase names to
+     distinct, contained relative directories outside any `libs` component,
+     and a key cannot name a suite component.
+   - `[project].version` must be a static, non-empty string.
+   - With a `plugin.json` in the project directory, its `name` must equal the
+     project key and its `version` must equal `[project].version` exactly;
+     without one, the normalized `[project].name` must equal the key.
+   - Wheels are built without build isolation by the locked setuptools
+     toolchain: `[build-system].build-backend` must be absent or
+     `setuptools.build_meta`, and every applicable `requires` entry must be a
+     bare locked toolchain package (`setuptools`, `wheel`, `packaging`; no
+     direct URL reference or extras). Other
+     PEP 517 backends (for example `uv_build`) are reported as
+     `unsupported build backend`.
+
 2. **Registration.** Opt the project in with an `extensions.installable`
    block in a conventional `service.yaml`. A plugin uses
    `<plugin>/scripts/service.yaml` or `<plugin>/service.yaml`, and the project
@@ -51,7 +70,37 @@ through the same owners as first-party applications.
 
    Parsing is strict. Unknown keys, bad names or versions make that one
    registration `malformed`; they never hide its peers or read as a removal.
+   A wrong-typed value is a reason, never an exception, and so is any document
+   its parser rejects, whatever the parser raises (for example an impossible
+   YAML timestamp such as `2026-99-99`). A `malformed` row keeps
+   the name, commands and dependencies that did parse, so `plan` and `which`
+   attribute the command to that registration's real reason.
    Packaging metadata alone never selects anything.
+
+   Every path taken from adopter data (catalog `source` and
+   `metadata.pluginRoot`, registration paths, project locations) must be
+   relative and normalized. An empty, absolute, `.`/`..`, `-`-leading,
+   NUL-, line-break- or other control-character-containing path, or one that
+   is not valid UTF-8 text (such as a lone surrogate), is rejected for that source before
+   it reaches Git. An enabled selection whose plugin directory is unsafe is
+   `source-unavailable`, a disabled one stays `disabled`, and a path inside a
+   registration makes that registration `malformed`. Unrelated sources still
+   plan normally.
+
+   A Git read failure (a failed tree listing, a blob missing from the object
+   store, a batch reader that dies or returns garbled, truncated or non-blob
+   output) is likewise scoped to the source that owns the path. The reader
+   retries the affected path once on a fresh process; if it still fails, an
+   enabled selection is `source-unavailable` (a disabled one stays
+   `disabled`), and an unreadable repository manifest or registration makes
+   the whole repository `source-unavailable` (so retirement never reads it as
+   a partial roster). Entries are still evaluated one by one: an unreadable
+   registration becomes its own blocked row, a registration that parsed but
+   whose project could not be read keeps its parsed name and commands, and
+   every readable sibling is still read with its own verdict, so all of them
+   stay namespace claimants. Failures
+   are remembered only for that plan; the next plan retries them, so a repaired
+   object store or a passing transient failure is picked up without a restart.
 
 3. **Repository-owned installables** that are not plugins are listed in
    `.copilot-extensions/worktree-manager/installables.yaml`, one explicit
@@ -71,7 +120,43 @@ through the same owners as first-party applications.
    another repository yields a different owner. `first-party:<application>` is
    valid only as a dependency. Application names, commands and root environment
    variables must not collide with first-party or other selected owners;
-   a collision is a `conflict` for every party.
+   a collision is a `conflict` for every party. Every registration applicable
+   to this platform that parsed a name or commands claims them whatever its
+   state (malformed, conflicting or disabled), so a shared claim blocks every
+   other claimant instead of leaving one of them installable. A registration
+   whose platforms exclude this host claims nothing: platform-exclusive
+   variants of one tool may share a command. Registration fields validate
+   independently, so a registration that is malformed only because of, say,
+   its dependencies still claims its valid name and commands.
+
+   One qualified identity can be selected more than once, for example through
+   two marketplaces of the same repository. One rule merges those selections
+   in `plan`, `install`, `which` and `retire` alike. Platform applicability is
+   decided per selection first: a selection not applicable to this host takes
+   no part in the merge, and an identity with no applicable selection is
+   `not-applicable` (never a conflict). Of the remaining selections:
+   - If every selection is disabled, the identity is `disabled`.
+   - If any selection is malformed or its source is unavailable, the identity
+     is `malformed` and its dependents are blocked and name that selection.
+   - Any other combination, including one enabled and one disabled selection,
+     is ambiguous: the identity is a `conflict`, and its dependents are
+     `missing-dependency`.
+
+   A disabled duplicate never makes an identity known to its dependents.
+
+   This resolution is one step that yields one **effective identity** per
+   qualified id, and every consumer reads only that identity, never the raw
+   selection rows: its state, a deterministic representative selection
+   (independent of selection order; for an installable identity, its one
+   applicable selection) that alone supplies the source, project, commands and
+   dependencies installation uses, the union of the applicable selections'
+   names and commands for namespace claims, and the union of their dependency
+   entries for retirement holder checks. A selection whose dependency list
+   failed validation still contributes every entry that could name a provider,
+   and one whose dependencies did not parse at all may hold any provider. A
+   selection excluded on this host contributes nothing anywhere; removing it
+   never changes the outcome. An unreadable selection makes its identity
+   `malformed` but, like any unavailable source, holds no provider by itself.
 
 5. **Selection and source.** Only plugins enabled in the harness's composed
    settings (committed, local and knowledge overlays) contribute. Registrations,
@@ -80,8 +165,28 @@ through the same owners as first-party applications.
    A supplementary plugin's marketplace must currently be a **local directory
    marketplace inside a Git checkout** whose default branch has been fetched.
    An enabled plugin from a remote marketplace (for example a GitHub
-   marketplace registration) is reported `source-unavailable`, which makes the
-   plan incomplete, so it cannot be installed through this path yet.
+   marketplace registration) is reported `source-unavailable`, so its own
+   registrations cannot be installed through this path yet.
+
+   An unavailable or malformed source makes the plan incomplete but blocks
+   only the installables whose dependency closure touches it: such a row
+   names the unresolved source (`unresolved_sources`) and stays blocked, while
+   installables whose source and whole dependency closure were read are
+   still installed. Blocking, including a dependency blocked by another
+   owner's retained receipt, is decided before an installed generation is
+   reused, so a reused dependent never brings a blocked provider back into the
+   install. Retirement is owner-scoped: a receipt is retained while any
+   selection of its plugin name, or its owner repository, is unavailable,
+   malformed or not supplied, and a receipt is retired as absent only when its
+   owner (that plugin from that repository, or the repository itself)
+   produced no malformed or unavailable row of any id. A renamed registration
+   that is malformed (for example listed twice) therefore keeps the old
+   receipt. An unrelated unresolved source does not block it. Namespace
+   checks run against every readable registration and every installed owner;
+   an unavailable source cannot be checked until it is readable, so it may
+   later declare a name or command that an installed application already
+   owns. That claim is then reported as a `conflict` for both registrations,
+   and the installed owner's receipt and launchers are never re-owned.
 
 6. **Application callbacks.** An application that needs setup or startup work
    declares literal argument lists for its primary entry point:
@@ -189,6 +294,8 @@ enrollment record is an unreadable-state failure.
 | Installed: a receipt owns the command and its launcher exists | `0` | the launcher path, one line | empty |
 | Owned by a receipt but the launcher is missing | `1` | empty | names the owner and the complete install action in backticks: `worktree-manager supplementary install <id> --harness <path> [--repository <path>]...`, using the source context (the literal placeholder `<harness-checkout>` only when there is none: no `--harness` and no enrollment) |
 | Not installed but registered in the source context (explicit `--harness`, or the enrollment when it is omitted) | `1` | empty | the same complete install action for the qualified id, with the source context's harness and repository paths |
+| Registered in the source context but not installable (`conflict`, `missing-dependency`, `malformed`, ...) | `1` | empty | `<command> is registered by <id> but cannot be installed (<state>; <details>)`, including any unresolved source its closure touches; no install action |
+| Unknown while the source context has unresolved sources | `1` | empty | names the unresolved sources that may provide it |
 | Unknown | `1` | empty | `<command> is not provided by any installed supplementary installable` |
 | Unreadable state or roster failure | `1` | empty | `supplementary: <error>` |
 | Usage error | `2` | empty | argparse usage |

@@ -17,7 +17,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, cast
 
-from . import supplementary_install as si
+from . import supplementary_documents as documents, supplementary_install as si
 from . import supplementary_retire as sr
 from . import supplementary_roster as roster
 
@@ -60,7 +60,7 @@ def enrollment_path(ctx: si.Context) -> Path:
 def load_enrollment(ctx: si.Context) -> tuple[Path, list[Path]] | None:
     """The enrolled ``(harness, repositories)``, or ``None`` when not enrolled."""
     try:
-        document = json.loads(enrollment_path(ctx).read_bytes())
+        document = documents.load_json(enrollment_path(ctx).read_bytes())
     except FileNotFoundError:
         return None
     if (
@@ -117,6 +117,8 @@ def converge(
     for key in si._topological(required, plan.items):
         item = plan.items[key]
         outcome: dict[str, object] = {"id": key, "action": item.action}
+        if item.unresolved:
+            outcome["unresolved_sources"] = list(item.unresolved)
         outcomes.append(outcome)
         if item.action == "reused":
             outcome["result"] = "current"
@@ -144,7 +146,10 @@ def converge(
                 outcome["reasons"] = [str(report["error"])]
     for key, item in plan.items.items():
         if item.state != "required" and item.action == "blocked":
-            outcomes.append({"id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons)})
+            outcomes.append({
+                "id": key, "action": "blocked", "result": "blocked", "reasons": list(item.reasons),
+                **({"unresolved_sources": list(item.unresolved)} if item.unresolved else {}),
+            })
     try:
         retire_code, retired = retire(ctx, harness, repositories, dry_run=dry_run, derive=derive)
         retirement: object = retired.get("installables", [])
