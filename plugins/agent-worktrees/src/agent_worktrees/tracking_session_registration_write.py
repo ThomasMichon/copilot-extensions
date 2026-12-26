@@ -136,16 +136,41 @@ def _collect_replacement_evidence(
     return _ReplacementEvidence(head, head_revision, False, head_probe, switcher_pid)
 
 
+def _event_not_older_than_head(
+    record: tracking.WorktreeRecord, current_head: str, event_at: str | None,
+) -> bool:
+    if not event_at:
+        return True
+    transition = record.replayed_head_transition
+    head_at = transition.at if transition is not None and transition.session_id == current_head else None
+    if not head_at:
+        head_entry = record.session_entry(current_head)
+        head_at = head_entry.started_at if head_entry is not None else None
+    if not head_at:
+        return True
+    try:
+        incoming_dt = datetime.fromisoformat(event_at)
+        head_dt = datetime.fromisoformat(head_at)
+        if (incoming_dt.tzinfo is None) != (head_dt.tzinfo is None):
+            incoming_dt = incoming_dt.replace(tzinfo=None)
+            head_dt = head_dt.replace(tzinfo=None)
+        return incoming_dt >= head_dt
+    except (TypeError, ValueError):
+        return True
+
+
 def _head_is_replaced(
     record: tracking.WorktreeRecord, current_head: str | None, session_id: str, *,
     pane_id: str | None = None,
     evidence: _ReplacementEvidence | None = None,
+    source: str = "hook",
+    activation_added: bool = True,
+    event_at: str | None = None,
 ) -> bool:
     if (
         not current_head or current_head == session_id
         or evidence is None
         or evidence.head_session != current_head
-        or evidence.head_revision != record.lifecycle_revision
     ):
         return False
     if evidence.provably_dead:
@@ -156,6 +181,10 @@ def _head_is_replaced(
         switcher is not None and head_probe is not None
         and switcher in head_probe.live_pids
         and head_probe.liveness(exclude_pids=(switcher,)) == "dead"
+        and (
+            source == "bind"
+            or (activation_added and _event_not_older_than_head(record, current_head, event_at))
+        )
     ):
         return True
     if isinstance(pane_id, str) and pane_id and head_probe is not None:
@@ -269,15 +298,16 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                     ),
                 }
             locked_head = record.resolved_head_session
+            evidence_matches = (
+                evidence is not None
+                and evidence.head_session == locked_head
+                and evidence.head_revision == record.lifecycle_revision
+            )
             if (
                 attempt == 0
                 and locked_head is not None
                 and locked_head != session_id
-                and (
-                    evidence is None
-                    or evidence.head_session != locked_head
-                    or evidence.head_revision != record.lifecycle_revision
-                )
+                and not evidence_matches
             ):
                 continue
             return _commit_session_register_locked(
@@ -293,7 +323,7 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                 candidate_token=candidate_token,
                 initial_projection=initial_projection,
                 source_identity=source_identity,
-                evidence=evidence,
+                evidence=evidence if evidence_matches else None,
             )
     return {"error": "lifecycle", "message": "Session registration could not stabilize"}
 
@@ -510,6 +540,7 @@ def _commit_session_register_locked(
                 )
                 and _head_is_replaced(
                     record, current_head, session_id, pane_id=pane_id, evidence=evidence,
+                    source=source, activation_added=activation_added, event_at=event_at,
                 )
             )
             if (
@@ -551,6 +582,7 @@ def _commit_session_register_locked(
         current_head = record.resolved_head_session
         replaced_head = _head_is_replaced(
             record, current_head, session_id, pane_id=pane_id, evidence=evidence,
+            source=source, activation_added=True, event_at=event_at,
         )
         had_active_head = current_head is not None and not replaced_head
         new_entry = tracking.SessionEntry(

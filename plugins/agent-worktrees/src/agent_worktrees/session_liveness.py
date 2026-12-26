@@ -834,13 +834,12 @@ def verified_switcher_pid(
     probe: SessionLockProbe | None = None,
 ) -> int | None:
     """Return the single corroborated live PID registering ``session_id``, or None."""
-    live = probe.live_pids if probe is not None else probe_session_locks(session_id).live_pids
-    if not live:
+    evidence = probe if probe is not None else probe_session_locks(session_id)
+    if not evidence.live_pids:
         return None
-    if _positive_pid(pid):
-        assert isinstance(pid, int)
-        return pid if pid in live else None
-    return next(iter(live)) if len(live) == 1 else None
+    if pid is not None:
+        return pid if _positive_pid(pid) and pid in evidence.live_pids else None
+    return next(iter(evidence.live_pids)) if not evidence.unknown and len(evidence.live_pids) == 1 else None
 
 
 def session_copilot_pid(
@@ -850,18 +849,35 @@ def session_copilot_pid(
     resident: bool = False,
     probe: SessionLockProbe | None = None,
 ) -> int | None:
-    """Prefer corroborated lock ownership to the caller's PID hint."""
-    live = probe.live_pids if probe is not None else probe_session_locks(session_id).live_pids
-    if live:
-        ancestors = _hook_ancestors(payload)
-        if not ancestors and not resident and payload is not None:
-            ancestors = _current_process_ancestors()
-        for ancestor in ancestors:
-            if ancestor in live:
-                return ancestor
-        if len(live) == 1:
-            return next(iter(live))
-    return pid if _positive_pid(pid) and (not live or pid in live) else None
+    """Resolve the registering caller's Copilot PID without falling back to historical holders."""
+    evidence = probe if probe is not None else probe_session_locks(session_id)
+    explicit = pid if _positive_pid(pid) else None
+    ancestors = _hook_ancestors(payload)
+    if not ancestors and not resident and payload is not None:
+        ancestors = _current_process_ancestors()
+    for ancestor in ancestors:
+        if ancestor in evidence.live_pids:
+            return explicit if explicit is not None and explicit != ancestor else ancestor
+        state = copilot_pid_state(ancestor)
+        if state is True or state is None:
+            return explicit if explicit is not None else ancestor
+    if explicit is not None:
+        return explicit
+    return next(iter(evidence.live_pids)) if not evidence.unknown and len(evidence.live_pids) == 1 else None
+
+
+def session_shares_verified_pid(
+    bound_session: str | None,
+    session_id: str | None,
+    *,
+    pid: int | None = None,
+    incoming_probe: SessionLockProbe | None = None,
+) -> bool:
+    """True when the corroborated registering PID also holds ``bound_session``."""
+    if not bound_session or not session_id or bound_session == session_id:
+        return False
+    switcher = verified_switcher_pid(session_id, pid=pid, probe=incoming_probe)
+    return switcher is not None and switcher in probe_session_locks(bound_session).live_pids
 
 
 def head_replaced_by_same_process(
@@ -879,23 +895,14 @@ def head_replaced_by_same_process(
     if switcher is None:
         return False
     head_evidence = head_probe if head_probe is not None else probe_session_locks(head_session)
-    return (
-        switcher in head_evidence.live_pids
-        and head_evidence.liveness(exclude_pids=(switcher,)) == "dead"
-    )
+    return switcher in head_evidence.live_pids and head_evidence.liveness(exclude_pids=(switcher,)) == "dead"
 
 
 def activate_switched_session_binding(
-    project: str,
-    worktree_id: str,
-    bound_session: str,
-    session_id: str,
-    *,
-    pid: int | None = None,
-    payload: dict[str, Any] | None = None,
-    resident: bool = False,
+    project: str, worktree_id: str, bound_session: str, session_id: str, *,
+    pid: int | None = None, payload: dict[str, Any] | None = None, resident: bool = False,
 ) -> str | None:
-    """Keep a stale launch binding only when the record or verified switcher confirms it."""
+    """Keep a stale launch binding when the record or shared verified PID confirms association."""
     from . import config as cfg
     from . import tracking
 
@@ -913,7 +920,7 @@ def activate_switched_session_binding(
             corroborated = session_copilot_pid(
                 session_id, pid=pid, payload=payload, resident=resident, probe=incoming_probe,
             )
-            matches = head_replaced_by_same_process(
+            matches = session_shares_verified_pid(
                 bound_session, session_id, pid=corroborated, incoming_probe=incoming_probe,
             )
         return worktree_id if matches else None

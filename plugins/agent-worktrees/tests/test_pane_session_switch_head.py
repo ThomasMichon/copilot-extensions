@@ -405,3 +405,142 @@ class TestStaleLaunchBindingsOnSwitch:
         assert load_record(path).resolved_head_session == "new"
         assert while_locked == []
         assert counts == {"old": 1, "new": 1}
+
+    def test_duplicate_or_older_resume_does_not_move_head_backwards(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-order", str(tmp_tracking_dir / "wt-order"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        for sid in ("sess-b", "sess-a"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+
+        tracking_session_registry.register_session(
+            "wt-order", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:00:00", source="hook:resume",
+        )
+        tracking_session_registry.register_session(
+            "wt-order", "sess-a", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:05:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Exact duplicate replay of B's original resume must not move head back.
+        tracking_session_registry.register_session(
+            "wt-order", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:00:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Out-of-order older hook event for B must not move head back either.
+        tracking_session_registry.register_session(
+            "wt-order", "sess-b", pane_id="%0", pid=1001,
+            started_at="2026-06-01T10:02:00", source="hook:resume",
+        )
+        assert load_record(path).resolved_head_session == "sess-a"
+
+        # Explicit bind recovery still works when the operator intentionally rebinds B.
+        tracking_session_registry.register_session(
+            "wt-order", "sess-b", pane_id="%0", pid=1001, source="bind",
+        )
+        assert load_record(path).resolved_head_session == "sess-b"
+
+    def test_legacy_record_without_head_transitions_still_reclaims_dead_head(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_worktrees.tracking import SessionEntry
+
+        path = _save_record(tmp_tracking_dir, "wt-legacy", str(tmp_tracking_dir / "wt-legacy"))
+        record = load_record(path)
+        record.sessions = [SessionEntry(session_id="old-dead", started_at="2026-06-01T09:00:00")]
+        record.head_session = "old-dead"
+        record.head_transitions = []
+        record.lifecycle_revision = 0
+        save_record(record, path)
+
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        (tmp_session_state_dir / "old-dead").mkdir()
+        assert session_liveness.session_liveness("old-dead") == "dead"
+
+        tracking_session_registry.register_session("wt-legacy", "fresh", pane_id="%0")
+
+        updated = load_record(path)
+        assert updated.resolved_head_session == "fresh"
+        transition = updated.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"
+
+    @pytest.mark.parametrize("case", ["conflicting-pid", "unreadable-inner-ancestor"])
+    def test_cli_and_binding_never_fall_back_to_historical_or_outer_holder(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch, case: str,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        self._set_binding(monkeypatch)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(sessions, "mux_binding_for_session", lambda _sid: None)
+        states: dict[int, bool | None] = (
+            {1001: True, 1002: True} if case == "conflicting-pid"
+            else {1001: True, 1002: None}
+        )
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: states.get(pid, False))
+        for sid in ("target-session", "resumed-session"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+        if case == "unreadable-inner-ancestor":
+            (tmp_session_state_dir / "resumed-session" / "inuse.1002.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "target-session", pane_id="%0", pid=1001)
+
+        # Stale bare-resume binding must reject when caller identity conflicts or is unreadable.
+        payload: dict[str, Any] = {
+            "sessionId": "resumed-session", "source": "resume", "cwd": "/home/user",
+            "_agentWorktrees": {"terminal": {"ancestors": [{"pid": 1002}, {"pid": 1001}]}},
+        }
+        assert m.cmd_register_session(_args(
+            hook_payload=payload, pid=1002 if case == "conflicting-pid" else None,
+        )) == 0
+        record = load_record(path)
+        assert record.resolved_head_session == "target-session"
+        assert record.session_entry("resumed-session") is None
+
+        # Direct CLI registration against the worktree must also keep target-session as head.
+        assert m.cmd_register_session(_args(
+            worktree_id="wt-bound", session_id="resumed-session", pane="%0",
+            pid=1002 if case == "conflicting-pid" else None, hook_payload=payload,
+        )) == 0
+        assert load_record(path).resolved_head_session == "target-session"
+
+    def test_stale_binding_associates_when_bound_session_has_another_live_holder_without_moving_head(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        self._set_binding(monkeypatch)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(sessions, "mux_binding_for_session", lambda _sid: None)
+        # Bound session A is live in both P=1001 and Q=1002; P switches to B.
+        for sid, pids in (("target-session", (1001, 1002)), ("resumed-session", (1001,))):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            for lock_pid in pids:
+                (directory / f"inuse.{lock_pid}.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "target-session", pane_id="%0", pid=1001)
+
+        assert m.cmd_register_session(_args(hook_payload={
+            "sessionId": "resumed-session", "source": "resume", "cwd": "/home/user",
+            "_agentWorktrees": {"terminal": {"ancestors": [{"pid": 1001}]}},
+        })) == 0
+
+        record = load_record(path)
+        # B is associated with the worktree, while A keeps head because Q still runs A.
+        assert record.session_entry("resumed-session") is not None
+        assert record.resolved_head_session == "target-session"
