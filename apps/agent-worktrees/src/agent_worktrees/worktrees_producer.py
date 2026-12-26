@@ -308,6 +308,8 @@ def _observe_mux_state(
             received_at = entry.get("received_at") if entry else None
             if (
                 not entry or not entry.get("live")
+                # A confirmed native observation of wt-<id> takes precedence over cached Manager hints.
+                or entry.get("mux_session") == sessions.mux_session_name(record.worktree_id)
                 or isinstance(received_at, bool) or not isinstance(received_at, (int, float))
                 or now - received_at > MAPPING_STALE_AFTER_SECONDS
             ):
