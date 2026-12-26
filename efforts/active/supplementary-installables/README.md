@@ -112,10 +112,10 @@ Details per phase: [design.md](design.md#phases).
 - [x] V1: Parser/roster unit tests: disabled, local override precedence, unknown/malformed/unavailable sources, duplicate/conflicting identities, dependency cycles, platform exclusion.
 - [x] V2: Isolated-root end-to-end: missing runtime -> `which` reports absence -> explicit install -> installed CLI runs from its slot (not source).
 - [ ] V3: Warm reuse (no producer/uv resolution on unchanged inputs), changed source and changed lock inputs each produce a new generation; timed cold/warm/changed entry points recorded. Warm reuse is tested; changed-input generations and recorded timings remain (#17408).
-- [x] V4: Concurrent install requests converge on one installation.
+- [ ] V4: Concurrent install requests converge on one installation. Busy retry and receipt merging are tested; an overlapping same-installable request test remains (#17408).
 - [x] V5: Error paths: producer failure, setup failure, readiness failure are attributed to phase/owner; no replay; staged-only never reported ready.
 - [ ] V6: Service fixture: setup/start/readiness via app callbacks; config/data preserved across update and retirement. Callback ownership and configuration preservation are tested; a service start/readiness fixture remains (#17408).
-- [x] V7: Packaging-neutral fixture: non-Python artifact carried by an adapter installs, runs and retires.
+- [ ] V7: Packaging-neutral fixture: non-Python artifact carried by an adapter installs, runs and retires. Install and run are tested; an owned `remove` callback and retirement test remain (#17408).
 - [x] V8: Downstream adopter consumer check (tracked privately; result summarized here without naming it).
 
 ## Proposal
@@ -136,17 +136,4 @@ See [design.md](design.md).
   an unsupported build backend surfaced only during installation. P5 fixes
   the first three; other build backends are deferred to a follow-up.
 
-### 2026-12-26 — P1-P5 landed; consumer check passed
-- Landed: P1 #17284, P2a #17289, P2b #17291, P3 #17328, P4 #17343, P5 #17376.
-  P2c needed no new code: app-owned setup/start/readiness already come only
-  from `[tool.copilot-extensions.application]`, and staged installs are never
-  reported ready.
-- V8: the downstream adopter was re-validated against `dev` with its real
-  committed settings, in a throwaway clone with a temporary install root.
-  - `plan` reports a plugin-owned tool as required and a `uv_build` app as
-    unsupported.
-  - `install` built the tool; a second `install` reused it.
-  - `which` resolved the installed launcher.
-- Remaining work is in #17408: other build backends (P5d), qualified ids for
-  malformed rows, separate `unresolved` kinds, and the open parts of V3 and V6.
-  The effort stays Active until those are resolved or transferred.
+- 2026-12-26 — [P1-P5 delivery and consumer check](journal/2026/12.26%20P1-P5%20delivery.md)
