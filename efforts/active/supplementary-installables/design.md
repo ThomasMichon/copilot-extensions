@@ -34,8 +34,14 @@ extensions:
   (repository-owned). Packaging metadata alone never selects anything.
 - Strict v1 parsing: unknown keys, bad names or versions produce a
   `malformed` outcome for that registration, never an exception that hides
-  peers and never an implicit removal. A malformed row keeps the metadata that
-  parsed (name, commands, dependencies) so `plan` and `which` attribute it.
+  peers and never an implicit removal. Each registration field (name,
+  project, commands, dependencies, platforms) validates independently: one
+  invalid field makes the row malformed, but every valid field is kept so
+  `plan` and `which` attribute it and its name and commands still claim the
+  namespace. Dependencies are kept only when the whole list is valid; invalid
+  platforms are dropped, so the row claims on every host. A repository
+  manifest's `registrations` entries validate one by one: an unsafe entry is
+  its own malformed row, and a repeated path is evaluated once and malformed.
 - Adopter-supplied paths unsafe as Git argv or batch input (empty, absolute,
   `.`/`..` segments, leading `-`, NUL, line break or other control character,
   or text that is not valid UTF-8 such as a lone surrogate) are rejected per source

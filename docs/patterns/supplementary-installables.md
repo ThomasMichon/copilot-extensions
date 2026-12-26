@@ -118,7 +118,9 @@ through the same owners as first-party applications.
    state (malformed, conflicting or disabled), so a shared claim blocks every
    other claimant instead of leaving one of them installable. A registration
    whose platforms exclude this host claims nothing: platform-exclusive
-   variants of one tool may share a command.
+   variants of one tool may share a command. Registration fields validate
+   independently, so a registration that is malformed only because of, say,
+   its dependencies still claims its valid name and commands.
 
    One qualified identity can be selected more than once, for example through
    two marketplaces of the same repository. One rule merges those selections

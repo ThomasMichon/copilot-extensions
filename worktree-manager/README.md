@@ -175,7 +175,10 @@ selection is `source-unavailable` (or `disabled`) and an unreadable repository
 manifest or registration makes that repository `source-unavailable`. Failures
 are remembered for one plan only, so a later plan retries them.
 Wrong-typed manifest values are likewise `malformed`, never an exception, and
-a malformed row keeps the commands that did parse so `which` reports its reason.
+each registration field validates on its own: a malformed row keeps every
+field that did parse (its name and commands still claim the namespace, and
+`which` reports its reason). Repository manifest entries validate one by one,
+so one unsafe or repeated entry does not hide its peers' claims.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
 constructs the dependency closure through the same application-footprint
 driver. It only installs into the new footprint and refuses while the

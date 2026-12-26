@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 from test_supplementary_roster import _git_calls, adopter, by_id, commit, git, tool, write
@@ -259,3 +260,65 @@ def test_a_project_validation_failure_keeps_the_parsed_registration(adopter: tup
     row = by_id(plan(harness, platform="linux"))[ALPHA_ROW]
     assert row["state"] == "malformed" and "static [project].version" in str(row["error"])
     assert row["name"] == "alpha" and row["commands"] == ["alpha"] and row["project"] == "alpha"
+
+SHARED = "name: alpha\nextensions:\n  installable:\n    version: 1\n    project: alpha\n    commands: [alpha, shared]\n"
+GAMMA = "plugin:gamma@owner/adopter/gamma"
+
+
+@pytest.mark.parametrize("invalid, reason", [
+    ("    dependencies: [1]\n", "dependencies must be qualified"),
+    ("    platforms: [beos]\n", "platforms must be"),
+    ("    extra: 1\n", "unknown installable fields: extra"),
+    ("    dependencies: [1]\n    platforms: linux\n", "dependencies must be qualified"),
+])
+def test_an_invalid_field_keeps_the_registrations_valid_claims(
+    adopter: tuple[Path, Path], invalid: str, reason: str,
+) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/scripts/service.yaml", SHARED + invalid)
+    write(source / "plugins/alpha/app/pyproject.toml", (
+        '[project]\nname = "alpha"\nversion = "1.0"\n[project.scripts]\nalpha = "x:main"\nshared = "x:main"\n'
+    ))
+    tool(source, "plugins/gamma", "gamma")
+    write(source / "plugins/gamma/scripts/service.yaml", (
+        "name: gamma\nextensions:\n  installable:\n    version: 1\n    project: gamma\n    commands: [gamma, shared]\n"
+    ))
+    write(source / "plugins/gamma/app/pyproject.toml", (
+        '[project]\nname = "gamma"\nversion = "1.0"\n[project.scripts]\ngamma = "x:main"\nshared = "x:main"\n'
+    ))
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    alpha = rows[ALPHA_ROW]
+    assert alpha["state"] == "malformed" and reason in str(alpha["error"])
+    # Every field that validated is kept, so the malformed row still claims ``shared``...
+    assert alpha["name"] == "alpha" and alpha["project"] == "alpha" and alpha["commands"] == ["alpha", "shared"]
+    if "dependencies" in invalid:
+        assert "dependencies" not in alpha  # all-or-nothing: never an understated edge list
+    # ...and the healthy peer declaring it cannot become required.
+    assert rows[GAMMA]["state"] == "conflict" and "command:shared" in cast("list[str]", rows[GAMMA]["conflicts"])
+    assert "command:shared" in cast("list[str]", alpha["conflicts"])
+
+
+def test_repository_manifest_entries_are_validated_one_by_one(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "tools/svc", "svc")
+    tool(source, "tools/dup", "dup")
+    write(source / "pyproject.toml", (source / "pyproject.toml").read_text(encoding="utf-8") + (
+        'svc = "tools/svc/app"\ndup = "tools/dup/app"\n'
+    ))
+    write(source / ".copilot-extensions/worktree-manager/installables.yaml", (
+        "schema: copilot-extensions.repository-installables\nversion: 1\nregistrations:\n"
+        "  - tools/svc/scripts/service.yaml\n  - /abs/service.yaml\n  - 1\n"
+        "  - tools/dup/scripts/service.yaml\n  - tools/dup/scripts/service.yaml\n"
+    ))
+    commit(source)
+    result = plan(harness, (source,), platform="linux")
+    rows = by_id(result)
+    outcome = result["sources"]["repository:owner/adopter"]  # type: ignore[index]
+    assert outcome["state"] == "listed"
+    assert rows["repository:owner/adopter/svc"]["state"] == "required"
+    assert "registrations[1]" in str(rows["repository:owner/adopter:#1"]["error"])
+    assert rows["repository:owner/adopter:#2"]["state"] == "malformed"
+    # A repeated path is evaluated once and blocked, keeping its claims.
+    dup = rows["repository:owner/adopter/dup"]
+    assert dup["state"] == "malformed" and "twice" in str(dup["error"]) and dup["commands"] == ["dup"]

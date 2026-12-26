@@ -55,7 +55,15 @@ def _strings(row: dict[str, object], key: str) -> list[str]:
 
 
 class Malformed(ValueError):
-    """One registration is invalid; peers are still planned."""
+    """One registration is invalid; peers are still planned.
+
+    ``parsed`` keeps every field that did validate, so a malformed registration still claims its
+    name and commands and still reports them to ``which``.
+    """
+
+    def __init__(self, message: str, parsed: Mapping[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.parsed: dict[str, object] = dict(parsed or {})
 
 
 def merged_state(states: Sequence[str]) -> tuple[str, str | None]:
@@ -234,36 +242,60 @@ def parse_registration(data: bytes) -> dict[str, object] | None:
     extensions = document.get("extensions")
     if extensions is None or (isinstance(extensions, dict) and "installable" not in extensions):
         return None
-    if not isinstance(extensions, dict) or not isinstance(extensions["installable"], dict):
-        raise Malformed("extensions.installable must be a mapping")
-    entry = extensions["installable"]
+    # Each field validates on its own: an invalid one makes the registration malformed, but every
+    # valid one is kept so the row still claims its name and commands (and ``which`` can name it).
+    errors: list[str] = []
+    parsed: dict[str, object] = {}
+    name = document.get("name")
+    if isinstance(name, str) and _NAME.fullmatch(name):
+        parsed["name"] = name
+    else:
+        errors.append("registration name must be a lowercase name")
+    entry = extensions["installable"] if isinstance(extensions, dict) else None
+    if not isinstance(entry, dict):
+        raise Malformed("extensions.installable must be a mapping", parsed)
     unknown = sorted(str(key) for key in set(entry) - _FIELDS)
     if unknown:
-        raise Malformed(f"unknown installable fields: {', '.join(unknown)}")
-    name = document.get("name")
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise Malformed("registration name must be a lowercase name")
+        errors.append(f"unknown installable fields: {', '.join(unknown)}")
     if not _version_one(entry.get("version")):
-        raise Malformed("unsupported installable version")
+        errors.append("unsupported installable version")
     project = entry.get("project")
-    if not isinstance(project, str) or not _NAME.fullmatch(project):
-        raise Malformed("installable project must be a lowercase name")
-    commands = _names(entry.get("commands"), "commands")
-    if name not in commands:
-        raise Malformed("commands must include the registration name")
+    if isinstance(project, str) and _NAME.fullmatch(project):
+        parsed["project"] = project
+    else:
+        errors.append("installable project must be a lowercase name")
+    raw_commands = entry.get("commands")
+    # Every well-formed command is a claim even when its list is otherwise invalid.
+    commands = list(dict.fromkeys(
+        command for command in (raw_commands if isinstance(raw_commands, list) else [])
+        if isinstance(command, str) and _NAME.fullmatch(command)
+    ))
+    if commands:
+        parsed["commands"] = commands
+    try:
+        _names(raw_commands, "commands")
+    except Malformed as error:
+        errors.append(str(error))
+    if "name" in parsed and isinstance(raw_commands, list) and parsed["name"] not in commands:
+        errors.append("commands must include the registration name")
+    # Dependencies are all-or-nothing: a partial list would understate what the row may depend on.
     dependencies = entry.get("dependencies", [])
-    if not isinstance(dependencies, list) or not all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
-        raise Malformed("dependencies must be qualified installable or first-party ids")
+    if isinstance(dependencies, list) and all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
+        parsed["dependencies"] = sorted(set(dependencies))
+    else:
+        errors.append("dependencies must be qualified installable or first-party ids")
+    # Invalid platforms are omitted, so the row is treated as applicable everywhere and claims.
     platforms = entry.get("platforms", list(PLATFORMS))
     if (
-        not isinstance(platforms, list) or not platforms
-        or not all(isinstance(platform, str) and platform in PLATFORMS for platform in platforms)
+        isinstance(platforms, list) and platforms
+        and all(isinstance(platform, str) and platform in PLATFORMS for platform in platforms)
     ):
-        raise Malformed("platforms must be a non-empty subset of windows, linux, darwin")
-    return {
-        "name": name, "project": project, "commands": commands,
-        "dependencies": sorted(set(dependencies)), "platforms": sorted(set(platforms)),
-    }
+        parsed["platforms"] = sorted(set(platforms))
+    else:
+        errors.append("platforms must be a non-empty subset of windows, linux, darwin")
+    if errors:
+        raise Malformed("; ".join(errors), parsed)
+    return parsed
 
 
 def _projects(binding: SourceBinding, cache: dict[str, object]) -> dict[str, str]:
@@ -345,8 +377,8 @@ def _registration_rows(
     within: str | None, enabled: bool, cache: dict[str, object], fallback: str,
 ) -> dict[str, object] | None:
     source = {**binding.describe(), **origin, "registration": relative}
-    # A registration that parsed but whose project failed validation keeps its parsed metadata,
-    # so plan and ``which`` attribute its commands; its id stays the selection's fallback.
+    # A registration whose fields or project failed validation keeps every field that did parse,
+    # so plan and ``which`` attribute its commands and it claims them; its id stays the fallback.
     parsed: dict[str, object] = {}
     try:
         raw = _show(binding, relative)
@@ -358,7 +390,8 @@ def _registration_rows(
         parsed = dict(registration)
         location = _resolve_project(binding, registration, within, cache)
     except Malformed as error:
-        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=str(error))
+        fields = parsed or error.parsed
+        return _row(fallback, "malformed" if enabled else "disabled", source, **fields, error=str(error))
     except (TypeError, AttributeError, KeyError, RecursionError) as error:
         # Defense in depth: an unanticipated shape in adopter bytes is this registration's
         # problem, never a reason to abort planning for its peers.
@@ -533,7 +566,7 @@ def _repository_rows(
             raise ValueError(f"Repository listed twice: {binding.repository}")
         bindings.append((key, binding))
     _prefetch({binding: (MANIFEST, "pyproject.toml") for _key, binding in bindings})
-    listed: list[tuple[str, SourceBinding, list[str]]] = []
+    listed: list[tuple[str, SourceBinding, list[str], list[dict[str, object]]]] = []
     for key, binding in bindings:
         try:
             raw = _show(binding, MANIFEST)
@@ -554,19 +587,29 @@ def _repository_rows(
                 or not isinstance(document["registrations"], list)
             ):
                 raise Malformed("repository installables manifest is not schema v1")
-            relatives = [_relative(entry, "registration path") for entry in document["registrations"]]
-            if len(set(relatives)) != len(relatives):
-                raise Malformed("repository installables manifest lists a registration twice")
         except (yaml.YAMLError, RecursionError, Malformed) as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
-        listed.append((key, binding, relatives))
-    _prefetch({binding: relatives for _key, binding, relatives in listed})
-    _prefetch_projects({binding: relatives for _key, binding, relatives in listed}, cache)
-    for key, binding, relatives in listed:
-        found: list[dict[str, object]] = []
+        # Entries validate one by one: an unsafe or repeated path is its own malformed row (which
+        # keeps the repository's other installables retained), never a reason to drop the valid
+        # registrations' name and command claims.
+        relatives: list[str] = []
+        invalid: list[dict[str, object]] = []
+        for index, entry in enumerate(document["registrations"]):
+            try:
+                relatives.append(_relative(entry, "registration path"))
+            except Malformed as error:
+                invalid.append(_row(
+                    f"{key}:#{index}", "malformed", {**binding.describe(), "registration": f"#{index}"},
+                    error=f"registrations[{index}]: {error}",
+                ))
+        listed.append((key, binding, relatives, invalid))
+    _prefetch({binding: relatives for _key, binding, relatives, _invalid in listed})
+    _prefetch_projects({binding: relatives for _key, binding, relatives, _invalid in listed}, cache)
+    for key, binding, relatives, invalid in listed:
+        found: list[dict[str, object]] = list(invalid)
         try:
-            for relative in relatives:
+            for relative in dict.fromkeys(relatives):
                 try:
                     row = _registration_rows(
                         binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=f"{key}:{relative}",
@@ -575,6 +618,9 @@ def _repository_rows(
                         raise Malformed(f"registration {relative} declares no installable")
                 except Malformed as error:
                     row = _row(f"{key}:{relative}", "malformed", {**binding.describe(), "registration": relative}, error=str(error))
+                if relatives.count(relative) > 1:
+                    # Evaluated once, but blocked: which listing was meant is ambiguous.
+                    row["state"], row["error"] = "malformed", f"repository installables manifest lists {relative} twice"
                 found.append(row)
         except committed.ReadFailed as error:
             # A partly read repository would look like one whose other registrations are absent.
