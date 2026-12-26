@@ -61,12 +61,12 @@ jobs:
           tools/run-tests payload-invocation
           --test-file tests/test_native_capture_settlement_source.py --allow-explicit-tiers
           --junit-dir qualification-evidence/native-capture-stages
-      - name: Require all five capture diagnostic controls without skips
+      - name: Require all seven capture diagnostic controls without skips
         run: >-
           tools/run-python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/native-capture-stages').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
-          assert len(cases)==5 and len({c.attrib['name'] for c in cases})==5;
+          assert len(cases)==7 and len({c.attrib['name'] for c in cases})==7;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify fail-closed cleanup observation
         run: >-

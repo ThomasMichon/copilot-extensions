@@ -16,6 +16,8 @@ CAPTURE = Path(__file__).resolve().parents[1] / "src/agent_procutil/native_captu
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell settlement diagnostics")
 @pytest.mark.parametrize("condition,code,reason", [
     ("observation-unavailable", 1, "group-observation-unavailable: Operation not permitted"),
+    ("transient-permission", 0, "settled"),
+    ("interrupted-absence", 1, "group-observation-unavailable: Operation not permitted"),
     ("group-present", 1, "group-present-at-cleanup-deadline"),
     ("directory-retained", 1, "private-directory-retained"),
     ("settled", 0, "settled"),
@@ -35,9 +37,14 @@ condition="$2"
 __native_capture_directory="$3"
 __native_capture_pid=424242
 __native_capture_settlement_reason=not-started
+poll=0
 builtin() {
+    [[ "$*" == "kill -0 -- -424242" ]] || exit 99
     if [[ "$condition" == group-present ]]; then return 0; fi
-    if [[ "$condition" == observation-unavailable ]]; then
+    if [[ "$condition" == observation-unavailable ||
+          "$condition:$poll" == transient-permission:1 ||
+          "$condition:$poll" == interrupted-absence:1 ||
+          "$condition:$poll" == interrupted-absence:3 ]]; then
         printf 'Operation not permitted\n' >&2
     else
         printf 'No such process\n' >&2
@@ -45,21 +52,30 @@ builtin() {
     return 1
 }
 sleep() {
-    if [[ "$condition" == group-present ]]; then SECONDS=$((SECONDS + 10)); fi
+    poll=$((poll + 1))
+    if [[ "$condition" == group-present || "$condition" == observation-unavailable ||
+          "$condition:$poll" == interrupted-absence:4 ]]; then
+        SECONDS=$((SECONDS + 10))
+    fi
     return 0
 }
 wait() { return 0; }
 exec 8>/dev/null
 code=0
 _native_capture_settle || code=$?
-printf '%s|%s\n' "$code" "$__native_capture_settlement_reason"
+printf '%s|%s|%s\n' "$code" "$__native_capture_settlement_reason" "$poll"
 '''
     result = subprocess.run(
         [bash, "-c", script, "settlement-control", str(CAPTURE), condition, str(directory)],
         capture_output=True, text=True, timeout=5,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == f"{code}|{reason}"
+    outcome, polls = result.stdout.strip().rsplit("|", 1)
+    assert outcome == f"{code}|{reason}"
+    if condition == "transient-permission":
+        assert polls == "3"
+    if condition == "interrupted-absence":
+        assert polls == "4"
     assert directory.exists() is (condition == "directory-retained")
 
 
