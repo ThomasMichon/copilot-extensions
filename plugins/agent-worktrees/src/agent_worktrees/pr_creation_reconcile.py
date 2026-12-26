@@ -69,20 +69,101 @@ def _legacy_publishing(
     )
 
 
+def _pushed_only_expected_sha(pr: tracking.PRRecord) -> str:
+    return (pr.head_sha or pr.creation.get("push_head", "")).strip().lower()
+
+
+def _pushed_only_publishing(
+    pr: tracking.PRRecord, record: tracking.WorktreeRecord | None = None,
+) -> bool:
+    """Recognize an unnumbered, pushed-only publishing attempt with intact proof."""
+    keys = set(pr.creation)
+    if keys not in (
+        state._RESERVATION_KEYS | state._PUBLICATION_KEYS,
+        state._RESERVATION_KEYS | state._PUBLICATION_KEYS | {"push_backup"},
+    ):
+        return False
+    if not (
+        state._bound(pr)
+        and pr.creation.get("phase") == "publishing"
+        and (record is None or pr.creation["owner"] == state.owner(record))
+        and pr.creation.get("push_binding") == state._publication_binding(pr)
+        and _is_hex_sha(pr.creation.get("push_head", "").strip().lower())
+    ):
+        return False
+    push_source = pr.creation.get("push_source", "")
+    if not push_source or (record is not None and push_source not in (record.branch, pr.branch)):
+        return False
+    if (
+        pr.number is not None
+        or pr.url
+        or pr.closed_at
+        or pr.head_observed_at
+        or pr.head_observed_api_base
+        or pr.attribution_head
+        or pr.state not in ("creating", "open")
+    ):
+        return False
+    if pr.state == "creating":
+        return pr_publication_state.unpublished(pr)
+    if not _is_hex_sha(pr.head_sha.strip().lower()):
+        return False
+    if pr.remote and pr.remote != pr.creation["remote"]:
+        return False
+    if pr.head_identity and pr.head_identity != pr.creation["identity"]:
+        return False
+    if pr.rewrite_identity and pr.rewrite_identity != pr.creation["identity"]:
+        return False
+    if pr.rewrite_owner and record is not None and pr.rewrite_owner != f"{record.worktree_id}:{pr.branch}":
+        return False
+    if pr.head_repo and pr.head_repo.casefold() != pr.repo.casefold():
+        return False
+    return True
+
+
+def _reconcile_outcome(
+    pr: tracking.PRRecord, record: tracking.WorktreeRecord | None = None,
+) -> str | None:
+    if _legacy_publishing(pr, record):
+        return "unknown"
+    if _pushed_only_publishing(pr, record):
+        return "pushed-only"
+    return None
+
+
 def retired(pr: tracking.PRRecord) -> bool:
     """Recognize only a complete local retirement receipt, never a provider merge."""
     if not getattr(pr, "creation", None):
         return False
+    keys = set(pr.creation)
+    outcome = pr.creation.get("recovery_outcome")
+    legacy_shape = (
+        outcome == "unknown"
+        and keys == state._RESERVATION_KEYS | _RECOVERY_KEYS
+        and pr_publication_state.unpublished(replace(pr, state="creating", closed_at=""))
+    )
+    pushed_only_shape = (
+        outcome == "pushed-only"
+        and keys in (
+            state._RESERVATION_KEYS | state._PUBLICATION_KEYS | _RECOVERY_KEYS,
+            state._RESERVATION_KEYS | state._PUBLICATION_KEYS | {"push_backup"} | _RECOVERY_KEYS,
+        )
+        and pr.creation.get("push_binding") == state._publication_binding(pr)
+        and _is_hex_sha(pr.creation.get("push_head", "").strip().lower())
+        and pr.number is None
+        and not pr.url
+        and not pr.head_observed_at
+        and not pr.head_observed_api_base
+        and not pr.attribution_head
+    )
     if not (
-        set(pr.creation) == state._RESERVATION_KEYS | _RECOVERY_KEYS
+        (legacy_shape or pushed_only_shape)
         and state._bound(pr)
         and pr.creation.get("phase") == "publishing"
         and pr.creation.get("recovery_contract") == CONTRACT
-        and pr.creation.get("recovery_outcome") == "unknown"
         and pr.state == "abandoned"
         and pr.closed_at == pr.creation["recovery_at"]
         and all(pr.creation[k].strip() for k in _RECOVERY_KEYS)
-        and pr_publication_state.unpublished(replace(pr, state="creating", closed_at=""))
     ):
         return False
     if not _is_hex_sha(pr.creation["recovery_head"]):
@@ -91,8 +172,27 @@ def retired(pr: tracking.PRRecord) -> bool:
     return revision.isascii() and revision.isdecimal() and int(revision) < pr.pr_revision
 
 
+def retired_pushed_only_landed(pr: tracking.PRRecord, upstream: str, cwd: str) -> bool:
+    """True iff *pr* is a retired pushed-only attempt whose pushed head landed and branch has no extra unmerged commits."""
+    if not (retired(pr) and pr.creation.get("recovery_outcome") == "pushed-only"):
+        return False
+    pushed_sha = _pushed_only_expected_sha(pr)
+    if not _is_hex_sha(pushed_sha):
+        return False
+    verdict = finalize_ref.landing(pushed_sha, upstream, cwd)
+    if verdict.ancestor is None or not verdict.landed:
+        return False
+    extra = git_ops.git(
+        "rev-list", "--count", "--end-of-options", pr.branch, f"^{pushed_sha}", f"^{upstream}", "--",
+        cwd=cwd, check=False,
+    )
+    count = extra.stdout.strip()
+    return extra.returncode == 0 and count == "0"
+
+
 def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> dict[str, Any]:
-    return {
+    outcome = pr.creation.get("recovery_outcome", "unknown")
+    payload: dict[str, Any] = {
         **base,
         "success": True,
         "state": pr.state,
@@ -100,10 +200,13 @@ def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> di
         "pr_revision": pr.pr_revision,
         "creation_reconciled": True,
         "already_reconciled": already,
-        "publication_outcome": "unknown",
+        "publication_outcome": outcome,
         "provider_closed": False,
         "claim_released": False,
     }
+    if outcome == "pushed-only":
+        payload["remote_branch_preserved"] = True
+    return payload
 
 
 def _clean_head(cwd: str) -> str:
@@ -151,12 +254,28 @@ def _remaining_deadline(deadline: float) -> float:
 
 @repository_identity_scope()
 def _verify_clean_and_landed(
-    record: tracking.WorktreeRecord, config: cfg.Config, *, deadline: float | None = None,
+    record: tracking.WorktreeRecord,
+    config: cfg.Config,
+    *,
+    deadline: float | None = None,
+    extra_commits: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     cwd = record.worktree_path
     effective_deadline = deadline if deadline is not None else time.monotonic() + _RECONCILE_BUDGET_SECONDS
     with git_acquisition_budget.acquisition_budget(effective_deadline, no_replace_objects=True):
         head_sha = _clean_head(cwd)
+        checked_extra: list[str] = []
+        for sha in extra_commits:
+            norm = sha.strip().lower()
+            if not norm or norm == head_sha or norm in checked_extra:
+                continue
+            resolved = _git(cwd, "rev-parse", "--verify", f"{norm}^{{commit}}", check=False)
+            if resolved.returncode != 0 or str(resolved.stdout).strip().lower() != norm:
+                raise ValueError(
+                    "Recorded pushed commit is unavailable in the local repository; "
+                    "verify its history before reconciling."
+                )
+            checked_extra.append(norm)
         repo = config.default_repo
         candidates = [finalize_landing.remote_ref(repo, repo.default_branch)]
         pr_base = finalize_landing.pr_base(record, repo)
@@ -175,7 +294,15 @@ def _verify_clean_and_landed(
                 continue
             checked = True
             verdict = finalize_ref.landing(head_sha, live_sha, cwd)
-            if verdict.ancestor is not None and verdict.landed:
+            if verdict.ancestor is None or not verdict.landed:
+                continue
+            extra_ok = True
+            for extra_sha in checked_extra:
+                extra_verdict = finalize_ref.landing(extra_sha, live_sha, cwd)
+                if extra_verdict.ancestor is None or not extra_verdict.landed:
+                    extra_ok = False
+                    break
+            if extra_ok:
                 return head_sha, upstream
     if saw_stale and not checked:
         raise ValueError(
@@ -184,6 +311,11 @@ def _verify_clean_and_landed(
         )
     if not checked:
         raise ValueError("Cannot verify live upstream default branch head; reconciliation refused.")
+    if extra_commits:
+        raise ValueError(
+            "Worktree source or pushed commit is not yet landed on upstream; "
+            "land or sync all relevant work before reconciling."
+        )
     raise ValueError(
         "Worktree source is not yet landed on upstream; land or sync source before reconciling."
     )
@@ -228,8 +360,12 @@ def _known_terminal_siblings(
 
 
 def _verify_remote_and_provider(
-    record: tracking.WorktreeRecord, pr: tracking.PRRecord, config: cfg.Config,
-    *, deadline: float,
+    record: tracking.WorktreeRecord,
+    pr: tracking.PRRecord,
+    config: cfg.Config,
+    *,
+    deadline: float,
+    pushed_only: bool = False,
 ) -> None:
     from .git_push_transport import pinned_destination
 
@@ -252,17 +388,44 @@ def _verify_remote_and_provider(
         fetch, urls, destination = pr_publish._remote_snapshot(remote, cwd=cwd)
         if destination.head_identity != pr.creation["identity"]:
             raise ValueError("Creation remote destination changed or is unreadable; reconciliation refused.")
+        if destination.head_repo and destination.head_repo.casefold() != pr.repo.casefold():
+            raise ValueError("Creation remote repository changed; reconciliation refused.")
         destinations = tuple(urls.stdout.splitlines())
         settings = pr_publish._transport_settings(remote, cwd=cwd)
     local = _git(cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{pr.branch}", check=False)
-    if local.returncode != 1:
-        raise ValueError("Local PR-head absence is not confirmed; reconciliation refused.")
-    with pinned_destination(remote, destinations, settings, fetch_url=fetch.stdout.rstrip("\r\n")):
-        tip = pr_publish._tip(remote, pr.branch, cwd)
-    if tip is None:
-        raise ValueError("Cannot confirm remote head absence; reconciliation refused.")
-    if tip:
-        raise ValueError("The remote PR head still exists; inspect or reconcile it instead of retiring locally.")
+    if pushed_only:
+        expected_sha = _pushed_only_expected_sha(pr)
+        if local.returncode == 0:
+            local_tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{pr.branch}^{{commit}}", check=False)
+            if local_tip.returncode != 0 or str(local_tip.stdout).strip().lower() != expected_sha:
+                raise ValueError(
+                    "Local PR branch differs from the recorded pushed commit; reconciliation refused."
+                )
+        elif local.returncode != 1:
+            raise ValueError("Cannot inspect local PR branch state; reconciliation refused.")
+        with pinned_destination(remote, destinations, settings, fetch_url=fetch.stdout.rstrip("\r\n")):
+            tip = pr_publish._tip(remote, pr.branch, cwd)
+        if tip is None:
+            raise ValueError("Cannot confirm remote PR head; reconciliation refused.")
+        if not tip:
+            raise ValueError(
+                "Remote PR head is absent; pushed-only reconciliation requires the exact "
+                "recorded remote branch and commit."
+            )
+        if tip.lower() != expected_sha:
+            raise ValueError(
+                "Remote PR head differs from the recorded pushed commit; "
+                "inspect or reconcile it instead of retiring locally."
+            )
+    else:
+        if local.returncode != 1:
+            raise ValueError("Local PR-head absence is not confirmed; reconciliation refused.")
+        with pinned_destination(remote, destinations, settings, fetch_url=fetch.stdout.rstrip("\r\n")):
+            tip = pr_publish._tip(remote, pr.branch, cwd)
+        if tip is None:
+            raise ValueError("Cannot confirm remote head absence; reconciliation refused.")
+        if tip:
+            raise ValueError("The remote PR head still exists; inspect or reconcile it instead of retiring locally.")
     token = providers.account_token_for_slug(pr.repo, prcfg)
     find_pull = getattr(provider, "find_pull_by_head", None)
     if callable(find_pull):
@@ -305,6 +468,7 @@ def _settle(
     head_sha: str,
     upstream_ref: str,
     *,
+    outcome: str,
     deadline: float,
 ) -> dict[str, Any]:
     with tracking._RecordLock(path, timeout=min(2.0, _remaining_deadline(deadline)), require_sidecar=True):
@@ -315,7 +479,7 @@ def _settle(
             or state.owner(fresh) != state.owner(record)
             or not pr_publication_state.matches(current, pr)
             or current.pr_revision != expected_revision
-            or not _legacy_publishing(current, fresh)
+            or _reconcile_outcome(current, fresh) != outcome
         ):
             raise ValueError("Creation authority changed during observation; reconciliation refused.")
         at = tracking._now_iso()
@@ -323,7 +487,7 @@ def _settle(
         current.creation = {
             **current.creation,
             "recovery_contract": CONTRACT,
-            "recovery_outcome": "unknown",
+            "recovery_outcome": outcome,
             "recovery_reason": reason.strip(),
             "recovery_actor": actor,
             "recovery_at": at,
@@ -343,10 +507,12 @@ def _dry_run_result(
     pr: tracking.PRRecord,
     *,
     already: bool,
+    outcome: str = "unknown",
     head_sha: str = "",
     upstream_ref: str = "",
 ) -> dict[str, Any]:
-    return {
+    resolved_outcome = pr.creation.get("recovery_outcome", outcome) if already else outcome
+    payload: dict[str, Any] = {
         **base,
         "success": True,
         "dry_run": True,
@@ -358,10 +524,13 @@ def _dry_run_result(
         "pr_revision": pr.pr_revision,
         "head_sha": head_sha or pr.creation.get("recovery_head", ""),
         "upstream_ref": upstream_ref or pr.creation.get("recovery_upstream", ""),
-        "publication_outcome": "unknown",
+        "publication_outcome": resolved_outcome,
         "provider_closed": False,
         "claim_released": False,
     }
+    if resolved_outcome == "pushed-only":
+        payload["remote_branch_preserved"] = True
+    return payload
 
 
 def reconcile_creation(
@@ -429,25 +598,54 @@ def reconcile_creation(
                 raise ValueError(
                     "Unpublished reserved attempts should use pr-abandon --creation / cancel-creation."
                 )
-            if not _legacy_publishing(pr, record):
+            outcome = _reconcile_outcome(pr, record)
+            if outcome is None:
                 raise ValueError(
                     "No qualified ambiguous publishing reservation: numbered, prepared, changed, "
                     "or owner-mismatched attempts cannot be locally retired by this contract."
                 )
-            head_sha, upstream_ref = _verify_clean_and_landed(record, config, deadline=deadline)
-            _verify_remote_and_provider(record, pr, config, deadline=deadline)
+            pushed_only = outcome == "pushed-only"
+            extra_commits: tuple[str, ...] = ()
+            if pushed_only:
+                expected_sha = _pushed_only_expected_sha(pr)
+                prepared_sha = pr.creation.get("push_head", "").strip().lower()
+                extra_commits = tuple(dict.fromkeys(s for s in (expected_sha, prepared_sha) if s))
+            head_sha, upstream_ref = _verify_clean_and_landed(
+                record, config, deadline=deadline, extra_commits=extra_commits,
+            )
+            _verify_remote_and_provider(
+                record, pr, config, deadline=deadline, pushed_only=pushed_only,
+            )
             if dry_run:
                 return _dry_run_result(
-                    base, pr, already=False, head_sha=head_sha, upstream_ref=upstream_ref,
+                    base, pr, already=False, outcome=outcome,
+                    head_sha=head_sha, upstream_ref=upstream_ref,
                 )
             with pr_publish.publish_lock(record.worktree_path, acquire_timeout=_remaining_deadline(deadline)):
                 if pr_publish.push_identity(pr.creation["remote"], cwd=record.worktree_path) != pr.creation["identity"]:
                     raise ValueError("Creation destination changed during observation; reconciliation refused.")
                 if _clean_head(record.worktree_path) != head_sha:
                     raise ValueError("Worktree source changed during observation; reconciliation refused.")
+                if pushed_only:
+                    local_check = _git(
+                        record.worktree_path, "show-ref", "--verify", "--quiet",
+                        f"refs/heads/{pr.branch}", check=False,
+                    )
+                    if local_check.returncode == 0:
+                        local_tip = _git(
+                            record.worktree_path, "rev-parse", "--verify",
+                            f"refs/heads/{pr.branch}^{{commit}}", check=False,
+                        )
+                        if (
+                            local_tip.returncode != 0
+                            or str(local_tip.stdout).strip().lower() != _pushed_only_expected_sha(pr)
+                        ):
+                            raise ValueError("Local PR branch changed during observation; reconciliation refused.")
+                    elif local_check.returncode != 1:
+                        raise ValueError("Cannot inspect local PR branch during settlement; reconciliation refused.")
                 return _settle(
                     base, path, record, pr, expected_revision, reason, head_sha, upstream_ref,
-                    deadline=deadline,
+                    outcome=outcome, deadline=deadline,
                 )
     except OwnedCleanupError:
         raise

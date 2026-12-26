@@ -598,11 +598,9 @@ def run_create(
         })
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
-            if ledger is not None:
-                replayed = ledger.lookup(scope, raw_key, fp)
-                if replayed is not None:
-                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
-                    return 0
+            if ledger is not None and (replayed := ledger.lookup(scope, raw_key, fp)) is not None:
+                print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                return 0
             if explicit_head is None:
                 git_push_branch(
                     head, cwd=cwd, dry_run=True, expected_head=source_head_sha or None,
@@ -615,8 +613,14 @@ def run_create(
                 cwd=cwd, worktree_id=worktree_id, source_head_sha=source_head_sha,
                 peer_prefix=peer_prefix,
             )
+        preflight_token: Any = None
+        if ledger is not None and (replayed := ledger.lookup(scope, raw_key, fp)) is not None:
+            print(json.dumps(replayed, indent=2, sort_keys=True) if json_mode else f"replayed: {replayed.get('url', '')}")
+            return 0
         if not getattr(args, "no_open", False):
             enforce_driver_mutation(driver, config, "create_pull")
+            from .protocol_token_command import preflight_driver_token
+            preflight_token = preflight_driver_token(driver, config)
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
         # and conflicting key reuse fails before publishing any commit.
@@ -707,14 +711,10 @@ def run_create(
                         driver, repo, config=config, source_head_sha=source_head_sha,
                     )
                     ledger.mark_dispatched(scope, raw_key, token, attempt_meta=attempt_meta)
-                result = driver.create_pull(
-                    repo,
-                    head=head,
-                    base=base,
-                    title=eff_title,
-                    body=eff_body,
-                    draft=bool(getattr(args, "draft", False)),
-                    config=config,
+                from .protocol_token_command import create_pull_with_token
+                result = create_pull_with_token(
+                    driver, repo, head=head, base=base, title=eff_title, body=eff_body,
+                    draft=bool(getattr(args, "draft", False)), config=config, token=preflight_token,
                 )
             except Exception as exc:
                 if ledger is not None:
