@@ -205,10 +205,7 @@ def resume_worker_keyed(
         receipt = _parse_keyed_send_receipt(result, idempotency_key=idempotency_key)
         if receipt is None:
             return False
-        if (
-            receipt.get("outcome") == "duplicate"
-            and receipt.get("delivery_state") == "queued"
-        ):
+        if receipt.get("outcome") == "duplicate":
             _ensure_queued_duplicate_awake(
                 exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
             )

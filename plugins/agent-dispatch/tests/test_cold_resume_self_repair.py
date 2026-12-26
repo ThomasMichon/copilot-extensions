@@ -705,7 +705,7 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
     ]
 
-    # Already handoff_committed duplicate succeeds without probing status/waking.
+    # Committed duplicate on a stopped session also probes status and wakes without replaying.
     resume_calls.clear()
     monkeypatch.setattr(
         bridge,
@@ -725,7 +725,21 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         ),
     )
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
-    assert resume_calls == []
+    assert [argv for argv, _t in resume_calls] == [
+        ["agent-bridge", "--json", "status", "sess-1"],
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
+    ]
+
+    # Committed duplicate on an already-idle session succeeds after status probe without waking.
+    resume_calls.clear()
+
+    def fake_capture_idle(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kw.get("timeout")))
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture_idle)
+    assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
+    assert [argv for argv, _t in resume_calls] == [["agent-bridge", "--json", "status", "sess-1"]]
 
     # Terminal non-delivery states (removed, target_changed) and incompatible bridges fail closed.
     for bad in (
@@ -1048,3 +1062,62 @@ def test_cold_resume_upgrade_does_not_resend_pre_upgrade_unkeyed_live_reservatio
     done_res = queue.get_reservation(res.key)
     assert done_task is not None and done_task.status == Status.STARTED
     assert done_res is not None and done_res.startup_complete is True
+
+
+def test_cold_resume_storage_failures_defer_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_dispatch import bridge, spawn_cold_resume
+
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+
+    # 1. Marker write failure defers BEFORE publishing an incomplete reservation or calling bridge.
+    monkeypatch.setattr(spawn_cold_resume, "_record_cold_resume_key", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda *_a, **_k: pytest.fail("must defer before bridge call when marker write fails"),
+    )
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=100.0) == 0
+    still_cold = queue.get_reservation(res.key)
+    assert still_cold is not None and still_cold.state == SpawnState.COLD
+    assert sup._resume_retry_after.get(res.key, 0.0) > 100.0
+
+    # 2. Corrupt/unreadable marker on disk causes LIVE repair to back off without clearing resume_requested.
+    pending = queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    marker_path = spawn_cold_resume._cold_resume_key_path(sup, res.key, pending.startup_revision)
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text("{corrupt-json", encoding="utf-8")
+
+    restarted = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert restarted.release_resumed_cold_tasks(now=800.0) == 0
+    after_task = queue.get(task.id)
+    after_res = queue.get_reservation(res.key)
+    assert after_task is not None and after_task.status == Status.SUSPENDED
+    assert after_task.resume_requested is True
+    assert after_res is not None and after_res.startup_complete is False
+    assert restarted._resume_retry_after.get(res.key, 0.0) > 800.0
