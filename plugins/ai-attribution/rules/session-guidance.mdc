@@ -3,4 +3,4 @@ description: 'Locate publication context'
 alwaysApply: true
 ---
 
-Prefer `ai-attribution` before publishing: classify audience, sanitize, disclose as required and verify the live result. Read `instructions/ai-attribution/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.
+Prefer `ai-attribution` before publishing: classify audience, sanitize, disclose as required and verify the live result.
