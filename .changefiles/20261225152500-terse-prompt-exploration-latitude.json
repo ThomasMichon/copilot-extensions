@@ -1,0 +1,21 @@
+{
+  "comment": "Clarify terse-prompt exploration latitude, active charter progression, and self-merge execution across always-on rules while trimming duplicate defensive prose.",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-harness",
+      "type": "patch"
+    }
+  ]
+}

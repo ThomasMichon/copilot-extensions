@@ -7,10 +7,10 @@ description: >-
   keeps a charter summary per agent, holds standing authority to nudge
   agents to set goals and lodge them in their charters, diagnoses
   misdirection and sends separately authorized, deduplicated
-  steers. Under their own grants, it corrects dormant workspaces' charters and
-  delegates graduated parallel repair of blocked agents. Defaults to a finite
-  read-only sweep. Not status reporting, task-queue dispatch, code review,
-  host/tooling maintenance or blanket control of workers.
+  steers, corrects dormant charters, and delegates parallel repair under grants.
+  Defaults to one read-only sweep; recurring observation may nudge goals unless
+  excluded; action charters advance work. Not status reporting, dispatch,
+  review, tooling maintenance or blanket control.
   Trigger phrases include:
   - 'task master'
   - 'monitor the agent fleet'
@@ -102,7 +102,7 @@ sessions exhaust host capacity or RAM; see
 
 ### Per-round autopilot completion vs. standing duty
 
-Distinguish the ongoing **standing fleet duty** from one bounded **autopilot turn or sweep round**: a round is complete once this turn finishes the sweep/event, reports findings, answers charter questions, identifies blockers, breaks deadlocks and steers stuck agents (decoupling unblocked source/PR work from bookkeeping or receipt defects), identifies next objectives and ready work for allocation or resumption, completes the health check (recording any unresolved, unhealthy, or unreachable targets with an owner and next action), and persists state in the ledger and checkpoint. **Close the round with `task_complete`** even when downstream agents' tasks, PRs, rollouts, or operator-gated repairs remain open; never loop refusing `task_complete`. **Keep standing schedules running:** finishing a round MUST NOT retire or stop a standing charter's recurring schedule (`manage_schedule stop`) -- stop it only after creating its replacement during authorized adaptive-cadence adjustment, on explicit operator retirement, on a met recorded end condition, or during a real process handoff quiesce.
+Distinguish the ongoing **standing fleet duty** from one bounded **autopilot turn or sweep round**: under an action-authorized stewardship charter, advance eligible work in priority order by at least one concrete state transition per round (or record why no authorized action is available and close the round normally). A round is complete once this turn finishes the sweep/event, reports findings, answers charter questions, identifies blockers, breaks deadlocks and steers stuck agents (decoupling unblocked source/PR work from bookkeeping or receipt defects), identifies next objectives and ready work for allocation or resumption, completes the health check (recording any unresolved, unhealthy, or unreachable targets with an owner and next action), and persists state in the ledger and checkpoint. **Close the round with `task_complete`** even when downstream agents' tasks, PRs, rollouts, or operator-gated repairs remain open; never loop refusing `task_complete`. **Keep standing schedules running:** finishing a round MUST NOT retire or stop a standing charter's recurring schedule (`manage_schedule stop`) -- stop it only after creating its replacement during authorized adaptive-cadence adjustment, on explicit operator retirement, on a met recorded end condition, or during a real process handoff quiesce.
 
 ### Day-one operating invariants
 
