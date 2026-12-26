@@ -436,6 +436,8 @@ def run_local_headless_lane_v2(
         ),
         workspace_no_pair=bool(getattr(args, "no_pair", False)),
         bridge_copilot_args=copilot_args,
+        bridge_model=model_name,
+        bridge_effort=effort_name,
     )
     print(
         f"agent-dispatch supervise (core_v2): supervisor_id={supervisor_id} "
@@ -690,6 +692,8 @@ def mixed_v2_reconciler(
             only_v2_managed=True,
             workspace_no_pair=bool(getattr(args, "no_pair", False)),
             bridge_copilot_args=copilot_args,
+            bridge_model=model_name,
+            bridge_effort=effort_name,
         )
         stores.append(st)
         supervisors.append(sup)

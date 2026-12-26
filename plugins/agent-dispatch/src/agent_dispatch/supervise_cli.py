@@ -146,12 +146,14 @@ def _validate_spec_charter_mode(spec: dict[str, Any]) -> None:
             raise SystemExit("CI repair bindings require a local headless lane")
         if spec.get("cli_labels") or spec.get("script_labels") or spec.get("labels") != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a dedicated label-gated headless lane")
+    if (spec.get("model") or spec.get("reasoning_effort")) and (
+        spec.get("restricted_worker") is not None or spec.get("ci_repair_bindings") is not None
+    ):
+        raise SystemExit("supervise register: --spec model/reasoning_effort unsupported with restricted_worker/ci_repair_bindings.")
     if spec.get("charter") or spec.get("model") or spec.get("reasoning_effort"):
         backend = spec.get("embody_backend")
         if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
-            raise SystemExit(
-                "supervise register: --spec charter/model/reasoning_effort require a fully headless lane."
-            )
+            raise SystemExit("supervise register: --spec charter/model/reasoning_effort require a fully headless lane.")
 
 
 def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
@@ -752,10 +754,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
         if getattr(args, "pool", None) or backend != "headless" or cli_labels or script_labels or args.label != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a local label-gated headless lane")
     if charter and (backend in ("cli", "script") or cli_labels or script_labels):
-        print(
-            "agent-dispatch supervise: --charter requires a fully headless lane.",
-            file=sys.stderr,
-        )
+        print("agent-dispatch supervise: --charter requires a fully headless lane.", file=sys.stderr)
         return 2
     from .wake_filter import validate_headless_only_overrides, validate_idle_nudge_interval
     try:

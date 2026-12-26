@@ -608,6 +608,10 @@ def _validate_lane_preferences_and_wake_filter(spec: dict[str, Any]) -> None:
             raise RegistrationError(
                 "'model'/'reasoning_effort' are only supported for a fully headless lane"
             )
+        if spec.get("restricted_worker") is not None or spec.get("ci_repair_bindings") is not None:
+            raise RegistrationError(
+                "'model'/'reasoning_effort' are not supported with restricted_worker or ci_repair_bindings lanes"
+            )
     interval = spec.get("idle_nudge_interval")
     if interval is not None and (
         isinstance(interval, bool)

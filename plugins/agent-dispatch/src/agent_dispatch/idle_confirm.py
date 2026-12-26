@@ -148,6 +148,8 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
         if fleet is not None:
             payload["_idle_host"] = fleet[0]
         if callable(wake_filter_fn):
+            from agent_procutil.owned_process import OwnedCleanupError
+
             if filter_elapsed >= filter_budget:
                 log.info(
                     "wake filter cycle budget (%.1fs) reached; deferring remaining idle re-checks",
@@ -157,6 +159,8 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
             started = time.monotonic()
             try:
                 decision = wake_filter_fn(task, res)
+            except OwnedCleanupError:
+                raise
             except Exception:
                 filter_elapsed += time.monotonic() - started
                 log.exception("wake filter raised for task %s; suppressing wake this interval", tid)

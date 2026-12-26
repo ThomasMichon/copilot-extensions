@@ -21,12 +21,11 @@ from __future__ import annotations
 import json
 import logging
 import math
-import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .procutil import no_window_kwargs
+from .procutil import run_background_capture
 from .queue_records import Status
 
 log = logging.getLogger("agent-dispatch.supervisor")
@@ -98,7 +97,7 @@ def validate_headless_only_overrides(
     args: Any, *, backend: str, cli_labels: Sequence[str], script_labels: Sequence[str],
     context: str,
 ) -> None:
-    """Reject ``--model``/``--reasoning-effort`` on any non-headless lane."""
+    """Reject ``--model``/``--reasoning-effort`` on any non-headless or specialized lane."""
     if not (getattr(args, "model", None) or getattr(args, "reasoning_effort", None)):
         return
     if backend in ("cli", "script") or cli_labels or script_labels:
@@ -106,6 +105,11 @@ def validate_headless_only_overrides(
             f"{context}: --model/--reasoning-effort are only supported for a fully "
             "headless lane today -- drop --embody-backend cli/script and any "
             "--cli-label/--script-label, or drop --model/--reasoning-effort."
+        )
+    if getattr(args, "restricted_worker", None) or getattr(args, "ci_repair_bindings", None):
+        raise ValueError(
+            f"{context}: --model/--reasoning-effort are not supported with "
+            "--restricted-worker or --ci-repair-bindings."
         )
 
 
@@ -186,21 +190,18 @@ def make_command_wake_filter(
             "reservation": reservation,
             "default_message": idle_confirm_message(task),
         }
-        try:
-            proc = subprocess.run(  # noqa: S603 -- validated operator-configured argv
-                argv,
-                input=json.dumps(request, default=str),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-                **no_window_kwargs(),
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
+        # Use owned process-tree capture so a timed-out filter (including venv
+        # launchers and child processes) is terminated cleanly; OwnedCleanupError
+        # propagates intentionally rather than being masked as a timeout.
+        proc = run_background_capture(
+            argv,
+            timeout=timeout,
+            input_text=json.dumps(request, default=str),
+        )
+        if proc is None:
             log.warning(
-                "wake filter command failed for task %s (%s); suppressing wake this interval",
+                "wake filter command failed or timed out for task %s; suppressing wake this interval",
                 task.get("id"),
-                exc,
             )
             return WakeDecision(wake=False, reason="wake_filter_error")
         if proc.returncode != 0:

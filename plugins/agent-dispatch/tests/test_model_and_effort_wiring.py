@@ -290,3 +290,42 @@ def test_embody_fleet_headless_falls_back_to_ssh_on_426_for_model_override(
     assert ssh_cmds
     assert "--model gpt-6.2-sol" in ssh_cmds[0][-1]
     assert "--effort high" in ssh_cmds[0][-1]
+
+
+def test_v2_bridge_adapter_sends_structured_model_and_effort_and_rejects_specialized_lanes() -> None:
+    from agent_dispatch.core_v2.bridge_adapter import HttpKeyedBridgeClient
+    from agent_dispatch.registrations import _validate_lane_preferences_and_wake_filter
+    from agent_dispatch.wake_filter import validate_headless_only_overrides
+
+    adapter = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:9999",
+        token="tok",
+        copilot_args=["--agent", "reviewer"],
+        model="gpt-6.2-sol",
+        effort="high",
+    )
+    assert adapter._model == "gpt-6.2-sol"
+    assert adapter._effort == "high"
+
+    with pytest.raises(RegistrationError, match="restricted_worker or ci_repair_bindings"):
+        _validate_lane_preferences_and_wake_filter(
+            {
+                "all_repos": True,
+                "labels": ["ci-repair"],
+                "ci_repair_bindings": [{"venue": "v"}],
+                "model": "gpt-6.2-sol",
+            }
+        )
+    with pytest.raises(RegistrationError, match="restricted_worker or ci_repair_bindings"):
+        _validate_lane_preferences_and_wake_filter(
+            {
+                "all_repos": True,
+                "restricted_worker": {"provider": "p"},
+                "reasoning_effort": "high",
+            }
+        )
+    ns = type("Args", (), {"model": "gpt-6.2-sol", "reasoning_effort": None, "restricted_worker": "{}", "ci_repair_bindings": None})()
+    with pytest.raises(ValueError, match="restricted-worker"):
+        validate_headless_only_overrides(
+            ns, backend="headless", cli_labels=[], script_labels=[], context="supervise"
+        )

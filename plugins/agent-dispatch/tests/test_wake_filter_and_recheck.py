@@ -271,3 +271,23 @@ def test_slow_wake_filter_respects_cycle_budget(
     assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
     # After 2 filters (20s >= 15s budget), the 3rd task is deferred to the next cycle.
     assert len(evaluated) == 2
+
+
+def test_wake_filter_propagates_owned_cleanup_error(tmp_path: Path) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    _queue, client, _task, _res = _started_idle_task(tmp_path)
+
+    def cleanup_failed(_t: dict[str, Any], _r: dict[str, Any]) -> WakeDecision:
+        raise OwnedCleanupError(None, phase="terminate", cause=RuntimeError("job cleanup unresolved"))
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        wake_filter_fn=cleanup_failed,
+        local_body_activity_fn=lambda _sid: "IDLE",
+    )
+    with pytest.raises(OwnedCleanupError):
+        sup.nudge_idle_headless_tasks(now=1000.0)
