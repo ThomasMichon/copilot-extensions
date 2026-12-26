@@ -15,7 +15,8 @@ import os
 import platform
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -712,35 +713,51 @@ def lock_pid_state(
     return copilot_pid_state(pid)
 
 
-def session_liveness(
-    session_id: str | None,
-    *,
-    expected_births: dict[int, str | int] | None = None,
-) -> Liveness:
-    """``live`` when a Copilot CLI holds one of the session's ``inuse.<pid>.lock``
-    files, ``dead`` when its conversation is on this machine and every lock
-    is provably stale (or there are none), else ``unknown``."""
+def _session_lock_files(session_id: str | None) -> list[Path] | None:
     if not session_id:
-        return "unknown"
+        return None
     try:
         sdir = sessions._session_state_dir() / session_id
         if not sdir.is_dir() or sessions._is_detached_session(sdir):
-            return "unknown"
+            return None
         # scandir, not glob: glob can swallow an unreadable directory and
         # return nothing, which would read as "no live lock".
         with os.scandir(sdir) as entries:
-            lock_files = [
+            return [
                 Path(e.path) for e in entries
                 if e.name.startswith("inuse.") and e.name.endswith(".lock")
             ]
     except OSError:
+        return None
+
+
+def _positive_pid(pid: object) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def session_liveness(
+    session_id: str | None,
+    *,
+    expected_births: dict[int, str | int] | None = None,
+    exclude_pids: Collection[int] = (),
+) -> Liveness:
+    """Check for live Copilot locks outside the excluded processes.
+
+    ``dead`` requires a local conversation whose remaining locks are all
+    provably stale (or absent); a failed probe is ``unknown``.
+    """
+    lock_files = _session_lock_files(session_id)
+    if lock_files is None:
         return "unknown"
+    excluded = {pid for pid in exclude_pids if _positive_pid(pid)}
     unknown = False
     for lock in lock_files:
         try:
             pid = int(lock.stem.split(".")[1])
         except (IndexError, ValueError):
             unknown = True
+            continue
+        if pid in excluded:
             continue
         birth = expected_births.get(pid) if expected_births else None
         state = lock_pid_state(pid, lock_path=lock, expected_birth=birth)
@@ -749,6 +766,167 @@ def session_liveness(
         if state is None:
             unknown = True
     return "unknown" if unknown else "dead"
+
+
+def _safe_identifier(value: object) -> bool:
+    return (
+        isinstance(value, str) and bool(value)
+        and not any(c in value for c in "/\\:") and value not in (".", "..")
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionLockProbe:
+    """Bounded single-scan lock evidence for one session directory."""
+
+    present: bool
+    live_pids: frozenset[int]
+    unknown: bool
+
+    def liveness(self, *, exclude_pids: Collection[int] = ()) -> Liveness:
+        if not self.present:
+            return "unknown"
+        excluded = {pid for pid in exclude_pids if _positive_pid(pid)}
+        if self.live_pids - excluded:
+            return "live"
+        return "unknown" if self.unknown else "dead"
+
+
+def probe_session_locks(
+    session_id: str | None,
+    *,
+    expected_births: dict[int, str | int] | None = None,
+) -> SessionLockProbe:
+    """Scan ``session_id``'s lock directory once and classify every lock holder."""
+    if not _safe_identifier(session_id):
+        return SessionLockProbe(False, frozenset(), True)
+    lock_files = _session_lock_files(session_id)
+    if lock_files is None:
+        return SessionLockProbe(False, frozenset(), True)
+    live: set[int] = set()
+    unknown = False
+    for lock in lock_files:
+        try:
+            pid = int(lock.name.removeprefix("inuse.").removesuffix(".lock"))
+        except ValueError:
+            unknown = True
+            continue
+        if pid <= 0:
+            unknown = True
+            continue
+        birth = expected_births.get(pid) if expected_births else None
+        state = lock_pid_state(pid, lock_path=lock, expected_birth=birth)
+        if state is True:
+            live.add(pid)
+        elif state is None:
+            unknown = True
+    return SessionLockProbe(True, frozenset(live), unknown)
+
+
+def live_session_pids(session_id: str | None) -> set[int]:
+    """Return verified live Copilot PIDs for the exact session's lock files."""
+    return set(probe_session_locks(session_id).live_pids)
+
+
+def verified_switcher_pid(
+    session_id: str | None, *,
+    pid: int | None = None,
+    probe: SessionLockProbe | None = None,
+) -> int | None:
+    """Return the single corroborated live PID registering ``session_id``, or None."""
+    evidence = probe if probe is not None else probe_session_locks(session_id)
+    if not evidence.live_pids:
+        return None
+    if pid is not None:
+        return pid if _positive_pid(pid) and pid in evidence.live_pids else None
+    return next(iter(evidence.live_pids)) if not evidence.unknown and len(evidence.live_pids) == 1 else None
+
+
+def session_copilot_pid(
+    session_id: str | None, *,
+    pid: int | None = None,
+    payload: dict[str, Any] | None = None,
+    resident: bool = False,
+    probe: SessionLockProbe | None = None,
+) -> int | None:
+    """Resolve the registering caller's Copilot PID without falling back to historical holders."""
+    evidence = probe if probe is not None else probe_session_locks(session_id)
+    explicit = pid if _positive_pid(pid) else None
+    ancestors = _hook_ancestors(payload)
+    if not ancestors and not resident and payload is not None:
+        ancestors = _current_process_ancestors()
+    for ancestor in ancestors:
+        if ancestor in evidence.live_pids:
+            return explicit if explicit is not None and explicit != ancestor else ancestor
+        state = copilot_pid_state(ancestor)
+        if state is True or state is None:
+            return explicit if explicit is not None else ancestor
+    if explicit is not None:
+        return explicit
+    return next(iter(evidence.live_pids)) if not evidence.unknown and len(evidence.live_pids) == 1 else None
+
+
+def session_shares_verified_pid(
+    bound_session: str | None,
+    session_id: str | None,
+    *,
+    pid: int | None = None,
+    incoming_probe: SessionLockProbe | None = None,
+) -> bool:
+    """True when the corroborated registering PID also holds ``bound_session``."""
+    if not bound_session or not session_id or bound_session == session_id:
+        return False
+    switcher = verified_switcher_pid(session_id, pid=pid, probe=incoming_probe)
+    return switcher is not None and switcher in probe_session_locks(bound_session).live_pids
+
+
+def head_replaced_by_same_process(
+    head_session: str | None,
+    session_id: str | None,
+    *,
+    pid: int | None = None,
+    head_probe: SessionLockProbe | None = None,
+    incoming_probe: SessionLockProbe | None = None,
+) -> bool:
+    """Only the single corroborated switcher PID may displace a live head."""
+    if not head_session or not session_id or head_session == session_id:
+        return False
+    switcher = verified_switcher_pid(session_id, pid=pid, probe=incoming_probe)
+    if switcher is None:
+        return False
+    head_evidence = head_probe if head_probe is not None else probe_session_locks(head_session)
+    return switcher in head_evidence.live_pids and head_evidence.liveness(exclude_pids=(switcher,)) == "dead"
+
+
+def activate_switched_session_binding(
+    project: str, worktree_id: str, bound_session: str, session_id: str, *,
+    pid: int | None = None, payload: dict[str, Any] | None = None, resident: bool = False,
+) -> str | None:
+    """Keep a stale launch binding when the record or shared verified PID confirms association."""
+    from . import config as cfg
+    from . import tracking
+
+    if not _safe_identifier(worktree_id):
+        return None
+    previous = cfg.active_project()
+    matches = False
+    cfg.set_active_project(project)
+    try:
+        record = tracking.load_record(cfg.tracking_dir() / f"{worktree_id}.yaml")
+        if record.session_entry(session_id) is not None:
+            matches = True
+        elif record.session_entry(bound_session) is not None:
+            incoming_probe = probe_session_locks(session_id)
+            corroborated = session_copilot_pid(
+                session_id, pid=pid, payload=payload, resident=resident, probe=incoming_probe,
+            )
+            matches = session_shares_verified_pid(
+                bound_session, session_id, pid=corroborated, incoming_probe=incoming_probe,
+            )
+        return worktree_id if matches else None
+    finally:
+        if not matches:
+            cfg.set_active_project(previous)
 
 
 def session_process_owns_hold(session_id: str, pid: int, start_time: str) -> bool:
