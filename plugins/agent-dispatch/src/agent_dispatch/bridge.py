@@ -676,7 +676,7 @@ def resume_worker(
     if trace:
         trace.finish(result=completed)
     if completed.returncode == 69 and _is_dormant_resume_required(completed):
-        resume_timeout = max(policy.communication, min(policy.process, 180.0))
+        resume_timeout = min(policy.process, 180.0)
         if _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout):
             retry_trace = begin(
                 exe, argv, prompt_input=prompt, input_reference=session_id,

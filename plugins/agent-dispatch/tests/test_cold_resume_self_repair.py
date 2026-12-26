@@ -492,19 +492,55 @@ def test_guarded_cold_rollback_works_through_resolving_client_and_fails_closed_o
 
 
 def test_cold_resume_skips_tasks_not_matching_supervisor_pool(tmp_path: Path) -> None:
-    queue, client, _task, res = _suspended_cold_task(tmp_path)
+    queue, client, task, res = _suspended_cold_task(tmp_path)
     # A sibling lane on the same repo rejecting "review" must not touch this COLD task.
     other_lane = Supervisor(
         client,
         spawn_fn=lambda _: pytest.fail("no spawn"),
         repo=TEST_REPO,
         reject_labels=["review"],
+        supervisor_id="host:general-worker",
         local_resume_fn=lambda *_args: pytest.fail("non-matching pool must not resume cold task"),
         local_body_target_dir_fn=lambda _sid: None,
     )
     assert other_lane.release_resumed_cold_tasks(now=1000.0) == 0
     still_cold = queue.get_reservation(res.key)
     assert still_cold is not None and still_cold.state == SpawnState.COLD
+
+    # Conversely, a lane that already owns a reservation keeps accounting and
+    # cold-resume ownership even after gaining a reject filter for that label.
+    owned_task = queue.create("Already owned", labels=["review"])
+    owned_res, _ = queue.reserve_spawn(owned_task.id, reserved_by="host:general-worker")
+    queue.record_spawn(
+        owned_res.key,
+        session_handle="local-body:sess-owned",
+        worktree="wt-owned",
+        startup_complete=True,
+        startup_revision=owned_res.startup_revision,
+    )
+    queue.claim_one("host/wt-owned", task_id=owned_task.id)
+    queue.start(owned_task.id, "host/wt-owned")
+    queue.suspend(owned_task.id, "host/wt-owned", reason="awaiting steer")
+    queue.record_cold(owned_res.key, startup_revision=owned_res.startup_revision)
+    queue.submit_steer(owned_task.id, fields={"decision": "continue"}, sender="operator")
+    resumed_sids: list[str] = []
+
+    def _record_resume(sid: str, _prompt: str) -> bool:
+        resumed_sids.append(sid)
+        return True
+
+    owner_lane = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        reject_labels=["review"],
+        supervisor_id="host:general-worker",
+        local_resume_fn=_record_resume,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert owner_lane._matches_pool(client.get(owned_task.id))
+    assert owner_lane.release_resumed_cold_tasks(now=1000.0) == 1
+    assert resumed_sids == ["sess-owned"]
 
 
 def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
@@ -514,7 +550,7 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     from agent_dispatch import bridge
 
     send_calls: list[list[str]] = []
-    resume_calls: list[list[str]] = []
+    resume_calls: list[tuple[list[str], float | None]] = []
 
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
 
@@ -526,8 +562,8 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
             )
         return subprocess.CompletedProcess(cmd, 0, "ok", "")
 
-    def fake_capture(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        resume_calls.append(list(argv))
+    def fake_capture(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kwargs.get("timeout")))
         return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
@@ -535,7 +571,15 @@ def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
     assert bridge.resume_worker("sess-1", "continue") is True
     assert len(send_calls) == 2
     assert resume_calls == [
-        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"]
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 180.0)
+    ]
+
+    # Process ceiling strictly caps the wake timeout even when communication > process.
+    send_calls.clear()
+    resume_calls.clear()
+    assert bridge.resume_worker("sess-1", "continue", timeout=30.0, startup_process=5.0) is True
+    assert resume_calls == [
+        (["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"], 5.0)
     ]
 
     # Non-dormant exit 69 still fails closed without calling resume.

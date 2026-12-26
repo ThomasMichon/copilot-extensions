@@ -99,6 +99,29 @@ def _is_pool_bound_with_assignment(reservation: dict[str, Any]) -> bool:
     )
 
 
+def _eligible_for_cold_resume(
+    supervisor: Any,
+    task: dict[str, Any],
+    reservation: dict[str, Any],
+) -> bool:
+    """Return True if this supervisor lane may resume or repair ``reservation``.
+
+    ``_matches_pool`` stays ownership-preserving for accounting and cleanup when
+    a lane gains a reject filter. Cold-resume and stranded-resume sweeps reject
+    tasks carrying a rejected label unless this exact supervisor created the
+    reservation (``reserved_by == supervisor_id``), preventing sibling catch-all
+    lanes from touching another lane's cold body while keeping owned tasks intact.
+    """
+    if not supervisor._matches_pool(task):
+        return False
+    rejected = getattr(supervisor, "reject_labels", None)
+    if rejected and (rejected & set(task.get("labels") or [])):
+        sup_id = getattr(supervisor, "supervisor_id", None)
+        if not sup_id or reservation.get("reserved_by") != sup_id:
+            return False
+    return True
+
+
 def _rollback_failed_cold_resume(
     supervisor: Any,
     key: str,
@@ -234,7 +257,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
         status = task.get("status")
         is_suspended_resume = status == Status.SUSPENDED and bool(task.get("resume_requested"))
         is_started_unfinalized = status == Status.STARTED
-        if not supervisor._matches_pool(task) or not owner or not (
+        if not _eligible_for_cold_resume(supervisor, task, res) or not owner or not (
             is_suspended_resume or is_started_unfinalized
         ):
             continue
@@ -372,7 +395,11 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
         except DispatchError:
             continue
         owner = task.get("owner")
-        if not supervisor._matches_pool(task) or task.get("status") != Status.SUSPENDED or not owner:
+        if (
+            not _eligible_for_cold_resume(supervisor, task, res)
+            or task.get("status") != Status.SUSPENDED
+            or not owner
+        ):
             continue
         try:
             current = supervisor.client.get_reservation(key)
