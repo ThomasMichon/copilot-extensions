@@ -173,11 +173,21 @@ def retired(pr: tracking.PRRecord) -> bool:
 
 
 def retired_pushed_only_landed(pr: tracking.PRRecord, upstream: str, cwd: str) -> bool:
-    """True iff *pr* is a retired pushed-only attempt whose local branch landed on *upstream*."""
+    """True iff *pr* is a retired pushed-only attempt whose pushed head landed and branch has no extra unmerged commits."""
     if not (retired(pr) and pr.creation.get("recovery_outcome") == "pushed-only"):
         return False
-    verdict = finalize_ref.landing(pr.branch, upstream, cwd)
-    return verdict.ancestor is not None and verdict.landed
+    pushed_sha = _pushed_only_expected_sha(pr)
+    if not _is_hex_sha(pushed_sha):
+        return False
+    verdict = finalize_ref.landing(pushed_sha, upstream, cwd)
+    if verdict.ancestor is None or not verdict.landed:
+        return False
+    extra = git_ops.git(
+        "rev-list", "--count", "--end-of-options", pr.branch, f"^{pushed_sha}", f"^{upstream}", "--",
+        cwd=cwd, check=False,
+    )
+    count = extra.stdout.strip()
+    return extra.returncode == 0 and count == "0"
 
 
 def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> dict[str, Any]:

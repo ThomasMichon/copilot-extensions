@@ -8,6 +8,7 @@ runtime marker context before pushing.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import shlex
@@ -15,6 +16,7 @@ import shutil
 import stat
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from .protocol_errors import ProtocolError
 
@@ -22,8 +24,10 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WINDOWS_UNC_RE = re.compile(r"^\\\\")
 _POSIX_ONLY_RE = re.compile(r"^/(?!/)(?!\\)")
 _WINDOWS_PATH_TOKEN_RE = re.compile(
-    r"""(?P<quote>['"]?)(?P<path>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)(?P=quote)"""
+    r"""(?P<quote>['"])(?P<qpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'"`\r\n]+)(?P=quote)"""
+    r"""|(?P<upath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)"""
 )
+_SHELL_VAR_SPLIT_RE = re.compile(r"(\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))")
 _MISMATCHED_RUNTIME_ENV_VARS: frozenset[str] = frozenset({
     "AGENT_RT_ROOT",
     "AGENT_VAULT_HOME",
@@ -205,6 +209,23 @@ def _resolve_windows_path_for_posix(raw_path: str, home: Path, env: Mapping[str,
     return None
 
 
+def _format_posix_path(resolved: str, quote: str) -> str:
+    if quote:
+        return f"{quote}{resolved}{quote}"
+    if "$" not in resolved:
+        return shlex.quote(resolved)
+    parts = _SHELL_VAR_SPLIT_RE.split(resolved)
+    formatted: list[str] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx % 2 == 1:
+            formatted.append(f'"{part}"')
+        else:
+            formatted.append(shlex.quote(part))
+    return "".join(formatted)
+
+
 def resolve_token_command(
     command: str,
     *,
@@ -251,8 +272,9 @@ def resolve_token_command(
         cursor = 0
         for match in matches:
             rebuilt.append(stripped[cursor : match.start()])
-            quote = match.group("quote")
-            resolved = _resolve_windows_path_for_posix(match.group("path"), posix_home, helper_env)
+            quote = match.group("quote") or ""
+            raw_path = match.group("qpath") if quote else match.group("upath")
+            resolved = _resolve_windows_path_for_posix(raw_path, posix_home, helper_env)
             if resolved is None:
                 raise ProtocolError(
                     "credential helper command references an unreadable Windows-form path "
@@ -260,7 +282,7 @@ def resolve_token_command(
                     "helper in the target environment before pushing",
                     transient=False,
                 )
-            rebuilt.append(f"{quote}{resolved}{quote}" if quote else shlex.quote(resolved))
+            rebuilt.append(_format_posix_path(resolved, quote))
             cursor = match.end()
         rebuilt.append(stripped[cursor:])
         return "".join(rebuilt), helper_env
@@ -275,3 +297,44 @@ def resolve_token_command(
             )
 
     return stripped, helper_env
+
+
+def preflight_driver_token(driver: Any, config: Any) -> Any:
+    """Resolve and return provider credentials before pushing when opening a PR."""
+    token_command = (getattr(config, "token_command", "") or "").strip()
+    if token_command:
+        resolve_token_command(token_command)
+    resolver = getattr(driver, "resolve_token", None)
+    if callable(resolver):
+        return resolver(config)
+    return None
+
+
+def create_pull_with_token(
+    driver: Any,
+    repo: str,
+    *,
+    head: str,
+    base: str,
+    title: str,
+    body: str,
+    draft: bool,
+    config: Any,
+    token: Any = None,
+) -> dict[str, Any]:
+    """Call ``driver.create_pull`` reusing a preflighted token when supported."""
+    kwargs: dict[str, Any] = {
+        "head": head, "base": base, "title": title, "body": body,
+        "draft": draft, "config": config,
+    }
+    if token is not None:
+        try:
+            params = inspect.signature(driver.create_pull).parameters
+            if "token" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["token"] = token
+        except (TypeError, ValueError):
+            pass
+    result: dict[str, Any] = driver.create_pull(repo, **kwargs)
+    return result

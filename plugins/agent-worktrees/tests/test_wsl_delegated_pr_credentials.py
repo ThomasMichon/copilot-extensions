@@ -126,16 +126,47 @@ def test_posix_refuses_windows_copilot_extensions_context_fail_closed(tmp_path: 
 def test_stderr_tail_redacts_windows_and_posix_paths_and_credentials() -> None:
     raw_stderr = (
         r"cat: C:\Users\alice\.agent-vault\current-version: No such file or directory" "\n"
+        r'cat: "C:\Users\Alice Smith\.agent-vault\current-version": No such file' "\n"
         r"failed reading \\wsl$\Ubuntu\home\alice\.agent-vault\current-version" "\n"
         "helper /home/alice/.agent-vault/versions/1.0/bin/helper failed\n"
         "helper /mnt/c/Users/alice/.local/bin/agent-vault failed\n"
+        'helper "/srv/private project/secret file" failed\n'
+        "helper /srv/private-project/credentials failed\n"
+        "endpoint https://forge.example/org/repo/pulls/1 failed\n"
         "Authorization: token secret_value_999\n"
     )
     tail = diagnostics.stderr_tail(raw_stderr, "secret_value_999")
-    for leaked in ("alice", "C:\\", "\\\\wsl$", "/home/", "/mnt/c", "secret_value_999"):
+    for leaked in (
+        "alice", "Alice Smith", "C:\\", "\\\\wsl$", "/home/", "/mnt/c",
+        "/srv/", "private project", "private-project", "secret file", "secret_value_999",
+    ):
         assert leaked not in tail
     assert "<path>" in tail
+    assert "https://forge.example/org/repo/pulls/1" in tail
     assert "Authorization: ***" in tail
+
+
+def test_posix_preserves_quoted_spaced_windows_paths_and_unquoted_var_expansion(
+    tmp_path: Path,
+) -> None:
+    spaced_home = tmp_path / "wsl user"
+    root, _helper = _write_synthetic_posix_runtime(spaced_home, app="agent-vault", version="4.0.0", footprint="legacy")
+    cmd = (
+        'v=$(cat "C:\\Users\\Alice Smith\\.agent-vault\\current-version") && '
+        "C:/Users/alice/.agent-vault/versions/$v/Scripts/agent-vault.exe get --entry scoped/id"
+    )
+    resolved, _env = token_command.resolve_helper_command(
+        cmd,
+        env={"HOME": "/home/wsl-user", "PATH": "/usr/bin"},
+        execution_os="posix",
+        home=spaced_home,
+    )
+    assert "Alice Smith" not in resolved and "C:\\" not in resolved and "C:/" not in resolved
+    assert f'"{root.as_posix()}/current-version"' in resolved
+    # Literal prefix is safely quoted while $v remains expandable (double-quoted, not inside single quotes).
+    assert '"$v"' in resolved
+    assert "'$v'" not in resolved
+    assert "get --entry scoped/id" in resolved
 
 
 def test_create_pr_preflight_refuses_before_push_on_mismatched_wsl_helper(

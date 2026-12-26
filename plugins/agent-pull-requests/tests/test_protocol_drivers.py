@@ -830,19 +830,23 @@ def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mis
     slot.mkdir(parents=True)
     (root / "current-version").write_text("1.9.0\n", encoding="utf-8")
 
-    cmd = r'cat "C:\Users\alice\.agent-vault\current-version"'
+    cmd = (
+        'v=$(cat "C:\\Users\\Alice Smith\\.agent-vault\\current-version") && '
+        "C:/Users/alice/.agent-vault/versions/$v/Scripts/agent-vault.exe get --entry forge/pr"
+    )
     resolved, env = resolve_token_command(
         cmd,
         env={
-            "HOME": tmp_path.as_posix(),
+            "HOME": "/home/synthetic-wsl",
             "AGENT_VAULT_HOME": r"C:\Users\alice\.agent-vault",
             "USERPROFILE": r"C:\Users\alice",
         },
         execution_os="posix",
         home=tmp_path,
     )
-    assert f"{root.as_posix()}/current-version" in resolved
-    assert "C:\\Users\\alice" not in resolved
+    assert f'"{root.as_posix()}/current-version"' in resolved
+    assert '"$v"' in resolved and "'$v'" not in resolved
+    assert "C:\\Users\\Alice Smith" not in resolved and "C:/Users/alice" not in resolved
     assert "AGENT_VAULT_HOME" not in env and "USERPROFILE" not in env
 
     empty_home = tmp_path / "empty-home"
@@ -854,7 +858,7 @@ def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mis
             execution_os="posix",
             home=empty_home,
         )
-    assert "alice" not in str(exc_info.value) and "C:\\" not in str(exc_info.value)
+    assert "alice" not in str(exc_info.value) and "Alice Smith" not in str(exc_info.value) and "C:\\" not in str(exc_info.value)
 
     with pytest.raises(ProtocolError) as ctx_err:
         resolve_token_command(
@@ -867,6 +871,64 @@ def test_protocol_token_command_resolves_windows_marker_in_posix_and_refuses_mis
             home=tmp_path,
         )
     assert "alice" not in str(ctx_err.value) and "C:\\" not in str(ctx_err.value)
+
+
+def test_standalone_run_create_new_refuses_before_push_when_helper_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    from agent_pull_requests import standalone_create_merge as scm
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    pushed: list[Any] = []
+    fake_cfg = ResolvedRepoConfig(
+        repo="org/app",
+        protocol="gitea",
+        perspective="author",
+        api_base="https://forge.example/gitea",
+        token_command="nonexistent-helper-for-test-99999 get token",
+        default_branch="main",
+    )
+    monkeypatch.setattr(scm, "resolve_cwd", lambda _args: repo_dir)
+    monkeypatch.setattr(scm, "resolve_project", lambda _args: None)
+    monkeypatch.setattr(scm, "resolve_local_worktree_id", lambda *_a, **_k: None)
+    monkeypatch.setattr(scm, "resolve_target_with_master", lambda *_a, **_k: ("org/app", None, fake_cfg, None))
+    monkeypatch.setattr(scm, "validate_checkout_push_binding", lambda *_a, **_k: None)
+    monkeypatch.setattr(scm, "current_git_branch", lambda *_a, **_k: "feature/work")
+    monkeypatch.setattr(scm, "current_git_head_sha", lambda *_a, **_k: "a" * 40)
+    monkeypatch.setattr(scm, "latest_git_commit_subject", lambda *_a, **_k: "Feature work")
+    monkeypatch.setattr(scm, "git_push_branch", lambda *a, **k: pushed.append((a, k)))
+
+    args = argparse.Namespace(
+        command="create",
+        repo="org/app",
+        head=None,
+        base=None,
+        title="Feature work",
+        body="",
+        body_file=None,
+        draft=False,
+        new=True,
+        no_open=False,
+        no_attribution=True,
+        branch="feature/work",
+        topic="",
+        dry_run=False,
+        json=True,
+        key="",
+        allow_mentions=False,
+        confirm_fork=False,
+        claimant_dir=None,
+        source_workspace=None,
+        expected_head=None,
+        config=None,
+    )
+    rc = scm.run_create(args, state_root=tmp_path / "state")
+    assert rc != 0
+    assert not pushed
+    out = capsys.readouterr().out
+    assert "token" in out.lower() or "error" in out.lower()
 
 
 def test_review_fixes_ado_commented_preserves_vote_commit_binding_and_inline_comments() -> None:

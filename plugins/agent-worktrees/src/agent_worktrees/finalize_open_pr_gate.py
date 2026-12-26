@@ -596,7 +596,15 @@ def upstream_match_is_trustworthy(
     """Verify a tree-level match did not hide unpublished commits (e.g. reverts)."""
     from . import pr_creation_reconcile, pr_creation_state
     pr = getattr(record, "pr", None)
-    if pr is not None and (pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr)):
+    if pr is not None and pr_creation_reconcile.retired(pr):
+        recovery_head = (pr.creation.get("recovery_head", "") or "").strip()
+        if not recovery_head or content_ref is None:
+            return False
+        extra = _extra_commit_count(content_ref, recovery_head, upstream, cwd=cwd)
+        if extra is None or extra > 0:
+            return False
+        return not other_pr_branches_unreachable_from_upstream(record, upstream, cwd=cwd)
+    if pr is not None and pr_creation_state.cancelled(pr):
         return not other_pr_branches_unreachable_from_upstream(record, upstream, cwd=cwd)
     head_sha = (getattr(pr, "head_sha", "") or "").strip()
     if not head_sha:

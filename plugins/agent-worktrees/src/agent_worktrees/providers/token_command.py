@@ -21,18 +21,40 @@ _WINDOWS_UNC_RE = re.compile(r"^\\\\")
 _POSIX_ONLY_RE = re.compile(r"^/(?!/)(?!\\)")
 
 # Tokens resembling Windows drive or UNC/extended paths embedded in a POSIX shell command.
+# Quoted tokens allow spaces (e.g. "C:\Users\Alice Smith\.agent-vault\current-version");
+# unquoted tokens stop at whitespace or shell metacharacters.
 _WINDOWS_PATH_TOKEN_RE = re.compile(
-    r"""(?P<quote>['"]?)(?P<path>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)(?P=quote)"""
+    r"""(?P<quote>['"])(?P<qpath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^'"`\r\n]+)(?P=quote)"""
+    r"""|(?P<upath>(?:[A-Za-z]:[\\/]|\\\\[?.A-Za-z0-9_-])[^\s'"`<>|;()]+)"""
 )
+_SHELL_VAR_SPLIT_RE = re.compile(r"(\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))")
 
 # Private filesystem paths scrubbed from user-facing diagnostics.
-_DIAGNOSTIC_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\)[^\s'\"`<>|;(),]+"),
-    re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"`<>|;(),]+"),
-    re.compile(
-        r"(?<![A-Za-z0-9_.:/-])/(?:home|Users|mnt|root|tmp|var|opt|etc|usr|private)/[^\s'\"`<>|;(),]+"
+# Quoted paths (including spaces) are scrubbed first, followed by unquoted Windows and
+# arbitrary absolute POSIX paths (excluding URLs via negative lookbehind).
+_DIAGNOSTIC_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"""(['"])(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\|[A-Za-z]:[\\/])[^'"\r\n]+?\1"""
+        ),
+        r"\1<path>\1",
     ),
-    re.compile(r"(?<![A-Za-z0-9_.:/-])~/[^\s'\"`<>|;(),]+"),
+    (
+        re.compile(r"""(['"])(?:/[A-Za-z0-9._-]+(?:/[^'"\r\n]*)+|~/[^'"\r\n]+)\1"""),
+        r"\1<path>\1",
+    ),
+    (
+        re.compile(
+            r"(?:\\\\\?\\UNC\\|\\\\\?\\|\\\\wsl(?:\$|\.localhost)\\|\\\\[A-Za-z0-9._-]+\\)[^\s'\"`<>|;(),]+"
+        ),
+        "<path>",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"`<>|;(),]+"), "<path>"),
+    (
+        re.compile(r"(?<![A-Za-z0-9_.:/-])/[A-Za-z0-9._-]+(?:/[^\s'\"`<>|;(),]+)+"),
+        "<path>",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9_.:/-])~/[^\s'\"`<>|;(),]+"), "<path>"),
 )
 
 # Runtime-root and helper-path env vars that can leak from Windows into WSL
@@ -76,9 +98,27 @@ def is_posix_only_path(value: str) -> bool:
 def redact_private_paths(text: str) -> str:
     """Scrub Windows and POSIX filesystem paths from diagnostic messages."""
     out = text
-    for pattern in _DIAGNOSTIC_PATH_PATTERNS:
-        out = pattern.sub("<path>", out)
+    for pattern, replacement in _DIAGNOSTIC_PATH_PATTERNS:
+        out = pattern.sub(replacement, out)
     return out
+
+
+def _format_posix_path(resolved: str, quote: str) -> str:
+    """Format a mapped POSIX path, preserving variable expansion when originally unquoted."""
+    if quote:
+        return f"{quote}{resolved}{quote}"
+    if "$" not in resolved:
+        return shlex.quote(resolved)
+    parts = _SHELL_VAR_SPLIT_RE.split(resolved)
+    formatted: list[str] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx % 2 == 1:
+            formatted.append(f'"{part}"')
+        else:
+            formatted.append(shlex.quote(part))
+    return "".join(formatted)
 
 
 def _context_mismatch_error(message: str) -> Any:
@@ -329,8 +369,8 @@ def resolve_helper_command(
         cursor = 0
         for match in matches:
             rebuilt.append(stripped[cursor : match.start()])
-            quote = match.group("quote")
-            raw_path = match.group("path")
+            quote = match.group("quote") or ""
+            raw_path = match.group("qpath") if quote else match.group("upath")
             resolved = _resolve_windows_path_for_posix(raw_path, posix_home, helper_env)
             if resolved is None:
                 raise _context_mismatch_error(
@@ -338,10 +378,7 @@ def resolve_helper_command(
                     "or runtime marker in a POSIX execution environment; resolve the scoped "
                     "helper in the target environment before pushing."
                 )
-            if quote:
-                rebuilt.append(f"{quote}{resolved}{quote}")
-            else:
-                rebuilt.append(shlex.quote(resolved))
+            rebuilt.append(_format_posix_path(resolved, quote))
             cursor = match.end()
         rebuilt.append(stripped[cursor:])
         return "".join(rebuilt), helper_env

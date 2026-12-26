@@ -918,6 +918,53 @@ def test_pushed_only_retained_finalization_refuses_before_and_succeeds_after_rec
     assert git_ops.git("--git-dir", str(remote), "rev-parse", f"refs/heads/{pr_branch}").stdout.strip() == pushed_sha
 
 
+def test_pushed_only_finalize_refuses_post_reconciliation_commits_on_checkout_or_snapshot(
+    pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, wid, wt, _remote, path, record, pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    default_branch = config.default_repo.default_branch
+    upstream = f"refs/remotes/origin/{default_branch}"
+
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Landed independently",
+        confirm=True,
+    )
+    assert confirmed["success"] is True, confirmed
+    fresh = tracking.load_record(path)
+
+    # 1. A post-reconciliation empty commit on the retained checkout leaves the tree matching
+    # upstream, but must still refuse finalization because unpublished history was added.
+    git_ops.git("commit", "--allow-empty", "-m", "post-reconcile note", cwd=str(wt))
+    ok, _err = finalize._pr_finalize_precondition(
+        fresh, config.default_repo, str(wt), config.default_repo.anchor,
+    )
+    assert ok is False
+
+    # Restore checkout back to recovery_head so only the snapshot branch carries extra history.
+    git_ops.git("reset", "--hard", pushed_sha, cwd=str(wt))
+    git_ops.git("branch", pr_branch, pushed_sha, cwd=str(wt))
+    assert reconcile.retired_pushed_only_landed(fresh.prs[0], upstream, str(wt)) is True
+
+    # 2. A post-reconciliation empty commit on the retired PR snapshot branch must fail
+    # retired_pushed_only_landed and refuse finalization.
+    extra_tip = git_ops.git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.test",
+        "commit-tree", "--no-gpg-sign", f"{pushed_sha}^{{tree}}", "-p", pushed_sha,
+        "-m", "extra snapshot commit", cwd=str(wt),
+    ).stdout.strip()
+    git_ops.git("update-ref", f"refs/heads/{pr_branch}", extra_tip, cwd=str(wt))
+    assert reconcile.retired_pushed_only_landed(fresh.prs[0], upstream, str(wt)) is False
+    ok_snap, _err_snap = finalize._pr_finalize_precondition(
+        fresh, config.default_repo, str(wt), config.default_repo.anchor,
+    )
+    assert ok_snap is False
+
+
 @pytest.mark.parametrize("failure_mode", [
     "provider-unavailable",
     "provider-open-pr",
