@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
+from typing import cast
 
 import pytest
 from test_supplementary_install import ALPHA, BETA, GAMMA, TOOL, Fixture, actions, commit, git, reasons, ready, tool, write
@@ -204,3 +205,64 @@ def test_a_command_shared_with_conflicted_aliases_blocks_a_third_registration(fx
     assert supplementary.load_receipts(fx.ctx) == {}
     code, message = supplementary.which(fx.ctx, "shared", fx.harness)
     assert code == supplementary.EXIT_FAILED and "cannot be installed" in message and "supplementary install" not in message
+
+
+def test_aliases_not_applicable_to_this_platform_never_merge_or_block_a_bare_install(tmp_path: Path) -> None:
+    # Two enabled aliases of a Windows-only alpha on a Linux host: each alias is excluded before
+    # alias merging, so alpha is not-applicable (never a conflict) and the bare install and
+    # convergence settle every applicable installable without reporting partial.
+    from worktree_manager import supplementary_update as update
+
+    fx = Fixture(tmp_path)
+    fx.opt_in()
+    path = fx.source / "plugins/alpha/scripts/service.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "    platforms: [windows]\n", encoding="utf-8")
+    tool(fx.source, "plugins/beta", "beta")
+    tool(fx.source, "plugins/gamma", "gamma")
+    write(fx.source / "plugins/.github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./alpha"}],
+    })
+    commit(fx.source)
+    settings_path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(fx.source / "plugins")}}
+    settings["enabledPlugins"]["alpha@adopter-alias"] = True
+    write(settings_path, settings)
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.complete is True
+    assert plan.items[ALPHA].state == "not-applicable" and plan.items[ALPHA].action == "skipped"
+    assert not plan.deferred(ALPHA) and not plan.blocked(plan.items)
+
+    def no_retire(*_args: object, **_options: object) -> tuple[int, dict[str, object]]:
+        return 0, {"installables": []}
+
+    report = update.converge(fx.ctx, fx.harness, dry_run=True, retire=no_retire)
+    rows = cast("list[dict[str, object]]", report["installables"])
+    assert {row["id"] for row in rows} == {BETA, GAMMA} and report["state"] == "ok"
+    code, report = fx.install()
+    assert code == supplementary.EXIT_OK and report.get("result") != "partial"
+    assert ALPHA not in actions(report) and set(supplementary.load_receipts(fx.ctx)) == {BETA, GAMMA}
+
+
+def test_a_bare_install_defers_conflicting_rows_like_unresolved_ones(tmp_path: Path) -> None:
+    # alpha and gamma both claim ``shared``: both conflict. A bare install still converges the
+    # unrelated beta and reports partial; an explicit request for a conflicting row refuses.
+    fx = Fixture(tmp_path)
+    fx.opt_in()
+    tool(fx.source, "plugins/beta", "beta")
+    for name in ("alpha", "gamma"):
+        write(fx.source / f"plugins/{name}/scripts/service.yaml", TOOL.format(
+            name=name, project=name, commands=f"{name}, shared", dependencies="",
+        ))
+        write(fx.source / f"plugins/{name}/app/pyproject.toml", (
+            f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\nshared = "x:main"\n'
+        ))
+    commit(fx.source)
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.complete is True and plan.items[ALPHA].state == "conflict" and plan.deferred(GAMMA)
+    code, report = fx.install(GAMMA)
+    assert code == supplementary.EXIT_BLOCKED and supplementary.load_receipts(fx.ctx) == {}
+    code, report = fx.install()
+    assert code == supplementary.EXIT_BLOCKED and report["result"] == "partial"
+    assert actions(report) == {ALPHA: "blocked", BETA: "install", GAMMA: "blocked"}
+    assert set(supplementary.load_receipts(fx.ctx)) == {BETA}

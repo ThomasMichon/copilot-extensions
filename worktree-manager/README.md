@@ -161,8 +161,11 @@ reason rather than failing during installation. An unavailable or malformed
 source makes the plan incomplete (`plan` exits 3) but blocks only the
 installables whose dependency closure touches it; those name the unresolved
 source. An explicit `install <ID>` whose closure is complete proceeds; a bare
-`install` installs every complete required installable, skips the ones an
-unresolved source blocks and then reports `partial` (exit 3). Committed source
+`install` installs every complete required installable, skips every blocked
+one (an unresolved source, a conflict, a missing dependency) and then reports
+`partial` (exit 3); rows not applicable to this platform are skipped without
+making the result partial, and aliases of a plugin are excluded by platform
+before they merge, so they are never a conflict. Committed source
 bytes are read in batches per pinned commit (one tree listing and one
 `git cat-file --batch` per planning phase) and cached for the process.
 Adopter-supplied paths that are unsafe as Git input (empty, absolute, `.`/`..`,

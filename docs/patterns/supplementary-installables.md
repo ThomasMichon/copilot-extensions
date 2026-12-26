@@ -124,7 +124,10 @@ through the same owners as first-party applications.
 
    One qualified identity can be selected more than once, for example through
    two marketplaces of the same repository. One rule merges those selections
-   in `plan`, `install`, `which` and `retire` alike:
+   in `plan`, `install`, `which` and `retire` alike. Platform applicability is
+   decided per selection first: a selection not applicable to this host takes
+   no part in the merge, and an identity with no applicable selection is
+   `not-applicable` (never a conflict). Of the remaining selections:
    - If every selection is disabled, the identity is `disabled`.
    - If any selection is malformed or its source is unavailable, the identity
      is `malformed` and its dependents are blocked and name that selection.

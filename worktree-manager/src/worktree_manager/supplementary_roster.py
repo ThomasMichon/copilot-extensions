@@ -73,8 +73,13 @@ def merged_state(states: Sequence[str]) -> tuple[str, str | None]:
     state; members that are all disabled are disabled; any malformed or unavailable member makes the
     identity ``malformed`` (unresolved: blocked, with its dependents deferred, until that source is
     readable); otherwise several members -- including an enabled and a disabled alias -- are
-    ambiguous, a ``conflict``.
+    ambiguous, a ``conflict``. Members not applicable to this platform never take part: an identity
+    whose every member is not applicable is ``not-applicable``.
     """
+    applicable = [state for state in states if state != "not-applicable"]
+    if not applicable:
+        return "not-applicable", None
+    states = applicable
     if len(states) == 1:
         return states[0], None
     listed = f"registered by {len(states)} selections ({', '.join(sorted(set(states)))})"
@@ -630,6 +635,21 @@ def _repository_rows(
         outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
+def _applicable(row: Mapping[str, object], platform: str) -> bool:
+    """Whether ``row`` can exist on ``platform``: rows that cannot never merge or claim.
+
+    A row whose platforms did not parse is treated as applicable, so it still claims.
+    """
+    platforms = row.get("platforms")
+    return row["state"] != "not-applicable" and not (isinstance(platforms, list) and platform not in platforms)
+
+
+def _exclude_platform(rows: list[dict[str, object]], platform: str) -> None:
+    for row in rows:
+        if row["state"] == "candidate" and not _applicable(row, platform):
+            row["state"] = "not-applicable"
+
+
 def _mark_conflicts(
     rows: list[dict[str, object]], platform: str, reserved_names: frozenset[str], reserved_commands: frozenset[str],
 ) -> None:
@@ -644,8 +664,7 @@ def _mark_conflicts(
     """
     claims: dict[tuple[str, str], list[dict[str, object]]] = {}
     for row in rows:
-        platforms = row.get("platforms")
-        if row["state"] == "not-applicable" or (isinstance(platforms, list) and platform not in platforms):
+        if not _applicable(row, platform):
             continue
         if row["state"] == "candidate":
             claims.setdefault(("id", str(row["id"])), []).append(row)
@@ -710,9 +729,7 @@ def resolve(
     """
     first_party = frozenset(first_party)
     providers = {f"first-party:{name}" for name in first_party}
-    for row in rows:
-        if row["state"] == "candidate" and platform not in _strings(row, "platforms"):
-            row["state"] = "not-applicable"
+    _exclude_platform(rows, platform)
     _mark_conflicts(
         rows, platform,
         frozenset(reserved_names) | first_party, frozenset(reserved_commands) | first_party,
@@ -737,19 +754,22 @@ def resolve(
             row["state"] = "required"
 
 
-def _merge_identities(rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]]) -> None:
+def _merge_identities(
+    rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]], platform: str,
+) -> None:
     """Apply ``merged_state`` to each plugin identity selected through more than one alias.
 
     A plugin directory holds one registration, so every selection of one plugin name from one
     repository may name the same identity, whatever name its registration parsed (or failed to):
     members are grouped by (plugin, repository), including enabled selections whose source could
     not be read at a known repository. Only candidates change state; disabled rows stay disabled.
+    Rows not applicable to ``platform`` take no part, so excluded aliases stay ``not-applicable``.
     """
     members: dict[tuple[str, str], list[tuple[str, str]]] = {}
     candidates: dict[tuple[str, str], list[dict[str, object]]] = {}
     for row in rows:
         source = row.get("source")
-        if not isinstance(source, dict) or "plugin" not in source:
+        if not isinstance(source, dict) or "plugin" not in source or not _applicable(row, platform):
             continue
         owner = (str(source["plugin"]), str(source.get("repository", "")))
         members.setdefault(owner, []).append((str(row["state"]), f"{source['plugin']}@{source.get('marketplace', '')}"))
@@ -840,7 +860,9 @@ def plan(
         plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
         repository_rows, repository_outcomes = _repository_rows(repositories, cache)
     rows = plugin_rows + repository_rows
-    _merge_identities(rows, plugin_outcomes)
+    # Platform applicability is decided per row first: excluded rows never merge or claim.
+    _exclude_platform(rows, platform)
+    _merge_identities(rows, plugin_outcomes, platform)
     resolve(
         rows, platform=platform, first_party=first_party,
         reserved_names=reserved_names, reserved_commands=reserved_commands,

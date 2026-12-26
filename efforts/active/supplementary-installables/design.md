@@ -92,7 +92,9 @@ Each entry is the same `service.yaml` shape. No directory globbing.
   share a command. Rows of one qualified identity are one claimant.
 - Several selections of one qualified identity (aliases of one repository)
   merge by one rule (`supplementary_roster.merged_state`), applied by the
-  roster, install, `which` and retire alike: all disabled is `disabled`; any
+  roster, install, `which` and retire alike. Selections not applicable to
+  this host are excluded before merging (none left is `not-applicable`); of
+  the rest, all disabled is `disabled`; any
   malformed or unavailable member is `malformed` (deferred, dependents
   attributed to it); any other mix is `conflict`. Disabled rows never satisfy
   a dependent's dependency.

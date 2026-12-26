@@ -10,8 +10,9 @@ Exit codes: 0 success, 1 failure, 2 usage error, 3 blocked, incomplete or partia
 (The read-only roster planner reports an incomplete plan as 2; this command
 keeps 2 for argparse usage errors, so a blocked plan is 3.) An unavailable or
 malformed source blocks only the installables whose dependency closure touches
-it; a bare ``install`` still installs every other required installable and
-then reports ``partial`` (exit 3).
+it. A bare ``install`` defers every blocked installable (unresolved, conflict,
+missing dependency, ...), installs every other required installable and then
+reports ``partial`` (exit 3); rows not applicable to this platform are skipped.
 """
 from __future__ import annotations
 
@@ -373,9 +374,11 @@ class Plan:
         return any(self.items[key].action == "blocked" for key in selected)
 
     def deferred(self, key: str) -> bool:
-        """Blocked only by an unresolved source: a bare install skips it instead of refusing."""
-        item = self.items[key]
-        return item.state == "malformed" or bool(item.unresolved)
+        """Blocked for any reason: a bare install skips it, installs the rest and reports partial.
+
+        Not-applicable rows are never eligible, so they never make a bare install partial.
+        """
+        return self.items[key].action == "blocked"
 
 
 def build_plan(
@@ -645,8 +648,8 @@ def install(
             report = plan.report(stage=stage)
             report["error"] = f"not a required installable: {', '.join(unknown)}"
             return EXIT_BLOCKED, report
-        # A bare install defers what an unresolved source blocks and installs the rest; an
-        # explicit request for a deferred installable still refuses visibly.
+        # A bare install defers every blocked installable (an unresolved source, a conflict, a
+        # missing dependency, ...) and installs the rest; an explicit request for one still refuses.
         deferred = [] if ids else [key for key in eligible if plan.deferred(key)]
         selected = list(ids) or [key for key in eligible if key not in deferred]
         closure = _reach(selected, plan.items)
