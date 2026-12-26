@@ -102,11 +102,11 @@ def _foreign_resolution(
     ("new_status", "kind", "reaped_at", "expected_fragment"),
     [
         ("finalizing", "session", None, "finalizing"),
-        ("finalized", "session", None, "finalized"),
         ("orphaned", "session", None, "orphaned"),
         ("archived", "session", None, "archived"),
         ("completed", "bridge", None, "completed"),
         ("active", "session", "2026-12-26T00:00:00", "retired/reaped"),
+        ("finalized", "session", "2026-12-26T00:00:00", "retired/reaped"),
     ],
 )
 def test_refuses_qualified_create_when_claimant_becomes_ineligible_during_qualification(
@@ -218,9 +218,147 @@ def test_refuses_qualified_create_when_claimant_record_is_missing_at_entry(
         "missing-claimant", _config(), target_repo="owner/other-repo", from_branch="topic",
         title="fix", source_workspace="source", expected_head="a" * 40,
     )
-    assert "no longer has a tracking record" in result["error"]
+    assert "had no tracking record at entry" in result["error"]
     assert "publication_state" not in result
     assert backend.calls == []
+
+
+def test_refuses_qualified_create_when_record_appears_during_qualification_after_missing_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    tracking_d = tmp_path / "tracking"
+    tracking_d.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tracking_d)
+    resolution = _foreign_resolution(
+        publication_checks=PublicationChecksConfig(), source_attribution=False,
+    )
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", lambda *_: resolution)
+    backend = _FakeProvider(result=_FakePull(url="https://forge.invalid/86", number=86))
+    monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
+
+    wid = "appeared-mid-qualify"
+
+    def materialize_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        tracking.create_new_record(
+            wid, f"worktree/{wid}", str(tmp_path / "appeared"),
+            "caller-repo", "test", "linux", tracking_d,
+        )
+        return {"ok": True, "head": "a" * 40}
+
+    monkeypatch.setattr(pr_foreign_checks, "qualify", materialize_record)
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="fix",
+        attribution=False, source_workspace="source", expected_head="a" * 40,
+    )
+    assert "had no tracking record at entry" in result["error"]
+    assert "publication_state" not in result
+    assert backend.calls == []
+
+
+def test_unchanged_non_reaped_finalized_claimant_opens_foreign_pr_and_reopens(
+    monkeypatch: pytest.MonkeyPatch, _tracking_setup: tuple[Path, str],
+) -> None:
+    tracking_d, wid = _tracking_setup
+    rec_path = tracking_d / f"{wid}.yaml"
+    rec = tracking.load_record(rec_path)
+    rec.status = "finalized"
+    rec.reaped_at = None
+    tracking.save_record(rec, rec_path)
+
+    resolution = _foreign_resolution()
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", lambda *_: resolution)
+    backend = _FakeProvider(result=_FakePull(url="https://forge.invalid/87", number=87))
+    monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
+
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="follow-up",
+    )
+    assert result["pr_opened"] is True
+    assert result["claimed"] is True
+    assert result["number"] == 87
+    assert len(backend.calls) == 1
+    reopened = tracking.load_record(rec_path)
+    assert reopened.status == "active"
+    assert any(c.ref == "https://forge.invalid/87" and c.kind == "pr" for c in reopened.resources)
+
+
+def test_pre_create_revalidation_resolves_reporting_context_before_acquiring_record_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees import record_reporting
+
+    tracking_d = tmp_path / "tracking"
+    tracking_d.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tracking_d)
+    resolution = _foreign_resolution(source_attribution=False)
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", lambda *_: resolution)
+
+    wid = "absent-at-entry-then-created"
+    in_pre_create_phase = False
+    lock_held = False
+    unlocked_pre_create_calls = 0
+    locked_pre_create_calls = 0
+    real_lock = tracking._RecordLock
+    real_local_context = record_reporting.local_context
+
+    class _LockSpy:
+        def __init__(self, path: Path, *args: Any, **kwargs: Any) -> None:
+            self._inner = real_lock(path, *args, **kwargs)
+
+        def __enter__(self) -> _LockSpy:
+            nonlocal lock_held
+            self._inner.__enter__()
+            lock_held = True
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            nonlocal lock_held
+            lock_held = False
+            return self._inner.__exit__(*exc)
+
+    def _guarded_local_context(path: Path, repository: str) -> Any:
+        nonlocal unlocked_pre_create_calls, locked_pre_create_calls
+        if in_pre_create_phase:
+            if lock_held:
+                locked_pre_create_calls += 1
+            else:
+                unlocked_pre_create_calls += 1
+        return real_local_context(path, repository)
+
+    monkeypatch.setattr(tracking, "_RecordLock", _LockSpy)
+    monkeypatch.setattr(record_reporting, "local_context", _guarded_local_context)
+
+    class _CreatingLookupProvider(_FakeProvider):
+        def find_pull_by_head(
+            self, repo: str, head: str, *, api_base: str = "", token: Any = None,
+        ) -> _FakePull | None:
+            nonlocal in_pre_create_phase
+            tracking.create_new_record(
+                wid, f"worktree/{wid}", str(tmp_path / "late"),
+                "caller-repo", "test", "linux", tracking_d,
+            )
+            in_pre_create_phase = True
+            return super().find_pull_by_head(repo, head, api_base=api_base, token=token)
+
+        def create_pull(self, scope: providers.PRScope, *, token: Any = None) -> _FakePull:
+            nonlocal in_pre_create_phase
+            in_pre_create_phase = False
+            return super().create_pull(scope, token=token)
+
+    backend = _CreatingLookupProvider(result=_FakePull(url="https://forge.invalid/88", number=88))
+    monkeypatch.setattr(providers, "get_provider", lambda *_: backend)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
+
+    result = pr_foreign_create.create_foreign_pr_from_branch(
+        wid, _config(), target_repo="owner/other-repo", from_branch="topic", title="fix",
+        attribution=False,
+    )
+    assert result["pr_opened"] is True
+    assert result["claimed"] is True
+    assert unlocked_pre_create_calls == 1
+    assert locked_pre_create_calls == 0
 
 
 def test_qualified_create_revalidates_under_short_lock_and_releases_before_provider_call(
