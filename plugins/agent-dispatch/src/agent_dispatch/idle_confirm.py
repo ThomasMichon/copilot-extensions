@@ -164,6 +164,7 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
         payload = dict(task)
         if fleet is not None:
             payload["_idle_host"] = fleet[0]
+        filter_evaluated = False
         if callable(wake_filter_fn):
             from agent_procutil.owned_process import OwnedCleanupError
 
@@ -189,6 +190,7 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
                 supervisor._last_idle_nudge[tid] = now
                 continue
             filter_elapsed += time.monotonic() - started
+            filter_evaluated = True
             if not getattr(decision, "wake", False):
                 supervisor._last_idle_nudge[tid] = now
                 log.info(
@@ -202,6 +204,8 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
                 payload["_idle_message"] = custom_msg.strip()
         try:
             if not supervisor.idle_nudge_fn(target, payload):
+                if filter_evaluated:
+                    supervisor._last_idle_nudge[tid] = now
                 continue
             supervisor._last_idle_nudge[tid] = now
             try:
@@ -211,5 +215,7 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
             nudged += 1
             log.info("nudged idle unfinished headless worker for task %s", tid)
         except Exception:
+            if filter_evaluated:
+                supervisor._last_idle_nudge[tid] = now
             log.exception("idle-confirm nudge failed for task %s", tid)
     return nudged

@@ -329,3 +329,38 @@ def test_wake_filter_retains_owned_cleanup_error_and_settles_before_relaunch(
     assert len(retry_calls) == 2
     assert getattr(sup, "_pending_wake_filter_cleanup", None) is None
     assert filter_calls[0] == 2
+
+
+def test_failed_nudge_still_records_filter_timestamp_for_fair_ordering(tmp_path: Path) -> None:
+    _queue, client, task, _res = _started_idle_task(tmp_path)
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        wake_filter_fn=lambda _t, _r: WakeDecision(wake=True, reason="pending"),
+        local_body_activity_fn=lambda _sid: "IDLE",
+        idle_nudge_fn=lambda _target, _payload: False,
+    )
+    assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
+    assert sup._last_idle_nudge.get(task.id) == 1000.0
+
+
+def test_mixed_v2_reconciler_refuses_wake_options_when_retained_v2_work_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from agent_dispatch.core_v2.lane_runner import mixed_v2_reconciler
+
+    monkeypatch.setattr("agent_dispatch.core_v2.lane_runner.has_retained_v2_work", lambda *_a, **_k: True)
+    args = argparse.Namespace(
+        url=None,
+        shared=False,
+        local=True,
+        label=["review"],
+        wake_filter_command='["python","-c","pass"]',
+        idle_nudge_interval=None,
+    )
+    with pytest.raises(ValueError, match="retained V2 work"):
+        with mixed_v2_reconciler(args, repo=TEST_REPO, db_path=tmp_path / "tasks.db", machine="host-a"):
+            pass

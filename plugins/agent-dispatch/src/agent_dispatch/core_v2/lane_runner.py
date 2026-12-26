@@ -596,6 +596,12 @@ def mixed_v2_reconciler(
     if not active_scopes:
         yield (lambda: None), base_capacity_gate
         return
+    if getattr(args, "wake_filter_command", None) or getattr(args, "idle_nudge_interval", None) is not None:
+        raise ValueError(
+            "agent-dispatch supervise: --wake-filter-command and --idle-nudge-interval "
+            "are not supported while retained V2 work exists in this lane; settle retained "
+            "V2 tasks before enabling V1 wake controls."
+        )
 
     exempt_labels = [
         label for label in (getattr(args, "idle_nudge_exempt_label", None) or []) if label

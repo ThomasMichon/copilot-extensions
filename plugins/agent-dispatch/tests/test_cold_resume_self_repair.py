@@ -300,3 +300,35 @@ def test_interrupted_resume_finalization_reconciles_started_incomplete_reservati
     assert final_res is not None
     assert final_res.state == SpawnState.SPAWNED
     assert final_res.startup_complete is True
+
+
+def test_failed_cold_resume_rollback_does_not_cool_concurrently_started_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    real_record_spawn = client.record_spawn
+
+    def concurrent_resume_during_close(key: str, **kwargs: Any) -> dict[str, Any]:
+        result = real_record_spawn(key, **kwargs)
+        if kwargs.get("startup_complete") is True:
+            # Another controller resumed the task to STARTED before cold publication.
+            queue.resume(task.id, "host/wt-1", reuse_session=True)
+        return result
+
+    monkeypatch.setattr(client, "record_spawn", concurrent_resume_during_close)
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_resume_fn=lambda _sid, _prompt: False,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=1000.0) == 0
+    # Must NEVER produce STARTED + COLD: claim_spawn_cooling refuses cleanly.
+    final_task = queue.get(task.id)
+    final_res = queue.get_reservation(res.key)
+    assert final_task is not None and final_task.status == "started"
+    assert final_res is not None and final_res.state == SpawnState.SPAWNED
+    assert final_res.startup_complete is True

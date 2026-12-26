@@ -31,6 +31,58 @@ log = logging.getLogger("agent-dispatch.supervisor")
 _CONCLUSION_COMPLETE = "complete"
 _COLD_RESUME_RETRY_SECONDS = 300
 _MAX_STRANDED_REPAIRS_PER_CYCLE = 10
+_MAX_STRANDED_INSPECTIONS_PER_CYCLE = 25
+_MAX_STRANDED_SWEEP_SECONDS = 10.0
+
+
+def _cool_confirmed_gone_startup(
+    supervisor: Any,
+    *,
+    key: str,
+    session_handle: str,
+    worktree: str | None,
+    revision: int | None,
+    release_exclusive: bool,
+) -> bool:
+    """Close startup and publish ``COLD`` only if the task is still ``SUSPENDED``.
+
+    Uses ``claim_spawn_cooling(..., body_gone=True)`` so the queue atomically
+    verifies ``task.status == SUSPENDED`` and excludes concurrent ``resume()``
+    before publishing ``COLD``. If a concurrent resume already transitioned the
+    task to ``STARTED``, ``claim_spawn_cooling`` refuses cleanly and the task
+    remains ``STARTED + SPAWNED (startup_complete=True)`` rather than ever
+    producing ``STARTED + COLD``.
+    """
+    supervisor.client.record_spawn(
+        key,
+        session_handle=session_handle,
+        worktree=worktree,
+        startup_complete=True,
+        startup_revision=revision,
+    )
+    if not isinstance(revision, int) or revision < 1:
+        return False
+    try:
+        claimed = supervisor.client.claim_spawn_cooling(
+            key,
+            startup_revision=revision,
+            session_handle=session_handle,
+            state=SpawnState.SPAWNED,
+            body_gone=True,
+        )
+    except DispatchError:
+        log.info(
+            "skipping cold transition for %s after closing startup; task state changed concurrently",
+            key,
+        )
+        return False
+    supervisor.client.record_cold(
+        key,
+        release_exclusive=release_exclusive,
+        startup_revision=revision,
+        cooling_token=claimed["cooling_token"],
+    )
+    return True
 
 
 def _is_pool_bound_with_assignment(reservation: dict[str, Any]) -> bool:
@@ -91,21 +143,20 @@ def _rollback_failed_cold_resume(
     if verdict != tracking.GONE:
         return False
     revision = current.get("startup_revision") if pending_revision is None else pending_revision
+    session_handle = str(current.get("session_handle") or res.get("session_handle") or "")
     try:
-        supervisor.client.record_spawn(
-            key,
-            session_handle=current.get("session_handle") or res.get("session_handle"),
+        cooled = _cool_confirmed_gone_startup(
+            supervisor,
+            key=key,
+            session_handle=session_handle,
             worktree=current.get("worktree") or res.get("worktree"),
-            startup_complete=True,
-            startup_revision=revision,
-        )
-        supervisor.client.record_cold(
-            key,
+            revision=revision,
             release_exclusive=bool(fresh_task.get("awaiting_steer")),
-            startup_revision=revision,
         )
     except DispatchError:
         log.exception("failed to roll back cold-resume reservation %s to COLD", key)
+        return False
+    if not cooled:
         return False
     supervisor._cooled_reservations.add(key)
     log.warning(
@@ -133,10 +184,17 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
 
     repaired = 0
     probed = 0
+    inspected = 0
+    sweep_started = time.monotonic()
     stale_after = float(getattr(supervisor, "reserving_timeout", 600.0))
     for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
-        if probed >= _MAX_STRANDED_REPAIRS_PER_CYCLE:
+        if (
+            probed >= _MAX_STRANDED_REPAIRS_PER_CYCLE
+            or inspected >= _MAX_STRANDED_INSPECTIONS_PER_CYCLE
+            or (time.monotonic() - sweep_started) >= _MAX_STRANDED_SWEEP_SECONDS
+        ):
             break
+        inspected += 1
         key = str(res.get("key") or "")
         if not key or now < supervisor._resume_retry_after.get(key, 0.0):
             continue
@@ -252,21 +310,20 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             )
         elif verdict == tracking.GONE:
             try:
-                supervisor.client.record_spawn(
-                    key,
-                    session_handle=current.get("session_handle"),
+                cooled = _cool_confirmed_gone_startup(
+                    supervisor,
+                    key=key,
+                    session_handle=str(current.get("session_handle") or ""),
                     worktree=current.get("worktree"),
-                    startup_complete=True,
-                    startup_revision=revision,
-                )
-                supervisor.client.record_cold(
-                    key,
+                    revision=revision,
                     release_exclusive=bool(task.get("awaiting_steer")),
-                    startup_revision=revision,
                 )
             except DispatchError:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 log.exception("failed to return stranded cold-resume %s to COLD", key)
+                continue
+            if not cooled:
+                supervisor._resume_retry_after.pop(key, None)
                 continue
             supervisor._cooled_reservations.add(key)
             supervisor._cold_retry_after.pop(key, None)
