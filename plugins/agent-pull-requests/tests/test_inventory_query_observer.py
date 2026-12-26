@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import importlib
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
-
 import test_snapshot_batch_observer as batch_fixtures
+
 from agent_pull_requests import repository_native, watch_observer
+from agent_pull_requests.filtered_state import Authority
 from agent_pull_requests.inventory_query_native import PROTOCOL
 from agent_pull_requests.native_command import NativeCommandNotStarted, NativeCommandUnavailable
+from agent_pull_requests.repository_passive import PassiveRepositoryView
 from agent_pull_requests.repository_projection import RepositoryProjection
 from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
 from agent_pull_requests.watch_observer import ReplayObserver
@@ -49,11 +52,16 @@ def store_at(root: Path) -> ReplayStore:
 
 def setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+    *, clock: Callable[[], float] = time.time, cooldown: int | None = None,
 ) -> tuple[ReplayStore, ReplayObserver, RepositoryProjection, Document]:
     selected = replace(batch_fixtures.binding(tmp_path), snapshot_batch=None, inventory_query=PROTOCOL)
     identity = selected.repository_identity
     assert identity
-    store = store_at(tmp_path)
+    store = ReplayStore(
+        tmp_path, "test", clock=clock, repository_cache=True, repository_continuing=True,
+        repository_activity=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=cooldown,
+    )
     store.provision()
     owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
     assert isinstance(owner.repositories, RepositoryProjection)
@@ -75,9 +83,11 @@ def setup(
                 assert argv[argv.index(name) + 1] == expected
             assert 10 <= int(argv[argv.index("--seconds") + 1]) <= 60
             assert not BatchAdmission(store).allowed(
-                scope(identity), query=True, expires_at=int(time.time()) + 60,
+                scope(identity), query=True, expires_at=int(clock()) + 60,
             )
             control["queries"] += 1
+            if during_query := control.get("during_query"):
+                during_query()
             if control.get("not_started"):
                 raise NativeCommandNotStarted("fixture refused before native launch")
             if control.get("cleanup_delayed"):
@@ -155,6 +165,67 @@ def test_unknown_query_preserves_original_pending_identity_across_restart(
     assert restarted.cycle(expires_at=expires)["observed"] == 0
     assert control["queries"] == 1 and control["snapshots"] == []
     assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"][0]["pending"] == pending
+
+
+def test_inventory_reports_pending_and_recovery_cooldown_without_launching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    now = float(int(time.time()))
+    clock = [now]
+    store, owner, projection, control = setup(
+        tmp_path, monkeypatch, native, clock=lambda: clock[0], cooldown=300,
+    )
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity is not None
+    def passive() -> PassiveRepositoryView:
+        return PassiveRepositoryView(
+            projection, interval=300, batch_keys=frozenset({identity.key}),
+        )
+
+    owner.passive_view = passive()
+    authority: Authority = {"expires_at": int(now) + 1000, "checkpoint": None}
+    assert BatchAdmission(store).begin(scope(identity), **authority) is not None
+
+    for elapsed, reason, limit, retry_at in (
+        (10, "native-admission-pending", "unsettled_native_admission", None),
+        (301, "native-admission-recovery-cooldown", "native_recovery_cooldown", int(now) + 361),
+        (330, "native-admission-recovery-cooldown", "native_recovery_cooldown", int(now) + 361),
+    ):
+        clock[0] = now + elapsed
+        assert owner.cycle(**authority)["unavailable"] == 1
+        assert projection.query(identity.key, **authority)["inventory"]["error"] == reason
+        coverage, = owner.passive_view.coverage(**authority)
+        assert not coverage["complete"]
+        assert (coverage["limiting_reason"], coverage["next_eligible_at"]) == (limit, retry_at)
+        assert control["queries"] == 0
+        recovered, = passive().coverage(**authority)
+        assert (recovered["limiting_reason"], recovered["next_eligible_at"]) == (limit, retry_at)
+
+    clock[0] = now + 361
+    def check_while_pending() -> None:
+        current, = passive().coverage(**authority)
+        assert (current["limiting_reason"], current["next_eligible_at"]) == (
+            "unsettled_native_admission", None,
+        )
+
+    control["during_query"] = check_while_pending
+    assert owner.cycle(**authority)["observed"] == 2
+    assert control["queries"] == 1
+    coverage, = owner.passive_view.coverage(**authority)
+    assert coverage["complete"] and coverage["next_eligible_at"] is None
+
+    clock[0] = now + 362
+    operation = BatchAdmission(store).begin(scope(identity), **authority)
+    assert operation is not None
+    BatchAdmission(store).finish(
+        scope(identity), operation,
+        {"resource": "shared-secondary", "not_before": now + 500, "reason": "secondary"},
+        **authority,
+    )
+    later, = passive().coverage(**authority)
+    assert (later["limiting_reason"], later["next_eligible_at"]) == (
+        "provider_throttle", int(now) + 500,
+    )
 
 
 @pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])

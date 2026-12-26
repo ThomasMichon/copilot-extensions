@@ -1,0 +1,9 @@
+{
+  "comment": "Distinguish pending native inventory admission and its durable recovery cooldown from provider throttling and local read allowance.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
