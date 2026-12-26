@@ -249,6 +249,7 @@ def reconcile_created(supervisor: Any, reservation: dict[str, Any], task: dict[s
 def start(
     task: dict[str, Any], *, client: Any, agent: str, prompt: str,
     project: str | None = None, charter: str | None = None,
+    model: str | None = None, reasoning_effort: str | None = None,
     timeout: float = 180, no_pair: bool = False, worktree_writer: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create without a prompt, durably store, then send to the retained handle.
@@ -683,6 +684,10 @@ def start(
                 argv += ["--worktree-id", reservation["worktree"]]
             if charter:
                 argv += ["--charter", charter]
+            if model:
+                argv += ["--model", model]
+            if reasoning_effort:
+                argv += ["--effort", reasoning_effort]
             try:
                 writer_input = None
                 if writer_admission is not None:

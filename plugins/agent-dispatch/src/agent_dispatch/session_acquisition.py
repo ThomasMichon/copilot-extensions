@@ -30,7 +30,8 @@ def spawn_snapshot(
 def acquire(
     task: dict[str, Any], *, mode: str, prompt: str,
     agent: str = "task-worker", project: str | None = None,
-    charter: str | None = None, driver: str = "agent-dispatch",
+    charter: str | None = None, model: str | None = None,
+    reasoning_effort: str | None = None, driver: str = "agent-dispatch",
     verify_timeout: float = 0,
     wait: bool = False,
     timeout: float | None = None,
@@ -71,6 +72,10 @@ def acquire(
         "reservation_key": key, "driver": driver,
         "verify_timeout": verify_timeout,
     }
+    if model:
+        payload["model"] = model
+    if reasoning_effort:
+        payload["effort"] = reasoning_effort
     if origin is not None:
         payload["dispatch_origin"] = origin
     try:

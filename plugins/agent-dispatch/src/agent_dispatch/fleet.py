@@ -284,6 +284,8 @@ class FleetSpawner:
         headless: bool = False,
         agent: str = embody.DEFAULT_HEADLESS_AGENT,
         charter: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
         route: str | None = None,
         all_repos: bool = False,
         verify_timeout: int = 0,
@@ -302,6 +304,8 @@ class FleetSpawner:
         self.headless = bool(headless)
         self.agent = agent
         self.charter = charter
+        self.model = model
+        self.reasoning_effort = reasoning_effort
         if route is None:
             from .client_authority import default_authority
 
@@ -508,6 +512,8 @@ class FleetSpawner:
                     machine=host,
                     agent=host if self.agent == HOST_AGENT_SENTINEL else self.agent,
                     charter=self.charter,
+                    **({"model": self.model} if self.model else {}),
+                    **({"reasoning_effort": self.reasoning_effort} if self.reasoning_effort else {}),
                     repo=None if self.all_repos else task.get("repo"),
                     all_repos=self.all_repos,
                     **routing,

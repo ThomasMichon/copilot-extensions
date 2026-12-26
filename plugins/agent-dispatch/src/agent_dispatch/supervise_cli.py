@@ -245,11 +245,6 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
         spec["restricted_worker"] = configuration(args.restricted_worker)
         validate_lane(spec)
     if getattr(args, "charter", None):
-        # Mirrors _cmd_supervise's own runtime guard (and registrar.py's
-        # load_declaration for the YAML-declaration path): agent-worktrees
-        # embody has no charter-binding flag, so reject the combination here
-        # too rather than persisting a registration the daemon can never
-        # actually start.
         if backend in ("cli", "script") or cli or script:
             raise SystemExit(
                 "supervise register: --charter is only supported for a fully "
@@ -258,6 +253,11 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
                 "any --cli-label/--script-label, or drop --charter."
             )
         spec["charter"] = args.charter
+    from .wake_filter import apply_cli_lane_preferences_to_spec
+    try:
+        apply_cli_lane_preferences_to_spec(args, spec)
+    except ValueError as exc:
+        raise SystemExit(f"supervise register: {exc}") from exc
     if getattr(args, "evaluator", None):
         if kind != "evaluator":
             raise SystemExit(
@@ -795,10 +795,9 @@ def _run_supervise(args: argparse.Namespace) -> int:
         redrive_fn = make_redrive_sender(route=route)
         headless_spawn = make_headless_spawn(
             agent=getattr(args, "headless_agent", None) or "task-worker",
-            charter=getattr(args, "charter", None),
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
+            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            route=route, all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
         )
         if getattr(args, "restricted_worker", None):
             from .restricted_spawn import make_spawn
@@ -815,11 +814,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
             all_repos=all_repos,
         )
         embody_spawn = make_embody_spawn(
-            verify_timeout=getattr(args, "verify_timeout", 0) or 0,
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
-            charter=getattr(args, "charter", None),
+            verify_timeout=getattr(args, "verify_timeout", 0) or 0, route=route,
+            all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
+            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
         )
         watched = set(args.label or [])
         disposable = set(disposable_cli_labels)
@@ -934,23 +932,21 @@ def _run_supervise(args: argparse.Namespace) -> int:
             )
         from .core_v2.lane_runner import mixed_v2_reconciler
         from .loop_governance import LoopGovernance
+        from .wake_filter import wake_filter_from_args
 
         lane_gov = LoopGovernance()
+        try:
+            wake_filter_fn = wake_filter_from_args(args)
+        except ValueError as exc:
+            print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
+            return 2
         with mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov) as (v2_reconcile, eff_capacity_gate):
             sup = Supervisor(
-                c,
-                machine=_registration_scope(args)[0],
-                spawn_fn=spawn_fn,
-                repo=repo,
-                labels=args.label or None,
-                reject_labels=getattr(args, "reject_label", None),
-                max_concurrent=args.max_concurrent,
-                max_attempts=args.max_attempts,
-                label_max_attempts=_parse_label_max_attempts(
-                    getattr(args, "label_max_attempts", None)
-                ),
-                heartbeat=not args.no_heartbeat,
-                publish_activity=True,
+                c, machine=_registration_scope(args)[0], spawn_fn=spawn_fn, repo=repo,
+                labels=args.label or None, reject_labels=getattr(args, "reject_label", None),
+                max_concurrent=args.max_concurrent, max_attempts=args.max_attempts,
+                label_max_attempts=_parse_label_max_attempts(getattr(args, "label_max_attempts", None)),
+                heartbeat=not args.no_heartbeat, publish_activity=True,
                 reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
                 reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
                 supervisor_id=getattr(args, "supervisor_id", None),
@@ -958,15 +954,11 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 pool_allocation_enabled=allocation_enabled(),
                 disposable_cli_labels=disposable_cli_labels,
                 idle_nudge_exempt_labels=idle_nudge_exempt_labels,
-                capacity_gate=eff_capacity_gate,
-                evaluator=evaluator,
-                redrive_fn=redrive_fn,
+                idle_nudge_interval=getattr(args, "idle_nudge_interval", None),
+                wake_filter_fn=wake_filter_fn, capacity_gate=eff_capacity_gate,
+                evaluator=evaluator, redrive_fn=redrive_fn,
                 evaluator_ref=getattr(args, "evaluator_ref", None),
-                reserving_timeout=max(
-                    600.0,
-                    float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
-                ),
-                # A one-shot poll exits before any grace window could expire.
+                reserving_timeout=max(600.0, float(getattr(args, "verify_timeout", 0) or 0) + 120.0),
                 dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
             )
             sup._governance = lane_gov

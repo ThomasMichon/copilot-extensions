@@ -1,0 +1,150 @@
+"""Tests for cold-resume rollback and stranded incomplete cold-resume self-repair."""
+
+from __future__ import annotations
+
+import pytest
+
+from agent_dispatch import tracking
+from agent_dispatch.queue import SpawnState
+from agent_dispatch.supervisor import Supervisor
+from tests._helpers import TEST_REPO
+from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
+
+
+def _suspended_cold_task(tmp_path):
+    queue = OwnerResultQueue(tmp_path / "tasks.db")
+    client = QueueBackedClient(queue)
+    task = queue.create("PR review", labels=["review"])
+    res, _ = queue.reserve_spawn(task.id)
+    queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=True,
+        startup_revision=res.startup_revision,
+    )
+    queue.claim_one("host/wt-1", task_id=task.id)
+    queue.start(task.id, "host/wt-1")
+    queue.suspend(task.id, "host/wt-1", reason="awaiting steer")
+    queue.record_cold(res.key, startup_revision=res.startup_revision)
+    queue.submit_steer(task.id, fields={"decision": "continue"}, sender="operator")
+    return queue, client, task, queue.get_reservation(res.key)
+
+
+@pytest.mark.parametrize("failure_mode", ["false", "exception"])
+def test_failed_cold_resume_rolls_back_to_cold_when_body_gone(tmp_path, failure_mode):
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    calls = []
+
+    def resume(sid, _prompt):
+        calls.append(sid)
+        if len(calls) == 1:
+            if failure_mode == "exception":
+                raise RuntimeError("transient bridge error")
+            return False
+        return True
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn replacement"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_resume_fn=resume,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=1000.0) == 0
+    after_fail = queue.get_reservation(res.key)
+    assert after_fail.state == SpawnState.COLD
+    assert after_fail.startup_complete is True
+    assert sup._active_reservations() == []
+
+    # After retry backoff expires, the cold reservation resumes cleanly.
+    assert sup.release_resumed_cold_tasks(now=1400.0) == 1
+    assert calls == ["sess-1", "sess-1"]
+    after_ok = queue.get_reservation(res.key)
+    assert after_ok.state == SpawnState.SPAWNED
+    assert after_ok.startup_complete is True
+    assert queue.get(task.id).status == "started"
+
+
+def test_failed_cold_resume_fails_closed_when_verdict_unknown(tmp_path):
+    queue, client, _task, res = _suspended_cold_task(tmp_path)
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn replacement"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_resume_fn=lambda _sid, _prompt: False,
+        local_body_verdict_fn=lambda _sid: tracking.UNKNOWN,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=1000.0) == 0
+    retained = queue.get_reservation(res.key)
+    assert retained.state == SpawnState.SPAWNED
+    assert retained.startup_complete is False
+
+
+def test_stranded_incomplete_cold_resume_repairs_after_timeout_when_gone(tmp_path):
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    pending = queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    assert pending.state == SpawnState.SPAWNED
+    assert pending.startup_complete is False
+
+    resumed = []
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must reuse body"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+        local_resume_fn=lambda sid, _prompt: resumed.append(sid) or True,
+    )
+    # Before reserving_timeout, do not interfere with a possibly in-flight resume.
+    assert sup.release_resumed_cold_tasks(now=500.0) == 0
+    assert resumed == []
+    assert queue.get_reservation(res.key).startup_complete is False
+
+    # Past reserving_timeout, self-repair returns it to COLD and resumes immediately.
+    assert sup.release_resumed_cold_tasks(now=800.0) == 1
+    assert resumed == ["sess-1"]
+    repaired = queue.get_reservation(res.key)
+    assert repaired.state == SpawnState.SPAWNED
+    assert repaired.startup_complete is True
+    assert queue.get(task.id).status == "started"
+
+
+def test_stranded_incomplete_cold_resume_finalizes_when_live(tmp_path):
+    queue, client, task, res = _suspended_cold_task(tmp_path)
+    queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=lambda _sid: tracking.LIVE,
+        local_body_target_dir_fn=lambda _sid: None,
+        local_resume_fn=lambda *_args: pytest.fail("live body must not be re-resumed"),
+    )
+    assert sup.release_resumed_cold_tasks(now=800.0) == 1
+    repaired = queue.get_reservation(res.key)
+    assert repaired.state == SpawnState.SPAWNED
+    assert repaired.startup_complete is True
+    assert queue.get(task.id).status == "started"

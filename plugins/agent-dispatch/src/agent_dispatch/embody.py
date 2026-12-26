@@ -603,18 +603,12 @@ FLEET_HEADLESS_CREATE_TIMEOUT = 600.0
 
 
 def spawn_fleet_headless_worker(
-    host: str,
-    task_id: str,
-    *,
-    origin: str,
-    owner: str,
+    host: str, task_id: str, *, origin: str, owner: str,
     worker_id: str, machine: str | None = None,
-    agent: str = DEFAULT_HEADLESS_AGENT,
-    charter: str | None = None,
-    repo: str | None = None,
-    all_repos: bool = False,
-    route: str = "",
-    timeout: float | None = None,
+    agent: str = DEFAULT_HEADLESS_AGENT, charter: str | None = None,
+    model: str | None = None, reasoning_effort: str | None = None,
+    repo: str | None = None, all_repos: bool = False,
+    route: str = "", timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Spawn a **headless agent-bridge ACP** body on a remote pool ``host``.
 
@@ -650,11 +644,10 @@ def spawn_fleet_headless_worker(
     )
     try:
         created = bridge_remote.LocalBridgeRemoteClient().create_session(
-            host,
-            agent=agent,
-            charter=charter,
-            prompt=seed,
-            caller_id=owner,
+            host, agent=agent, charter=charter,
+            **({"model": model} if model else {}),
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+            prompt=seed, caller_id=owner,
             timeout=timeout if timeout is not None else FLEET_HEADLESS_CREATE_TIMEOUT,
         )
         return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(created), stderr="")
@@ -702,6 +695,10 @@ def spawn_fleet_headless_worker(
     ]
     if charter:
         remote_argv += ["--charter", charter]
+    if model:
+        remote_argv += ["--model", model]
+    if reasoning_effort:
+        remote_argv += ["--effort", reasoning_effort]
     remote_cmd = " ".join(shlex.quote(a) for a in remote_argv)
     # `host` is the SSH alias (never a raw IP). BatchMode so a missing key
     # fails fast instead of hanging on a password prompt.

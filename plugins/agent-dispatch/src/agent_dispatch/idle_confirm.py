@@ -62,22 +62,34 @@ def default_idle_confirm_nudge(target: str, task: dict[str, Any]) -> bool:
 
     host = task.get("_idle_host")
     host_s = host.strip() if isinstance(host, str) and host.strip() else None
+    custom_message = task.get("_idle_message")
+    message = (
+        custom_message
+        if isinstance(custom_message, str) and custom_message.strip()
+        else idle_confirm_message(task)
+    )
     return bridge.resume_session(
-        target, idle_confirm_message(task), host=host_s, wait=False
+        target, message, host=host_s, wait=False
     )
 
 
 def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
-    """Idle is not done. Nudge STARTED headless bodies once per cooldown.
+    """Idle is not done. Re-check STARTED headless bodies once per interval.
 
-    Skips any task carrying a label in ``supervisor.idle_nudge_exempt_labels``
-    -- that task type owns its own resume path (an in-process evaluator, or an
-    external one driven entirely through this CLI) and going idle with no new
-    activity is its correct resting state, not an unfinished turn. See
-    :attr:`Supervisor.idle_nudge_exempt_labels` for the full rationale.
+    Skips tasks carrying a label in ``supervisor.idle_nudge_exempt_labels`` or
+    resting in an obvious legit-blocking state (e.g., unanswered steering card,
+    explicit hold, submitted awaiting verification). When the pool or emitter
+    supplies ``supervisor.wake_filter_fn``, consults it programmatically before
+    waking the worker so domain-specific waiting states can suppress the wake
+    or supply a tailored reminder message.
     """
+    from .wake_filter import legitimate_blocking_reason
+
     nudged = 0
     exempt = getattr(supervisor, "idle_nudge_exempt_labels", None) or ()
+    raw_interval = getattr(supervisor, "idle_nudge_interval", None)
+    cooldown = float(raw_interval) if raw_interval is not None else IDLE_CONFIRM_COOLDOWN
+    wake_filter_fn = getattr(supervisor, "wake_filter_fn", None)
     for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
         try:
             task = supervisor.client.get(res["task_id"])
@@ -90,6 +102,13 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
         ):
             continue
         if exempt and set(task.get("labels") or ()).intersection(exempt):
+            continue
+        if blocking_reason := legitimate_blocking_reason(task, res):
+            log.debug(
+                "skipping idle re-check for task %s (%s)",
+                task.get("id"),
+                blocking_reason,
+            )
             continue
         activity = None
         fleet = _parse_fleet_body_handle(res.get("session_handle"))
@@ -109,7 +128,7 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
             continue
         tid = str(task["id"])
         last = supervisor._last_idle_nudge.get(tid, 0.0)
-        if (now - last) < IDLE_CONFIRM_COOLDOWN:
+        if (now - last) < cooldown:
             continue
         owner = task.get("owner")
         target = (
@@ -123,6 +142,24 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
         payload = dict(task)
         if fleet is not None:
             payload["_idle_host"] = fleet[0]
+        if callable(wake_filter_fn):
+            try:
+                decision = wake_filter_fn(task, res)
+            except Exception:
+                log.exception("wake filter raised for task %s; suppressing wake this interval", tid)
+                supervisor._last_idle_nudge[tid] = now
+                continue
+            if not getattr(decision, "wake", False):
+                supervisor._last_idle_nudge[tid] = now
+                log.info(
+                    "wake filter suppressed idle re-check for task %s (%s)",
+                    tid,
+                    getattr(decision, "reason", "") or "suppressed",
+                )
+                continue
+            custom_msg = getattr(decision, "message", None)
+            if isinstance(custom_msg, str) and custom_msg.strip():
+                payload["_idle_message"] = custom_msg.strip()
         try:
             if not supervisor.idle_nudge_fn(target, payload):
                 continue

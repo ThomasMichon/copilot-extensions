@@ -352,6 +352,8 @@ class LocalBridgeRemoteClient:
         caller_id: str,
         timeout: float,
         charter: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "agent": agent,
@@ -359,10 +361,17 @@ class LocalBridgeRemoteClient:
             "caller_id": caller_id,
             "timeout": timeout,
         }
-        # Mirrors BridgeClient.start_session's charter -> copilot_args translation:
-        # the remote carrier has no dedicated charter field, only copilot_args.
+        # Mirrors BridgeClient.start_session's charter/model/effort -> copilot_args translation:
+        # the remote carrier has no dedicated fields, only copilot_args.
+        copilot_args: list[str] = []
         if charter:
-            body["copilot_args"] = ["--agent", charter]
+            copilot_args += ["--agent", charter]
+        if model:
+            copilot_args += ["--model", model]
+        if reasoning_effort:
+            copilot_args += ["--reasoning-effort", reasoning_effort]
+        if copilot_args:
+            body["copilot_args"] = copilot_args
         return self._request(
             "POST",
             self._host_path(host, "/sessions"),
@@ -370,7 +379,7 @@ class LocalBridgeRemoteClient:
             timeout=timeout + 15.0,
             required_protocol=(
                 REMOTE_SESSION_COPILOT_ARGS_PROTOCOL_VERSION
-                if charter
+                if copilot_args
                 else REMOTE_COMMAND_PROTOCOL_VERSION
             ),
         )

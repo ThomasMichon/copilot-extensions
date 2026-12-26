@@ -274,6 +274,8 @@ def spawn_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str | None = None,
     route: str = "",
@@ -427,6 +429,10 @@ def spawn_worker(
     cmd += [agent, prompt]
     if charter:
         cmd += ["--charter", charter]
+    if model:
+        cmd += ["--model", model]
+    if reasoning_effort:
+        cmd += ["--effort", reasoning_effort]
     cmd += ["--caller", f"agent-dispatch:{worker_id}"]
     if not wait:
         cmd.append("--no-wait")
@@ -441,6 +447,8 @@ def spawn_or_resume_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str,
     prior_session_id: str | None = None,
@@ -491,6 +499,8 @@ def spawn_or_resume_worker(
         task_id,
         agent=agent,
         charter=charter,
+        **({"model": model} if model else {}),
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
         worker_id=worker_id,
         prompt=prompt,
         project=project,

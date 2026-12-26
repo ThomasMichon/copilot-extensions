@@ -451,6 +451,10 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--disposable-cli-label", str(label)]
     for label in spec.get("idle_nudge_exempt_labels", []) or []:
         argv += ["--idle-nudge-exempt-label", str(label)]
+    if spec.get("idle_nudge_interval") is not None:
+        argv += ["--idle-nudge-interval", str(spec["idle_nudge_interval"])]
+    if spec.get("wake_filter"):
+        argv += ["--wake-filter-command", json.dumps(list(spec["wake_filter"]))]
     if spec.get("no_pair"):
         argv.append("--no-pair")
     # Fleet dispatch: fan bodies across a pool of remote hosts, each driving the
@@ -482,6 +486,10 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--restricted-worker", json.dumps(spec["restricted_worker"])]
     if spec.get("charter"):
         argv += ["--charter", str(spec["charter"])]
+    if spec.get("model"):
+        argv += ["--model", str(spec["model"])]
+    if spec.get("reasoning_effort"):
+        argv += ["--reasoning-effort", str(spec["reasoning_effort"])]
     if spec.get("ci_repair_bindings") is not None:
         from .ci_repair_spawn import validate_admission_command, validate_bindings
 

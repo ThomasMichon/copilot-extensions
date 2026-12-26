@@ -549,6 +549,8 @@ def make_embody_spawn(
     all_repos: bool = False,
     no_pair: bool = False,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> SpawnFn:
     """Build a :data:`SpawnFn` that embodies a worker via ``agent-worktrees``.
 
@@ -588,6 +590,8 @@ def make_embody_spawn(
                 driver=driver,
                 project=task.get("spawn_allocation_project") or embody.project_for_task(task),
                 charter=charter,
+                **({"model": model} if model else {}),
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 verify_timeout=verify_timeout,
             )
         except bridge.BridgeCarriedSessionBusy as exc:
@@ -651,6 +655,8 @@ def make_headless_spawn(
     *,
     agent: str = "task-worker",
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     route: str = "",
     all_repos: bool = False,
     no_pair: bool = False,
@@ -717,6 +723,8 @@ def make_headless_spawn(
                     agent=agent,
                     prompt=seed,
                     charter=charter,
+                    **({"model": model} if model else {}),
+                    **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                     project=reservation.get("allocation_project"),
                     driver="agent-dispatch",
                 )
@@ -731,6 +739,8 @@ def make_headless_spawn(
                     task, client=client,
                     agent=agent,
                     charter=charter,
+                    **({"model": model} if model else {}),
+                    **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                     prompt=seed,
                     project=task.get("spawn_allocation_project") or embody.project_for_task(task),
                     no_pair=no_pair,

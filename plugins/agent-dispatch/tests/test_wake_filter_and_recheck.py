@@ -1,0 +1,194 @@
+"""Tests for periodic re-check interval, built-in legit-blocking checks, and emitter wake filters."""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from agent_dispatch.pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+from agent_dispatch.registrar import load_declaration
+from agent_dispatch.registrar_reconcile import declaration_to_spec
+from agent_dispatch.registrations import RegistrationKind, validate_registration
+from agent_dispatch.supervise_registration_cli import parse_supervisor_arguments
+from agent_dispatch.supervisor import Supervisor
+from agent_dispatch.supervisor_registration import _lane_flags
+from agent_dispatch.wake_filter import (
+    WakeDecision,
+    legitimate_blocking_reason,
+    make_command_wake_filter,
+)
+from tests._helpers import TEST_REPO
+from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
+
+
+def _started_idle_task(tmp_path, *, labels=None):
+    queue = OwnerResultQueue(tmp_path / "tasks.db")
+    client = QueueBackedClient(queue)
+    task = queue.create("PR review", labels=labels or ["review"])
+    res, _ = queue.reserve_spawn(task.id)
+    queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=True,
+        startup_revision=res.startup_revision,
+    )
+    queue.claim_one("host/wt-1", task_id=task.id)
+    queue.start(task.id, "host/wt-1")
+    return queue, client, task, queue.get_reservation(res.key)
+
+
+def test_legitimate_blocking_reason_detects_obvious_waiting_states():
+    assert legitimate_blocking_reason({"status": "started"}) is None
+    assert legitimate_blocking_reason({"status": "started", "awaiting_steer": True}) == "awaiting_steer"
+    assert (
+        legitimate_blocking_reason(
+            {"status": "started", "awaiting_steer": True, "resume_requested": True}
+        )
+        is None
+    )
+    assert legitimate_blocking_reason({"status": "started", "hold_reason": "paused"}) == "held"
+    assert legitimate_blocking_reason({"status": "submitted"}) == "awaiting_verification"
+    assert legitimate_blocking_reason({"status": "suspended"}) == "suspended"
+    assert (
+        legitimate_blocking_reason(
+            {"status": "started", "card": {"kind": "request_input"}}
+        )
+        == "pending_steering_card"
+    )
+    assert (
+        legitimate_blocking_reason(
+            {"status": "started", "card": {"kind": "request_input", "answered_at": 1234.0}}
+        )
+        is None
+    )
+
+
+def test_nudge_skips_awaiting_steer_without_exempt_label(tmp_path):
+    queue, client, task, _res = _started_idle_task(tmp_path)
+    queue.set_card(
+        task.id,
+        "host/wt-1",
+        card={
+            "kind": "request_input",
+            "summary": "Approve PR vote?",
+            "fields": [{"name": "decision", "label": "Decision", "type": "text"}],
+        },
+    )
+    nudges = []
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_body_activity_fn=lambda _sid: "IDLE",
+        idle_nudge_fn=lambda target, payload: nudges.append((target, payload)) or True,
+    )
+    assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
+    assert nudges == []
+
+
+def test_wake_filter_suppresses_or_customizes_and_respects_interval(tmp_path):
+    queue, client, task, _res = _started_idle_task(tmp_path)
+    decisions = iter(
+        [
+            WakeDecision(wake=False, reason="pr-waiting-on-author"),
+            WakeDecision(wake=True, reason="new-commits", message="New commits pushed; re-review."),
+        ]
+    )
+    seen_filters = []
+    nudges = []
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        idle_nudge_interval=300.0,
+        wake_filter_fn=lambda t, r: seen_filters.append((t["id"], r["key"])) or next(decisions),
+        local_body_activity_fn=lambda _sid: "IDLE",
+        idle_nudge_fn=lambda target, payload: nudges.append((target, payload)) or True,
+    )
+    # First interval: filter suppresses wake and records cooldown.
+    assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
+    assert len(seen_filters) == 1
+    assert nudges == []
+
+    # Within 300s interval: filter is not called again.
+    assert sup.nudge_idle_headless_tasks(now=1200.0) == 0
+    assert len(seen_filters) == 1
+
+    # After 300s interval: filter approves with custom reminder message.
+    assert sup.nudge_idle_headless_tasks(now=1305.0) == 1
+    assert len(seen_filters) == 2
+    assert len(nudges) == 1
+    assert nudges[0][1]["_idle_message"] == "New commits pushed; re-review."
+
+
+def test_command_wake_filter_subprocess_and_error_handling(tmp_path):
+    script = tmp_path / "filter.py"
+    script.write_text(
+        "import json, sys\n"
+        "req = json.load(sys.stdin)\n"
+        "if req['task']['id'] == 'skip':\n"
+        "    print(json.dumps({'wake': False, 'reason': 'pr-reviewed'}))\n"
+        "else:\n"
+        "    print(json.dumps({'wake': True, 'reason': 'pending', 'message': 'Check PR updates'}))\n",
+        encoding="utf-8",
+    )
+    fn = make_command_wake_filter([sys.executable, str(script)])
+    skip = fn({"id": "skip", "title": "PR #1"}, {"key": "r1"})
+    assert skip == WakeDecision(wake=False, reason="pr-reviewed", message=None)
+    wake = fn({"id": "go", "title": "PR #2"}, {"key": "r2"})
+    assert wake == WakeDecision(wake=True, reason="pending", message="Check PR updates")
+
+    bad_fn = make_command_wake_filter([sys.executable, "-c", "import sys; sys.exit(2)"])
+    failed = bad_fn({"id": "go", "title": "PR #2"}, {"key": "r2"})
+    assert failed.wake is False
+    assert failed.reason == "wake_filter_nonzero_exit"
+
+
+def test_registrar_and_pr_service_loop_wire_wake_filter_and_interval():
+    merged = synthesize_pr_service_reviewer_loop(
+        {
+            "name": "review-pr",
+            "repo": "example.com/org/repo",
+            "task_label": "review-pr",
+            "pr_service": {"target": "pr-target", "reviewer": "rev-1"},
+            "emitter": {
+                "wake_filter": ["python", "-m", "my_filter"],
+            },
+            "pool": {
+                "body": {
+                    "type": "headless",
+                    "agent": "worker-host",
+                    "idle_nudge_interval": 300,
+                }
+            },
+        }
+    )
+    assert merged["pool"]["body"]["wake_filter"] == ["python", "-m", "my_filter"]
+    assert "wake_filter" not in merged["emitter"]
+
+    decl = load_declaration(
+        {
+            "name": "review-pr",
+            "labels": ["review-pr"],
+            "repos": "example.com/org/repo",
+            "body": merged["pool"]["body"],
+        }
+    )
+    assert decl.body.idle_nudge_interval == 300.0
+    assert decl.body.wake_filter == ("python", "-m", "my_filter")
+
+    argv = decl.to_supervise_args()
+    parsed = parse_supervisor_arguments(argv)
+    assert parsed.idle_nudge_interval == 300.0
+    assert json.loads(parsed.wake_filter_command) == ["python", "-m", "my_filter"]
+
+    spec = declaration_to_spec(decl)
+    validate_registration(RegistrationKind.SUPERVISED_LANE, spec)
+    flags = _lane_flags(spec)
+    assert "--idle-nudge-interval" in flags
+    assert "--wake-filter-command" in flags

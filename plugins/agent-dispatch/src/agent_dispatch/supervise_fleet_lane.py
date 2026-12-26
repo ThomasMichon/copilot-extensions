@@ -87,6 +87,8 @@ def build_fleet_lane(
         headless=fleet_headless,
         agent=agent,
         charter=charter,
+        model=getattr(args, "model", None),
+        reasoning_effort=getattr(args, "reasoning_effort", None),
         all_repos=all_repos,
         verify_timeout=getattr(args, "verify_timeout", 0) or 0,
     )
