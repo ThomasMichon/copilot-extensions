@@ -250,16 +250,21 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, int]:
 def audit_repo(repo: Path = REPO) -> dict[str, Any]:
     plugins_dir = repo / "plugins"
     defaults = _marketplace_defaults(repo)
-    rows = [
-        audit_plugin(manifest.parent, defaults)
-        for manifest in sorted(plugins_dir.glob("*/plugin.json"))
-    ]
+    rows: list[dict[str, Any]] = []
+    audit_errors: list[str] = []
+    for manifest in sorted(plugins_dir.glob("*/plugin.json")):
+        try:
+            rows.append(audit_plugin(manifest.parent, defaults))
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            rel = manifest.relative_to(repo).as_posix()
+            audit_errors.append(f"{rel}: launch-context-budget audit failed: {exc}")
     enabled_rows = [row for row in rows if row["default_enabled"]]
     return {
         "schema": SCHEMA,
         "plugins": {row["name"]: row for row in rows},
         "default_enabled": _aggregate(enabled_rows),
         "all_plugins": _aggregate(rows),
+        "audit_errors": audit_errors,
     }
 
 
@@ -280,7 +285,7 @@ def check_budget(
 ) -> list[str]:
     targets: dict[str, dict[str, int]] = config.get("targets", DEFAULT_TARGETS)
     baselines: dict[str, Any] = {} if strict_target else config.get("baselines", {})
-    errors: list[str] = []
+    errors: list[str] = list(audit.get("audit_errors", []))
 
     per_target = targets.get("per_plugin", DEFAULT_TARGETS["per_plugin"])
     plugin_baselines: dict[str, dict[str, int]] = baselines.get("plugins", {})
@@ -361,6 +366,22 @@ def build_refreshed_config(
     return {"schema": SCHEMA, "targets": targets, "baselines": new_baselines}
 
 
+_INCOMPLETE_INVENTORY_WARNINGS = frozenset({
+    "inventory_read_budget_exhausted",
+    "inventory_byte_limit",
+    "inventory_file_unreadable",
+    "instruction_inventory_truncated",
+    "plugin_discovery_failed",
+    "plugin_source_unavailable",
+})
+
+
+def _nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def check_wire_snapshot(
     snapshot_path: Path,
     *,
@@ -374,21 +395,34 @@ def check_wire_snapshot(
     if not isinstance(report, dict) or report.get("schema") != "copilot-extensions.client-request-analysis":
         raise ValueError(f"{snapshot_path} is not a copilot-extensions.client-request-analysis report")
     req = report.get("request", {})
-    wire_bytes = int(req.get("original_wire_utf8_bytes") or req.get("canonical_json_utf8_bytes") or 0)
-    msg_bytes = int(req.get("message_text_utf8_bytes") or 0)
-    sys_bytes = int(report.get("builtin_prompt", {}).get("system_message_utf8_bytes") or 0)
+    req_dict = req if isinstance(req, dict) else {}
+    bp = report.get("builtin_prompt", {})
+    bp_dict = bp if isinstance(bp, dict) else {}
+    wire_bytes = _nonneg_int(req_dict.get("original_wire_utf8_bytes"))
+    msg_bytes = _nonneg_int(req_dict.get("message_text_utf8_bytes"))
+    sys_bytes = _nonneg_int(bp_dict.get("system_message_utf8_bytes"))
     inst = report.get("instruction_files", {})
-    present_paths = inst.get("present_paths", [])
+    inst_dict = inst if isinstance(inst, dict) else {}
+    present_paths = inst_dict.get("present_paths", [])
     sg_paths = [
         p for p in present_paths
         if isinstance(p, str) and "session-guidance.instructions.md" in p.replace("\\", "/")
     ]
-    match_complete = inst.get("match_evidence", {}).get("complete") is True
+    match_complete = isinstance(inst_dict.get("match_evidence"), dict) and (
+        inst_dict["match_evidence"].get("complete") is True
+    )
     inv_cov = report.get("inventory_coverage")
     session_inv_ok = (
         isinstance(inv_cov, dict)
         and inv_cov.get("session_instruction_inventory") == "selected_session"
     )
+    warnings = report.get("warnings", [])
+    blocking_warnings = sorted({
+        str(w.get("kind") or w.get("code"))
+        for w in (warnings if isinstance(warnings, list) else [])
+        if isinstance(w, dict)
+        and (w.get("kind") in _INCOMPLETE_INVENTORY_WARNINGS or w.get("code") in _INCOMPLETE_INVENTORY_WARNINGS)
+    })
     summary = {
         "wire_bytes": wire_bytes,
         "message_text_bytes": msg_bytes,
@@ -396,22 +430,34 @@ def check_wire_snapshot(
         "session_guidance_paths": sg_paths,
         "match_evidence_complete": match_complete,
         "session_inventory_selected": session_inv_ok,
+        "inventory_warnings": blocking_warnings,
     }
     errors: list[str] = []
-    if max_wire_bytes is not None and wire_bytes > max_wire_bytes:
-        errors.append(f"wire_bytes={wire_bytes:,} exceeds threshold {max_wire_bytes:,}")
-    if max_message_text_bytes is not None and msg_bytes > max_message_text_bytes:
-        errors.append(f"message_text_bytes={msg_bytes:,} exceeds threshold {max_message_text_bytes:,}")
-    if max_system_bytes is not None and sys_bytes > max_system_bytes:
-        errors.append(f"system_message_bytes={sys_bytes:,} exceeds threshold {max_system_bytes:,}")
+    if max_wire_bytes is not None:
+        if wire_bytes is None:
+            errors.append("missing or invalid request.original_wire_utf8_bytes")
+        elif wire_bytes > max_wire_bytes:
+            errors.append(f"wire_bytes={wire_bytes:,} exceeds threshold {max_wire_bytes:,}")
+    if max_message_text_bytes is not None:
+        if msg_bytes is None:
+            errors.append("missing or invalid request.message_text_utf8_bytes")
+        elif msg_bytes > max_message_text_bytes:
+            errors.append(f"message_text_bytes={msg_bytes:,} exceeds threshold {max_message_text_bytes:,}")
+    if max_system_bytes is not None:
+        if sys_bytes is None:
+            errors.append("missing or invalid builtin_prompt.system_message_utf8_bytes")
+        elif sys_bytes > max_system_bytes:
+            errors.append(f"system_message_bytes={sys_bytes:,} exceeds threshold {max_system_bytes:,}")
     if forbid_session_guidance:
         if sg_paths:
             errors.append(f"session-guidance loaded on wire: {', '.join(sg_paths)}")
-        elif not match_complete or not session_inv_ok:
+        elif not match_complete or not session_inv_ok or blocking_warnings:
+            detail = f" (warnings: {', '.join(blocking_warnings)})" if blocking_warnings else ""
             errors.append(
                 "cannot verify absence of session-guidance: requires "
-                "instruction_files.match_evidence.complete=true and "
-                "inventory_coverage.session_instruction_inventory='selected_session'"
+                "instruction_files.match_evidence.complete=true, "
+                "inventory_coverage.session_instruction_inventory='selected_session', "
+                f"and no inventory read/truncation warnings{detail}"
             )
     return summary, errors
 
@@ -484,9 +530,9 @@ def main(argv: list[str] | None = None) -> int:
             for err in errors:
                 print(f"ERROR {err}")
             print(
-                f"wire-snapshot: wire={summary['wire_bytes']:,}B "
-                f"messages={summary['message_text_bytes']:,}B "
-                f"system={summary['system_message_bytes']:,}B "
+                f"wire-snapshot: wire={summary['wire_bytes']}B "
+                f"messages={summary['message_text_bytes']}B "
+                f"system={summary['system_message_bytes']}B "
                 f"sg_files={len(summary['session_guidance_paths'])} errors={len(errors)}"
             )
         return 1 if errors else 0
@@ -495,6 +541,13 @@ def main(argv: list[str] | None = None) -> int:
     audit = audit_repo(args.repo)
     existing = load_config(baseline_path) if baseline_path.is_file() else None
 
+    if args.init_baseline and baseline_path.is_file():
+        print(
+            f"ERROR {baseline_path} already exists; --init-baseline never overwrites an existing "
+            "baseline (use --refresh-baseline to tighten ceilings).",
+            file=sys.stderr,
+        )
+        return 1
     if args.init_baseline or args.refresh_baseline:
         refreshed = build_refreshed_config(audit, existing, initialize=args.init_baseline)
         baseline_path.write_text(json.dumps(refreshed, indent=2, sort_keys=True) + "\n", encoding="utf-8")

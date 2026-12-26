@@ -88,9 +88,18 @@ def test_check_repo_returns_error_instead_of_raising_on_malformed_manifest(tmp_p
     broken = tmp_path / "plugins" / "broken"
     broken.mkdir(parents=True)
     (broken / "plugin.json").write_text("{", encoding="utf-8")
+    _make_plugin(tmp_path, "oversized", rule="x" * 1000)
     errors = budget.check_repo(tmp_path)
-    assert len(errors) == 1
-    assert "launch-context-budget audit failed:" in errors[0]
+    assert any("plugins/broken/plugin.json: launch-context-budget audit failed:" in e for e in errors)
+    assert any("plugin oversized rules_bytes=1,000 exceeds target 800" in e for e in errors)
+
+
+def test_init_baseline_refuses_to_overwrite_existing_file(tmp_path: Path) -> None:
+    _make_plugin(tmp_path, "small", rule="x" * 100)
+    baseline = tmp_path / "tools" / "launch-context-budget.json"
+    baseline.parent.mkdir(parents=True)
+    assert budget.main(["--repo", str(tmp_path), "--baseline", str(baseline), "--init-baseline"]) == 0
+    assert budget.main(["--repo", str(tmp_path), "--baseline", str(baseline), "--init-baseline"]) == 1
 
 
 def test_disable_model_invocation_skills_excluded_from_launch_catalog(tmp_path: Path) -> None:
@@ -130,15 +139,20 @@ def test_wire_snapshot_gate_enforces_thresholds_and_forbids_session_guidance(tmp
     assert len(errors) == 4
     assert any("session-guidance loaded on wire" in err for err in errors)
 
-    # Without complete match_evidence + selected_session inventory, absence cannot pass.
+    # Missing original_wire_utf8_bytes or inventory warnings must fail closed.
     incomplete = tmp_path / "incomplete.json"
     incomplete.write_text(json.dumps({
         "schema": "copilot-extensions.client-request-analysis",
         "version": 1,
-        "request": {"original_wire_utf8_bytes": 10_000, "message_text_utf8_bytes": 5_000},
+        "request": {"canonical_json_utf8_bytes": 10_000, "message_text_utf8_bytes": None},
         "builtin_prompt": {"system_message_utf8_bytes": 4_000},
-        "instruction_files": {"present_paths": ["AGENTS.md"], "match_evidence": {"complete": False}},
-        "inventory_coverage": {"session_instruction_inventory": "not_requested"},
+        "instruction_files": {"present_paths": ["AGENTS.md"], "match_evidence": {"complete": True}},
+        "inventory_coverage": {"session_instruction_inventory": "selected_session"},
+        "warnings": [{"kind": "inventory_file_unreadable"}],
     }), encoding="utf-8")
-    _, cov_errors = budget.check_wire_snapshot(incomplete, forbid_session_guidance=True)
+    _, cov_errors = budget.check_wire_snapshot(
+        incomplete, max_wire_bytes=50_000, max_message_text_bytes=50_000, forbid_session_guidance=True,
+    )
+    assert any("missing or invalid request.original_wire_utf8_bytes" in err for err in cov_errors)
+    assert any("missing or invalid request.message_text_utf8_bytes" in err for err in cov_errors)
     assert any("cannot verify absence of session-guidance" in err for err in cov_errors)
