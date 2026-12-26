@@ -86,6 +86,8 @@ def setup(
                 scope(identity), query=True, expires_at=int(clock()) + 60,
             )
             control["queries"] += 1
+            if during_query := control.get("during_query"):
+                during_query()
             if control.get("not_started"):
                 raise NativeCommandNotStarted("fixture refused before native launch")
             if control.get("cleanup_delayed"):
@@ -200,6 +202,13 @@ def test_inventory_reports_pending_and_recovery_cooldown_without_launching(
         assert (recovered["limiting_reason"], recovered["next_eligible_at"]) == (limit, retry_at)
 
     clock[0] = now + 361
+    def check_while_pending() -> None:
+        current, = passive().coverage(**authority)
+        assert (current["limiting_reason"], current["next_eligible_at"]) == (
+            "unsettled_native_admission", None,
+        )
+
+    control["during_query"] = check_while_pending
     assert owner.cycle(**authority)["observed"] == 2
     assert control["queries"] == 1
     coverage, = owner.passive_view.coverage(**authority)

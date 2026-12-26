@@ -103,12 +103,12 @@ class PassiveRepositoryView:
         admission = batches.get(scope(identity)) if identity.key in self._batch_keys else None
         if admission is not None:
             provider_resume = math.ceil(max(admission["primary_until"], admission["secondary_until"]))
-            if provider_resume > now and (next_time is None or next_time <= provider_resume):
+            if admission["pending"] is not None:
+                limit, next_time = "unsettled_native_admission", None
+            elif provider_resume > now and (next_time is None or next_time <= provider_resume):
                 recovered = recovery_owns_cooldown(admission, recoveries)
                 limit = "native_recovery_cooldown" if recovered else "provider_throttle"
                 next_time = provider_resume
-            elif admission["pending"] is not None and limit in (None, "unclassified"):
-                limit = "unsettled_native_admission"
         complete = outcome == "complete" and self._fresh(observed_at, now) and not pending
         last_success = max(
             (stamp for stamp in (
