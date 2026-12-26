@@ -78,6 +78,9 @@ def test_empty_registry_survivor(
     result = json.loads(capsys.readouterr().out)
     assert modes == ["--describe-contract", "--observe"]
     assert calls[1::2] == (list(wire["mux"]._QUERIES) if actual.startswith("$") else [])
+    # The passive sampling clock advances; the observed workspace must not change.
+    for before, after in zip(baseline["targets"], result["targets"], strict=True):
+        assert after["observation"].pop("age_seconds") >= before["observation"].pop("age_seconds")
     assert result["targets"] == baseline["targets"]
     observation = result["sources"]["pinned_mux"]
     assert observation["route"] == "unresolved" and observation["reason"] == reason
