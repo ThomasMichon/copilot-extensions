@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,13 @@ from typing import Any
 import pytest
 
 from agent_containers import _copilot_keyring as keyring
-from agent_containers.resolver import host_copilot_cli_token
+from agent_containers.config import ContainersConfig
+from agent_containers.resolver import (
+    copilot_cli_account_missing_hint,
+    diagnose_host_copilot_cli_login,
+    host_copilot_cli_token,
+    resolve_copilot_cli_token_or_raise,
+)
 
 
 def test_read_windows_generic_credential_reads_blob_and_frees_pointer(
@@ -126,6 +133,9 @@ def test_host_copilot_cli_token_falls_back_to_keyring_when_config_lacks_auth_tok
     monkeypatch.setattr(keyring, "windows_copilot_cli_token", lambda acct: f"gho_{acct}_keyring")
 
     assert host_copilot_cli_token("alice") == "gho_alice_keyring"
+    assert resolve_copilot_cli_token_or_raise(
+        ContainersConfig(copilot_cli_account="alice"), None, "fixture-container",
+    ) == "gho_alice_keyring"
 
 
 def test_host_copilot_cli_token_prefers_config_json_and_respects_explicit_config_path(
@@ -153,4 +163,106 @@ def test_host_copilot_cli_token_prefers_config_json_and_respects_explicit_config
     monkeypatch.delenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", raising=False)
     monkeypatch.setattr("agent_containers.resolver.copilot_cli_config_path", lambda: populated)
     assert host_copilot_cli_token("alice") == "gho_from_file"
+    assert resolve_copilot_cli_token_or_raise(
+        ContainersConfig(copilot_cli_account="alice"), None, "fixture-container",
+    ) == "gho_from_file"
     assert called is False
+
+
+@pytest.mark.parametrize(("platform", "pinned", "reason", "allow_relogin"), [
+    ("win32", False, "Windows Credential Manager had no readable entry", True),
+    ("linux", False, "OS credential store fallback is not supported on this platform", False),
+    ("win32", True, "the explicit config path disables OS credential store fallback", False),
+])
+def test_signed_in_without_readable_token_reports_storage_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, pinned: bool, reason: str,
+    allow_relogin: bool,
+) -> None:
+    account = "fixture-account"
+    cfg = tmp_path / "config.json"
+    cfg.write_text("// Copilot config\n" + json.dumps({
+        "loggedInUsers": [{"host": "https://github.com/", "login": account.upper()}],
+        "authTokens": {"https://github.com:other-account": {"token": "synthetic-other-token"}},
+    }), encoding="utf-8")
+    monkeypatch.delenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", raising=False)
+    if pinned:
+        monkeypatch.setenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", str(cfg))
+    else:
+        monkeypatch.setattr("agent_containers.resolver.copilot_cli_config_path", lambda: cfg)
+    monkeypatch.setattr(sys, "platform", platform)
+    reads: list[str] = []
+    monkeypatch.setattr(keyring, "_read_windows_generic_credential", reads.append)
+
+    with pytest.raises(RuntimeError, match=r"is listed as signed in \(loggedInUsers\)") as exc:
+        resolve_copilot_cli_token_or_raise(
+            ContainersConfig(copilot_cli_account=account), None, "fixture-container",
+        )
+    message = str(exc.value)
+    assert f"'{account}' is listed" in message
+    assert "No token was present in authTokens" in message
+    assert reason in message
+    if allow_relogin:
+        assert f"run `copilot login` as {account} on this host to refresh" in message
+        assert "will not resolve this credential-storage compatibility gap" not in message
+    else:
+        assert "Repeating `copilot login` on this host will not resolve" in message
+    assert f"`agent-containers copilot-login fixture-container --account {account}`" in message
+    assert "from an interactive terminal" in message
+    assert "synthetic-other-token" not in message
+    assert len(reads) == (2 if platform == "win32" and not pinned else 0)
+
+
+def test_diagnosis_respects_config_path_argument(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"loggedInUsers": [{"host": "https://github.com", "login": "fixture-account"}]}',
+                   encoding="utf-8")
+    monkeypatch.delenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", raising=False)
+    diagnosis = diagnose_host_copilot_cli_login("fixture-account", str(cfg))
+    assert diagnosis.state == "logged_in_storage_unavailable"
+    assert "explicit config path" in diagnosis.storage_reason
+
+
+@pytest.mark.parametrize(("body", "message"), [
+    (None, "no matching Copilot CLI login was found"),
+    ("", "no matching Copilot CLI login was found"),
+    ('{"loggedInUsers": [], "authTokens": {}}', "no matching Copilot CLI login was found"),
+    ('{"loggedInUsers": [null, {"host": "https://other.example", "login": "fixture-account"},'
+     ' {"host": "https://github.com", "login": "other-account"}]}',
+     "no matching Copilot CLI login was found"),
+    ('{"loggedInUsers": {}}', "config is malformed"),
+    ('{"loggedInUsers": [{"host": "https://github.com", "login": "fixture-account"}], "authTokens": []}',
+     "config is malformed"),
+    ('{"token": "synthetic-unparseable-token"', "config is malformed"),
+    ("[]", "config is malformed"),
+])
+def test_missing_token_diagnoses_host_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str | None, message: str,
+) -> None:
+    cfg = tmp_path / "config.json"
+    if body is not None:
+        cfg.write_text(body, encoding="utf-8")
+    monkeypatch.setenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", str(cfg))
+    account = "fixture-account"
+    name = "fixture-container"
+
+    with pytest.raises(RuntimeError, match=message) as exc:
+        resolve_copilot_cli_token_or_raise(ContainersConfig(copilot_cli_account=account), None, name)
+    if message.startswith("no matching"):
+        hint = copilot_cli_account_missing_hint(account, name)
+        assert str(exc.value) == hint
+        assert f"run `copilot login` as {account} on this host" in hint
+        assert f"`agent-containers copilot-login {name} --account {account}` from an interactive terminal" in hint
+    else:
+        assert "no matching Copilot CLI login" not in str(exc.value)
+        assert "synthetic-unparseable-token" not in str(exc.value)
+
+
+def test_unreadable_config_does_not_report_absent_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_CONTAINERS_COPILOT_CLI_CONFIG", str(tmp_path))
+    with pytest.raises(RuntimeError, match="host Copilot CLI config could not be read") as exc:
+        resolve_copilot_cli_token_or_raise(
+            ContainersConfig(copilot_cli_account="fixture-account"), None, "fixture-container",
+        )
+    assert "no matching Copilot CLI login" not in str(exc.value)
