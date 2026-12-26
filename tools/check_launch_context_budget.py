@@ -376,7 +376,7 @@ _INCOMPLETE_INVENTORY_WARNINGS = frozenset({
 })
 
 
-def _nonneg_int(value: Any) -> int | None:
+def _nonneg_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
