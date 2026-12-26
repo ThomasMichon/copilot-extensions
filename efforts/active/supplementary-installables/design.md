@@ -55,7 +55,10 @@ extensions:
   a fresh process, then scoped to their owner: the selection is
   `source-unavailable` (or `disabled`), and an unreadable repository manifest
   or registration makes the whole repository `source-unavailable` (a partly
-  read repository would look like absent registrations to retire). Failure
+  read repository would look like absent registrations to retire). Entries
+  are still evaluated independently: an unreadable entry is its own blocked
+  row keeping whatever it parsed, and readable siblings keep their verdicts
+  and namespace claims. Failure
   markers are scoped to one plan; cached bytes are kept, failures are retried
   by the next plan. Listing chunks are budgeted in Windows UTF-16 code units.
 

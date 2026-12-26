@@ -120,7 +120,11 @@ def identities(
                     "excluded": excluded, "dependency_edges": [], "dependencies_known": True,
                 })
             continue
-        votes = [(str(row["state"]), label(row)) for row in live] + unreadable.get(group, [])
+        # A selection that produced a row (even a blocked one) votes once, through that row.
+        produced = {label(row) for row in rows}
+        votes = [(str(row["state"]), label(row)) for row in live] + [
+            vote for vote in unreadable.get(group, []) if vote[1] not in produced
+        ]
         state, detail = merged_state([vote for vote, _label in votes])
         selections = sorted(selection for _vote, selection in votes)
         edges = [_edges(row) for row in live]
@@ -137,7 +141,7 @@ def identities(
             # only by its selection) and each unreadable selection.
             "unresolved_members": sorted(
                 {str(row["id"]) for row in live if row["state"] == "malformed"}
-                | {key for _state, key in unreadable.get(group, [])}
+                | {key for _state, key in unreadable.get(group, []) if key not in produced}
             ),
         }
         named = [str(row["id"]) for row in live if not row.get("unnamed")]

@@ -179,8 +179,11 @@ selection `source-unavailable` (or `disabled`) or registration `malformed`.
 A Git read failure (failed listing, missing object, dying or garbled batch
 reader) is retried once on a fresh process, then scoped the same way: the owning
 selection is `source-unavailable` (or `disabled`) and an unreadable repository
-manifest or registration makes that repository `source-unavailable`. Failures
-are remembered for one plan only, so a later plan retries them.
+manifest or registration makes that repository `source-unavailable`. Each
+entry is still evaluated on its own: the unreadable one is a blocked row that
+keeps any name and commands it parsed, and readable siblings keep their own
+verdicts and claims. Failures are remembered for one plan only, so a later plan
+retries them.
 Every adopter YAML, JSON and TOML document is parsed through one guarded
 loader: anything its parser raises (including constructor errors such as an
 impossible timestamp) makes only that source `malformed`.

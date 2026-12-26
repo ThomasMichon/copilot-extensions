@@ -93,7 +93,12 @@ through the same owners as first-party applications.
    retries the affected path once on a fresh process; if it still fails, an
    enabled selection is `source-unavailable` (a disabled one stays
    `disabled`), and an unreadable repository manifest or registration makes
-   the whole repository `source-unavailable`, never a partial roster. Failures
+   the whole repository `source-unavailable` (so retirement never reads it as
+   a partial roster). Entries are still evaluated one by one: an unreadable
+   registration becomes its own blocked row, a registration that parsed but
+   whose project could not be read keeps its parsed name and commands, and
+   every readable sibling is still read with its own verdict, so all of them
+   stay namespace claimants. Failures
    are remembered only for that plan; the next plan retries them, so a repaired
    object store or a passing transient failure is picked up without a restart.
 

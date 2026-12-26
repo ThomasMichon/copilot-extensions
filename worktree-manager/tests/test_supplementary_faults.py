@@ -314,3 +314,102 @@ def test_a_shared_command_blocks_every_claimant_whatever_its_state(adopter: tupl
     alpha = [row for key, row in rows.items() if key.startswith("plugin:alpha@") or key.startswith("alpha@")]
     assert alpha and all(row["state"] != "required" for row in alpha)
     assert any("command:shared" in cast("list[str]", row.get("conflicts", [])) for row in alpha)
+
+
+def _unreadable_path(monkeypatch: pytest.MonkeyPatch, broken: str) -> None:
+    """Fail the committed read of one path as an object-store failure would."""
+    real = roster._show
+
+    def show(binding: object, relative: str) -> bytes | None:
+        if relative == broken:
+            raise committed.ReadFailed(f"cannot read {relative}: object missing")
+        return real(binding, relative)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(roster, "_show", show)
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+def test_an_unreadable_project_keeps_the_registrations_parsed_claims(
+    adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    harness, source = adopter
+    _claims_shared(source / "plugins/alpha", "alpha")
+    tool(source, "plugins/gamma", "gamma")
+    _claims_shared(source / "plugins/gamma", "gamma")
+    commit(source)
+    settings_path = harness / ".github/copilot/settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["enabledPlugins"]["alpha@adopter-local"] = enabled
+    write(settings_path, settings)
+    committed.clear()
+    _unreadable_path(monkeypatch, "plugins/alpha/app/pyproject.toml")
+    result = plan(harness, platform="linux")
+    sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
+    assert sources["alpha@adopter-local"]["state"] == ("source-unavailable" if enabled else "disabled")
+    rows = by_id(result)
+    alpha = rows["alpha@adopter-local"]
+    assert alpha["state"] != "required" and "command:shared" in cast("list[str]", alpha["conflicts"])
+    assert alpha["commands"] == ["alpha", "shared"]
+    gamma = rows["plugin:gamma@owner/adopter/gamma"]
+    assert gamma["state"] == "conflict" and "command:shared" in cast("list[str]", gamma["conflicts"])
+
+
+def _repository(source: Path, projects: str, entries: int, shared: int | None) -> list[str]:
+    """``entries`` repository registrations; the ``shared``-th one also claims ``shared``."""
+    relatives = []
+    for index in range(entries):
+        name = f"svc{index}"
+        tool(source, f"tools/{name}", name)
+        if index == shared:
+            _claims_shared(source / f"tools/{name}", name)
+        projects += f'{name} = "tools/{name}/app"\n'
+        relatives.append(f"tools/{name}/scripts/service.yaml")
+    write(source / "pyproject.toml", projects)
+    write(source / MANIFEST, (
+        "schema: copilot-extensions.repository-installables\nversion: 1\nregistrations:\n"
+        + "".join(f"  - {relative}\n" for relative in relatives)
+    ))
+    return relatives
+
+
+@pytest.mark.parametrize("entries", [2, 3])
+@pytest.mark.parametrize("unread", ["registration", "project"])
+def test_an_unreadable_repository_entry_never_hides_its_siblings_claims(
+    adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, entries: int, unread: str,
+) -> None:
+    """Property: whichever of N entries fails to read, every other entry is read and keeps its claims."""
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma")
+    _claims_shared(source / "plugins/gamma", "gamma")
+    shared_choices: list[int | None] = [None, *range(entries)]
+    projects = (source / "pyproject.toml").read_text(encoding="utf-8")
+    relatives = _repository(source, projects, entries, None)
+    for shared in shared_choices:
+        _repository(source, projects, entries, shared)
+        commit(source)
+        for failing in range(entries):
+            monkeypatch.undo()
+            committed.clear()
+            broken = relatives[failing] if unread == "registration" else f"tools/svc{failing}/app/pyproject.toml"
+            _unreadable_path(monkeypatch, broken)
+            case = f"shared={shared} failing={failing}"
+            result = plan(harness, (source,), platform="linux")
+            sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
+            assert sources["repository:owner/adopter"]["state"] == "source-unavailable", case
+            assert "repository:owner/adopter" in cast("list[str]", result["unresolved"]), case
+            rows = by_id(result)
+            for index in range(entries):
+                if index == failing:
+                    row = rows[f"repository:owner/adopter:{relatives[index]}"]
+                    assert row["state"] == "malformed", case
+                    # A parsed-but-unreadable entry still claims what it parsed.
+                    assert (unread == "project") is bool(row.get("commands")), case
+                    continue
+                row = rows[f"repository:owner/adopter/svc{index}"]
+                expected = [f"svc{index}", "shared"] if index == shared else [f"svc{index}"]
+                assert row["commands"] == expected, case
+                assert row["state"] == ("conflict" if index == shared else "required"), case
+            gamma = rows["plugin:gamma@owner/adopter/gamma"]
+            claimed = shared is not None and (shared != failing or unread == "project")
+            assert gamma["state"] == ("conflict" if claimed else "required"), case
+            assert ALPHA in rows and rows[ALPHA]["state"] == "required", case

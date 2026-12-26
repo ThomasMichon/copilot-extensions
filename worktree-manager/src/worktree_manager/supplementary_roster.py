@@ -364,6 +364,16 @@ def _registration_rows(
     except Malformed as error:
         fields = parsed or error.parsed
         return _row(fallback, "malformed" if enabled else "disabled", source, **fields, error=str(error), unnamed=True)
+    except committed.ReadFailed as error:
+        if not parsed:
+            raise
+        # The registration parsed but a file it names could not be read: its claims are known, so
+        # it stays a (blocked) claimant; ``read_failed`` tells the caller its source is unavailable.
+        detail = f"registration {relative} could not be fully read: {error}"
+        return _row(
+            fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail, unnamed=True,
+            read_failed=True,
+        )
     except (TypeError, AttributeError, KeyError, RecursionError) as error:
         # Defense in depth: an unanticipated shape in adopter bytes is this registration's
         # problem, never a reason to abort planning for its peers.
@@ -510,6 +520,11 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
             except committed.ReadFailed as error:
                 outcomes[key] = _unreadable(binding, enabled, error)
                 continue
+            if row is not None and row.pop("read_failed", False):
+                # Unavailable selection, but its parsed name and commands still claim the namespace.
+                rows.append(row)
+                outcomes[key] = _unreadable(binding, enabled, str(row["error"]))
+                continue
             if row is not None:
                 found.append(row)
         rows.extend(found)
@@ -518,7 +533,7 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
         }
     return rows, outcomes
 
-def _unreadable(binding: SourceBinding, enabled: bool, error: Exception) -> dict[str, object]:
+def _unreadable(binding: SourceBinding, enabled: bool, error: Exception | str) -> dict[str, object]:
     """A bound selection whose committed source could not be read (or resolved) at its commit."""
     if not enabled:
         return {"state": "disabled", "error": str(error)}
@@ -580,26 +595,41 @@ def _repository_rows(
     _prefetch_projects({binding: relatives for _key, binding, relatives, _invalid in listed}, cache)
     for key, binding, relatives, invalid in listed:
         found: list[dict[str, object]] = list(invalid)
-        try:
-            for relative in dict.fromkeys(relatives):
-                try:
-                    row = _registration_rows(
-                        binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=f"{key}:{relative}",
-                    )
-                    if row is None:
-                        raise Malformed(f"registration {relative} declares no installable")
-                except Malformed as error:
-                    row = _row(f"{key}:{relative}", "malformed", {**binding.describe(), "registration": relative}, error=str(error))
-                if relatives.count(relative) > 1:
-                    # Evaluated once, but blocked: which listing was meant is ambiguous.
-                    row["state"], row["error"] = "malformed", f"repository installables manifest lists {relative} twice"
-                found.append(row)
-        except committed.ReadFailed as error:
-            # A partly read repository would look like one whose other registrations are absent.
-            outcomes[key] = {"state": "source-unavailable", **binding.describe(), "error": str(error)}
-            continue
+        failures: list[str] = []
+        # Entries are read one by one: an unreadable entry is its own malformed row (keeping any
+        # claims it parsed), and its siblings are still read and keep theirs.
+        for relative in dict.fromkeys(relatives):
+            fallback = f"{key}:{relative}"
+            try:
+                row = _registration_rows(
+                    binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=fallback,
+                )
+                if row is None:
+                    raise Malformed(f"registration {relative} declares no installable")
+            except Malformed as error:
+                row = _row(fallback, "malformed", {**binding.describe(), "registration": relative}, error=str(error))
+            except committed.ReadFailed as error:
+                row = _row(
+                    fallback, "malformed", {**binding.describe(), "registration": relative},
+                    error=f"registration {relative} could not be read: {error}",
+                )
+                row["read_failed"] = True
+            if row.pop("read_failed", False):
+                failures.append(str(row["error"]))
+            if relatives.count(relative) > 1:
+                # Evaluated once, but blocked: which listing was meant is ambiguous.
+                row["state"], row["error"] = "malformed", f"repository installables manifest lists {relative} twice"
+            found.append(row)
         rows.extend(found)
-        outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
+        if failures:
+            # Partly read: the repository stays unavailable (its receipts are retained), while the
+            # readable registrations keep their own verdicts and claims.
+            outcomes[key] = {
+                "state": "source-unavailable", **binding.describe(), "error": "; ".join(failures),
+                "installables": len(found),
+            }
+        else:
+            outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
 def _exclude_platform(rows: list[dict[str, object]], platform: str) -> None:
