@@ -226,7 +226,23 @@ def test_windows_application_refuses_non_cpython_target(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def install_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def synthetic_user_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    if os.name == "nt":
+        monkeypatch.setenv("HOMEDRIVE", home.drive)
+        monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    return home
+
+
+@pytest.fixture
+def install_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic_user_home: Path,
+) -> SimpleNamespace:
     root = tmp_path / "root"
     slot = root / "versions" / "2.0"
     (slot / ".venv").mkdir(parents=True)
@@ -261,6 +277,7 @@ def install_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simp
     monkeypatch.setattr(runtime_application_install, "_load", load)
     return SimpleNamespace(
         root=root, slot=slot, global_bin=root / "global", record=record,
+        default_bin=synthetic_user_home / ".local" / "bin",
         publication=engine.runtime._runtime_component("versioned_runtime_publication"),
         actual_is_complete=actual_is_complete,
     )
@@ -1173,6 +1190,19 @@ def test_install_callback_budgets_reach_actual_subprocess_boundary(
     assert (fixture.slot / "install-success.json").is_file()
 
 
+@contextmanager
+def _preserve_default_launchers(directory: Path, command: str) -> Iterator[tuple[str, ...]]:
+    directory.mkdir(parents=True)
+    originals = {
+        command + suffix: f"incumbent {command}{suffix}\r\n".encode("utf-8")
+        for suffix in ("", ".sh", ".ps1", ".cmd")
+    }
+    for name, content in originals.items():
+        (directory / name).write_bytes(content)
+    yield tuple(originals)
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == originals
+
+
 def test_worktree_manager_declared_start_timeout_reaches_self_install_and_outer_budget(
     install_transaction: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1201,7 +1231,12 @@ def test_worktree_manager_declared_start_timeout_reaches_self_install_and_outer_
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", run)
-    result = runtime_application_install.install(fixture.slot, stage=False)
+    # Manager accepts only its owned command directory; the mocked callback cannot publish.
+    with _preserve_default_launchers(fixture.default_bin, "worktree-manager"):
+        result = runtime_application_install.install(
+            fixture.slot, stage=False, global_bin=fixture.default_bin,
+        )
+    assert not fixture.global_bin.exists()
     assert result == {"state": "installed", "slot": str(fixture.slot)}
     assert len(invocations) == 1
     argv, options = invocations[0]
@@ -1239,7 +1274,11 @@ def test_agent_dispatch_declared_start_timeout_reaches_start_callback_and_outer_
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", run)
-    result = runtime_application_install.install(fixture.slot, stage=False)
+    with _preserve_default_launchers(fixture.default_bin, "agent-dispatch") as names:
+        result = runtime_application_install.install(
+            fixture.slot, stage=False, global_bin=fixture.global_bin,
+        )
+    assert all((fixture.global_bin / name).is_file() for name in names)
     assert result == {"state": "installed", "slot": str(fixture.slot)}
     assert len(invocations) == 1
     argv, options = invocations[0]
@@ -1277,7 +1316,11 @@ def test_agent_bridge_declared_start_timeout_reaches_start_callback_and_outer_bu
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", run)
-    result = runtime_application_install.install(fixture.slot, stage=False)
+    with _preserve_default_launchers(fixture.default_bin, "agent-bridge") as names:
+        result = runtime_application_install.install(
+            fixture.slot, stage=False, global_bin=fixture.global_bin,
+        )
+    assert all((fixture.global_bin / name).is_file() for name in names)
     assert result == {"state": "installed", "slot": str(fixture.slot)}
     assert len(invocations) == 1
     argv, options = invocations[0]
@@ -2061,7 +2104,8 @@ def test_native_manager_dispatch_uses_app_root_not_long_slot_cwd(
 
 @pytest.mark.parametrize("stage,failure", [(True, False), (False, False), (False, True)])
 def test_manager_regular_install_routes_to_its_owner_before_generic_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: bool, failure: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic_user_home: Path,
+    stage: bool, failure: bool,
 ) -> None:
     slot = tmp_path / "root" / "versions" / "1.2.3"
     (slot / ".venv").mkdir(parents=True)
@@ -2086,6 +2130,7 @@ def test_manager_regular_install_routes_to_its_owner_before_generic_publication(
         assert result["state"] == ("staged" if stage else "installed")
     assert calls == ([] if stage else [(["self-install", "--apply"], slot.parent.parent, slot)])
     assert not (slot.parent.parent / "current-version").exists()
+    assert not (synthetic_user_home / ".local" / "bin").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="native POSIX interpreter links")
