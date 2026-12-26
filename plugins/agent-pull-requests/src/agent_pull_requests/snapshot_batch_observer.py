@@ -10,6 +10,8 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import groupby
 from typing import TYPE_CHECKING
 
+from single_instance_lease import OperationLockedError, OperationOwnershipError
+
 from .filtered_state import Authority, Checkpoint, Document
 from .native_command import NativeCommandNotStarted
 from .read_allowance import LOCAL_READ_DEFERRED
@@ -113,7 +115,7 @@ def _read_outcome(
     def finish(operation: str, backoff: Document | None) -> None:
         try:
             admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
-        except (OSError, ValueError):
+        except (OperationLockedError, OperationOwnershipError, OSError, ValueError):
             _LOG.warning("GitHub snapshot batch: stage=settlement reason=not-confirmed")
             raise
 

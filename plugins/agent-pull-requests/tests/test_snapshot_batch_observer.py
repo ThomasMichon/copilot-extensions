@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from single_instance_lease import OperationOwnershipError
 
 from agent_pull_requests import repository_native, snapshot_batch_native, watch_observer
 from agent_pull_requests.repository_contract import RepositoryIdentity
@@ -546,6 +547,7 @@ def test_valid_failure_envelope_cannot_clear_an_unknown_provider_outcome(
     ("exit", "stage=native-result reason=child-nonzero"),
     ("decode", "stage=native-result reason=invalid-envelope"),
     ("settlement", "stage=settlement reason=not-confirmed"),
+    ("ownership", "stage=settlement reason=not-confirmed"),
 ])
 def test_batch_failure_reports_its_boundary_without_disclosing_child_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, failure: str, expected: str,
@@ -556,9 +558,12 @@ def test_batch_failure_reports_its_boundary_without_disclosing_child_output(
     original = cast(
         Callable[..., subprocess.CompletedProcess[str]], getattr(repository_native, "run_command"),
     )
+    settlement_error = {
+        "settlement": OSError, "ownership": OperationOwnershipError,
+    }.get(failure)
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if "snapshot-batch" not in argv or failure == "settlement":
+        if "snapshot-batch" not in argv or settlement_error is not None:
             return original(argv, **kwargs)
         if failure == "timeout":
             raise subprocess.TimeoutExpired(argv, 60, stderr="synthetic-private-detail")
@@ -567,12 +572,13 @@ def test_batch_failure_reports_its_boundary_without_disclosing_child_output(
         )
 
     def refuse(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("synthetic-private-detail")
+        assert settlement_error is not None
+        raise settlement_error("synthetic-private-detail")
 
     monkeypatch.setattr(repository_native, "run_command", run)
-    if failure == "settlement":
+    if settlement_error is not None:
         monkeypatch.setattr(BatchAdmission, "finish", refuse)
-        with pytest.raises(OSError):
+        with pytest.raises(settlement_error):
             owner.cycle(expires_at=int(time.time()) + 60)
     else:
         assert owner.cycle(expires_at=int(time.time()) + 60)["unavailable"] == 2
