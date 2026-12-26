@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import os
 
-from . import git_longpaths, git_ops
+from . import git_ops
 
 
 def require_local_checkout_support(anchor: str | Path) -> None:
@@ -27,7 +27,6 @@ def adopt(anchor: str | Path, path: str, branch: str, head: str) -> None:
     ).stdout.strip()
     if observed_head != head:
         raise ValueError("retained companion branch changed; inspect again")
-    git_longpaths.ensure_repository(anchor)
     # Long-path support is invocation-local; Git still refuses occupied targets.
     git_ops.git(
         "--no-lazy-fetch", "-c", "core.longpaths=true", "worktree", "add", path, branch, cwd=anchor,
@@ -36,7 +35,6 @@ def adopt(anchor: str | Path, path: str, branch: str, head: str) -> None:
 
 def create(anchor: str | Path, path: str, branch: str, start_point: str) -> None:
     """Create from prepared local objects without lazy network I/O under record locks."""
-    git_longpaths.ensure_repository(anchor)
     git_ops.git(
         "--no-lazy-fetch", "-c", "core.longpaths=true", "worktree", "add",
         path, "-b", branch, start_point, "--quiet", cwd=anchor,
@@ -46,7 +44,6 @@ def create(anchor: str | Path, path: str, branch: str, start_point: str) -> None
 def restore(anchor: str | Path, path: str, branch: str) -> None:
     """Reuse only a missing registration; do not fetch or override a locked checkout."""
     retained = require_restore_registration(anchor, path, branch)
-    git_longpaths.ensure_repository(anchor)
     git_ops.git(
         "--no-lazy-fetch", "-c", "core.longpaths=true", "worktree", "add",
         *(["--force"] if retained else []), path, branch, cwd=anchor,

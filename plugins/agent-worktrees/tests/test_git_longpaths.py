@@ -268,7 +268,8 @@ def test_paired_knowledge_carve_succeeds_at_windows_long_path_boundary(
         assert _local(anchor) == "true"
     assert not global_cfg.exists() or "longpaths" not in global_cfg.read_text(encoding="utf-8")
 
-    # Also prove recovery's paired_retained_checkout.create keeps longpaths repo-scoped.
+    # Also prove recovery's paired_retained_checkout.create succeeds at >=260 chars via
+    # invocation-local -c core.longpaths=true without touching local or global config under locks.
     recovery_anchor, recovery_wt, recovery_file, recovery_global = _init_long_path_knowledge_anchor(
         tmp_path / "recovery", monkeypatch, harness_id=f"{harness_id}-rec",
     )
@@ -278,6 +279,5 @@ def test_paired_knowledge_carve_succeeds_at_windows_long_path_boundary(
     )
     rec_read = Path("\\\\?\\" + str(recovery_file.resolve())) if sys.platform == "win32" else recovery_file
     assert rec_read.is_file()
-    if sys.platform == "win32":
-        assert _local(recovery_anchor) == "true"
+    assert _local(recovery_anchor) == ""
     assert not recovery_global.exists() or "longpaths" not in recovery_global.read_text(encoding="utf-8")
