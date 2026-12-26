@@ -319,7 +319,6 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
 
     if _marker(args, root, config.project, repo, number, opening_head, git=git) != marker:
         raise RecoveryRefusal("Opening marker or policy changed during verification; no recovery applied")
-    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
     fresh_repo = _read(driver, path, config, token)
     if fresh_repo.get("private") is not True or fresh_repo.get("id") != repo_id:
         raise RecoveryRefusal("PR repository changed during verification; no recovery applied")
@@ -343,6 +342,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         fresh, fresh_repo, fresh_actor, body=composed, revision=revision, at=at,
     )) != event_digest:
         raise RecoveryRefusal("Checker-visible event changed during verification; no recovery applied")
+    root_after, path_after, record_after = source_record(cwd, args.worktree, config)
     if (
         (root_after, path_after) != (root, record_path)
         or prove(record_after, fresh, repo=repo, number=number, repo_id=repo_id,

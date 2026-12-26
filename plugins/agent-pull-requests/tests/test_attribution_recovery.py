@@ -138,6 +138,7 @@ class Forge:
     change_head_on_final_marker: bool = False
     change_visibility_on_final_marker: bool = False
     release_claim_on_final_marker: bool = False
+    release_claim_on_final_pull_read: bool = False
     rewrite_opening_evidence_on_final_marker: bool = False
     marker_reads: int = 0
     actions_enabled: bool = True
@@ -180,6 +181,9 @@ class Forge:
                          "user_can_push": False,
                          "enable_status_check": self.status_check_required, "status_check_contexts": [_CONTEXT]}, {}
         assert path == f"/repos/{_REPO}/pulls/7"
+        if self.release_claim_on_final_pull_read and self.marker_reads == 2:
+            self.record["resources"] = []
+            self.save_record()
         return 200, copy.deepcopy(self.pull), {}
 
     def status_http(self, url: str, headers: dict[str, str], deadline: float) -> dict[str, Any]:
@@ -777,9 +781,10 @@ def test_title_only_edit_after_preflight_refuses_without_a_write(
     ("head", "PR changed during verification"),
     ("visibility", "not affirmatively private"),
     ("claim", "unique active PR claim"),
+    ("claim_during_final_pull_read", "unique active PR claim"),
     ("evidence", "opening evidence changed"),
 ])
-def test_target_change_during_final_worktrees_lookup_refuses_without_a_write(
+def test_target_change_during_final_reads_refuses_without_a_write(
     forge: Forge, capsys: pytest.CaptureFixture[str], change: str, detail: str,
 ) -> None:
     args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
@@ -789,6 +794,7 @@ def test_target_change_during_final_worktrees_lookup_refuses_without_a_write(
     forge.change_head_on_final_marker = change == "head"
     forge.change_visibility_on_final_marker = change == "visibility"
     forge.release_claim_on_final_marker = change == "claim"
+    forge.release_claim_on_final_pull_read = change == "claim_during_final_pull_read"
     forge.rewrite_opening_evidence_on_final_marker = change == "evidence"
     assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
     assert detail in capsys.readouterr().err
