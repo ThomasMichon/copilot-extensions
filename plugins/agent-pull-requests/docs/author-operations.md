@@ -83,10 +83,9 @@ including its original root/encrypted fields, rather than taking the updating
 caller's identity or current attribution configuration. Literal Markdown
 examples remain authored content. A conflicting, ambiguous, malformed or missing
 original marker refuses before description mutation. This includes anonymous
-PRs: this finite implementation does not infer opt-out or recover a missing
-marker from local tracking. Reconcile through the original source owner when
-needed. Title-only edits leave the description untouched, even when its marker
-needs separate repair.
+PRs: ordinary edits do not infer opt-out or recover a missing marker from local
+tracking. Title-only edits leave the description untouched. For eligible private
+repositories, use the separate source-owner recovery operation below.
 
 The selected provider reads the exact target before writing, updates requested
 fields only, then verifies authoritative readback. Terminal or malformed targets
@@ -124,6 +123,157 @@ delivered `--config` therefore refuse this optional Gitea composition before
 update dispatch. Existing GitHub/Azure DevOps worker-policy support is unchanged.
 Gitea body JSON travels through the existing HTTP owner's stdin path, not a
 large process argument.
+
+### Recover missing plaintext opening attribution
+
+Run from the original managed checkout with its exact Worktrees ID and the
+normal non-admin Gitea author identity. Select the exact branch-required
+status and its Gitea workflow. The trusted workflow must run on PR edits, and
+one step must run `if ! python3 -I …; then` (or use `"$PYTHON"` initialized
+to `python3`) and immediately post the protected status as failed and exit
+nonzero on checker failure. The same writer posts success directly after
+the gate; workflows whose status depends on another checker are unsupported.
+The step must fetch the base and head and verify
+its detached checkout of the exact PR head before running the checker, with
+no working-directory override or path filters on the edit trigger.
+The job and step must be unconditional and blocking; the status POST binds
+`GIT_HOST` to the configured endpoint, `REPO` to `github.repository`, and
+`HEAD_SHA` to `github.event.pull_request.head.sha`.
+Recovery runs that checker with the native Gitea edit-event fields. Both
+workflow and checker must match the configured protected base and PR head;
+recovery never executes a changed script from the PR. Even a trusted checker
+runs in a local Linux Docker container without network, host mounts, elevated
+capabilities or host credentials. Supply the immutable image ID of an
+approved, already-installed, volume-free Python and Git image; recovery does not
+pull an image or fall back to host execution. The current PR head must be
+available in the source Git object store with its base for a bounded,
+local pack. Recovery requires Git 2.45 or newer and a non-shallow clone;
+neither Git nor Worktrees can be launched from the source checkout.
+Recovery runs the checker from an isolated detached checkout
+at its repository path with both revisions available, the PR event, and
+supported non-secret Actions inputs. It refuses custom checker inputs; the
+status publisher's credentials and run URL are not passed to the checker.
+Recovery reserves an `attribution-checker-inflight` receipt under the PR
+client's private state root before launching checker Git or Docker processes. It releases that
+receipt only after checker and container cleanup. A retained receipt blocks
+later invocations, including after a CLI restart; do not clear it or remove
+its private scratch while its process or identified container is unsettled.
+Reservation and operation-phase updates are atomically flushed to storage;
+if the client cannot confirm durability, it does not launch the next operation.
+Native handles do not transfer across CLI exit. Caller-death containment
+does not prove that Docker has settled the request.
+A name `not found` after unconfirmed container creation does not release
+this receipt, even after the client reboots: the Docker engine may still
+finish creating it. If native process creation definitively failed before
+Docker could run, recovery releases the fence without an engine lookup.
+`attribution reclaim-checker --owner <owner>` can retire a matching unstarted
+or settled receipt on the same boot after acquiring the exclusive owner lock.
+The settled receipt remains until scratch cleanup completes; the command
+then removes the blocking fence atomically. After a reboot of the same
+host, it can also retire a receipt for work that started.
+If Docker was invoked, this command verifies
+the exact container name or ID and owner label on the local Docker endpoint
+before removal. An unreadable receipt or a same-boot native cleanup remains
+fenced; this command does not kill a host process or guess ownership.
+Recovery requires an enabled workflow with one job and one supported Bash
+checker/publisher step. Job containers, environments, strategies,
+dependencies and additional steps are not modeled and are refused.
+Recovery also requires
+an open same-repository PR, explicit plaintext policy, affirmative private
+visibility, and one active PR claim on the selected worktree.
+
+```text
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --dry-run
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation> --preview-at <preview-at>
+```
+
+Recovery requires the Worktrees native opening receipt to prove that the
+exact PR selected plaintext when opened. For older Worktrees records, the
+pre-publication reservation must also match the original successful
+`create-pr --json` result, including its full head, exact PR number and
+URL. Supply the original result using `--creation-receipt <absolute-path>`
+alongside the native opened event. That route requires a native source
+whose recorded machine matches its execution identity. A branch-only
+reservation, backfilled flag or repository default is never sufficient.
+Opt-out and codename modes are never upgraded to plaintext. The opening head and original marker absence
+come from an acknowledged Worktrees creation record or a trusted, previously
+retained native `pull_request` **opened** event passed with `--opening-event
+<absolute-path>` on both calls. The event must match the native repository, PR URL, creation
+time, author and source branch. An original `create-pr --json` result passed as
+`--creation-receipt <absolute-path>` can corroborate the opening head but
+cannot prove marker absence by itself. A reuse, dry run or later push is not an
+opening receipt. Supply only authentic retained records, not reconstructed
+files or the current PR head. Missing or conflicting evidence refuses recovery.
+If the native creation response already showed a source marker, recovery
+refuses even if a later description or retained event claims otherwise.
+For a native APR open, supply `--creation-ledger <absolute-path>
+--creation-key <key>` to read the matching completed create receipt without
+changing its ledger. This is preferred original-head evidence and must match
+the exact provider PR and claimant; it does not establish plaintext policy.
+A PR opened directly by `agent-pull-requests` without frozen Worktrees
+attribution policy is not recoverable, even if its ledger and opened event
+are valid.
+A matching ledger receipt also does not establish marker absence. Supply
+an acknowledged Worktrees creation record that proves absence or the
+original provider opened event. Native revision zero does not prove
+absence: migrated PRs can have prior edits even at revision zero.
+Current tips and reflogs are not opening evidence.
+
+Dry run verifies the exact proposed description with the selected checker and
+returns a JSON receipt with `expected_revision` and `confirmation`, not the
+plaintext append. Confirmation binds the target, original body revision,
+evidence, checker, checker-visible event and proposed description. Pass `at`
+from the receipt as `--preview-at` to retain the checked audit line.
+Confirm repeats these checks and uses Gitea's native `content_version`
+precondition to append the marker and audit line without rewriting any
+existing text or other PR field. Before applying, recovery rereads and
+compares the checker-visible event; the native precondition fences only the
+description revision, not later label or other metadata changes. The line
+records the authenticated author, UTC time and evidence fingerprint in the
+description's native history; the `agent-pull-requests.attribution-recovery.v1`
+receipt also identifies the validated opening head and checker digest.
+Conflicts leave the concurrent edit intact. An unconfirmed write is never
+replayed automatically; inspect the PR before retrying.
+
+The preflight does not prove that Gitea will schedule the edit, or that its
+job token has effective code-write permission. `--require-scheduling-proof`
+refuses before any write when native policy is not available to the author;
+an explicitly read-only workflow is refused even without this option.
+After a confirmed write, the command reports `applied: true` and a separate
+`required_status: pending` receipt before attempting cache invalidation
+or observing the native provider. Cache invalidation is best effort; if it
+is interrupted, the final result still reports the edit and unverified CI.
+Candidate diagnostics require the exact context and commit, a matching
+Gitea Actions run for this PR, the edit's correlation value, and the
+digest of the provider's original body. The original body must come from
+the native `changes.body.from` field, not from the current body containing
+a marker. Gitea's stock Actions edit notifications on the qualified
+releases do not supply that field, so they cannot produce a matching
+diagnostic this way. Where the field is available, the status target must
+be the canonical native run URL:
+`${{ github.server_url }}${{ github.repository }}/actions/runs/${{ github.run_id }}`
+(Gitea includes the trailing slash in `server_url`).
+
+A pre-existing green status, an unrelated run, or a status without the
+correlation never confirms recovery. Neither does a matching custom status:
+Gitea accepts its text and URL from the publisher, and its author API does
+not authenticate the link to the publishing job. The qualified versions
+therefore support revision-fenced writes but not authoritative CI
+confirmation for this check. Every confirmed edit is reported separately
+from diagnostic-only CI observations. At
+`--status-timeout` (default 30 seconds, maximum 120), the result is
+`applied: true`, `required_status.state: unverified`, and exit 3. The
+diagnostic distinguishes a matching but unauthenticated candidate from
+missing evidence. Neither result repeats the description write.
+
+Confirmed recovery supports Gitea's 1.26, 1.27 and 28 release series. The
+exact PR must expose the native content revision; unknown versions refuse.
+GitHub and other providers without a supported description compare-and-swap
+refuse before writing. The Worktrees recovery-marker request is additive to
+the existing version-1 `attribution-prepare` response. A peer that rejects
+the new request or cannot prove the exact plaintext marker is not a fallback
+publisher. Recovery leaves ordinary foreign-branch creation and its
+publication checks unchanged.
 
 ## Explicit worker policy
 

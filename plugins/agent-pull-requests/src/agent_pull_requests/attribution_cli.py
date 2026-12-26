@@ -20,6 +20,7 @@ import unicodedata
 
 from . import native_command
 from .github_contract import validate_repo_slug
+from .standalone_subscriptions import WatchRequest
 
 SWEEP_SCHEMA = "copilot-extensions.repository-pr-sweep"
 ATTR_SCHEMA = "agent-pull-requests.attribution-sweep"
@@ -476,6 +477,8 @@ def add_parser(
     subparsers: Any,
     *,
     prefix_factory: Callable[[], list[str] | None] | None = None,
+    watch_request: WatchRequest | None = None,
+    state_root_resolver: Callable[[], Path] | None = None,
 ) -> None:
     parser = subparsers.add_parser(
         "attribution",
@@ -518,3 +521,9 @@ def add_parser(
     decode_p.add_argument("--worktrees-command", required=True, help="Absolute attributable agent-worktrees command")
     decode_p.add_argument("--json", action="store_true")
     decode_p.set_defaults(handler=_cmd_decode, prefix_factory=prefix_factory)
+
+    from .attribution_recovery import add_parser as add_recovery_parser
+
+    add_recovery_parser(
+        sub, prefix_factory=prefix_factory, watch_request=watch_request, state_root_resolver=state_root_resolver,
+    )

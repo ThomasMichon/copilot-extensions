@@ -846,7 +846,8 @@ def build_parser() -> argparse.ArgumentParser:
     cast(Callable[[Any], None], report_cli.add_parser)(subparsers)
     attention_cli.add_parser(subparsers)
     master_cli.add_parser(subparsers)
-    attribution_cli.add_parser(subparsers, prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
+    attribution_cli.add_parser(subparsers, watch_request=_watch_request, state_root_resolver=_state_root,
+                               prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
 
     from .worktree_author_parsers import register_core_parsers, register_worktree_author_parsers
     status, create, merge, _wait = register_core_parsers(

@@ -76,3 +76,32 @@ def test_relative_path_entries_bind_to_the_callers_directory(
         shutil, "which", lambda name: str(executable if lookup == "direct" else Path("WindowsApps") / "pwsh.exe"),
     )
     assert native_command._windows_powershell() == str(tmp_path / executable)
+
+
+@pytest.mark.parametrize("inside", ["script", "interpreter", "neither"])
+def test_source_exclusion_applies_to_script_and_powershell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: str,
+) -> None:
+    source, installed = tmp_path / "source", tmp_path / "installed"
+    source.mkdir()
+    installed.mkdir()
+    script = (source if inside == "script" else installed) / "worktrees.ps1"
+    interpreter = (source if inside == "interpreter" else installed) / "pwsh.exe"
+    script.touch()
+    interpreter.touch()
+    launched: list[list[str]] = []
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        launched.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(native_command, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(native_command, "_windows_powershell", lambda: str(interpreter))
+    monkeypatch.setattr(native_command, "run_caller_owned", run)
+    if inside != "neither":
+        with pytest.raises(native_command.NativeCommandNotStarted, match="outside the source checkout"):
+            native_command.run_command([str(script)], timeout=1, exclude_executables_under=source)
+        assert not launched
+    else:
+        assert native_command.run_command([str(script)], timeout=1, exclude_executables_under=source).returncode == 0
+        assert launched[0][0] == str(interpreter)

@@ -28,6 +28,12 @@ class NativeCommandNotStarted(ValueError):
 _APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
 
 
+def _require_external_executable(value: str, root: Path) -> None:
+    executable = Path(value)
+    if not executable.is_absolute() or executable.resolve().is_relative_to(root.resolve()):
+        raise NativeCommandNotStarted("Use trusted absolute launch tools outside the source checkout")
+
+
 def _native_executable(path: Path) -> str | None:
     if path.suffix.casefold() != ".exe":
         return None
@@ -48,16 +54,16 @@ def _native_executable(path: Path) -> str | None:
     return None
 
 
-def _windows_powershell() -> str | None:
-    selected = shutil.which("pwsh")
-    if selected is None:
+def _windows_powershell(environment: dict[str, str] | None = None) -> str | None:
+    selected = shutil.which("pwsh") if environment is None else None
+    if selected is None and environment is None:
         return None
-    candidate = _native_executable(Path(selected))
+    candidate = _native_executable(Path(selected)) if selected is not None else None
     if candidate is not None:
         return candidate
 
     # Store aliases and package images cannot run through this native Job boundary.
-    directories = [Path(item.strip('"')) for item in os.get_exec_path() if item]
+    directories = [Path(item.strip('"')) for item in os.get_exec_path(environment) if item]
     for variable in ("ProgramW6432", "ProgramFiles"):
         root = os.environ.get(variable)
         if root:
@@ -77,16 +83,21 @@ def run_command(
     max_stdout_bytes: int = 1_048_576,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
+    exclude_executables_under: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     original_argv = list(argv)
     input_text = None
+    if exclude_executables_under is not None:
+        _require_external_executable(argv[0], exclude_executables_under)
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
-        interpreter = _windows_powershell()
+        interpreter = _windows_powershell(env) if exclude_executables_under is not None and env is not None else _windows_powershell()
         if not interpreter:
             raise NativeCommandNotStarted(
                 "the attributed Worktrees PowerShell command requires a native PowerShell "
                 "7.3 or newer executable (Store packages and App Execution Aliases are not supported)"
             )
+        if exclude_executables_under is not None:
+            _require_external_executable(interpreter, exclude_executables_under)
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
@@ -134,12 +145,15 @@ def run_observation_command(
     max_stdout_bytes: int = 1_048_576,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
+    exclude_executables_under: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Keep read-owner thread and writer custody until exact native cleanup joins."""
     try:
         return run_command(
             argv, timeout=timeout, budget=budget, max_stdout_bytes=max_stdout_bytes,
             cwd=cwd, env=env,
+            **({"exclude_executables_under": exclude_executables_under}
+               if exclude_executables_under is not None else {}),
         )
     except OwnedCleanupError as error:
         logging.getLogger(__name__).warning("native read cleanup delayed; original custody retained")

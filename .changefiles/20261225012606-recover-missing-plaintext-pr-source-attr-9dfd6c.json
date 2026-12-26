@@ -1,0 +1,13 @@
+{
+  "comment": "Recover missing plaintext PR source attribution with opening evidence and revision-fenced Gitea updates.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

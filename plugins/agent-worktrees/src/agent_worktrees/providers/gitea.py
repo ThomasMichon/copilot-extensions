@@ -21,7 +21,7 @@ from ..pr_contract import (
     ReviewNudgeResult, ThreadsResult,
 )
 from .base import ProviderError, PRScope, PullResult, run_cli
-from .pr_source import gitea_source, pull_payload, source_object, source_text
+from .pr_source import gitea_created_pull, gitea_source, pull_payload, source_object, source_text
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
@@ -176,12 +176,7 @@ class GiteaProvider:
                 f"Gitea PR creation failed (HTTP {status}) for "
                 f"{scope.repo} {scope.head}->{scope.base}: {body.strip()[:300]}"
             )
-        data = pull_payload(body)
-        result = PullResult(
-            url=str(data.get("html_url", "")),
-            number=int(data["number"]) if data.get("number") is not None else None,
-            state=str(data.get("state", "open")) or "open",
-        )
+        result = gitea_created_pull(body)
         if scope.labels and result.number is not None:
             result.label_error = self._apply_labels(scope, result.number, token)
         return result
