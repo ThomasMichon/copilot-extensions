@@ -91,13 +91,19 @@ Each entry is the same `service.yaml` shape. No directory globbing.
   platforms exclude this host claim nothing, so platform-exclusive variants may
   share a command. Rows of one qualified identity are one claimant.
 - Several selections of one qualified identity (aliases of one repository)
-  merge by one rule (`supplementary_roster.merged_state`), applied by the
+  merge by one rule (`supplementary_identity.merged_state`), applied by the
   roster, install, `which` and retire alike. Selections not applicable to
   this host are excluded before merging (none left is `not-applicable`); of
   the rest, all disabled is `disabled`; any
   malformed or unavailable member is `malformed` (deferred, dependents
   attributed to it); any other mix is `conflict`. Disabled rows never satisfy
-  a dependent's dependency.
+  a dependent's dependency. `supplementary_identity` performs this as one
+  step yielding one effective row per id (platform exclusion, merge,
+  deterministic representative, unioned claims and holder edges); roster,
+  install, `which`, converge and retire consume only those rows. A
+  property test enumerates alias x state x platform x order combinations and
+  checks order independence, irrelevance of excluded rows, peer blocking,
+  install-input provenance and provider retention.
 
 ## Roster planner
 

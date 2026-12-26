@@ -216,9 +216,14 @@ identity registered by more than one selection (for example, two marketplaces
 of one repository) merges by one rule in `plan`, `install`, `which` and
 `retire`: all disabled is `disabled`; any malformed or unavailable selection
 makes it `malformed` (dependents are blocked naming that selection); any other
-mix, such as one enabled and one disabled, is a `conflict`. Retire retains a
-merged `malformed` or `conflict` identity, every parsed registration's
-dependencies protect its providers whatever the identity's merged verdict, and `install` never installs it. Every
+mix, such as one enabled and one disabled, is a `conflict`. Selections not
+applicable to this host are set aside before that merge and contribute
+nothing. Every consumer reads only the resulting effective identity: one
+deterministic representative selection supplies installation's source,
+commands and dependencies, whatever the selection order. Retire retains a
+merged `malformed` or `conflict` identity, every applicable parsed
+registration's dependency entries (even from a partly invalid list) protect
+its providers whatever the identity's merged verdict, and `install` never installs it. Every
 registration applicable to this platform that parsed a name or commands claims
 them in namespace checks, whatever its state, so a command shared with a
 conflicted, malformed or disabled registration blocks every claimant.

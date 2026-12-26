@@ -69,7 +69,8 @@ def which(
                     f"{command} is not installed; run `{install_command(item.id, harness, repositories)}`"
                 )
         if items:
-            item = items[0]
+            # An identity applicable to this host explains more than one excluded here.
+            item = sorted(items, key=lambda other: (other.state == "not-applicable", other.id))[0]
             reasons = item.reasons or [item.state, *([item.error] if item.error else [])]
             return EXIT_FAILED, f"{command} is registered by {item.id} but cannot be installed ({'; '.join(reasons)})"
         if plan.unresolved:

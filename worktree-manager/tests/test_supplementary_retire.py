@@ -335,11 +335,12 @@ def test_a_retained_disabled_dependent_keeps_its_provider(fx: Fixture) -> None:
 def test_a_dependent_with_indeterminate_dependencies_keeps_its_provider(fx: Fixture, damage: str) -> None:
     with_beta(fx)
     if damage == "malformed":
-        # Beta's registration cannot be read (retained); its recorded edge still protects alpha.
+        # Beta's registration cannot be parsed (retained): its current edges are unknown, so the
+        # installed beta holds alpha as a possible dependency.
         enable(fx, alpha=False, beta=True)
         write(fx.source / "plugins/beta/scripts/service.yaml", "name: [\n")
         commit(fx.source)
-        expected = f"still installed: {BETA}; retained"
+        expected = f"still installed: {BETA} (dependencies unknown); retained"
     else:
         # A receipt without recorded edges and no readable row: its dependencies are unknown.
         enable(fx)
@@ -522,7 +523,7 @@ def test_an_identity_still_enabled_through_another_alias_is_retained(fx: Fixture
     preview = retire(fx, dry_run=True)
     for code, report in (preview, retire(fx, remover)):
         assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
-        assert any(reason.startswith("registered by 2 selections (conflict, disabled)") for reason in cast("list[str]", row(report)["reasons"]))
+        assert any(reason.startswith("registered by 2 selections (candidate, disabled)") for reason in cast("list[str]", row(report)["reasons"]))
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
 

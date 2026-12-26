@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve each supplementary identity once (platform exclusion, alias merge, deterministic representative) and have plan, install, which, converge and retire consume only that effective identity; partly invalid dependency lists still hold their providers.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

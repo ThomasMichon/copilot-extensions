@@ -137,6 +137,20 @@ through the same owners as first-party applications.
 
    A disabled duplicate never makes an identity known to its dependents.
 
+   This resolution is one step that yields one **effective identity** per
+   qualified id, and every consumer reads only that identity, never the raw
+   selection rows: its state, a deterministic representative selection
+   (independent of selection order; for an installable identity, its one
+   applicable selection) that alone supplies the source, project, commands and
+   dependencies installation uses, the union of the applicable selections'
+   names and commands for namespace claims, and the union of their dependency
+   entries for retirement holder checks. A selection whose dependency list
+   failed validation still contributes every entry that could name a provider,
+   and one whose dependencies did not parse at all may hold any provider. A
+   selection excluded on this host contributes nothing anywhere; removing it
+   never changes the outcome. An unreadable selection makes its identity
+   `malformed` but, like any unavailable source, holds no provider by itself.
+
 5. **Selection and source.** Only plugins enabled in the harness's composed
    settings (committed, local and knowledge overlays) contribute. Registrations,
    project declarations and manifests are read from the commit of the

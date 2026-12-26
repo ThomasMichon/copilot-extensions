@@ -23,7 +23,8 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-from . import supplementary_committed as committed, supplementary_project_rules as rules
+from . import supplementary_committed as committed, supplementary_identity as effective, supplementary_project_rules as rules
+from .supplementary_identity import UNRESOLVED_STATES as UNRESOLVED_STATES, merged_state as merged_state
 from .repository_suite_roster import _directory, composed_settings
 
 SCHEMA = "worktree-manager.supplementary-roster"
@@ -37,8 +38,6 @@ _REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?"
 _ID = re.compile(rf"(?:(?:plugin:[a-z0-9]+(?:-[a-z0-9]+)*@|repository:){_REPOSITORY}/|first-party:)[a-z0-9]+(?:-[a-z0-9]+)*")
 _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platforms"})
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
-# Source outcomes that leave a selection's registrations unknown.
-UNRESOLVED_STATES = frozenset({"malformed", "source-unavailable"})
 
 
 # Parsed adopter documents can hold any type, and deeply nested ones exhaust the parsers' recursion.
@@ -64,30 +63,6 @@ class Malformed(ValueError):
     def __init__(self, message: str, parsed: Mapping[str, object] | None = None) -> None:
         super().__init__(message)
         self.parsed: dict[str, object] = dict(parsed or {})
-
-
-def merged_state(states: Sequence[str]) -> tuple[str, str | None]:
-    """The one state of an identity registered through several rows or selections, with why.
-
-    The rule every consumer (roster, install, ``which``, retire) applies: a single member keeps its
-    state; members that are all disabled are disabled; any malformed or unavailable member makes the
-    identity ``malformed`` (unresolved: blocked, with its dependents deferred, until that source is
-    readable); otherwise several members -- including an enabled and a disabled alias -- are
-    ambiguous, a ``conflict``. Members not applicable to this platform never take part: an identity
-    whose every member is not applicable is ``not-applicable``.
-    """
-    applicable = [state for state in states if state != "not-applicable"]
-    if not applicable:
-        return "not-applicable", None
-    states = applicable
-    if len(states) == 1:
-        return states[0], None
-    listed = f"registered by {len(states)} selections ({', '.join(sorted(set(states)))})"
-    if all(state == "disabled" for state in states):
-        return "disabled", None
-    if any(state in UNRESOLVED_STATES for state in states):
-        return "malformed", f"{listed}; one is malformed or its source is unavailable"
-    return "conflict", listed
 
 
 @dataclass(frozen=True)
@@ -288,6 +263,9 @@ def parse_registration(data: bytes) -> dict[str, object] | None:
     if isinstance(dependencies, list) and all(isinstance(d, str) and _ID.fullmatch(d) for d in dependencies):
         parsed["dependencies"] = sorted(set(dependencies))
     else:
+        if isinstance(dependencies, list):
+            # Retirement still honours every entry that could name a provider.
+            parsed["dependency_hints"] = sorted({d for d in dependencies if isinstance(d, str)})
         errors.append("dependencies must be qualified installable or first-party ids")
     # Invalid platforms are omitted, so the row is treated as applicable everywhere and claims.
     platforms = entry.get("platforms", list(PLATFORMS))
@@ -396,12 +374,12 @@ def _registration_rows(
         location = _resolve_project(binding, registration, within, cache)
     except Malformed as error:
         fields = parsed or error.parsed
-        return _row(fallback, "malformed" if enabled else "disabled", source, **fields, error=str(error))
+        return _row(fallback, "malformed" if enabled else "disabled", source, **fields, error=str(error), unnamed=True)
     except (TypeError, AttributeError, KeyError, RecursionError) as error:
         # Defense in depth: an unanticipated shape in adopter bytes is this registration's
         # problem, never a reason to abort planning for its peers.
         detail = f"registration {relative} could not be evaluated: {type(error).__name__}: {error}"
-        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail)
+        return _row(fallback, "malformed" if enabled else "disabled", source, **parsed, error=detail, unnamed=True)
     return _row(
         f"{owner}/{registration['name']}", "candidate" if enabled else "disabled", source,
         name=registration["name"], project=registration["project"], project_path=location,
@@ -635,18 +613,9 @@ def _repository_rows(
         outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
-def _applicable(row: Mapping[str, object], platform: str) -> bool:
-    """Whether ``row`` can exist on ``platform``: rows that cannot never merge or claim.
-
-    A row whose platforms did not parse is treated as applicable, so it still claims.
-    """
-    platforms = row.get("platforms")
-    return row["state"] != "not-applicable" and not (isinstance(platforms, list) and platform not in platforms)
-
-
 def _exclude_platform(rows: list[dict[str, object]], platform: str) -> None:
     for row in rows:
-        if row["state"] == "candidate" and not _applicable(row, platform):
+        if row["state"] == "candidate" and not effective.applicable(row, platform):
             row["state"] = "not-applicable"
 
 
@@ -658,24 +627,27 @@ def _mark_conflicts(
     Platform-exclusive variants never coexist on one host, so a row whose parsed platforms exclude
     this one claims nothing. A malformed, conflicted or disabled registration still claims what it parsed, so
     a shared name or command blocks every claimant rather than letting the remaining one install.
-    Rows of one qualified identity (aliases of one registration) are one claimant; a duplicated
+    Rows of one group (aliases of one registration) are one claimant; a duplicated
     identity among candidates is itself a claim conflict. Only candidates change state; every
     claimant records the claim.
     """
     claims: dict[tuple[str, str], list[dict[str, object]]] = {}
     for row in rows:
-        if not _applicable(row, platform):
+        if not effective.applicable(row, platform):
             continue
         if row["state"] == "candidate":
             claims.setdefault(("id", str(row["id"])), []).append(row)
-        if row.get("name"):
-            claims.setdefault(("name", str(row["name"])), []).append(row)
+        names = row.get("claimed_names") if isinstance(row.get("claimed_names"), list) else [row.get("name")]
+        for name in dict.fromkeys(str(name) for name in cast("list[object]", names) if name):
+            claims.setdefault(("name", name), []).append(row)
         commands = row.get("commands")
         for command in commands if isinstance(commands, list) else []:
             claims.setdefault(("command", str(command)), []).append(row)
     for (kind, value), owners in claims.items():
         reserved = (kind == "name" and value in reserved_names) or (kind == "command" and value in reserved_commands)
-        claimants: set[object] = {id(o) for o in owners} if kind == "id" else {str(o["id"]) for o in owners}
+        claimants: set[object] = (
+            {id(o) for o in owners} if kind == "id" else {str(o.get("group", o["id"])) for o in owners}
+        )
         if len(claimants) > 1 or reserved:
             for owner in owners:
                 if owner["state"] == "candidate":
@@ -754,39 +726,6 @@ def resolve(
             row["state"] = "required"
 
 
-def _merge_identities(
-    rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]], platform: str,
-) -> None:
-    """Apply ``merged_state`` to each plugin identity selected through more than one alias.
-
-    A plugin directory holds one registration, so every selection of one plugin name from one
-    repository may name the same identity, whatever name its registration parsed (or failed to):
-    members are grouped by (plugin, repository), including enabled selections whose source could
-    not be read at a known repository. Only candidates change state; disabled rows stay disabled.
-    Rows not applicable to ``platform`` take no part, so excluded aliases stay ``not-applicable``.
-    """
-    members: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    candidates: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for row in rows:
-        source = row.get("source")
-        if not isinstance(source, dict) or "plugin" not in source or not _applicable(row, platform):
-            continue
-        owner = (str(source["plugin"]), str(source.get("repository", "")))
-        members.setdefault(owner, []).append((str(row["state"]), f"{source['plugin']}@{source.get('marketplace', '')}"))
-        if row["state"] == "candidate":
-            candidates.setdefault(owner, []).append(row)
-    for key, outcome in plugin_outcomes.items():
-        if outcome.get("state") in UNRESOLVED_STATES and outcome.get("repository"):
-            members.setdefault((key.split("@", 1)[0], str(outcome["repository"])), []).append((str(outcome["state"]), key))
-    for owner, group in members.items():
-        if len(group) < 2 or owner not in candidates:
-            continue
-        state, detail = merged_state([state for state, _label in group])
-        for row in candidates[owner]:
-            row["state"] = state
-            row["error"] = f"{detail}: {', '.join(sorted(label for _state, label in group))}"
-
-
 def _attribute_unresolved(
     rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]],
     repository_outcomes: Mapping[str, Mapping[str, object]],
@@ -810,13 +749,17 @@ def _attribute_unresolved(
             continue
         source = cast("dict[str, object]", row.get("source", {}))
         repository = str(source.get("repository", ""))
-        if "plugin" in source:
-            plugins.setdefault(str(source["plugin"]), []).append((repository, str(row["id"])))
-        else:
-            repositories.setdefault(repository, []).append(str(row["id"]))
+        members = row.get("unresolved_members")
+        attributed = [str(m) for m in cast("list[object]", members)] if isinstance(members, list) and members else [str(row["id"])]
+        for key in attributed:
+            if "plugin" in source:
+                plugins.setdefault(str(source["plugin"]), []).append((repository, key))
+            else:
+                repositories.setdefault(repository, []).append(key)
     # A disabled alias of an identity is not a provider: only rows that took part in resolution make
     # a dependency known, so a malformed enabled selection still owns its dependents' attribution.
-    by_id = {str(row["id"]): row for row in rows if row["state"] not in {"malformed", "disabled"}}
+    # Rows not applicable here are as good as absent.
+    by_id = {str(row["id"]): row for row in rows if row["state"] not in {"malformed", "disabled", "not-applicable"}}
 
     def direct(dependency: str) -> set[str]:
         if dependency in by_id:
@@ -859,16 +802,14 @@ def plan(
     with committed.retained():
         plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
         repository_rows, repository_outcomes = _repository_rows(repositories, cache)
-    rows = plugin_rows + repository_rows
-    # Platform applicability is decided per row first: excluded rows never merge or claim.
-    _exclude_platform(rows, platform)
-    _merge_identities(rows, plugin_outcomes, platform)
+    # One effective identity per id: platform exclusion first, then the alias merge rule.
+    rows = effective.identities(plugin_rows + repository_rows, plugin_outcomes, platform)
     resolve(
         rows, platform=platform, first_party=first_party,
         reserved_names=reserved_names, reserved_commands=reserved_commands,
     )
     _attribute_unresolved(rows, plugin_outcomes, repository_outcomes)
-    rows.sort(key=lambda row: str(row["id"]))
+    rows = effective.unique(rows)
     unresolved = sorted(
         [key for key, outcome in plugin_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]
         + [key for key, outcome in repository_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]

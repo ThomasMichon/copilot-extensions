@@ -197,7 +197,9 @@ def test_a_disabled_alias_never_hides_a_malformed_enabled_selection(adopter: tup
         "alpha@adopter-alias": True, "alpha@adopter-local": False, "beta@adopter-local": True, "gamma@adopter-local": True,
     })
     rows = by_id(plan(harness, platform="linux"))
-    assert rows["alpha@adopter-alias"]["state"] == "malformed" and rows[ALPHA]["state"] == "disabled"
+    # One effective identity: the malformed enabled alias makes it malformed, the disabled one is merged in.
+    assert "alpha@adopter-alias" not in rows and rows[ALPHA]["state"] == "malformed"
+    assert "registered by 2 selections" in str(rows[ALPHA]["error"])
     assert rows[BETA]["state"] == "missing-dependency" and rows[BETA]["unresolved_sources"] == ["alpha@adopter-alias"]
 
 
@@ -216,8 +218,9 @@ def test_an_identity_selected_through_two_aliases_conflicts_in_the_roster(adopte
     write(path, settings)
     rows = cast("list[Mapping[str, object]]", plan(harness, platform="linux")["installables"])
     alpha = [row for row in rows if row["id"] == ALPHA]
-    assert {row["state"] for row in alpha} == ({"conflict"} if alias_enabled else {"conflict", "disabled"})
-    assert all("registered by 2 selections" in str(row["error"]) for row in alpha if row["state"] == "conflict")
+    # Consumers see one effective identity per id, never the raw alias rows.
+    assert [row["state"] for row in alpha] == ["conflict"]
+    assert "registered by 2 selections" in str(alpha[0]["error"])
     beta = by_id({"installables": rows})[BETA]
     assert beta["state"] == "missing-dependency" and "unresolved_sources" not in beta
 

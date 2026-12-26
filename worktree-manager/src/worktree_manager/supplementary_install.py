@@ -31,7 +31,7 @@ import time
 from typing import Any, Protocol, cast
 import uuid
 
-from . import supplementary_roster as roster
+from . import supplementary_identity as effective, supplementary_roster as roster
 from .supplementary_which import install_command as install_command, which as which
 
 EXIT_OK = 0
@@ -318,18 +318,8 @@ def _item(row: Mapping[str, object]) -> Item:
 
 
 def _items(rows: Sequence[Mapping[str, object]]) -> dict[str, Item]:
-    """Items by id; an identity registered by several selection aliases takes ``roster.merged_state``."""
-    grouped: dict[str, list[Item]] = {}
-    for row in rows:
-        item = _item(row)
-        grouped.setdefault(item.id, []).append(item)
-    items: dict[str, Item] = {}
-    for key, group in grouped.items():
-        item = items[key] = next((other for other in group if other.state != "disabled"), group[0])
-        if len(group) > 1:
-            state, detail = roster.merged_state([other.state for other in group])
-            item.state, item.error = state, detail or item.error
-    return items
+    """Items by id, from the roster's effective identities only (one representative row each)."""
+    return {str(row["id"]): _item(row) for row in effective.unique(rows)}
 
 
 def _owned(ctx: Context, item: Item, receipts: Mapping[str, Mapping[str, Any]]) -> bool:

@@ -27,22 +27,20 @@ import sys
 from typing import Any, cast
 
 from . import supplementary_install as si
-from . import supplementary_roster as roster
+from . import supplementary_identity as effective, supplementary_roster as roster
 
 _OWNER = "owner.json"
 
 # (context, application name, owned install.py, removal workspace, timeout seconds) -> owner result
 Remove = Callable[[si.Context, str, Path, Path, float], Mapping[str, object]]
 Holders = Callable[[Mapping[str, Mapping[str, Any]]], list[str]]
-# Roster rows grouped by qualified id: selection aliases can register one identity more than once.
-Rows = Mapping[str, Sequence[Mapping[str, object]]]
+# The roster's effective identity per qualified id (aliases already merged, excluded rows set aside).
+Rows = Mapping[str, Mapping[str, object]]
 
 
-def grouped(result: Mapping[str, object]) -> dict[str, list[dict[str, object]]]:
-    rows: dict[str, list[dict[str, object]]] = {}
-    for row in cast("list[dict[str, object]]", result["installables"]):
-        rows.setdefault(str(row["id"]), []).append(row)
-    return rows
+def effective_rows(result: Mapping[str, object]) -> dict[str, dict[str, object]]:
+    rows = effective.unique(cast("list[dict[str, object]]", result["installables"]))
+    return {str(row["id"]): row for row in rows}
 
 _RETIRED_STATES = frozenset({"disabled"})
 
@@ -94,7 +92,8 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
     if repository != owner_repository:
         return False, f"receipt source {repository} is not its owner {owner_repository}; retained"
     sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
-    by_id = grouped(result)
+    # An identity with no member applicable to this host is as good as absent.
+    by_id = {k: row for k, row in effective_rows(result).items() if row["state"] != "not-applicable"}
     if kind == "repository":
         outcome = sources.get(f"repository:{owner_repository}")
         if outcome is None:
@@ -109,10 +108,7 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
         if key in by_id:
             return _row_decision(by_id[key])
         prefix = f"repository:{owner_repository}:"
-        if any(
-            row_id.startswith(prefix) and any(row["state"] == "malformed" for row in rows)
-            for row_id, rows in by_id.items()
-        ):
+        if any(row_id.startswith(prefix) and row["state"] == "malformed" for row_id, row in by_id.items()):
             return False, f"a registration of {owner_repository} is malformed; retained"
         return True, f"registration absent from repository {owner_repository}"
     # Plugin receipts: every composed selection of this plugin name must be authoritative.
@@ -138,19 +134,24 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
     if all(outcome.get("state") == "disabled" for outcome in bound.values()):
         return True, f"plugin {plugin} is disabled"
     # A malformed registration under any bound selection may be this identity, so it decides first.
-    if any(row["state"] == "malformed" for outcome_key in bound for row in by_id.get(outcome_key, ())):
+    if any(row["state"] == "malformed" and set(_selections(row)) & set(bound) for row in by_id.values()):
         return False, f"plugin {plugin}'s registration is malformed; retained"
     if key in by_id:
         return _row_decision(by_id[key])
     return True, f"registration absent from plugin {plugin}"
 
 
-def _row_decision(rows: Sequence[Mapping[str, object]]) -> tuple[bool, str]:
-    # Aliases that resolve to one identity merge by the roster's one rule: only when every alias is
-    # disabled may it retire; a malformed or ambiguous identity is retained.
-    state, detail = roster.merged_state([str(row["state"]) for row in rows])
-    if detail is not None:
-        return False, f"{detail}; retained"
+def _selections(row: Mapping[str, object]) -> list[str]:
+    selections = row.get("selections")
+    return [str(item) for item in cast("list[object]", selections)] if isinstance(selections, list) else []
+
+
+def _row_decision(row: Mapping[str, object]) -> tuple[bool, str]:
+    # The effective identity already merged its aliases by the roster's one rule: only when every
+    # applicable alias is disabled may it retire; a malformed or ambiguous identity is retained.
+    state = str(row["state"])
+    if state not in _RETIRED_STATES and len(_selections(row)) > 1 and row.get("error"):
+        return False, f"{row['error']}; retained"
     if state in _RETIRED_STATES:
         return True, f"registration is {state}"
     return False, f"registration is {state}; retained"
@@ -364,21 +365,27 @@ def _finalize(
     return True
 
 
-def _dependencies(receipt: Mapping[str, Any], rows: Sequence[Mapping[str, object]]) -> set[str] | None:
-    """An installed receipt's dependency edges, or ``None`` when neither it nor a row can say.
+def _dependencies(receipt: Mapping[str, Any], row: Mapping[str, object] | None) -> set[str] | None:
+    """An installed receipt's dependency edges, or ``None`` when they cannot be determined.
 
-    The installed generation's recorded edges always count; every parsed registration of the same
-    identity (one per selection alias) adds its own, whatever its merged verdict: a malformed or
-    conflicting identity's readable edges still protect its providers.
+    The installed generation's recorded edges always count, unioned with the effective identity's
+    holder edges: every entry any applicable alias declares, whatever the merged verdict (a
+    malformed or conflicting identity's readable edges still protect its providers). An applicable
+    alias whose dependencies are unknown makes the whole set unknown.
     """
-    edges: set[str] | None = None
     recorded = receipt.get("dependencies")
-    if isinstance(recorded, list):
-        edges = {str(dependency) for dependency in recorded}
-    for row in rows:
-        if isinstance(row.get("dependencies"), list):
-            edges = (edges or set()) | {str(dependency) for dependency in cast("list[object]", row["dependencies"])}
-    return edges
+    edges = {str(dependency) for dependency in recorded} if isinstance(recorded, list) else None
+    if row is None:
+        return edges
+    current = effective.holder_edges(row)
+    if current is None:
+        return None
+    return (edges or set()) | current
+
+
+def _may_need(row: Mapping[str, object], key: str) -> bool:
+    edges = effective.holder_edges(row)
+    return edges is None or key in edges
 
 
 def _holders(
@@ -388,7 +395,7 @@ def _holders(
     """Installed receipts that depend, or may depend, on ``key``."""
     holders = []
     for other in sorted(installed):
-        dependencies = _dependencies(receipts[other], rows.get(other, ())) if other != key else set()
+        dependencies = _dependencies(receipts[other], rows.get(other)) if other != key else set()
         if dependencies is None:
             holders.append(f"{other} (dependencies unknown)")
         elif key in dependencies:
@@ -459,8 +466,19 @@ def retire(
             for key, receipt in selected.items()
         ]
         return si.EXIT_BLOCKED, {"dry_run": dry_run, "installables": [row.report() for row in rows]}
-    by_id = grouped(result)
+    by_id = effective_rows(result)
     installed = set(receipts)
+    # An unnamed (unparsable) row of an installed plugin identity is that installation: its receipt holds.
+    groups = {
+        key: f"plugin:{owner[1]}@{owner[2]}"
+        for key, owner in ((key, _owner(key)) for key in installed) if owner is not None and owner[0] == "plugin"
+    }
+    installed_groups = set(groups.values())
+    # ... and its parsed edges are that installation's current ones when no alias names it.
+    unnamed = {row.get("group"): row for row in by_id.values() if row.get("unnamed")}
+    holder_rows: Rows = {
+        **by_id, **{key: unnamed[group] for key, group in groups.items() if key not in by_id and group in unnamed},
+    }
     outcomes: dict[str, Outcome] = {}
     waiting: list[str] = []
     for key, receipt in selected.items():
@@ -469,14 +487,12 @@ def retire(
         )
         retiring, reason = decide(key, receipt, result)
         outcome.reasons.append(reason)
-        # A live registration that is not installed yet still needs its provider.
-        # Every row of an identity counts: one live alias is enough to keep its provider.
+        # A live registration that is not installed yet still needs its provider: any applicable
+        # alias's edge counts, and one whose dependencies are unknown may need any provider.
         dependents = sorted(
-            row_id for row_id, rows in by_id.items()
-            if row_id not in installed and any(
-                row["state"] not in _RETIRED_STATES and key in cast("list[str]", row.get("dependencies", []))
-                for row in rows
-            )
+            row_id for row_id, row in by_id.items()
+            if row_id not in installed and not (row.get("unnamed") and row.get("group") in installed_groups)
+            and row["state"] not in {*_RETIRED_STATES, "not-applicable"} and _may_need(row, key)
         )
         if retiring and dependents:
             retiring = False
@@ -487,7 +503,7 @@ def retire(
     while progressed:
         progressed = False
         for key in list(waiting):
-            if _holders(key, installed, receipts, by_id):
+            if _holders(key, installed, receipts, holder_rows):
                 continue
             waiting.remove(key)
             progressed = True
@@ -502,7 +518,7 @@ def retire(
             gone = set(receipts) - installed if dry_run else set()
 
             def holding(fresh: Mapping[str, Mapping[str, Any]], key: str = key) -> list[str]:
-                return _holders(key, set(fresh) - gone, fresh, by_id)
+                return _holders(key, set(fresh) - gone, fresh, holder_rows)
 
             _owned_retire(
                 ctx, key, receipts[key], step, outcome, holding, dry_run=dry_run, remove=remove, timeout=timeout,
@@ -510,7 +526,7 @@ def retire(
             if outcome.action in {"retire", "retired"}:
                 installed.discard(key)
     for key in waiting:
-        holders = _holders(key, installed, receipts, by_id)
+        holders = _holders(key, installed, receipts, holder_rows)
         outcomes[key].reasons.append(f"still installed: {', '.join(holders)}; retained")
     code = si.EXIT_FAILED if any(outcome.action == "failed" for outcome in outcomes.values()) else si.EXIT_OK
     return code, {"dry_run": dry_run, "installables": [outcome.report() for outcome in outcomes.values()]}
