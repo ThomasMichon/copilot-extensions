@@ -439,7 +439,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
         elevated=s.target.elevated, read_only=False,
         remote_relationship=(inspection(manager, s) if manager is not None and s.target.type == "remote-acp" else None),
-        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), pid=s.pid,
+        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), client_running=bool(s.client and s.client.is_running), pid=s.pid,
         turn_count=s.turn_count, context_size=s.context_size, context_used=s.context_used, context_pct=s.context_pct,
         usage_model=s.usage_model,
         last_usage_at=(datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat() if s.last_usage_at else None),
@@ -906,18 +906,16 @@ async def get_session_status(
     from ..session_activity import evaluate_session_quiescence
 
     q = evaluate_session_quiescence(session, mgr)
+    is_stopping = bool(getattr(session, "stopping", False) or session.status == SessionStatus.STOPPING or getattr(session, "_stop_settling", False) or getattr(session, "_stopping_count", 0) > 0)
     return {
         "session_id": session.session_id, "name": session.name, "agent_name": session.agent_name,
         "caller_id": session.caller_id, "caller_session_id": getattr(session, "caller_session_id", None),
         "target_dir": session.target.cwd, **_isolation_readback(session.target),
-        "status": status.value,
-        "at_rest": at_rest,
-        "turn_count": session.turn_count,
-        "context_pct": session.context_pct,
-        "usage_model": session.usage_model,
-        "head_id": head_id,
-        "last_acked_id": last_acked,
-        "behind": max(0, head_id - last_acked),
+        "status": status.value, "at_rest": at_rest, "stopping": is_stopping,
+        "resume_queued": bool(getattr(session, "resume_queued", False)),
+        "client_running": bool(session.client and session.client.is_running),
+        "turn_count": session.turn_count, "context_pct": session.context_pct, "usage_model": session.usage_model,
+        "head_id": head_id, "last_acked_id": last_acked, "behind": max(0, head_id - last_acked),
         "active_tool": active,
         "active_background_tasks": q.active_background_tasks, "active_background_shells": q.active_background_shells,
         "active_schedules": q.active_schedules, "active_subscriptions": q.active_subscriptions,
