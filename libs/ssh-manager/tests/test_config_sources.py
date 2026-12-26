@@ -77,6 +77,22 @@ class TestSSHConfig:
         )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX supervisor locale")
+@pytest.mark.parametrize("environment", [{}, {"LC_CTYPE": "C"}])
+def test_configuration_helper_receives_the_requested_locale(
+    tmp_path: Path, environment: dict[str, str],
+) -> None:
+    executable = tmp_path / "fixture-ssh"
+    executable.write_text(
+        '#!/bin/sh\nprintf "user %s\\n" "${LC_CTYPE-unset}"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    assert config_sources.resolve_effective_config(
+        [str(executable), "fixture"], cwd=str(tmp_path), env=environment, timeout=5,
+    ) == (("user", environment.get("LC_CTYPE", "unset")),)
+
+
 def test_configuration_timeout_retires_the_local_helper(tmp_path: Path) -> None:
     if sys.platform == "win32":
         pytest.skip("POSIX Match exec descendant")

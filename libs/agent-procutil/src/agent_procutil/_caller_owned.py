@@ -60,6 +60,7 @@ class _RequiredRequest(TypedDict):
 
 class _Request(_RequiredRequest, total=False):
     binary: bool
+    lc_ctype: str | None
     input_bytes: str
     budget: _BudgetFrame
     stdin_fd: int
@@ -322,7 +323,7 @@ def _finish_posix_process(
 
 def _validate(request: object) -> _Request:
     if not isinstance(request, dict) or set(request) - {
-        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd",
+        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "lc_ctype",
     } != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
@@ -345,6 +346,9 @@ def _validate(request: object) -> _Request:
         raise ValueError("native child capture must be a boolean")
     if type(request.get("binary", False)) is not bool:
         raise ValueError("native child binary capture must be a boolean")
+    locale = request.get("lc_ctype")
+    if locale is not None and (not isinstance(locale, str) or "\0" in locale):
+        raise ValueError("invalid native child locale")
     if "input_bytes" in request:
         if request["input_text"] is not None or request.get("binary") is not True:
             raise ValueError("byte stdin requires binary capture and no text stdin")
@@ -511,6 +515,8 @@ def run(
         request = _validate({
             "argv": argv, "timeout": timeout, "input_text": input_text, "capture": capture,
             "limits": [max_stdout_bytes, max_stderr_bytes],
+            **({"lc_ctype": (os.environ if env is None else env).get("LC_CTYPE")}
+               if os.name != "nt" and not borrow_parent_scope else {}),
             **({"stdin_fd": stdin_fd} if stdin_fd is not None else {}),
             **({"stdout_stream_fd": stdout_stream_fd} if stdout_stream_fd is not None else {}),
             **({"input_bytes": base64.b64encode(input_bytes).decode("ascii")}
@@ -713,9 +719,18 @@ def _main() -> None:
             os.fdopen(os.dup(request["stdout_stream_fd"]), "wb", buffering=0)
             if "stdout_stream_fd" in request else None
         )
+        # CPython can coerce LC_CTYPE during supervisor startup. Restore the
+        # original value or absence without serializing the whole environment.
+        target_env = None
+        if "lc_ctype" in request:
+            target_env = dict(os.environ)
+            if request["lc_ctype"] is None:
+                target_env.pop("LC_CTYPE", None)
+            else:
+                target_env["LC_CTYPE"] = request["lc_ctype"]
         try:
             result = _run_owned(
-                request["argv"], timeout=request["timeout"],
+                request["argv"], timeout=request["timeout"], env=target_env,
                 input_text=base64.b64decode(request["input_bytes"], validate=True)
                 if "input_bytes" in request else request["input_text"], capture=request["capture"],
                 inherit_process_group=True, completion_supervisor=True,

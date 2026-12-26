@@ -214,10 +214,10 @@ def test_real_profile_resolution_failure_is_a_hosting_refusal(
             raise config.subprocess.TimeoutExpired(arguments, 30)
         return SimpleNamespace(
             returncode=255 if condition == "invalid-config" else 0,
-            stdout="", stderr="invalid SSH configuration" if condition == "invalid-config" else "",
+            stdout=b"", stderr=b"invalid SSH configuration" if condition == "invalid-config" else b"",
         )
 
-    monkeypatch.setattr(config.subprocess, "run", resolve)
+    monkeypatch.setattr(config, "run_caller_owned", resolve)
 
     async def connect(host: str, source: Any, **options: Any) -> None:
         assert manager.under_deadline

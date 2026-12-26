@@ -1036,6 +1036,9 @@ add caller-death supervision: a dead caller is not settlement evidence.
 Descendants must remain in the inherited POSIX group; deliberate group/session
 escape is outside this contract, not a claimed whole-tree guarantee.
 
+The POSIX lifetime supervisor preserves the target's original `LC_CTYPE`
+value or absence even if Python coerces its own locale during startup.
+
 `run_caller_owned(..., timeout=None, ...)` also supports foreground admission
 without an elapsed execution limit. Per-stream byte limits, caller-death
 custody, cancellation and confirmed cleanup remain enforced. An explicit

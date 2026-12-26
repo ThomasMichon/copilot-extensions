@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
 from types import SimpleNamespace
 
 import pytest
 
+import ssh_manager.config_sources as config_sources
 from ssh_manager.config_sources import SSHProfileResolutionError, resolve_effective_config
 
 
@@ -27,7 +27,7 @@ def test_refuses_a_config_dump_option(
     def spawn(*_args: object, **_kwargs: object) -> SimpleNamespace:
         raise AssertionError("ssh must not run")
 
-    monkeypatch.setattr(subprocess, "run", spawn)
+    monkeypatch.setattr(config_sources, "run_caller_owned", spawn)
     with pytest.raises(SSHProfileResolutionError, match="already requests -G"):
         resolve_effective_config(argv, env=None, timeout=1)
 
@@ -48,8 +48,8 @@ def test_ignores_option_values_and_the_remote_command(
 
     def spawn(command: list[str], **_kwargs: object) -> SimpleNamespace:
         seen.append(command)
-        return SimpleNamespace(returncode=0, stdout="hostname h\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=b"hostname h\n", stderr=b"")
 
-    monkeypatch.setattr(subprocess, "run", spawn)
+    monkeypatch.setattr(config_sources, "run_caller_owned", spawn)
     assert resolve_effective_config(argv, env=None, timeout=1)
     assert seen == [[argv[0], "-G", *argv[1:]]]
