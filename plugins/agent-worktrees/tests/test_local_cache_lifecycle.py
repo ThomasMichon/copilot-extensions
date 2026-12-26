@@ -266,7 +266,13 @@ class TestCreateWiring:
             m.permissions, "ensure_extension_permission_approvals", lambda *a: False
         )
         monkeypatch.setattr(activity, "log_event", lambda *a, **k: None)
-        monkeypatch.setattr(git_ops, "create_worktree", lambda *a, **k: None)
+        monkeypatch.setattr(
+            m, "_prepare_worktree_source", lambda *a, **k: SimpleNamespace(start_point="HEAD")
+        )
+        monkeypatch.setattr(
+            git_ops, "create_worktree",
+            lambda _anchor, wt_path, *a, **k: Path(wt_path).mkdir(parents=True, exist_ok=True),
+        )
         from agent_worktrees.codename_config import CodenameConfig
         monkeypatch.setattr(
             cfg, "load_config",
@@ -299,6 +305,15 @@ class TestCreateWiring:
             lcr, "refresh_local_cache", lambda repo_root, **k: calls.append(repo_root)
         )
 
+        if pair_failure and not no_pair:
+            with pytest.raises(worktree_creation.LaunchSeedStagingFailure, match="pair allocation failed"):
+                worktree_creation._create_worktree_core(
+                    self._harness_config(tmp_path), no_pair=no_pair,
+                    defer_projections=deferred, recovery=recovery, creation_intent=lambda value: None,
+                )
+            assert calls == ["pair"]
+            return
+
         result = worktree_creation._create_worktree_core(
             self._harness_config(tmp_path), no_pair=no_pair,
             defer_projections=deferred, recovery=recovery, creation_intent=lambda value: None,
@@ -306,7 +321,7 @@ class TestCreateWiring:
 
         assert calls == (
             ([] if no_pair else ["pair", "compose"])
-            + ([] if deferred or pair_failure and not no_pair else [result["worktree"]["path"]])
+            + ([] if deferred else [result["worktree"]["path"]])
         )
 
 

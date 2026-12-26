@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +25,6 @@ def complete_created_pair(
         required_pair = requires_pair(record, config)
     if record.kind not in PAIRABLE_KINDS or no_pair and not required_pair:
         return True
-    composition_ready = True
     try:
         with step("Creating paired worktree", worktree_id=record.worktree_id):
             pair_stamp = carve(
@@ -44,13 +42,17 @@ def complete_created_pair(
                 )
     except (codename_tracking.CodenameAttributionPolicyError, permissions.FolderTrustError):
         raise
-    except Exception as exc:  # pragma: no cover - existing fail-safe pairing policy
-        print(f"paired-knowledge carve failed (non-fatal): {exc}", file=sys.stderr)
-        pair_stamp = None
-        composition_ready = False
+    except Exception as exc:
+        if record.receiving_allocation_present:
+            raise RuntimeError(
+                f"receiving allocation pairing remains incomplete; recover the original child: {exc}"
+            ) from exc
+        raise RuntimeError(
+            f"paired-knowledge carve failed: {exc}; recover pairing with "
+            f"`agent-worktrees knowledge repair-pair --worktree-id {record.worktree_id}`"
+        ) from exc
     composition = stamp(config, record, record.worktree_path, pair_stamp)
-    if required_pair and (not pair_stamp or not composition):
-        composition_ready = False
+    composition_ready = not (required_pair and (not pair_stamp or not composition))
     if not composition_ready or composition and (
         composition.get("action") == "error" or composition.get("pair_error")
     ):
