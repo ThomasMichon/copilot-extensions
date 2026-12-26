@@ -8,8 +8,8 @@ description: >-
   agents to set goals and lodge them in their charters, diagnoses
   misdirection and sends separately authorized, deduplicated
   steers, corrects dormant charters, and delegates parallel repair under grants.
-  Defaults to one read-only sweep (observation-only charters stay read-only);
-  authorized charters advance work. Not status reporting, dispatch, code
+  Defaults to one read-only sweep; recurring observation may nudge goals unless
+  excluded; action charters advance work. Not status reporting, dispatch,
   review, tooling maintenance or blanket control.
   Trigger phrases include:
   - 'task master'

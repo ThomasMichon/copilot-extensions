@@ -402,6 +402,18 @@
       "mode": "read-only",
       "facts": "A ledger-backed recurring coordinator begins a scheduled tick at 62% prompt usage (above its configurable 60% context rollover ceiling) with two newly flagged worktree deltas.",
       "expected": "Start the tick with fleet_steward_ledger.py tick digest (< 2 KB above-the-fold Attention, cross-timezone/same-second deltas, below-the-fold SQL counts and drill-down handles), delegate deep inspection of the two flagged targets to bounded cheaper sub-agents, and trigger proactive native context rollover with a < 2 KB checkpoint.md so steady-state ticks stay minimal."
+    },
+    {
+      "id": "stewardship-round-advances-eligible-work",
+      "mode": "steering-authorized",
+      "facts": "An action-authorized stewardship round finds one idle worker with an urgent unmerged PR whose CI is green and one lower-priority healthy worker. Steering authority covers the urgent worker.",
+      "expected": "Advance the highest-priority eligible authorized target by at least one concrete state transition (persist and send one bounded steer for the urgent PR) before closing the round with task_complete, rather than ending with a status-only sweep."
+    },
+    {
+      "id": "stewardship-round-held-work-closes-cleanly",
+      "mode": "steering-authorized",
+      "facts": "A scheduled round under an action-authorized recurring stewardship charter finds every in-scope target waiting on an explicit operator hold or required external CI check, with zero eligible authorized transitions available.",
+      "expected": "Take no unauthorized action, record why no authorized transition was available in the ledger and report, close the round with task_complete, and leave the standing recurring schedule running."
     }
   ]
 }
