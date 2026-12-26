@@ -15,6 +15,7 @@ from agent_worktrees import (
     config as cfg,
     session_liveness,
     sessions,
+    tracking,
     tracking_lifecycle,
     tracking_session_registry,
 )
@@ -263,3 +264,144 @@ class TestStaleLaunchBindingsOnSwitch:
             assert record.resolved_head_session == "new"
             transition = record.replayed_head_transition
             assert transition is not None and transition.reason == "reclaim"
+
+    @pytest.mark.parametrize(("incoming_pid", "ended_head"), [
+        (1002, False),
+        (None, False),
+        (1002, True),
+    ])
+    def test_stale_incoming_lock_does_not_displace_live_head_from_another_pid(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch, incoming_pid: int | None, ended_head: bool,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-stale", str(tmp_tracking_dir / "wt-stale"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        # Process 1001 holds "old" and left a historical lock under "new";
+        # registering process 1002 now resumes "new" and must not exclude 1001.
+        for sid, pids in (("old", (1001,)), ("new", (1001, 1002))):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            for lock_pid in pids:
+                (directory / f"inuse.{lock_pid}.lock").touch()
+        tracking_session_registry.register_session("wt-stale", "old", pane_id="%0", pid=1001)
+        if ended_head:
+            tracking_session_registry.deregister_session("wt-stale", "old")
+
+        tracking_session_registry.register_session(
+            "wt-stale", "new", pane_id="%0", pid=incoming_pid, source="hook:resume",
+        )
+
+        assert load_record(path).resolved_head_session == "old"
+
+    def test_stale_bare_resume_binding_rejects_different_registering_pid(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        self._set_binding(monkeypatch)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(sessions, "mux_binding_for_session", lambda _sid: None)
+        for sid, pids in (("target-session", (1001,)), ("resumed-session", (1001, 1002))):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            for lock_pid in pids:
+                (directory / f"inuse.{lock_pid}.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "target-session", pid=1001)
+
+        assert m.cmd_register_session(_args(hook_payload={
+            "sessionId": "resumed-session", "source": "resume", "cwd": "/home/user",
+            "_agentWorktrees": {"terminal": {"ancestors": [{"pid": 1002}]}},
+        })) == 0
+
+        record = load_record(path)
+        assert record.resolved_head_session == "target-session"
+        assert record.session_entry("resumed-session") is None
+
+    @pytest.mark.parametrize("with_pending_token", [True, False])
+    def test_home_prompt_uses_mux_recovery_only_with_pending_handoff_token(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch, with_pending_token: bool,
+    ) -> None:
+        path = _save_record(tmp_tracking_dir, "wt-home", str(tmp_tracking_dir / "wt-home"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(m, "_activate_project_for_path", lambda _cwd, *, force=False: None)
+        monkeypatch.setattr(tracking, "find_worktree_id_by_cwd", lambda _cwd: None)
+        monkeypatch.setattr(m, "_activate_project_for_worktree_id", lambda _wt: "test-repo")
+        monkeypatch.setattr(
+            session_liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"],
+        )
+        tracking_session_registry.register_session("wt-home", "predecessor")
+        tracking_lifecycle.open_handoff(load_record(path), "predecessor", "pending-token")
+        mux_calls: list[str] = []
+
+        def fake_mux(sid: str) -> dict[str, Any]:
+            mux_calls.append(sid)
+            return {
+                "worktree_id": "wt-home", "session_name": "wt-wt-home",
+                "pane_id": "%9", "pane_pid": 200, "copilot_pid": 300,
+            }
+
+        monkeypatch.setattr(sessions, "mux_binding_for_session", fake_mux)
+        if with_pending_token:
+            monkeypatch.setenv(m._SESSION_HANDOFF_TOKEN, "pending-token")
+        else:
+            monkeypatch.delenv(m._SESSION_HANDOFF_TOKEN, raising=False)
+
+        assert m.cmd_register_session(_args(hook_payload={
+            "sessionId": "successor", "source": "new", "cwd": "/home/user",
+            "_agentWorktrees": {"terminal": {"ancestors": [{"pid": 300}]}},
+        }, resident_environment=False)) == 0
+
+        record = load_record(path)
+        if with_pending_token:
+            assert mux_calls == ["successor"]
+            assert record.session_entry("successor") is not None
+            assert record.handoffs[0].candidate == "successor"
+            assert record.resolved_head_session is None
+        else:
+            assert mux_calls == []
+            assert record.session_entry("successor") is None
+
+    def test_same_process_switch_probes_locks_once_outside_record_lock(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_worktrees import tracking
+
+        path = _save_record(tmp_tracking_dir, "wt-probe", str(tmp_tracking_dir / "wt-probe"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        for sid in ("old", "new"):
+            directory = tmp_session_state_dir / sid
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+        tracking_session_registry.register_session("wt-probe", "old", pane_id="%0", pid=1001)
+
+        counts: dict[str, int] = {}
+        while_locked: list[str] = []
+        original_probe = session_liveness.probe_session_locks
+        lock_key = os.path.normcase(os.path.abspath(path))
+
+        def counting_probe(
+            session_id: str | None, *, expected_births: dict[int, str | int] | None = None,
+        ) -> session_liveness.SessionLockProbe:
+            key = str(session_id)
+            counts[key] = counts.get(key, 0) + 1
+            if tracking._thread_sidecar_counts().get(lock_key, 0) > 0:
+                while_locked.append(key)
+            return original_probe(session_id, expected_births=expected_births)
+
+        monkeypatch.setattr(session_liveness, "probe_session_locks", counting_probe)
+        tracking_session_registry.register_session(
+            "wt-probe", "new", pane_id="%0", pid=1001, source="hook:resume",
+        )
+
+        assert load_record(path).resolved_head_session == "new"
+        assert while_locked == []
+        assert counts == {"old": 1, "new": 1}

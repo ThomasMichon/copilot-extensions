@@ -16,6 +16,7 @@ import platform
 import stat
 import sys
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -774,19 +775,72 @@ def _safe_identifier(value: object) -> bool:
     )
 
 
-def live_session_pids(session_id: str | None) -> set[int]:
-    """Return verified live Copilot PIDs for the exact session's lock files."""
+@dataclass(frozen=True, slots=True)
+class SessionLockProbe:
+    """Bounded single-scan lock evidence for one session directory."""
+
+    present: bool
+    live_pids: frozenset[int]
+    unknown: bool
+
+    def liveness(self, *, exclude_pids: Collection[int] = ()) -> Liveness:
+        if not self.present:
+            return "unknown"
+        excluded = {pid for pid in exclude_pids if _positive_pid(pid)}
+        if self.live_pids - excluded:
+            return "live"
+        return "unknown" if self.unknown else "dead"
+
+
+def probe_session_locks(
+    session_id: str | None,
+    *,
+    expected_births: dict[int, str | int] | None = None,
+) -> SessionLockProbe:
+    """Scan ``session_id``'s lock directory once and classify every lock holder."""
     if not _safe_identifier(session_id):
-        return set()
+        return SessionLockProbe(False, frozenset(), True)
+    lock_files = _session_lock_files(session_id)
+    if lock_files is None:
+        return SessionLockProbe(False, frozenset(), True)
     live: set[int] = set()
-    for lock in _session_lock_files(session_id) or ():
+    unknown = False
+    for lock in lock_files:
         try:
             pid = int(lock.name.removeprefix("inuse.").removesuffix(".lock"))
         except ValueError:
+            unknown = True
             continue
-        if pid > 0 and lock_pid_state(pid, lock_path=lock) is True:
+        if pid <= 0:
+            unknown = True
+            continue
+        birth = expected_births.get(pid) if expected_births else None
+        state = lock_pid_state(pid, lock_path=lock, expected_birth=birth)
+        if state is True:
             live.add(pid)
-    return live
+        elif state is None:
+            unknown = True
+    return SessionLockProbe(True, frozenset(live), unknown)
+
+
+def live_session_pids(session_id: str | None) -> set[int]:
+    """Return verified live Copilot PIDs for the exact session's lock files."""
+    return set(probe_session_locks(session_id).live_pids)
+
+
+def verified_switcher_pid(
+    session_id: str | None, *,
+    pid: int | None = None,
+    probe: SessionLockProbe | None = None,
+) -> int | None:
+    """Return the single corroborated live PID registering ``session_id``, or None."""
+    live = probe.live_pids if probe is not None else probe_session_locks(session_id).live_pids
+    if not live:
+        return None
+    if _positive_pid(pid):
+        assert isinstance(pid, int)
+        return pid if pid in live else None
+    return next(iter(live)) if len(live) == 1 else None
 
 
 def session_copilot_pid(
@@ -794,9 +848,10 @@ def session_copilot_pid(
     pid: int | None = None,
     payload: dict[str, Any] | None = None,
     resident: bool = False,
+    probe: SessionLockProbe | None = None,
 ) -> int | None:
     """Prefer corroborated lock ownership to the caller's PID hint."""
-    live = live_session_pids(session_id)
+    live = probe.live_pids if probe is not None else probe_session_locks(session_id).live_pids
     if live:
         ancestors = _hook_ancestors(payload)
         if not ancestors and not resident and payload is not None:
@@ -809,21 +864,38 @@ def session_copilot_pid(
     return pid if _positive_pid(pid) and (not live or pid in live) else None
 
 
-def head_replaced_by_same_process(head_session: str | None, session_id: str | None) -> bool:
-    """A verified shared lock holder replaced the head only if none remain."""
+def head_replaced_by_same_process(
+    head_session: str | None,
+    session_id: str | None,
+    *,
+    pid: int | None = None,
+    head_probe: SessionLockProbe | None = None,
+    incoming_probe: SessionLockProbe | None = None,
+) -> bool:
+    """Only the single corroborated switcher PID may displace a live head."""
     if not head_session or not session_id or head_session == session_id:
         return False
-    incoming = live_session_pids(session_id)
+    switcher = verified_switcher_pid(session_id, pid=pid, probe=incoming_probe)
+    if switcher is None:
+        return False
+    head_evidence = head_probe if head_probe is not None else probe_session_locks(head_session)
     return (
-        bool(incoming and incoming & live_session_pids(head_session))
-        and session_liveness(head_session, exclude_pids=incoming) == "dead"
+        switcher in head_evidence.live_pids
+        and head_evidence.liveness(exclude_pids=(switcher,)) == "dead"
     )
 
 
 def activate_switched_session_binding(
-    project: str, worktree_id: str, bound_session: str, session_id: str,
+    project: str,
+    worktree_id: str,
+    bound_session: str,
+    session_id: str,
+    *,
+    pid: int | None = None,
+    payload: dict[str, Any] | None = None,
+    resident: bool = False,
 ) -> str | None:
-    """Keep a stale launch binding only when the record or locks confirm the switch."""
+    """Keep a stale launch binding only when the record or verified switcher confirms it."""
     from . import config as cfg
     from . import tracking
 
@@ -834,10 +906,16 @@ def activate_switched_session_binding(
     cfg.set_active_project(project)
     try:
         record = tracking.load_record(cfg.tracking_dir() / f"{worktree_id}.yaml")
-        matches = record.session_entry(session_id) is not None or (
-            record.session_entry(bound_session) is not None
-            and head_replaced_by_same_process(bound_session, session_id)
-        )
+        if record.session_entry(session_id) is not None:
+            matches = True
+        elif record.session_entry(bound_session) is not None:
+            incoming_probe = probe_session_locks(session_id)
+            corroborated = session_copilot_pid(
+                session_id, pid=pid, payload=payload, resident=resident, probe=incoming_probe,
+            )
+            matches = head_replaced_by_same_process(
+                bound_session, session_id, pid=corroborated, incoming_probe=incoming_probe,
+            )
         return worktree_id if matches else None
     finally:
         if not matches:

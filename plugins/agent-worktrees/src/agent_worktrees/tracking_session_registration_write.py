@@ -77,6 +77,20 @@ def head_is_provably_dead(head_session: str | None) -> bool:
         return False
 
 
+_DEFAULT_HEAD_IS_PROVABLY_DEAD = head_is_provably_dead
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ReplacementEvidence:
+    """Bounded lock-free head liveness snapshot validated under ``_RecordLock``."""
+
+    head_session: str
+    head_revision: int
+    provably_dead: bool
+    head_probe: session_liveness.SessionLockProbe | None
+    switcher_pid: int | None
+
+
 def _head_entry_ended(entry: tracking.SessionEntry | None) -> bool:
     return (
         entry is not None and entry.ended_at is not None
@@ -87,24 +101,71 @@ def _head_entry_ended(entry: tracking.SessionEntry | None) -> bool:
     )
 
 
+def _collect_replacement_evidence(
+    yaml_path: Path, session_id: str, *, pid: int | None, pane_id: str | None,
+) -> _ReplacementEvidence | None:
+    """Gather bounded single-scan liveness evidence before acquiring ``_RecordLock``."""
+    try:
+        snapshot = tracking.load_record(yaml_path)
+    except Exception:
+        return None
+    head = snapshot.resolved_head_session
+    if not head or head == session_id:
+        return None
+    head_revision = snapshot.lifecycle_revision
+    head_probe: session_liveness.SessionLockProbe | None = None
+    if head_is_provably_dead is not _DEFAULT_HEAD_IS_PROVABLY_DEAD:
+        provably_dead = head_is_provably_dead(head)
+    else:
+        head_probe = session_liveness.probe_session_locks(head)
+        provably_dead = head_probe.liveness() == "dead"
+    if provably_dead:
+        return _ReplacementEvidence(head, head_revision, True, head_probe, None)
+    incoming_probe = session_liveness.probe_session_locks(session_id)
+    switcher_pid = session_liveness.verified_switcher_pid(
+        session_id, pid=pid, probe=incoming_probe,
+    )
+    head_entry = snapshot.session_entry(head)
+    same_pane_ended = (
+        isinstance(pane_id, str) and bool(pane_id)
+        and head_entry is not None and head_entry.pane_id == pane_id
+        and _head_entry_ended(head_entry)
+    )
+    if head_probe is None and (switcher_pid is not None or same_pane_ended):
+        head_probe = session_liveness.probe_session_locks(head)
+    return _ReplacementEvidence(head, head_revision, False, head_probe, switcher_pid)
+
+
 def _head_is_replaced(
     record: tracking.WorktreeRecord, current_head: str | None, session_id: str, *,
     pane_id: str | None = None,
+    evidence: _ReplacementEvidence | None = None,
 ) -> bool:
-    if not current_head or current_head == session_id:
+    if (
+        not current_head or current_head == session_id
+        or evidence is None
+        or evidence.head_session != current_head
+        or evidence.head_revision != record.lifecycle_revision
+    ):
         return False
-    if head_is_provably_dead(current_head):
+    if evidence.provably_dead:
         return True
-    if session_liveness.head_replaced_by_same_process(current_head, session_id):
+    head_probe = evidence.head_probe
+    switcher = evidence.switcher_pid
+    if (
+        switcher is not None and head_probe is not None
+        and switcher in head_probe.live_pids
+        and head_probe.liveness(exclude_pids=(switcher,)) == "dead"
+    ):
         return True
-    if isinstance(pane_id, str) and pane_id:
+    if isinstance(pane_id, str) and pane_id and head_probe is not None:
         head_entry = record.session_entry(current_head)
         if (
             head_entry is not None and head_entry.pane_id == pane_id
             and _head_entry_ended(head_entry)
         ):
-            incoming = session_liveness.live_session_pids(session_id)
-            return session_liveness.session_liveness(current_head, exclude_pids=incoming) != "live"
+            exclude = (switcher,) if switcher is not None else ()
+            return head_probe.liveness(exclude_pids=exclude) != "live"
     return False
 
 
@@ -182,27 +243,78 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
         logging.getLogger(__name__).warning("Invalid session start evidence: %s", exc)
         return {"error": "lifecycle", "message": str(exc)}
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
-        record = tracking.load_record(yaml_path)
-        try:
-            retained_record_writer.require_record(record)
-            config_authority.require_registration_record_mutation(record)
-        except ExecutionSpaceError as exc:
-            logging.getLogger(__name__).warning(
-                "Rejecting session registration for %s: %s", worktree_id, exc,
+    for attempt in range(2):
+        evidence = _collect_replacement_evidence(
+            yaml_path, session_id, pid=pid, pane_id=pane_id,
+        )
+        with tracking._RecordLock(yaml_path, require_sidecar=True):
+            record = tracking.load_record(yaml_path)
+            try:
+                retained_record_writer.require_record(record)
+                config_authority.require_registration_record_mutation(record)
+            except ExecutionSpaceError as exc:
+                logging.getLogger(__name__).warning(
+                    "Rejecting session registration for %s: %s", worktree_id, exc,
+                )
+                return {"error": "execution_space", "message": str(exc)}
+            if (
+                record.kind in tracking.MANAGED_KINDS
+                and record.status in {"complete", "completed", "finalized"}
+            ):
+                return {
+                    "error": "lifecycle",
+                    "message": (
+                        f"worktree {worktree_id} is terminal and managed; "
+                        "refusing new session activation"
+                    ),
+                }
+            locked_head = record.resolved_head_session
+            if (
+                attempt == 0
+                and locked_head is not None
+                and locked_head != session_id
+                and (
+                    evidence is None
+                    or evidence.head_session != locked_head
+                    or evidence.head_revision != record.lifecycle_revision
+                )
+            ):
+                continue
+            return _commit_session_register_locked(
+                record,
+                yaml_path=yaml_path,
+                session_id=session_id,
+                pid=pid,
+                pane_id=pane_id,
+                started_at=started_at,
+                source=source,
+                recorded_at=recorded_at,
+                handoff_token=handoff_token,
+                candidate_token=candidate_token,
+                initial_projection=initial_projection,
+                source_identity=source_identity,
+                evidence=evidence,
             )
-            return {"error": "execution_space", "message": str(exc)}
-        if (
-            record.kind in tracking.MANAGED_KINDS
-            and record.status in {"complete", "completed", "finalized"}
-        ):
-            return {
-                "error": "lifecycle",
-                "message": (
-                    f"worktree {worktree_id} is terminal and managed; "
-                    "refusing new session activation"
-                ),
-            }
+    return {"error": "lifecycle", "message": "Session registration could not stabilize"}
+
+
+def _commit_session_register_locked(
+    record: tracking.WorktreeRecord,
+    *,
+    yaml_path: Path,
+    session_id: str,
+    pid: int | None,
+    pane_id: str | None,
+    started_at: str | None,
+    source: str,
+    recorded_at: str | None,
+    handoff_token: str | None,
+    candidate_token: str | None,
+    initial_projection: bool,
+    source_identity: str | None,
+    evidence: _ReplacementEvidence | None,
+) -> dict[str, Any]:
+    if True:
         if record.sessions is None:
             record.sessions = []
         if (
@@ -396,7 +508,9 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                     entry.state in ("active", "yielded", "handed-off")
                     or source in ("bind", "hook:resume")
                 )
-                and _head_is_replaced(record, current_head, session_id, pane_id=pane_id)
+                and _head_is_replaced(
+                    record, current_head, session_id, pane_id=pane_id, evidence=evidence,
+                )
             )
             if (
                 not candidate_token
@@ -435,7 +549,9 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, "linked_handoff": None}
 
         current_head = record.resolved_head_session
-        replaced_head = _head_is_replaced(record, current_head, session_id, pane_id=pane_id)
+        replaced_head = _head_is_replaced(
+            record, current_head, session_id, pane_id=pane_id, evidence=evidence,
+        )
         had_active_head = current_head is not None and not replaced_head
         new_entry = tracking.SessionEntry(
             session_id=session_id,
