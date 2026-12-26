@@ -276,8 +276,8 @@ def test_ssh_profile_source_low_integrity_refuses_sync_get_and_refresh(
 ) -> None:
     from ssh_manager.config_sources import SSHProfileSource
 
-    ran = Mock(side_effect=AssertionError("sync subprocess.run must not be called"))
-    monkeypatch.setattr("ssh_manager.config_sources.subprocess.run", ran)
+    ran = Mock(side_effect=AssertionError("sync profile probe must not be called"))
+    monkeypatch.setattr("ssh_manager.config_sources.run_caller_owned", ran)
 
     with pytest.raises(ValueError, match="boolean"):
         SSHProfileSource("host", low_integrity="yes")  # type: ignore[arg-type]
