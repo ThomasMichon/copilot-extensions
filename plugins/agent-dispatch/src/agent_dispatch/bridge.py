@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 from collections.abc import Callable
+from typing import Literal
 
 from . import bridge_remote, remote_dispatch as remote_dispatch
 from .bridge_agent_registry import (
@@ -75,6 +76,17 @@ class BridgeCarriedSessionBusy(BridgeUnavailable):
     reservation (see :meth:`agent_dispatch.queue.TaskQueue.defer_spawn`) so a
     fresh attempt re-checks liveness next cycle without being counted as a
     failure.
+    """
+
+
+class BridgeContinuationPending(BridgeUnavailable):
+    """Raised when a dormant session was woken (or its wake response was lost)
+    but continuation prompt delivery was not confirmed.
+
+    Subclasses :class:`BridgeUnavailable` so callers such as
+    :func:`spawn_or_resume_worker` never spawn a replacement for the revived
+    session, while cold-resume repair retains continuation-pending state until
+    the steering prompt is confirmed delivered.
     """
 
 
@@ -615,7 +627,7 @@ def _is_dormant_resume_required(completed: subprocess.CompletedProcess[str]) -> 
 
 def _strict_resume_dormant_session(
     exe: list[str], session_id: str, *, timeout: float
-) -> bool:
+) -> Literal["resumed", "ambiguous", "refused"]:
     """Wake an exact dormant ACP session in place without permitting replacement."""
     from .procutil import run_background_capture
 
@@ -623,13 +635,17 @@ def _strict_resume_dormant_session(
         [*exe, "--json", "resume", session_id, "--require-agent-hosting", "--strict"],
         timeout=timeout,
     )
-    if resumed is None or resumed.returncode != 0:
-        return False
+    if resumed is None:
+        return "ambiguous"
+    if resumed.returncode != 0:
+        return "refused"
     try:
         payload = json.loads(resumed.stdout or "")
     except ValueError:
-        return False
-    return isinstance(payload, dict) and payload.get("session_id") == session_id
+        return "ambiguous"
+    if isinstance(payload, dict) and payload.get("session_id") == session_id:
+        return "resumed"
+    return "refused"
 
 
 def resume_worker(
@@ -677,7 +693,8 @@ def resume_worker(
         trace.finish(result=completed)
     if completed.returncode == 69 and _is_dormant_resume_required(completed):
         resume_timeout = min(policy.process, 180.0)
-        if _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout):
+        wake = _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout)
+        if wake in {"resumed", "ambiguous"}:
             retry_trace = begin(
                 exe, argv, prompt_input=prompt, input_reference=session_id,
                 timeout=policy.communication, input_source="continuation_prompt",
@@ -690,9 +707,19 @@ def resume_worker(
             except (subprocess.SubprocessError, OSError) as exc:
                 if retry_trace:
                     retry_trace.finish(error=exc)
-                raise
+                raise BridgeContinuationPending(
+                    f"Bridge continuation interrupted after waking dormant session "
+                    f"{session_id}; existing session may be live without confirmed prompt delivery"
+                ) from exc
             if retry_trace:
                 retry_trace.finish(result=completed)
+            if completed.returncode == 0:
+                return True
+            raise BridgeContinuationPending(
+                f"Bridge continuation failed (exit {completed.returncode}) after waking "
+                f"dormant session {session_id}; existing session may be live and "
+                "replacement is not authorized"
+            )
     if completed.returncode == 2:
         raise BridgeUnavailable(
             "Bridge continuation CLI refused its arguments; existing session "

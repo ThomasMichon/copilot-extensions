@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from .admission_holds import supervisor_resume_inhibited
+from .bridge import BridgeContinuationPending
 from .client_errors import DispatchError
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_local_body_handle, _target_directory_missing
@@ -33,6 +34,23 @@ _COLD_RESUME_RETRY_SECONDS = 300
 _MAX_STRANDED_REPAIRS_PER_CYCLE = 10
 _MAX_STRANDED_INSPECTIONS_PER_CYCLE = 25
 _MAX_STRANDED_SWEEP_SECONDS = 10.0
+
+
+def _cold_resume_prompt(task_id: str) -> str:
+    return (
+        f"Task {task_id} has new durable steering. Resume this same "
+        "task and ACP conversation, run `agent-dispatch steer take "
+        f"{task_id} --all`, and continue from the recorded progress. "
+        "Do not create a replacement task or worktree."
+    )
+
+
+def _pending_continuation_map(supervisor: Any) -> dict[str, int | None]:
+    pending = getattr(supervisor, "_cold_continuation_pending", None)
+    if not isinstance(pending, dict):
+        pending = {}
+        supervisor._cold_continuation_pending = pending
+    return pending
 
 
 def _coordinator_supports_guarded_cold_rollback(supervisor: Any) -> bool:
@@ -319,6 +337,23 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             continue
         if verdict == tracking.LIVE:
+            pending_continuations = _pending_continuation_map(supervisor)
+            if key in pending_continuations and pending_continuations[key] == revision:
+                try:
+                    delivered = bool(
+                        supervisor.local_resume_fn(local_sid, _cold_resume_prompt(task["id"]))
+                    )
+                except Exception:
+                    delivered = False
+                    log.exception(
+                        "failed to deliver pending continuation prompt to live body %s for task %s",
+                        local_sid,
+                        task.get("id"),
+                    )
+                if not delivered:
+                    supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                    continue
+                pending_continuations.pop(key, None)
             try:
                 supervisor.client.resume(
                     task["id"],
@@ -364,6 +399,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             if not cooled:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 continue
+            _pending_continuation_map(supervisor).pop(key, None)
             supervisor._cooled_reservations.add(key)
             supervisor._cold_retry_after.pop(key, None)
             supervisor._resume_retry_after.pop(key, None)
@@ -461,12 +497,7 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             continue
         if supervisor_resume_inhibited(supervisor, task, current):
             continue
-        prompt = (
-            f"Task {task['id']} has new durable steering. Resume this same "
-            "task and ACP conversation, run `agent-dispatch steer take "
-            f"{task['id']} --all`, and continue from the recorded progress. "
-            "Do not create a replacement task or worktree."
-        )
+        prompt = _cold_resume_prompt(task["id"])
         pending: dict[str, Any] | None = None
         try:
             pending = supervisor.client.record_spawn(
@@ -480,6 +511,22 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
             supervisor._cold_retry_after.pop(str(res["key"]), None)
             try:
                 process_resumed = supervisor.local_resume_fn(local_sid, prompt)
+            except BridgeContinuationPending:
+                supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
+                log.warning(
+                    "cold local body %s for task %s may be live with unconfirmed continuation delivery",
+                    local_sid,
+                    task.get("id"),
+                )
+                rolled_back = _rollback_failed_cold_resume(
+                    supervisor, key, res, task, local_sid, pending.get("startup_revision"),
+                )
+                pending_map = _pending_continuation_map(supervisor)
+                if rolled_back:
+                    pending_map.pop(key, None)
+                else:
+                    pending_map[key] = pending.get("startup_revision")
+                continue
             except Exception:
                 supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
                 log.exception(
