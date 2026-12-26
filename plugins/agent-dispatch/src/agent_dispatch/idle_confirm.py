@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -83,13 +84,17 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
     waking the worker so domain-specific waiting states can suppress the wake
     or supply a tailored reminder message.
     """
-    from .wake_filter import legitimate_blocking_reason
+    from .wake_filter import DEFAULT_WAKE_FILTER_CYCLE_BUDGET, legitimate_blocking_reason
 
     nudged = 0
     exempt = getattr(supervisor, "idle_nudge_exempt_labels", None) or ()
     raw_interval = getattr(supervisor, "idle_nudge_interval", None)
     cooldown = float(raw_interval) if raw_interval is not None else IDLE_CONFIRM_COOLDOWN
     wake_filter_fn = getattr(supervisor, "wake_filter_fn", None)
+    filter_budget = float(
+        getattr(supervisor, "wake_filter_cycle_budget", DEFAULT_WAKE_FILTER_CYCLE_BUDGET)
+    )
+    filter_elapsed = 0.0
     for res in supervisor._pool_reservations(state=SpawnState.SPAWNED):
         try:
             task = supervisor.client.get(res["task_id"])
@@ -143,12 +148,21 @@ def nudge_idle_headless_tasks(supervisor: Any, *, now: float) -> int:
         if fleet is not None:
             payload["_idle_host"] = fleet[0]
         if callable(wake_filter_fn):
+            if filter_elapsed >= filter_budget:
+                log.info(
+                    "wake filter cycle budget (%.1fs) reached; deferring remaining idle re-checks",
+                    filter_budget,
+                )
+                break
+            started = time.monotonic()
             try:
                 decision = wake_filter_fn(task, res)
             except Exception:
+                filter_elapsed += time.monotonic() - started
                 log.exception("wake filter raised for task %s; suppressing wake this interval", tid)
                 supervisor._last_idle_nudge[tid] = now
                 continue
+            filter_elapsed += time.monotonic() - started
             if not getattr(decision, "wake", False):
                 supervisor._last_idle_nudge[tid] = now
                 log.info(

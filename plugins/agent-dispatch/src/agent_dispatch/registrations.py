@@ -587,10 +587,27 @@ def _validate_steering_disallowed_labels(spec: dict[str, Any]) -> None:
 
 
 def _validate_lane_preferences_and_wake_filter(spec: dict[str, Any]) -> None:
+    has_pref = False
     for field in ("model", "reasoning_effort"):
         value = spec.get(field)
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise RegistrationError(f"'{field}' must be a non-empty string")
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise RegistrationError(f"'{field}' must be a non-empty string")
+            has_pref = True
+    if has_pref:
+        fleet = spec.get("fleet")
+        fleet_pool = isinstance(fleet, dict) and bool(fleet.get("pool"))
+        fleet_headless = isinstance(fleet, dict) and bool(fleet.get("headless"))
+        backend = spec.get("embody_backend")
+        if fleet_pool:
+            if backend == "cli" and not fleet_headless:
+                raise RegistrationError(
+                    "'model'/'reasoning_effort' require a headless fleet lane"
+                )
+        elif backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
+            raise RegistrationError(
+                "'model'/'reasoning_effort' are only supported for a fully headless lane"
+            )
     interval = spec.get("idle_nudge_interval")
     if interval is not None and (
         isinstance(interval, bool)

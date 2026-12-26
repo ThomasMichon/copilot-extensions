@@ -312,13 +312,14 @@ class FleetSpawner:
             route = {"legacy": "", "local": " --local", "central": " --shared"}[default_authority()]
         self.route = validate_fleet_route(route)
         if self.charter and not self.headless:
-            # agent-worktrees embody has no charter-binding flag; the CLI-embody
-            # fleet worker (spawn_fleet_embodied_worker) has no charter parameter
-            # at all. Fail fast at construction rather than silently launching
-            # every task on the bare venue with the requested charter dropped.
             raise embody.EmbodyUnavailable(
                 "FleetSpawner: --charter is only supported for a headless fleet "
                 "lane (agent-worktrees embody has no charter-binding flag)"
+            )
+        if (self.model or self.reasoning_effort) and not self.headless:
+            raise embody.EmbodyUnavailable(
+                "FleetSpawner: --model/--reasoning-effort are only supported for a "
+                "headless fleet lane"
             )
         self.all_repos = bool(all_repos)
         self.verify_timeout = verify_timeout

@@ -392,6 +392,11 @@ def spawn_worker(
         and isinstance(record, dict)
         and not _record_is_direct_spawn_target(record)
     ):
+        if model or reasoning_effort:
+            raise BridgeUnavailable(
+                "spawn_worker: model/reasoning_effort overrides are not supported "
+                f"for worktree-backed charter profile {agent!r}"
+            )
         return _spawn_worker_via_worktree(
             exe=exe,
             task_id=task_id,

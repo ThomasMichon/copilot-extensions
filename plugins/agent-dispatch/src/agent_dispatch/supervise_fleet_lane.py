@@ -66,6 +66,11 @@ def build_fleet_lane(
             "--charter is only supported for a headless fleet lane today -- drop "
             "--embody-backend cli, or drop --charter."
         )
+    if (getattr(args, "model", None) or getattr(args, "reasoning_effort", None)) and not fleet_headless:
+        return _refuse(
+            "--model/--reasoning-effort are only supported for a headless fleet lane today -- "
+            "drop --embody-backend cli, or drop --model/--reasoning-effort."
+        )
     if disposable_cli_labels:
         return _refuse("--disposable-cli-label is supported only for local worker bodies.")
     if backend == "script" or script_labels:

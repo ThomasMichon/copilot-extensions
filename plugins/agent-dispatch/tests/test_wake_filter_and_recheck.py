@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from agent_dispatch.client import DispatchClient
 from agent_dispatch.pr_reviewer_loops import synthesize_pr_service_reviewer_loop
 from agent_dispatch.queue_records import SpawnReservation
 from agent_dispatch.registrar import load_declaration
@@ -21,6 +23,7 @@ from agent_dispatch.wake_filter import (
     WakeDecision,
     legitimate_blocking_reason,
     make_command_wake_filter,
+    validate_idle_nudge_interval,
 )
 from tests._helpers import TEST_REPO
 from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
@@ -28,9 +31,9 @@ from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 def _started_idle_task(
     tmp_path: Path, *, labels: list[str] | None = None
-) -> tuple[OwnerResultQueue, QueueBackedClient, Any, SpawnReservation]:
+) -> tuple[OwnerResultQueue, DispatchClient, Any, SpawnReservation]:
     queue = OwnerResultQueue(tmp_path / "tasks.db")
-    client = QueueBackedClient(queue)
+    client = cast(DispatchClient, QueueBackedClient(queue))
     task = queue.create("PR review", labels=labels or ["review"])
     res, _ = queue.reserve_spawn(task.id)
     queue.record_spawn(
@@ -213,3 +216,58 @@ def test_registrar_and_pr_service_loop_wire_wake_filter_and_interval() -> None:
     flags = _lane_flags(spec)
     assert "--idle-nudge-interval" in flags
     assert "--wake-filter-command" in flags
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, math.nan, math.inf, -math.inf])
+def test_invalid_idle_nudge_interval_rejected(bad: float, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="finite number >= 1"):
+        validate_idle_nudge_interval(bad)
+    queue = OwnerResultQueue(tmp_path / "tasks.db")
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    with pytest.raises(ValueError, match="finite number >= 1"):
+        Supervisor(client, spawn_fn=lambda _: pytest.fail("no spawn"), idle_nudge_interval=bad)
+
+
+def test_slow_wake_filter_respects_cycle_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = OwnerResultQueue(tmp_path / "tasks.db")
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    for i in range(3):
+        task = queue.create(f"PR review {i}", labels=["review"])
+        res, _ = queue.reserve_spawn(task.id)
+        queue.record_spawn(
+            res.key,
+            session_handle=f"local-body:sess-{i}",
+            worktree=f"wt-{i}",
+            startup_complete=True,
+            startup_revision=res.startup_revision,
+        )
+        queue.claim_one(f"host/wt-{i}", task_id=task.id)
+        queue.start(task.id, f"host/wt-{i}")
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    monkeypatch.setattr("agent_dispatch.idle_confirm.time.monotonic", fake_monotonic)
+    evaluated: list[str] = []
+
+    def slow_filter(task: dict[str, Any], _res: dict[str, Any]) -> WakeDecision:
+        evaluated.append(str(task["id"]))
+        clock[0] += 10.0  # Simulate slow external check
+        return WakeDecision(wake=False, reason="waiting")
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        wake_filter_fn=slow_filter,
+        local_body_activity_fn=lambda _sid: "IDLE",
+    )
+    setattr(sup, "wake_filter_cycle_budget", 15.0)
+    assert sup.nudge_idle_headless_tasks(now=1000.0) == 0
+    # After 2 filters (20s >= 15s budget), the 3rd task is deferred to the next cycle.
+    assert len(evaluated) == 2

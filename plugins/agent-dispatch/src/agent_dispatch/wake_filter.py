@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from .queue_records import Status
 log = logging.getLogger("agent-dispatch.supervisor")
 
 DEFAULT_WAKE_FILTER_TIMEOUT = 15.0
+DEFAULT_WAKE_FILTER_CYCLE_BUDGET = 15.0
 
 
 @dataclass(frozen=True)
@@ -66,16 +68,45 @@ def parse_wake_filter_flag(raw: str) -> tuple[str, ...]:
     return validate_wake_filter_command(decoded, field="--wake-filter-command")
 
 
+def validate_idle_nudge_interval(
+    value: object, *, field: str = "--idle-nudge-interval"
+) -> float:
+    """Validate that an idle re-check interval is a finite number >= 1 second."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 1.0
+    ):
+        raise ValueError(f"{field} must be a finite number >= 1")
+    return float(value)
+
+
 def apply_cli_lane_preferences_to_spec(args: Any, spec: dict[str, Any]) -> None:
     """Copy ``--model``, ``--reasoning-effort``, ``--idle-nudge-interval``, and ``--wake-filter-command`` into ``spec``."""
     if getattr(args, "idle_nudge_interval", None) is not None:
-        spec["idle_nudge_interval"] = float(args.idle_nudge_interval)
+        spec["idle_nudge_interval"] = validate_idle_nudge_interval(args.idle_nudge_interval)
     if getattr(args, "wake_filter_command", None):
         spec["wake_filter"] = list(parse_wake_filter_flag(args.wake_filter_command))
     if getattr(args, "model", None):
         spec["model"] = str(args.model).strip()
     if getattr(args, "reasoning_effort", None):
         spec["reasoning_effort"] = str(args.reasoning_effort).strip()
+
+
+def validate_headless_only_overrides(
+    args: Any, *, backend: str, cli_labels: Sequence[str], script_labels: Sequence[str],
+    context: str,
+) -> None:
+    """Reject ``--model``/``--reasoning-effort`` on any non-headless lane."""
+    if not (getattr(args, "model", None) or getattr(args, "reasoning_effort", None)):
+        return
+    if backend in ("cli", "script") or cli_labels or script_labels:
+        raise ValueError(
+            f"{context}: --model/--reasoning-effort are only supported for a fully "
+            "headless lane today -- drop --embody-backend cli/script and any "
+            "--cli-label/--script-label, or drop --model/--reasoning-effort."
+        )
 
 
 def wake_filter_from_args(args: Any) -> WakeFilterFn | None:

@@ -146,16 +146,12 @@ def _validate_spec_charter_mode(spec: dict[str, Any]) -> None:
             raise SystemExit("CI repair bindings require a local headless lane")
         if spec.get("cli_labels") or spec.get("script_labels") or spec.get("labels") != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a dedicated label-gated headless lane")
-    if not spec.get("charter"):
-        return
-    backend = spec.get("embody_backend")
-    if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
-        raise SystemExit(
-            "supervise register: --spec charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no "
-            "charter-binding flag) -- drop embody_backend cli/script and any "
-            "cli_labels/script_labels, or drop charter."
-        )
+    if spec.get("charter") or spec.get("model") or spec.get("reasoning_effort"):
+        backend = spec.get("embody_backend")
+        if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
+            raise SystemExit(
+                "supervise register: --spec charter/model/reasoning_effort require a fully headless lane."
+            )
 
 
 def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
@@ -253,8 +249,11 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
                 "any --cli-label/--script-label, or drop --charter."
             )
         spec["charter"] = args.charter
-    from .wake_filter import apply_cli_lane_preferences_to_spec
+    from .wake_filter import apply_cli_lane_preferences_to_spec, validate_headless_only_overrides
     try:
+        validate_headless_only_overrides(
+            args, backend=backend, cli_labels=cli, script_labels=script, context="supervise register",
+        )
         apply_cli_lane_preferences_to_spec(args, spec)
     except ValueError as exc:
         raise SystemExit(f"supervise register: {exc}") from exc
@@ -754,12 +753,20 @@ def _run_supervise(args: argparse.Namespace) -> int:
             raise SystemExit("CI repair bindings require a local label-gated headless lane")
     if charter and (backend in ("cli", "script") or cli_labels or script_labels):
         print(
-            "agent-dispatch supervise: --charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no charter-binding "
-            "flag yet) -- drop --embody-backend cli/script and any "
-            "--cli-label/--script-label, or drop --charter.",
+            "agent-dispatch supervise: --charter requires a fully headless lane.",
             file=sys.stderr,
         )
+        return 2
+    from .wake_filter import validate_headless_only_overrides, validate_idle_nudge_interval
+    try:
+        if not pool:
+            validate_headless_only_overrides(
+                args, backend=backend, cli_labels=cli_labels, script_labels=script_labels, context="agent-dispatch supervise",
+            )
+        if getattr(args, "idle_nudge_interval", None) is not None:
+            validate_idle_nudge_interval(args.idle_nudge_interval)
+    except ValueError as exc:
+        print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
     if getattr(args, "placement_provider", None) and not pool:
         print("agent-dispatch supervise: --placement-provider requires --pool", file=sys.stderr)
@@ -816,8 +823,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
         embody_spawn = make_embody_spawn(
             verify_timeout=getattr(args, "verify_timeout", 0) or 0, route=route,
             all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
-            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
-            reasoning_effort=getattr(args, "reasoning_effort", None),
+            charter=getattr(args, "charter", None),
         )
         watched = set(args.label or [])
         disposable = set(disposable_cli_labels)

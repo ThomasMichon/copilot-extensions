@@ -549,8 +549,6 @@ def make_embody_spawn(
     all_repos: bool = False,
     no_pair: bool = False,
     charter: str | None = None,
-    model: str | None = None,
-    reasoning_effort: str | None = None,
 ) -> SpawnFn:
     """Build a :data:`SpawnFn` that embodies a worker via ``agent-worktrees``.
 
@@ -590,8 +588,6 @@ def make_embody_spawn(
                 driver=driver,
                 project=task.get("spawn_allocation_project") or embody.project_for_task(task),
                 charter=charter,
-                model=model,
-                reasoning_effort=reasoning_effort,
                 verify_timeout=verify_timeout,
             )
         except bridge.BridgeCarriedSessionBusy as exc:

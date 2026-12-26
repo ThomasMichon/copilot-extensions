@@ -377,9 +377,14 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         #: (confirmed live). Default (empty) preserves today's behavior for
         #: genuinely self-tracked work (#3487).
         self.idle_nudge_exempt_labels = set(idle_nudge_exempt_labels or ())
-        self.idle_nudge_interval: float | None = (
-            float(idle_nudge_interval) if idle_nudge_interval is not None else None
-        )
+        if idle_nudge_interval is not None:
+            from .wake_filter import validate_idle_nudge_interval
+
+            self.idle_nudge_interval: float | None = validate_idle_nudge_interval(
+                idle_nudge_interval, field="idle_nudge_interval"
+            )
+        else:
+            self.idle_nudge_interval = None
         self.wake_filter_fn = wake_filter_fn
         #: Re-drive sender used when a spawned CLI body is alive but still has
         #: not claimed its queued task after a supervisor/bridge restart.

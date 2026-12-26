@@ -211,3 +211,82 @@ def test_bridge_remote_create_session_encodes_model_and_effort_in_copilot_args(
         "--reasoning-effort",
         "high",
     ]
+
+
+def test_cli_fleet_and_worktree_profile_reject_model_and_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import embody, fleet
+
+    with pytest.raises(RegistrarError):
+        load_declaration(
+            {
+                "name": "cli-lane",
+                "labels": ["l1"],
+                "body": {"type": "embody", "model": "gpt-6.2-sol"},
+            }
+        )
+    with pytest.raises(RegistrarError):
+        load_declaration(
+            {
+                "name": "mixed-lane",
+                "labels": ["l1"],
+                "body": {"type": "headless", "cli_labels": ["l1"], "reasoning_effort": "high"},
+            }
+        )
+    with pytest.raises(RegistrationError):
+        validate_registration(
+            RegistrationKind.SUPERVISED_LANE,
+            {"all_repos": True, "embody_backend": "cli", "model": "gpt-6.2-sol"},
+        )
+    with pytest.raises(embody.EmbodyUnavailable):
+        fleet.FleetSpawner(["host-a"], origin="origin-a", headless=False, model="gpt-6.2-sol")
+
+    monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
+    monkeypatch.setattr(
+        bridge, "_resolve_agent_record", lambda *a, **k: {"spawnable_as_target": False}
+    )
+    monkeypatch.setattr("agent_dispatch.hosting_policy.require_execution_harness", lambda **k: None)
+    with pytest.raises(bridge.BridgeUnavailable, match="worktree-backed charter profile"):
+        bridge.spawn_worker(
+            "t1",
+            agent="bound-profile",
+            model="gpt-6.2-sol",
+            worker_id="w1",
+            prompt="review",
+        )
+
+
+def test_embody_fleet_headless_falls_back_to_ssh_on_426_for_model_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import embody
+
+    def fake_create(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise bridge_remote.RemoteBridgeOperationError(
+            "old carrier", status=426, code="unsupported_version"
+        )
+
+    ssh_cmds: list[list[str]] = []
+    monkeypatch.setattr(bridge_remote.LocalBridgeRemoteClient, "create_session", fake_create)
+    monkeypatch.setattr("agent_dispatch.embody.shutil.which", lambda _name: "/usr/bin/ssh")
+    monkeypatch.setattr("agent_dispatch.fleet.require_posix_bridge_host", lambda _h: None)
+
+    def fake_ssh(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        ssh_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, '{"session_id":"s-ssh"}', "")
+
+    monkeypatch.setattr(embody, "run_ssh_command", fake_ssh)
+    res = embody.spawn_fleet_headless_worker(
+        "remote-host",
+        "t1",
+        origin="origin-a",
+        owner="w1",
+        worker_id="w1",
+        model="gpt-6.2-sol",
+        reasoning_effort="high",
+    )
+    assert res.returncode == 0
+    assert ssh_cmds
+    assert "--model gpt-6.2-sol" in ssh_cmds[0][-1]
+    assert "--effort high" in ssh_cmds[0][-1]

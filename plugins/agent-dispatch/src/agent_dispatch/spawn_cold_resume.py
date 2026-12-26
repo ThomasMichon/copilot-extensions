@@ -30,6 +30,7 @@ log = logging.getLogger("agent-dispatch.supervisor")
 
 _CONCLUSION_COMPLETE = "complete"
 _COLD_RESUME_RETRY_SECONDS = 300
+_MAX_STRANDED_REPAIRS_PER_CYCLE = 10
 
 
 def _is_pool_bound_with_assignment(reservation: dict[str, Any]) -> bool:
@@ -131,8 +132,11 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
     from . import tracking
 
     repaired = 0
+    probed = 0
     stale_after = float(getattr(supervisor, "reserving_timeout", 600.0))
     for res in supervisor._pool_reservations(state=SpawnState.SPAWNED, resume_requested=True):
+        if probed >= _MAX_STRANDED_REPAIRS_PER_CYCLE:
+            break
         key = str(res.get("key") or "")
         if not key or now < supervisor._resume_retry_after.get(key, 0.0):
             continue
@@ -144,6 +148,7 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             or res.get("release_requested")
         ):
             continue
+        listed_revision = res.get("startup_revision")
         updated_at = float(res.get("updated_at") or 0.0)
         if (now - updated_at) < stale_after:
             continue
@@ -163,9 +168,12 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
             current = supervisor.client.get_reservation(key)
         except DispatchError:
             continue
+        current_updated_at = float(current.get("updated_at") or 0.0)
         if (
             current.get("state") != SpawnState.SPAWNED
             or current.get("startup_complete") is not False
+            or current.get("startup_revision") != listed_revision
+            or (now - current_updated_at) < stale_after
             or current.get("cooling_token") is not None
             or current.get("startup_fenced")
             or current.get("release_requested")
@@ -176,9 +184,11 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
         local_sid = _parse_local_body_handle(current.get("session_handle"))
         if local_sid is None:
             continue
+        probed += 1
         try:
             verdict = supervisor.local_body_verdict_fn(local_sid)
         except Exception:
+            supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
             log.exception("failed to probe stranded cold-resume body %s", local_sid)
             continue
         revision = current.get("startup_revision")
@@ -239,6 +249,8 @@ def _repair_stranded_incomplete_cold_resumes(supervisor: Any, *, now: float) -> 
                 task.get("id"),
                 local_sid,
             )
+        else:
+            supervisor._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
     return repaired
 
 

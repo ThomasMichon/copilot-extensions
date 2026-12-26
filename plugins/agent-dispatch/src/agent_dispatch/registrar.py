@@ -179,6 +179,11 @@ class Body:
                 "body.charter: not supported with any body.cli_labels -- "
                 "agent-worktrees embody has no charter-binding flag"
             )
+        if (self.model or self.reasoning_effort) and self.cli_labels:
+            raise RegistrarError(
+                "body.model/reasoning_effort: not supported with any body.cli_labels -- "
+                "CLI acquisition does not support model or reasoning_effort overrides"
+            )
 
 
 @dataclass(frozen=True)
@@ -546,9 +551,14 @@ def _load_body(data: object) -> Body:
         reasoning_effort = reasoning_effort.strip()
     idle_nudge_interval = None
     if data.get("idle_nudge_interval") is not None:
-        idle_nudge_interval = _as_float(
-            data.get("idle_nudge_interval"), key="body.idle_nudge_interval", minimum=1.0
-        )
+        from .wake_filter import validate_idle_nudge_interval
+
+        try:
+            idle_nudge_interval = validate_idle_nudge_interval(
+                data.get("idle_nudge_interval"), field="body.idle_nudge_interval"
+            )
+        except ValueError as exc:
+            raise RegistrarError(str(exc)) from None
     wake_filter: tuple[str, ...] = ()
     if data.get("wake_filter") is not None:
         from .wake_filter import validate_wake_filter_command
@@ -864,16 +874,19 @@ def load_declaration(
     # A headless local profile whose headless labels are a subset that doesn't
     # intersect the watched labels supervises nothing headless -- catch the typo.
     if decl.body.type == "embody" and not decl.fleet.headless and decl.body.charter:
-        # Mirrors to_supervise_args's effective-mode mapping: body.type ==
-        # "embody" means CLI-embodied UNLESS a fleet declaration pairs it with
-        # fleet.headless: true (a headless fleet lane). Only the genuinely
-        # CLI-embodied case is charter-incompatible (agent-worktrees embody
-        # has no charter-binding flag) -- validated here, not in
-        # Body.__post_init__, since it needs Fleet visibility.
         raise RegistrarError(
             "body.charter: not supported with a CLI-embodied body "
             "(body.type: embody without fleet.headless: true) -- "
             "agent-worktrees embody has no charter-binding flag"
+        )
+    if (
+        decl.body.type == "embody"
+        and not decl.fleet.headless
+        and (decl.body.model or decl.body.reasoning_effort)
+    ):
+        raise RegistrarError(
+            "body.model/reasoning_effort: not supported with a CLI-embodied body "
+            "(body.type: embody without fleet.headless: true)"
         )
     if decl.body.headless_labels and not decl.fleet.enabled:
         stray = set(decl.body.headless_labels) - set(decl.labels)

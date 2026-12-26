@@ -660,7 +660,7 @@ def spawn_fleet_headless_worker(
         # treat that specific carrier-skew case as unavailable too, so it
         # falls through to the SSH `create --charter` fallback below instead
         # of failing the spawn outright.
-        if not (charter and exc.status == 426 and exc.code == "unsupported_version"):
+        if not ((charter or model or reasoning_effort) and exc.status == 426 and exc.code == "unsupported_version"):
             return subprocess.CompletedProcess(
                 args=[],
                 returncode=1,

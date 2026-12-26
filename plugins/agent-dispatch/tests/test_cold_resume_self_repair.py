@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from agent_dispatch import tracking
+from agent_dispatch.client import DispatchClient
 from agent_dispatch.queue_records import SpawnReservation, SpawnState
 from agent_dispatch.supervisor import Supervisor
 from tests._helpers import TEST_REPO
@@ -16,9 +17,9 @@ from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 def _suspended_cold_task(
     tmp_path: Path,
-) -> tuple[OwnerResultQueue, QueueBackedClient, Any, SpawnReservation]:
+) -> tuple[OwnerResultQueue, DispatchClient, Any, SpawnReservation]:
     queue = OwnerResultQueue(tmp_path / "tasks.db")
-    client = QueueBackedClient(queue)
+    client = cast(DispatchClient, QueueBackedClient(queue))
     task = queue.create("PR review", labels=["review"])
     res, _ = queue.reserve_spawn(task.id)
     queue.record_spawn(
@@ -175,3 +176,75 @@ def test_stranded_incomplete_cold_resume_finalizes_when_live(tmp_path: Path) -> 
     updated = queue.get(task.id)
     assert updated is not None
     assert updated.status == "started"
+
+
+def test_stranded_repair_skips_stale_listing_when_current_revision_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue, client, _task, res = _suspended_cold_task(tmp_path)
+    stale = queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    probes: list[str] = []
+
+    def probe_gone(sid: str) -> str:
+        probes.append(sid)
+        return tracking.GONE
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=probe_gone,
+        local_body_target_dir_fn=lambda _sid: None,
+        local_resume_fn=lambda *_args: pytest.fail("must not resume"),
+    )
+    real_get = client.get_reservation
+
+    def newer_reservation(key: str) -> dict[str, Any]:
+        rec = dict(real_get(key))
+        rec["startup_revision"] = stale.startup_revision + 1
+        rec["updated_at"] = 795.0
+        return rec
+
+    monkeypatch.setattr(client, "get_reservation", newer_reservation)
+    assert sup.release_resumed_cold_tasks(now=800.0) == 0
+    assert probes == []
+
+
+def test_stranded_repair_backs_off_unknown_verdict(tmp_path: Path) -> None:
+    queue, client, _task, res = _suspended_cold_task(tmp_path)
+    queue.record_spawn(
+        res.key,
+        session_handle="local-body:sess-1",
+        worktree="wt-1",
+        startup_complete=False,
+        startup_revision=res.startup_revision,
+        now=100.0,
+    )
+    probes: list[str] = []
+
+    def unknown_probe(sid: str) -> str:
+        probes.append(sid)
+        return tracking.UNKNOWN
+
+    sup = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("must not spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        reserving_timeout=600.0,
+        local_body_verdict_fn=unknown_probe,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup.release_resumed_cold_tasks(now=800.0) == 0
+    assert probes == ["sess-1"]
+    assert sup.release_resumed_cold_tasks(now=810.0) == 0
+    assert probes == ["sess-1"]
