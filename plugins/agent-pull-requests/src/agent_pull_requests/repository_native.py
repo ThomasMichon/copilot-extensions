@@ -5,19 +5,24 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 
-from .native_command import NativeCommandUnavailable, run_observation_command as run_command
-from .read_allowance import decode_decision
 from .filtered_state import Checkpoint, Document
+from .native_command import NativeCommandUnavailable
+from .native_command import run_observation_command as run_command
+from .read_allowance import decode_decision
 from .repository_contract import RepositoryIdentity, endpoint_matches
 from .watch_replay_store import ReplayCallerExpired, json_object
 
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
+
+_Failure = Literal[
+    "native-unavailable", "native-wall-timeout", "native-cleanup-delayed", "native-process-error",
+]
 
 
 class RepositoryNativeUnsupported(ValueError):
@@ -27,8 +32,9 @@ class RepositoryNativeUnsupported(ValueError):
 class RepositoryNativeUnavailable(ValueError):
     """Settled read loss retains whether executing bounds were qualified."""
 
-    def __init__(self, *, qualified: bool) -> None:
+    def __init__(self, *, qualified: bool, failure: _Failure = "native-unavailable") -> None:
         self.qualified = qualified
+        self.failure = failure
         super().__init__("native repository read unavailable")
 
 
@@ -47,9 +53,16 @@ def _invoke(
         result = run_command(argv, timeout=timeout, budget=budget)
     except (OwnedCleanupError, ReplayCallerExpired):
         raise
-    except (OSError, subprocess.SubprocessError, NativeCommandUnavailable):
+    except (OSError, subprocess.SubprocessError, NativeCommandUnavailable) as error:
         checkpoint()
-        raise RepositoryNativeUnavailable(qualified=qualified) from None
+        failure: _Failure
+        if isinstance(error, subprocess.TimeoutExpired):
+            failure = "native-wall-timeout"
+        elif isinstance(error, NativeCommandUnavailable):
+            failure = "native-cleanup-delayed"
+        else:
+            failure = "native-process-error"
+        raise RepositoryNativeUnavailable(qualified=qualified, failure=failure) from None
     checkpoint()
     return result
 

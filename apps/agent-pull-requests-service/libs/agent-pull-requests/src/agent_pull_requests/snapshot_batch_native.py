@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from collections.abc import Callable
 import json
+import logging
 import math
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
 
 from .filtered_state import Checkpoint, Document
 from .native_command import NativeCommandNotStarted
+from .read_allowance import Deferral, prove_native_deferral
 from .repository_native import RepositoryNativeUnavailable, RepositoryNativeUnsupported, _invoke
 from .repository_projection import validate_identity
-from .read_allowance import Deferral, prove_native_deferral
 from .snapshot_batch_state import PROTOCOL, _instant
 from .watch_contract import PRSnapshot
 from .watch_provider import decode_snapshot
@@ -39,6 +41,19 @@ CHECK_IDENTITY = "commit-check-suites-latest/v1"
 PREFIX_REFUSAL_PROTOCOL = "agent-worktrees.pr-snapshot-batch-refusal/v1"
 # A query admitted with less time than this cannot settle, leaving an unresolved fence.
 MINIMUM_QUERY_SECONDS = 25
+_LOG = logging.getLogger(__name__)
+_UNRESOLVED_REASONS = frozenset({
+    "credential-or-transport-unavailable", "invalid-provider-evidence",
+    "operation-budget-exhausted", "provider-unavailable",
+})
+
+
+@dataclass(frozen=True)
+class _UnresolvedResult:
+    reason: str
+    attempts: int
+    credential_acquisitions: int
+    validated_primary_points: int
 
 
 def qualify(value: object) -> None:
@@ -70,7 +85,10 @@ def _text(value: object, maximum: int = 128) -> bool:
 
 def _decode_detail(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
-) -> tuple[dict[int, PRSnapshot | None], Document | None, bool, bool, BatchAdmissionDeferred | None]:
+) -> tuple[
+    dict[int, PRSnapshot | None], Document | None, bool, bool,
+    BatchAdmissionDeferred | None, _UnresolvedResult | None,
+]:
     if len(raw.encode()) > 1_048_576:
         raise ValueError("native batch exceeds its capture bound")
     value = json_object(raw.encode())
@@ -162,13 +180,18 @@ def _decode_detail(
     resolved = denial is not None or prefix_refused or backoff is not None or (
         not value["stop_reason"] and quota is not None
     )
-    return result, backoff, resolved, prefix_refused, denial
+    reason = value["stop_reason"]
+    unresolved = None if resolved else _UnresolvedResult(
+        reason if reason in _UNRESOLVED_REASONS else "unclassified",
+        value["query_attempts"], value["credential_acquisitions"], value["validated_primary_points"],
+    )
+    return result, backoff, resolved, prefix_refused, denial, unresolved
 
 
 def decode(
     raw: str, binding: NativeObservationBinding, numbers: tuple[int, ...],
 ) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
-    result, backoff, resolved, _, _ = _decode_detail(raw, binding, numbers)
+    result, backoff, resolved, _, _, _ = _decode_detail(raw, binding, numbers)
     return result, backoff, resolved
 
 
@@ -186,20 +209,38 @@ def acquire_outcome(
     ):
         raise ValueError("invalid selected snapshot batch")
     prefix = list(binding.prefix or (binding.command,))
-    result = _invoke([
-        *prefix, "pr-watch", "snapshot-batch", binding.repo, *(str(number) for number in numbers),
-        "--config", str(binding.inventory_config),
-        "--credential-command", json.dumps(binding.credential_command),
-        *(["--read-admission"] if binding.read_allowance is not None else []),
-        "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
-    ], timeout=remaining, checkpoint=checkpoint, qualified=True,
-        budget=budget,
-        on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
+    try:
+        result = _invoke([
+            *prefix, "pr-watch", "snapshot-batch", binding.repo, *(str(number) for number in numbers),
+            "--config", str(binding.inventory_config),
+            "--credential-command", json.dumps(binding.credential_command),
+            *(["--read-admission"] if binding.read_allowance is not None else []),
+            "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
+        ], timeout=remaining, checkpoint=checkpoint, qualified=True,
+            budget=budget,
+            on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
+    except RepositoryNativeUnavailable as error:
+        _LOG.warning("GitHub snapshot batch: stage=native-process reason=%s", error.failure)
+        raise
     if result.returncode:
+        _LOG.warning("GitHub snapshot batch: stage=native-result reason=child-nonzero")
         raise RepositoryNativeUnavailable(qualified=True)
-    snapshots, backoff, resolved, deferred, denial = _decode_detail(result.stdout, binding, numbers)
+    try:
+        snapshots, backoff, resolved, deferred, denial, unresolved = _decode_detail(
+            result.stdout, binding, numbers,
+        )
+    except ValueError:
+        _LOG.warning("GitHub snapshot batch: stage=native-result reason=invalid-envelope")
+        raise
     if denial is not None:
         raise denial
+    if unresolved is not None:
+        _LOG.warning(
+            "GitHub snapshot batch: stage=native-result reason=%s attempts=%d "
+            "credential_acquisitions=%d validated_primary_points=%d",
+            unresolved.reason, unresolved.attempts, unresolved.credential_acquisitions,
+            unresolved.validated_primary_points,
+        )
     return snapshots, backoff, resolved, deferred
 
 
