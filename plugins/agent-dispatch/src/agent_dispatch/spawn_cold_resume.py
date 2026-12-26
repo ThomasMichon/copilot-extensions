@@ -16,7 +16,6 @@ handled here while preserving all startup-completion and cooling guards.
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import time
@@ -36,6 +35,18 @@ _MAX_STRANDED_INSPECTIONS_PER_CYCLE = 25
 _MAX_STRANDED_SWEEP_SECONDS = 10.0
 
 
+def _coordinator_supports_guarded_cold_rollback(supervisor: Any) -> bool:
+    """Confirm the running coordinator enforces ``record_cold(require_suspended=True)``."""
+    health_fn = getattr(supervisor.client, "health", None)
+    if not callable(health_fn):
+        return False
+    try:
+        health = health_fn()
+    except (DispatchError, OSError, RuntimeError):
+        return False
+    return isinstance(health, dict) and health.get("cold_rollback_require_suspended") is True
+
+
 def _cool_confirmed_gone_startup(
     supervisor: Any,
     *,
@@ -47,11 +58,17 @@ def _cool_confirmed_gone_startup(
 ) -> bool:
     """Close startup and publish ``COLD`` atomically if the task is still ``SUSPENDED``.
 
-    Passes ``require_suspended=True`` to ``record_cold`` so the queue atomically
-    verifies ``task.status == SUSPENDED`` inside the single cold-publication
-    transaction without creating any intermediate ``cooling_token`` that could
-    strand the reservation on crash or network failure.
+    Requires the running coordinator to advertise ``cold_rollback_require_suspended``
+    on ``/health`` and passes ``require_suspended=True`` directly (works through
+    ``ResolvingDispatchClient``). Fails closed and retains the reservation when
+    an older coordinator cannot enforce the suspension guard atomically.
     """
+    if not _coordinator_supports_guarded_cold_rollback(supervisor):
+        log.warning(
+            "coordinator does not advertise guarded cold rollback; retaining reservation %s",
+            key,
+        )
+        return False
     supervisor.client.record_spawn(
         key,
         session_handle=session_handle,
@@ -60,21 +77,13 @@ def _cool_confirmed_gone_startup(
         startup_revision=revision,
     )
     try:
-        params = inspect.signature(supervisor.client.record_cold).parameters
-        if "require_suspended" in params:
-            supervisor.client.record_cold(
-                key,
-                release_exclusive=release_exclusive,
-                startup_revision=revision,
-                require_suspended=True,
-            )
-        else:
-            supervisor.client.record_cold(
-                key,
-                release_exclusive=release_exclusive,
-                startup_revision=revision,
-            )
-    except DispatchError:
+        supervisor.client.record_cold(
+            key,
+            release_exclusive=release_exclusive,
+            startup_revision=revision,
+            require_suspended=True,
+        )
+    except (DispatchError, TypeError):
         log.info(
             "skipping cold transition for %s after closing startup; task is no longer suspended",
             key,

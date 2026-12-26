@@ -18,6 +18,16 @@ from tests.test_supervisor import OwnerResultQueue, QueueBackedClient
 
 
 class _ColdResumeTestClient(QueueBackedClient):
+    def __init__(self, queue: OwnerResultQueue, *, guarded_rollback: bool = True) -> None:
+        super().__init__(queue)
+        self._guarded_rollback = guarded_rollback
+
+    def health(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"status": "ok"}
+        if self._guarded_rollback:
+            payload["cold_rollback_require_suspended"] = True
+        return payload
+
     def record_cold(
         self,
         key: str,
@@ -406,3 +416,75 @@ def test_stranded_repair_not_hidden_by_25_newer_healthy_reservations(tmp_path: P
     assert resumed == ["sess-stranded"]
     updated = queue.get(stranded_task.id)
     assert updated is not None and updated.status == "started"
+
+
+def test_guarded_cold_rollback_works_through_resolving_client_and_fails_closed_on_prior_coordinator(
+    tmp_path: Path,
+) -> None:
+    from agent_dispatch.client import ResolvingDispatchClient
+
+    # 1. Through ResolvingDispatchClient proxy (which exposes (*args, **kwargs)):
+    queue1 = OwnerResultQueue(tmp_path / "tasks1.db")
+    inner = _ColdResumeTestClient(queue1, guarded_rollback=True)
+    resolving = cast(DispatchClient, ResolvingDispatchClient(lambda: cast(DispatchClient, inner)))
+    task1 = queue1.create("PR review", labels=["review"])
+    res1, _ = queue1.reserve_spawn(task1.id)
+    queue1.record_spawn(
+        res1.key,
+        session_handle="local-body:sess-proxy",
+        worktree="wt-p",
+        startup_complete=True,
+        startup_revision=res1.startup_revision,
+    )
+    queue1.claim_one("host/wt-p", task_id=task1.id)
+    queue1.start(task1.id, "host/wt-p")
+    queue1.suspend(task1.id, "host/wt-p", reason="awaiting steer")
+    queue1.record_cold(res1.key, startup_revision=res1.startup_revision)
+    queue1.submit_steer(task1.id, fields={"decision": "continue"}, sender="operator")
+
+    sup1 = Supervisor(
+        resolving,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_resume_fn=lambda _sid, _prompt: False,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup1.release_resumed_cold_tasks(now=1000.0) == 0
+    after1 = queue1.get_reservation(res1.key)
+    assert after1 is not None and after1.state == SpawnState.COLD
+    assert after1.startup_complete is True
+
+    # 2. Against a prior coordinator that does not advertise cold_rollback_require_suspended:
+    queue2 = OwnerResultQueue(tmp_path / "tasks2.db")
+    old_client = cast(DispatchClient, _ColdResumeTestClient(queue2, guarded_rollback=False))
+    task2 = queue2.create("PR review old", labels=["review"])
+    res2, _ = queue2.reserve_spawn(task2.id)
+    queue2.record_spawn(
+        res2.key,
+        session_handle="local-body:sess-old",
+        worktree="wt-old",
+        startup_complete=True,
+        startup_revision=res2.startup_revision,
+    )
+    queue2.claim_one("host/wt-old", task_id=task2.id)
+    queue2.start(task2.id, "host/wt-old")
+    queue2.suspend(task2.id, "host/wt-old", reason="awaiting steer")
+    queue2.record_cold(res2.key, startup_revision=res2.startup_revision)
+    queue2.submit_steer(task2.id, fields={"decision": "continue"}, sender="operator")
+
+    sup2 = Supervisor(
+        old_client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        labels=["review"],
+        local_resume_fn=lambda _sid, _prompt: False,
+        local_body_verdict_fn=lambda _sid: tracking.GONE,
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert sup2.release_resumed_cold_tasks(now=1000.0) == 0
+    after2 = queue2.get_reservation(res2.key)
+    # Retained untouched instead of issuing an unguarded cold write.
+    assert after2 is not None and after2.state == SpawnState.SPAWNED
+    assert after2.startup_complete is False
