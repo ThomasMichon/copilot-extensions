@@ -441,10 +441,17 @@ async def test_restarted_manager_replays_original_stopped_native(
     assert not rig.db.execute_read("SELECT * FROM turns")
 
 
-def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig: Any) -> None:
+def test_http_keyed_provider_creation_has_no_fabricated_worktree(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
     rig = provider_rig
     app = FastAPI()
     app.state.session_manager = rig.manager
+    monkeypatch.setattr(
+        "agent_bridge.venue_plugins.resolve_controller_cwd", AsyncMock(return_value=str(tmp_path)),
+    )
 
     async def resolve(_name: str, **_kwargs: Any) -> Any:
         return replace(rig.target)
@@ -453,7 +460,7 @@ def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig: A
     app.include_router(router)
     body = {
         "agent": "container:prepared-original", "creation_key": "logical-work",
-        "provider_instance": True,
+        "provider_instance": True, "caller_owner_ref": "machine/project/worktree#session-one",
     }
     with TestClient(app) as client:
         initial = client.post("/api/v1/sessions/workspace-creations", json=body)
@@ -462,6 +469,11 @@ def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig: A
     assert initial.json()["session_id"] == replay.json()["session_id"]
     assert replay.json()["creation"]["replayed"]
     assert "worktree" not in replay.json()["creation"]
+    assert initial.json()["creation"]["venue"] == replay.json()["creation"]["venue"] == rig.target.venue
+    row = rig.db.get_session(initial.json()["session_id"])
+    assert row is not None
+    overrides = json.loads(row["target_json"])["venue"][REQUEST_OVERRIDES_KEY]
+    assert overrides["container_fleet_repository"] == str(tmp_path)
     assert rig.manager._active_acquisitions == 0
 
 
@@ -491,8 +503,11 @@ def test_current_refresh_fixture_matches_real_http_producer_and_consumer(
     assert response.status_code == 200, response.text
     observed = response.json()
     # These pre-existing optional null fields are outside the frozen projection.
-    for field in ("caller_session_id", "parity_fault_result", "remote_relationship"):
+    for field in (
+        "caller_session_id", "parity_fault_result", "remote_relationship", "effective_cwd", "subdir",
+    ):
         assert observed.pop(field) is None
+    assert observed.pop("plugin_policy") == "inherit"
     # Linked re-attestations retain their predecessor's advertisement.
     assert observed.pop("protocol_version") == protocol.HTTP_PROTOCOL_VERSION
     assert observed == {key: value for key, value in expected.items() if key != "protocol_version"}

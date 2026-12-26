@@ -1,0 +1,9 @@
+{
+  "comment": "Keep bridge-private venue metadata out of provider creation receipts without changing retained launch state.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
