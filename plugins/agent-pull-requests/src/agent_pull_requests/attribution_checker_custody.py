@@ -8,6 +8,8 @@ import re
 import socket
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -21,6 +23,7 @@ from update_driver.boot import kernel_boot_identity, valid_boot_identity
 
 from .attribution_recovery_proof import RecoveryRefusal
 from .dynamic_subscriptions import _interprocess_lock
+from .watch_private import _sync_directory, windows_move_no_replace, write_private
 
 _PENDING: list[tuple[OwnedCleanupError, Path, str]] = []
 _SCHEMA = "agent-pull-requests.attribution-checker-custody.v1"
@@ -34,6 +37,36 @@ class CheckerCleanupPending(RecoveryRefusal):
 def require_clear() -> None:
     if _PENDING:
         raise CheckerCleanupPending("A previous checker process has unconfirmed cleanup; no checker launched")
+
+
+def _publish_directory(source: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        windows_move_no_replace(source, destination)
+    else:
+        source.rename(destination)
+        _sync_directory(destination.parent)
+
+
+def _prepare_state_root(root: Path) -> None:
+    if root.is_dir():
+        _sync_directory(root.parent)
+        return
+    if root.parent == root:
+        raise OSError("Checker state root is unavailable")
+    _prepare_state_root(root.parent)
+    if sys.platform != "win32":
+        root.mkdir(mode=0o700, exist_ok=True)
+        _sync_directory(root.parent)
+        return
+    stage = Path(tempfile.mkdtemp(prefix=".checker-state-", dir=root.parent))
+    try:
+        _publish_directory(stage, root)
+    except FileExistsError:
+        if not root.is_dir():
+            raise
+    finally:
+        if stage.is_dir():
+            stage.rmdir()
 
 
 @dataclass
@@ -61,12 +94,10 @@ class CheckerLease:
             "boot": self.boot,
             "host": socket.gethostname(),
         }
-        staging = self.directory / "receipt.next"
-        with staging.open("w", encoding="utf-8") as output:
-            json.dump(data, output, sort_keys=True)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(staging, self.directory / "receipt.json")
+        try:
+            write_private(self.directory / "receipt.json", data, create_parent=False)
+        except OSError as error:
+            raise CheckerCleanupPending("Checker receipt publication durability is unconfirmed; ownership retained") from error
         if phase == "settled":
             self.container_pending = False
 
@@ -77,7 +108,7 @@ class CheckerLease:
         if self.scratch.exists():
             shutil.rmtree(self.scratch)
         retired = self.directory.with_name(f"attribution-checker-retired-{self.owner}")
-        self.directory.rename(retired)
+        _publish_directory(self.directory, retired)
         shutil.rmtree(retired)
 
     def native_settled(self) -> None:
@@ -105,9 +136,9 @@ def _owner_lock(state_root: Path) -> Iterator[None]:
 
 @contextmanager
 def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
-    """Publish the owner record atomically, before starting any checker subprocess."""
+    """Durably publish the owner record before starting any checker subprocess."""
     require_clear()
-    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _prepare_state_root(state_root)
     directory = state_root / "attribution-checker-inflight"
     with _owner_lock(state_root):
         if directory.exists() or directory.is_symlink():
@@ -120,9 +151,9 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
         staging.mkdir(mode=0o700)
         try:
             provisional = CheckerLease(staging, owner, boot)
-            provisional.record(phase="unstarted")
             provisional.scratch.mkdir(mode=0o700)
-            staging.rename(directory)
+            provisional.record(phase="unstarted")
+            _publish_directory(staging, directory)
         finally:
             if staging.is_dir():
                 shutil.rmtree(staging)

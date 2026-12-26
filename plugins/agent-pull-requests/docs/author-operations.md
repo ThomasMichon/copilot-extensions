@@ -158,6 +158,8 @@ client's private state root before launching checker Git or Docker processes. It
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
+Reservation and operation-phase updates are atomically flushed to storage;
+if the client cannot confirm durability, it does not launch the next operation.
 Native handles do not transfer across CLI exit. Caller-death containment
 does not prove that Docker has settled the request.
 A name `not found` after unconfirmed container creation does not release

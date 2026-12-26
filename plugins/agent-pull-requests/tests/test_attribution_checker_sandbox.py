@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -366,6 +367,126 @@ def test_failed_initial_receipt_releases_unstarted_checker_lease(
     assert not (tmp_path / "attribution-checker-inflight").exists()
     with custody.checker_lease(tmp_path) as lease:
         assert lease.scratch.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and namespace fsync boundaries")
+@pytest.mark.parametrize("failure", [
+    "unstarted-file", "unstarted-rename", "unstarted-directory", "reservation-rename",
+    "reservation-directory", "creating-file", "creating-rename", "creating-directory", "starting-directory",
+    None,
+])
+def test_durable_receipt_and_reservation_boundaries_precede_docker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str | None,
+) -> None:
+    from agent_pull_requests import watch_private
+
+    events: list[str] = []
+    phase = ""
+    owner = ""
+    state = tmp_path / "new" / "state"
+    inflight = state / "attribution-checker-inflight"
+    receipt_path = inflight / "receipt.json"
+    real_write, file_sync, replace, rename = watch_private.write_private, os.fsync, os.replace, Path.rename
+    sync_directory = watch_private._sync_directory
+    in_directory_sync = False
+
+    def boundary(step: str) -> None:
+        if step == failure:
+            raise OSError(f"fixture storage loss at {step}")
+        events.append(step)
+
+    def write(path: Path, data: dict[str, Any], **kwargs: Any) -> None:
+        nonlocal phase
+        phase = data["phase"]
+        try:
+            real_write(path, data, **kwargs)
+        finally:
+            phase = ""
+
+    def fsync(descriptor: int) -> None:
+        if phase and not in_directory_sync:
+            boundary(f"{phase}-file")
+        file_sync(descriptor)
+
+    def replace_receipt(src: Path, dst: Path) -> None:
+        if phase:
+            boundary(f"{phase}-rename")
+        replace(src, dst)
+
+    def rename_reservation(src: Path, dst: Path) -> Path:
+        if dst == inflight:
+            boundary("reservation-rename")
+        return rename(src, dst)
+
+    def sync(path: Path) -> None:
+        nonlocal in_directory_sync
+        if phase:
+            boundary(f"{phase}-directory")
+        elif path == state and inflight.exists():
+            boundary("reservation-directory")
+        in_directory_sync = True
+        try:
+            sync_directory(path)
+        finally:
+            in_directory_sync = False
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal owner
+        verb = argv[3]
+        events.append(verb)
+        assert "reservation-directory" in events
+        if verb == "image":
+            return subprocess.CompletedProcess(argv, 0, "linux null", "")
+        if verb == "create":
+            owner = argv[argv.index("--label") + 1].split("=", 1)[1]
+            assert events.index("creating-directory") < events.index("create")
+            assert json.loads(receipt_path.read_bytes())["phase"] == "creating"
+            return subprocess.CompletedProcess(argv, 0, _CONTAINER, "")
+        if verb == "start":
+            assert events.index("starting-directory") < events.index("start")
+            assert json.loads(receipt_path.read_bytes())["container_id"] == _CONTAINER
+        if verb == "container":
+            return subprocess.CompletedProcess(argv, 0, f"{_CONTAINER} {owner}", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(custody, "write_private", write)
+    monkeypatch.setattr(custody, "_sync_directory", sync)
+    monkeypatch.setattr(watch_private, "_sync_directory", sync)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace_receipt)
+    monkeypatch.setattr(Path, "rename", rename_reservation)
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+
+    def check() -> str:
+        return sandbox.check_isolated(
+            _IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+            checker_path=Path("checks/checker.py"), state_root=state,
+        )
+
+    if failure is None:
+        check()
+        assert not inflight.exists()
+    else:
+        with pytest.raises((OSError, custody.CheckerCleanupPending)):
+            check()
+        assert "start" not in events
+        assert ("create" in events) is (failure == "starting-directory")
+        assert "container" not in events and "rm" not in events
+        if failure.endswith("-directory") and failure != "unstarted-directory":
+            assert receipt_path.is_file()
+
+
+def test_windows_custody_directory_publication_uses_write_through_rename(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    source, destination = tmp_path / "reservation", tmp_path / "inflight"
+    calls: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(custody, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(custody, "windows_move_no_replace", lambda src, dst: calls.append((src, dst)))
+    monkeypatch.setattr(custody, "_sync_directory", lambda _: pytest.fail("POSIX directory fsync used on Windows"))
+    custody._publish_directory(source, destination)
+    assert calls == [(source, destination)]
 
 
 @pytest.mark.parametrize("case", [
