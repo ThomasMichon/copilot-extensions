@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -25,24 +26,34 @@ from process_telemetry.buffer import BufferedSink
 
 from agent_bridge.watchdog import ServingWatchdog, _probe_host, _watchdog_enabled
 
+WriterFixture = tuple[BufferedSink, threading.Event, threading.Event]
+
 
 @pytest.fixture
 def event_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[tuple[BufferedSink, threading.Event]]:
+) -> Iterator[WriterFixture]:
     from agent_bridge import install_paths, watchdog
 
+    start = threading.Event()
+    release = threading.Event()
+
+    def await_start() -> None:
+        start.wait()
+
+    # Admit the required offers before the writer starts taking the queue lock.
+    monkeypatch.setattr(watchdog, "BufferedSink", partial(BufferedSink, on_start=await_start))
     monkeypatch.setattr(install_paths, "effective_config_dir", lambda: tmp_path)
     monkeypatch.setattr(watchdog, "_diagnostic_writer", None)
     monkeypatch.setattr(watchdog, "_diagnostics_initialized", False)
     writer = watchdog._start_event_writer()
     assert writer is not None
-    release = threading.Event()
     try:
-        yield writer, release
+        yield writer, start, release
     finally:
-        release.set()
         writer.close()
+        start.set()
+        release.set()
         assert writer.join(2), "fixture-owned diagnostic writer did not stop"
 
 
@@ -58,11 +69,11 @@ def _await_callbacks(writer: BufferedSink, count: int) -> None:
 
 def test_watchdog_offers_probe_and_exit_reason_before_replacement_log_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    event_writer: tuple[BufferedSink, threading.Event],
+    event_writer: WriterFixture,
 ) -> None:
     from agent_bridge import service_process_cli, watchdog
 
-    writer, _release = event_writer
+    writer, start, _release = event_writer
     events = tmp_path / "agent-bridge-watchdog.log"
     stderr = tmp_path / "agent-bridge-err.log"
     stderr.write_text("incumbent", encoding="utf-8")
@@ -82,6 +93,7 @@ def test_watchdog_offers_probe_and_exit_reason_before_replacement_log_truncation
     ))
     assert watchdog._make_health_probe("127.0.0.1", 1)() is False
     service_process_cli._watchdog_dead("stopped serving for 15s")
+    start.set()
     _await_callbacks(writer, 4)
     rows = [json.loads(line) for line in events.read_text().splitlines()]
     assert [row["event"] for row in rows] == [
@@ -95,11 +107,11 @@ def test_watchdog_offers_probe_and_exit_reason_before_replacement_log_truncation
 
 def test_unavailable_watchdog_diagnostic_path_does_not_prevent_terminal_action(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    event_writer: tuple[BufferedSink, threading.Event],
+    event_writer: WriterFixture,
 ) -> None:
     from agent_bridge import install_paths, service_process_cli
 
-    writer, _release = event_writer
+    writer, start, _release = event_writer
     monkeypatch.setattr(install_paths, "effective_config_dir", lambda: tmp_path / "absent")
     calls: list[object] = []
     monkeypatch.setattr(service_process_cli, "_core", lambda: SimpleNamespace(
@@ -107,6 +119,7 @@ def test_unavailable_watchdog_diagnostic_path_does_not_prevent_terminal_action(
     ))
     monkeypatch.setattr(os, "_exit", lambda code: calls.append(code))
     service_process_cli._watchdog_dead("stopped serving")
+    start.set()
     _await_callbacks(writer, 3)
     assert calls == ["spawn", 70]
     assert writer.stats()["sink_failed"] == 3
@@ -116,11 +129,11 @@ def test_unavailable_watchdog_diagnostic_path_does_not_prevent_terminal_action(
 @pytest.mark.parametrize("blocked_operation", ["resolve", "open", "write"])
 def test_stalled_watchdog_storage_does_not_gate_supervision_or_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    event_writer: tuple[BufferedSink, threading.Event], blocked_operation: str,
+    event_writer: WriterFixture, blocked_operation: str,
 ) -> None:
     from agent_bridge import install_paths, service_process_cli, watchdog
 
-    writer, release = event_writer
+    writer, start, release = event_writer
     entered = threading.Event()
     original_open = Path.open
     calls: list[object] = []
@@ -166,6 +179,7 @@ def test_stalled_watchdog_storage_does_not_gate_supervision_or_exit(
     monkeypatch.setattr(os, "_exit", lambda code: calls.append(code))
     probe = watchdog._make_health_probe("127.0.0.1", 1)
     assert probe() is False
+    start.set()
     assert entered.wait(2), "writer did not enter storage"
 
     def forbidden(*_args: object, **_kwargs: object) -> None:
@@ -188,11 +202,11 @@ def test_stalled_watchdog_storage_does_not_gate_supervision_or_exit(
 
 def test_full_contended_and_closed_watchdog_writer_remains_lossy(
     monkeypatch: pytest.MonkeyPatch,
-    event_writer: tuple[BufferedSink, threading.Event],
+    event_writer: WriterFixture,
 ) -> None:
     from agent_bridge import install_paths, service_process_cli, watchdog
 
-    writer, release = event_writer
+    writer, start, release = event_writer
     entered = threading.Event()
     offered: list[dict[str, Any]] = []
 
@@ -210,6 +224,7 @@ def test_full_contended_and_closed_watchdog_writer_remains_lossy(
 
     writer._sink = capture
     watchdog._record_event("probe-failed", "x" * 10000)
+    start.set()
     assert entered.wait(2)
     assert len(offered[0]["detail"]) == 512
     for _ in range(40):
