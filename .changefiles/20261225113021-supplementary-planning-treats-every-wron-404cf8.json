@@ -1,0 +1,9 @@
+{
+  "comment": "Supplementary planning treats every wrong-typed adopter value (including a non-string build backend and URL or extras build requirements) as a malformed row, keeps every repository reader for the whole plan, and which suggestions use the installation-aware plan with reservations and installed first-party providers.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

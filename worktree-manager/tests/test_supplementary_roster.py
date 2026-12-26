@@ -39,7 +39,7 @@ def commit(root: Path) -> None:
 def tool(root: Path, base: str, name: str, *, project: str | None = None, deps: str = "") -> None:
     project = project or name
     write(root / base / "scripts/service.yaml", TOOL.format(name=name, project=project, commands=name, dependencies=deps))
-    write(root / base / "app/pyproject.toml", f'[project]\nname = "{project}"\n[project.scripts]\n{name} = "x:main"\n')
+    write(root / base / "app/pyproject.toml", f'[project]\nname = "{project}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\n')
 
 
 @pytest.fixture
@@ -134,6 +134,29 @@ def test_conflicts_platform_and_cycles(adopter: tuple[Path, Path]) -> None:
     assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "not-applicable"
 
 
+def test_platform_exclusive_variants_sharing_a_command_do_not_conflict(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma")
+    variant = TOOL.format(name="{name}", project="{name}", commands="{name}, shared", dependencies="") + "    platforms: [{os}]\n"
+    write(source / "plugins/alpha/scripts/service.yaml", variant.format(name="alpha", os="linux"))
+    write(source / "plugins/gamma/scripts/service.yaml", variant.format(name="gamma", os="windows"))
+    for name in ("alpha", "gamma"):
+        write(source / f"plugins/{name}/app/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1.0"\n[project.scripts]\n{name} = "x:main"\nshared = "x:main"\n')
+    commit(source)
+    alpha, beta, gamma = (f"plugin:{n}@owner/adopter/{n}" for n in ("alpha", "beta", "gamma"))
+    rows = by_id(plan(harness, platform="linux"))
+    assert (rows[alpha]["state"], rows[beta]["state"], rows[gamma]["state"]) == ("required", "required", "not-applicable")
+    assert "conflicts" not in rows[alpha]
+    rows = by_id(plan(harness, platform="windows"))
+    assert (rows[alpha]["state"], rows[gamma]["state"]) == ("not-applicable", "required")
+    assert "conflicts" not in rows[gamma]
+    # Both applicable here: the same shared command is a conflict for both.
+    write(source / "plugins/gamma/scripts/service.yaml", variant.format(name="gamma", os="linux"))
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert (rows[alpha]["state"], rows[gamma]["state"]) == ("conflict", "conflict")
+
+
 def test_cycle_rejection_cascades_to_dependents(adopter: tuple[Path, Path]) -> None:
     harness, source = adopter
     write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(
@@ -205,7 +228,7 @@ def test_first_party_names_are_reserved_commands(adopter: tuple[Path, Path]) -> 
         name="alpha", project="alpha", commands="alpha, agent-index", dependencies="",
     ))
     write(source / "plugins/alpha/app/pyproject.toml", (
-        '[project]\nname = "alpha"\n[project.scripts]\nalpha = "x:main"\nagent-index = "x:index"\n'
+        '[project]\nname = "alpha"\nversion = "1.0"\n[project.scripts]\nalpha = "x:main"\nagent-index = "x:index"\n'
     ))
     commit(source)
     rows = by_id(plan(harness, platform="linux", first_party=["agent-index"]))
@@ -271,3 +294,165 @@ def test_cli_exit_codes(adopter: tuple[Path, Path], capsys: pytest.CaptureFixtur
     (harness / ".github/copilot/settings.json").write_text("{", encoding="utf-8")
     assert main(["--harness", str(harness)]) == 1
     assert "indeterminate" in capsys.readouterr().err
+
+
+def test_an_unavailable_source_blocks_only_its_dependency_closure(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma", deps="plugin:other@owner/remote/other")
+    commit(source)
+    write(harness / ".github/copilot/settings.local.json", {"enabledPlugins": {"other@remote-market": True}})
+    result = plan(harness, platform="linux")
+    rows = by_id(result)
+    assert result["complete"] is False and result["unresolved"] == ["other@remote-market"]
+    # Unrelated rows keep their own verdict; only the closure that touches the source is attributed.
+    assert result["required"] == ["plugin:alpha@owner/adopter/alpha", "plugin:beta@owner/adopter/beta"]
+    assert "unresolved_sources" not in rows["plugin:alpha@owner/adopter/alpha"]
+    gamma = rows["plugin:gamma@owner/adopter/gamma"]
+    assert gamma["state"] == "missing-dependency" and gamma["unresolved_sources"] == ["other@remote-market"]
+
+
+def test_unresolved_sources_propagate_through_dependents(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma")
+    tool(source, "plugins/alpha", "alpha", deps="plugin:gamma@owner/adopter/gamma")
+    write(source / "plugins/gamma/app/pyproject.toml", '[project]\nname = "gamma"\n[project.scripts]\ngamma = "x:main"\n')
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["gamma@adopter-local"]["state"] == "malformed"
+    for identity in ("plugin:alpha@owner/adopter/alpha", "plugin:beta@owner/adopter/beta"):
+        assert rows[identity]["state"] == "missing-dependency"
+        assert rows[identity]["unresolved_sources"] == ["gamma@adopter-local"]
+
+
+def _git_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    from worktree_manager import supplementary_committed
+
+    supplementary_committed.clear()
+    calls: list[list[str]] = []
+    real = subprocess.run
+
+    def counting(cmd: list[str], *args: object, **kwargs: object) -> object:
+        if cmd and Path(str(cmd[0])).stem == "git":
+            calls.append([str(part) for part in cmd])
+        return real(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", counting)
+    return calls
+
+
+def _many_plugins(source: Path, harness: Path, count: int) -> None:
+    names = [f"tool{index}" for index in range(count)]
+    write(source / ".github/plugin/marketplace.json", {
+        "name": "adopter-local", "plugins": [{"name": n, "source": f"./plugins/{n}"} for n in names],
+    })
+    for name in names:
+        write(source / "plugins" / name / "plugin.json", {"name": name})
+        tool(source, f"plugins/{name}", name)
+        for extra in range(5):
+            write(source / "plugins" / name / f"docs/{extra}.md", "filler\n")
+    write(source / "pyproject.toml", "[tool.copilot-extensions.python-projects]\n" + "".join(
+        f'{name} = "plugins/{name}/app"\n' for name in names
+    ))
+    commit(source)
+    settings = json.loads((harness / ".github/copilot/settings.json").read_text(encoding="utf-8"))
+    settings["enabledPlugins"] = {f"{name}@adopter-local": True for name in names}
+    write(harness / ".github/copilot/settings.json", settings)
+
+
+def test_committed_reads_use_a_constant_number_of_git_processes(
+    adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, source = adopter
+    counts = []
+    for count in (2, 12):
+        _many_plugins(source, harness, count)
+        calls = _git_calls(monkeypatch)
+        result = plan(harness, platform="linux")
+        assert len(result["required"]) == count  # type: ignore[arg-type]
+        counts.append(len(calls))
+        assert not any("show" in call for call in calls)
+    # Reads batch per pinned commit: the count does not grow with plugins, files or registrations.
+    assert counts[0] == counts[1] and counts[1] <= 12
+    # A second plan of the same commits in one process re-pins the source but rereads nothing.
+    calls = _git_calls(monkeypatch)
+    plan(harness, platform="linux")
+    first = len(calls)
+    plan(harness, platform="linux")
+    assert len(calls) - first < first
+
+
+@pytest.mark.parametrize("pyproject, manifest, reason", [
+    ('[project]\nname = "alpha"\n', None, "static [project].version"),
+    ('[project]\nname = "alpha-dist"\nversion = "1.0"\n', None, "must equal its python-projects key"),
+    ('[project]\nname = "x"\nversion = "1.0"\n', {"name": "other", "version": "1.0"}, "plugin.json name 'other'"),
+    ('[project]\nname = "x"\nversion = "1.0"\n', {"name": "alpha", "version": "1.0.0"}, "version '1.0.0' must equal"),
+    ('[project]\nname = "x"\nversion = "1.0"\n', {"name": "alpha", "version": "1.0"}, None),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n[build-system]\nrequires = ["uv_build>=0.8"]\n'
+     'build-backend = "uv_build"\n', None, "unsupported build backend 'uv_build'"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n[build-system]\nrequires = ["setuptools", "setuptools-scm"]\n'
+     'build-backend = "setuptools.build_meta"\n', None, "not in the locked build toolchain"),
+    ('[project]\nname = "alpha"\nversion = "1.0"\n[build-system]\nrequires = ["setuptools>=68", "wheel"]\n'
+     'build-backend = "setuptools.build_meta"\n', None, None),
+])
+def test_producer_project_requirements_are_planned(
+    adopter: tuple[Path, Path], pyproject: str, manifest: dict[str, str] | None, reason: str | None,
+) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/app/pyproject.toml", pyproject + '[project.scripts]\nalpha = "x:main"\n'
+          if "[build-system]" not in pyproject else pyproject.replace(
+              "[build-system]", '[project.scripts]\nalpha = "x:main"\n[build-system]'))
+    if manifest is not None:
+        write(source / "plugins/alpha/app/plugin.json", manifest)
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    if reason is None:
+        assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "required"
+        return
+    assert rows["alpha@adopter-local"]["state"] == "malformed"
+    assert reason in str(rows["alpha@adopter-local"]["error"])
+
+
+@pytest.mark.parametrize("table, reason", [
+    ('alpha = "plugins/alpha/app"\nbeta = "plugins/alpha/app"\n', "aliases another project's directory"),
+    ('alpha = "libs/alpha"\n', "libs directory"),
+    ('Alpha = "plugins/alpha/app"\n', "not an ordinary project name"),
+])
+def test_an_invalid_projects_table_is_malformed(adopter: tuple[Path, Path], table: str, reason: str) -> None:
+    harness, source = adopter
+    write(source / "pyproject.toml", "[tool.copilot-extensions.python-projects]\n" + table)
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["alpha@adopter-local"]["state"] == "malformed"
+    assert reason in str(rows["alpha@adopter-local"]["error"])
+
+
+def test_a_suite_component_project_key_is_malformed(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/alpha", "alpha", project="worktree-manager")
+    write(source / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nworktree-manager = "plugins/alpha/app"\n')
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert "reserved for a suite component" in str(rows["alpha@adopter-local"]["error"])
+
+
+def test_mirrored_producer_rules_match_the_producer() -> None:
+    import ast
+
+    from worktree_manager import supplementary_project_rules as rules
+
+    tools = Path(__file__).resolve().parents[2] / "tools"
+
+    def constant(path: Path, name: str) -> list[str]:
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets, value = [node.target], node.value
+            if value is not None and any(isinstance(target, ast.Name) and target.id == name for target in targets):
+                return [str(item) for item in ast.literal_eval(value)]
+        raise AssertionError(f"{name} not found in {path}")
+
+    assert tuple(constant(tools / "build_toolchain_lock.py", "_LOCKED_TOOLCHAIN_PACKAGES")) == rules.LOCKED_TOOLCHAIN
+    assert frozenset(constant(tools / "standalone_python_artifacts.py", "COMPONENTS")) == rules.SUITE_COMPONENTS

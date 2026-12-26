@@ -159,9 +159,13 @@ def test_converge_reports_a_blocked_malformed_registration_as_partial(
     commit(fx.source)
     report = update.converge(fx.ctx, fx.harness, install=_install_ok, retire=_retire(0, []))
     outcomes = results(report)
-    # A malformed source leaves the roster incomplete, which fails closed for every installable.
-    assert set(outcomes.values()) == {"blocked"} and any("gamma" in key for key in outcomes)
-    assert report["state"] == "partial" and update.exit_code(report) == supplementary.EXIT_BLOCKED
+    # A malformed row blocks only itself: unrelated complete installables still converge.
+    assert {key: value for key, value in outcomes.items() if "gamma" in key} and all(
+        value == "blocked" for key, value in outcomes.items() if "gamma" in key
+    )
+    assert outcomes[ALPHA] == "installed" and outcomes[BETA] == "installed"
+    assert report["complete"] is False and report["state"] == "partial"
+    assert update.exit_code(report) == supplementary.EXIT_BLOCKED
 
     # Even a complete roster whose only blocked row is not required must not report settled.
     real = supplementary.build_plan

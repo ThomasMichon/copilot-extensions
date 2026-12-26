@@ -1,0 +1,9 @@
+{
+  "comment": "Parse every supplementary YAML/JSON/TOML document through one guarded loader, retire absent receipts only when their owner produced no malformed or unavailable row, and decide install blocking before warm reuse.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

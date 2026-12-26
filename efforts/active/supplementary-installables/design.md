@@ -34,7 +34,33 @@ extensions:
   (repository-owned). Packaging metadata alone never selects anything.
 - Strict v1 parsing: unknown keys, bad names or versions produce a
   `malformed` outcome for that registration, never an exception that hides
-  peers and never an implicit removal.
+  peers and never an implicit removal. Every YAML, JSON and TOML parse goes
+  through one guarded loader (`supplementary_documents`) that turns any
+  parser or constructor exception into that source's malformed outcome. Each registration field (name,
+  project, commands, dependencies, platforms) validates independently: one
+  invalid field makes the row malformed, but every valid field is kept so
+  `plan` and `which` attribute it and its name and commands still claim the
+  namespace. Dependencies are kept only when the whole list is valid; invalid
+  platforms are dropped, so the row claims on every host. A repository
+  manifest's `registrations` entries validate one by one: an unsafe entry is
+  its own malformed row, and a repeated path is evaluated once and malformed.
+- Adopter-supplied paths unsafe as Git argv or batch input (empty, absolute,
+  `.`/`..` segments, leading `-`, NUL, line break or other control character,
+  or text that is not valid UTF-8 such as a lone surrogate) are rejected per source
+  before reaching Git: an unsafe plugin directory makes that selection
+  `source-unavailable` (or `disabled`), and an unsafe registration path makes
+  the registration `malformed`.
+- Git read failures (failed `ls-tree`, missing object, wrong object type,
+  batch-reader death or garbled/truncated output) are retried once per path on
+  a fresh process, then scoped to their owner: the selection is
+  `source-unavailable` (or `disabled`), and an unreadable repository manifest
+  or registration makes the whole repository `source-unavailable` (a partly
+  read repository would look like absent registrations to retire). Entries
+  are still evaluated independently: an unreadable entry is its own blocked
+  row keeping whatever it parsed, and readable siblings keep their verdicts
+  and namespace claims. Failure
+  markers are scoped to one plan; cached bytes are kept, failures are retried
+  by the next plan. Listing chunks are budgeted in Windows UTF-16 code units.
 
 ### Repository contribution manifest
 
@@ -65,6 +91,24 @@ Each entry is the same `service.yaml` shape. No directory globbing.
 - The installed application name is `<name>`; it must not collide with a
   first-party application, another selected installable or a command owner.
   Collisions are a `conflict` outcome for every participant, not a winner.
+  Every row applicable to this platform that parsed a name or commands is a
+  claimant whatever its state (malformed, conflict, disabled); rows whose
+  platforms exclude this host claim nothing, so platform-exclusive variants may
+  share a command. Rows of one qualified identity are one claimant.
+- Several selections of one qualified identity (aliases of one repository)
+  merge by one rule (`supplementary_identity.merged_state`), applied by the
+  roster, install, `which` and retire alike. Selections not applicable to
+  this host are excluded before merging (none left is `not-applicable`); of
+  the rest, all disabled is `disabled`; any
+  malformed or unavailable member is `malformed` (deferred, dependents
+  attributed to it); any other mix is `conflict`. Disabled rows never satisfy
+  a dependent's dependency. `supplementary_identity` performs this as one
+  step yielding one effective row per id (platform exclusion, merge,
+  deterministic representative, unioned claims and holder edges); roster,
+  install, `which`, converge and retire consume only those rows. A
+  property test enumerates alias x state x platform x order combinations and
+  checks order independence, irrelevance of excluded rows, peer blocking,
+  install-input provenance and provider retention.
 
 ## Roster planner
 
@@ -86,9 +130,13 @@ explicit, already-synchronized inputs. It never consults installed inventory.
    commit) plus the plugin's repository-relative path. Remote non-suite
    marketplaces without such a resolution are `source-unavailable`.
 3. **Committed bytes only.** Registrations, the root `python-projects`
-   declaration and repository manifests are read from the captured commit
-   (`git show <commit>:<path>`), never from live checkout files, so local
-   edits cannot change what is installed and the revision cannot move midway.
+   declaration and repository manifests are read from the captured commit,
+   never from live checkout files, so local edits cannot change what is
+   installed and the revision cannot move midway. Reads are batched per
+   planning phase (one `git ls-tree -r -z <commit> -- <paths>` and one
+   `git cat-file --batch` per repository) and cached per (repository, commit)
+   for the process, so the number of Git processes does not grow with the
+   number of plugins, registrations or files; only regular blobs are read.
 4. **Repository manifests** are enumerated separately for each synchronized
    adopting repository (harness, then bound knowledge).
 5. Explicit `false` enables produce `disabled`; platform mismatch produces
@@ -98,9 +146,33 @@ explicit, already-synchronized inputs. It never consults installed inventory.
    suite-owned: the planner only checks their selection, their names stay
    reserved, and install orders them ready before the consumer's setup; identity, application name,
    command or root-environment collisions produce `conflict` for every party.
-6. Output (`worktree-manager.supplementary-roster` v1): per-installable
+6. **Producer requirements.** The canonical producer's project rules (a
+   valid `python-projects` table, a static `[project].version`, `plugin.json`
+   name/version agreement or a matching distribution name, a non-suite key,
+   the setuptools backend and bare locked build requirements without a direct
+   URL or extras) are mirrored in
+   `supplementary_project_rules` and checked while planning, so a violating
+   registration is `malformed` with the precise reason. Tests read the
+   producer's constants to keep the mirror from drifting.
+7. **Per-installable blocking.** An unavailable or malformed source makes the
+   plan incomplete. Retirement is owner-scoped: it retains every receipt that
+   source might own (any selection of the receipt's plugin name, or its owner
+   repository), while unrelated receipts still retire. A receipt is retired as
+   absent only when its owner selection or repository produced no malformed or
+   unavailable row of any id, never by matching ids or id prefixes (a rename
+   can keep a malformed row under another id). Installation is blocked
+   only for rows whose dependency closure touches it; such rows carry
+   `unresolved_sources`. Complete rows stay installable. Blocking is decided
+   before warm reuse, so a reused row never readmits a blocked provider. The residual risk is
+   that an unavailable source later declares a name or command an installed
+   application owns; that is detected once it is readable, as a `conflict`,
+   and never re-owns the installed receipt or launchers.
+8. Output (`worktree-manager.supplementary-roster` v1): per-installable
    `{id, name, state, source:{repository, ref, commit, marketplace, plugin,
    registration}, project, commands, dependencies}` plus per-source outcomes.
+   `plan`/`install --json` rows carry every one of these plus `action`,
+   `steps`, `reasons` and `unresolved_sources` (always present), `generation`
+   (reused/recover) and the roster `error` when present.
 
 Identity includes the canonical source, so a rebound marketplace alias is a
 different owner, not a silent takeover.
@@ -182,6 +254,11 @@ action; plugin loading or installation alone never starts it.
   retirement only after authoritative absence/disablement for the recorded
   owner, using app-owned removal and preserving configuration/data.
 - **P4** packaging-neutral adapter pattern and tool-guidance contract.
+- **P5** adoption fixes from a downstream consumer check: per-installable
+  blocking for unavailable/malformed sources, batched and cached committed
+  reads, producer requirements checked while planning. Building projects
+  with other PEP 517 backends (for example `uv_build`) is deferred; planning
+  reports them as an unsupported build backend.
 ## Packaging-neutral boundary
 
 A non-Python application is carried by a thin Python project whose wheel

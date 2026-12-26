@@ -335,11 +335,12 @@ def test_a_retained_disabled_dependent_keeps_its_provider(fx: Fixture) -> None:
 def test_a_dependent_with_indeterminate_dependencies_keeps_its_provider(fx: Fixture, damage: str) -> None:
     with_beta(fx)
     if damage == "malformed":
-        # Beta's registration cannot be read (retained); its recorded edge still protects alpha.
+        # Beta's registration cannot be parsed (retained): its current edges are unknown, so the
+        # installed beta holds alpha as a possible dependency.
         enable(fx, alpha=False, beta=True)
         write(fx.source / "plugins/beta/scripts/service.yaml", "name: [\n")
         commit(fx.source)
-        expected = f"still installed: {BETA}; retained"
+        expected = f"still installed: {BETA} (dependencies unknown); retained"
     else:
         # A receipt without recorded edges and no readable row: its dependencies are unknown.
         enable(fx)
@@ -522,7 +523,7 @@ def test_an_identity_still_enabled_through_another_alias_is_retained(fx: Fixture
     preview = retire(fx, dry_run=True)
     for code, report in (preview, retire(fx, remover)):
         assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
-        assert any(reason.startswith("registered by 2 selections (disabled, ") for reason in cast("list[str]", row(report)["reasons"]))
+        assert any(reason.startswith("registered by 2 selections (candidate, disabled)") for reason in cast("list[str]", row(report)["reasons"]))
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
 
@@ -543,9 +544,31 @@ def test_a_malformed_registration_under_another_selection_retains_the_identity(f
     remover = Remover()
     for code, report in (retire(fx, dry_run=True), retire(fx, remover)):
         assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
-        assert "plugin alpha's registration is malformed; retained" in cast("list[str]", row(report)["reasons"])
+        assert "plugin alpha's registration is malformed or unavailable; retained" in cast("list[str]", row(report)["reasons"])
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
+
+
+def test_a_malformed_dependent_identity_still_protects_its_readable_providers(fx: Fixture) -> None:
+    # beta's installed generation recorded no edges; its readable registration now declares alpha.
+    # An enabled alias selection of beta that cannot be read makes beta's merged verdict malformed,
+    # but its parsed edge still holds disabled alpha.
+    with_beta(fx)
+    edit_receipt(fx, BETA, dependencies=[])
+    alias = fx.source / "alias"
+    write(alias / ".github/plugin/marketplace.json", {"name": "adopter-alias", "plugins": []})
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(alias)}}
+    settings["enabledPlugins"] = {"alpha@adopter-local": False, "beta@adopter-local": True, "beta@adopter-alias": True}
+    write(path, settings)
+    remover = Remover()
+    for code, report in (retire(fx, dry_run=True), retire(fx, remover)):
+        assert code == supplementary.EXIT_OK and row(report, BETA)["action"] == "retain"
+        assert row(report)["action"] == "retain", report
+        assert f"still installed: {BETA}; retained" in cast("list[str]", row(report)["reasons"])
+    assert remover.calls == [] and set(supplementary.load_receipts(fx.ctx)) == {ALPHA, BETA}
 
 @pytest.mark.parametrize("enabled_alias", ["adopter-alias", "adopter-local"])
 def test_an_identity_selected_inconsistently_is_not_installed(fx: Fixture, enabled_alias: str) -> None:
@@ -694,3 +717,23 @@ def test_legacy_layout_removal_state_is_reported_and_never_run_or_deleted(fx: Fi
     assert [call[1] for call in remover.calls] == [fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "install.py"]
     assert any("(unverified legacy layout)" in reason for reason in cast("list[str]", row(report)["reasons"]))
     assert (legacy / "packet" / "install.py").is_file()
+
+
+@pytest.mark.parametrize("selection", ["late", "alpha"])
+def test_retirement_is_owner_scoped_under_an_incomplete_roster(fx: Fixture, selection: str) -> None:
+    # An unavailable source blocks retirement only of receipts it might own: those of its plugin name.
+    enable(fx, alpha=False, beta=False)
+    settings = fx.harness / ".github/copilot/settings.json"
+    document = json.loads(settings.read_text(encoding="utf-8"))
+    document["extraKnownMarketplaces"]["late-local"] = {"source": {"source": "directory", "path": str(fx.source.parent / "gone")}}
+    document["enabledPlugins"][f"{selection}@late-local"] = True
+    write(settings, document)
+    assert supplementary.build_plan(fx.ctx, fx.harness).complete is False
+    remover = Remover()
+    code, report = retire(fx, remover)
+    assert code == supplementary.EXIT_OK
+    if selection == "late":
+        assert row(report)["action"] == "retired" and ALPHA not in supplementary.load_receipts(fx.ctx)
+    else:
+        assert row(report)["action"] == "retain" and remover.calls == []
+        assert "alpha@late-local is source-unavailable; retained" in cast("list[str]", row(report)["reasons"])

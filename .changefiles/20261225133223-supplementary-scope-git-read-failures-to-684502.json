@@ -1,0 +1,9 @@
+{
+  "comment": "supplementary: scope Git read failures to their source and merge duplicate selections of one identity by one rule",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

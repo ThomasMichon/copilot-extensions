@@ -1,0 +1,9 @@
+{
+  "comment": "Supplementary planning rejects unsafe adopter paths per source before they reach Git, and malformed rows keep parsed commands so which reports their reason",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
