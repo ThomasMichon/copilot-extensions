@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -381,3 +382,63 @@ def test_active_lease_refuses_reclamation_even_before_launch(tmp_path: Path) -> 
         with pytest.raises(custody.CheckerCleanupPending, match="owns the custody lock"):
             sandbox.reclaim_checker(tmp_path, tmp_path, lease.owner)
         assert (lease.directory / "receipt.json").is_file()
+
+
+def test_interruption_after_start_preserves_exact_container_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        command = argv[3]
+        calls.append(command)
+        assert command in ("image", "create", "start")
+        result = {"image": "linux null", "create": _CONTAINER, "start": ""}[command]
+        return subprocess.CompletedProcess(argv, 0, result, "")
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise SystemExit(130)
+
+    monkeypatch.setattr(sandbox, "docker_command", lambda root: "/trusted/docker")
+    monkeypatch.setattr(sandbox, "run_caller_owned", run)
+    monkeypatch.setattr(sandbox, "_remove_owned", interrupt)
+    with pytest.raises(SystemExit, match="130"):
+        sandbox.check_isolated(_IMAGE, b"pass", {}, source_root=tmp_path, head=_HEAD, base=_BASE, host="forge.test",
+                               checker_path=Path("checks/checker.py"), state_root=tmp_path)
+    receipt_path = tmp_path / "attribution-checker-inflight/receipt.json"
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["phase"] == "starting" and receipt["container_id"] == _CONTAINER
+    assert (receipt_path.parent / "scratch").is_dir()
+    assert calls == ["image", "create", "start"]
+
+
+@pytest.mark.parametrize("phase", ["scratch", "retired"])
+def test_interrupted_settled_retirement_is_recoverable_without_docker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str,
+) -> None:
+    remove_tree = shutil.rmtree
+
+    def interrupt(path: Path | str, *args: Any, **kwargs: Any) -> None:
+        directory = Path(path)
+        if phase == "scratch" and directory.name == "scratch":
+            (directory / "input").unlink()
+            raise KeyboardInterrupt
+        if phase == "retired" and directory.name.startswith("attribution-checker-retired-"):
+            (directory / "receipt.json").unlink()
+            raise KeyboardInterrupt
+        remove_tree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupt)
+        with pytest.raises(KeyboardInterrupt), custody.checker_lease(tmp_path) as lease:
+            (lease.scratch / "input").write_text("test", encoding="utf-8")
+            lease.record(phase="creating")
+            lease.record(phase="settled")
+    if phase == "scratch":
+        receipt = json.loads((lease.directory / "receipt.json").read_bytes())
+        assert receipt["phase"] == "settled" and receipt["owner"] == lease.owner
+        monkeypatch.setattr(sandbox, "docker_command", lambda root: pytest.fail("settled cleanup launched Docker"))
+        sandbox.reclaim_checker(tmp_path, tmp_path, lease.owner)
+    assert not lease.directory.exists()
+    with custody.checker_lease(tmp_path):
+        pass

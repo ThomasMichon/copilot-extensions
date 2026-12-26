@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_procutil.owned_process import OwnedCleanupError
@@ -34,11 +34,12 @@ def require_clear() -> None:
         raise CheckerCleanupPending("A previous checker process has unconfirmed cleanup; no checker launched")
 
 
-@dataclass(frozen=True)
+@dataclass
 class CheckerLease:
     directory: Path
     owner: str
     boot: str
+    container_pending: bool = field(default=False, init=False)
 
     @property
     def scratch(self) -> Path:
@@ -49,6 +50,8 @@ class CheckerLease:
         return f"pr-checker-{self.owner}"
 
     def record(self, *, phase: str, container: str = "") -> None:
+        if phase in ("creating", "starting"):
+            self.container_pending = True
         data = {
             "schema": _SCHEMA, "owner": self.owner, "owner_pid": os.getpid(),
             "phase": phase, "container_name": self.container_name, "container_id": container or None,
@@ -61,6 +64,16 @@ class CheckerLease:
             output.flush()
             os.fsync(output.fileno())
         os.replace(staging, self.directory / "receipt.json")
+        if phase == "settled":
+            self.container_pending = False
+
+    def retire(self) -> None:
+        self.record(phase="settled")
+        if self.scratch.exists():
+            shutil.rmtree(self.scratch)
+        retired = self.directory.with_name(f"attribution-checker-retired-{self.owner}")
+        self.directory.rename(retired)
+        shutil.rmtree(retired)
 
 
 @contextmanager
@@ -104,15 +117,18 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
             # Leave both the exact receipt and the private spool for its cleanup owner.
             raise
         except BaseException:
-            shutil.rmtree(directory)
+            if not lease.container_pending:
+                lease.retire()
             raise
         else:
-            shutil.rmtree(directory)
+            if lease.container_pending:
+                raise CheckerCleanupPending("Checker container settlement was not recorded; ownership retained")
+            lease.retire()
 
 
 @contextmanager
 def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLease, str, str]]:
-    """Same-boot release is allowed only for a new-format lease before native launch."""
+    """Same-boot release is allowed before native launch or after confirmed settlement."""
     require_clear()
     directory = state_root / "attribution-checker-inflight"
     with _owner_lock(state_root):
@@ -129,13 +145,13 @@ def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLea
             not isinstance(data, dict) or data.get("schema") != _SCHEMA
             or not re.fullmatch(r"[a-f0-9]{32}", owner) or data.get("owner") != owner
             or data.get("container_name") != f"pr-checker-{owner}"
-            or data.get("phase") not in ("unstarted", "preparing", "creating", "starting")
+            or data.get("phase") not in ("unstarted", "preparing", "creating", "starting", "settled")
         ):
             raise CheckerCleanupPending("Checker receipt does not match the selected owner")
         boot, current_boot = data.get("boot"), kernel_boot_identity()
         if data.get("host") != socket.gethostname() or not isinstance(boot, str) or not valid_boot_identity(boot) or (
             boot.split(":", 1)[0] != current_boot.split(":", 1)[0]
-            or (boot == current_boot and data["phase"] != "unstarted")
+            or (boot == current_boot and data["phase"] not in ("unstarted", "settled"))
         ):
             raise CheckerCleanupPending("Native checker cleanup is not proven settled on this boot")
         container = data.get("container_id")
@@ -145,7 +161,7 @@ def abandoned_checker(state_root: Path, owner: str) -> Iterator[tuple[CheckerLea
             raise CheckerCleanupPending("Checker receipt has contradictory container evidence")
         lease = CheckerLease(directory, owner, boot)
         yield lease, data["phase"], container or ""
-        shutil.rmtree(directory)
+        lease.retire()
 
 
 def settle_native(error: OwnedCleanupError, scratch: Path, container: str = "") -> None:

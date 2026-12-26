@@ -106,7 +106,7 @@ def _remove_owned(
 
 def reclaim_checker(state_root: Path, source_root: Path, owner: str) -> None:
     with abandoned_checker(state_root, owner) as (lease, phase, container):
-        if phase in ("unstarted", "preparing"):
+        if phase in ("unstarted", "preparing", "settled"):
             return
         docker = docker_command(source_root)
 
@@ -192,6 +192,7 @@ def check_isolated(
                     docker_call, owner=owner, name=name, container=container,
                     creation_unconfirmed=creation_unconfirmed,
                 )
+                lease.record(phase="settled")
             except CheckerCleanupPending:
                 raise
             except (KeyboardInterrupt, OSError, RuntimeError, subprocess.SubprocessError, ValueError):

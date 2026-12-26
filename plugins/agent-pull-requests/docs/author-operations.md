@@ -158,11 +158,15 @@ client's private state root before invoking Git or Docker. It releases that
 receipt only after checker and container cleanup. A retained receipt blocks
 later invocations, including after a CLI restart; do not clear it or remove
 its private scratch while its process or identified container is unsettled.
+Native handles do not transfer across CLI exit. Caller-death containment
+does not prove that Docker has settled the request.
 An immediate `not found` after unconfirmed container creation does not
 release this receipt: the Docker daemon may still finish creating it.
 `attribution reclaim-checker --owner <owner>` can retire a matching unstarted
-receipt on the same boot after acquiring the exclusive owner lock. After a
-reboot of the same host, it can also retire a receipt for work that started.
+or settled receipt on the same boot after acquiring the exclusive owner lock.
+The settled receipt remains until scratch cleanup completes; the command
+then removes the blocking fence atomically. After a reboot of the same
+host, it can also retire a receipt for work that started.
 If Docker was invoked, this command verifies
 the exact container name or ID and owner label on the local Docker endpoint
 before removal. An unreadable receipt or a same-boot native cleanup remains
