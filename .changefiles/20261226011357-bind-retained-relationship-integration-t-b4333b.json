@@ -1,0 +1,9 @@
+{
+  "comment": "Bind retained relationship integration tests to their isolated fixture execution host",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
