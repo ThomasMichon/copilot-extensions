@@ -125,6 +125,15 @@ only by its still-prelaunch caller and original operation ID. Backoff and
 other operations remain untouched. Opaque SDK timeouts are not proof that no
 child launched and retain unresolved admission.
 
+The observer emits `GitHub snapshot batch: stage=...` diagnostics for
+`native-process` failures (including child timeout and delayed cleanup),
+`native-result` failures (nonzero exit, invalid envelope, or a validated but
+inconclusive result), and unconfirmed `settlement`. Inconclusive results may
+include bounded counts of attempts, credential acquisitions, and validated
+primary points. These are local observations, not raw provider output or
+proof that a query did or did not reach GitHub. Use the existing recovery
+procedure; the diagnostic is never authority to clear a fence.
+
 A trusted selected prefix can report `owner-prelaunch-refused` in the same
 version-1 result envelope when its local allowance or admission prevents the
 native query operation from starting. Every member must be unavailable with
