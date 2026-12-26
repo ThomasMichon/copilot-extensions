@@ -170,7 +170,6 @@ def _auth_token_for_account(data: object, account: str) -> str | None:
 
 if TYPE_CHECKING:
     from .copilot_cli_login_state import HostCopilotLoginDiagnosis
-    from .runtime_drivers import RuntimeDriver
 
 
 def host_copilot_cli_token(
