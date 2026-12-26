@@ -1,0 +1,9 @@
+{
+  "comment": "Resume dormant ACP sessions explicitly on exit-69 resume_required and scope cold-resume loops to matching supervisor pools.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

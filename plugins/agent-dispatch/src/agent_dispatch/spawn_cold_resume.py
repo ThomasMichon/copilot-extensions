@@ -372,7 +372,7 @@ def release_resumed_cold_tasks(supervisor: Any, *, now: float | None = None) -> 
         except DispatchError:
             continue
         owner = task.get("owner")
-        if task.get("status") != Status.SUSPENDED or not owner:
+        if not supervisor._matches_pool(task) or task.get("status") != Status.SUSPENDED or not owner:
             continue
         try:
             current = supervisor.client.get_reservation(key)

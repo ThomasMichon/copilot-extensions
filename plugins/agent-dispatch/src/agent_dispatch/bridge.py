@@ -607,6 +607,31 @@ def force_end_session(session_id: str, *, timeout: float | None = 20.0) -> bool:
 
 
 
+def _is_dormant_resume_required(completed: subprocess.CompletedProcess[str]) -> bool:
+    """Whether exit-69 ``send`` failed solely because the exact session is dormant."""
+    diag = f"{completed.stderr or ''}\n{completed.stdout or ''}".casefold()
+    return "resume_required" in diag or "explicitly resume" in diag
+
+
+def _strict_resume_dormant_session(
+    exe: list[str], session_id: str, *, timeout: float
+) -> bool:
+    """Wake an exact dormant ACP session in place without permitting replacement."""
+    from .procutil import run_background_capture
+
+    resumed = run_background_capture(
+        [*exe, "--json", "resume", session_id, "--require-agent-hosting", "--strict"],
+        timeout=timeout,
+    )
+    if resumed is None or resumed.returncode != 0:
+        return False
+    try:
+        payload = json.loads(resumed.stdout or "")
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("session_id") == session_id
+
+
 def resume_worker(
     session_id: str,
     prompt: str,
@@ -650,6 +675,24 @@ def resume_worker(
         raise
     if trace:
         trace.finish(result=completed)
+    if completed.returncode == 69 and _is_dormant_resume_required(completed):
+        resume_timeout = max(policy.communication, min(policy.process, 180.0))
+        if _strict_resume_dormant_session(exe, session_id, timeout=resume_timeout):
+            retry_trace = begin(
+                exe, argv, prompt_input=prompt, input_reference=session_id,
+                timeout=policy.communication, input_source="continuation_prompt",
+                startup_policy=policy,
+            )
+            try:
+                completed = run_startup(
+                    [*exe, *argv], input_text=prompt, policy=policy,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                if retry_trace:
+                    retry_trace.finish(error=exc)
+                raise
+            if retry_trace:
+                retry_trace.finish(result=completed)
     if completed.returncode == 2:
         raise BridgeUnavailable(
             "Bridge continuation CLI refused its arguments; existing session "

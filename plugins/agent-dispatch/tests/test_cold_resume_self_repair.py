@@ -489,3 +489,62 @@ def test_guarded_cold_rollback_works_through_resolving_client_and_fails_closed_o
     assert after2 is not None and after2.state == SpawnState.SPAWNED
     assert after2.startup_complete is False
     assert sup2._resume_retry_after.get(res2.key, 0.0) > 1000.0
+
+
+def test_cold_resume_skips_tasks_not_matching_supervisor_pool(tmp_path: Path) -> None:
+    queue, client, _task, res = _suspended_cold_task(tmp_path)
+    # A sibling lane on the same repo rejecting "review" must not touch this COLD task.
+    other_lane = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no spawn"),
+        repo=TEST_REPO,
+        reject_labels=["review"],
+        local_resume_fn=lambda *_args: pytest.fail("non-matching pool must not resume cold task"),
+        local_body_target_dir_fn=lambda _sid: None,
+    )
+    assert other_lane.release_resumed_cold_tasks(now=1000.0) == 0
+    still_cold = queue.get_reservation(res.key)
+    assert still_cold is not None and still_cold.state == SpawnState.COLD
+
+
+def test_bridge_resume_worker_wakes_dormant_session_on_exit_69(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from agent_dispatch import bridge
+
+    send_calls: list[list[str]] = []
+    resume_calls: list[list[str]] = []
+
+    monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
+
+    def fake_run_startup(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        send_calls.append(list(cmd))
+        if len(send_calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 69, "", "Session sess-1 is dormant; explicitly resume it before sending"
+            )
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    def fake_capture(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+
+    monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
+    assert bridge.resume_worker("sess-1", "continue") is True
+    assert len(send_calls) == 2
+    assert resume_calls == [
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"]
+    ]
+
+    # Non-dormant exit 69 still fails closed without calling resume.
+    resume_calls.clear()
+    monkeypatch.setattr(
+        bridge,
+        "run_startup",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 69, "", "unsupported_protocol"),
+    )
+    with pytest.raises(bridge.BridgeUnavailable):
+        bridge.resume_worker("sess-1", "continue")
+    assert resume_calls == []

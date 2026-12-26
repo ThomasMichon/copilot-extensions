@@ -518,6 +518,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             return False
         if self.labels is not None and not (self.labels & set(task.get("labels") or [])):
             return False
+        if self.reject_labels and (self.reject_labels & set(task.get("labels") or [])):
+            return False
         if self._configured_pool_mode and task.get("status") != Status.QUEUED:
             from .supervisor_pool_allocator import matches_task
             return matches_task(self, task)
