@@ -669,10 +669,21 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         resume_calls.append((list(argv), kwargs.get("timeout")))
         if "status" in argv:
             return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"session_id": "sess-1", "status": session_state[0]}), ""
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "session_id": "sess-1",
+                        "status": session_state[0],
+                        "client_running": session_state[0] == "idle",
+                    }
+                ),
+                "",
             )
         session_state[0] = "idle"
-        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+        return subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+        )
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
     monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
@@ -686,7 +697,9 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         (["agent-bridge", "--json", "status", "sess-1"], 30.0),
     ]
 
-    # First-time queued receipt on a disconnected IDLE session probes status and wakes via strict resume.
+    # First-time queued receipt on Bridge's actual serialized IDLE no-client payload
+    # (liveness=None, session_host=unsupported, copilot_child=unknown, client_running=False)
+    # wakes the recipient via strict resume before returning True.
     resume_calls.clear()
     monkeypatch.setattr(
         bridge,
@@ -706,7 +719,7 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         ),
     )
 
-    def fake_capture_disconnected_idle_first(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+    def fake_capture_no_client_idle(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         resume_calls.append((list(argv), kw.get("timeout")))
         if "status" in argv:
             return subprocess.CompletedProcess(
@@ -716,16 +729,29 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
                     {
                         "session_id": "sess-1",
                         "status": "idle",
-                        "inspection": {"layers": {"copilot_child": {"state": "exited"}}},
+                        "at_rest": True,
+                        "stopping": False,
+                        "resume_queued": False,
+                        "client_running": False,
+                        "liveness": None,
+                        "busy_reasons": [],
+                        "inspection": {
+                            "layers": {
+                                "session_host": {"state": "unsupported", "reason": "provider-has-no-read-only-inspection"},
+                                "copilot_child": {"state": "unknown"},
+                            }
+                        },
                     }
                 ),
                 "",
             )
-        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+        return subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+        )
 
     monkeypatch.setattr(
         "agent_dispatch.procutil.run_background_capture",
-        fake_capture_disconnected_idle_first,
+        fake_capture_no_client_idle,
     )
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
     assert [argv for argv, _t in resume_calls] == [
@@ -733,10 +759,36 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
         ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
     ]
 
-    # Queued duplicate receipt on a stopped session probes status and wakes before returning True.
+    # Older Bridge omitting client_running on an IDLE session with unknown child / unsupported host
+    # fails closed instead of treating an unproven no-client session as awake.
     resume_calls.clear()
-    session_state[0] = "stopped"
-    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.run_background_capture",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "session_id": "sess-1",
+                    "status": "idle",
+                    "liveness": None,
+                    "inspection": {
+                        "layers": {
+                            "session_host": {"state": "unsupported"},
+                            "copilot_child": {"state": "unknown"},
+                        }
+                    },
+                }
+            ),
+            "",
+        ),
+    )
+    with pytest.raises(bridge.BridgeUnavailable):
+        bridge.resume_worker("sess-1", "continue", idempotency_key="k-1")
+
+    # Queued duplicate receipt on a stopped session where Bridge's resume CLI exits 0 with
+    # resume_queued=True and stopping=True (HTTP 202) is treated as ambiguous and fails closed.
+    resume_calls.clear()
     monkeypatch.setattr(
         bridge,
         "run_startup",
@@ -754,6 +806,40 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
             "",
         ),
     )
+
+    def fake_capture_queued_resume(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        resume_calls.append((list(argv), kw.get("timeout")))
+        if "status" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, '{"session_id":"sess-1","status":"stopped","client_running":false}', ""
+            )
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "session_id": "sess-1",
+                    "status": "idle",
+                    "stopping": True,
+                    "resume_queued": True,
+                    "verb": "resumed",
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture_queued_resume)
+    with pytest.raises(bridge.BridgeUnavailable):
+        bridge.resume_worker("sess-1", "continue", idempotency_key="k-1")
+    assert [argv for argv, _t in resume_calls] == [
+        ["agent-bridge", "--json", "status", "sess-1"],
+        ["agent-bridge", "--json", "resume", "sess-1", "--require-agent-hosting", "--strict"],
+    ]
+
+    # Queued duplicate receipt on a stopped session probes status and wakes before returning True.
+    resume_calls.clear()
+    session_state[0] = "stopped"
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
     assert [argv for argv, _t in resume_calls] == [
         ["agent-bridge", "--json", "status", "sess-1"],
@@ -791,7 +877,9 @@ def test_bridge_resume_worker_keyed_wakes_stopped_session_and_fails_closed(
 
     def fake_capture_idle(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         resume_calls.append((list(argv), kw.get("timeout")))
-        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+        return subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+        )
 
     monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture_idle)
     assert bridge.resume_worker("sess-1", "continue", idempotency_key="k-1") is True
@@ -904,7 +992,9 @@ def test_cold_resume_keyed_repair_survives_lost_wake_and_restart(
         lambda argv, **_k: (
             None
             if step[0] == "lost_wake"
-            else subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+            else subprocess.CompletedProcess(
+                argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+            )
         ),
     )
 
@@ -1000,9 +1090,16 @@ def test_cold_resume_keyed_deduplicates_lost_send_failed_resume_overlap_and_roll
     def fake_capture_dup(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
         if "status" in argv:
             st = "stopped" if not woke_on_stopped_dup else "idle"
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"session_id": "sess-1", "status": st}), "")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"session_id": "sess-1", "status": st, "client_running": st == "idle"}),
+                "",
+            )
         woke_on_stopped_dup.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, '{"session_id":"sess-1","status":"idle"}', "")
+        return subprocess.CompletedProcess(
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
+        )
 
     monkeypatch.setattr(bridge, "run_startup", fake_run_startup)
     monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture_dup)
@@ -1110,7 +1207,7 @@ def test_cold_resume_keyed_closes_startup_when_released_during_send(
     monkeypatch.setattr(
         "agent_dispatch.procutil.run_background_capture",
         lambda argv, **_k: subprocess.CompletedProcess(
-            argv, 0, '{"session_id":"sess-1","status":"idle"}', ""
+            argv, 0, '{"session_id":"sess-1","status":"idle","client_running":true}', ""
         ),
     )
     sup = Supervisor(

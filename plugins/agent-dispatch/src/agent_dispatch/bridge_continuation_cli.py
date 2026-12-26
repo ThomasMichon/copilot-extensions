@@ -150,6 +150,24 @@ def _session_is_disconnected_idle(payload: dict[str, object]) -> bool:
     return False
 
 
+def _session_has_proven_live_client(payload: dict[str, object]) -> bool:
+    """Whether status affirmatively proves a running client even on older Bridges without client_running."""
+    if payload.get("client_running") is True:
+        return True
+    pid = payload.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return True
+    inspection = payload.get("inspection")
+    if isinstance(inspection, dict):
+        layers = inspection.get("layers")
+        if isinstance(layers, dict):
+            child = layers.get("copilot_child")
+            if isinstance(child, dict) and isinstance(child.get("state"), str):
+                if child["state"].casefold() == "alive":
+                    return True
+    return False
+
+
 def strict_resume_dormant_session(
     exe: list[str], session_id: str, *, timeout: float
 ) -> Literal["resumed", "ambiguous", "refused"]:
@@ -169,6 +187,12 @@ def strict_resume_dormant_session(
     except ValueError:
         return "ambiguous"
     if isinstance(payload, dict) and payload.get("session_id") == session_id:
+        if payload.get("resume_queued") is True or _session_is_stopping(payload):
+            return "ambiguous"
+        raw_status = payload.get("status")
+        status = raw_status.casefold() if isinstance(raw_status, str) else None
+        if status == "stopped" or payload.get("client_running") is False:
+            return "ambiguous"
         return "resumed"
     return "refused"
 
@@ -180,7 +204,7 @@ def _ensure_continuation_recipient_awake(
     policy: StartupTimeouts,
     unavailable_exc: type[Exception],
 ) -> None:
-    """Ensure a session holding an accepted continuation receipt is running, not stopping or disconnected."""
+    """Ensure a session holding an accepted continuation receipt has a running client and is not stopping."""
     payload = _probe_session_status(
         exe, session_id, timeout=min(policy.communication, policy.process),
     )
@@ -189,13 +213,17 @@ def _ensure_continuation_recipient_awake(
             f"Bridge session {session_id} status unproven for continuation receipt; "
             "replacement is not authorized"
         )
-    if _session_is_stopping(payload):
+    if _session_is_stopping(payload) or payload.get("resume_queued") is True:
         raise unavailable_exc(
-            f"Bridge session {session_id} is stopping; refusing to finalize continuation receipt"
+            f"Bridge session {session_id} is stopping or has a queued resume; "
+            "refusing to finalize continuation receipt"
         )
     raw_status = payload.get("status")
     status = raw_status.casefold() if isinstance(raw_status, str) else None
-    if status == "stopped" or (status == "idle" and _session_is_disconnected_idle(payload)):
+    client_running = payload.get("client_running")
+    if status == "stopped" or (
+        status == "idle" and (client_running is False or _session_is_disconnected_idle(payload))
+    ):
         wake = strict_resume_dormant_session(
             exe, session_id, timeout=min(policy.process, 180.0),
         )
@@ -205,7 +233,19 @@ def _ensure_continuation_recipient_awake(
             f"Bridge continuation receipt on {status} session {session_id} could not be "
             "woken; replacement is not authorized"
         )
-    if status in {"idle", "busy", "running", "starting"}:
+    if status == "idle":
+        if _session_has_proven_live_client(payload):
+            return
+        raise unavailable_exc(
+            f"Bridge session {session_id} idle client-running state unproven; "
+            "replacement is not authorized"
+        )
+    if status in {"busy", "running", "starting"}:
+        if client_running is False or _session_is_disconnected_idle(payload):
+            raise unavailable_exc(
+                f"Bridge session {session_id} ({status}) has no running client; "
+                "replacement is not authorized"
+            )
         return
     raise unavailable_exc(
         f"Bridge session {session_id} status ({status!r}) unproven for continuation "
