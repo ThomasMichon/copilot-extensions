@@ -35,7 +35,7 @@ of this plugin's installation contract.
 ## How it loads
 
 Check the selected plugin payload and trust policy. The CLI discovers
-`rules/awareness.mdc` and `rules/handoff-fallback.mdc` independently of
+`rules/awareness.mdc` independently of
 `extensions/context-handoff/extension.mjs`. No installed runtime, venv, binstub, copy to
 `~/.copilot/extensions/`, `scripts/install.*`, or manifest is involved.
 
@@ -47,8 +47,8 @@ look for a PATH binstub or run an installer.
 
 ## Verify
 
-In a fresh trusted session inspect `/instructions` for the two rules and
-`/skills list` for `context-handoff`. Check source and explicit opt-outs.
+In a fresh trusted session inspect `/instructions` for `context-handoff:awareness` and
+`/skills list` for `context-handoff` (which carries the full rollover and fallback procedures). Check source and explicit opt-outs.
 Missing generated guidance is expected. A leftover file from an older
 payload is not current policy; do not use it or remove session history.
 

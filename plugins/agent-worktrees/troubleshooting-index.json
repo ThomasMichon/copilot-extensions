@@ -29,7 +29,7 @@
     {
       "id": "ownership-boundary-disambiguation",
       "summary": "Deciding whether a local tool index/script actually belongs to this repo, or to an installed plugin/related repo.",
-      "pointer": "`ownership-boundary-fallback` rule / `working-cross-repo` skill's `related resolve`",
+      "pointer": "`worktree-context-guide` rule / `working-cross-repo` skill's `related resolve`",
       "markers": ["ownership-boundary disambiguation", "related resolve <name>"]
     }
   ]
