@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 PROTOCOL = "agent-pull-requests.display-query/v1"
 _REASONS = {
     "local-admission-deferred": "local_admission",
+    "native-admission-pending": "unsettled_native_admission",
+    "native-admission-recovery-cooldown": "native_recovery_cooldown",
     "owner-prelaunch-refused": "local_admission",
     "no-query-launched": "pre_send_unclassified",
     "credential-unavailable": "credential_failure",
@@ -101,7 +103,11 @@ class PassiveRepositoryView:
         if admission is not None:
             provider_resume = math.ceil(max(admission["primary_until"], admission["secondary_until"]))
             if provider_resume > now and (next_time is None or next_time <= provider_resume):
-                limit, next_time = "provider_throttle", provider_resume
+                recovered = limit == "native_recovery_cooldown" and (
+                    next_time == provider_resume or observed_at == int(admission["observed_at"])
+                )
+                limit = "native_recovery_cooldown" if recovered else "provider_throttle"
+                next_time = provider_resume
             elif admission["pending"] is not None and limit in (None, "unclassified"):
                 limit = "unsettled_native_admission"
         complete = outcome == "complete" and self._fresh(observed_at, now) and not pending
