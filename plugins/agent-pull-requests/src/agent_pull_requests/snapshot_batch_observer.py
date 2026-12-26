@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import groupby
-import threading
-import time
 from typing import TYPE_CHECKING
 
 from .filtered_state import Authority, Checkpoint, Document
 from .native_command import NativeCommandNotStarted
 from .read_allowance import LOCAL_READ_DEFERRED
-from .snapshot_batch_native import BatchAdmissionDeferred
 from .repository_contract import RepositoryIdentity
+from .snapshot_batch_native import BatchAdmissionDeferred
 from .snapshot_batch_state import BatchAdmission, scope
 from .watch_contract import PRSnapshot
 from .watch_replay import ObservationTarget, ReplayEventTooLarge
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 Read = tuple[ObservationTarget, PRSnapshot | None]
 Group = tuple[ObservationTarget, ...]
+_LOG = logging.getLogger(__name__)
 
 
 class _AdmissionWithheld(Exception):
@@ -108,6 +110,13 @@ def _read_outcome(
         if stopped.is_set():
             raise ValueError("snapshot batch cycle stopped")
 
+    def finish(operation: str, backoff: Document | None) -> None:
+        try:
+            admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
+        except (OSError, ValueError):
+            _LOG.warning("GitHub snapshot batch: stage=settlement reason=not-confirmed")
+            raise
+
     deferred = False
     try:
         from . import snapshot_batch_native
@@ -129,7 +138,7 @@ def _read_outcome(
     except BatchAdmissionDeferred as exc:
         if operation is None:
             raise ValueError("native query omitted its durable admission") from None
-        admission.finish(key, operation, None, expires_at=expires_at, checkpoint=checkpoint)
+        finish(operation, None)
         lane = owner._allowance.classify_batch(
             (target.account, target.repo, target.number) for target in group
         )
@@ -161,7 +170,7 @@ def _read_outcome(
     if operation is None:
         raise ValueError("native query omitted its durable admission")
     if resolved:
-        admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
+        finish(operation, backoff)
     if not deferred and not stopped.is_set():
         # When a resolved GitHub batch already returned an explicit resource-scoped
         # backoff (e.g. graphql-primary vs shared-secondary), BatchAdmission owns the

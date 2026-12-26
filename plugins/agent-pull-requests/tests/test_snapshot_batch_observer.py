@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import importlib
 import json
-from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -255,6 +256,7 @@ def test_stop_retains_actual_join_and_unresolved_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
+
     from agent_pull_requests.watch_replay_store import ReplayCallerExpired
     store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
     control["numbers"] = [1, 2]
@@ -514,10 +516,11 @@ def test_expired_local_budget_never_leaves_a_pending_query(
 
 @pytest.mark.parametrize("reason", [
     "credential-or-transport-unavailable", "invalid-provider-evidence",
-    "provider-unavailable", "operation-budget-exhausted",
+    "provider-unavailable", "operation-budget-exhausted", "synthetic-private-detail",
 ])
 def test_valid_failure_envelope_cannot_clear_an_unknown_provider_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, reason: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
     control["numbers"] = [1, 2]
@@ -533,6 +536,52 @@ def test_valid_failure_envelope_cannot_clear_an_unknown_provider_outcome(
     assert not BatchAdmission(store).allowed(
         scope(identity), query=False, expires_at=int(time.time()) + 60,
     )
+    expected = "unclassified" if reason == "synthetic-private-detail" else reason
+    assert f"stage=native-result reason={expected} attempts=1" in caplog.text
+    assert "synthetic-private-detail" not in caplog.text
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("timeout", "stage=native-process reason=native-wall-timeout"),
+    ("exit", "stage=native-result reason=child-nonzero"),
+    ("decode", "stage=native-result reason=invalid-envelope"),
+    ("settlement", "stage=settlement reason=not-confirmed"),
+])
+def test_batch_failure_reports_its_boundary_without_disclosing_child_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, failure: str, expected: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = [1, 2]
+    original = cast(
+        Callable[..., subprocess.CompletedProcess[str]], getattr(repository_native, "run_command"),
+    )
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "snapshot-batch" not in argv or failure == "settlement":
+            return original(argv, **kwargs)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 60, stderr="synthetic-private-detail")
+        return subprocess.CompletedProcess(
+            argv, int(failure == "exit"), "synthetic-private-detail", "synthetic-private-detail",
+        )
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("synthetic-private-detail")
+
+    monkeypatch.setattr(repository_native, "run_command", run)
+    if failure == "settlement":
+        monkeypatch.setattr(BatchAdmission, "finish", refuse)
+        with pytest.raises(OSError):
+            owner.cycle(expires_at=int(time.time()) + 60)
+    else:
+        assert owner.cycle(expires_at=int(time.time()) + 60)["unavailable"] == 2
+    identity = binding(tmp_path).repository_identity
+    assert identity is not None
+    assert not BatchAdmission(store).allowed(
+        scope(identity), query=True, expires_at=int(time.time()) + 60,
+    )
+    assert expected in caplog.text and "synthetic-private-detail" not in caplog.text
 
 
 @pytest.mark.parametrize("endpoint", ["https://github.com", "https://api.github.com"])
@@ -561,6 +610,7 @@ def test_native_cutoff_is_rechecked_after_actual_replay_lock_contention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, advance: int,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
+
     from agent_pull_requests import snapshot_batch_state
     from agent_pull_requests.snapshot_batch_observer import _read
     from agent_pull_requests.watch_replay import ObservationTarget
@@ -594,6 +644,7 @@ def test_only_proven_local_prelaunch_refusal_releases_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, refusal: str,
 ) -> None:
     from types import SimpleNamespace
+
     from agent_pull_requests import native_command
     from agent_pull_requests.snapshot_batch_observer import _read
     from agent_pull_requests.watch_replay import ObservationTarget
@@ -1128,7 +1179,8 @@ def test_transient_value_error_recovers_after_opt_in_cooldown_and_backoff(
 
 
 def test_encoded_sizes_and_facts_upper_bound_preserve_exact_limits() -> None:
-    from agent_pull_requests.repository_state import encoded_sizes, facts as validate_facts
+    from agent_pull_requests.repository_state import encoded_sizes
+    from agent_pull_requests.repository_state import facts as validate_facts
 
     state = {
         "repositories": [],
