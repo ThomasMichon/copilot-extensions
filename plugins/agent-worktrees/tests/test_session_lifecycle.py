@@ -7,6 +7,8 @@ predecessor<->successor chain, and their YAML round-trip + backward compat.
 from __future__ import annotations
 
 import argparse
+import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,8 @@ import pytest
 from agent_worktrees import output
 from agent_worktrees import session_tracking_cli
 from agent_worktrees import tracking
+from agent_worktrees import tracking_lifecycle
+from agent_worktrees import tracking_session_registry
 from agent_worktrees.tracking import (
     HeadTransition,
     SessionEntry,
@@ -27,11 +31,14 @@ from agent_worktrees.tracking import (
 )
 
 
-def _rec(tmp_tracking_dir: Path, sessions=None) -> WorktreeRecord:
+def _rec(
+    tmp_tracking_dir: Path, sessions: list[SessionEntry] | None = None, *,
+    worktree_path: str = "/tmp/wt-1",
+) -> WorktreeRecord:
     rec = WorktreeRecord(
         worktree_id="wt-1",
         branch="worktree/wt-1",
-        worktree_path="/tmp/wt-1",
+        worktree_path=worktree_path,
         repo="test-repo",
         machine="test",
         platform="wsl",
@@ -1287,3 +1294,115 @@ class TestDeadHeadReclaim:
         monkeypatch.setattr(sl.os, "scandir", _denied)
         assert sl.session_liveness("s1") == "unknown"
         assert head_is_provably_dead("s1") is False
+
+
+class TestPaneHeadReplacement:
+    @pytest.fixture
+    def session_locks(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> Callable[..., None]:
+        from agent_worktrees import config as cfg
+        from agent_worktrees import session_liveness as sl
+        from agent_worktrees import sessions
+
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(sl, "copilot_pid_state", lambda pid: True)
+
+        def write(session_id: str, *pids: int) -> None:
+            directory = tmp_session_state_dir / session_id
+            directory.mkdir()
+            for pid in pids:
+                (directory / f"inuse.{pid}.lock").touch()
+
+        return write
+
+    @pytest.mark.parametrize("previous", [None, "active", "concluded"])
+    def test_resume_reclaims_a_shared_process(
+        self, tmp_tracking_dir: Path, session_locks: Callable[..., None], previous: str | None,
+    ) -> None:
+        _rec(tmp_tracking_dir, worktree_path=str(tmp_tracking_dir / "wt-1"))
+        path = tmp_tracking_dir / "wt-1.yaml"
+        session_locks("old", 1001)
+        tracking_session_registry.register_session("wt-1", "old", pane_id="%0")
+        if previous is not None:
+            tracking_session_registry.register_session("wt-1", "new")
+            if previous == "concluded":
+                tracking_lifecycle.conclude_session(load_record(path), "new", state="concluded")
+            assert load_record(path).resolved_head_session == "old"
+
+        session_locks("new", 1001)
+        tracking_session_registry.register_session(
+            "wt-1", "new", pane_id="%0", source="hook:resume",
+        )
+
+        record = load_record(path)
+        assert record.resolved_head_session == "new"
+        transition = record.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"
+        resumed = record.session_entry("new")
+        assert resumed is not None and resumed.state == "active"
+
+    @pytest.mark.parametrize(("old_pids", "new_pid", "pane"), [
+        ((1001,), 1002, "%1"),
+        ((1001,), 1002, "%0"),
+        ((1001, 1002), 1001, "%0"),
+    ])
+    def test_a_live_process_not_running_the_incoming_session_keeps_head(
+        self, tmp_tracking_dir: Path, session_locks: Callable[..., None],
+        old_pids: tuple[int, ...], new_pid: int, pane: str,
+    ) -> None:
+        _rec(tmp_tracking_dir, worktree_path=str(tmp_tracking_dir / "wt-1"))
+        session_locks("old", *old_pids)
+        session_locks("new", new_pid)
+        tracking_session_registry.register_session("wt-1", "old", pane_id="%0")
+
+        tracking_session_registry.register_session(
+            "wt-1", "new", pane_id=pane, source="hook:resume",
+        )
+
+        assert load_record(tmp_tracking_dir / "wt-1.yaml").resolved_head_session == "old"
+
+    @pytest.mark.parametrize(("ended", "pane", "unreadable", "expected"), [
+        (False, "%0", True, "old"),
+        (True, "%0", True, "new"),
+        (True, "%1", True, "old"),
+        (True, None, True, "old"),
+        (True, "%0", False, "old"),
+    ])
+    def test_same_pane_reclaim_requires_an_explicit_end_and_no_other_live_process(
+        self, tmp_tracking_dir: Path, session_locks: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch, ended: bool, pane: str | None, unreadable: bool,
+        expected: str,
+    ) -> None:
+        from agent_worktrees import session_liveness as sl
+        from agent_worktrees import sessions
+
+        _rec(tmp_tracking_dir, worktree_path=str(tmp_tracking_dir / "wt-1"))
+        session_locks("old", 1001)
+        session_locks("new", 1002)
+        tracking_session_registry.register_session("wt-1", "old", pane_id="%0")
+        if ended:
+            tracking_session_registry.deregister_session("wt-1", "old")
+        if unreadable:
+            denied = sessions._session_state_dir() / "old"
+            scandir = os.scandir
+
+            def deny_head(path: Path | str | None = None) -> Iterator[os.DirEntry[str]]:
+                if path == denied:
+                    raise PermissionError("Cannot read the head session directory")
+                return scandir(path)
+
+            monkeypatch.setattr(os, "scandir", deny_head)
+            assert sl.session_liveness("old") == "unknown"
+
+        tracking_session_registry.register_session(
+            "wt-1", "new", pane_id=pane, source="hook:new",
+        )
+
+        record = load_record(tmp_tracking_dir / "wt-1.yaml")
+        assert record.resolved_head_session == expected
+        if expected == "new":
+            transition = record.replayed_head_transition
+            assert transition is not None and transition.reason == "reclaim"

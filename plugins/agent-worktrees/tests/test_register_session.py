@@ -15,9 +15,19 @@ from pathlib import Path
 
 import pytest
 
+from agent_worktrees import (
+    activity,
+    git_ops,
+    session_liveness,
+    session_projection,
+    sessions,
+    tracking,
+    tracking_lifecycle,
+    tracking_session_registry,
+    worktree_identity,
+)
 from agent_worktrees import __main__ as m
 from agent_worktrees import config as cfg
-from agent_worktrees import activity, git_ops, session_projection, sessions, tracking, worktree_identity
 from agent_worktrees.tracking import WorktreeRecord, load_record, save_record
 
 
@@ -969,7 +979,9 @@ class TestRegisterSessionProjectResolution:
 
 
 class TestBareResumeSessionBinding:
-    def _set_binding(self, monkeypatch, session_id="target-session"):
+    def _set_binding(
+        self, monkeypatch: pytest.MonkeyPatch, session_id: str = "target-session",
+    ) -> None:
         monkeypatch.setenv(m._SESSION_BIND_PROJECT, "test-project")
         monkeypatch.setenv(m._SESSION_BIND_WORKTREE, "wt-bound")
         monkeypatch.setenv(m._SESSION_BIND_SESSION, session_id)
@@ -1009,6 +1021,84 @@ class TestBareResumeSessionBinding:
         assert rc == 0
         rec = load_record(tmp_tracking_dir / "wt-bound.yaml")
         assert rec.sessions == []
+
+    def test_in_process_resume_uses_stale_binding_from_home(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        self._set_binding(monkeypatch)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        monkeypatch.setattr(sessions, "mux_binding_for_session", lambda _sid: None)
+        for session_id in ("target-session", "resumed-session"):
+            directory = tmp_session_state_dir / session_id
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+        (tmp_session_state_dir / "resumed-session" / "inuse.1002.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "target-session")
+
+        assert m.cmd_register_session(_args(hook_payload={
+            "sessionId": "resumed-session", "source": "resume", "cwd": "/home/user",
+            "_agentWorktrees": {"terminal": {"ancestors": [{"pid": 1001}, {"pid": 1002}]}},
+        })) == 0
+
+        record = load_record(tmp_tracking_dir / "wt-bound.yaml")
+        assert record.resolved_head_session == "resumed-session"
+        transition = record.replayed_head_transition
+        assert transition is not None and transition.reason == "reclaim"
+        resumed = record.session_entry("resumed-session")
+        assert resumed is not None and resumed.pid == 1001
+
+    @pytest.mark.parametrize("mode", ["interactive", "linked-prompt", "pending-prompt"])
+    def test_launch_token_behavior_depends_on_handoff_state(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch, mode: str,
+    ) -> None:
+        _save_record(tmp_tracking_dir, "wt-bound", str(tmp_tracking_dir / "wt-bound"))
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_tracking_dir.parent)
+        path = tmp_tracking_dir / "wt-bound.yaml"
+        tracking_session_registry.register_session("wt-bound", "predecessor")
+        tracking_lifecycle.open_handoff(load_record(path), "predecessor", "launch-token")
+        if mode != "pending-prompt":
+            tracking_session_registry.register_session(
+                "wt-bound", "old", pane_id="%0", handoff_token="launch-token",
+            )
+        monkeypatch.setenv(m._SESSION_HANDOFF_TOKEN, "launch-token")
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        if mode.endswith("-prompt"):
+            monkeypatch.setattr(
+                session_liveness, "_process_argv", lambda pid: ["copilot", "-p", "probe"],
+            )
+            if mode == "linked-prompt":
+                tracking_session_registry.deregister_session("wt-bound", "old")
+        else:
+            for session_id in ("old", "new"):
+                directory = tmp_session_state_dir / session_id
+                directory.mkdir()
+                (directory / "inuse.1001.lock").touch()
+
+        assert m.cmd_register_session(_args(
+            worktree_id="wt-bound", session_id="new", pane="%0", pid=1001,
+        )) == 0
+
+        record = load_record(path)
+        if mode == "pending-prompt":
+            assert record.handoffs[0].state == "pending"
+            assert record.handoffs[0].candidate == "new"
+            assert record.resolved_head_session is None
+            return
+        assert record.handoffs[0].state == "linked"
+        assert record.handoffs[0].successor == "old"
+        if mode == "linked-prompt":
+            assert record.resolved_head_session == "old"
+            assert record.session_entry("new") is None
+        else:
+            assert record.resolved_head_session == "new"
+            transition = record.replayed_head_transition
+            assert transition is not None and transition.reason == "reclaim"
 
     def test_session_end_uses_matching_binding(
         self, tmp_tracking_dir: Path, monkeypatch_config, monkeypatch

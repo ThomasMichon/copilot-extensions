@@ -77,6 +77,47 @@ def head_is_provably_dead(head_session: str | None) -> bool:
         return False
 
 
+def _head_entry_ended(entry: tracking.SessionEntry | None) -> bool:
+    return (
+        entry is not None and entry.ended_at is not None
+        and (
+            not entry.activations
+            or all(activation.ended_at is not None for activation in entry.activations)
+        )
+    )
+
+
+def _head_is_replaced(
+    record: tracking.WorktreeRecord, current_head: str | None, session_id: str, *,
+    pane_id: str | None = None,
+) -> bool:
+    if not current_head or current_head == session_id:
+        return False
+    if head_is_provably_dead(current_head):
+        return True
+    if session_liveness.head_replaced_by_same_process(current_head, session_id):
+        return True
+    if isinstance(pane_id, str) and pane_id:
+        head_entry = record.session_entry(current_head)
+        if (
+            head_entry is not None and head_entry.pane_id == pane_id
+            and _head_entry_ended(head_entry)
+        ):
+            incoming = session_liveness.live_session_pids(session_id)
+            return session_liveness.session_liveness(current_head, exclude_pids=incoming) != "live"
+    return False
+
+
+def handoff_token_is_pending(worktree_id: str, token: str) -> bool:
+    """An inherited token exempts a prompt only while its handoff is pending."""
+    try:
+        directory = tracking._owning_tracking_dir(worktree_id)
+        record = tracking.load_record(directory / f"{worktree_id}.yaml")
+        return lifecycle._handoff_state(record, token) == "pending"
+    except Exception:
+        return False
+
+
 def head_hold_note(session_id: str, head: str | None) -> str:
     """A bind-session stderr note when ``session_id`` didn't become the head
     (never silent about who still holds it); empty when it did."""
@@ -115,11 +156,7 @@ def apply_session_register(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
-    """Registered as the ``session_register`` verb. Mirrors the former
-    ``tracking_session_registry.register_session`` transaction exactly --
-    every branch, in the same order, under the same single
-    ``tracking._RecordLock`` -- so behavior (including which branch runs
-    and what it returns) is unchanged; only the wire shape differs. Returns
+    """Register a session and decide whether it claims head under the record lock. Returns
     ``{"error": "lifecycle", "message": ...}`` for a
     ``tracking.SessionLifecycleError`` rejection (a terminal/managed
     worktree, or an invalid handoff-link state), never raising -- the
@@ -168,6 +205,11 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
             }
         if record.sessions is None:
             record.sessions = []
+        if (
+            candidate_token
+            and lifecycle._handoff_state(record, candidate_token) in {"linked", "cancelled"}
+        ):
+            candidate_token = None
         existing = record.session_entry(session_id)
         hosted = retained_record_writer.hosted_activation()
         if hosted is not None:
@@ -347,18 +389,18 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
             )
-            # A head whose Copilot is gone never blocks the session actually
-            # running here: a resumed session (or an explicit bind, from any
-            # prior state) takes over, so the ledger can't stay stuck on it.
-            dead_claim = (
+            reclaim_claim = (
                 current_head is not None
                 and current_head != session_id
-                and (entry.state in ("active", "yielded", "handed-off") or source == "bind")
-                and head_is_provably_dead(current_head)
+                and (
+                    entry.state in ("active", "yielded", "handed-off")
+                    or source in ("bind", "hook:resume")
+                )
+                and _head_is_replaced(record, current_head, session_id, pane_id=pane_id)
             )
             if (
                 not candidate_token
-                and (vacant_claim or dead_claim)
+                and (vacant_claim or reclaim_claim)
                 and (
                     source == "bind"
                     or lifecycle._pending_handoffs_all_from_yielded(record)
@@ -377,14 +419,13 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                 # NEWER yielded lineage -- `resolved_head_session` deliberately
                 # hides every yielded session, so a genuinely newer head that
                 # has since yielded its own handoff would also read as "no
-                # head" here. That guard doesn't apply to a dead head: its
-                # process is gone, so the running session takes over.
+                # head" here. That guard doesn't apply to a replaced head.
                 if entry.state != "active":
                     entry.state = "active"
                 lifecycle._cancel_pending_handoffs(record)
                 lifecycle._append_head_transition(
                     record, session_id,
-                    reason="reclaim" if dead_claim and not vacant_claim else "rebind",
+                    reason="reclaim" if reclaim_claim and not vacant_claim else "rebind",
                     at=event_at,
                 )
             elif activation_added:
@@ -394,8 +435,8 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, "linked_handoff": None}
 
         current_head = record.resolved_head_session
-        dead_head = current_head is not None and head_is_provably_dead(current_head)
-        had_active_head = current_head is not None and not dead_head
+        replaced_head = _head_is_replaced(record, current_head, session_id, pane_id=pane_id)
+        had_active_head = current_head is not None and not replaced_head
         new_entry = tracking.SessionEntry(
             session_id=session_id,
             started_at=event_at,
@@ -436,7 +477,7 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
                 record,
                 session_id,
                 reason=(
-                    "reclaim" if dead_head
+                    "reclaim" if replaced_head
                     else "rebind" if source == "bind" else "initial"
                 ),
                 at=event_at,
