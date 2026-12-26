@@ -89,6 +89,10 @@ def declaration_to_spec(decl: ProfileDeclaration) -> dict[str, Any]:
         spec["disposable_cli_labels"] = list(decl.body.disposable_cli_labels)
     if decl.body.idle_nudge_exempt_labels:
         spec["idle_nudge_exempt_labels"] = list(decl.body.idle_nudge_exempt_labels)
+    if decl.body.idle_nudge_interval is not None:
+        spec["idle_nudge_interval"] = decl.body.idle_nudge_interval
+    if decl.body.wake_filter:
+        spec["wake_filter"] = list(decl.body.wake_filter)
     if decl.body.steering_disallowed_labels:
         spec["steering_disallowed_labels"] = list(decl.body.steering_disallowed_labels)
     if decl.body.no_pair:
@@ -97,6 +101,10 @@ def declaration_to_spec(decl: ProfileDeclaration) -> dict[str, Any]:
         spec["headless_agent"] = decl.body.agent
     if decl.body.charter:
         spec["charter"] = decl.body.charter
+    if decl.body.model:
+        spec["model"] = decl.body.model
+    if decl.body.reasoning_effort:
+        spec["reasoning_effort"] = decl.body.reasoning_effort
     if decl.verify_timeout:
         spec["verify_timeout"] = decl.verify_timeout
     if decl.evaluator:

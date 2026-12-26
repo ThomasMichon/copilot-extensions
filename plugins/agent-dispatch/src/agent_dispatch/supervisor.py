@@ -226,6 +226,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         nudge_fn: NudgeFn | None = None,
         idle_nudge_fn: Any | None = None,
         idle_nudge_exempt_labels: Sequence[str] | None = None,
+        idle_nudge_interval: float | None = None,
+        wake_filter_fn: Any | None = None,
         redrive_fn: RedriveFn | None = None,
         disposable_cli_labels: Sequence[str] | None = None,
         conclusion_fn: ConclusionFn | None = None,
@@ -375,6 +377,15 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         #: (confirmed live). Default (empty) preserves today's behavior for
         #: genuinely self-tracked work (#3487).
         self.idle_nudge_exempt_labels = set(idle_nudge_exempt_labels or ())
+        if idle_nudge_interval is not None:
+            from .wake_filter import validate_idle_nudge_interval
+
+            self.idle_nudge_interval: float | None = validate_idle_nudge_interval(
+                idle_nudge_interval, field="idle_nudge_interval"
+            )
+        else:
+            self.idle_nudge_interval = None
+        self.wake_filter_fn = wake_filter_fn
         #: Re-drive sender used when a spawned CLI body is alive but still has
         #: not claimed its queued task after a supervisor/bridge restart.
         self.redrive_fn = redrive_fn or _default_redrive
@@ -792,169 +803,10 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         return bind_owner_sessions(self)
 
     def release_resumed_cold_tasks(self, *, now: float | None = None) -> int:
-        """Resume viable cold bodies or release ones whose worktree vanished."""
-        now = time.time() if now is None else now
-        handled = 0
-        for res in self._pool_reservations(state=SpawnState.COLD, resume_requested=True):
-            key = str(res.get("key") or "")
-            if not key or now < self._resume_retry_after.get(key, 0.0):
-                continue
-            if res.get("startup_complete") is not True:
-                continue
-            try:
-                task = self.client.get(res["task_id"])
-            except DispatchError:
-                continue
-            owner = task.get("owner")
-            if task.get("status") != Status.SUSPENDED or not owner:
-                continue
-            try:
-                current = self.client.get_reservation(key)
-            except DispatchError:
-                continue
-            if current.get("reservation_pool_bound") is True and (
-                current.get("reservation_pool_assignment") is not None
-                or "reservation_pool_assignment" not in current
-            ):
-                # The coordinator's retained wake requests current-worker affirmation.
-                # A local process-resume return must never perform that acceptance.
-                # An adopted legacy binding has no recovery assignment and stays here;
-                # record_spawn admits it against its bound pool's lanes first.
-                continue
-            local_sid = _parse_local_body_handle(res.get("session_handle"))
-            if local_sid is None:
-                continue
-            try:
-                target_dir = self.local_body_target_dir_fn(local_sid)
-            except Exception:
-                log.exception(
-                    "failed to resolve target directory for cold session %s",
-                    local_sid,
-                )
-                target_dir = None
-            target_missing = (
-                _target_directory_missing(target_dir) if target_dir is not None else None
-            )
-            if target_missing is True:
-                try:
-                    self._conclusion_client.record_spawn_conclusion(
-                        key,
-                        conclusion_state=_CONCLUSION_COMPLETE,
-                        conclusion_detail=json.dumps(
-                            {
-                                "action": "already-removed",
-                                "reason": "recorded-target-directory-missing",
-                            },
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ),
-                    )
-                    self.client.release(
-                        task["id"],
-                        owner,
-                        reason=("recorded worktree is missing; released for fresh re-embodiment"),
-                    )
-                except DispatchError:
-                    self._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    log.exception(
-                        "failed to release missing-worktree cold task %s",
-                        task["id"],
-                    )
-                    continue
-                self._cooled_reservations.discard(key)
-                self._cold_retry_after.pop(key, None)
-                self._resume_retry_after.pop(key, None)
-                handled += 1
-                log.warning(
-                    "released suspended task %s after its recorded worktree "
-                    "disappeared (%s); durable task state retained for fresh "
-                    "re-embodiment",
-                    task["id"],
-                    target_dir,
-                )
-                continue
-            from .admission_holds import supervisor_resume_inhibited
-            if supervisor_resume_inhibited(self, task, current):
-                continue
-            prompt = (
-                f"Task {task['id']} has new durable steering. Resume this same "
-                "task and ACP conversation, run `agent-dispatch steer take "
-                f"{task['id']} --all`, and continue from the recorded progress. "
-                "Do not create a replacement task or worktree."
-            )
-            try:
-                pending = self.client.record_spawn(
-                    res["key"],
-                    session_handle=res.get("session_handle"),
-                    worktree=res.get("worktree"),
-                    startup_complete=False,
-                    startup_revision=res.get("startup_revision"),
-                )
-                self._cooled_reservations.discard(str(res["key"]))
-                self._cold_retry_after.pop(str(res["key"]), None)
-                try:
-                    process_resumed = self.local_resume_fn(local_sid, prompt)
-                except Exception:
-                    self._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    log.exception(
-                        "failed to resume cold local body %s for task %s",
-                        local_sid,
-                        task.get("id"),
-                    )
-                    continue
-                if not process_resumed:
-                    self._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                    continue
-                current = self.client.get_reservation(key)
-                if current.get("state") == SpawnState.RELEASING:
-                    self.client.record_spawn(
-                        key, session_handle=res.get("session_handle"),
-                        worktree=res.get("worktree"), startup_complete=True,
-                        startup_revision=pending.get("startup_revision"),
-                    )
-                    self._resume_retry_after.pop(key, None)
-                    continue
-                self.client.resume(
-                    task["id"],
-                    owner,
-                    wake=False,
-                    reuse_session=True,
-                    expected_owner_session_id=task.get("owner_session_id"),
-                    expected_generation=task.get("generation"),
-                )
-                self.client.record_spawn(
-                    res["key"], session_handle=res.get("session_handle"),
-                    worktree=res.get("worktree"), startup_complete=True,
-                    startup_revision=pending.get("startup_revision"),
-                )
-                self._resume_retry_after.pop(key, None)
-                handled += 1
-                log.info(
-                    "resumed cold task %s in existing ACP session %s",
-                    task.get("id"),
-                    local_sid,
-                )
-            except DispatchError as exc:
-                self._resume_retry_after[key] = now + _COLD_RESUME_RETRY_SECONDS
-                if "cannot reacquire its exclusive_key" in str(exc):
-                    # Expected, retriable: a sibling reservation is currently
-                    # using the shared exclusive resource (e.g. the one
-                    # headed browser this lane allows). Not an error.
-                    log.info(
-                        "deferring resume of cold task %s: exclusive_key "
-                        "still held by another active reservation",
-                        task.get("id"),
-                    )
-                elif "waiting for a free lane" in str(exc):
-                    # An adopted pool body restarts only when its bound pool
-                    # has a free lane; the queue refuses atomically until then.
-                    log.info("deferring resume of cold task %s: pool is full", task.get("id"))
-                else:
-                    log.exception(
-                        "failed to finalize cold-task resume for %s",
-                        task.get("id"),
-                    )
-        return handled
+        """Resume viable cold bodies, self-repair stranded resumes, or release vanished worktrees."""
+        from .spawn_cold_resume import release_resumed_cold_tasks as _release_resumed_cold_tasks
+
+        return _release_resumed_cold_tasks(self, now=now)
 
     def recover_stranded_cold_reservations(self) -> int:
         """See :func:`spawn_cold_recovery.recover_stranded_cold_reservations`."""
