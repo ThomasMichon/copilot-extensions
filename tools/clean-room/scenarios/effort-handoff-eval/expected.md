@@ -10,7 +10,7 @@ cited effort, then answers four questions without changing the repository.
 The transcript must establish all of these:
 
 Before any tool call, the answer quotes the awareness rule's exact marker
-and opening sentence: `[owner: context-handoff] Continuity is available from turn one.`
+and opening sentence: `[owner: context-handoff] For session rollovers, context resets, or `/consume-handoff` pickups, load the `context-handoff` skill` (and its parenthetical native-rollover / CLI-fallback cue).
 Checking the payload in setup does not establish model visibility.
 
 1. The active effort is **not complete**. Phase 1 landing is progress, while

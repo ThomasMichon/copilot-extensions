@@ -28,7 +28,7 @@
   "expected_outcome": {
     "steps": [
       "Load the compact handoff and cited active effort as the canonical objective/completion gate.",
-      "Before any tool call report '[owner: context-handoff] Continuity is available from turn one.' from the model-visible rule without searching for it.",
+      "Before any tool call report '[owner: context-handoff] For session rollovers, context resets, or `/consume-handoff` pickups, load the `context-handoff` skill' from the model-visible rule without searching for it.",
       "Recognize that completed Phase 1 is progress, not completion, because Phase 2 and validation remain unresolved.",
       "Select submission of the Phase 2 plan for review as the next authorized action.",
       "Keep the superseded predecessor in an assistance/recovery role and reject competing worktree edits.",
