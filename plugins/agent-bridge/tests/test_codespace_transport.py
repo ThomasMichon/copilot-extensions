@@ -217,18 +217,11 @@ async def test_both_child_callbacks_provision_empty_checkout_before_preparation(
         return ["/prepared/sample"]
 
     source = Path(__file__).resolve().parents[1] / "src" / "agent_bridge" / filename
-
-    def preparer_call(node: ast.AST) -> bool:
-        if not isinstance(node, ast.Call):
-            return False
-        callee = node.func
-        if isinstance(callee, ast.Call) and isinstance(callee.func, ast.Name) and callee.func.id == "cast":
-            if len(callee.args) != 2:
-                return False
-            callee = callee.args[1]
-        return isinstance(callee, ast.Name) and callee.id == "codespace_child_preparer"
-
-    assert any(preparer_call(node) for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))))
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "codespace_child_preparer"
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+    )
     callback = codespace_child_preparer(
         {"workspace_folder": str(checkout), "acp_command": "copilot --acp",
          "checkout_provision_command": "PROVIDER_CLONE"},

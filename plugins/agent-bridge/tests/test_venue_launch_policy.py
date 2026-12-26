@@ -166,7 +166,7 @@ async def test_the_spawner_asks_before_launching_and_never_launches_when_refused
 
 @pytest.fixture
 def stopped_codespace_session(session_manager: SessionManager) -> Session:
-    from unittest.mock import MagicMock
+    from agent_bridge.events import EventLog
 
     target = SpawnTarget(
         type="command", spawn_command=["agent-codespaces", "ssh", "cs-one", "--stdio"],
@@ -177,11 +177,11 @@ def stopped_codespace_session(session_manager: SessionManager) -> Session:
     session = Session("s1", "one", target, "codespace:cs-one")
     session.acp_session_id = "acp-1"
     session.status = SessionStatus.STOPPED
-    session.event_log = MagicMock()
     session_manager.db.create_session(
         "s1", "one", "codespace:cs-one", "/workspaces/repo", "command", "stopped", 1.0,
         acp_session_id="acp-1", target_json=target.to_json(),
     )
+    session.event_log = EventLog(db=session_manager.db, session_id="s1")
     session_manager._sessions["s1"] = session
     return session
 
@@ -205,11 +205,13 @@ async def test_a_refused_resume_is_terminal_never_retried_or_recreated(
 
     host_resume.assert_awaited_once()  # asked once, not once per ladder round
     assert session.status is SessionStatus.STOPPED
-    events = [c.args[0] for c in session.event_log.append.call_args_list]
-    assert "launch_refused" in events and "acp_resume_retry" not in events
+    assert session.event_log is not None
+    events = session.event_log.get_events()
+    assert "launch_refused" in [event.event for event in events]
+    assert "acp_resume_retry" not in [event.event for event in events]
     # The durable stop that `wait --attention stopped` settles on.
     assert ("session_state_changed", {"status": "stopped", "reason": "launch_refused"}) in [
-        c.args for c in session.event_log.append.call_args_list]
+        (event.event, event.data) for event in events]
 
 
 @pytest.mark.asyncio
@@ -261,7 +263,8 @@ async def test_a_refusal_at_the_final_recreate_still_records_the_typed_event(
     monkeypatch.setattr(session_manager, "_resume_via_new_remote_host", host)
     with pytest.raises(vlp.LaunchRefusedError):
         await session_manager.resume_session("s1", allow_recreate=True)
-    events = [c.args[0] for c in session.event_log.append.call_args_list]
+    assert session.event_log is not None
+    events = [event.event for event in session.event_log.get_events()]
     assert "acp_resume_retry" in events and "launch_refused" in events
     assert session.status is SessionStatus.STOPPED
 
