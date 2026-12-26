@@ -9,6 +9,7 @@ import platform
 import sys
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,6 +24,60 @@ def probe() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _wait_for_delivery(stats: Callable[[], dict[str, int]], cost: Path | None) -> None:
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        sample = stats()
+        if sample["pipe_writes"] >= sample["enqueued"] or (
+            sample["start_failed"] + sample["write_failed"] + sample["receiver_exited"]
+        ):
+            break
+        time.sleep(.01)
+    if cost is not None:
+        # Completing the pipe writes does not acknowledge the receiver's fsyncs.
+        sample = stats()
+        assert sample["pipe_writes"] >= sample["enqueued"], ("pipe drain", sample)
+        ack_deadline = time.monotonic() + 3
+        while not cost.exists() and time.monotonic() < ack_deadline:
+            time.sleep(.005)
+        assert cost.exists(), ("receiver-cost acknowledgement", stats())
+
+
+@pytest.mark.parametrize("outcome", ["late-ack", "missing-ack", "no-drain"])
+def test_receiver_ack_after_late_drain_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    cost = tmp_path / "receiver-cost.json"
+    clock = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += seconds
+        if outcome == "late-ack" and clock >= 3.1 and not cost.exists():
+            cost.write_text('{"records": 1}', encoding="utf-8")
+
+    def stats() -> dict[str, int]:
+        return {
+            "pipe_writes": int(outcome != "no-drain" and clock >= 2.9), "enqueued": 1,
+            "start_failed": 0, "write_failed": 0, "receiver_exited": 0,
+        }
+
+    monkeypatch.setattr(sys.modules[__name__], "time", SimpleNamespace(
+        monotonic=lambda: clock, sleep=sleep,
+    ))
+    if outcome == "late-ack":
+        _wait_for_delivery(stats, cost)
+        assert 3.1 <= clock < 3.2
+    elif outcome == "no-drain":
+        with pytest.raises(AssertionError, match="pipe drain"):
+            _wait_for_delivery(stats, cost)
+        assert 3 <= clock < 3.1
+    else:
+        with pytest.raises(AssertionError, match="receiver-cost"):
+            _wait_for_delivery(stats, cost)
+        assert 5.9 <= clock < 6
 
 
 @pytest.mark.parametrize("source", ["agent-bridge", "agent-dispatch"])
@@ -82,18 +137,7 @@ def test_native_offer_wall_cpu_tail_and_loss(
             target.write_text(json.dumps({"records": owner.stats()["enqueued"]}), encoding="utf-8")
             target.replace(root / "expected-records.json")
         if owner is not None and owner.writer is not None:
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                stats = owner.stats()
-                if stats["pipe_writes"] >= stats["enqueued"] or (
-                    stats["start_failed"] + stats["write_failed"] + stats["receiver_exited"]
-                ):
-                    break
-                time.sleep(.01)
-            if mode == "reading":
-                while not (root / "receiver-cost.json").exists() and time.monotonic() < deadline:
-                    time.sleep(.005)
-                assert (root / "receiver-cost.json").exists(), owner.stats()
+            _wait_for_delivery(owner.stats, root / "receiver-cost.json" if mode == "reading" else None)
     finally:
         close_start = time.perf_counter_ns()
         if owner is not None:

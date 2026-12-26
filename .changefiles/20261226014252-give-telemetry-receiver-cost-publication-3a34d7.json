@@ -1,0 +1,9 @@
+{
+  "comment": "Give telemetry receiver-cost publication its own bounded wait after confirmed pipe drain in the native performance test.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
