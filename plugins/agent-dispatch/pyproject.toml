@@ -33,7 +33,7 @@ dependencies = [
     "agent-process-telemetry",
     # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
     # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
-    "fastapi>=0.166.0",
+    "fastapi>=0.168.1",
     "opentelemetry-api>=1.44.0,<1.47.0",
     "uvicorn>=0.56.0",
     "httpx>=0.29.0",
