@@ -158,3 +158,145 @@ def test_legacy_pending_bridge_receiving_allocation_recovers_original_child_afte
     recovered = receive("inspect", payload, config)
     assert recovered["status"] == "allocated"
     assert recovered["identity"] == receiving.record_identity(child).to_dict()
+
+
+def test_ordinary_carve_failure_raises_instead_of_returning_unpaired_success() -> None:
+    record = cast("WorktreeRecord", SimpleNamespace(
+        kind="session", worktree_id="ordinary-wt", platform="windows", machine_identity=None,
+        worktree_path="/synthetic/ordinary", receiving_allocation_present=False,
+    ))
+    with pytest.raises(
+        RuntimeError,
+        match=r"paired-knowledge carve failed: git worktree add failed.*knowledge repair-pair --worktree-id ordinary-wt",
+    ):
+        complete_created_pair(
+            _NO_CONFIG, record, timestamp="20261226-123456", suffix="abcd", no_pair=False,
+            carve=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("git worktree add failed")),
+            stamp=lambda *a, **k: pytest.fail("stamp must not run after a failed carve"),
+        )
+
+
+def test_create_json_fails_explicitly_on_carve_error_preserves_and_recovers_original_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import json
+    from collections.abc import Callable
+    import test_creation_tail_repair as fixture_source
+    from agent_worktrees import (
+        activity, config as cfg, context_cli, creation_tail_repair as repair, git_ops,
+        launch_seed_state, local_cache_refresh, output, permissions, procs,
+        promoted_footprint_overlay, sessions, state_root, tracking, worktree_creation,
+        worktree_ops_cli,
+    )
+
+    # Build a real Git harness + knowledge fixture without any pre-existing seed.
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    git_ops.git("init", "--template=", "-b", "main", cwd=seed_dir)
+    git_ops.git(
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture",
+        cwd=seed_dir,
+    )
+    build_fixture = cast(Callable[..., SimpleNamespace], fixture_source._creation_fixture)
+    fixture = build_fixture(tmp_path, monkeypatch, anchor_seed=seed_dir)
+    for anchor in fixture.anchors.values():
+        exclude = anchor / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as stream:
+            stream.write("\n.github/copilot/settings.local.json\n")
+    # Remove the fixture's pre-created record so we test fresh `cmd_create --json` end-to-end.
+    fixture.record.yaml_path.unlink()
+    seed_file = launch_seed_state.state_path(fixture.record.yaml_path)
+    if seed_file.exists():
+        seed_file.unlink()
+    monkeypatch.setattr(sessions, "verify_worktree_active", lambda record, **kw: sessions.LiveVerdict())
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda records: sessions.SessionContext())
+    monkeypatch.setattr(procs, "processes_with_cwd_under", lambda *a, **kw: [])
+    monkeypatch.setattr(permissions, "clone_permissions", lambda *a, **kw: False)
+    monkeypatch.setattr(permissions, "ensure_trusted_folder", lambda *a, **kw: True)
+    monkeypatch.setattr(permissions, "ensure_extension_permission_approvals", lambda *a, **kw: True)
+    monkeypatch.setattr(promoted_footprint_overlay, "sync_checkout_overlay", lambda *a, **kw: {})
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *a, **kw: None)
+    monkeypatch.setattr(activity, "log_event", lambda *a, **kw: None)
+    monkeypatch.setattr(repair, "_prepare_permissions", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        cfg, "tracking_dir",
+        lambda name=None: cfg.project_dir(name or "harness") / "worktrees",
+    )
+
+    monkeypatch.delenv("AGENT_WORKTREES_NO_PAIR", raising=False)
+    real_carve = worktree_creation._carve_paired_knowledge
+
+    def failing_carve(*args: object, **kwargs: object) -> dict[str, object] | None:
+        raise git_ops.GitError(
+            ["git", "worktree", "add"], 128,
+            "fatal: Could not reset index file to revision 'HEAD'",
+        )
+
+    monkeypatch.setattr(worktree_creation._core(), "_carve_paired_knowledge", failing_carve)
+
+    def _create_args() -> argparse.Namespace:
+        return argparse.Namespace(
+            json=True, system=False, no_owner=True, owner_ref=None, no_pair=False,
+            seed=None, creation_key=None, machine=None, repo=None, creation_request_id=None,
+            interface=None, origin=None, caller_worktree=None, bound_agent=None,
+            sparse_paths=None, sparse_mode=None, kind=None, bridge=False,
+        )
+
+    with output.capture_json_output() as stream:
+        rc = worktree_ops_cli.cmd_create(_create_args())
+    failure_payload = json.loads(stream.getvalue())
+
+    assert rc == 3
+    assert failure_payload["created"] is True
+    assert failure_payload["recovery"]["repeat_new"] is False
+    assert "Could not reset index file" in failure_payload["error"]
+    assert "knowledge repair-pair" in failure_payload["error"]
+
+    wid = failure_payload["worktree"]["id"]
+    retained = tracking.load_record(cfg.tracking_dir("harness") / f"{wid}.yaml")
+    assert retained.worktree_id == wid
+    assert retained.creation_nonce
+    before_pair = state_root.resolve_pair(fixture.configs["harness"], cwd=retained.worktree_path)
+    assert before_pair.paired is False
+
+    # Restore real carve and recover the EXACT original allocation via `knowledge repair-pair`.
+    monkeypatch.setattr(worktree_creation._core(), "_carve_paired_knowledge", real_carve)
+    with output.capture_json_output() as inspect_stream:
+        inspect_rc = context_cli.cmd_knowledge_dispatch([
+            "repair-pair", "--worktree-id", wid, "--json",
+        ])
+    inspect_report = json.loads(inspect_stream.getvalue())
+    assert inspect_rc == 0
+    assert inspect_report["action"] == "allocate"
+    assert inspect_report["creation_nonce"] == retained.creation_nonce
+
+    with output.capture_json_output() as apply_stream:
+        apply_rc = context_cli.cmd_knowledge_dispatch([
+            "repair-pair", "--worktree-id", wid, "--apply",
+            "--creation-nonce", retained.creation_nonce, "--json",
+        ])
+    apply_report = json.loads(apply_stream.getvalue())
+    assert apply_rc == 0, json.dumps(apply_report)
+    assert apply_report["applied"] is True
+
+    recovered_record = tracking.load_record(retained.yaml_path)
+    assert recovered_record.creation_nonce == retained.creation_nonce
+    assert recovered_record.worktree_path == retained.worktree_path
+    after_pair = state_root.resolve_pair(fixture.configs["harness"], cwd=recovered_record.worktree_path)
+    assert after_pair.paired is True
+    assert after_pair.sibling is not None and after_pair.sibling.worktree_id == f"{wid}-k"
+
+    # Confirm a normal paired creation without failure still reports exit 0 and paired=True.
+    with output.capture_json_output() as ok_stream:
+        ok_rc = worktree_ops_cli.cmd_create(_create_args())
+    ok_payload = json.loads(ok_stream.getvalue())
+    assert ok_rc == 0
+    ok_wid = ok_payload["worktree"]["id"]
+    ok_record = tracking.load_record(cfg.tracking_dir("harness") / f"{ok_wid}.yaml")
+    ok_pair = state_root.resolve_pair(fixture.configs["harness"], cwd=ok_record.worktree_path)
+    assert ok_pair.paired is True
+    assert ok_pair.sibling is not None and ok_pair.sibling.worktree_id == f"{ok_wid}-k"
