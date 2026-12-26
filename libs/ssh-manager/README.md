@@ -264,7 +264,9 @@ is absent, rejects the selected profile, or returns no effective configuration.
 It remains a `RuntimeError` subclass for existing callers; consumers can
 translate these operational refusals without hiding unrelated programming
 errors. OS errors and an explicitly bounded resolver's
-`subprocess.TimeoutExpired` retain their existing types.
+`subprocess.TimeoutExpired` retain their existing types. The synchronous probe
+owns its local process group (Windows Job on Windows), including helpers started
+by `Match exec`. Omitting the timeout still imposes no execution deadline.
 
 ## Optional finite reverse-forward selection
 
