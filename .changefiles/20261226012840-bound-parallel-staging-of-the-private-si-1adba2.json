@@ -1,0 +1,9 @@
+{
+  "comment": "Bound parallel staging of the private signed interpreter in the Windows construction tests and report staging separately from construction.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "dev"
+    }
+  ]
+}
