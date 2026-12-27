@@ -21,6 +21,7 @@ from . import footprint_migration_state as states
 # Preparation accepts at most two hours; activation and setup share the rest.
 STAGE_DEADLINE_S = 7000.0
 SERVICE_TIMEOUT_S = 300.0
+SERVICE_OUTPUT_BYTES = 1 << 20
 _TIMED_OUT, _UNLAUNCHABLE = 124, 127
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
@@ -254,24 +255,33 @@ def refresh_promoted_overlays(
 
 def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
     """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
-    import agent_procutil
+    from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
 
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as stream:
+        def append_output(*parts: str | bytes | None) -> None:
+            for part in parts:
+                if part:
+                    stream.write(part if isinstance(part, bytes) else part.encode("utf-8", errors="replace"))
+
         stream.write(f"$ {' '.join(argv)}\n".encode())
         stream.flush()
         try:
-            completed = subprocess.run(
-                list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=stream,
-                stderr=subprocess.STDOUT, timeout=timeout, check=False,
-                **agent_procutil.no_window_kwargs(),
+            completed = run_installation_owned(
+                list(argv), env=dict(env), timeout=timeout,
+                max_stdout_bytes=SERVICE_OUTPUT_BYTES, max_stderr_bytes=SERVICE_OUTPUT_BYTES,
             )
-        except subprocess.TimeoutExpired:
-            stream.write(f"-> timeout ({timeout}s), exit {_TIMED_OUT}\n".encode())
+        except subprocess.TimeoutExpired as error:
+            append_output(error.stdout, error.stderr)
+            stream.write(f"-> timeout ({timeout}s); owned command settled, exit {_TIMED_OUT}\n".encode())
             return _TIMED_OUT
+        except OwnedCleanupError:
+            stream.write(b"-> owned command settlement unconfirmed; inspect migration state\n")
+            raise
         except OSError as error:
             stream.write(f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}\n".encode())
             return _UNLAUNCHABLE
+        append_output(completed.stdout, completed.stderr)
         stream.write(f"-> exit {completed.returncode}\n".encode())
     return completed.returncode
 

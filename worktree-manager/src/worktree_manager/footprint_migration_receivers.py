@@ -300,16 +300,19 @@ class ReceiverSteps:
 
     def _surviving_service(self, context: Context, app: str, *, outgoing: bool) -> list[int]:
         """Return PIDs of ``app`` still running on ``outgoing``/incoming after its stop."""
-        incoming = not outgoing
         deadline = time.monotonic() + context.drain_timeout
         while True:
-            found = processes.census(
-                context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
-            )
-            still = [process.pid for process in services.services(found.holders).get(app, ())]
+            still = self._observe_service_pids(context, app, incoming=not outgoing)
             if not still or time.monotonic() >= deadline:
                 return still
             time.sleep(context.drain_interval)
+
+    @staticmethod
+    def _observe_service_pids(context: Context, app: str, *, incoming: bool) -> list[int]:
+        found = processes.census(
+            context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
+        )
+        return [process.pid for process in services.services(found.holders).get(app, ())]
 
     def _options(
         self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
@@ -366,6 +369,22 @@ class ReceiverSteps:
                 code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
+                continue
+            if code == _TIMED_OUT:
+                try:
+                    pids = self._observe_service_pids(
+                        context, app, incoming=side != self._side(context, outgoing=True),
+                    )
+                    observation = ", ".join(str(pid) for pid in pids) if pids else "none observed"
+                except (OSError, RuntimeError, ValueError):
+                    observation = "unknown"
+                detail = f"{app} start exited {code}; selected-side service PIDs: {observation}"
+                failures.append(detail)
+                try:
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write(detail + "\n")
+                except OSError:
+                    failures.append(f"{app} start timeout observation could not be written to services.log")
                 continue
             if code != 0:
                 if app == "agent-vault":

@@ -1968,3 +1968,56 @@ def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> Non
     text = log.read_text(encoding="utf-8")
     assert "stopping" in text
     assert text.count("$ ") == 3
+
+
+def test_lifecycle_timeout_retires_the_owned_helper(tmp_path: Path) -> None:
+    from importlib import import_module
+
+    psutil = import_module("psutil")
+    log = tmp_path / "services.log"
+    ready = tmp_path / "child"
+    child = (
+        "import os, sys, time; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(8)"
+    )
+    parent = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]).wait()"
+    )
+    assert receivers.run_logged(
+        [sys.executable, "-c", parent, child, str(ready)], dict(os.environ), 2, log,
+    ) == 124
+    pid = int(ready.read_text(encoding="utf-8"))
+    try:
+        assert psutil.Process(pid).status() == psutil.STATUS_ZOMBIE, "owned helper still running"
+    except psutil.NoSuchProcess:
+        pass
+    assert "owned command settled" in log.read_text(encoding="utf-8")
+
+
+def test_timed_out_start_reports_a_detached_service_without_replaying(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    calls: list[list[str]] = []
+
+    def timeout(argv: Sequence[str], _env: Mapping[str, str], _timeout: float, log: Path) -> int:
+        calls.append(list(argv))
+        write(log, "synthetic timeout\n")
+        return 124
+
+    def observe(_context: migration.Context, app: str, *, incoming: bool) -> list[int]:
+        assert app == "agent-dispatch" and not incoming
+        return [4242]
+
+    steps = receivers.ReceiverSteps(runner=timeout)
+    monkeypatch.setattr(steps, "_observe_service_pids", observe)
+    context = migration.Context(
+        migration_id="timed-out-start", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    started, failures, advice = steps._attempt_start(context, ("agent-dispatch",), side="legacy")
+    assert not started and not advice
+    assert len(calls) == 1 and calls[0][-1] == "_ensure-coordinator"
+    assert failures == ["agent-dispatch start exited 124; selected-side service PIDs: 4242"]
+    assert steps.started == ["agent-dispatch"]
