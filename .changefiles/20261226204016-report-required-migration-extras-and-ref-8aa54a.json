@@ -1,0 +1,9 @@
+{
+  "comment": "Report required migration extras and refuse an unqualified legacy Chat installation",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
