@@ -1,0 +1,199 @@
+"""Isolated migration and systemd observations for a transferred named supervisor."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from _footprint_migration_fixtures import isolate_home, run, write
+from test_footprint_migration_receivers import DISPATCH, FakeFootprints, World, dispatch_profile
+
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_registration_backends as backends
+from worktree_manager import footprint_migration_registrations as registrations
+from worktree_manager import footprint_named_supervisor_autostart as named
+from worktree_manager.footprint_posix_autostart import _selected_unit
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd registration")
+
+
+class Systemd:
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.units = home / ".config" / "systemd" / "user"
+        self.wants = self.units / "default.target.wants"
+        self.calls: list[list[str]] = []
+        self.dropins: dict[str, str] = {}
+        self.failure: str | None = None
+
+    def __call__(self, argv: list[str]) -> tuple[int, str]:
+        self.calls.append(list(argv))
+        if argv[0] == "is-active":
+            return 3, "inactive\n" * (len(argv) - 1)
+        if argv[0] == "daemon-reload":
+            return 0, ""
+        assert argv[0] == "show", argv
+        name = argv[-1]
+        fragment = self.units / name
+        state = "enabled" if (self.wants / name).is_symlink() else "disabled"
+        loaded = "loaded" if fragment.is_file() else "not-found"
+        if fragment.is_symlink():
+            loaded = state = "masked"
+        elif loaded == "not-found":
+            state = ""
+        if name == self.failure and loaded == "loaded":
+            state = "disabled"
+        return 0, (
+            f"Id={name}\nLoadState={loaded}\nUnitFileState={state}\n"
+            f"FragmentPath={fragment if loaded == 'loaded' else ''}\n"
+            f"NeedDaemonReload=no\nDropInPaths={self.dropins.get(name, '')}\n"
+        )
+
+    def legacy(self, profile: str, *, enabled: bool = True) -> Path:
+        root = self.home / ".agent-dispatch"
+        config = write(
+            root / "supervisors" / f"{profile}.env", "AGENT_DISPATCH_SUPERVISE_LABELS=work\n",
+        )
+        name = f"agent-dispatch-supervisor-{profile}.service"
+        fragment = write(self.units / name, (
+            "[Unit]\n"
+            "Description=agent-dispatch -- embody spawn supervisor "
+            "(labeled queued tasks -> host embody autopilots)\n"
+            "After=network.target agent-dispatch.service\n"
+            "StartLimitIntervalSec=120\nStartLimitBurst=5\n"
+            "[Service]\nType=simple\n"
+            f"Environment=PATH={self.home}/.local/bin:{self.home}/.bun/bin:"
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            f"Environment=AGENT_DISPATCH_INSTALL_DIR={root}\n"
+            f"Environment=AGENT_DISPATCH_SUPERVISOR_ENV_FILE={config}\n"
+            f"EnvironmentFile=-{config}\nEnvironment=PYTHONUTF8=1\n"
+            f"ExecStart={root}/supervise-service.sh --systemd-unit {name}\n"
+            f"Restart=on-failure\nRestartSec=10\nWorkingDirectory={root}\n"
+            "[Install]\nWantedBy=default.target\n"
+        ))
+        if enabled:
+            self.wants.mkdir(exist_ok=True)
+            (self.wants / name).symlink_to(f"../{name}")
+        return fragment
+
+    def selected(self, profile: str) -> Path:
+        root = self.home / ".copilot-extensions" / "apps" / "agent-dispatch"
+        base = _selected_unit("agent-dispatch-supervisor", root).removesuffix(".service")
+        return self.units / f"{base}-{profile}.service"
+
+
+@pytest.fixture
+def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = isolate_home(tmp_path, monkeypatch)
+    dispatch_profile(home)
+    systemd = Systemd(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(home, DISPATCH)
+    backend = backends.SystemdBackend(systemd.units, systemctl=systemd)
+    rendered = []
+
+    def fake_child(argv, *, cwd, env, **kwargs):
+        assert argv[:3] == [
+            str(home / ".local" / "bin" / "agent-dispatch"),
+            "__source-systemd-supervisor", "render",
+        ]
+        assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(cwd)
+        rendered.append(argv[-1])
+        if argv[-1] == "older-payload":
+            return subprocess.CompletedProcess(argv, 2, b"", b"unsupported command")
+        return subprocess.CompletedProcess(argv, 0, (
+            f"{named._MARKER}[Service]\nWorkingDirectory={cwd}\n"
+            f"ExecStart={argv[0]} {argv[1]} run {argv[-1]}\n[Install]\nWantedBy=default.target\n"
+        ).encode(), b"")
+
+    monkeypatch.setattr(named, "run_caller_owned", fake_child)
+
+    def execute(verb):
+        steps = world.steps(footprints)
+        steps.registrations = backend
+        return run(verb, home, steps, enumerator=world.enumerate)
+
+    return home, systemd, rendered, execute
+
+
+def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(setup) -> None:
+    home, sd, rendered, execute = setup
+    legacy = sd.legacy("alpha")
+    sd.legacy("opt-out", enabled=False)
+    selected = sd.selected("alpha")
+    link = sd.wants / selected.name
+    old_link = sd.wants / legacy.name
+
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "applied", reply
+    assert link.resolve(strict=True) == selected
+    assert not old_link.exists()
+    assert not sd.selected("opt-out").exists()
+    assert rendered == ["alpha"]
+    preimage = selected.stat().st_ino
+
+    reply = execute(migration.rollback)
+    assert reply["outcome"] == "rolled-back", reply
+    assert old_link.resolve(strict=True) == legacy
+    assert not link.exists()
+    assert selected.is_file()
+    assert f"systemd-unit:{selected.name}" in registrations.read_ledger(home)
+
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "applied", reply
+    assert link.resolve(strict=True) == selected and selected.stat().st_ino == preimage
+    assert not old_link.exists()
+    assert {argv[0] for argv in sd.calls} == {"is-active", "daemon-reload", "show"}
+
+
+@pytest.mark.parametrize("operator_state", ["masked", "disabled", "drop-in"])
+def test_selected_operator_unit_is_never_replaced_or_enabled(setup, operator_state: str) -> None:
+    _, sd, rendered, execute = setup
+    sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    if operator_state == "masked":
+        selected.symlink_to("/dev/null")
+    elif operator_state == "disabled":
+        write(selected, "[Service]\nExecStart=/bin/false\n")
+    else:
+        sd.dropins[selected.name] = str(selected) + ".d/override.conf"
+
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "applied", reply
+    assert rendered == []
+    assert not os.path.lexists(sd.wants / selected.name)
+    if operator_state == "masked":
+        assert os.readlink(selected) == "/dev/null"
+    elif operator_state == "disabled":
+        assert selected.read_text() == "[Service]\nExecStart=/bin/false\n"
+    else:
+        assert not selected.exists()
+
+
+def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    sd.failure = selected.name
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "failed", reply
+    assert migration.read_selector(home) == "legacy"
+    assert (sd.wants / legacy.name).resolve(strict=True) == legacy
+    assert not os.path.lexists(sd.wants / selected.name)
+    assert {argv[0] for argv in sd.calls} == {"is-active", "daemon-reload", "show"}
+
+
+def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(setup) -> None:
+    home, sd, rendered, execute = setup
+    legacy = sd.legacy("older-payload")
+    selected = sd.selected("older-payload")
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "failed", reply
+    assert migration.read_selector(home) == "legacy"
+    assert rendered == ["older-payload"]
+    assert (sd.wants / legacy.name).resolve(strict=True) == legacy
+    assert not selected.exists()

@@ -83,6 +83,15 @@ selector, or a missing client on the selected footprint, does not cause the
 opposite copy to run. Pre-tool continues to report unavailable policy evidence
 in that case. This does not replace a hook already loaded by an older session.
 
+During apply on Linux or WSL, migration transfers boot enablement for a
+classic named Dispatch supervisor only from an exact, current legacy hold.
+It verifies the copied profile and the loaded scoped unit without starting the
+supervisor. Disabled or masked units, custom registrations and drop-ins are
+not rewritten. The `namedSupervisorAutostart` switch evidence distinguishes
+those cases from a verified registration. Rollback holds the new enablement
+and restores the original legacy link. This does not provision the primary
+units or named profiles owned by a master supervisor.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers

@@ -9,6 +9,12 @@ from .delegated_waiter_contract import CALLBACK_COMMAND
 
 
 def dispatch(argv: list[str]) -> int | None:
+    if argv[:1] == ["__source-systemd-supervisor"] and not any(
+        name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ
+    ):
+        from .source_systemd_supervisor import command
+
+        return command(argv[1:])
     if argv[:2] == ["supervise", "serve"] and "--source-candidate" in argv and not any(
         name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ
     ):
