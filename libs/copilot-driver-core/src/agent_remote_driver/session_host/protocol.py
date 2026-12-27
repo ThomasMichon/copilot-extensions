@@ -217,6 +217,9 @@ class Front:
     def close(self) -> None:
         raise NotImplementedError
 
+    def confirm_detach(self) -> None:
+        pass
+
 
 class StreamFront(Front):
     def __init__(
@@ -294,11 +297,12 @@ class ChildWritePump:
 
     drain_timeout = 1.0
 
-    def __init__(self, write: Callable[[bytes], Awaitable[None]]) -> None:
+    def __init__(self, write: Callable[[bytes], Awaitable[bool]]) -> None:
         self._write = write
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
         self._bytes = 0
         self._task: asyncio.Task[None] | None = None
+        self._failed = False
 
     def submit(self, payload: bytes) -> None:
         if self._queue.full() or self._bytes + len(payload) > MAX_MESSAGE_BYTES:
@@ -311,7 +315,8 @@ class ChildWritePump:
     async def _run(self) -> None:
         while True:
             payload = await self._queue.get()
-            await self._write(payload)
+            if not await self._write(payload):
+                self._failed = True
             self._bytes -= len(payload)
             self._queue.task_done()
 
@@ -320,6 +325,8 @@ class ChildWritePump:
             await asyncio.wait_for(self._queue.join(), self.drain_timeout)
         except (TimeoutError, asyncio.TimeoutError):
             raise WriteDrainIncomplete("Session Host child input drain incomplete") from None
+        if self._failed:
+            raise WriteDrainIncomplete("Session Host could not write to child input")
 
     async def close(self) -> None:
         if self._task is not None:

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .host import SessionHost
 
 CONTROL_PATH = "/acp/host"
+DETACHED_CLOSE_CODE = 4000
 IO_TIMEOUT = 10
 _FIXED_PAYLOADS = {
     proto.MsgType.ACK: 8, proto.MsgType.TERMINATE: 0,
@@ -37,6 +38,8 @@ class WebSocketMessages:
         except ConnectionClosedOK:
             return None
         except ConnectionClosed as error:
+            if error.rcvd is not None and error.rcvd.code == DETACHED_CLOSE_CODE:
+                return None
             raise ConnectionError("Host WebSocket closed") from error
         if not isinstance(message, bytes) or not message:
             raise WebSocketMessageError(1003, "Expected a binary Host message")
@@ -96,24 +99,34 @@ class _WebSocketFront(Front):
         self.done = asyncio.Event()
         self.replied = False
         self.incomplete = False
+        self.detached = False
+        self._terminal_started = False
 
     async def receive(self) -> proto.Message | None:
         return await self._messages.receive()
 
     async def send(self, mtype: proto.MsgType, payload: bytes = b"") -> None:
-        if mtype == proto.MsgType.DRAIN_INCOMPLETE:
-            self.incomplete = True
+        terminal = mtype in (proto.MsgType.LIVENESS, proto.MsgType.DRAIN_INCOMPLETE)
+        if terminal:
+            if self.detached or self._terminal_started:
+                return
+            self._terminal_started = True
+            self.incomplete = mtype == proto.MsgType.DRAIN_INCOMPLETE
         try:
             await self._messages.send(mtype, payload)
         except ConnectionError:
             self.close()
             raise
         self.replied = True
-        if mtype in (proto.MsgType.LIVENESS, proto.MsgType.DRAIN_INCOMPLETE):
+        if terminal:
             self.close()
 
     def close(self) -> None:
         self.done.set()
+
+    def confirm_detach(self) -> None:
+        if not self.done.is_set() and not self._terminal_started:
+            self.detached = True
 
 
 class DirectWebSocket(LoopbackWebSocket):
@@ -164,6 +177,8 @@ class DirectWebSocket(LoopbackWebSocket):
                 task.result()
             if front.incomplete:
                 code, reason = 1011, "Host output drain incomplete"
+            elif front.detached:
+                code, reason = DETACHED_CLOSE_CODE, "Host input drained; detached"
             elif not front.replied:
                 code, reason = 1013, "Host controller unavailable"
         except WebSocketMessageError as error:

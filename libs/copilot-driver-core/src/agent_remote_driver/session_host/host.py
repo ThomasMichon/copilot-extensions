@@ -542,7 +542,6 @@ class SessionHost:
                 + (json.dumps(self._preference_receipt).encode("utf-8")[:MAX_RECEIPT_BYTES]
                    if self._preference_receipt is not None else b""),
             )
-            # Buffered frames must precede the terminal liveness marker.
             await self._flush_front(front)
             front.replay_ready = True
             if self._replay_window is not None and self._replay_window.expired:
@@ -568,9 +567,7 @@ class SessionHost:
                 elif mtype == proto.MsgType.DETACH:
                     if writes is not None:
                         await writes.drain()
-                    # Graceful disconnect: latch it (+ the reapable state it
-                    # carries) and drop the connection. The finally below runs
-                    # the front-lost decision, which reaps promptly if reapable.
+                        front.confirm_detach()
                     self._last_reapable = proto.unpack_flag(payload)
                     self._graceful_detach = True
                     break
@@ -587,14 +584,16 @@ class SessionHost:
         except proto.ProtocolError:
             log.warning("protocol error from frontend; dropping connection")
         finally:
-            if writes is not None:
-                await writes.close()
-            front.closed = True
-            if self._front is front:
-                self._front = None
-                self._on_front_lost()
-            with contextlib.suppress(Exception):
-                front.close()
+            try:
+                if writes is not None:
+                    await writes.close()
+            finally:
+                front.closed = True
+                if self._front is front:
+                    self._front = None
+                    self._on_front_lost()
+                with contextlib.suppress(Exception):
+                    front.close()
 
     def _on_ack(self, seq: int) -> None:
         if self._lifetime_policy != "legacy" and seq > self._max_seq:
@@ -606,7 +605,7 @@ class SessionHost:
             if self._replay_window is not None:
                 self._replay_window.discard(len(line))
 
-    async def _on_write(self, payload: bytes) -> None:
+    async def _on_write(self, payload: bytes) -> bool:
         # Observe (never gate) the client->agent frame for turn state, then relay
         # the bytes verbatim.
         self._observe_frame(payload, to_child=True)
@@ -616,7 +615,7 @@ class SessionHost:
         if stdin is None:
             if self._private_acp_boundary is not None:
                 self._private_acp_boundary.invalidate()
-            return
+            return False
         try:
             stdin.write(payload)
             await stdin.drain()
@@ -628,6 +627,8 @@ class SessionHost:
             if self._private_acp_boundary is not None:
                 self._private_acp_boundary.invalidate()
             log.warning("failed to relay WRITE to child stdin")
+            return False
+        return True
 
     # -- protocol-aware turn state (observational; never gates the relay) ---
     _PROMPT_METHOD = "session/prompt"

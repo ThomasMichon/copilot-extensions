@@ -16,7 +16,7 @@ from websockets.typing import Subprotocol
 from . import inspection
 from . import protocol as proto
 from .client import Hello, HostConnection
-from .ws_front import CONTROL_PATH, IO_TIMEOUT, WebSocketMessages
+from .ws_front import CONTROL_PATH, DETACHED_CLOSE_CODE, IO_TIMEOUT, WebSocketMessages
 
 
 async def connect_websocket_host(
@@ -109,5 +109,5 @@ class WebSocketHostClient(HostConnection):
             return
         await self._channel.send(proto.MsgType.DETACH, proto.pack_flag(reapable))
         await asyncio.wait_for(self._socket.wait_closed(), IO_TIMEOUT)
-        if self._socket.close_code != 1000:
+        if self._socket.close_code != DETACHED_CLOSE_CODE:
             raise ConnectionError("Session Host did not confirm input drain before detach")

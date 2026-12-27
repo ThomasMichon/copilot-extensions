@@ -252,38 +252,58 @@ async def test_full_replay_ack_and_stop_are_read_while_child_stdin_is_stalled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stalled", [False, True])
+@pytest.mark.parametrize("scenario", ["healthy", "stalled", "missing", "broken", "terminal"])
 async def test_pipelined_writes_settle_before_graceful_detach(
-    direct: Direct, monkeypatch: pytest.MonkeyPatch, stalled: bool,
+    direct: Direct, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     child, host, _, support, facts = direct
     held, release = asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(protocol.ChildWritePump, "drain_timeout", .50 if not stalled else .10)
+    received_detach = asyncio.Event()
+    monkeypatch.setattr(protocol.ChildWritePump, "drain_timeout", .10 if scenario == "stalled" else 1.0)
+    actual_drain = protocol.ChildWritePump.drain
+
+    async def track_detach(pump: protocol.ChildWritePump) -> None:
+        received_detach.set()
+        await actual_drain(pump)
 
     async def drain() -> None:
+        if scenario == "broken":
+            raise BrokenPipeError
         if len(child.writes) == 1:
             held.set()
             await release.wait()
 
+    monkeypatch.setattr(protocol.ChildWritePump, "drain", track_detach)
     monkeypatch.setattr(child, "drain", drain)
+    if scenario == "missing":
+        monkeypatch.setattr(child, "stdin", None)
     client = await connect_receiving_host(support, facts, transport="acp.v1")
     try:
         await client.attach()
         await client.write(b"one\n")
         await client.write(b"two\n")
         detached = asyncio.create_task(client.detach(reapable=False))
-        await asyncio.wait_for(held.wait(), 2)
-        if stalled:
+        await asyncio.wait_for(received_detach.wait(), 2)
+        if scenario in {"healthy", "stalled", "terminal"}:
+            await asyncio.wait_for(held.wait(), 2)
+        if scenario == "terminal":
+            child.kill()
+            assert await asyncio.wait_for(anext(client.frames(), None), 2) is None
+            assert not client.child_alive
+        if scenario != "healthy":
             with pytest.raises(ConnectionError, match="did not confirm input drain"):
                 await asyncio.wait_for(detached, 2)
-            assert child.writes == [b"one\n"]
+            if scenario == "missing":
+                assert not child.writes
+            elif scenario != "broken":
+                assert child.writes == [b"one\n"]
         else:
             assert not detached.done()
             release.set()
             await asyncio.wait_for(detached, 2)
             assert child.writes == [b"one\n", b"two\n"]
         await _released(host)
-        assert child.returncode is None
+        assert (child.returncode is not None) == (scenario == "terminal")
     finally:
         release.set()
         await client.close()
