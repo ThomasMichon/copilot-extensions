@@ -141,8 +141,15 @@ function Invoke-IndexFiniteUninstall {
     param([string]$Root, [string]$Mode)
     # This admission also runs before the installer's normal native-helper import.
     . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
-    $python = Get-FiniteUninstallPython -InstallRoot $Root
-    if (-not $python) { throw 'Index uninstall requires prepared uv-managed Python outside runtime and prefix closure' }
+    if (-not (Get-Variable -Name IndexFiniteUninstallPython -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:IndexFiniteUninstallPython = @{}
+    }
+    $python = $script:IndexFiniteUninstallPython[$Root]
+    if (-not $python -or -not [IO.File]::Exists($python)) {
+        $python = Get-FiniteUninstallPython -InstallRoot $Root
+        if (-not $python) { throw 'Index uninstall requires prepared uv-managed Python outside runtime and prefix closure' }
+        $script:IndexFiniteUninstallPython[$Root] = $python
+    }
     $helper = Join-Path (Split-Path -Parent $script:InstallerDependencyPolicy) 'installer_engine_uninstall.py'
     $nativeError = ''
     $output = Invoke-Hidden -FilePath $python -ArgList @(
