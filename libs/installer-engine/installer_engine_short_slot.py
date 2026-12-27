@@ -10,11 +10,29 @@ from pathlib import Path, PureWindowsPath
 import re
 import stat
 from types import ModuleType
-from typing import cast
+from typing import Any, cast
 
 from installer_dependency_policy import _native_retained_path
 
 import versioned_runtime as runtime
+
+
+def guardian_identity(api: ModuleType, candidate: Path | None) -> dict[str, Any]:
+    if candidate is None:
+        return {}
+    if api.__file__ is None:
+        raise ValueError("Child custody requires a sourced runtime module.")
+    version = candidate.name
+    options: dict[str, Any] = {
+        "runtime_root": candidate.parent.parent, "runtime_path": Path(api.__file__),
+    }
+    if version.casefold().startswith("~s-"):
+        reader = api._runtime_component("_short_runtime_slot")
+        version = reader.read_short_runtime_version(candidate)
+        if reader.find_short_runtime_slot(candidate.parent, version) != candidate:
+            raise ValueError("Child custody requires the exact short application slot.")
+        options["short_slot"] = candidate
+    return {**options, "runtime_version": version}
 
 
 def check_windows_paths(slot: PureWindowsPath) -> None:

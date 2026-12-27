@@ -1438,17 +1438,21 @@ def toss_incomplete(root: Path, link_name: str = CURRENT_LINK) -> list[str]:
 @contextmanager
 def retention_lease(root: Path, version: str, *, payload_hash: str | None = None,
                     timeout: float = 60.0, poll_interval: float = 0.05,
-                    require_installed: bool = True) -> Iterator[Path]:
+                    require_installed: bool = True, short_slot: Path | None = None) -> Iterator[Path]:
     """Pin an existing candidate or rollback slot until its lifecycle settles.
 
-    Shared holders coexist. Cleanup takes the same lease exclusively and
-    rechecks selectors before deleting. An optional fingerprint admits only
-    exact completed reuse, checked after acquiring ownership. Builders acquire
-    this lease before releasing construction; retain it through cutover/drain
-    or     rollback, never store a PID/timestamp pin inside the immutable slot.
-    A predecessor reference may pin an invalid entry without qualifying it as
-    an installed runtime; candidate fingerprint admission remains independent.
+    Shared holders coexist; cleanup takes the lease exclusively. A predecessor
+    can be pinned without admitting it as installed. Only a short staging child
+    supplies a bound physical path, revalidated while the logical lease is held.
     """
+    if short_slot is not None:
+        with _kernel_lease(root, version, kind="retention", shared=True, timeout=timeout, poll_interval=poll_interval):
+            if short_slot == version_dir(root, version) or _read_version_dir(root, version) != short_slot:
+                raise ValueError("Runtime retention requires the exact short slot binding.")
+            if payload_hash is not None and _check_admission_at(short_slot, version, payload_hash=payload_hash) != ADMIT_REUSE:
+                raise ValueError("Short runtime retention requires matching completion evidence.")
+            yield short_slot
+        return
     with retention_custody(
         root, version, payload_hash=payload_hash, timeout=timeout, poll_interval=poll_interval,
         require_installed=require_installed,
@@ -1571,14 +1575,8 @@ def check_admission(root: Path, version: str, *, payload_hash: str | None) -> st
       contract's create-once guarantee ever noticing -- the whole point of
       immutability is defeated if "is this the same identity" can be
       answered by whatever a mutable link currently happens to point at.
-      None of this is the same as "never built": it is ambiguous/invalid
-      evidence that an already-published, possibly-in-use slot was altered
-      outside this contract (truncated write, disk fault, a concurrent
-      writer racing outside this contract, or a tampered/retargeted link)
-      -- so a caller must never silently treat it as safe to construct
-      over. Surface this for explicit operator/health-repair handling (e.g.
-      ``toss_incomplete`` only after confirming the slot is not live)
-      instead of reconstructing over possibly-published content.
+      Ambiguous evidence is a repair decision, never permission to rebuild
+      over a possibly published or in-use slot.
     - ``ADMIT_CONSTRUCT`` -- the slot path is genuinely ABSENT, or exists as
       a plain directory with no completion-marker path at all (never built,
       or a prior build crashed or was killed before ever reaching the

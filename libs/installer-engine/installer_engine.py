@@ -66,7 +66,7 @@ from installer_engine_health import (
     verify_installed_inputs as verify_installed_inputs,
     verify_application_wheels as verify_application_wheels,
 )
-from installer_engine_short_slot import CandidatePaths, ShortApplicationSlot
+from installer_engine_short_slot import CandidatePaths, ShortApplicationSlot, guardian_identity
 
 _ProgressOptions = TypedDict("_ProgressOptions", {"on_progress": Callable[[], None]}, total=False)
 _SourceFileOptions = TypedDict(
@@ -373,10 +373,7 @@ def _child(
                     **cast(_DiagnosticOptions, {
                         "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
                     } if getattr(inputs, "diagnostics", False) else {}),
-                    **cast(dict[str, Any], {
-                        "runtime_root": candidate.parent.parent, "runtime_version": candidate.name,
-                        "runtime_path": Path(runtime.__file__),
-                    } if candidate is not None else {}),
+                    **guardian_identity(runtime, candidate),
                     **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
                 )
                 if inputs.wheel_inputs is not None:

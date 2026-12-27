@@ -29,6 +29,7 @@ _OPTIONAL_DIAGNOSTICS_FILES = (
 _LIFECYCLE_FILES = (
     "runtime_install.py", "runtime_install_governance.py", "runtime_install_modes.py",
     "runtime_install_publication.py", "installer_engine.py", "installer_engine_health.py",
+    "installer_engine_short_slot.py",
     "runtime_install_driver.py", "runtime_install_diagnostics.py",
     "runtime_install_profiles.py",
     "runtime_input_verifier.py",

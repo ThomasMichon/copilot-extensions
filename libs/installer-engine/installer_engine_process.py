@@ -41,6 +41,8 @@ _GUARDIAN_MEMBERS = (
     "_construction_procutil/_windows_job_types.py",
     "_construction_procutil/streaming.py", "_construction_procutil/_output_relay.py",
 )
+_SHORT_MEMBER = "_short_runtime_slot.py"
+_SHORT_GUARDIAN_MEMBERS = (*_GUARDIAN_MEMBERS, _SHORT_MEMBER)
 _GUARDIAN_SOURCE_LIMIT = 1024 * 1024
 _GUARDIAN_PACKET_LIMIT = 12 * 1024 * 1024
 _guardian_sources: dict[str, bytes] | None = globals().get("_guardian_sources")
@@ -53,7 +55,7 @@ _GUARDIAN_BOOTSTRAP = (
     f"_raw=sys.stdin.buffer.read({_GUARDIAN_PACKET_LIMIT + 1})\n"
     f"if len(_raw)>{_GUARDIAN_PACKET_LIMIT}: raise ValueError('guardian input exceeds bound')\n"
     "_encoded=json.loads(_raw,object_pairs_hook=_pairs)\n"
-    f"if type(_encoded) is not dict or set(_encoded)!=set({_GUARDIAN_MEMBERS!r}): "
+    f"if type(_encoded) is not dict or set(_encoded) not in (set({_GUARDIAN_MEMBERS!r}),set({_SHORT_GUARDIAN_MEMBERS!r})): "
     "raise ValueError('guardian input has invalid members')\n"
     "if any(type(v) is not str for v in _encoded.values()): "
     "raise ValueError('guardian input has invalid values')\n"
@@ -298,7 +300,7 @@ def run_owned(
     argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
     procutil: ModuleType | None, construction_fd: int | None,
     runtime_root: Path | None = None, runtime_version: str | None = None,
-    runtime_path: Path | None = None,
+    runtime_path: Path | None = None, short_slot: Path | None = None,
     deadline: float | None = None,
     on_output: Callable[[str, bytes], None] | None = None,
     output_fds: Mapping[str, int] | None = None,
@@ -307,12 +309,7 @@ def run_owned(
     retention_scope: Path | None = None,
     diagnostics_path: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Settle owned writers before returning or propagating a timeout.
-
-    POSIX callers may omit procutil. With no construction descriptor, storage
-    custody remains caller-held only; abrupt caller-death retention is not
-    established by this mode.
-    """
+    """Settle owned writers; without a POSIX descriptor only the caller retains storage."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("installer child timeout must be finite and positive")
     if type(allow_breakaway) is not bool:
@@ -332,6 +329,8 @@ def run_owned(
         os.name != "nt" or runtime_root is None or runtime_version is None or runtime_path is None
     ):
         raise ValueError("installer retention scope requires complete Windows Job custody")
+    if short_slot is not None and (retention_scope is not None or _RETENTION_SCOPE_ENV in env or allow_breakaway):
+        raise ValueError("Short candidate children cannot transfer installer custody.")
     if _RETENTION_SCOPE_ENV in env:
         if os.name != "nt" or retention_scope is not None:
             raise ChildLaunchError("Installer retention scopes cannot be nested or cross platforms")
@@ -342,7 +341,7 @@ def run_owned(
         )
         env = dict(env)
         env.pop(_RETENTION_SCOPE_ENV)
-    if any(value is not None for value in (runtime_root, runtime_version, runtime_path)):
+    if any(value is not None for value in (runtime_root, runtime_version, runtime_path, short_slot)):
         if not all(value is not None for value in (runtime_root, runtime_version, runtime_path)):
             raise ValueError("installer retained child requires complete runtime custody")
         if os.name == "nt":
@@ -358,7 +357,7 @@ def run_owned(
                 output_fds=output_fds,
                 guardian_sources=guardian_sources,
                 allow_breakaway=allow_breakaway,
-                retention_scope=retention_scope,
+                retention_scope=retention_scope, short_slot=short_slot,
                 **retained_options,
             )
     options: dict[str, Any] = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -381,7 +380,6 @@ def run_owned(
 
     if os.name == "nt":
         assert procutil is not None
-        # An explicit application path avoids MAX_PATH command-token parsing.
         try:
             process, job = procutil.spawn_sync_in_kill_on_close_job(
                 argv, require_job=True, allow_breakaway=allow_breakaway,
@@ -436,7 +434,6 @@ def run_owned(
     if timeout_error is None and deadline is not None and time.monotonic() >= deadline:
         timeout_error = subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
     if timeout_error is not None:
-        # Read both captured streams only after every owned writer has settled.
         raise ChildTimeoutExpired(
             timeout_error.cmd, timeout_error.timeout, output=stdout, stderr=stderr,
         ) from timeout_error
@@ -456,25 +453,24 @@ def _settle_output(
 
 
 def _guardian_packet(
-    procutil: ModuleType, runtime_path: Path, sources: dict[str, bytes] | None,
+    procutil: ModuleType, runtime_path: Path, sources: dict[str, bytes] | None, *, short: bool = False,
 ) -> str:
+    members = _SHORT_GUARDIAN_MEMBERS if short else _GUARDIAN_MEMBERS
     if sources is None:
+        procutil_path = Path(cast(str, procutil.__file__))
         paths = {
             "_installer_process.py": Path(__file__),
             "_versioned_runtime.py": runtime_path,
             **{name: runtime_path.with_name(name) for name in _GUARDIAN_MEMBERS[2:8]},
-            "_construction_procutil/__init__.py": Path(cast(str, procutil.__file__)),
-            "_construction_procutil/_job_scopes.py": Path(cast(str, procutil.__file__)).with_name("_job_scopes.py"),
-            "_construction_procutil/_windows_job_types.py": Path(cast(str, procutil.__file__)).with_name("_windows_job_types.py"),
-            "_construction_procutil/streaming.py": Path(cast(str, procutil.__file__)).with_name("streaming.py"),
-            "_construction_procutil/_output_relay.py": Path(cast(str, procutil.__file__)).with_name("_output_relay.py"),
+            **{name: procutil_path.with_name(Path(name).name) for name in _GUARDIAN_MEMBERS[8:]},
+            **({_SHORT_MEMBER: runtime_path.with_name(_SHORT_MEMBER)} if short else {}),
         }
         sources = {}
         for name, path in paths.items():
             with path.open("rb") as incoming:
                 sources[name] = incoming.read(_GUARDIAN_SOURCE_LIMIT + 1)
     if (
-        type(sources) is not dict or set(sources) != set(_GUARDIAN_MEMBERS)
+        type(sources) is not dict or set(sources) != set(members)
         or any(type(value) is not bytes or not 0 < len(value) <= _GUARDIAN_SOURCE_LIMIT
                for value in sources.values())
     ):
@@ -487,7 +483,7 @@ def _load_guardian_resources(
     sources: dict[str, bytes],
 ) -> Iterator[tuple[ModuleType, ModuleType]]:
     if (
-        type(sources) is not dict or set(sources) != set(_GUARDIAN_MEMBERS)
+        type(sources) is not dict or set(sources) not in (set(_GUARDIAN_MEMBERS), set(_SHORT_GUARDIAN_MEMBERS))
         or any(type(value) is not bytes or not 0 < len(value) <= _GUARDIAN_SOURCE_LIMIT
                for value in sources.values())
     ):
@@ -510,7 +506,7 @@ def _load_guardian_resources(
     try:
         register(runtime, "_versioned_runtime.py")
         setattr(runtime, "_retained_runtime_components", {})
-        for member in _GUARDIAN_MEMBERS[2:8]:
+        for member in (*_GUARDIAN_MEMBERS[2:8], *([_SHORT_MEMBER] if _SHORT_MEMBER in sources else [])):
             component = member.removesuffix(".py")
             module = ModuleType(runtime.__name__ + "_" + component)
             register(module, member)
@@ -553,7 +549,7 @@ def _retained_windows(
     deadline: float | None = None, guardian_sources: dict[str, bytes] | None = None,
     on_output: Callable[[str, bytes], None] | None = None, output_fds: Mapping[str, int] | None = None,
     allow_breakaway=False,  # type: bool
-    retention_scope: Path | None = None,
+    retention_scope: Path | None = None, short_slot: Path | None = None,
     diagnostics_path: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     import msvcrt
@@ -566,7 +562,7 @@ def _retained_windows(
         execution_deadline = min(quiet_end, deadline) if deadline is not None else quiet_end
     if execution_deadline is not None:
         startup_deadline = min(startup_deadline, execution_deadline)
-    packet = _guardian_packet(cast(ModuleType, procutil), runtime_path, guardian_sources)
+    packet = _guardian_packet(cast(ModuleType, procutil), runtime_path, guardian_sources, short=short_slot is not None)
     reader, writer = os.pipe()
     process = None
     capture: Any = None
@@ -586,6 +582,7 @@ def _retained_windows(
                      "-B", "-c", _GUARDIAN_BOOTSTRAP,
                      "--owner-handle", str(handle), "--runtime-root", str(root),
                      "--runtime-version", version,
+                     *(["--short-slot", str(short_slot)] if short_slot is not None else []),
                      *(["--diagnostics-path", str(diagnostics_path)] if diagnostics_path is not None else []),
                      "--timeout", str(timeout),
                      *(["--progress-output"] if on_output is not None or output_fds else []),
@@ -653,7 +650,6 @@ def _retained_windows(
                 )
                 diagnostics.warn()
             except Exception:
-                # Optional diagnostics cannot replace the guardian's native outcome.
                 _diagnostics_warning()
         try:
             outcome = json.loads(stdout)
@@ -777,7 +773,8 @@ def _supervise_windows(args: Namespace, argv: list[str]) -> dict[str, Any]:
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return expired
             with ExitStack() as custody:
-                custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version))
+                binding = {"short_slot": args.short_slot} if args.short_slot is not None else {}
+                custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version, **binding))
                 destinations, warn = custody.enter_context(
                     _diagnostic_capture(getattr(args, "diagnostics_path", None)),
                 )
@@ -976,6 +973,7 @@ if __name__ == "__main__":
     ownership.add_argument("--owner-handle", type=int)
     parser.add_argument("--runtime-root")
     parser.add_argument("--runtime-version")
+    parser.add_argument("--short-slot", type=Path)
     parser.add_argument("--diagnostics-path")
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--deadline", type=float)
@@ -990,6 +988,8 @@ if __name__ == "__main__":
         parser.error("a finite positive monotonic deadline is required")
     if args.retention_scope is not None and args.owner_handle is None:
         parser.error("retention scope requires a Windows retained Job guardian")
+    if args.short_slot is not None and (args.owner_handle is None or args.retention_scope is not None or args.allow_breakaway):
+        parser.error("short slots require non-transferring Windows guardian custody")
     if args.owner_handle is not None:
         if os.name != "nt" or not all((
             args.runtime_root, args.runtime_version,

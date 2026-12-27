@@ -193,8 +193,7 @@ def test_application_preparation_uses_wheel_assets_without_rewriting_wheel(
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
     source_scripts = Path(__file__).resolve().parents[1] / "scripts"
-    for name in candidate._LIFECYCLE_FILES:
-        shutil.copyfile(source_scripts / name, scripts / name)
+    _copy_application_lifecycle(source_scripts, scripts, candidate._LIFECYCLE_FILES)
     shutil.copytree(
         source_scripts / "installation-context", scripts / "installation-context",
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -225,23 +224,37 @@ def test_application_preparation_uses_wheel_assets_without_rewriting_wheel(
     assert not (environment / ".runtime-bootstrap").exists()
 
 
-@pytest.mark.parametrize("legacy_paths", [
-    False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")),
+def _copy_application_lifecycle(source: Path, destination: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        path = source / name
+        if name == "installer_engine_short_slot.py" and not path.exists():
+            path = source.parents[2] / "libs" / "installer-engine" / name
+        shutil.copyfile(path, destination / name)
+
+
+@pytest.mark.parametrize("layout", [
+    "legacy", pytest.param("long", marks=pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")),
+    "short", "missing", "collision",
 ])
 @pytest.mark.parametrize("frozen_provenance", [False, True])
 def test_application_preparation_retains_its_source_without_a_payload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_paths: bool, frozen_provenance: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, frozen_provenance: bool,
 ) -> None:
     import agent_worktrees
     from agent_worktrees import runtime_candidate as candidate
 
-    slot = tmp_path / "runtime" / "versions" / ("1.2.3+" + "a" * 140 if legacy_paths else "1.2.3")
+    logical = "1.2.3+" + "a" * 140 if layout == "long" else "1.2.3"
+    if layout in {"short", "missing", "collision"}:
+        logical += "+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+        physical = "~s-" + hashlib.sha256(logical.encode("ascii")).hexdigest()[:24]
+    else:
+        physical = logical
+    slot = tmp_path / "runtime" / "versions" / physical
     package = slot / ".venv" / "Lib" / "site-packages" / "agent_worktrees"
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
     source_scripts = Path(__file__).resolve().parents[1] / "scripts"
-    for name in candidate._LIFECYCLE_FILES:
-        shutil.copyfile(source_scripts / name, scripts / name)
+    _copy_application_lifecycle(source_scripts, scripts, candidate._LIFECYCLE_FILES)
     shutil.copytree(source_scripts / "installation-context", scripts / "installation-context")
     (slot / ".runtime-bootstrap").mkdir()
     (slot / "application.json").write_text("{}", encoding="utf-8")
@@ -250,12 +263,19 @@ def test_application_preparation_retains_its_source_without_a_payload(
         "plugin": "agent-worktrees", "package_version": "1.2.3", "source_commit": "a" * 40,
     }
     (slot / "runtime-source.json").write_text(json.dumps(source), encoding="utf-8")
+    if layout in {"short", "collision"}:
+        (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+            "runtime": {"version": logical, "root": str(slot)},
+        }), encoding="utf-8")
+    if layout == "collision":
+        (slot.parent / logical).mkdir()
     immutable = package / "_build_info.py"
     immutable.write_bytes(b"immutable wheel\n")
     monkeypatch.setattr(agent_worktrees, "__file__", str(package / "__init__.py"))
     monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
     monkeypatch.setattr(candidate, "distribution_version", lambda _name: "1.2.3")
-    if legacy_paths:
+    if layout == "long":
         scan = os.scandir
 
         def legacy_scandir(path: str | os.PathLike[str]) -> Iterator[os.DirEntry[str]]:
@@ -276,8 +296,16 @@ def test_application_preparation_retains_its_source_without_a_payload(
             "source": "source:" + cast(str, source["source_commit"]),
             "deployment_source": json.dumps(source), "frozen_plugin": str(tmp_path / "inputs"),
         }
+    build_info = slot / ".runtime-bootstrap" / "build-info.json"
+    if layout in {"missing", "collision"}:
+        with pytest.raises(RuntimeError, match="could not resolve its runtime slot identity"):
+            candidate.prepare_runtime_candidate(provenance)
+        assert not build_info.exists()
+        assert list(build_info.parent.iterdir()) == []
+        return
     candidate.prepare_runtime_candidate(provenance)
-    record = json.loads((slot / ".runtime-bootstrap" / "build-info.json").read_text())
+    record = json.loads(build_info.read_text())
+    assert record["runtime_version"] == logical
     assert record["commit"] == source["source_commit"]
     assert json.loads(record["deployment_source"]) == source
     assert immutable.read_bytes() == b"immutable wheel\n"
@@ -2583,6 +2611,7 @@ def test_preparation_stamps_installed_metadata_and_preserves_native_scripts(
     "installer_retained_content.py",
     "installer_dependency_arguments.py",
     "installer_provider_roots.py",
+    "installer_engine_short_slot.py",
 ])
 def test_prepared_bootstrap_loads_actual_installer_without_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str | None) -> None:
     import agent_worktrees

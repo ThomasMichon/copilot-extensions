@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import importlib
+import base64
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -173,6 +175,41 @@ def test_closed_wheel_failed_import_retires_partial_namespace(
         for name in set(sys.modules) - before
         if name.startswith("_installer_procutil_")
     }
+
+
+def test_short_candidate_child_packets_retain_only_the_bound_logical_slot(
+    engine: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import installer_engine_process as processes
+
+    version = "1.2.3.profile." + "a" * 16
+    root = tmp_path / "candidate-runtime"
+    short = root / "versions" / ("~s-" + hashlib.sha256(version.encode("ascii")).hexdigest()[:24])
+    short.mkdir(parents=True)
+    receipt = short / ".runtime-slot-ownership.json"
+    receipt.write_text(json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+        "runtime": {"version": version, "root": str(short)},
+    }))
+
+    def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        assert options["runtime_root"] == root
+        assert options["runtime_version"] == version
+        assert options["short_slot"] == short
+        packet = processes._guardian_packet(options["procutil"], options["runtime_path"], None, short=True)
+        sources = {name: base64.b64decode(value) for name, value in json.loads(packet).items()}
+        with processes._load_guardian_resources(sources) as (runtime, _):
+            with runtime.retention_lease(root, version, short_slot=short) as physical:
+                assert physical == short
+            with pytest.raises(ValueError, match="exact short slot binding"):
+                with runtime.retention_lease(root, version, short_slot=short.with_name("wrong")):
+                    pytest.fail("unbound directory was admitted")
+        return subprocess.CompletedProcess(argv, 0, "staged", "")
+
+    monkeypatch.setattr(engine, "run_owned", run)
+    with process_inputs(engine, tmp_path) as inputs:
+        result = engine._child(["fixture-child"], inputs=inputs, descriptor=19, timeout=1, candidate=short)
+    assert result.stdout == "staged"
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
