@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -195,6 +196,35 @@ def test_descriptor_replacement_cannot_change_digest_bound_release(
         consumer._release_inputs(
             descriptor, "approved", "sha256:" + hashlib.sha256(approved).hexdigest(), {}, time.monotonic() + 5,
         )
+
+
+def test_release_projection_accepts_canonicalized_bound_versions_and_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    descriptor = tmp_path / "release.json"
+    first = ("agent-index-engine", "agent-index-service")
+    artifacts = [
+        {"distribution": name, "file": f"{name}.whl", "version": "1.0.dev1"} for name in first
+    ]
+    canonical = {"artifacts": artifacts, "service_version": "1.0.dev1", "core_version": "1.0.dev1"}
+    original = {
+        "artifacts": [{**row, "version": "1.0-dev1"} for row in reversed(artifacts)],
+        "service_version": "1.0-dev1", "core_version": "1.0-dev1",
+    }
+    data = json.dumps(original).encode("ascii")
+    descriptor.write_bytes(data)
+    monkeypatch.setattr(consumer, "verify_descriptor", lambda *args, **kwargs: canonical)
+    monkeypatch.setattr(consumer, "inspect_release_wheel", lambda path, **kwargs: {
+        "artifact": next(row for row in artifacts if row["file"] == path.name),
+        "requires_python": ">=3.12", "provides_extra": ["native"], "requires_dist": ["fixture>=1"],
+    })
+    wheels, roots, requirements = consumer._release_inputs(
+        descriptor, "approved", "sha256:" + hashlib.sha256(data).hexdigest(),
+        {"environment": {"python_full_version": "3.12.16"}}, time.monotonic() + 5,
+    )
+    assert tuple(wheels) == first
+    assert roots == ["agent-index-service[native]==1.0.dev1", "agent-index-engine==1.0.dev1"]
+    assert requirements == ["fixture>=1"]
 
 
 def test_release_projection_checks_first_party_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

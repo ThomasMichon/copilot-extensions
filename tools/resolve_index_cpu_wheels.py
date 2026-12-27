@@ -65,12 +65,24 @@ def _require_python(requirement: str | None, version: str) -> None:
         raise ProfileError("wheel Requires-Python does not admit the selected interpreter")
 
 
+def _canonical_descriptor(document: _Record) -> _Record:
+    """Mirror the release verifier's version and artifact-order normalization."""
+    for key in ("service_version", "core_version"):
+        if key in document:
+            document[key] = str(Version(document[key]))
+    artifacts = document["artifacts"]
+    for artifact in artifacts:
+        artifact["version"] = str(Version(artifact["version"]))
+    artifacts.sort(key=lambda artifact: artifact["distribution"])
+    return document
+
+
 def _release_inputs(
     descriptor: Path, commit: str, expected: str, target: _Record, deadline: float,
 ) -> tuple[dict[str, _Record], list[str], list[str]]:
     bound_release = json.loads(_bound_document(descriptor, expected, deadline), object_pairs_hook=_unique)
     release = verify_descriptor(descriptor, expected_source_commit=commit, profile="cpu-query")
-    if json.dumps(release, sort_keys=True) != json.dumps(bound_release, sort_keys=True):
+    if json.dumps(release, sort_keys=True) != json.dumps(_canonical_descriptor(bound_release), sort_keys=True):
         raise ProfileError("verified release differs from the digest-bound descriptor")
     names = frozenset(row["distribution"] for row in release["artifacts"])
     wheels = {}
