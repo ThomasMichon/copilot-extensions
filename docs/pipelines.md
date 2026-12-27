@@ -745,11 +745,13 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
-The source emitter also embeds ordinary local libraries for `agent-chat-service`:
+The source emitter also embeds ordinary local libraries for `agent-logger`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
 This does not change how the application or its libraries build standalone.
+Chat is not part of this conversion: its standalone host role relies on an
+explicit service profile installing dependencies absent from the core.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,

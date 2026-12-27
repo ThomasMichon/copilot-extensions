@@ -11,7 +11,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -355,11 +354,12 @@ def _tree(root: Path) -> dict[str, bytes]:
 
 
 @pytest.fixture
-def embedding_app(candidate: Path) -> Path:
-    app = _add_plugin_application(candidate, "agent-chat-service")
+def embedding_app(candidate: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(applications, "_EMBEDDED_SOURCE_APPS", {"agent-example"})
+    app = _add_plugin_application(candidate, "agent-example")
     build = '[build-system]\nrequires = ["setuptools>=83"]\nbuild-backend = "setuptools.build_meta"\n'
     (app / "pyproject.toml").write_text(
-        build + _plugin_manifest("agent-chat-service", ["alpha-lib[client]>=1; sys_platform == 'linux'"]),
+        build + _plugin_manifest("agent-example", ["alpha-lib[client]>=1; sys_platform == 'linux'"]),
         encoding="utf-8",
     )
     for directory, settings in {
@@ -390,7 +390,7 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     before = _seal(embedding_app)
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), report
-    emitted = candidate / "apps/agent-chat-service"
+    emitted = candidate / "apps" / embedding_app.name
     manifest = tomllib.loads((emitted / "pyproject.toml").read_text(encoding="utf-8"))
     assert not (emitted / "libs").exists()
     assert not manifest.get("tool", {}).get("uv", {}).get("sources")
@@ -423,36 +423,39 @@ def test_opted_in_application_rejects_unsupported_library_inputs(
     _write(embedding_app, path, value)
     report = applications.materialize(candidate)
     assert any(line.startswith("SKIP") and diagnostic in line for line in report), report
-    assert not (candidate / "apps/agent-chat-service").exists()
+    assert not (candidate / "apps" / embedding_app.name).exists()
 
 
 @pytest.fixture
-def emitted_chat(candidate: Path) -> Path:
+def emitted_logger(candidate: Path) -> Path:
     from materialize_main import materialize_uv_editable_ref_into
 
-    app = candidate / "services/chat"
-    shutil.copytree(ROOT / "services/chat", app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    app = candidate / "plugins/agent-logger"
+    shutil.copytree(ROOT / "plugins/agent-logger", app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
     shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
                     dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    for name in ("agent-procutil", "endpoint-rendezvous", "single-instance-lease", "zdd"):
+    for name in (
+        "agent-procutil", "configuration-layers", "config-migrate", "dropin-registry", "plugin-activation",
+        "plugin-resolve", "single-instance-lease", "update-driver", "zdd",
+    ):
         shutil.copytree(ROOT / "libs" / name, candidate / "libs" / name,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
     report = materialize_uv_editable_ref_into(
         source_consumer_dir=app, dest_consumer_dir=app, canonical_root=candidate,
     )
-    assert report and all(line.startswith("OK") for line in report), report
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
     legacy = _seal(app)
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert _seal(app) == legacy
-    return candidate / "apps/agent-chat-service"
+    return candidate / "apps/agent-logger"
 
 
-def test_chat_service_builds_with_embedded_libraries_after_relocation(
-    candidate: Path, emitted_chat: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_logger_builds_with_embedded_libraries_after_relocation(
+    candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    relocated = tmp_path / "relocated-chat"
-    emitted_chat.rename(relocated)
+    relocated = tmp_path / "relocated-logger"
+    emitted_logger.rename(relocated)
     candidate.rename(tmp_path / "concealed")
     assert not (relocated / "libs").exists()
     wheels = tmp_path / "wheels"
@@ -461,9 +464,9 @@ def test_chat_service_builds_with_embedded_libraries_after_relocation(
     backend = importlib.import_module("setuptools.build_meta")
     with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
         assert {
-            "agent_chat_service/__init__.py",
+            "agent_logger/__init__.py",
             "agent_procutil/daemon_instance_runtime.pyz",
-            "endpoint_rendezvous/__init__.py",
+            "configuration_layers/__init__.py",
             "single_instance_lease/operation.sh",
             "zdd/LICENSE",
         } <= set(archive.namelist())
@@ -472,11 +475,11 @@ def test_chat_service_builds_with_embedded_libraries_after_relocation(
 
 
 @pytest.mark.skipif(
-    os.name != "posix" or os.environ.get("QUALIFY_CHAT_SOURCE_STAGE") != "1",
+    os.name != "posix" or os.environ.get("QUALIFY_LOGGER_SOURCE_STAGE") != "1",
     reason="opt-in POSIX source-stage qualification with a managed UV interpreter and package feed",
 )
-def test_emitted_chat_stages_and_hosts_without_changing_selection(
-    candidate: Path, emitted_chat: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_emitted_logger_stages_and_runs_without_changing_selection(
+    candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     uv = shutil.which("uv")
     shell = shutil.which("sh")
@@ -484,12 +487,12 @@ def test_emitted_chat_stages_and_hosts_without_changing_selection(
     assert all(line.startswith("OK") for line in applications.bind_source(
         candidate, source_commit="a" * 40, source_tree="b" * 40,
     ))
-    identity = json.loads((emitted_chat / "runtime-source.json").read_text(encoding="utf-8"))
+    identity = json.loads((emitted_logger / "runtime-source.json").read_text(encoding="utf-8"))
     home = tmp_path / "h"
-    app_root = home / ".copilot-extensions/apps/agent-chat-service"
+    app_root = home / ".copilot-extensions/apps/agent-logger"
     slot = app_root / "versions" / identity["runtime_version"]
     slot.parent.mkdir(parents=True)
-    emitted_chat.rename(slot)
+    emitted_logger.rename(slot)
     candidate.rename(tmp_path / "concealed")
     selector = app_root / "current-version"
     selector.write_bytes(b"0.9\n")
@@ -501,7 +504,7 @@ def test_emitted_chat_stages_and_hosts_without_changing_selection(
         **os.environ, "HOME": str(home), "USERPROFILE": str(home),
         "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
         "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
-        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_PROJECT_ENVIRONMENT": str(slot / ".venv"),
+        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
     }
     staged = _run_entry(
         slot / "bin/setup", "--stage", executable=shell, shell="sh",
@@ -509,37 +512,12 @@ def test_emitted_chat_stages_and_hosts_without_changing_selection(
     )
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
-    sync = processes.run(
-        [uv, "sync", "--locked", "--no-editable", "--extra", "service", "--project", str(slot)],
-        cwd=home, env=environment, text=True, deadline=time.monotonic() + 120,
+    launched = _run_entry(
+        slot / "agent-logger", "--version", executable=shell, shell="sh",
+        cwd=home, environment=environment, timeout=30,
     )
-    assert sync.returncode == 0, sync.stderr
-    smoke = """
-import pathlib, secrets, sys
-from agent_chat_service.hosting import HostedChat
-from endpoint_rendezvous import read_endpoint
-root = pathlib.Path(sys.argv[1])
-key = root / "test-key"
-key.write_text(secrets.token_urlsafe(32), encoding="ascii")
-key.chmod(0o600)
-config = {
-    "schema": "agent-chat.host", "version": 1, "data_dir": str(root / "db"),
-    "installation_id": "staged-chat-test", "token_file": str(key),
-}
-run = pathlib.Path(sys.argv[2])
-with HostedChat(config, run_dir=str(run)) as host:
-    endpoint = read_endpoint(run)
-    assert endpoint.address == host.endpoint and host.transport == "unix"
-    socket = pathlib.Path(host.endpoint)
-    assert socket.is_socket()
-assert not socket.exists()
-"""
-    with tempfile.TemporaryDirectory(prefix="ce-chat-") as run:
-        hosted = processes.run(
-            [str(slot / ".venv/bin/python"), "-I", "-c", smoke, str(home), run],
-            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
-        )
-    assert hosted.returncode == 0, hosted.stderr
+    assert launched.returncode == 0, launched.stderr
+    assert "agent-logger" in launched.stdout
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

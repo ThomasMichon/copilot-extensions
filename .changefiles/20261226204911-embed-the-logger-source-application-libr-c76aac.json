@@ -1,8 +1,8 @@
 {
-  "comment": "Embed the Chat source application library closure without changing its legacy project build",
+  "comment": "Embed the Logger source application library closure without changing its legacy project build",
   "changes": [
     {
-      "plugin": "chat-service",
+      "plugin": "agent-logger",
       "type": "patch"
     },
     {
