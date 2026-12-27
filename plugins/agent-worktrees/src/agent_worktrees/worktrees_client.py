@@ -254,11 +254,13 @@ def read_health() -> dict[str, Any]:
 
 def _retain_reported_staleness(result: dict[str, Any]) -> dict[str, Any]:
     freshness = result["projection"].get("freshness")
-    if "availability" in result or not isinstance(freshness, dict):
+    if result.get("availability") is not None or not isinstance(freshness, dict):
         return result
-    age, bound = freshness.get("refreshed_age_s"), freshness.get("bound_s")
+    age: object = freshness.get("refreshed_age_s")
+    bound: object = freshness.get("bound_s")
     if not (
-        type(age) in (float, int) and type(bound) in (float, int)
+        isinstance(age, (float, int)) and not isinstance(age, bool)
+        and isinstance(bound, (float, int)) and not isinstance(bound, bool)
         and 0 < bound < age <= sys.float_info.max
     ):
         return result

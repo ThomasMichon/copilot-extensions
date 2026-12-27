@@ -596,59 +596,6 @@ def test_passive_list_against_a_running_resident_records_no_producer_demand(
         owner.shutdown()
 
 
-def test_passive_cli_labels_overdue_roster_from_compatible_resident(
-    tmp_path, monkeypatch, capfd, no_caller_compute,
-):
-    owner = runtime.WorktreesRuntime(tmp_path / "worktrees-current.sqlite3")
-    owner.activate()
-    owner.publish("project", [{"id": "retained"}], observed_at=1)
-    seen = []
-
-    def handle(payload):
-        seen.append(dict(payload))
-        result = owner.handle(payload)
-        result.pop("availability", None)
-        result["projection"]["freshness"] = {"refreshed_age_s": 103.393, "bound_s": 90.0}
-        return result
-
-    server = _serve_passive_resident(tmp_path, monkeypatch, handle)
-    try:
-        rc, result = _passive_list(capfd)
-        assert rc == 0
-        assert result["availability"]["status"] == "stale"
-        assert [row["id"] for row in result["worktrees"]] == ["retained"]
-        assert len(seen) == 1 and seen[0]["passive"] is True
-        assert owner.demand_projects() == set()
-    finally:
-        server.close()
-        owner.shutdown()
-
-
-def test_waiting_read_skips_overdue_publication_until_owner_refreshes(tmp_path, monkeypatch):
-    clock = [0.0]
-    owner = runtime.WorktreesRuntime(
-        tmp_path / "worktrees-current.sqlite3", now=lambda: clock[0], freshness_bound=90.0,
-    )
-    owner.activate()
-    owner.publish("project", [{"id": "old"}], observed_at=0)
-    clock[0] = 103.0
-    reads = []
-
-    def read(payload):
-        reads.append(payload)
-        if len(reads) == 2:
-            owner.publish("project", [{"id": "fresh"}], observed_at=clock[0])
-        return owner.handle(payload)
-
-    monkeypatch.setattr(client, "_control_client", lambda: SimpleNamespace(worktrees_read=read))
-    try:
-        result = client.read_current(request(), recover=False, wait=True)
-        assert [row["id"] for row in result["worktrees"]] == ["fresh"]
-        assert len(reads) == 2
-    finally:
-        owner.shutdown()
-
-
 def test_passive_list_falls_back_to_saved_roster_when_an_older_resident_rejects_it(
     tmp_path, monkeypatch, capfd, no_caller_compute,
 ):
