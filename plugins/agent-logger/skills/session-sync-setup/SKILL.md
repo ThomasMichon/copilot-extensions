@@ -1,6 +1,6 @@
 ---
 name: session-sync-setup
-description: 'Configure or troubleshoot agent-logger session-sync targets (dotfolder, OneDrive, SSH, rsync/HTTP ingest) and validated CAS local rescues.'
+description: 'Configure or troubleshoot agent-logger session-sync targets (dotfolder, OneDrive, SSH, rsync/HTTP), CAS rescues, chunk-events for oversized events.jsonl, and compact-logs ZIP snapshots.'
 ---
 
 # Session Sync Setup

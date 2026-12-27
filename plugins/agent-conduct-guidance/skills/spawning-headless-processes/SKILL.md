@@ -1,6 +1,6 @@
 ---
 name: spawning-headless-processes
-description: 'Select windowless/headless child-process launch mechanisms (CMD, PowerShell, Python, Node) on Windows/WSL so helpers never flash consoles or steal focus.'
+description: 'Fallback windowless/headless child-process recipes (CMD, PowerShell, Python, Node) on Windows/WSL when a repo lacks a canonical spawn library. Not for interactive terminals.'
 ---
 
 # Spawning Headless Processes

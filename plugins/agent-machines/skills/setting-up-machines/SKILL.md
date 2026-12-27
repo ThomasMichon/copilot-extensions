@@ -1,6 +1,6 @@
 ---
 name: setting-up-machines
-description: 'Bootstrap, onboard, verify, or repair a development machine from declared topology, enabled plugins, and agent-machines packages.'
+description: 'Compose full machine bootstrap, onboarding, parity checks, or repair from topology and plugins. Desired-state changes: agent-machines-setup; apply-only: restore-machinestate.'
 ---
 
 # Setting Up Machines

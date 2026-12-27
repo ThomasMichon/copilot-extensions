@@ -1,6 +1,6 @@
 ---
 name: requesting-windows-elevation
-description: 'Run one explicitly approved Windows admin operation via an interactive scheduled task, genuine RunAs UAC, and a private output log with completion marker.'
+description: 'Run one explicitly approved same-account Windows admin operation via an interactive scheduled task, genuine RunAs UAC, and a private output log with completion marker (never cross-account).'
 ---
 
 # Requesting Windows elevation
