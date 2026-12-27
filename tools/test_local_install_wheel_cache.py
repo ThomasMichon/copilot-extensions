@@ -1,15 +1,12 @@
 """Tests for content-bound wheel and toolchain reuse in local_install_wheel_cache."""
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 from typing import Any, cast
 import zipfile
 
