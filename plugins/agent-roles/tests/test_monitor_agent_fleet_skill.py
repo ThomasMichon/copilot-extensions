@@ -893,3 +893,46 @@ def test_standing_charter_round_robin_cycle_exit_stash_digest_and_steering() -> 
         "cheap-tick-digest-and-context-rollover",
     } <= {case["id"] for case in scenarios["cases"]}
 
+
+def test_verified_merged_worktree_native_finalization_and_removal_guidance() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill = flat(SKILL / "SKILL.md")
+    rr = flat(SKILL / "references" / "round-robin-throughput.md")
+    hub = flat(SKILL / "references" / "hub-and-spoke-ledger.md")
+    worktree_skill = flat(
+        PLUGIN.parent / "agent-worktrees" / "skills" / "worktree" / "SKILL.md"
+    )
+
+    for name, doc in (
+        ("SKILL.md", skill),
+        ("round-robin-throughput.md", rr),
+        ("hub-and-spoke-ledger.md", hub),
+        ("worktree/SKILL.md", worktree_skill),
+    ):
+        lower = doc.lower()
+        assert "verified merged worktrees with zero open follow-ups" in lower, name
+        assert "native, non-forced" in lower, name
+        assert "without a separate operator approval" in lower, name
+        assert "claims" in lower, name
+        assert "pairs" in lower, name
+        assert "history/artifacts" in lower, name
+        assert "liveness" in lower, name
+        assert "retention" in lower, name
+        assert "exact cleanup scope" in lower, name
+        assert "explicit" in lower and "hold" in lower, name
+
+    for name, doc in (
+        ("SKILL.md", skill),
+        ("round-robin-throughput.md", rr),
+        ("hub-and-spoke-ledger.md", hub),
+    ):
+        lower = doc.lower()
+        assert "unmerged" in lower and "uncertain" in lower, name
+        assert "unused" in lower and "conversation-only" in lower, name
+    assert "--include-unused" in worktree_skill
+    assert "--include-conversations" in worktree_skill
+    assert "--force" in worktree_skill
+
+

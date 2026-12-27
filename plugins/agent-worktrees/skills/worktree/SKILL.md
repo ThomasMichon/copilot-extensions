@@ -407,18 +407,27 @@ When the user asks to clean up worktrees:
    cleanup` in report mode. For accumulated or stale worktrees, follow
    [references/fleet-sweep.md](references/fleet-sweep.md) before treating its
    eligibility list as an objective-completion verdict.
-2. **Verify and preview candidates** -- establish the source disposition, inactive
-   sessions, settled claims, resolved or explicitly transferred objectives,
-   and unambiguous ownership. State each candidate's subject and completion
-   evidence; honor the operator's exact approved scope and deletion policy.
-3. **Remove only approved candidates** -- use non-forced
-   `cleanup --worktree-id <full-id> --json` for a selected subset. Use
-   `cleanup --clean` only when the whole eligible set has been reviewed and
-   authorized. The tool refreshes safety evidence at removal time.
+2. **Verify and preview candidates** -- establish the source disposition (PR
+   merge and effort completion), zero open follow-ups, inactive sessions,
+   settled claims, paired-worktree joint-cleanup eligibility, history/artifact
+   and retention rules, unambiguous ownership, and absence of explicit holds.
+   State each candidate's subject and completion evidence; honor the operator's
+   exact cleanup scope and deletion policy.
+3. **Remove eligible candidates through the native, non-forced operation** --
+   verified merged worktrees with zero open follow-ups that pass all checks
+   above (PR/effort disposition, claims, pairs, history/artifacts, liveness,
+   retention, exact cleanup scope, and explicit holds) may be finalized and
+   removed through the native, non-forced operation
+   (`agent-worktrees finalize` and `cleanup --worktree-id <full-id> --json`, or
+   joint `cleanup --paired` for finalized pairs) without a separate operator
+   approval. Use `cleanup --clean` only when the whole eligible set has been
+   reviewed and matches the exact cleanup scope. The tool refreshes safety
+   evidence at removal time. Unmerged, dirty, uncertain, held, or `--force`
+   removals still require explicit operator approval.
 4. **Report empty and conversation-only work separately.** Neither is
-   automatically disposable. Ask before adding `--include-unused` or
-   `--include-conversations`; the former does not authorize removal of
-   conversation-only work.
+   automatically disposable. Ask for explicit operator permission before adding
+   `--include-unused` or `--include-conversations`; the former does not
+   authorize removal of conversation-only work.
 5. **Verify the requested outcome, not just successful commands.** For a
    per-repository target, count actual remaining checkouts in each repository,
    including retained finalized and system checkouts. Preserve live owners and
