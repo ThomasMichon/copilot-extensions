@@ -8,6 +8,18 @@
     {
       "plugin": "agent-worktrees",
       "type": "minor"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
     }
   ]
 }
