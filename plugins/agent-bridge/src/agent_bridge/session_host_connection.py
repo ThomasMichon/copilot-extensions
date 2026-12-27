@@ -379,17 +379,14 @@ class _SessionHostConnectionMixin(
 
 
                 preference_options["local_target_settings"] = True
+            from .acp_defaults import with_repo_root
             core = _core()
+            repo_hint = work_dir if remote_child_argv is None and hosted_launch is None else getattr(target, "caller_worktree", None)
             client = core.AcpClient(
-                on_event=on_acp_event,
-                on_permission=permission_callback,
-                model_override=model,
-                effort_override=effort,
-                target_preferences=(
-                    local_preferences if local_preferences is not None
-                    else getattr(hello, "preference_receipt", None)
-                ),
-                **preference_options,
+                on_event=on_acp_event, on_permission=permission_callback,
+                model_override=model, effort_override=effort,
+                target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
+                **with_repo_root(preference_options, repo_hint),
             )
             # Surface a mid-session transport drop (loopback socket down, host +
             # child alive) as ``disconnected`` so the reattach driver fires (P1).

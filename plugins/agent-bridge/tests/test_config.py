@@ -101,6 +101,31 @@ def test_invalid_native_scheduling_selection_refuses_fallback(
         load_config(strict=strict)
 
 
+def test_acp_defaults_survive_config_rewrites_and_fail_closed_when_invalid(
+    config_home: Path,
+) -> None:
+    (config_home / "config.yaml").write_text(
+        yaml.safe_dump({"acp_defaults": {"model": "example-model", "reasoning_effort": "high"}}),
+        encoding="utf-8",
+    )
+    cfg = load_config(strict=True)
+    save_config(cfg)
+    reloaded = load_config(strict=True)
+    assert reloaded.acp_defaults.model == "example-model"
+    assert reloaded.acp_defaults.reasoning_effort == "high"
+
+    (config_home / "config.yaml").write_text(
+        yaml.safe_dump({"acp_defaults": {"model": "   "}}), encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid acp_defaults configuration"):
+        load_config(strict=False)
+
+    (config_home / "config.yaml").write_text("port: 0\n", encoding="utf-8")
+    (config_home / "acp-defaults.json").write_text('{"unknown": "x"}', encoding="utf-8")
+    issues = validate_config()
+    assert any("acp-defaults.json" in issue for issue in issues)
+
+
 class TestSessionModes:
     @staticmethod
     def policy(root: Path, modes: Any, *, legacy: bool = False, **extra: Any) -> Path:

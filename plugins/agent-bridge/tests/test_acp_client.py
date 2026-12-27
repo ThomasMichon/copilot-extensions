@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import Awaitable
 from importlib.metadata import version
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -998,6 +1000,106 @@ def test_resolve_model_config_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setenv("AGENT_BRIDGE_MODEL_PROPAGATE", "0")
     assert resolve_acp_model_config() == {}
+
+
+def test_resolve_model_config_reads_config_files_in_precedence_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bridge-cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+
+    # 1. Machine-local acp-defaults.json overrides host ~/.copilot/settings.json.
+    (cfg_dir / "acp-defaults.json").write_text(
+        json.dumps({"model": "dropin-model", "reasoning_effort": "medium"}),
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config() == {
+        "model": "dropin-model", "reasoning_effort": "medium",
+    }
+
+    # 2. Machine-local config.yaml#acp_defaults overrides acp-defaults.json per field.
+    (cfg_dir / "config.yaml").write_text(
+        "acp_defaults:\n  model: service-model\n",
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config() == {
+        "model": "service-model", "reasoning_effort": "medium",
+    }
+
+    # 3. In-repo .copilot-extensions/agent-bridge/config.yaml#acp_defaults wins over machine-local.
+    repo = tmp_path / "sample-repo"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config(repo_root=repo) == {
+        "model": "service-model", "reasoning_effort": "high",
+    }
+
+    # 4. Explicit env override still takes precedence when set.
+    monkeypatch.setenv("AGENT_BRIDGE_ACP_MODEL", "env-model")
+    assert resolve_acp_model_config(repo_root=repo) == {
+        "model": "env-model", "reasoning_effort": "high",
+    }
+
+
+def test_resolve_model_config_elevated_inherits_primary_acp_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    primary = tmp_path / "bridge-primary"
+    elevated = primary / "elevated"
+    elevated.mkdir(parents=True)
+    (primary / "acp-defaults.json").write_text(
+        json.dumps({"model": "primary-model", "reasoning_effort": "high"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(elevated))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    assert resolve_acp_model_config() == {
+        "model": "primary-model", "reasoning_effort": "high",
+    }
+
+
+def test_apply_model_config_uses_repo_root_acp_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "gpt-5.4", "reasoning_effort": "low"},
+    )
+    repo = tmp_path / "repo-with-defaults"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  model: claude-opus-4.8\n  reasoning_effort: max\n",
+        encoding="utf-8",
+    )
+    client = AcpClient(repo_root=repo)
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
+    client._acp_session_id = "sess-1"
+    _run(client._apply_model_config(_model_config_options()))
+    calls = {
+        c.kwargs["config_id"]: c.kwargs["value"]
+        for c in _mock_connection(client).set_config_option.call_args_list
+    }
+    assert calls == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
 
 
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:

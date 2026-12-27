@@ -770,12 +770,11 @@ class _SessionStartMixin:
                         mode="process",
                         boundary=getattr(target, "type", "unknown"),
                     )
+                    from .acp_defaults import with_repo_root
                     client = core.AcpClient(
-                        on_event=on_acp_event,
-                        on_permission=permission_callback,
-                        model_override=model,
-                        effort_override=effort,
-                        **client_preferences(target),
+                        on_event=on_acp_event, on_permission=permission_callback,
+                        model_override=model, effort_override=effort,
+                        **with_repo_root(client_preferences(target), getattr(target, "cwd", None)),
                     )
                     if permission_callback:
                         client.auto_approve = False
