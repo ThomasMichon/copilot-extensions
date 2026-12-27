@@ -359,15 +359,13 @@ def _live_references(
     }
 
 
-def _late_record_pair(
+def _late_record_paths(
     home: Path, entry: dict[str, Any], projects: set[tuple[str, str, str]],
-) -> tuple[Path, Path, str, str] | None:
-    fields = [
-        entry.get(key) for key in ("source", "target", "sourceRoot", "targetRoot", "sha256Before", "sha256After")
-    ]
+) -> tuple[Path, Path] | None:
+    fields = [entry.get(key) for key in ("source", "target", "sourceRoot", "targetRoot")]
     if not all(isinstance(value, str) for value in fields):
         return None
-    source, target, old_root, new_root, before, after = cast(list[str], fields)
+    source, target, old_root, new_root = cast(list[str], fields)
     legacy, new, old_base, new_base = map(Path, (source, target, old_root, new_root))
     suite = suite_root(home)
     if entry.get("rootKind") == "project":
@@ -392,9 +390,7 @@ def _late_record_pair(
     ) and rel.suffix == ".json"
     if not (tracking or attempt) or entry.get("kind") != "file":
         return None
-    if not _DIGEST.fullmatch(before) or not _DIGEST.fullmatch(after):
-        return None
-    return legacy, new, before, after
+    return legacy, new
 
 
 def _late_legacy_writes(home: Path) -> dict[str, Any]:
@@ -439,13 +435,22 @@ def _late_legacy_writes(home: Path) -> dict[str, Any]:
     inspected, unobserved, truncated = 0, 0, False
     findings: list[dict[str, str]] = []
     for row in entries:
-        pair = _late_record_pair(home, row, projects) if isinstance(row, dict) else None
+        if not isinstance(row, dict):
+            continue
+        pair = _late_record_paths(home, row, projects)
         if pair is None:
             continue
         if inspected + unobserved >= _LATE_PAIR_LIMIT:
             truncated = True
             break
-        legacy, new, before, after = pair
+        legacy, new = pair
+        before, after = row.get("sha256Before"), row.get("sha256After")
+        if (
+            not isinstance(before, str) or not _DIGEST.fullmatch(before)
+            or not isinstance(after, str) or not _DIGEST.fullmatch(after)
+        ):
+            unobserved += 1
+            continue
         try:
             legacy_data = _read_file(legacy, _LATE_FILE_BYTES)
             if legacy_data is None or (legacy_hash := hashlib.sha256(legacy_data).hexdigest()) == before:

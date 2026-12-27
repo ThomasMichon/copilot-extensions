@@ -176,6 +176,19 @@ def test_opt_in_late_write_preview_distinguishes_legacy_edits_from_conflicts(
     assert partial["state"] == "partial" and partial["truncated"] and partial["inspected"] == 1
     assert before == _file_inventory(tmp_path)
 
+    monkeypatch.setattr(convergence, "_LATE_PAIR_LIMIT", 128)
+    for record in journal["entries"]:
+        if record["source"] == str(legacy / track):
+            record.pop("sha256Before")
+        else:
+            record["sha256After"] = "not-a-digest"
+    states.write_journal(tmp_path, journal)
+    invalid = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )["late_legacy_writes"]
+    assert invalid["state"] == "partial" and invalid["inspected"] == 0
+    assert invalid["unobserved"] == 2 and not invalid["truncated"] and not invalid["findings"]
+
 
 def test_late_write_preview_refuses_untrusted_selection_id(tmp_path: Path) -> None:
     _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
