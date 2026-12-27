@@ -28,8 +28,9 @@ so they add at most a few seconds to it, and the second read is skipped when
 the first did not answer. A read that times out, fails or does not fit the
 budget leaves ``engine_id`` out; it never fails the reply, so a slow
 ``docker info`` cannot hide the inspect result from an older bridge's
-``is_running()``. Runtime-driver discovery, which runs first, keeps its own
-bound.
+``is_running()``. For a name with no owning driver namespace, discovery gets
+four seconds plus a shared one-second settlement allowance. Owning-driver
+discovery keeps its normal deadline and failure semantics.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ _ENGINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}")
 
 
 _INSPECT_TIMEOUT_S = 30.0
+_FALLBACK_DISCOVERY_TIMEOUT_S = 4.0
 # Both optional engine-ID reads together: at most this much on top of the
 # inspect's bound, well short of the bridge's 45 s provider deadline.
 _ENGINE_ID_BUDGET_S = 4.0
@@ -116,7 +118,7 @@ def run(args: argparse.Namespace, drivers: Any, config: Any) -> int:
     pinned = args.expected_container_id
     if pinned is not None and not _FULL_ID.fullmatch(pinned):
         raise ValueError("--expected-container-id must be a full 64-hex container id")
-    drivers.discover(config, member=args.name)
+    drivers.discover(config, member=args.name, fallback_timeout=_FALLBACK_DISCOVERY_TIMEOUT_S)
     docker_owned = drivers.owner_of(args.name) is None
     if pinned is not None and drivers.owner_of(pinned) is not None:
         docker_owned = False
