@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import IO, Any, cast
 
 import pytest
 from _footprint_migration_fixtures import isolate_home
@@ -46,10 +47,10 @@ def test_repair_quarantines_proven_generation_and_unblocks_admission(
     if unreadable:
         original_open = Path.open
 
-        def fail_fence_reads(path: Path, *args, **kwargs):
+        def fail_fence_reads(path: Path, *args: Any, **kwargs: Any) -> IO[Any]:
             if path == fence:
                 raise PermissionError("fixture cannot read fence bytes")
-            return original_open(path, *args, **kwargs)
+            return cast(IO[Any], original_open(path, *args, **kwargs))
 
         monkeypatch.setattr(Path, "open", fail_fence_reads)
         monkeypatch.setattr(follow, "_FENCE_READ_PAUSE", 0)
@@ -148,7 +149,7 @@ def test_repair_refuses_replaced_object_even_with_identical_bytes(
     content = fence.read_bytes()
     enter = migration.Maintenance.enter
 
-    def replace_before_action(maintenance, seconds):
+    def replace_before_action(maintenance: migration.Maintenance, seconds: int) -> None:
         enter(maintenance, seconds)
         follow._write(fence, content)
 
@@ -179,7 +180,7 @@ def test_an_interrupted_publication_keeps_the_current_witness(
     replace = follow._replace
     before = owners.read(fence)
 
-    def interrupted(source, target, attempts=40):
+    def interrupted(source: str, target: Path, attempts: int = 40) -> None:
         if target == fence:
             raise PermissionError("fixture publication blocked")
         replace(source, target, attempts)

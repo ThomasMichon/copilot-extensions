@@ -246,7 +246,7 @@ def test_fence_renewal_retries_only_after_rechecking_current_owner(
     original = follow._write
     attempts: list[str] = []
 
-    def write(path: Path, data: bytes, **options) -> None:
+    def write(path: Path, data: bytes, **options: Any) -> None:
         if path.name == "fence":
             attempts.append(data.decode("ascii"))
             if len(attempts) == 1:

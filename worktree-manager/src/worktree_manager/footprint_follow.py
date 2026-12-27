@@ -446,13 +446,14 @@ def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5
             if fence is None or fence["migrationId"] != migration_id or fence["pid"] != os.getpid():
                 return None
             observed = now()
-            observed_limit = fence["expiresAt"] - margin
+            expiry = int(fence["expiresAt"])
+            observed_limit = expiry - margin
             wall_limit = observed_limit if wall_limit is None else min(wall_limit, observed_limit)
             bound = time.monotonic() + (wall_limit - observed)
             deadline = bound if deadline is None else min(deadline, bound)
             if remaining() <= 0:
                 return None
-            expires = max(fence["expiresAt"], int(observed + max(1.0, seconds)))
+            expires = max(expiry, int(observed + max(1.0, seconds)))
             _publish_fence(home, migration_id, expires, before_replace=check_deadline)
             return expires
         except InvalidFenceRecord:

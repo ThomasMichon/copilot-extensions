@@ -334,8 +334,8 @@ def test_copy_retries_io_until_its_fence_margin_and_journals_the_error(
     legacy_profile(home)
     clock = _fake_clock(monkeypatch)
     monkeypatch.setattr(migration, "_FENCE_MARGIN_SECONDS", 45)
-    monkeypatch.setattr(follow.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
-    original_copy, original_replace = states.copy_file, follow._replace
+    monkeypatch.setattr(time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    original_copy, original_replace = getattr(states, "copy_file"), follow._replace
     boundary: list[float] = []
     attempted: list[float] = []
 
