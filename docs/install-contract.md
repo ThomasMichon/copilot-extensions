@@ -912,6 +912,13 @@ directory and interpreter/installer path limits before constructing, and
 refuses an application root that is still too long. Short-slot activation
 and retirement are not enabled by staging.
 
+The slot-local retention bootstrap can open a short application slot only
+when its ownership receipt binds the current logical selector to that
+directory and the caller supplies the exact build identity. It leases the
+logical generation and admits only that slot's interpreter environment. It
+does not select a staged candidate, publish a global launcher, or reclaim a
+slot; global launcher and retirement compatibility remain separate.
+
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
 `installation-activation.json`, launchers, services, state, or tombstones. It

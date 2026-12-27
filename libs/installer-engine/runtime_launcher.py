@@ -10,13 +10,13 @@ import runpy
 import stat
 import sys
 from pathlib import Path
+from types import ModuleType
 
 GUI_BOOTSTRAP_VERSION = 1
 
 
-def _gui_environment(runtime, root: Path, slot: Path) -> None:
+def _gui_environment(python: Path | None) -> None:
     """Bind the physical Windows GUI host to this retained virtual environment."""
-    python = runtime.slot_python(root, slot.name)
     if sys.platform != "win32" or python is None:
         raise RuntimeError("GUI retention bootstrap requires a Windows runtime")
     environment = python.parent.parent
@@ -75,6 +75,14 @@ def runtime_identity(slot: Path) -> str:
     return generation + ":" + hashlib.sha256(completion).hexdigest()
 
 
+def _selected_short_generation(runtime: ModuleType, root: Path, slot: Path) -> str:
+    reader = runtime._runtime_component("_short_runtime_slot")
+    version: str = reader.read_short_runtime_version(slot)
+    if runtime.current_version(root, _read_short=True) != version:
+        raise RuntimeError("Retained short application must already be the current generation")
+    return version
+
+
 def main() -> None:
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         raise RuntimeError("Runtime retention bootstrap requires -I -S -B")
@@ -103,20 +111,35 @@ def main() -> None:
     runtime = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = runtime
     spec.loader.exec_module(runtime)
-    marker = runtime.read_marker(root, slot.name)
-    if marker is None or not runtime.is_complete(root, slot.name) or not marker.get("payload_hash"):
+    short = slot.name.casefold().startswith("~s-")
+    if short and expected_identity is None:
+        raise RuntimeError("Retained short application requires a selected build identity")
+    version = _selected_short_generation(runtime, root, slot) if short else slot.name
+    marker = (
+        runtime._read_marker_at(slot / runtime.COMPLETE_MARKER, version)
+        if short else runtime.read_marker(root, version)
+    )
+    if marker is None or not marker.get("payload_hash") or (
+        not short and not runtime.is_complete(root, version)
+    ):
         raise RuntimeError("Runtime retention bootstrap requires attributable completion")
-    with runtime.retention_lease(root, slot.name, payload_hash=marker["payload_hash"]):
+    with runtime.retention_lease(
+        root, version, payload_hash=marker["payload_hash"], **({"short_slot": slot} if short else {}),
+    ):
+        if short:
+            _selected_short_generation(runtime, root, slot)
         if expected_identity is not None and runtime_identity(slot) != expected_identity:
             raise RuntimeError("Retained runtime build identity changed")
+        python = runtime._slot_python_at(slot) if short else runtime.slot_python(root, version)
         if gui_runtime:
             if expected_identity is None:
                 raise RuntimeError("GUI retention bootstrap requires a selected build identity")
-            _gui_environment(runtime, root, slot)
+            _gui_environment(python)
+        elif short and (python is None or not Path(sys.executable).samefile(python)):
+            raise RuntimeError("Retained short application requires its own interpreter")
         import site
 
         site.main()
-        python = runtime.slot_python(root, slot.name)
         if python is None or not Path(sys.prefix).samefile(python.parent.parent):
             raise RuntimeError("Retained runtime interpreter resolved outside its slot")
         if arguments[0] == "-m":
