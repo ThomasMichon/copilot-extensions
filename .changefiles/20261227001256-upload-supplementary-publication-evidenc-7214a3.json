@@ -1,0 +1,9 @@
+{
+  "comment": "Upload supplementary publication evidence against the verified release ID",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
