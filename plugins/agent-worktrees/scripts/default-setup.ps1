@@ -407,9 +407,13 @@ function Resolve-CopilotApplication {
        a concrete CLI, retaining the original fallback when none is available.
        On Windows, reject non-executable shims (such as extensionless npm POSIX
        shell scripts) before recording fallbacks or returning a candidate. #>
+    $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
     $commands = @(Get-Command copilot -CommandType Application -All `
         -ErrorAction SilentlyContinue)
-    $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+    if ($isWindowsHost) {
+        $commands += @(Get-Command copilot -CommandType ExternalScript -All `
+            -ErrorAction SilentlyContinue)
+    }
     $windowsNative = @('.exe', '.com')
     $windowsWrappers = @('.cmd', '.bat', '.ps1')
     $windowsAllowed = $windowsNative + $windowsWrappers

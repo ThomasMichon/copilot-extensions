@@ -29,7 +29,14 @@ def _run_resolver(tmp_path: Path, candidates: list[dict[str, str]]) -> str:
         "$node.Name -eq 'Resolve-CopilotApplication'},$true)\n"
         ". ([scriptblock]::Create($resolver.Extent.Text))\n"
         "$script:candidates=@(ConvertFrom-Json -InputObject $CandidateJson)\n"
-        "function Get-Command { $script:candidates }\n"
+        "function Get-Command {\n"
+        "  param([string]$Name,[string[]]$CommandType,[switch]$All,$ErrorAction)\n"
+        "  $script:candidates | Where-Object {\n"
+        "    $ext=[IO.Path]::GetExtension([string]$_.Source)\n"
+        "    $kind=if ($ext -eq '.ps1') { 'ExternalScript' } else { 'Application' }\n"
+        "    (-not $CommandType) -or ($kind -in $CommandType)\n"
+        "  }\n"
+        "}\n"
         "$resolved = Resolve-CopilotApplication\n"
         "if ($null -ne $resolved) { $resolved.Source }\n",
         encoding="utf-8",
@@ -192,3 +199,53 @@ def test_default_setup_launches_npm_cmd_when_sibling_unix_shim_is_on_path(
     )
     assert proc.returncode == 0, proc.stderr
     assert marker.read_text(encoding="utf-8").strip() == "launched-cmd"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows real-PATH .ps1 fallback regression")
+def test_default_setup_launches_npm_ps1_when_only_ps1_and_unix_shim_are_on_path(
+    tmp_path: Path,
+) -> None:
+    """Real-PATH check (no Get-Command stub): when PATH contains only `copilot.ps1`
+    and an extensionless `copilot` POSIX shim, default-setup.ps1 discovers
+    `copilot.ps1` via ExternalScript and launches it cleanly."""
+    shell = shutil.which("pwsh")
+    if not shell:
+        pytest.skip("pwsh is unavailable")
+
+    npm_dir = tmp_path / "npm-ps1-only"
+    npm_dir.mkdir()
+    marker = tmp_path / "launched-ps1-marker.txt"
+    (npm_dir / "copilot").write_text(
+        "#!/bin/sh\necho unix-shim-should-not-run\nexit 99\n",
+        encoding="utf-8",
+    )
+    (npm_dir / "copilot.ps1").write_text(
+        "Set-Content -LiteralPath $env:COPILOT_LAUNCH_MARKER -Value 'launched-ps1' -Encoding UTF8\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    system32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    env = os.environ.copy()
+    env.pop("AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT", None)
+    env["PATH"] = os.pathsep.join((str(npm_dir), system32))
+    env["HOSTNAME"] = "test-host"
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env["COPILOT_LAUNCH_MARKER"] = str(marker)
+
+    proc = subprocess.run(
+        [
+            shell, "-NoProfile", "-NoLogo", "-File",
+            str(_DEFAULT_SETUP), "-Machine", "test",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert marker.read_text(encoding="utf-8-sig").strip() == "launched-ps1"
