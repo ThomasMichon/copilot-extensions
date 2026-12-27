@@ -6,4 +6,4 @@ from pathlib import Path
 
 from fleet_manager.gateway_ssh.topology import main
 
-raise SystemExit(main("setup", module_dir=Path(__file__).resolve().parent))
+raise SystemExit(main("setup", module_dir=Path(__file__).resolve().parent, packaged_members=True))

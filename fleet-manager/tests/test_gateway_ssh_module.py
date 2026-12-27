@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import json
+import runpy
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,11 +33,153 @@ from fleet_manager.gateway_ssh import (
     public_key,
     topology,
 )
+from fleet_manager.gateway_ssh.member_driver import MemberProfilePublication
+from fleet_manager.gateway_ssh.member_entrypoint import MemberOwner
+from fleet_manager.planning import canonical, digest
+from fleet_manager.ssh_directory import DirectoryUpdate
 
 
 def _ed25519(seed_byte: int) -> str:
     raw = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + bytes([seed_byte]) * 32
     return "ssh-ed25519 " + base64.b64encode(raw).decode("ascii")
+
+
+def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    names = [f"node-{index}" for index in range(9)]
+    machines: dict[str, Any] = {"controller": {"environment": "linux"}}
+    for name in names:
+        machines[name] = {"environment": "linux", "ssh": {
+            "driver": {"plugin": "fleet-manager", "module": "gateway-ssh"},
+            "gateway": {"inbound": True},
+        }}
+    machines["node-7"]["ssh"]["gateway"]["via"] = "node-1"
+    members = names[:8]
+    registry = {"machines": machines, "ssh_domains": {"mesh": {
+        "controller": "controller", "members": members, "gateway": {},
+    }}}
+    path = tmp_path / "machines.json"
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    policy_rows: list[dict[str, Any]] = [{
+        "machine": name, "environment": "linux", "driver": "gateway", "role": "interactive",
+        "inbound": True, "outbound": name != "node-7",
+        "controller": "controller", "gateway_egress": name != "node-7",
+    } for name in names]
+    policy_rows[7]["host_hop"] = {"machine": "node-1", "environment": "linux"}
+    policy = {
+        "schema": "fleet-manager.gateway-ssh-policy", "version": 1, "revision": "fixture",
+        "controllers": ["controller"], "machines": policy_rows,
+    }
+    policy_digest = digest(policy)
+
+    def update(revision: int, count: int) -> DirectoryUpdate:
+        return DirectoryUpdate.parse(canonical({
+            "schema": "agent-ssh.service-directory", "version": 1, "policy": policy,
+            "directory": {
+                "schema": "fleet-manager.gateway-ssh-directory", "version": 1,
+                "controller": "controller", "revision": revision, "policy_digest": policy_digest,
+                "machines": [{
+                    "machine": name, "environment": "linux", "alias": name, "user": "example",
+                    "public_key": _ed25519(index + 1), "host_key": _ed25519(index + 21),
+                    "reverse_port": 24100 + index,
+                } for index, name in enumerate(names[:count])],
+            },
+        }))
+
+    class FixtureBackend:
+        def load(self, selected: Path) -> object:
+            return json.loads(selected.read_text(encoding="utf-8"))
+
+    class FixtureDirectory:
+        current: DirectoryUpdate | None = None
+
+        async def wait(self, after: int, *, seconds: int) -> DirectoryUpdate | None:
+            assert (after, seconds) == (0, 0)
+            return self.current
+
+    reader = FixtureDirectory()
+    revisions: list[int] = []
+    config_d = tmp_path / "ssh" / "config.d"
+    config_d.mkdir(parents=True)
+    ssh_config = config_d.parent / "config"
+    unrelated = config_d / "20-unrelated.conf"
+    unrelated.write_text("Host unrelated\n", encoding="utf-8")
+
+    def validate_directory(selected: DirectoryUpdate) -> None:
+        if revisions and selected.revision < revisions[-1]:
+            raise ValueError("fixture refused an older revision")
+
+    def publish(selected: DirectoryUpdate, profile: MemberProfilePublication) -> None:
+        assert profile.fragment.parent == config_d and profile.known_hosts.parent == config_d.parent
+        if not revisions:
+            assert not profile.fragment.exists() and not profile.known_hosts.exists()
+        profile.fragment.write_text(profile.fragment_text, encoding="utf-8")
+        profile.known_hosts.write_text(profile.known_hosts_text, encoding="utf-8")
+        ssh_config.write_text("Include config.d/*\n", encoding="utf-8")
+        revisions.append(selected.revision)
+
+    owner = MemberOwner(
+        directory=reader, policy_digest=policy_digest, environment="linux",
+        public_key=_ed25519(1), config_d=config_d, gateway_alias="gateway",
+        identity_file=tmp_path / "identity", validate_directory=validate_directory,
+        profiles_active=lambda: ssh_config.read_text(encoding="utf-8") == "Include config.d/*\n",
+        supervisor_healthy=lambda: True, publish=publish,
+    )
+    saved_main = topology.main
+    owners: dict[str, MemberOwner] = {}
+    monkeypatch.setattr(topology, "AgentSshBackend", lambda _module: FixtureBackend())
+    monkeypatch.setattr(
+        topology, "main", lambda *args, **kwargs: saved_main(*args, **kwargs, member_owners=owners),
+    )
+    module = driver_module_path("gateway-ssh")
+    assert module is not None
+
+    def entrypoint(verb: str, *options: str) -> dict[str, Any]:
+        script = module.parent / f"{verb}.py"
+        monkeypatch.setattr(sys, "argv", [str(script), "--machine", "node-0", "--machines", str(path), *options])
+        with pytest.raises(SystemExit) as exited:
+            runpy.run_path(str(script), run_name="__main__")
+        result: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert exited.value.code == topology.STATE_EXIT[result["state"]]
+        return result
+
+    assert "directory unavailable" in entrypoint("status")["detail"]
+    owners["mesh"] = owner
+    assert "directory unavailable" in entrypoint("setup", "--apply")["detail"]
+    reader.current = update(1, 8)
+    assert "missing peer profiles" in entrypoint("status")["detail"]
+    assert entrypoint("setup")["state"] == "planned" and revisions == []
+    assert entrypoint("setup", "--apply")["state"] == "applied"
+    assert revisions == [1] and entrypoint("status")["state"] == "ready"
+    ssh_config.write_text("# Fixture Include removed\n", encoding="utf-8")
+    assert "profiles are not active" in entrypoint("status")["detail"]
+    ssh_config.write_text("Include config.d/*\n", encoding="utf-8")
+    fragment = config_d / "50-fleet-gateway-mesh.conf"
+    original = fragment.read_text(encoding="utf-8")
+    assert "Host node-7\n" in original and "ProxyJump node-1\n" in original
+    modified = original + "# fixture drift\n"
+    fragment.write_text(modified, encoding="utf-8")
+    assert "fragment is stale" in entrypoint("status")["detail"]
+    assert fragment.read_text(encoding="utf-8") == modified
+    fragment.write_text(original, encoding="utf-8")
+    pins = (config_d.parent / "known_hosts.fleet-gateway-mesh").read_text(encoding="utf-8")
+
+    members.append("node-8")
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    assert "unenrolled peers: node-8" in entrypoint("status")["detail"]
+    reader.current = update(2, 9)
+    assert "missing peer profiles: node-8" in entrypoint("status")["detail"]
+    assert entrypoint("setup", "--apply")["state"] == "applied"
+    assert entrypoint("status")["state"] == "ready"
+    assert all(line in (config_d.parent / "known_hosts.fleet-gateway-mesh").read_text(
+        encoding="utf-8",
+    ) for line in pins.splitlines())
+    assert "Host node-8\n" in fragment.read_text(encoding="utf-8")
+    assert unrelated.read_text(encoding="utf-8") == "Host unrelated\n"
+    reader.current = update(1, 8)
+    assert "directory unavailable" in entrypoint("setup", "--apply")["detail"]
+    assert revisions == [1, 2]
 
 
 def _peer(name: str, port: int, seed_base: int) -> dict[str, Any]:

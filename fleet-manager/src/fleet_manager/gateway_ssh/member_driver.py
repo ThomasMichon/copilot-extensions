@@ -51,6 +51,14 @@ class MemberTopology:
     peers: tuple[PeerDeclaration, ...]
 
 
+@dataclass(frozen=True)
+class MemberProfilePublication:
+    fragment: Path
+    fragment_text: str
+    known_hosts: Path
+    known_hosts_text: str
+
+
 def _valid_user(value: Any, fallback: str) -> str:
     candidate = str(value or fallback)
     if not _SAFE_USER.fullmatch(candidate):
@@ -424,8 +432,11 @@ def converge_member_profiles(
     known_hosts_path: Path | None = None,
     ssh_config: Path | None = None,
     profile_writer: Callable[[Path, str], None] | None = None,
+    publish: Callable[[MemberProfilePublication], None] | None = None,
 ) -> dict[str, Any]:
     """Emit managed peer profiles while preserving accepted pins and unrelated files."""
+    if publish is not None and profile_writer is not None:
+        raise Refused("multiple-member-profile-writers")
     resolved_d = config_d.expanduser().resolve()
     kh_path = (
         known_hosts_path.expanduser().resolve()
@@ -443,13 +454,16 @@ def converge_member_profiles(
         existing_pins=existing_pins,
     )
     frag_path = resolved_d / fragment_filename(topology.domain)
-    if kh_text:
-        _atomic_write(kh_path, kh_text, mode=0o600)
-    if profile_writer is not None:
-        profile_writer(frag_path, fragment_text)
+    if publish is not None:
+        publish(MemberProfilePublication(frag_path, fragment_text, kh_path, kh_text))
     else:
-        _atomic_write(frag_path, fragment_text, mode=0o600)
-        _ensure_root_ssh_include(resolved_d, ssh_config=ssh_config)
+        if kh_text:
+            _atomic_write(kh_path, kh_text, mode=0o600)
+        if profile_writer is not None:
+            profile_writer(frag_path, fragment_text)
+        else:
+            _atomic_write(frag_path, fragment_text, mode=0o600)
+            _ensure_root_ssh_include(resolved_d, ssh_config=ssh_config)
 
     return {
         "schema": MEMBER_SCHEMA,
