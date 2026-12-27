@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Callable
@@ -148,10 +149,12 @@ class AcpPreferencesMixin:
             desired = dict(self.confirmed_preferences)
         else:
             try:
-                desired = (
-                    dict(caller_preferences) if caller_preferences is not None
-                    else self._resolve_caller_preferences()
-                )
+                if caller_preferences is not None:
+                    desired = dict(caller_preferences)
+                elif getattr(self, "_pre_resolved_caller_preferences", None) is not None:
+                    desired = self._resolve_caller_preferences()
+                else:
+                    desired = await asyncio.to_thread(self._resolve_caller_preferences)
             except Exception as exc:
                 log.debug("ACP model-config resolution failed: %s", exc)
                 desired = {}

@@ -270,6 +270,8 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
     def _resolve_caller_preferences(self) -> dict[str, str]:
         if self._remote_transport is not None:
             return {}
+        if self._pre_resolved_caller_preferences is not None:
+            return dict(self._pre_resolved_caller_preferences)
         return resolve_acp_model_config(repo_root=self._repo_root) if self._repo_root is not None else resolve_acp_model_config()
 
     MAX_STDERR_LINES = 50
@@ -300,6 +302,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         provider_intent: bool = False,
         local_target_settings: bool = False,
         repo_root: str | os.PathLike[str] | None = None,
+        caller_preferences: dict[str, str] | None = None,
     ) -> None:
         self._on_event = on_event
         self._on_permission = on_permission
@@ -311,6 +314,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         self.model_override = model_override
         self.effort_override = effort_override
         self._repo_root = repo_root
+        self._pre_resolved_caller_preferences = dict(caller_preferences) if caller_preferences is not None else None
         self._initialize_preferences(
             preference_source, context_override, target_preferences,
             launch_preferences, confirmed_preferences, provider_intent,

@@ -131,6 +131,7 @@ class _SessionHostConnectionMixin(
         suppress_replay: bool = True,
         keep_auto_approve: bool = False,
         session_cwd: str | None = None,
+        controller_cwd: str | None = None,
         on_registered: Callable[[Any], None] | None = None,
     ) -> tuple[AcpClient, str]:
         """:meth:`_connect_via_session_host` under ``custody`` (``None`` for an owned launch)."""
@@ -379,14 +380,18 @@ class _SessionHostConnectionMixin(
 
 
                 preference_options["local_target_settings"] = True
-            from .acp_defaults import with_repo_root
+            from .acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
             core = _core()
-            repo_hint = work_dir if remote_child_argv is None and hosted_launch is None else getattr(target, "caller_worktree", None)
+            repo_hint = await resolve_local_repo_hint(
+                target, local_cwd=work_dir, controller_cwd=controller_cwd,
+                remote=(remote_child_argv is not None or hosted_launch is not None),
+            )
+            client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
             client = core.AcpClient(
                 on_event=on_acp_event, on_permission=permission_callback,
                 model_override=model, effort_override=effort,
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
-                **with_repo_root(preference_options, repo_hint),
+                **client_opts,
             )
             # Surface a mid-session transport drop (loopback socket down, host +
             # child alive) as ``disconnected`` so the reattach driver fires (P1).

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -108,6 +109,8 @@ def _default_acp_client_factory(
     auto_approve: bool = True,
     model_override: str | None = None,
     effort_override: str | None = None,
+    repo_root: str | os.PathLike[str] | None = None,
+    caller_preferences: dict[str, str] | None = None,
 ) -> Any:
     from agent_bridge.acp_client import AcpClient
 
@@ -116,6 +119,8 @@ def _default_acp_client_factory(
         on_permission=permission_callback,
         model_override=model_override,
         effort_override=effort_override,
+        repo_root=repo_root,
+        caller_preferences=caller_preferences,
     )
     client.auto_approve = bool(auto_approve)
     return client
@@ -283,12 +288,18 @@ class AcpSessionDriver:
                 streams.on_transport_lost = self._handle_transport_lost
                 streams.on_child_exit = self._handle_child_exit
 
+                from agent_bridge.acp_defaults import prepare_driver_acp_options
+
+                acp_options = await prepare_driver_acp_options(
+                    self._config.cwd, self._acp_client_factory,
+                )
                 client = self._acp_client_factory(
                     on_event=self._config.on_acp_event,
                     permission_callback=self._permission_callback,
                     auto_approve=self._auto_approve,
                     model_override=self._config.model_override,
                     effort_override=self._config.effort_override,
+                    **acp_options,
                 )
                 self._connecting_client = client
                 if adopt and self._acp_session_id is not None:

@@ -1102,6 +1102,172 @@ def test_apply_model_config_uses_repo_root_acp_defaults(
     assert calls == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
 
 
+def test_apply_model_config_keeps_event_loop_responsive_during_slow_defaults_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    _clear_model_env(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_resolve(*, repo_root: Any = None) -> dict[str, str]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+
+    monkeypatch.setattr("agent_bridge.acp_client.resolve_acp_model_config", slow_resolve)
+    repo = tmp_path / "slow-repo"
+    (repo / ".git").mkdir(parents=True)
+
+    async def scenario() -> dict[str, str]:
+        from agent_bridge.acp_defaults import prepare_caller_acp_options
+
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            for _ in range(3):
+                ticks += 1
+                await asyncio.sleep(0.01)
+            release.set()
+
+        ticker_task = asyncio.create_task(ticker())
+        opts = await prepare_caller_acp_options({"preference_source": "caller-settings"}, repo)
+        await ticker_task
+        assert ticks == 3
+        assert opts["repo_root"] == repo
+        assert opts["caller_preferences"] == {
+            "model": "claude-opus-4.8", "reasoning_effort": "max",
+        }
+        client = AcpClient(**opts)
+        connection = MagicMock()
+        connection.set_config_option = AsyncMock()
+        client._connection = connection
+        client._acp_session_id = "sess-1"
+        monkeypatch.setattr(
+            "agent_bridge.acp_client.resolve_acp_model_config",
+            lambda **_kw: (_ for _ in ()).throw(AssertionError("should reuse pre-resolved defaults")),
+        )
+        await client._apply_model_config(_model_config_options())
+        return {
+            c.kwargs["config_id"]: c.kwargs["value"]
+            for c in connection.set_config_option.call_args_list
+        }
+
+    assert _run(scenario()) == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+
+
+def test_remote_repo_hint_uses_controller_checkout_not_remote_cwd_or_affinity_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    unrelated = tmp_path / "unrelated-host-repo"
+    (unrelated / ".git").mkdir(parents=True)
+    unrelated_cfg = unrelated / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    unrelated_cfg.parent.mkdir(parents=True)
+    unrelated_cfg.write_text("acp_defaults:\n  model: wrong-unrelated-model\n", encoding="utf-8")
+
+    controller = tmp_path / "controller-repo"
+    (controller / ".git").mkdir(parents=True)
+    ctrl_cfg = controller / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    ctrl_cfg.parent.mkdir(parents=True)
+    ctrl_cfg.write_text(
+        "acp_defaults:\n  model: controller-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    target = SpawnTarget(
+        type="ssh", cwd=str(unrelated), caller_worktree="affinity-worktree-id",
+    )
+
+    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+        return str(controller)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    async def scenario() -> None:
+        hint_explicit = await resolve_local_repo_hint(
+            target, local_cwd=str(unrelated), controller_cwd=str(controller), remote=True,
+        )
+        assert hint_explicit == str(controller)
+
+        hint_resolved = await resolve_local_repo_hint(
+            target, local_cwd=str(unrelated), controller_cwd=None, remote=True,
+        )
+        assert hint_resolved == str(controller)
+        opts = await prepare_caller_acp_options({"preference_source": "caller-settings"}, hint_resolved)
+        assert opts["repo_root"] == controller
+        assert opts["caller_preferences"] == {
+            "model": "controller-model", "reasoning_effort": "high",
+        }
+
+    _run(scenario())
+
+
+def test_core_v2_acp_driver_passes_repo_root_and_caller_preferences(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    repo = tmp_path / "v2-repo"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  model: v2-repo-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    captured: list[AcpClient] = []
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = _default_acp_client_factory(**kwargs)
+        created.start_streams = AsyncMock()
+        created.new_session = AsyncMock(return_value="acp-v2-1")
+        captured.append(created)
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=42)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(cwd=str(repo)),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+
+    assert _run(driver.connect()) == "acp-v2-1"
+    assert len(captured) == 1
+    assert captured[0]._repo_root == repo
+    assert captured[0]._resolve_caller_preferences() == {
+        "model": "v2-repo-model", "reasoning_effort": "high",
+    }
+
+
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
