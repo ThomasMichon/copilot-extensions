@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,25 @@ def _admitted_new_path(relative: Path) -> bool:
         len(parts) == 3 and parts[0] == "launch-attempts"
         and _ATTEMPT.fullmatch(parts[1]) is not None and _OPERATION.fullmatch(parts[2]) is not None
     )
+
+
+def owned_targets(journal: dict[str, Any], state: states.StateMap) -> Iterator[Path]:
+    """Keep verified reconciled creations owned even when rollback had no copy to make."""
+    baseline = journal.get("reconciled")
+    if journal.get("schema") != states.RECONCILED_JOURNAL_SCHEMA or not isinstance(baseline, dict):
+        return
+    for source, record in baseline.items():
+        target = record.get("selected") if isinstance(record, dict) else None
+        if not isinstance(source, str) or not isinstance(target, str):
+            continue
+        legacy, selected = Path(source), Path(target)
+        if legacy.is_absolute() and selected.is_absolute() and states.reconciled_digest(journal, legacy, selected):
+            for root in state.roots:
+                if legacy.is_relative_to(root.legacy):
+                    relative = legacy.relative_to(root.legacy)
+                    if selected == root.new / relative and _admitted_new_path(relative) and root.reverse(relative.parts):
+                        yield selected
+                        break
 
 
 def pairs(

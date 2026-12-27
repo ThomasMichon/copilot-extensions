@@ -525,14 +525,17 @@ def forward_pairs(
     return pairs
 
 
-def _known(home: Path) -> set[str]:
+def _known(home: Path, state: StateMap) -> set[str]:
     """Paths an earlier journal owns: every source, and targets whose copy completed.
 
     A planned target is owned only once its copy finished, so a foreign file that
     later appears where a failed copy never wrote is not mistaken for migrated state.
     """
+    from .footprint_reconciliation_records import owned_targets
+
     known: set[str] = set()
     for journal in read_journals(home):
+        known.update(_key(path) for path in owned_targets(journal, state))
         migration_id = journal.get("migrationId")
         done = _completed(migration_dir(home, migration_id)) if isinstance(
             migration_id, str
@@ -642,7 +645,7 @@ def _admitted(state: StateMap, target: Path) -> bool:
 
 def foreign_state(home: Path, state: StateMap) -> list[str]:
     """New-side state files that no earlier journal of this migration accounts for."""
-    known = _known(home)
+    known = _known(home, state)
     return sorted({str(path) for _root, _rel, path in _new_side(state) if _key(path) not in known})
 
 
@@ -671,7 +674,7 @@ def copy_forward(
     existing = [path for _root, _rel, path in _new_side(state, skipped)]
     # Checked again here, after quiesce: a file that appeared at any new-side path
     # since preflight, a planned target included, is never overwritten or moved.
-    known = _known(home)
+    known = _known(home, state)
     unknown = [str(path) for path in existing if _key(path) not in known]
     if unknown:
         raise RuntimeError(f"new side holds state no journal accounts for: {unknown[:20]}")

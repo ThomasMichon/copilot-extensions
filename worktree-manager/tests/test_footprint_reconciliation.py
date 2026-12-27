@@ -119,6 +119,27 @@ def test_pre_switch_writer_reconciles_then_rolls_back_without_losing_conflicts(
     assert (legacy / relative_attempt).read_text("utf-8") == "{}\n"
 
 
+def test_unchanged_reconciled_creation_remains_owned_on_reapply(home: Path) -> None:
+    legacy, selected, relative_attempt = _paths(home)
+    forward = run(migration.apply, home, FakeSteps(home))
+    assert forward["outcome"] == "applied", forward
+    content = '{"state": "late"}\n'
+    write(legacy / relative_attempt, content)
+    before = _preview(home)
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "reconciled", fixed
+    assert (selected / relative_attempt).read_text("utf-8") == content
+
+    rollback = run(migration.rollback, home, FakeSteps(home))
+    assert rollback["outcome"] == "rolled-back", rollback
+    assert all(row["source"] != str(selected / relative_attempt) for row in journal(rollback)["entries"])
+    planned = run(migration.plan, home, FakeSteps(home))
+    assert planned["ready"], planned["refusals"]
+    reapplied = run(migration.apply, home, FakeSteps(home))
+    assert reapplied["outcome"] == "applied", reapplied
+    assert (selected / relative_attempt).read_text("utf-8") == content
+
+
 def test_confirm_refuses_a_replaced_selection_preimage(home: Path) -> None:
     legacy, selected, _ = _paths(home)
     rel = Path("worktrees/track.yaml")
