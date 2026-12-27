@@ -562,13 +562,6 @@ def _drain(context: Context) -> processes.Census:
     )
 
 
-def _stopped(found: processes.Census) -> dict[str, Any]:
-    return {
-        "outcome": "stopped-before-copy", "reason": "writers-still-running",
-        "holders": [_process_record(process) for process in found.holders],
-    }
-
-
 def _settle(context: Context) -> dict[str, Any] | None:
     """Drain writers, then rebuild the state map from what they left behind.
 
@@ -586,7 +579,10 @@ def _settle(context: Context) -> dict[str, Any] | None:
                     "detail": str(error)}
         context.record("drain", found.report())
         if found.holders:
-            return _stopped(found)
+            return {
+                "outcome": "stopped-before-copy", "reason": "writers-still-running",
+                "holders": [_process_record(process) for process in found.holders],
+            }
         rebuilt = states.build_map(context.home)
         if rebuilt.refusals:
             return {"outcome": "stopped-before-copy", "reason": "state-map-refused",

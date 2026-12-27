@@ -560,6 +560,7 @@ def test_a_writer_lease_scan_failure_during_drain_stops_before_copy(
 def test_a_migration_drains_leased_writers_and_prunes_only_exited_leases(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
     legacy_profile(home)
     python = home / "tools" / "python.exe"
     leases = follow.writers_folder(home)
