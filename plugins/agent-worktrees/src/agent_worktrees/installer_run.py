@@ -595,7 +595,7 @@ def _run_installer(
     except BaseException as exc:
         relay_error = None
         if isinstance(exc, OutputRelayExitError):
-            native_exit = proc.poll()
+            native_exit = None if expired else proc.poll()
             relay_error = InstallerRelayError(exc, native_exit)
             if launch is not None:
                 launch.relay_exit = exc.returncode

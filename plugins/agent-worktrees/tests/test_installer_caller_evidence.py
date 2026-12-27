@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 
 import agent_procutil as procutil
+from agent_procutil._output_relay import OutputRelayExitError
+from agent_procutil.streaming import SyncProcessOutput
 from agent_worktrees import installer_diagnostics, installer_run
 
 
@@ -106,3 +108,47 @@ def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
     assert record["native_exit"] is None
     assert record["relay_exit"] == 1
     assert record["publication"] == "unverified"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job timeout retirement")
+def test_relay_exit_during_timeout_cleanup_keeps_native_exit_unknown(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wait = SyncProcessOutput.wait
+    kill_tree = installer_run._kill_tree
+    timed_out = False
+    retired = False
+
+    def timeout_once(capture: SyncProcessOutput, *args: Any, **kwargs: Any) -> None:
+        nonlocal timed_out
+        if not timed_out:
+            timed_out = True
+            raise subprocess.TimeoutExpired("fixture installer", 1)
+        wait(capture, *args, **kwargs)
+
+    def fail_after_retirement(
+        proc: subprocess.Popen[Any], job: procutil.JobHandle | None,
+        capture: SyncProcessOutput | None = None,
+    ) -> str:
+        nonlocal retired
+        output = kill_tree(proc, job, capture)
+        if not retired:
+            retired = True
+            assert proc.poll() is not None
+            raise OutputRelayExitError(1)
+        return output
+
+    monkeypatch.setattr(SyncProcessOutput, "wait", timeout_once)
+    monkeypatch.setattr(installer_run, "_kill_tree", fail_after_retirement)
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             "import time; time.sleep(120)"],
+            cwd=tmp_path, env=private_environment, deadline_s=1,
+            diagnostics=True, diagnostic_plugin="agent-index", output_fd=stream.fileno(),
+            receipt=lambda: pytest.fail("timeout cleanup must not judge publication"),
+        )
+    assert retired and result.rc is None and not result.receipt_complete
+    assert result.diagnostics is not None
+    assert result.diagnostics["native_exit"] is None
+    assert result.diagnostics["relay_exit"] == 1
