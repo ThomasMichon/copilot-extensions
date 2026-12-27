@@ -282,6 +282,84 @@ def persist_explicit_stop_for_worktree(worktree_id: str) -> None:
     record_explicit_stop(worktree_id, project=owning_project, strict=True)
 
 
+def persist_stop_and_check_mux(worktree_id: str) -> bool:
+    """Serialize Stop-marker persistence and mux occupancy with restoration's FinalizeLock."""
+    from contextlib import nullcontext
+    from . import finalize
+
+    owning_dir = tracking._owning_tracking_dir(worktree_id)
+    yaml_path = owning_dir / f"{worktree_id}.yaml"
+    lock_cm: Any = nullcontext()
+    if yaml_path.is_file():
+        try:
+            record = tracking.load_record(yaml_path)
+            config = cfg.load_config(project=record.repo) if record.repo else cfg.load_config()
+            repo = tracking._repo_for_record(config, record)
+            if repo is not None and getattr(repo, "worktree_root", None):
+                lock_cm = finalize.FinalizeLock(
+                    Path(repo.worktree_root) / ".finalize.lock", timeout=300, stale_after=3600,
+                )
+        except Exception:
+            lock_cm = nullcontext()
+    with lock_cm:
+        persist_explicit_stop_for_worktree(worktree_id)
+        return bool(sessions.has_mux_session(worktree_id))
+
+
+def strict_bound_copilots_for_worktree(
+    worktree_id: str,
+    worktree_path: str,
+    session_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed owner discovery covering both registered and unregistered sessions."""
+    import re
+    from . import reclaim, session_liveness
+    from .push_timeout import ObservationUnavailable
+
+    table = reclaim.build_process_table()
+    if not table:
+        raise ObservationUnavailable("Process table unavailable")
+    found: list[dict[str, Any]] = []
+    if session_ids:
+        found.extend(reclaim.resolve_bound_copilots(
+            worktree_id=worktree_id, worktree_path=worktree_path,
+            table=table, session_ids=session_ids, strict=True,
+        ))
+    state_dir = sessions._session_state_dir()
+    if state_dir.exists():
+        try:
+            entries = list(os.scandir(state_dir))
+        except OSError as exc:
+            raise ObservationUnavailable(f"Session-state directory unreadable: {exc}") from exc
+        known = set(session_ids or ())
+        for dir_entry in entries:
+            if not dir_entry.is_dir() or dir_entry.name in known:
+                continue
+            entry_path = Path(dir_entry.path)
+            try:
+                names = [item.name for item in os.scandir(entry_path) if item.name.lower().startswith("inuse.") and item.name.lower().endswith(".lock")]
+            except OSError as exc:
+                raise ObservationUnavailable(f"Session lock directory unreadable: {exc}") from exc
+            if not names:
+                continue
+            cwd = reclaim._session_cwd(entry_path)
+            if cwd and not reclaim._cwd_under(cwd, worktree_path):
+                continue
+            for name in names:
+                match = re.fullmatch(r"inuse\.(\d+)\.lock", name, re.IGNORECASE)
+                if match is None or int(match[1]) <= 0:
+                    raise ObservationUnavailable("Unrecognized session lock file")
+                pid = int(match[1])
+                state = session_liveness.lock_pid_state(pid, lock_path=entry_path / name)
+                if state is None:
+                    raise ObservationUnavailable("Unregistered session process probe unavailable")
+                if state is True:
+                    if not cwd:
+                        raise ObservationUnavailable("Live session working directory unavailable")
+                    found.append({"pid": pid, "session_id": dir_entry.name, "worktree_id": worktree_id})
+    return list({item["pid"]: item for item in found if "pid" in item}.values())
+
+
 def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None:
     """Clear explicit Stop marker once a worktree is live again."""
     try:

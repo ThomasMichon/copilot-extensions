@@ -147,20 +147,11 @@ def _default_observe_mux(mux_session: str) -> Observation:
 def _default_bound_copilots(
     worktree_id: str, worktree_path: str, session_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    table = reclaim.build_process_table()
-    if not table:
-        # Fail closed when process enumeration is unavailable.
-        raise OSError("process table unavailable")
-    found: list[dict[str, Any]] = []
-    if session_ids:
-        found.extend(reclaim.resolve_bound_copilots(
-            worktree_id=worktree_id, worktree_path=worktree_path,
-            table=table, session_ids=session_ids, strict=True,
-        ))
-    found.extend(reclaim.resolve_bound_copilots(
-        worktree_id=worktree_id, worktree_path=worktree_path, table=table,
-    ))
-    return list({item["pid"]: item for item in found if "pid" in item}.values())
+    from . import psmux_restore_store
+
+    return psmux_restore_store.strict_bound_copilots_for_worktree(
+        worktree_id, worktree_path, session_ids=session_ids,
+    )
 
 
 def _default_live_bridge_worktrees() -> set[str]:

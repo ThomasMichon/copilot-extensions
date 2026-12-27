@@ -1523,6 +1523,65 @@ def test_pass15_profile_replay_probe_failure_stop_strict_exec_leg_and_timestamp_
         now2[0] = 210.0
         due_after_none = restorer2.take_due_candidate("psmux.exe", managed_mux_cache={})
         assert due_after_none is not None and due_after_none.snapshot.worktree_id == "p15-wt-1"
+        # Pass 17: unreadable/denied unregistered foreign-session owner fails closed as process_owner_unverified.
+        from agent_worktrees import reclaim
+
+        foreign_state_dir = tmp_path / "foreign-session-state"
+        foreign_sess = foreign_state_dir / "88888888-7777-4666-8555-444444444444"
+        foreign_sess.mkdir(parents=True)
+        (foreign_sess / "inuse.9191.lock").write_text("9191", encoding="utf-8")
+        (foreign_sess / "workspace.yaml").write_text(f"cwd: {rec.worktree_path}\n", encoding="utf-8")
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: foreign_state_dir)
+        monkeypatch.setattr(reclaim, "build_process_table", lambda: {1: {"ppid": 0, "name": "system"}})
+        monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+        monkeypatch.setattr(session_liveness, "lock_pid_state", lambda _pid, **_kw: None)
+        denied_res = restore.evaluate_worktree_for_restore(
+            rec,
+            observe_mux=lambda _s: Observation("absent"),
+            check_liveness=lambda _sid: "dead",
+            has_conversation=lambda _sid: True,
+            find_bridge_worktrees=lambda: set(),
+        )
+        assert denied_res["eligible"] is False
+        assert denied_res["reason"] == "process_owner_unverified"
+
+        # Pass 17: Stop serializes with restoration FinalizeLock so mux created during lock
+        # wait is observed as had_session=True (never returning ok=True while leaving owner running).
+        from agent_worktrees import finalize
+        import threading as _threading
+        import time as _time2
+
+        wt_root17 = tmp_path / "wt-root-17"
+        wt_root17.mkdir(exist_ok=True)
+        monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
+        monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda _wid, repo=None: tracking_dir)
+        monkeypatch.setattr(
+            tracking, "_repo_for_record",
+            lambda _c, _r: SimpleNamespace(worktree_root=str(wt_root17)),
+        )
+        monkeypatch.setattr(
+            psmux_restore_store, "persist_explicit_stop_for_worktree",
+            lambda _wid: restore.record_explicit_stop("p15-wt-1", project="demo", strict=True),
+        )
+        mux_present = [False]
+        monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: mux_present[0])
+        stop_result: list[bool] = []
+        stop_started = _threading.Event()
+
+        def run_stop_check() -> None:
+            stop_started.set()
+            stop_result.append(psmux_restore_store.persist_stop_and_check_mux("p15-wt-1"))
+
+        t_stop = _threading.Thread(target=run_stop_check, daemon=True)
+        with finalize.FinalizeLock(wt_root17 / ".finalize.lock", timeout=10, stale_after=3600):
+            t_stop.start()
+            stop_started.wait(timeout=2.0)
+            _time2.sleep(0.1)
+            # Restoration creates the mux BEFORE releasing FinalizeLock.
+            mux_present[0] = True
+        t_stop.join(timeout=5.0)
+        assert stop_result == [True]
+        assert restore.has_explicit_stop("p15-wt-1", project="demo") is True
     finally:
         restore.clear_explicit_stop("p15-wt-1", project="demo")
         restore.clear_last_live("p15-wt-1", project="demo")
