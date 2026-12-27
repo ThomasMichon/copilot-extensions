@@ -126,6 +126,7 @@ Common refusals and how to resolve them before proceeding:
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
 | `stage-chat-host-unqualified` | Have the Chat deployment owner qualify a separate migration of the existing installation, including its hosting profile and data. A core-only Chat artifact is not a substitute for an existing host. |
+| `writer-lease-scan-failed` | The writer census is unavailable. Have the installation owner inspect the lease directory and restore readability before re-planning. Do not remove leases to force the migration through. |
 
 Forward plans list `requiredApplicationExtras` for detected legacy application
 roles. An Index host requires `server` and `store`; a client-only Index needs

@@ -508,6 +508,10 @@ def writers_folder(home: Path) -> Path:
     return home / ".copilot-extensions" / "footprint-writers"
 
 
+class WriterLeaseScanError(RuntimeError):
+    """The migration cannot establish which processes have writer leases."""
+
+
 def writer_leases(home: Path, *, prune: bool = False) -> set[tuple[int, str]]:
     """Leased state writers as ``(pid, start)`` process incarnations.
 
@@ -520,8 +524,10 @@ def writer_leases(home: Path, *, prune: bool = False) -> set[tuple[int, str]]:
     directory = writers_folder(home)
     try:
         names = os.listdir(directory)
-    except OSError:
+    except FileNotFoundError:
         return set()
+    except OSError as error:
+        raise WriterLeaseScanError(f"Cannot read footprint writer leases: {error}") from error
     found: set[tuple[int, str]] = set()
     for name in names:
         pid_text, _, start = name.partition(".")
