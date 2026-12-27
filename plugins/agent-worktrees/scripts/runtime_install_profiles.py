@@ -1,6 +1,7 @@
 """Bind shared profile evidence to the native Worktrees lifecycle."""
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -8,6 +9,48 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from versioned_runtime_source import SourceIdentity
+
+
+def _artifact_feed_evidence_matches(acquisition: object, expected: dict[str, str]) -> bool:
+    if (
+        not isinstance(acquisition, dict)
+        or set(acquisition) != {"schema", "version", "policy_id", "files"}
+        or acquisition["schema"] != "copilot-extensions.wheel-acquisition"
+        or type(acquisition["version"]) is not int or acquisition["version"] != 1
+        or not isinstance(acquisition["policy_id"], str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", acquisition["policy_id"]) is None
+        or not isinstance(acquisition["files"], list)
+        or len(acquisition["files"]) != len(expected)
+    ):
+        return False
+    remaining = expected.copy()
+    for row in acquisition["files"]:
+        if not isinstance(row, dict) or set(row) - {"requires_python"} != {
+            "filename", "sha256", "size", "feed", "uploaded", "source_origins", "yanked", "withdrawn",
+        }:
+            return False
+        name, feed, uploaded, origins = row["filename"], row["feed"], row["uploaded"], row["source_origins"]
+        if (
+            not isinstance(name, str) or name not in remaining or row["sha256"] != remaining.pop(name)
+            or type(row["size"]) is not int or row["size"] < 0
+            or not isinstance(feed, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", feed) is None
+            or not isinstance(uploaded, str) or len(uploaded) > 64
+            or not isinstance(origins, list) or not origins
+            or any(not isinstance(origin, str) or re.fullmatch(r"[0-9a-f]{64}", origin) is None for origin in origins)
+            or row["yanked"] is not False or row["withdrawn"] is not False
+        ):
+            return False
+        hint = row.get("requires_python")
+        if "requires_python" in row and (
+            not isinstance(hint, str) or not hint or hint != hint.strip() or len(hint) > 4096
+        ):
+            return False
+        try:
+            if datetime.fromisoformat(uploaded).tzinfo is None:
+                return False
+        except ValueError:
+            return False
+    return not remaining
 
 
 def runtime_profile_policy(receipt: dict[str, Any], source: SourceIdentity) -> dict[str, Any] | None:
@@ -73,14 +116,7 @@ def runtime_profile_policy(receipt: dict[str, Any], source: SourceIdentity) -> d
     }
     acquisition = binding["acquisition"]
     if expected:
-        if (
-            not isinstance(acquisition, dict)
-            or acquisition.get("schema") != "copilot-extensions.wheel-acquisition"
-            or type(acquisition.get("version")) is not int or acquisition["version"] != 1
-            or not isinstance(acquisition.get("files"), list)
-            or len(acquisition["files"]) != len(expected)
-            or {row["filename"]: row["sha256"] for row in acquisition["files"]} != expected
-        ):
+        if not _artifact_feed_evidence_matches(acquisition, expected):
             raise ValueError("Worktrees artifact dependencies lack exact native feed evidence")
     elif acquisition is not None:
         raise ValueError("Worktrees first-party-only artifact must not assert feed acquisition")
