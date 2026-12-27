@@ -730,9 +730,8 @@ class _SessionLifecycleMixin:
     ) -> None:
         """End a session -- shut down client and clean up all state.
 
-        Removes the session for a **local**-boundary session unconditionally
-        (even mid-turn): that teardown is best-effort so ending never fails
-        with a server error on a busy/hung session (#48). Both the
+        Removes the session for a **local**-boundary session even mid-turn,
+        unless a retained failed launch has not settled. Both the
         persisted-status update and the row delete are suppressed so a
         transient DB error (e.g. a locked SQLite file) can't surface as HTTP
         500. The ENDED status is written *before* the delete so that even if the
@@ -798,6 +797,9 @@ class _SessionLifecycleMixin:
         """
         self = cast("SessionManager", self)
         session_id = session.session_id
+        from .hosted_transport_prepare import settle_local_launch_for_session_end
+
+        await settle_local_launch_for_session_end(self, session_id, exact=exact)
         container = (
             session.target.container
             if isinstance(session.target.container, dict)
