@@ -1,0 +1,9 @@
+{
+  "comment": "Keep the fresh-engine recovery fixture compatible with the prepared runtime contract",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
