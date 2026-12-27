@@ -828,7 +828,7 @@ def _native_remove_batch(
         return
     engine = _dependency(payload, "installer-engine.ps1" if os.name == "nt" else "installer-engine.sh")
     if os.name == "nt":
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
+        def quote(value: object) -> str: return "'" + str(value).replace("'", "''") + "'"
         preamble = (
             f"$ErrorActionPreference='Stop'; . {quote(engine)}; "
             "$cleanup=Get-Command Remove-InstallRuntimeContent -CommandType Function;"
