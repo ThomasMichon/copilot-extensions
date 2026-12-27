@@ -37,6 +37,13 @@ def lock_authority_directory(fd):
 def authority_prefix(leaf):
     import hashlib
     return ".retire-" + hashlib.sha256(leaf.encode()).hexdigest() + "-"
+
+
+def verify_authority_directory(path, expected):
+    other, _, identity = open_authority_directory(path)
+    os.close(other)
+    if identity != expected:
+        raise OSError("authority directory changed")
 """
 
 RETIREMENT_SOURCE = DIRECTORY_SOURCE + """
@@ -79,14 +86,12 @@ class AuthorityRetirement:
         tag = hashlib.sha256((self.leaf + "\\\\0" + session_id + "\\\\0" + nonce_sha).encode()).hexdigest()
         self.journal = authority_prefix(self.leaf) + tag + ".json"
         self.completed = self.journal.removesuffix(".json") + ".done"
+        self.partial = self.journal.removesuffix(".json") + ".part"
         self.receipt_name = self.journal
         self.intent = None
 
     def verify_directory(self):
-        other, _, identity = open_authority_directory(path)
-        os.close(other)
-        if identity != self.identity:
-            raise OSError("authority directory changed")
+        verify_authority_directory(path, self.identity)
 
     def read(self, name):
         self.verify_directory()
@@ -152,16 +157,36 @@ class AuthorityRetirement:
         return data["process"]
 
     def publish(self, identity):
+        import stat
+
         self.intent = {
             "version": 1, "directory": list(self.identity), "name": self.leaf,
             "session": session_id, "nonce_digest": nonce_sha,
             "capture": ".capture-" + os.urandom(16).hex(), "process": identity,
         }
-        self._open_receipt(os.O_WRONLY | os.O_CREAT | os.O_EXCL, self.journal)
+        self.verify_directory()
+        try:
+            stale = os.stat(self.partial, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if (
+                not stat.S_ISREG(stale.st_mode) or stale.st_uid != os.geteuid()
+                or stale.st_mode & 0o077 or stale.st_nlink != 1
+            ):
+                raise OSError("unrecognized retirement staging receipt")
+            self.remove(self.partial, stamp(stale))
+        self._open_receipt(os.O_WRONLY | os.O_CREAT | os.O_EXCL, self.partial)
         raw = json.dumps(self.intent, separators=(",", ":")).encode()
         if len(raw) > 4096 or os.write(self.receipt_fd, raw) != len(raw):
             raise OSError("retirement receipt incomplete")
         os.fsync(self.receipt_fd)
+        self.verify_directory()
+        self._same_receipt()
+        if self.read(self.journal)[1] != "authority absent":
+            raise OSError("retirement journal appeared during staging")
+        os.rename(self.partial, self.journal, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        self.receipt_name = self.journal
         os.fsync(self.fd)
 
     def remove(self, name, observed):
@@ -259,12 +284,15 @@ def clear_authority_command(path: str) -> str:
     """The legacy launch's existing reset, under the same directory exclusion."""
     source = "import os, stat, sys\n" + DIRECTORY_SOURCE + """
 try:
-    fd, leaf, _identity = open_authority_directory(sys.argv[1])
+    path = sys.argv[1]
+    fd, leaf, identity = open_authority_directory(path)
     lock_authority_directory(fd)
+    verify_authority_directory(path, identity)
     prefix = authority_prefix(leaf)
     receipts = [name for name in os.listdir(fd) if name.startswith(prefix)]
     if any(name.endswith(".json") for name in receipts):
         raise OSError("legacy authority retirement is not settled")
+    verify_authority_directory(path, identity)
     try:
         os.unlink(leaf, dir_fd=fd)
     except FileNotFoundError:
@@ -272,15 +300,20 @@ try:
     for name in receipts:
         suffix = name[len(prefix):]
         if (
-            len(suffix) != 69 or not suffix.endswith(".done")
+            len(suffix) != 69 or not suffix.endswith((".done", ".part"))
             or any(ch not in "0123456789abcdef" for ch in suffix[:64])
         ):
             continue
         entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid() and entry.st_nlink == 1:
+        if (
+            stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid()
+            and entry.st_nlink == 1 and not entry.st_mode & 0o077
+        ):
+            verify_authority_directory(path, identity)
             os.unlink(name, dir_fd=fd)
     if receipts:
         os.fsync(fd)
+    verify_authority_directory(path, identity)
 except OSError:
     raise SystemExit(1)
 """

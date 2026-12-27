@@ -13,6 +13,9 @@ from typing import Any
 
 from agent_procutil._daemon_instance_owner import mkdir_private
 
+_LOCK_WAIT_S = .15
+_LOCK_RETRY_S = .01
+
 
 @contextlib.contextmanager
 def _publication_directory(path: Path) -> Iterator[int | None]:
@@ -23,7 +26,16 @@ def _publication_directory(path: Path) -> Iterator[int | None]:
 
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + _LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(_LOCK_RETRY_S, remaining))
         yield fd
     finally:
         os.close(fd)

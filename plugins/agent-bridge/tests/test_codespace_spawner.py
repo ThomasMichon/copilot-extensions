@@ -555,6 +555,7 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="far-side authority script requires Linux")
 @pytest.mark.parametrize(("state_kind", "reason"), [
     ("missing", "authority absent"),
     ("wrong-nonce", "authority names a different launch"),
