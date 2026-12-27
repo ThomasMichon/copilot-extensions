@@ -164,3 +164,35 @@ def test_relay_exit_during_timeout_cleanup_keeps_native_exit_unknown(
     assert result.diagnostics is not None
     assert result.diagnostics["native_exit"] is None
     assert result.diagnostics["relay_exit"] == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job final settlement")
+def test_strict_final_settlement_records_already_observed_native_exit(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settle = installer_run._settle_strict_tree
+
+    def fail_final_settlement(
+        proc: subprocess.Popen[Any], job: procutil.JobHandle | None,
+        capture: SyncProcessOutput | None,
+    ) -> None:
+        assert proc.returncode == 9
+        settle(proc, job, capture)
+        raise OutputRelayExitError(1)
+
+    monkeypatch.setattr(installer_run, "_settle_strict_tree", fail_final_settlement)
+    with (tmp_path / "output").open("wb") as stream:
+        with pytest.raises(installer_run.InstallerCleanupError, match="installer exit 9"):
+            installer_run.run_installer(
+                [sys.executable, "-I", "-B", "-c", "raise SystemExit(9)"],
+                cwd=tmp_path, env=private_environment, deadline_s=10,
+                diagnostics=True, diagnostic_plugin="agent-index", output_fd=stream.fileno(),
+                require_tree_exit=True,
+                receipt=lambda: pytest.fail("unverified settlement must not judge publication"),
+            )
+    root = tmp_path / ".copilot-extensions" / "installer-diagnostics"
+    [record_path] = root.glob("*/launch-result.json")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["native_exit"] == 9
+    assert record["relay_exit"] == 1
+    assert record["publication"] == "unverified"

@@ -548,6 +548,14 @@ def _run_installer(
             while chunk := spool.read(4096):
                 relay(name, chunk)
 
+    def relay_failure(error: BaseException, native_exit: int | None) -> InstallerRelayError | None:
+        if not isinstance(error, OutputRelayExitError):
+            return None
+        if launch is not None and launch.relay_exit is None:
+            launch.relay_exit = error.returncode
+            launch.observed_native_exit = native_exit
+        return InstallerRelayError(error, native_exit)
+
     if native_write_deadline is not None and time.monotonic() >= native_write_deadline:
         raise InstallerLaunchError("payload absolute budget expired before launch")
     try:
@@ -593,19 +601,19 @@ def _run_installer(
             _kill_tree(proc, job, capture)
             job = None
     except BaseException as exc:
-        relay_error = None
-        if isinstance(exc, OutputRelayExitError):
-            native_exit = None if expired else proc.poll()
-            relay_error = InstallerRelayError(exc, native_exit)
-            if launch is not None:
-                launch.relay_exit = exc.returncode
-                launch.observed_native_exit = native_exit
+        native_exit = (
+            proc.poll() if not expired and (require_tree_exit or isinstance(exc, OutputRelayExitError))
+            else None
+        )
+        relay_error = relay_failure(exc, native_exit)
         if require_tree_exit:
             try:
                 _settle_strict_tree(proc, job, capture)
             except BaseException as cleanup_error:
+                cleanup_relay = relay_failure(cleanup_error, native_exit)
                 failure = InstallerCleanupError(
-                    f"process-tree cleanup unverified: {cleanup_error}", process=proc, job=job,
+                    f"process-tree cleanup unverified: {cleanup_relay or cleanup_error}",
+                    process=proc, job=job,
                 )
                 add_note = getattr(failure, "add_note", None)
                 if callable(add_note):
@@ -641,8 +649,9 @@ def _run_installer(
             try:
                 _settle_strict_tree(proc, job, capture)
             except BaseException as exc:
+                settlement_relay = relay_failure(exc, rc)
                 failure = InstallerCleanupError(
-                    f"process-tree cleanup unverified: {exc}", process=proc, job=job,
+                    f"process-tree cleanup unverified: {settlement_relay or exc}", process=proc, job=job,
                 )
                 job = None
                 raise failure from exc
