@@ -49,7 +49,7 @@ from .config import within_group as _within_group
 from .extensions import ActionContext, UnlockContext, get_registry as get_registry
 from .extensions import StartupContext as StartupContext
 from .gcm import git_credential_action
-from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb
+from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb, password_write_error
 from .federated_relay import RelayRuntime
 from .prompt import prompt_password
 from .rendezvous import (
@@ -194,6 +194,8 @@ class VaultService:
         reason: str,
         max_queue_seconds: float = PASSWORD_MUTATION_MAX_QUEUE_SECONDS,
     ) -> dict[str, Any]:
+        if error := password_write_error(password):
+            return {"ok": False, "error": error}
         deadline = time.monotonic() + max_queue_seconds
         if not self._credential_lock.acquire(timeout=max_queue_seconds):
             return {
@@ -808,6 +810,9 @@ class VaultService:
             entry = normalize_entry(request.get("entry", ""), group)
             if not entry:
                 return {"ok": False, "error": "No entry path provided"}
+            password, generate = request.get("password"), request.get("generate", False)
+            if not generate and (error := password_write_error(password)):
+                return {"ok": False, "error": error}
             if not self.ensure_unlocked(kpdb, vault_name, reason):
                 error_msg = self._last_error(kpdb) or self._last_error("") or "Vault locked"
                 return {"ok": False, "error": error_msg, "needs_unlock": True}
@@ -818,8 +823,7 @@ class VaultService:
                 entry,
                 username=request.get("username"),
                 url=request.get("url"),
-                password=request.get("password"),
-                generate=request.get("generate", False),
+                password=password, generate=generate,
             )
             if ok:
                 service_cache.clear_memory(self, kpdb, entry)
