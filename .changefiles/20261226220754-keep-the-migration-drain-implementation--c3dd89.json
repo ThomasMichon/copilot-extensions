@@ -1,0 +1,9 @@
+{
+  "comment": "Keep the migration drain implementation within the existing module size cap after integrating fence diagnostics.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
