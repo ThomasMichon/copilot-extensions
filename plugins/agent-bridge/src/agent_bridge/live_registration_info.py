@@ -98,7 +98,7 @@ async def with_local_mux(
     candidates = [
         {
             "session_id": item.session_id, "worktree_id": item.worktree_id, "machine": item.machine,
-            "live": item.status == "live",
+            "live": item.status == "live", "active": item.pid is not None, "pid": item.pid,
             "hosting": "cli", **item.turn_observation.model_dump(),
         }
         for item in infos if item.turn_observation is not None

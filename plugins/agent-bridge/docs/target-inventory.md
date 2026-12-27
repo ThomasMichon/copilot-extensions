@@ -179,7 +179,7 @@ registration, managed controller, or mux observation. `last_activity_at` is
 UTC ISO-8601 or `null`; it is not the time the roster was sampled. A
 heartbeat or an SDK acceptance alone does not prove a new model turn.
 
-For a local candidate without a known turn, Bridge verifies the exact
+For an already observed local candidate without a known turn, Bridge verifies the exact
 session-to-pane binding and reads a bounded tail from that session's own
 event file on the serving host. It checks that the binding has not changed
 and ignores events from older processes or subagents. Mere pane presence is

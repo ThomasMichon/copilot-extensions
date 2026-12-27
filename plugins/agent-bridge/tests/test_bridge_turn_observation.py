@@ -63,8 +63,9 @@ def test_live_reads_preserve_legacy_fields_and_count_only_undelivered_input(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("fresh", [False, True])
 async def test_mux_fallback_needs_the_exact_current_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool, fresh: bool,
 ) -> None:
     monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
     target = tmp_path / "session-state" / "native-a"
@@ -93,13 +94,17 @@ async def test_mux_fallback_needs_the_exact_current_binding(
     w = workspace()
     w["worktree"]["live_session_ids"] = ["native-a"]
     w["worktree"]["session_lock_live"] = True
+    w["worktree"]["last_session_id"] = "native-a"
+    if not fresh:
+        w["observation"] = {"completeness": "incomplete", "freshness": "stale"}
+        w["worktree"]["session_bound_live"] = None
     (row,) = project_bridges([w], sources())["bridges"]
-    assert row["live"] is True and row["turn_state"] is None
+    assert row["turn_state"] is None
     await turns.observe_mux_turns([row], "host-a")
-    assert seen == ["native-a", "native-a"]
+    assert seen == (["native-a", "native-a"] if fresh else [])
     assert row["undelivered_inbox_depth"] is None
-    assert row["turn_state"] == (None if changed else "autopilot_stopped")
-    assert row["turn_state_source"] == (None if changed else "mux")
+    assert row["turn_state"] == ("autopilot_stopped" if fresh and not changed else None)
+    assert row["turn_state_source"] == ("mux" if fresh and not changed else None)
 
 
 def test_fleet_uses_compatible_exact_evidence_and_drops_it_when_identity_conflicts() -> None:

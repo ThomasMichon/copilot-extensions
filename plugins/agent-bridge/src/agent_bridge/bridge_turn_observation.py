@@ -254,7 +254,8 @@ async def observe_mux_turns(rows: list[dict[str, Any]], local_machine: str | Non
     if local_machine is None:
         return
     qualified = [
-        row for row in rows if row.get("live") is True and row.get("hosting") in {"mux", "cli", "unknown"}
+        row for row in rows if row.get("live") is True and row.get("active") is True
+        and row.get("hosting") in {"mux", "cli", "unknown"}
         and row.get("turn_state") is None and row.get("control_reason") != "identity_ambiguous"
         and isinstance(row.get("session_id"), str) and row.get("worktree_id")
         and str(row.get("machine", "")).casefold() == local_machine.casefold()
@@ -279,6 +280,8 @@ async def observe_mux_turns(rows: list[dict[str, Any]], local_machine: str | Non
                 binding = mux.binding(session_id, row)
                 pid = binding.get("copilot_pid")
                 if type(pid) is not int or pid <= 0:
+                    continue
+                if row.get("pid") is not None and row["pid"] != pid:
                     continue
                 born = psutil.Process(pid).create_time()
                 observation = read_mux_turn(root, session_id, born)
