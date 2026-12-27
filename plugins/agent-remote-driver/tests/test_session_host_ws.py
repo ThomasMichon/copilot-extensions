@@ -184,6 +184,18 @@ async def test_direct_child_exit_cannot_wait_forever_for_ack_of_a_full_window(
         await asyncio.wait_for(host.wait_child(), 2)
         assert host.child_exit_code == 0 and host.ack_cursor == 0
         assert host.buffered_seqs == [1, 2]
+        if disconnect:
+            await _released(host)
+            reattached = await connect_receiving_host(support, facts, transport="acp.v1")
+            try:
+                assert (await reattached.attach()).max_seq == 2
+                assert await asyncio.wait_for(anext(reattached.frames()), 2) == (1, b"one\n")
+                assert await asyncio.wait_for(anext(reattached.frames()), 2) == (2, b"two\n")
+                with pytest.raises(ConnectionError, match="output drain incomplete"):
+                    await asyncio.wait_for(anext(reattached.frames(), None), 2)
+                assert not reattached.child_alive and host.ack_cursor == 0
+            finally:
+                await reattached.close()
     finally:
         await client.close()
 

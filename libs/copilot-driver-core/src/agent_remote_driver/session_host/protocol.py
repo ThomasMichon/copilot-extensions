@@ -18,7 +18,10 @@ import contextlib
 import enum
 import struct
 from collections.abc import Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .host import ChildProcess
 
 # Bump only on a breaking envelope change (not on an ACP change -- ACP rides the
 # data channel opaquely).
@@ -284,7 +287,7 @@ class ReplayWindow:
             self._drain_timer.cancel()
 
 
-def close_child_pipes(child: object) -> None:
+async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
     get_pipe = getattr(getattr(child, "_transport", None), "get_pipe_transport", None)
     if callable(get_pipe):
         for descriptor in (0, 1, 2):
@@ -292,3 +295,8 @@ def close_child_pipes(child: object) -> None:
                 pipe = get_pipe(descriptor)
                 if pipe is not None:
                     pipe.close()
+    if child.returncode is not None:
+        return child.returncode
+    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+        return await asyncio.wait_for(child.wait(), 1)
+    return None

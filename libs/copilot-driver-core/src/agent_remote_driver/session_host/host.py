@@ -34,7 +34,7 @@ from . import host_auth
 from . import host_shutdown
 from . import osutil
 from . import protocol as proto
-from .protocol import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front, close_child_pipes
+from .protocol import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front
 from .host_custody import boot_id, process_start_ticks
 from .host_peer import _peer_uid
 
@@ -305,11 +305,7 @@ class SessionHost:
                 log.warning("failed to publish child exit state", exc_info=True)
 
     async def _report_incomplete_drain(self) -> None:
-        close_child_pipes(self._child)
-        code = self._child.returncode
-        if code is None:
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                code = await asyncio.wait_for(self._child.wait(), 1)
+        code = await proto.settle_child_after_expired_drain(self._child)
         if code is not None:
             self._record_exit(code)
         if (front := self._front) is not None:
@@ -562,6 +558,10 @@ class SessionHost:
             )
             # Buffered frames must precede the terminal liveness marker.
             await self._flush_front(front)
+            if self._replay_window is not None and self._replay_window.expired:
+                payload = b"" if self._child_exit is None else proto.pack_liveness(False, self._child_exit)
+                await self._safe_send(front, proto.MsgType.DRAIN_INCOMPLETE, payload)
+                return
             if self._child_done.is_set():
                 await self._safe_send(front, proto.MsgType.LIVENESS,
                                       proto.pack_liveness(False, self._child_exit or 0))
