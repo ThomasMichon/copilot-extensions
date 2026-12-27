@@ -730,9 +730,8 @@ class _SessionLifecycleMixin:
     ) -> None:
         """End a session -- shut down client and clean up all state.
 
-        Removes the session for a **local**-boundary session unconditionally
-        (even mid-turn): that teardown is best-effort so ending never fails
-        with a server error on a busy/hung session (#48). Both the
+        Removes the session for a **local**-boundary session even mid-turn,
+        unless a retained failed launch has not settled. Both the
         persisted-status update and the row delete are suppressed so a
         transient DB error (e.g. a locked SQLite file) can't surface as HTTP
         500. The ENDED status is written *before* the delete so that even if the
@@ -798,6 +797,17 @@ class _SessionLifecycleMixin:
         """
         self = cast("SessionManager", self)
         session_id = session.session_id
+        from .hosted_cleanup_pending import HostedCleanupPendingError
+        from .hosted_transport_prepare import _settle_unsettled
+
+        # A cancelled start can retain an unindexed local launch. An empty
+        # Host index is not permission to commit end or release its owners.
+        try:
+            await _settle_unsettled(self, session_id, allow_reap=not exact)
+        except HostedCleanupPendingError as exc:
+            raise RemoteHostRecoveryPendingError(
+                "Session Host cleanup is unconfirmed; retained session and ownership"
+            ) from exc
         container = (
             session.target.container
             if isinstance(session.target.container, dict)

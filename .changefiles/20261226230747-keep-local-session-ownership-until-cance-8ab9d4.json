@@ -1,0 +1,9 @@
+{
+  "comment": "Keep local session ownership until cancelled Host launch cleanup settles",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,8 @@ from agent_bridge.session_host.host_record import HostRecord
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 _SID = "new"
@@ -383,6 +385,46 @@ async def test_a_cancelled_local_spawn_whose_reap_is_unconfirmed_is_retained(
 
 
 @pytest.mark.asyncio
+async def test_end_keeps_the_worktree_owner_of_an_unsettled_cancelled_launch(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = time.time()
+    worktree = "fixture-worktree"
+    target = SpawnTarget(type="local", worktree_id=worktree)
+    session = Session(_SID, "fixture", target)
+    harness.manager._sessions[_SID] = session
+    harness.db.create_session(
+        _SID, "fixture", None, None, "local", "starting", now,
+    )
+    assert harness.db.reserve_worktree_ownership(worktree, _SID, now=now)
+    monkeypatch.setattr("agent_bridge.session_manager._cleanup_worktree", AsyncMock())
+
+    harness.reap.return_value = (False, False)
+    began, _opened = harness.gate(harness.connect, harness.sock)
+    task = asyncio.create_task(harness.connect_session())
+    await began.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    session.status = SessionStatus.FAILED
+    harness.db.update_session_status(_SID, "failed", now)
+    assert harness.manager._host_index.get(_SID) is None
+
+    with pytest.raises(RuntimeError, match="retained session and ownership"):
+        await harness.manager.end_session(_SID)
+    assert harness.manager._sessions[_SID] is session
+    assert harness.db.get_session(_SID) is not None
+    assert harness.db.get_worktree_ownership(worktree) is not None
+    assert _SID in hosted_transport_prepare._UNSETTLED
+
+    harness.reap.return_value = (True, False)
+    await harness.manager.end_session(_SID)
+    assert _SID not in harness.manager._sessions
+    assert harness.db.get_worktree_ownership(worktree) is None
+    assert _SID not in hosted_transport_prepare._UNSETTLED
+
+
+@pytest.mark.asyncio
 async def test_a_spawn_failing_under_a_cancelled_caller_has_nothing_to_reap(
     harness: _Harness,
 ) -> None:
@@ -611,7 +653,6 @@ async def test_a_container_start_keeps_its_lock_while_the_far_side_stop_is_pendi
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permitted_provider_hosting: Any,
 ) -> None:
     """4851907055: the connector's caller sees the pending classification through the stage."""
-    from agent_bridge.session_status import SessionStatus
 
     harness = _Harness(monkeypatch, tmp_path, boundary="container")
     try:

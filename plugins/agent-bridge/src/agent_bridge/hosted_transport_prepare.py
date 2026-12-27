@@ -293,11 +293,15 @@ def spawner_stderr_tail(spawner: Any) -> str:
 _UNSETTLED: dict[str, Any] = {}
 
 
-async def _settle_unsettled(manager: Any, session_id: str) -> None:
+async def _settle_unsettled(
+    manager: Any, session_id: str, *, allow_reap: bool = True,
+) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
     custody = _UNSETTLED.get(session_id)
     if custody is None:
         return
+    if not allow_reap:
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
     with contextlib.suppress(Exception):
         await custody.reap(manager, session_id, "settling an earlier failed launch")
     if custody.reaped is None:
