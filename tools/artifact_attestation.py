@@ -20,6 +20,9 @@ _ATTESTATION_TIMEOUT = 120
 _TRUST_FETCH_TIMEOUT = 20
 _TRUST_FETCH_BACKOFF = (1.0, 2.0)
 _TRUST_REFRESH_LOCK = threading.Lock()
+_TRUST_CACHE_ENV = ("GH_CONFIG_DIR", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA", "APPDATA", "USERPROFILE")
+_TrustRefresh = tuple[object, tuple[str | None, ...]]
+_last_trust_refresh: _TrustRefresh | None = None
 _TRUST_MIRROR = r"https://(?:tuf-repo\.github\.com|tuf-repo-cdn\.sigstore\.dev)/[^ \",]+"
 _TRANSIENT_TRUST_FETCH = re.compile(
     r"^Failed to verify the TUF repository: "
@@ -62,13 +65,22 @@ def _check(result: subprocess.CompletedProcess[Any]) -> Any:
 
 
 def _refresh_trust_metadata(
-    invoke: Callable[..., subprocess.CompletedProcess[str]], deadline: float,
+    invoke: Callable[..., subprocess.CompletedProcess[str]], deadline: float, previous: _TrustRefresh | None,
 ) -> bool:
+    global _last_trust_refresh
+
     argv = ["attestation", "trusted-root", "--hostname", "github.com", "--verify-only"]
+    cache = None if os.getenv("CODESPACES") == "true" else tuple(os.getenv(key) for key in _TRUST_CACHE_ENV)
     remaining = deadline - time.monotonic()
     if remaining <= 0 or not _TRUST_REFRESH_LOCK.acquire(timeout=remaining):
         return False
     try:
+        current = _last_trust_refresh
+        if (
+            cache is not None and current is not None and current is not previous
+            and current[0] is invoke and current[1] == cache
+        ):
+            return time.monotonic() < deadline
         for delay in (0.0, *_TRUST_FETCH_BACKOFF):
             if deadline - time.monotonic() <= delay:
                 return False
@@ -82,6 +94,8 @@ def _refresh_trust_metadata(
             except subprocess.TimeoutExpired:
                 continue
             if result.returncode == 0:
+                if cache is not None:
+                    _last_trust_refresh = (invoke, cache)
                 return True
             if result.returncode != 1 or not _TRANSIENT_TRUST_FETCH.fullmatch(result.stderr.strip()):
                 _check(result)
@@ -93,6 +107,7 @@ def _refresh_trust_metadata(
 def verify_attestation_subject(
     path: Path, *, repository: str, signer_digest: str, source_digest: str,
     source_ref: str, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Authenticate one immutable subject against the pinned hosted producer."""
     if (
@@ -111,14 +126,21 @@ def verify_attestation_subject(
         "--source-ref", source_ref, "--deny-self-hosted-runners",
     ]
     invoke = runner or _gh
-    deadline = time.monotonic() + _ATTESTATION_TIMEOUT
-    result = invoke(argv, verification=True)
+    previous = _last_trust_refresh
+    started = time.monotonic()
+    expires = started + _ATTESTATION_TIMEOUT if deadline is None else min(deadline, started + _ATTESTATION_TIMEOUT)
+    if expires <= started:
+        raise PromotionArtifactError("Attestation verification deadline expired before launch")
+    result = (
+        invoke(argv, verification=True) if deadline is None
+        else invoke(argv, verification=True, timeout=expires - started)
+    )
     error_lines = result.stderr.strip().splitlines()
     if (
         result.returncode == 1 and error_lines and error_lines[-1] in _VERIFIER_INIT_ERRORS
-        and _refresh_trust_metadata(invoke, deadline)
+        and _refresh_trust_metadata(invoke, expires, previous)
     ):
-        remaining = deadline - time.monotonic()
+        remaining = expires - time.monotonic()
         if remaining > 0:
             print(
                 "gh attestation: Sigstore trust metadata refreshed and verified; "

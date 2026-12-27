@@ -938,7 +938,9 @@ The CLI's exact Public Good verifier-initialization-unavailable error or
 permits a trust-only refresh using `gh attestation trusted-root --verify-only`.
 The refresh retries only recognized transport failures, timeouts or HTTP 5xx
 from the default trust mirrors, with backoff under the original 120-second
-per-subject deadline. A successful validated refresh permits one verification
+per-subject deadline or a stricter caller deadline. Waiting subjects using
+the same runner and cache can reuse a validated concurrent refresh. A
+successful validated refresh permits one verification
 with identical subject, identity constraints and read-only authority. No
 custom trust root is supplied. Signature, identity, policy and trust-metadata
 validation failures are not retried, and an exhausted deadline fails closed.

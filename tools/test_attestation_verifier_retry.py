@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypedDict
 from unittest.mock import Mock
 
 import pytest
 
 import publish_python_artifacts as publisher
+import artifact_attestation as attestation
 from artifact_source_build import PromotionArtifactError
 
 
@@ -24,7 +28,16 @@ TRUST_ERROR = "Failed to verify the TUF repository: failed to create TUF client:
 TRUST_URL = "https://tuf-repo-cdn.sigstore.dev/timestamp.json"
 UNAVAILABLE = TRUST_ERROR + f"failed to download {TRUST_URL}, http status code: 503"
 CONNECTION_RESET = TRUST_ERROR + f'Get "{TRUST_URL}": read tcp: connection reset by peer'
-IDENTITY = {
+
+
+class Identity(TypedDict):
+    repository: str
+    signer_digest: str
+    source_digest: str
+    source_ref: str
+
+
+IDENTITY: Identity = {
     "repository": "example/plugins",
     "signer_digest": "a" * 40,
     "source_digest": "b" * 40,
@@ -134,11 +147,61 @@ def test_backoff_cannot_start_a_fetch_past_original_verification_deadline(
     delay = Mock()
     monkeypatch.setattr(publisher, "_gh", gh)
     monkeypatch.setattr(time, "sleep", delay)
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0.0, 100.0, 100.0, 119.0, 119.0]))
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0.0, 50.0, 50.0, 59.0, 59.0]))
     with pytest.raises(PromotionArtifactError, match="public good verifier is not available"):
-        publisher.verify_attestation_subject(subject, **IDENTITY)
+        attestation.verify_attestation_subject(subject, runner=gh, deadline=60.0, **IDENTITY)
+    assert gh.call_args_list[0].kwargs["timeout"] == 60.0
     assert gh.call_count == 2 and gh.call_args.kwargs["timeout"] == 1.0
     delay.assert_not_called()
+
+
+def test_contended_refresh_lock_respects_the_callers_shorter_budget(
+    subject: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = Mock(return_value=_result(INIT_ERROR))
+    lock = Mock()
+    lock.acquire.return_value = False
+    monkeypatch.setattr(attestation, "_TRUST_REFRESH_LOCK", lock)
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[10.0, 10.25]))
+    with pytest.raises(PromotionArtifactError, match="public good verifier is not available"):
+        attestation.verify_attestation_subject(subject, runner=gh, deadline=10.5, **IDENTITY)
+    lock.acquire.assert_called_once_with(timeout=0.25)
+    lock.release.assert_not_called()
+    assert gh.call_count == 1 and gh.call_args.kwargs["timeout"] == 0.5
+
+
+def test_overlapping_subjects_share_one_validated_refresh_in_the_same_cache(
+    subject: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = tmp_path / "bundle.zip"
+    other.write_bytes(b"an independent subject")
+    first_attempts = threading.Barrier(2)
+    lock = threading.Lock()
+    attempts: dict[str, int] = {}
+    refreshes: list[list[str]] = []
+    monkeypatch.delenv("CODESPACES", raising=False)
+
+    def gh(argv: list[str], *, verification: bool, timeout: float = 120) -> subprocess.CompletedProcess[str]:
+        assert verification and 0 < timeout <= 120
+        if argv[:2] == ["attestation", "trusted-root"]:
+            refreshes.append(argv)
+            return _result(returncode=0)
+        with lock:
+            attempts[argv[2]] = first = attempts.get(argv[2], 0) + 1
+        if first == 1:
+            first_attempts.wait(5)
+            return _result(INIT_ERROR)
+        return _result(returncode=0)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        tasks = [
+            workers.submit(attestation.verify_attestation_subject, path, runner=gh, **IDENTITY)
+            for path in (subject, other)
+        ]
+        for task in tasks:
+            task.result(timeout=10)
+    assert refreshes == [TRUST_COMMAND]
+    assert attempts == {str(subject): 2, str(other): 2}
 
 
 @pytest.mark.parametrize("stderr,returncode", [
