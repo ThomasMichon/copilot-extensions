@@ -232,7 +232,10 @@ def test_unqualified_delivery_cannot_be_admitted_by_optional_absence(tmp_path: P
 
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("delivered", [False, True])
-def test_slot_retained_resolver_qualifies_legacy_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, delivered: bool) -> None:
+@pytest.mark.parametrize("selection", ["legacy", "new"])
+def test_slot_retained_resolver_qualifies_legacy_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, delivered: bool, selection: str,
+) -> None:
     import shutil
     import subprocess
     import sys
@@ -242,6 +245,9 @@ def test_slot_retained_resolver_qualifies_legacy_owner(tmp_path: Path, monkeypat
     selected, base, knowledge, local, machine, report = setup(tmp_path, monkeypatch)
     monkeypatch.setattr(configuration, "owner_report", real_report)
     home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text(selection + "\n", encoding="ascii")
     own = home / ".agent-mcp"
     slot = own / "versions" / "1.0.0"
     prefix = slot / ".venv" if nested else slot
