@@ -1,17 +1,6 @@
 ---
 name: triage-issue-backlog
-description: >-
-  Runs the persistent issue-triager role over a selected GitHub repository or
-  Azure DevOps backlog and filter. Derives target and operator triage guidance
-  from the executing harness, bound knowledge workspace and target owners;
-  charters bounded research, one publisher, evidence acceptance and revisits.
-  An agent-driven fallback over existing adapters, not registrar activation,
-  implementation, bulk closure or a new worker service.
-  Trigger phrases include:
-  - 'run the persistent issue triager role'
-  - 'run the persistent issue-triager role'
-  - 'run the persistent issue triager role for a backlog'
-  - 'charter triage-issue-backlog'
+description: 'Run a persistent issue-triager role over a GitHub or Azure DevOps backlog with bounded research, evidence acceptance, and one publisher. Not bulk closure.'
 ---
 
 # Triage Issue Backlog (Persistent Role)

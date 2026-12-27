@@ -1,16 +1,6 @@
 ---
 name: authoring-harness-plugins
-description: >
-  Package a repository's reusable operator skills as a harness plugin.
-  Separate consuming the product from optional source maintenance.
-  Trigger phrases include:
-  - 'harness plugin'
-  - '<repo>-harness'
-  - 'author a harness plugin'
-  - 'ship operator skills for a repo'
-  - 'make a harness plugin'
-  - 'operator harness plugin'
-  - 'portable repo skills'
+description: 'Package a repository''s reusable operator skills as a portable harness plugin separating product consumption from optional source maintenance.'
 ---
 
 # Authoring Harness Plugins

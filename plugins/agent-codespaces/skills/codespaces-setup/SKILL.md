@@ -1,21 +1,6 @@
 ---
 name: codespaces-setup
-description: >
-  GitHub Codespaces setup and adoption -- work out of the box on standard
-  CodeSpaces, or add supplementary
-  .copilot-extensions/agent-codespaces/config.yaml for repos that
-  deviate (split CodeSpaces-vs-product repos, pinned devcontainers, ADO hosts,
-  provision hooks). Use for first-time setup or config changes, not day-to-day
-  operations.
-  Trigger phrases include:
-  - 'codespace setup'
-  - 'codespace config'
-  - 'adopt codespace'
-  - 'agent-codespaces config'
-  - 'configure codespace'
-  - 'credential relay setup'
-  - 'az-login relay'
-  - 'codespace credentials'
+description: 'First-time GitHub Codespaces adoption and .copilot-extensions/agent-codespaces/config.yaml setup (split repos, devcontainers, ADO hosts). Not day-to-day ops.'
 ---
 
 # Codespaces Setup

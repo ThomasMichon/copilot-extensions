@@ -1,23 +1,6 @@
 ---
 name: reviewing-customizations
-description: >
-  Audit Copilot skills, agents, instructions, hooks and MCP configuration
-  with a mechanical scan and independent design critique.
-  Trigger phrases include:
-  - 'review my skills'
-  - 'review my customizations'
-  - 'rubber-duck my agents'
-  - 'rubber-duck my skills'
-  - 'critique my skills'
-  - 'validate my harness'
-  - 'audit my customizations'
-  - 'check my AGENTS.md'
-  - 'review my hooks'
-  - 'review my sub-agents'
-  - 'migrate session guidance'
-  - 'remove context injection'
-  - 'conform all plugins'
-  - 'conform plugin guidance'
+description: 'Audit Copilot skills, agents, instructions, hooks, and MCP configs via mechanical checks and independent design critique.'
 ---
 
 # Reviewing Customizations

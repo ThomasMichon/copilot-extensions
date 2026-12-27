@@ -1,18 +1,6 @@
 ---
 name: ai-attribution-setup
-description: >
-  Adopt or repair ai-attribution policy in a repository. Validate the
-  plugin-owned static fallback rule, configure host-qualified operator
-  ownership policy, and validate hook-less launch paths. Use for first-time
-  ai-attribution setup, fallback installation, ownership-account configuration,
-  or hook-less validation; not for publishing an artifact (use ai-attribution).
-  Trigger phrases include:
-  - 'set up ai attribution'
-  - 'configure ai attribution'
-  - 'install the attribution fallback'
-  - 'adopt ai-attribution'
-  - 'configure owned accounts'
-  - 'validate hook-less attribution'
+description: 'Adopt or repair repository ai-attribution policy: validate fallback rules, configure host-qualified owned accounts, and verify hook-less paths.'
 ---
 
 # AI Attribution Setup

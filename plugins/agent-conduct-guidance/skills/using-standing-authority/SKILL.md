@@ -1,15 +1,6 @@
 ---
 name: using-standing-authority
-description: >
-  Captures and reuses operator pre-clearance within an established charter,
-  distinguishes ordinary useful work from deployment/data effects, and carries
-  original approval evidence and limits through continuity. Use when qualifying
-  a scope approval, avoiding a redundant permission question, or recovering a
-  standing authorization. Trigger phrases include:
-  - 'pre-clear this scope'
-  - 'record a standing approval'
-  - 'approval blast radius'
-  - 'carry approval through a handoff'
+description: 'Qualify, capture, and reuse class-level operator pre-clearance within an established charter, preserving original approval limits across continuity.'
 ---
 
 # Using Standing Authority

@@ -1,20 +1,6 @@
 ---
 name: setting-up-machines
-description: >
-  Set up or verify a development machine by deriving the applicable plan from
-  declared machine topology, enabled Copilot plugins, and agent-machines
-  requirement packages, then composing the setup skills owned by those
-  capabilities. Use for new-machine bootstrap, onboarding an existing machine,
-  repairing incomplete setup, or checking setup parity. Desired-state changes
-  route to agent-machines-setup; applying already-declared state routes to
-  restore-machinestate.
-  Trigger phrases include:
-  - 'set up this machine'
-  - 'bootstrap a development machine'
-  - 'onboard an existing machine'
-  - 'verify machine setup'
-  - 'repair incomplete machine setup'
-  - 'make this machine match the others'
+description: 'Bootstrap, onboard, verify, or repair a development machine from declared topology, enabled plugins, and agent-machines packages.'
 ---
 
 # Setting Up Machines

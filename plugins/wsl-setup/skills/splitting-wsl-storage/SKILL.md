@@ -1,23 +1,6 @@
 ---
 name: splitting-wsl-storage
-description: >
-  Split a WSL2 install across two backing stores on one Windows machine - keep
-  the distro rootfs a small dynamic VHD on an NTFS partition, and move the bulk
-  data (/home, /opt, heavy /var/lib/*) onto a dedicated NATIVE ext4 disk or
-  partition that is bare-attached into WSL2 and bind-mounted back to the
-  canonical paths. Use when WSL storage is large or I/O-heavy, when the rootfs
-  VHD has grown huge, when you want native ext4 performance for container
-  runtimes or datasets, or when you want the heavy data on a separate
-  physical disk. Trigger phrases include:
-  - 'split WSL storage'
-  - 'move WSL data to a separate disk'
-  - 'WSL on a native ext4 partition'
-  - 'wsl --mount bare disk'
-  - 'WSL rootfs is huge'
-  - 'mount an ext4 disk into WSL'
-  - 'WSL data disk'
-  - 'bind mount /home /var/lib in WSL'
-  - 'attach a disk to WSL at boot'
+description: 'Split WSL2 storage across a small rootfs VHD and a bare-attached native ext4 disk/partition for heavy /home, /opt, or container data.'
 ---
 
 # Splitting WSL2 storage across an NTFS-hosted rootfs and a native ext4 disk

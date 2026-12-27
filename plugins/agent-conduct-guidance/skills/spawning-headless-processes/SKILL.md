@@ -1,18 +1,6 @@
 ---
 name: spawning-headless-processes
-description: >
-  Selects the correct headless/windowless mechanism before spawning a child
-  process from CMD, PowerShell, Python, Node.js, or another language, so a
-  short-lived helper, background job, or self-authored service never surfaces
-  a visible console window or steals focus. Use when writing or running a
-  script that starts another process (a build, a dev/watch server, a
-  scheduled task, a detached daemon, a probe) especially on Windows, or when
-  diagnosing a process that keeps flashing/stealing focus on spawn. Not for
-  interactive terminals the user explicitly wants to see, and not a
-  replacement for a plugin's own vendored process-spawn library when one is
-  already in scope (e.g. copilot-extensions' `agent-procutil` /
-  `docs/patterns/windows-background-process-launch.md`) -- prefer that when
-  present, and use this skill's routes otherwise.
+description: 'Select windowless/headless child-process launch mechanisms (CMD, PowerShell, Python, Node) on Windows/WSL so helpers never flash consoles or steal focus.'
 ---
 
 # Spawning Headless Processes

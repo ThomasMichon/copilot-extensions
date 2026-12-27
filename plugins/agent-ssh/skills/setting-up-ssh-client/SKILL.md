@@ -1,6 +1,6 @@
 ---
 name: setting-up-ssh-client
-description: Configure outbound SSH over Microsoft Dev Tunnels as the real interactive user, using dtssh. Use when asked to "set up an SSH client", "set up a dtssh client", "connect through Dev Tunnel", "dtssh discover", "install dtssh", "login to devtunnel", or "reach dt-<host>".
+description: 'Configure outbound SSH over Microsoft Dev Tunnels as the real interactive user using dtssh (install, login, discover, reach dt-<host>).'
 ---
 
 # Setting Up an SSH Client (dtssh)

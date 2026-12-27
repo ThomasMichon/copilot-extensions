@@ -1,10 +1,6 @@
 ---
 name: cleaning-codespaces
-description: >-
-  Safely retire completed GitHub CodeSpaces with a PR, branch, dirty-work, and
-  active-session report before confirmation; archive related effort state and
-  reclaim only approved resources. Use when asked to "clean up codespaces",
-  "retire a codespace", "delete an old codespace", or "prune codespaces".
+description: 'Safely retire completed GitHub CodeSpaces after auditing PRs, branches, dirty work, and active sessions, reclaiming only operator-approved resources.'
 ---
 
 # Cleaning CodeSpaces

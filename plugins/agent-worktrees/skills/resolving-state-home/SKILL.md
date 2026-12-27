@@ -1,14 +1,6 @@
 ---
 name: resolving-state-home
-description: |-
-  Resolve the user's writable state/knowledge repo from a stateless harness and
-  enforce the paired-worktree boundary. Use for personal state, rootless writes,
-  knowledge-repo setup/repair, or questions about where state belongs.
-  Trigger phrases include:
-  - "resolve the knowledge repo"
-  - "where does this live"
-  - "write to the state repo"
-  - "knowledge worktree"
+description: 'Resolve the writable paired knowledge/state repository from a stateless harness and enforce the paired-worktree boundary for personal state.'
 ---
 
 # Resolving the state home

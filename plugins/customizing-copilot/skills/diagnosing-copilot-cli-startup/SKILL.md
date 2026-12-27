@@ -1,13 +1,6 @@
 ---
 name: diagnosing-copilot-cli-startup
-description: >
-  Diagnose a GitHub Copilot CLI session stuck on Loading or Resuming without
-  destroying the evidence. Correlates the terminal or mux pane, exact process
-  tree, session-state events, process and extension logs, plugin reconciliation,
-  MCP reloads, and Agent Bridge live-session registration. Use for "Copilot
-  won't load", "stuck on Loading", "stuck on Resuming", "resume hang",
-  "extension reload hang", "session startup wedged", or "diagnose Copilot CLI
-  startup".
+description: 'Diagnose a Copilot CLI session wedged on Loading/Resuming read-only across mux pane, process tree, session-state events, extension/MCP logs, and Bridge.'
 ---
 
 # Diagnosing Copilot CLI startup

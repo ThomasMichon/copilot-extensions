@@ -1,17 +1,6 @@
 ---
 name: performing-machine-maintenance
-description: >-
-  Routes maintenance for an unreachable machine into declarative auto-update
-  state plus a machine-scoped issue, and drains that queue safely from a local
-  session on the target. Use when SSH deployment cannot reach a machine, when
-  filing a maintenance issue for later local execution, or when performing,
-  verifying, and closing queued machine maintenance. Trigger phrases include:
-  - "perform machine maintenance"
-  - "maintenance issue"
-  - "maintenance queue"
-  - "drain machine maintenance"
-  - "unreachable machine update"
-  - "SSH deployment cannot reach"
+description: 'Queue maintenance for unreachable machines via declarative auto-update state + machine-scoped issues, and drain/verify that queue locally.'
 ---
 
 # Performing Machine Maintenance

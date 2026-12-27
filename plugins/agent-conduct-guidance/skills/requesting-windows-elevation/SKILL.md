@@ -1,6 +1,6 @@
 ---
 name: requesting-windows-elevation
-description: "Run one explicitly approved same-account Windows administrator operation through a temporary interactive scheduled task, a genuine RunAs UAC request, and a specified private output log with a matching completion marker. Use for Windows elevation, UAC prompts on a development machine, run as administrator, administrator PowerShell, or a headless agent whose approved elevation never reaches the user's desktop. Never grants general administrative authority or bypasses UAC."
+description: 'Run one explicitly approved Windows admin operation via an interactive scheduled task, genuine RunAs UAC, and a private output log with completion marker.'
 ---
 
 # Requesting Windows elevation

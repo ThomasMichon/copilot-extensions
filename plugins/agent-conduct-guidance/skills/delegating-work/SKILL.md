@@ -1,11 +1,6 @@
 ---
 name: delegating-work
-description: |
-  Authors a bounded assignment prompt or contract when explicitly requested.
-  Ordinary requests to delegate or execute tasks do not select this skill.
-  Trigger phrases include:
-  - 'prepare a delegate assignment'
-  - 'write a bounded sub-agent prompt'
+description: 'Author a bounded assignment prompt or delegation contract when explicitly requested; not for routine task delegation or execution.'
 ---
 
 # Delegating Work

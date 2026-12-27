@@ -1,6 +1,6 @@
 ---
 name: setting-up-pr-identity
-description: Sets up and verifies a shared vault-backed PR identity key on a local machine with an already configured agent-vault KeePass database. Use for "set up PR identity", "shared attribution key", "enable encrypted PR attribution", "PR identity cache", or "configure attribution on another machine". Separately confirms first-owner initialization; ordinary additional-machine setup never generates a key.
+description: 'Configure and verify a shared agent-vault PR attribution key and local cache on a machine; separately confirms first-owner key initialization.'
 ---
 
 # Set up shared PR identity

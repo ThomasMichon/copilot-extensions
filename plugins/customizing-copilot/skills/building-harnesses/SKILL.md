@@ -1,18 +1,6 @@
 ---
 name: building-harnesses
-description: >
-  Build, extend or audit an agent control harness. Use the control-harness
-  runbook to select and verify only the capabilities this repository needs.
-  Trigger phrases include:
-  - 'build my harness'
-  - 'build out my harness'
-  - 'make me a control repo'
-  - 'set up a control harness'
-  - 'turn this repo into an agent harness'
-  - 'convert this repo into a harness'
-  - 'harness best practices'
-  - 'audit my harness'
-  - 'control-harness runbook'
+description: 'Build, extend, or audit an agent control harness using the control-harness runbook to select and verify only needed capabilities.'
 ---
 
 # Building Harnesses

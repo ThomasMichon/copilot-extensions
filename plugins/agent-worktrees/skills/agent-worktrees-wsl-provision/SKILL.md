@@ -1,16 +1,6 @@
 ---
 name: agent-worktrees-wsl-provision
-description: >
-  Provision the current repo in WSL -- clone, install agent-worktrees, and
-  register the WSL environment so Windows Terminal profiles work. Use this
-  after adopting a repo on Windows to enable WSL sessions. Trigger phrases
-  include:
-  - 'provision in WSL'
-  - 'set up this repo in WSL'
-  - 'WSL provision'
-  - 'enable WSL sessions'
-  - 'clone to WSL'
-  - 'agent-worktrees wsl'
+description: 'Provision an adopted Windows repository inside WSL (clone, install agent-worktrees, register WSL environment for Windows Terminal profiles).'
 ---
 
 # Agent Worktrees WSL Provision

@@ -1,16 +1,6 @@
 ---
 name: driving-backlog-burndown
-description: >
-  Drives a scoped backlog or aged pull-request queue toward a measurable
-  completion gate using a durable charter, current item/owner ledger,
-  oldest-first supervision, verified outcomes and resumable checkpoints.
-  Not a stale-item bulk-close, session-log backlog, or authorization to
-  start a new worker fleet.
-  Trigger phrases include:
-  - 'burn down this backlog'
-  - 'recover the old PR queue'
-  - 'drive these owners through completion'
-  - 'resume the backlog burndown'
+description: 'Drive a scoped issue backlog or aged PR queue to a completion gate with durable charter, oldest-first ledger, and resumable checkpoints. Not bulk-close.'
 ---
 
 # Driving Backlog Burndown

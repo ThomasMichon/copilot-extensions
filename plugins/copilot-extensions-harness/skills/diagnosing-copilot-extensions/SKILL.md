@@ -1,25 +1,6 @@
 ---
 name: diagnosing-copilot-extensions
-description: >
-  Diagnoses installed copilot-extensions payloads, commands and services.
-  Identifies artifact ownership, separates canonical installer-equivalent
-  repair from prohibited runtime-code patches, and verifies consumers.
-  Covers failed/refused update subtasks and stale operational state without
-  erasing preserved state or activating optional services.
-  Trigger phrases include:
-  - 'agent-worktrees not found'
-  - 'agent-bridge not responding'
-  - 'plugin update did nothing'
-  - 'already at latest but stale'
-  - 'skill not loading'
-  - 'binstub missing'
-  - 'command not found'
-  - 'mcp tools unavailable'
-  - 'diagnose copilot-extensions'
-  - 'reset copilot extensions'
-  - 'should I patch this myself'
-  - 'hotfix a plugin locally'
-  - 'work around a copilot-extensions bug'
+description: 'Diagnose installed copilot-extensions payloads, commands, and services; separate canonical local repair from prohibited runtime-code patches.'
 ---
 
 # Diagnosing copilot-extensions

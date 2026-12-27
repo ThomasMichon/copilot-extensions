@@ -1,26 +1,6 @@
 ---
 name: git-collaboration
-description: >
-  Multi-agent git collaboration on a worktree: pull a worktree forward onto an
-  updated default branch and build on top of a just-merged PR, share a durable
-  feature branch across several agents, and ff-merge a delegate's slice into that
-  feature branch -- with a clear boundary between git that must go through the
-  plugin's worktree wrappers and the everyday git you run directly. This is the
-  "branches" executor binding for the efforts planning system: an effort
-  coordinating multiple agents over one feature branch is driven from here. Use
-  whenever you continue work after a PR merges, coordinate more than one agent
-  on a branch, or decide whether a git command is safe to run raw. Trigger
-  phrases include:
-  - 'pull forward'
-  - 'build on top of the merged PR'
-  - 'sync the worktree to master'
-  - 'shared feature branch'
-  - 'multi-agent branch'
-  - 'merge my slice into the feature branch'
-  - 'can I just run git'
-  - 'is it safe to git push'
-  - 'coordinate agents on one branch'
-  - 'host-only PR'
+description: 'Multi-agent git workflows on managed worktrees: advance onto merged PRs, share durable feature branches, ff-merge delegate slices, and raw-git safety.'
 ---
 
 # Git Collaboration

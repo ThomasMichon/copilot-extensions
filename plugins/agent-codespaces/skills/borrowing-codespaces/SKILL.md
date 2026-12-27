@@ -1,23 +1,6 @@
 ---
 name: borrowing-codespaces
-description: >
-  Advisory borrow/check-in of a GitHub CodeSpace to an effort so parallel
-  same-machine agents don't collide on it, plus patient startup waits for a
-  slow-booting CodeSpace. Use when asked to "borrow a CodeSpace", "check out a
-  CodeSpace for this effort", "release a CodeSpace", "who's using which
-  CodeSpace", "wait for a CodeSpace to come up", or when a CodeSpace is slow to
-  provision. For the effort<->CodeSpace binding + dispatch loop, see the
-  control-plane delegation skill (e.g. dispatching-work); for local containers,
-  see borrowing-containers / containers-fleet.
-  Trigger phrases include:
-  - 'borrow a codespace'
-  - 'check out a codespace'
-  - 'release a codespace'
-  - 'codespace lease'
-  - 'who is using this codespace'
-  - 'wait for a codespace'
-  - 'codespace slow to start'
-  - 'codespace not coming up'
+description: 'Borrow/check in a GitHub CodeSpace for an effort to prevent agent collisions and handle slow startup waits. Not for local containers (use borrowing-containers).'
 ---
 
 # Borrowing CodeSpaces (advisory lease + startup tolerance)
