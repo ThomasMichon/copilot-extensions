@@ -1417,7 +1417,11 @@ are unchanged.
   row, the bridge refuses while any recorded member lacks positive exit
   evidence. It records the original members in the cleanup ledger as an
   `incomplete-index` receipt; no stop or replacement is attempted to resolve
-  that uncertainty. A fresh frontend checks that receipt before launch, and
+  that uncertainty. A known original group remains held even without a birth
+  pin; direct-process exits cannot substitute for confirmed group absence.
+  Admission rechecks the original in-memory holder after asynchronous reads
+  or writes and never retries retirement against a replacement holder.
+  A fresh frontend checks the receipt before launch, and
   a failed write still refuses admission without discarding custody. A bridge
   exit before the receipt can be persisted in that double-failure window drops the
   in-memory custody, and that is a residual limitation. The Host runs with

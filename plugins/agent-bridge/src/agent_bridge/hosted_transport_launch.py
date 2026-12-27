@@ -706,7 +706,7 @@ class HostedLaunchCustody(LocalSpawner):
                     mark = mark_index_retiring(index, session_id, matches)
                     marked, durable = bool(mark), mark == "marked"
                     if require_index and not durable:
-                        group = (spawned.host_pid, host_start) if group_leader and host_start else None
+                        group = (spawned.host_pid, host_start) if group_leader and spawned.host_pid > 0 else None
                         hosted_cleanup_pending.record_incomplete_index(
                             session_id, spawned.nonce, (spawned.host_pid, host_start),
                             (spawned.child_pid, child_start), group,

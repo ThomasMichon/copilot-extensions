@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ from agent_bridge.db import Database
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
 from agent_bridge.session_host.host_index import HostRecord
+from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_manager import SessionManager
 
@@ -151,3 +153,61 @@ async def test_confirmed_exit_or_matching_index_does_not_create_an_incomplete_re
     assert reap.await_count == int(matching)
     assert not ledger._path(SID, NONCE).exists()
     assert SID not in _UNSETTLED
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process group absence observation")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["original-host", None])
+@pytest.mark.parametrize("direct_exit", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+async def test_known_group_and_holder_are_required_until_admission(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    pin: str | None, direct_exit: bool, swap: bool,
+) -> None:
+    manager = manager_at(tmp_path)
+    retained.spawned = PinnedSpawnedHost(
+        local_port=1234, host_pid=123, child_pid=124, protocol_version=1, nonce=NONCE,
+        host_start=pin, child_start="original-child", host_group_leader=True,
+    )
+    group_absent = False
+
+    def observe_group(group: int, signum: int) -> None:
+        assert (group, signum) == (123, 0)
+        if group_absent:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", observe_group)
+    monkeypatch.setattr(ledger, "exited", lambda *_args: direct_exit)
+    monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: "original-host")
+    reap = AsyncMock(side_effect=AssertionError("admission may not stop an ambiguous Host"))
+    monkeypatch.setattr(retained, "reap", reap)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    path = ledger._path(SID, NONCE)
+    receipt = ledger._read(path)
+    assert receipt is not None
+    assert receipt["groups"] == [{"pgid": 123, "leader_start": pin}]
+    reap.assert_not_awaited()
+
+    group_absent = direct_exit = True
+    other = HostedLaunchCustody()
+    other_reap = AsyncMock(side_effect=AssertionError("replacement holder is not checked"))
+    monkeypatch.setattr(other, "reap", other_reap)
+    run_job = index_writer.run_index_job
+
+    async def observe_then_swap(job: Any, what: str) -> Any:
+        result = await run_job(job, what)
+        if job.op == "check-incomplete-index" and swap:
+            _UNSETTLED[SID] = other
+        return result
+
+    monkeypatch.setattr(index_writer, "run_index_job", observe_then_swap)
+    if swap:
+        with pytest.raises(ledger.HostedCleanupPendingError):
+            await settle_local_launch_for_admission(manager, SID)
+        assert _UNSETTLED[SID] is other
+        other_reap.assert_not_awaited()
+    else:
+        await settle_local_launch_for_admission(manager, SID)
+        assert SID not in _UNSETTLED
+    assert not path.exists()

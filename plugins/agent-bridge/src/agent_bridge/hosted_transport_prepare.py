@@ -323,9 +323,15 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     from .session_host_launch_fence import LaunchFencePendingError
 
     custody = _UNSETTLED.get(session_id)
+    spawned = getattr(custody, "spawned", None)
     require_index = False
+
+    def verify_holder() -> None:
+        current = _UNSETTLED.get(session_id)
+        if current is not custody or getattr(current, "spawned", None) is not spawned:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+
     if isinstance(custody, HostedLaunchCustody) and custody.reaped is None:
-        spawned = custody.spawned
         if (
             isinstance(spawned, PinnedSpawnedHost) and spawned.boundary == "local" and spawned.nonce
             and (spawned.host_pid > 0 or spawned.child_pid > 0)
@@ -334,9 +340,13 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
                 record = await manager._admitted_record_off_loop(session_id)
             except LaunchFencePendingError:
                 record = None
+            verify_holder()
             if not exact_hosted_index_record(record, spawned):
                 host_start, child_start = spawned.host_start, spawned.child_start
-                group = (spawned.host_pid, host_start) if spawned.host_group_leader and host_start else None
+                group = (
+                    (spawned.host_pid, host_start)
+                    if spawned.host_group_leader and spawned.host_pid > 0 else None
+                )
                 job = LedgerJob("incomplete-index", session_id, (
                     spawned.nonce, (spawned.host_pid, host_start), (spawned.child_pid, child_start), group,
                 ))
@@ -346,8 +356,9 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
                     raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
                 if pending:
                     raise hosted_cleanup_pending.HostedCleanupPendingError()
-                if _UNSETTLED.get(session_id) is custody:
-                    del _UNSETTLED[session_id]
+                verify_holder()
+                del _UNSETTLED[session_id]
+                custody, spawned = None, None
             else:
                 require_index = True
     try:
@@ -359,8 +370,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
         raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
     if not clear:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
-    if require_index and _UNSETTLED.get(session_id) is not custody:
-        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    verify_holder()
     await _settle_unsettled(manager, session_id, require_index=require_index)
 
 

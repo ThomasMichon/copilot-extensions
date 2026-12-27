@@ -97,13 +97,17 @@ def _read(path: Path) -> dict[str, Any] | None:
     if not isinstance(entry, dict):
         raise ValueError("malformed hosted cleanup ledger entry")
     processes, groups = entry.get("processes"), entry.get("groups", [])
+    incomplete_index = entry.get("evidence") == "incomplete-index"
     if not isinstance(processes, list) or not all(
         isinstance(item, dict) and type(item.get("pid")) is int
         and (item.get("start") is None or isinstance(item.get("start"), str))
         for item in processes
     ) or not isinstance(groups, list) or not all(
         isinstance(item, dict) and type(item.get("pgid")) is int
-        and isinstance(item.get("leader_start"), str)
+        and (
+            isinstance(item.get("leader_start"), str)
+            or (incomplete_index and "leader_start" in item and item["leader_start"] is None)
+        )
         for item in groups
     ):
         raise ValueError("malformed hosted cleanup ledger entry")
@@ -194,7 +198,7 @@ def exited(pid: int, start: str | None) -> bool:
     return current is not None and current != start
 
 
-def group_gone(pgid: int, leader_start: str) -> bool:
+def group_gone(pgid: int, leader_start: str | None) -> bool:
     """Whether the process group the Host led as ``pgid`` is confirmed empty.
 
     The kernel keeps a group's id from being reused while any member lives,
@@ -215,7 +219,9 @@ def group_gone(pgid: int, leader_start: str) -> bool:
         pass
     except OSError:
         return False
-    current = process_start_time(pgid)
+    # Without a pin only positive group absence, not identity comparison,
+    # can settle the held group.
+    current = process_start_time(pgid) if leader_start else None
     return current is not None and current != leader_start
 
 
@@ -228,7 +234,7 @@ def members_gone(entry: Mapping[str, Any]) -> bool:
 
 def hold(
     session_id: str, nonce: str, processes: Iterable[tuple[int, str | None]],
-    groups: Iterable[tuple[int, str]] = (), *, elevated: bool = False,
+    groups: Iterable[tuple[int, str | None]] = (), *, elevated: bool = False,
     incomplete_index: bool = False,
 ) -> bool:
     """Record one launch's members before anything is signalled.
@@ -270,7 +276,7 @@ def hold(
 
 def record_incomplete_index(
     session_id: str, nonce: str, host: tuple[int, str | None], child: tuple[int, str | None],
-    group: tuple[int, str] | None,
+    group: tuple[int, str | None] | None,
 ) -> bool:
     """Record only the original retained launch; never obtain authority to stop it."""
     return hold(session_id, nonce, (host, child), (group,) if group else (), incomplete_index=True)
