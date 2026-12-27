@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import sys
@@ -57,9 +57,12 @@ from .psmux_restore_store import (
     ReceiptStoreError as ReceiptStoreError,
     RestoreReceiptStore as RestoreReceiptStore,
     clear_explicit_stop as clear_explicit_stop,
+    clear_last_live as clear_last_live,
     has_explicit_stop as has_explicit_stop,
+    load_last_live as load_last_live,
     receipt_dir as _receipt_dir,
     record_explicit_stop as record_explicit_stop,
+    save_last_live as save_last_live,
 )
 from .session_liveness import session_liveness
 
@@ -396,6 +399,30 @@ def _confirm_native_head_started(
         time.sleep(min(poll_s, remaining))
 
 
+def _load_durable_snapshot(
+    worktree_id: str, *, project: str | None,
+) -> LiveMuxSnapshot | None:
+    raw = load_last_live(worktree_id, project=project)
+    if raw is None:
+        return None
+    try:
+        return LiveMuxSnapshot(
+            worktree_id=str(raw["worktree_id"]),
+            project=str(raw["project"]),
+            worktree_path=str(raw["worktree_path"]),
+            mux_session=str(raw["mux_session"]),
+            session_incarnation=str(raw.get("session_incarnation") or ""),
+            head_session_id=str(raw["head_session_id"]),
+            head_revision=int(raw["head_revision"]),
+            creation_nonce=str(raw.get("creation_nonce") or ""),
+            observed_at=float(raw.get("observed_at") or 0.0),
+            yaml_mtime_ns=int(raw.get("yaml_mtime_ns") or 0),
+            yaml_size=int(raw.get("yaml_size") or 0),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def restore_worktree_mux(
     worktree_id: str,
     *,
@@ -425,10 +452,15 @@ def restore_worktree_mux(
                 "worktree_id": worktree_id, "reason": "missing_worktree_record",
             }
         record = tracking.load_record(yaml_path)
+        effective_snapshot = snapshot
+        if effective_snapshot is None:
+            effective_snapshot = _load_durable_snapshot(
+                worktree_id, project=effective_project or record.repo,
+            )
         decision = evaluate_worktree_for_restore(
             record,
             yaml_path=yaml_path,
-            snapshot=snapshot,
+            snapshot=effective_snapshot,
             managed_mux_live=managed_mux_live,
             observe_mux=observe_mux,
             check_liveness=check_liveness,
@@ -483,7 +515,7 @@ def restore_worktree_mux(
             recheck = evaluate_worktree_for_restore(
                 fresh,
                 yaml_path=yaml_path,
-                snapshot=snapshot,
+                snapshot=effective_snapshot,
                 managed_mux_live=managed_mux_live,
                 observe_mux=observe_mux,
                 check_liveness=check_liveness,
@@ -668,7 +700,9 @@ class ResidentPsmuxResumeRestorer:
                 key for key, snap in self._tracked_live.items()
                 if snap.mux_session not in wt_live
             ]:
-                self._tracked_live.pop(wt_key, None)
+                pruned = self._tracked_live.pop(wt_key, None)
+                if pruned is not None:
+                    clear_last_live(pruned.worktree_id, project=pruned.project)
         if not wt_live:
             return
         by_mux: dict[str, Mapping[str, Any]] = {}
@@ -756,7 +790,7 @@ class ResidentPsmuxResumeRestorer:
                     self._tracked_live.pop(resolved_wt, None)
                     continue
                 assert head_id is not None
-                self._tracked_live[resolved_wt] = LiveMuxSnapshot(
+                snap = LiveMuxSnapshot(
                     worktree_id=resolved_wt,
                     project=project,
                     worktree_path=record.worktree_path,
@@ -769,6 +803,8 @@ class ResidentPsmuxResumeRestorer:
                     yaml_mtime_ns=mtime_ns,
                     yaml_size=size,
                 )
+                self._tracked_live[resolved_wt] = snap
+                save_last_live(asdict(snap))
             except Exception:
                 continue
 
@@ -784,12 +820,13 @@ class ResidentPsmuxResumeRestorer:
             if self._last_sleep_bias is None:
                 self._last_sleep_bias = bias
             elif bias > self._last_sleep_bias:
+                sleep_delta_s = max(0.0, (bias - self._last_sleep_bias) / 10_000_000.0)
                 self._last_sleep_bias = bias
                 self._pending_epoch = bias
                 self._pending_settle_until = now + self._settle_delay_s
                 self._pending_queue = [
                     snap for snap in self._tracked_live.values()
-                    if now - snap.observed_at <= _MAX_SNAPSHOT_AGE_S
+                    if max(0.0, (now - snap.observed_at) - sleep_delta_s) <= _MAX_SNAPSHOT_AGE_S
                 ]
         if self._pending_epoch is None or not self._pending_queue:
             self._pending_epoch = None

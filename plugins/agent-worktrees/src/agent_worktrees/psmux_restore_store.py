@@ -174,6 +174,61 @@ class RestoreReceiptStore:
         return entry
 
 
+def _live_snapshot_path(project: str | None, worktree_id: str) -> Path:
+    scope = f"{project or ''}:{worktree_id}"
+    digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    return receipt_dir() / "live" / f"{digest}.json"
+
+
+def save_last_live(snapshot: dict[str, Any]) -> None:
+    """Persist durable last-live mux snapshot for post-reconcile/manual recovery."""
+    try:
+        worktree_id = str(snapshot.get("worktree_id") or "")
+        project = str(snapshot.get("project") or "") or cfg.project_name()
+        if not worktree_id:
+            return
+        target = _live_snapshot_path(project, worktree_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 1, **snapshot, "project": project}
+        fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def load_last_live(worktree_id: str, *, project: str | None = None) -> dict[str, Any] | None:
+    """Load durable last-live mux snapshot if present and valid."""
+    try:
+        effective_project = project or cfg.project_name()
+        target = _live_snapshot_path(effective_project, worktree_id)
+        raw = target.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("version") != 1 or data.get("worktree_id") != worktree_id:
+            return None
+        return dict(data)
+    except (OSError, ValueError):
+        return None
+
+
+def clear_last_live(worktree_id: str, *, project: str | None = None) -> None:
+    """Clear durable last-live snapshot on pre-resume disappearance or explicit Stop."""
+    try:
+        effective_project = project or cfg.project_name()
+        _live_snapshot_path(effective_project, worktree_id).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _stop_marker_path(project: str | None, worktree_id: str) -> Path:
     scope = f"{project or ''}:{worktree_id}"
     digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()
@@ -205,6 +260,7 @@ def record_explicit_stop(
                     os.unlink(tmp)
                 except OSError:
                     pass
+        clear_last_live(worktree_id, project=effective_project)
     except Exception:
         pass
 

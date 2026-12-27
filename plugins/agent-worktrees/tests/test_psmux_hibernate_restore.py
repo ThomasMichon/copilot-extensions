@@ -1249,6 +1249,102 @@ def test_restore_releases_real_launch_fence_before_confirming_native_start(
         psmux_restore_store.clear_explicit_stop("lock-wt-1", project="demo")
 
 
+def test_long_hibernation_excludes_sleep_time_and_reconciled_manual_restore_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import agent_policy
+
+    tracking_dir = tmp_path / "tracking-25h"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
+    monkeypatch.setattr(agent_policy, "require_record", lambda _p: None)
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    wt_root = tmp_path / "worktrees"
+    wt_root.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        tracking, "_repo_for_record",
+        lambda _c, _r: SimpleNamespace(anchor=str(anchor), worktree_root=str(wt_root)),
+    )
+    monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
+
+    rec = _make_record(tmp_path, worktree_id="long-hib-1", mux_live=True)
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    now = [1000.0]
+    bias = [0]
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: bias[0],
+        clock=lambda: now[0],
+        settle_delay_s=5.0,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+    )
+    managed = {
+        "k1": {
+            "project": "demo", "worktree_id": "long-hib-1",
+            "mux_session": "wt-long-hib-1", "session_incarnation": "$1:100", "live": True,
+        }
+    }
+    try:
+        assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+        restorer.observe_live_mux({"wt-long-hib-1"}, managed_mux_cache=managed)
+
+        # Finding 1 (Pass 14): 25-hour hibernation advances BOTH monotonic clock and SleepTimeBias.
+        hibernation_s = 25 * 3600
+        now[0] += hibernation_s + 2.0
+        bias[0] += hibernation_s * 10_000_000
+        assert restorer.take_due_candidate("psmux.exe", managed_mux_cache={}) is None
+        assert restorer.has_demand is True
+        now[0] += 6.0
+        due = restorer.take_due_candidate("psmux.exe", managed_mux_cache={})
+        assert due is not None and due.snapshot.worktree_id == "long-hib-1"
+
+        # Finding 2 (Pass 14): after ResidentSessionReconciler stamps observed absence mux_live=False
+        # (with NO explicit Stop marker), manual restore_worktree_mux(..., snapshot=None) loads the
+        # durable last-live snapshot and succeeds.
+        rec.mux_live = False
+        tracking.save_record(rec, yaml_path)
+        manual_res = restore.restore_worktree_mux(
+            rec.worktree_id,
+            resume_epoch=bias[0],
+            project="demo",
+            snapshot=None,
+            receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+            observe_mux=lambda _s: Observation("absent"),
+            check_liveness=lambda _sid: "dead",
+            has_conversation=lambda _sid: True,
+            find_bound_copilots=lambda _w, _p: [],
+            find_bridge_worktrees=lambda: set(),
+            launcher=lambda _c, r, _h: {"ok": True, "created": True, "session": f"wt-{r.worktree_id}"},
+            confirm_native_start=lambda _m, _h: (True, "restored"),
+        )
+        assert manual_res["ok"] is True and manual_res["restored"] is True
+
+        # Explicit Stop clears durable last-live and still refuses manual restore.
+        restore.record_explicit_stop(rec.worktree_id, project="demo")
+        stopped_res = restore.restore_worktree_mux(
+            rec.worktree_id,
+            resume_epoch=bias[0] + 1,
+            project="demo",
+            snapshot=None,
+            receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+            observe_mux=lambda _s: Observation("absent"),
+            check_liveness=lambda _sid: "dead",
+            has_conversation=lambda _sid: True,
+            find_bound_copilots=lambda _w, _p: [],
+            find_bridge_worktrees=lambda: set(),
+            launcher=lambda _c, r, _h: {"ok": True, "created": True, "session": f"wt-{r.worktree_id}"},
+            confirm_native_start=lambda _m, _h: (True, "restored"),
+        )
+        assert stopped_res["ok"] is False and stopped_res["reason"] == "explicitly_stopped_mux"
+    finally:
+        restore.clear_explicit_stop(rec.worktree_id, project="demo")
+        restore.clear_last_live(rec.worktree_id, project="demo")
+
+
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
