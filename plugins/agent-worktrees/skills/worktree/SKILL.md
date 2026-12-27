@@ -411,20 +411,26 @@ When the user asks to clean up worktrees:
    merge and effort completion), zero open follow-ups, inactive sessions,
    settled claims, paired-worktree joint-cleanup eligibility, history/artifact
    and retention rules, unambiguous ownership, and absence of explicit holds.
-   State each candidate's subject and completion evidence; honor the operator's
-   exact cleanup scope and deletion policy.
+   Also inspect clone-wide `git stash list` (scoping to entries attributable to
+   the candidate or its branch, preserving uncertain entries without modifying
+   them, and leaving unrelated owners' stashes untouched) and check any claimed
+   child worktrees for unfinished, unmerged, or stashed WIP. State each
+   candidate's subject and completion evidence; honor the operator's exact
+   cleanup scope and deletion policy.
 3. **Remove eligible candidates through the native, non-forced operation** --
    verified merged worktrees with zero open follow-ups that pass all checks
    above (PR/effort disposition, claims, pairs, history/artifacts, liveness,
-   retention, exact cleanup scope, and explicit holds) may be finalized and
-   removed through the native, non-forced operation
+   retention, exact cleanup scope, `git stash list`, claimed child-worktree
+   WIP, and explicit holds) may be finalized and removed through the native,
+   non-forced operation
    (`agent-worktrees finalize --worktree-id <full-id>` and
    `agent-worktrees cleanup --worktree-id <full-id> --json`, or joint
    `agent-worktrees cleanup --worktree-id <harness-id> --paired --json` for
    finalized pairs, selecting the harness member's full ID) without a separate
    operator approval. Use `cleanup --clean` only when the whole eligible set
    has been reviewed and matches the exact cleanup scope. The tool refreshes
-   safety evidence at removal time. Unmerged, dirty, uncertain, held, or
+   safety evidence at removal time. Unmerged, dirty, uncertain (including
+   unresolved attributable or uncertain stash or child-worktree WIP), held, or
    `--force` removals still require explicit operator approval.
 4. **Report empty and conversation-only work separately.** Neither is
    automatically disposable. Ask for explicit operator permission before adding
