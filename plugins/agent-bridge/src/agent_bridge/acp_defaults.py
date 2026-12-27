@@ -83,6 +83,7 @@ async def resolve_local_repo_hint(
     local_cwd: str | os.PathLike[str] | None = None,
     controller_cwd: str | os.PathLike[str] | None = None,
     caller_session_id: str | None = None,
+    affinity_id: str | None = None,
     remote: bool = False,
 ) -> str | os.PathLike[str] | None:
     """Resolve the local checkout path whose repository ACP defaults apply."""
@@ -92,7 +93,9 @@ async def resolve_local_repo_hint(
         return controller_cwd
     from .venue_plugins import resolve_controller_cwd
 
-    return await resolve_controller_cwd(target, caller_session_id=caller_session_id)
+    return await resolve_controller_cwd(
+        target, caller_session_id=caller_session_id, affinity_id=affinity_id,
+    )
 
 
 async def prepare_caller_acp_options(
@@ -164,6 +167,7 @@ def driver_acp_meta(meta: Mapping[str, Any], fallback_cwd: str) -> dict[str, Any
         "remote_venue": is_remote,
         "acp_defaults_target": target,
         "caller_session_id": caller_sid,
+        "caller_affinity_id": caller_id,
     }
 
 
@@ -186,6 +190,7 @@ async def prepare_driver_acp_options(
             getattr(config, "acp_defaults_target", None),
             controller_cwd=getattr(config, "controller_cwd", None),
             caller_session_id=getattr(config, "caller_session_id", None),
+            affinity_id=getattr(config, "caller_affinity_id", None),
             remote=True,
         )
     else:

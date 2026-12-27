@@ -389,6 +389,7 @@ class _SessionHostConnectionMixin(
                 repo_hint = await resolve_local_repo_hint(
                     target, local_cwd=(session_cwd or work_dir), controller_cwd=controller_cwd,
                     caller_session_id=getattr(recorded_session, "caller_session_id", None),
+                    affinity_id=getattr(recorded_session, "caller_id", None),
                     remote=(remote_child_argv is not None),
                 )
                 client_opts = await prepare_caller_acp_options(preference_options, repo_hint)

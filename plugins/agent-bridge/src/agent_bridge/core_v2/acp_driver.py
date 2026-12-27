@@ -76,6 +76,7 @@ class AcpDriverConfig:
     remote_venue: bool = False
     acp_defaults_target: Any = None
     caller_session_id: str | None = None
+    caller_affinity_id: str | None = None
 
 
 class _TrackingHostClient:

@@ -771,7 +771,8 @@ class _SessionStartMixin:
                     from .acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
                     repo_hint = await resolve_local_repo_hint(
                         target, local_cwd=getattr(target, "cwd", None),
-                        caller_session_id=session.caller_session_id, remote=(target.type != "local"),
+                        caller_session_id=session.caller_session_id,
+                        affinity_id=session.caller_id, remote=(target.type != "local"),
                     )
                     client_opts = await prepare_caller_acp_options(client_preferences(target), repo_hint)
                     client = core.AcpClient(

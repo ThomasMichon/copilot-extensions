@@ -1517,6 +1517,29 @@ def test_core_v2_driver_adopt_skips_defaults_discovery_even_when_config_invalid(
     assert _run(driver.connect(adopt=True)) == "existing-acp-1"
 
 
+def test_plain_ssh_launch_with_raw_caller_worktree_affinity_id_does_not_fail() -> None:
+    from agent_bridge.acp_defaults import resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    # Plain SSH target without static plugin preparation: start_session copies
+    # caller_id into caller_worktree without controller-origin metadata. Using
+    # the REAL resolve_controller_cwd with affinity_id must return None cleanly
+    # rather than raising "Venue controller context could not be verified".
+    target = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="wt-affinity-123",
+    )
+    hint = _run(
+        resolve_local_repo_hint(
+            target,
+            local_cwd="/remote/ws",
+            caller_session_id=None,
+            affinity_id="wt-affinity-123",
+            remote=True,
+        )
+    )
+    assert hint is None
+
+
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
