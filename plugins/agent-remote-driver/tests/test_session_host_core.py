@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import errno
 import hashlib
 import json
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import time
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 import zipfile
 
@@ -20,9 +22,10 @@ from agent_procutil import no_window_kwargs
 import pytest
 
 from agent_remote_driver.session_host.bundle import build_session_host_bundle
-from agent_remote_driver.session_host import bundle
 from agent_remote_driver.session_host.client import SessionHostClient
+from agent_remote_driver.session_host.host import SessionHost
 from agent_remote_driver.session_host import launcher, legacy_launcher
+from agent_remote_driver.session_host.launcher import LaunchOwner
 from agent_remote_driver.session_host.startup_admission import CONTEXT_ENV, StartupAdmissionServer
 
 _CHILD = """
@@ -37,12 +40,14 @@ for line in sys.stdin:
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_compact_archive_rebuild_is_byte_identical(tmp_path, monkeypatch, legacy):
-    monkeypatch.setattr(zipfile.time, "localtime", lambda _: (2001, 1, 1, 0, 0, 0, 0, 1, -1))
+def test_compact_archive_rebuild_is_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool,
+) -> None:
+    monkeypatch.setattr(time, "localtime", lambda _: (2001, 1, 1, 0, 0, 0, 0, 1, -1))
     first, source = build_session_host_bundle(tmp_path / "first", legacy=legacy)
     expected = first.read_bytes()
     first.unlink()
-    monkeypatch.setattr(zipfile.time, "localtime", lambda _: (2026, 1, 1, 0, 0, 0, 0, 1, -1))
+    monkeypatch.setattr(time, "localtime", lambda _: (2026, 1, 1, 0, 0, 0, 0, 1, -1))
     rebuilt, rebuilt_source = build_session_host_bundle(tmp_path / "first", legacy=legacy)
     assert (rebuilt_source, rebuilt.read_bytes()) == (source, expected)
 
@@ -57,7 +62,7 @@ def _relocate(tmp_path: Path, *, legacy: bool = False) -> Path:
     return relocated
 
 
-def test_relocated_compact_export_retains_opt_in_native_handoff_closure(tmp_path):
+def test_relocated_compact_export_retains_opt_in_native_handoff_closure(tmp_path: Path) -> None:
     archive = _relocate(tmp_path)
     script = """
 import sys
@@ -76,7 +81,7 @@ assert native_handoff.WindowsNativeHandoff(lambda child: None).inherited_handles
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_relocated_compact_recovery_codec_roundtrips_complete_record(tmp_path, legacy):
+def test_relocated_compact_recovery_codec_roundtrips_complete_record(tmp_path: Path, legacy: bool) -> None:
     archive = _relocate(tmp_path, legacy=legacy)
     script = """
 import sys
@@ -128,15 +133,16 @@ assert intent.status()["owner_store"] == "unqualified"
         }]
 
 
-def test_relocated_private_mux_operation_uses_the_copied_core_and_literal_child(tmp_path):
+def test_relocated_private_mux_operation_uses_the_copied_core_and_literal_child(tmp_path: Path) -> None:
     archive = _relocate(tmp_path)
     binary = tmp_path / "tmux"
     binary.touch()
     captured = tmp_path / "native.json"
+    command = ["child", "", 'quote "inside"', "literal\nline", "tail\\"]
     request = {
         "version": 1, "binary": str(binary), "socket": str(tmp_path / "tmux.sock"),
         "session": "wt-fixture", "cwd": str(tmp_path),
-        "command": ["child", "", 'quote "inside"', "literal\nline", "tail\\"],
+        "command": command,
     }
     script = """
 import json,os,subprocess,sys
@@ -168,13 +174,15 @@ raise SystemExit(main(['--mux-create-private']))
     assert actual["argv"] == [
         str(binary), "-S", request["socket"], "new-session", "-d", "-s", "wt-fixture",
         "-P", "-F", "#{session_id}:#{session_created}|#{pane_id}", "-c", str(tmp_path),
-        *request["command"],
+        *command,
     ]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Native POSIX executable boundary with synthetic TMux")
 @pytest.mark.parametrize("selection", ["current", "legacy", "unknown-option"])
-def test_private_mux_exact_copied_cli_preserves_legacy_and_strict_selection(tmp_path, selection):
+def test_private_mux_exact_copied_cli_preserves_legacy_and_strict_selection(
+    tmp_path: Path, selection: str,
+) -> None:
     tmp_path = tmp_path.resolve()
     archive = _relocate(tmp_path, legacy=selection == "legacy")
     captured = tmp_path / "dispatched.json"
@@ -187,10 +195,11 @@ def test_private_mux_exact_copied_cli_preserves_legacy_and_strict_selection(tmp_
         encoding="utf-8",
     )
     binary.chmod(0o700)
+    command = ["child", "", 'quote "inside"', "literal\nline"]
     request = {
         "version": 1, "binary": str(binary), "socket": str(tmp_path / "tmux.sock"),
         "session": "wt-fixture", "cwd": str(tmp_path),
-        "command": ["child", "", 'quote "inside"', "literal\nline"],
+        "command": command,
     }
     argv = [sys.executable, "-I", "-S", str(archive), "--mux-create-private"]
     if selection == "unknown-option":
@@ -209,15 +218,15 @@ def test_private_mux_exact_copied_cli_preserves_legacy_and_strict_selection(tmp_
         assert actual["argv"] == [
             "-S", request["socket"], "new-session", "-d", "-s", "wt-fixture",
             "-P", "-F", "#{session_id}:#{session_created}|#{pane_id}", "-c", str(tmp_path),
-            *request["command"],
+            *command,
         ]
 
 
-async def _close_frontend(client):
+async def _close_frontend(client: SessionHostClient) -> None:
     await asyncio.wait_for(client.close(), 3)
 
 
-def _prior_components(monkeypatch):
+def _prior_components(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     root = Path(__file__).resolve().parents[3]
     fixtures = root / "plugins/agent-bridge/contract/fixtures/session-host/prior-runtime-dev150"
     commit = "4ed08dcdd0e72377b95a67d6bd22aec819bf7fec"
@@ -245,10 +254,10 @@ def _prior_components(monkeypatch):
 
 
 @pytest.mark.parametrize("component", ["client", "host"])
-def test_prior_components_refuse_corrupted_frozen_source(monkeypatch, component):
+def test_prior_components_refuse_corrupted_frozen_source(monkeypatch: pytest.MonkeyPatch, component: str) -> None:
     read_text = Path.read_text
 
-    def corrupted(path, *args, **kwargs):
+    def corrupted(path: Path, *args: Any, **kwargs: Any) -> str:
         body = read_text(path, *args, **kwargs)
         if path.name == component + "-source.json":
             frozen = json.loads(body)
@@ -264,18 +273,20 @@ def test_prior_components_refuse_corrupted_frozen_source(monkeypatch, component)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frontend", ["current", "prior-runtime-dev150"])
-async def test_frontend_close_preserves_abort_recovery_and_bounds_prior(monkeypatch, frontend):
+async def test_frontend_close_preserves_abort_recovery_and_bounds_prior(
+    monkeypatch: pytest.MonkeyPatch, frontend: str,
+) -> None:
     client_type = (
         SessionHostClient if frontend == "current"
         else _prior_components(monkeypatch).client.SessionHostClient
     )
 
-    async def stalled():
-        await asyncio.Future()
+    async def stalled() -> None:
+        await asyncio.Future[None]()
 
     transport = SimpleNamespace(abort=Mock())
     writer = SimpleNamespace(close=Mock(), wait_closed=stalled, transport=transport)
-    client = client_type(asyncio.StreamReader(), writer)
+    client = client_type(asyncio.StreamReader(), cast(asyncio.StreamWriter, writer))
     if frontend == "current":
         await _close_frontend(client)
         transport.abort.assert_called_once_with()
@@ -285,7 +296,7 @@ async def test_frontend_close_preserves_abort_recovery_and_bounds_prior(monkeypa
     writer.close.assert_called_once_with()
 
 
-def test_consumers_reach_the_same_core_through_canonical_build_owners(monkeypatch):
+def test_consumers_reach_the_same_core_through_canonical_build_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "tools"))
     monkeypatch.syspath_prepend(str(root / "libs" / "installer-engine"))
@@ -299,7 +310,7 @@ def test_consumers_reach_the_same_core_through_canonical_build_owners(monkeypatc
     assert canonical in _anchor_roots()
 
 
-def test_core_mux_execution_preserves_literal_arguments_without_worktrees(tmp_path):
+def test_core_mux_execution_preserves_literal_arguments_without_worktrees(tmp_path: Path) -> None:
     from agent_procutil import direct_python
 
     interpreter, environment = direct_python(sys.executable)
@@ -322,19 +333,21 @@ assert not any(name == "agent_worktrees" or name.startswith("agent_worktrees.") 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_receiving_archive_publication_stays_on_the_selected_filesystem(tmp_path, monkeypatch):
+def test_receiving_archive_publication_stays_on_the_selected_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     destination = tmp_path / "selected volume" / "runtime"
     replace = os.replace
-    publications = []
+    publications: list[tuple[Path, Path]] = []
 
-    def same_volume(source, target):
+    def same_volume(source: Path, target: Path) -> None:
         source, target = Path(source), Path(target)
         if not source.is_relative_to(destination):
             raise OSError(errno.EXDEV, "simulated distinct temporary filesystem")
         publications.append((source, target))
         return replace(source, target)
 
-    monkeypatch.setattr(bundle.os, "replace", same_volume)
+    monkeypatch.setattr(os, "replace", same_volume)
     archive, digest = build_session_host_bundle(destination)
     with zipfile.ZipFile(archive) as contents:
         assert contents.testzip() is None
@@ -344,20 +357,27 @@ def test_receiving_archive_publication_stays_on_the_selected_filesystem(tmp_path
     assert list(destination.iterdir()) == [archive]
 
 
+class _WindowsPublicationError(PermissionError):
+    winerror: int
+
+
 @pytest.mark.parametrize("winerror", [5, 32, 33])
-def test_host_state_publication_retries_transient_windows_readers(tmp_path, monkeypatch, winerror):
+def test_host_state_publication_retries_transient_windows_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int,
+) -> None:
     from agent_remote_driver.session_host import host_state
 
     path = tmp_path / "state.json"
     path.write_text('{"state":"running"}', encoding="utf-8")
     selected_os = SimpleNamespace(**vars(os))
-    attempts, delays = [], []
+    attempts: list[str] = []
+    delays: list[float] = []
 
-    def replace(source, target):
+    def replace(source: str, target: Path) -> None:
         attempts.append(source)
         assert json.loads(path.read_text(encoding="utf-8")) == {"state": "running"}
         if len(attempts) == 1:
-            error = PermissionError("fixture reader holds the old record")
+            error = _WindowsPublicationError("fixture reader holds the old record")
             error.winerror = winerror
             raise error
         os.replace(source, target)
@@ -373,25 +393,29 @@ def test_host_state_publication_retries_transient_windows_readers(tmp_path, monk
 
 
 @pytest.mark.parametrize("platform,winerror,attempts", [
-    ("win32", 5, 20), ("linux", 5, 1), ("win32", 87, 1),
+    ("win32", 5, 20),
+    pytest.param("linux", 5, 1, marks=pytest.mark.skipif(
+        sys.platform != "linux", reason="requires Linux directory locking",
+    )),
+    ("win32", 87, 1),
 ])
 def test_host_state_publication_refuses_persistent_or_unrelated_errors(
-    tmp_path, monkeypatch, platform, winerror, attempts,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, winerror: int, attempts: int,
+) -> None:
     from agent_remote_driver.session_host import host_state
 
     path = tmp_path / "state.json"
     original = b'{"state":"running"}'
     path.write_bytes(original)
     selected_os = SimpleNamespace(**vars(os))
-    error = PermissionError("fixture publication refused")
+    error = _WindowsPublicationError("fixture publication refused")
     error.winerror = winerror
     replace = Mock(side_effect=error)
     selected_os.replace = replace
-    delays = []
+    delays: list[float] = []
     monkeypatch.setattr(host_state, "os", selected_os)
     monkeypatch.setattr(host_state, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(host_state, "time", SimpleNamespace(sleep=delays.append))
+    monkeypatch.setattr(host_state, "time", SimpleNamespace(monotonic=time.monotonic, sleep=delays.append))
     with pytest.raises(PermissionError) as failure:
         host_state.write_host_state(path, {"state": "child_exited"})
     assert failure.value is error and replace.call_count == attempts
@@ -399,7 +423,7 @@ def test_host_state_publication_refuses_persistent_or_unrelated_errors(
     assert path.read_bytes() == original and list(tmp_path.iterdir()) == [path]
 
 
-def test_legacy_receiving_artifact_declares_and_enforces_only_legacy_support(tmp_path):
+def test_legacy_receiving_artifact_declares_and_enforces_only_legacy_support(tmp_path: Path) -> None:
     archive, _ = build_session_host_bundle(tmp_path / "legacy", legacy=True)
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(archive), "--support-json"],
@@ -419,7 +443,7 @@ def test_legacy_receiving_artifact_declares_and_enforces_only_legacy_support(tmp
         assert result.returncode == 2 and not marker.exists()
 
 
-def test_compact_receiving_artifact_never_claims_or_launches_optional_sdk(tmp_path):
+def test_compact_receiving_artifact_never_claims_or_launches_optional_sdk(tmp_path: Path) -> None:
     archive, _ = build_session_host_bundle(tmp_path / "compact")
     support = subprocess.run(
         [sys.executable, "-I", "-S", str(archive), "--support-json"],
@@ -445,12 +469,13 @@ def test_compact_receiving_artifact_never_claims_or_launches_optional_sdk(tmp_pa
     ),
 ])
 def test_retained_headed_executable_propagates_actual_native_exit(
-    tmp_path, program, expected, native_exit,
-):
+    tmp_path: Path, program: str, expected: int, native_exit: int,
+) -> None:
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.headed.launcher import prepare_headed_command
 
     python = physical_executable(getattr(sys, "_base_executable", sys.executable))
+    assert python is not None
     state_file = tmp_path / "headed.json"
     command = prepare_headed_command(
         [python, "-I", "-c", program, "--session-id", "fixture-native",
@@ -474,12 +499,13 @@ def test_retained_headed_executable_propagates_actual_native_exit(
     (["--experimental"], ["--", "literal"], True),
 ])
 def test_retained_headed_extension_options_respect_native_boundaries(
-    tmp_path, before, after, experimental,
-):
+    tmp_path: Path, before: list[str], after: list[str], experimental: bool,
+) -> None:
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.headed.launcher import prepare_headed_command
 
     python = physical_executable(getattr(sys, "_base_executable", sys.executable))
+    assert python is not None
     command = prepare_headed_command(
         [python, "-I", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))",
          "--session-id", "fixture-native", *before, *after],
@@ -501,7 +527,9 @@ def test_retained_headed_extension_options_respect_native_boundaries(
     ]
 
 
-def test_legacy_entrypoint_defaults_to_its_declared_lifetime(monkeypatch, capsys):
+def test_legacy_entrypoint_defaults_to_its_declared_lifetime(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     assert legacy_launcher.main(["--support-json"]) == 0
     declaration = json.loads(capsys.readouterr().out)
     assert declaration["transports"] == ["tcp-frame"]
@@ -517,8 +545,8 @@ def test_legacy_entrypoint_defaults_to_its_declared_lifetime(monkeypatch, capsys
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unsupported", [{"lifetime_policy": "acp"}, {"ws_port": 0}])
 async def test_legacy_api_refuses_unsupported_execution_before_policy_or_spawn(
-    monkeypatch, unsupported,
-):
+    monkeypatch: pytest.MonkeyPatch, unsupported: dict[str, str | int],
+) -> None:
     policy = Mock(side_effect=AssertionError("must refuse before policy execution"))
     execution = AsyncMock(side_effect=AssertionError("must not start Host"))
     monkeypatch.setattr(legacy_launcher, "require_path_hosting", policy)
@@ -530,7 +558,7 @@ async def test_legacy_api_refuses_unsupported_execution_before_policy_or_spawn(
 
 
 @pytest.mark.asyncio
-async def test_core_api_refuses_unknown_lifetime_before_policy_or_spawn(monkeypatch):
+async def test_core_api_refuses_unknown_lifetime_before_policy_or_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     policy = Mock(side_effect=AssertionError("must refuse before policy execution"))
     spawn = AsyncMock(side_effect=AssertionError("must not create child"))
     monkeypatch.setattr(launcher, "_require_receiving_policy", policy)
@@ -541,7 +569,7 @@ async def test_core_api_refuses_unknown_lifetime_before_policy_or_spawn(monkeypa
     spawn.assert_not_awaited()
 
 
-def test_relocated_core_support_and_preference_closure_without_bridge(tmp_path):
+def test_relocated_core_support_and_preference_closure_without_bridge(tmp_path: Path) -> None:
     archive = _relocate(tmp_path)
     with zipfile.ZipFile(archive) as contents:
         assert not any(name.startswith("agent_bridge/") for name in contents.namelist())
@@ -577,8 +605,8 @@ def test_relocated_core_support_and_preference_closure_without_bridge(tmp_path):
 
 @pytest.mark.parametrize("change", ["string-modes", "boolean-wire", "missing-admission"])
 def test_selected_core_rejects_malformed_or_unsupported_contract_before_host_spawn(
-    tmp_path, monkeypatch, capsys, change,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str,
+) -> None:
     launcher.main(["--support-json"])
     declaration = json.loads(capsys.readouterr().out)
     if change == "string-modes":
@@ -587,7 +615,7 @@ def test_selected_core_rejects_malformed_or_unsupported_contract_before_host_spa
         declaration["protocol_version"] = True
     else:
         declaration.pop("startup_admission")
-    monkeypatch.setattr(launcher.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
         returncode=0, stdout=json.dumps(declaration),
     ))
     from agent_remote_driver.session_host import launcher_spawn
@@ -596,7 +624,7 @@ def test_selected_core_rejects_malformed_or_unsupported_contract_before_host_spa
     with pytest.raises(RuntimeError, match="does not support"):
         launcher.launch_session_host(
             ["fixture-child-must-not-start"], state_dir=tmp_path, session_id="fixture-session",
-            acquisition_launch=SimpleNamespace(session_id="fixture-session"),
+            acquisition_launch=cast(LaunchOwner, SimpleNamespace(session_id="fixture-session")),
         )
     spawn.assert_not_called()
 
@@ -606,7 +634,9 @@ def test_selected_core_rejects_malformed_or_unsupported_contract_before_host_spa
     (launcher.run_host, "requires its receiving owner"),
     (legacy_launcher.run_host, "cannot validate original local launch custody"),
 ])
-async def test_unavailable_original_custody_refuses_before_child_creation(tmp_path, run, reason):
+async def test_unavailable_original_custody_refuses_before_child_creation(
+    tmp_path: Path, run: Callable[..., Awaitable[None]], reason: str,
+) -> None:
     with pytest.raises(ValueError, match=reason):
         await run(
             ["fixture-must-not-be-created"], cwd=str(tmp_path),
@@ -616,7 +646,7 @@ async def test_unavailable_original_custody_refuses_before_child_creation(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["accepted", "closed-before-exec", "caller-unavailable"])
-async def test_relocated_core_requires_live_owner_at_actual_child_spawn(tmp_path, outcome):
+async def test_relocated_core_requires_live_owner_at_actual_child_spawn(tmp_path: Path, outcome: str) -> None:
     from agent_procutil._interpreter import physical_executable
 
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
@@ -629,9 +659,9 @@ async def test_relocated_core_requires_live_owner_at_actual_child_spawn(tmp_path
         f"Path({str(marker)!r}).touch();\n" + _CHILD
     )
     argv = [interpreter, "-I", "-S", "-u", "-c", child]
-    checks = []
+    checks: list[dict[str, Any]] = []
 
-    def check(request):
+    def check(request: dict[str, Any]) -> None:
         assert request["argv"] == argv
         assert request["cwd"] == str(tmp_path)
         assert request["session_id"] == "fixture-session"
@@ -695,8 +725,8 @@ async def test_relocated_core_requires_live_owner_at_actual_child_spawn(tmp_path
 @pytest.mark.parametrize("frontend", ["current", "prior-runtime-dev150"])
 @pytest.mark.parametrize("legacy,reapable", [(False, True), (True, False), (True, True)])
 async def test_relocated_core_reconnects_and_stops_exact_child(
-    tmp_path, monkeypatch, legacy, reapable, frontend,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool, reapable: bool, frontend: str,
+) -> None:
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.session_host.osutil import pid_alive
 
@@ -820,19 +850,25 @@ async def test_relocated_core_reconnects_and_stops_exact_child(
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("idle_detach", [False, True])
 async def test_current_frontend_reconnects_to_exact_prior_host(
-    tmp_path, monkeypatch, idle_detach,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idle_detach: bool,
+) -> None:
     from agent_procutil._interpreter import physical_executable
 
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
     assert interpreter is not None
     prior = _prior_components(monkeypatch)
-    servers, handlers = [], []
+    servers: list[asyncio.Server] = []
+    handlers: list[asyncio.Task[Any]] = []
     start_server = asyncio.start_server
 
-    async def owned_server(callback, *args, **kwargs):
-        async def owned_front(reader, writer):
-            handlers.append(asyncio.current_task())
+    async def owned_server(
+        callback: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+        *args: Any, **kwargs: Any,
+    ) -> asyncio.Server:
+        async def owned_front(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            handlers.append(task)
             try:
                 await callback(reader, writer)
             finally:
@@ -925,8 +961,8 @@ async def test_current_frontend_reconnects_to_exact_prior_host(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["owner", "server"])
 async def test_legacy_host_cancellation_still_propagates_and_retires_child(
-    tmp_path, monkeypatch, source,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.session_host.osutil import pid_alive
 
@@ -936,11 +972,11 @@ async def test_legacy_host_cancellation_still_propagates_and_retires_child(
     ready = asyncio.Event()
     cancelled = asyncio.Event()
     if source == "server":
-        async def cancel_server(self):
+        async def cancel_server(self: SessionHost) -> None:
             await cancelled.wait()
             raise asyncio.CancelledError
 
-        monkeypatch.setattr(launcher.SessionHost, "serve_forever", cancel_server)
+        monkeypatch.setattr(SessionHost, "serve_forever", cancel_server)
     task = asyncio.create_task(launcher.run_host(
         [interpreter, "-I", "-S", "-u", "-c", _CHILD],
         cwd=str(tmp_path), state_file=state, ready=ready, lifetime_policy="legacy",
