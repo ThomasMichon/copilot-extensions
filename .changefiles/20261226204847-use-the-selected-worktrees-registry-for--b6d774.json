@@ -1,0 +1,9 @@
+{
+  "comment": "Use the selected Worktrees registry for Dispatch registrar discovery and invalidation",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

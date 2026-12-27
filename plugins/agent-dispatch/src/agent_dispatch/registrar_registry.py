@@ -23,13 +23,14 @@ from dropin_registry import (
     ScanSnapshot,
     scan_directory,
 )
-from plugin_activation import ActivationReport, ActivePlugin, resolve_active_plugins
+from plugin_activation import ActivationReport, ActivePlugin
 
 from ._registrar_plugin_cache import (
     RegistrarDiscoveryCache, RegistrarPluginSweep,
     filter_superseded_stale_dropin_findings, merge_active_plugin_registrars,
     quarantine_plugin_duplicates, quarantine_source_duplicates,
     reconcile_stale_dropins as reconcile_stale_dropins, retention_rejection,
+    resolve_selected_active_plugins as resolve_active_plugins,
 )
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
