@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -76,3 +78,55 @@ def test_related_registry_preserves_custom_suite_and_explicit_overrides(
     monkeypatch.setenv("AGENT_WORKTREES_REPOS_YAML", str(file))
     assert related_plugins._registered_project(_REMOTE) == "file"
     assert related_plugins._registry_anchor("file") == home / "file-anchor"
+
+
+@pytest.mark.parametrize("layered", [False, True])
+def test_related_plan_does_not_mix_registry_observations_when_selection_changes(
+    home: Path, monkeypatch: pytest.MonkeyPatch, layered: bool,
+) -> None:
+    suite = home / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    paths = (home / ".agent-worktrees" / "repos.yaml", suite / "registry" / "repos.yaml")
+    for name, path in zip(("legacy", "selected"), paths):
+        anchor = home / f"{name}-anchor"
+        _registry(path, name, anchor)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f"  controller:\n    linux: '{anchor}'\n    windows: '{anchor}'\n")
+        document = anchor / ".agent-worktrees" / "related.yaml"
+        document.parent.mkdir(parents=True)
+        document.write_text(
+            f"related:\n  {name}:\n    plugins: [sample-{name}@example]\n",
+            encoding="utf-8",
+        )
+    reads: list[Path] = []
+    topologies: list[bool] = []
+    load = related_plugins._load_yaml
+
+    def load_yaml(path: Path) -> dict[str, Any] | None:
+        data = load(path)
+        if path in paths:
+            reads.append(path)
+        if path == paths[0]:
+            selector.write_text("new\n", encoding="ascii")
+        return data
+
+    def load_config() -> SimpleNamespace:
+        topologies.append(True)
+        return SimpleNamespace(topologies={"controller": SimpleNamespace()})
+
+    monkeypatch.setattr(related_plugins, "_load_yaml", load_yaml)
+    monkeypatch.setattr(related_plugins, "load_config", load_config)
+    monkeypatch.setattr(related_plugins, "_plugin_roots", lambda _: [])
+    monkeypatch.setattr(related_plugins, "_read_layered_related", lambda _: None)
+    getter = (
+        related_plugins.declared_related_plugins if layered
+        else related_plugins.related_plugins_for_repo
+    )
+    assert [p.source for p in getter(_REMOTE, match_registered_remote=True)] == [
+        "sample-legacy@example",
+    ]
+    assert [p.source for p in getter(_REMOTE, match_registered_remote=True)] == [
+        "sample-selected@example",
+    ]
+    assert reads == list(paths)
+    assert len(topologies) == 2

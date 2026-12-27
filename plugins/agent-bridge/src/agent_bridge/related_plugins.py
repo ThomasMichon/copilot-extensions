@@ -27,8 +27,11 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
+from contextvars import ContextVar
+from functools import cache, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar
 
 import yaml
 
@@ -43,6 +46,32 @@ log = logging.getLogger("agent-bridge")
 _AWT = ".agent-worktrees"  # marketplace-isolation: allow registry
 _RELATED_REL = Path(_AWT) / "related.yaml"
 _REPOS_YAML: Path | None = None
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+class _PlanningObservation(NamedTuple):
+    repos: Callable[[], dict[str, Any] | None]
+    topologies: Callable[[], list[tuple[Path, list[Path]]]]
+
+
+_PLAN: ContextVar[_PlanningObservation | None] = ContextVar("related_plugin_plan", default=None)
+
+
+def _observe_plan(function: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Keep one lazy registry and topology observation across related lookup lanes."""
+    @wraps(function)
+    def observe(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        if _PLAN.get() is not None:
+            return function(*args, **kwargs)
+        token = _PLAN.set(_PlanningObservation(cache(_read_repos_yaml), cache(_topologies)))
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _PLAN.reset(token)
+
+    return observe
 
 
 def _platform_keys() -> tuple[str, ...]:
@@ -63,7 +92,7 @@ def _load_yaml(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _load_repos_yaml() -> dict[str, Any] | None:
+def _read_repos_yaml() -> dict[str, Any] | None:
     from ._plugin_provider_discovery import selected_worktrees_registry_dir
 
     try:
@@ -75,6 +104,11 @@ def _load_repos_yaml() -> dict[str, Any] | None:
     except (OSError, RuntimeError, ValueError):
         return None
     return _load_yaml(path)
+
+
+def _load_repos_yaml() -> dict[str, Any] | None:
+    observed = _PLAN.get()
+    return observed.repos() if observed is not None else _read_repos_yaml()
 
 
 def _plugin_roots(anchor: Path | None) -> list[Path]:
@@ -201,9 +235,15 @@ def _topologies() -> list[tuple[Path, list[Path]]]:
     return [(root, list(_unique(docs))) for root, docs in by_anchor.values()]
 
 
+def _observed_topologies() -> list[tuple[Path, list[Path]]]:
+    observed = _PLAN.get()
+    return observed.topologies() if observed is not None else _topologies()
+
+
+@_observe_plan
 def control_plane_anchors() -> list[Path]:
     """Existing project roots of the bridge's configured topologies, one per anchor (see :func:`_topologies`)."""
-    return [anchor for anchor, _ in _topologies()]
+    return [anchor for anchor, _ in _observed_topologies()]
 
 
 def _planning(anchors: Iterable[Path] | None) -> tuple[list[Path], list[Path]]:
@@ -217,12 +257,13 @@ def _planning(anchors: Iterable[Path] | None) -> tuple[list[Path], list[Path]]:
     roots = list(_unique(control_plane_anchors() if anchors is None else anchors))
     if not roots:
         return [], []
-    docs = {_path_key(anchor): ext for anchor, ext in _topologies()}
+    docs = {_path_key(anchor): ext for anchor, ext in _observed_topologies()}
     head = [roots[0]] if anchors is not None else []
     expanded = [path for root in roots for path in (*docs.get(_path_key(root), ()), root)]
     return roots, list(_unique((*head, *(path for path in expanded if _has_related(path)), *expanded)))
 
 
+@_observe_plan
 def related_planning_roots(anchors: Iterable[Path] | None = None) -> list[Path]:
     """Roots whose ``related.yaml`` and marketplace declarations a related lookup consults, in order."""
     return _planning(anchors)[1]
@@ -323,6 +364,7 @@ def _registered_project(repository: str) -> str | None:
     return matches[0] if matches else None
 
 
+@_observe_plan
 def related_plugins_for_repo(
     repo: str | None, anchors: list[Path] | None = None, *, match_registered_remote: bool = False,
 ) -> list[PluginRef]:
@@ -431,6 +473,7 @@ def _supported_view(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]] |
     return rows if rows and all("plugins" in row for row in rows) else None
 
 
+@_observe_plan
 def declared_related_plugins(
     repo: str | None, anchors: Iterable[Path] | None = None,
     *, match_registered_remote: bool = False,
@@ -457,6 +500,7 @@ def declared_related_plugins(
     return related_plugins_for_repo(repo, anchors=anchors)
 
 
+@_observe_plan
 def layered_related_selection(
     repo: str | None, anchors: Iterable[Path] | None = None,
     *, match_registered_remote: bool = False,
@@ -488,7 +532,7 @@ def layered_related_selection(
         return None
     # The views are authoritative for their anchors' own layers, so a miss
     # consults only external topology documents, never the anchors' files.
-    external = {_path_key(anchor): docs for anchor, docs in _topologies()}
+    external = {_path_key(anchor): docs for anchor, docs in _observed_topologies()}
     for document in _unique(doc for root in roots for doc in external.get(_path_key(root), ())):
         refs = _document_plugins(_load_yaml(document / _RELATED_REL), targets, target)
         if refs is not None:
