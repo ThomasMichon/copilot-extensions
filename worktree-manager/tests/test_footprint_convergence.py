@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 from worktree_manager import footprint_convergence as convergence
+from worktree_manager import footprint_follow as follow
+from worktree_manager import footprint_migration_state as states
 from worktree_manager import promoted_footprint
 from worktree_manager.footprint_migration_processes import ProcessInfo
 
@@ -131,6 +133,56 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
     assert not live["proves_unused"]
     assert "private-argument" not in json.dumps(document)
     assert "example.com" not in json.dumps(document)
+
+
+def test_opt_in_late_write_preview_distinguishes_legacy_edits_from_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite = states.suite_root(tmp_path)
+    legacy, new = tmp_path / ".sample", suite / "repos" / "sample"
+    root = states.StateRoot("sample", "project", legacy, new)
+    track = Path("worktrees") / "session.yaml"
+    attempt = Path("worktrees") / "launch-attempts" / "attempt" / "observation.json"
+    _write(legacy / track, "original tracking\n")
+    _write(legacy / attempt, '{"status":"original"}')
+    journal = states.new_journal(tmp_path, "legacy-to-new", "migration-1")
+    states.copy_forward(tmp_path, states.StateMap(roots=[root]), journal)
+    journal["state"] = "applied"
+    states.write_journal(tmp_path, journal)
+    follow.write_selected(tmp_path, migration_id="migration-1", direction="legacy-to-new",
+                          selector="new", roots=[root.report()])
+    _write(suite / "install-footprint", "new\n")
+    _write(legacy / track, "late tracking\n")
+    _write(legacy / attempt, '{"status":"late"}')
+    _write(new / attempt, '{"status":"different"}')
+    before = _file_inventory(tmp_path)
+
+    default = convergence.plan(tmp_path, tmp_path / ".copilot", None, enumerate_processes=list)
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+
+    assert "late_legacy_writes" not in default
+    observed = report["late_legacy_writes"]
+    assert observed["state"] == "observed" and observed["inspected"] == 2
+    assert {item["legacy"]: item["state"] for item in observed["findings"]} == {
+        str(legacy / track): "legacy-only", str(legacy / attempt): "both-changed",
+    }
+    monkeypatch.setattr(convergence, "_LATE_PAIR_LIMIT", 1)
+    partial = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )["late_legacy_writes"]
+    assert partial["state"] == "partial" and partial["truncated"] and partial["inspected"] == 1
+    assert before == _file_inventory(tmp_path)
+
+
+def test_late_write_preview_refuses_untrusted_selection_id(tmp_path: Path) -> None:
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    follow.write_selected(tmp_path, migration_id="../wrong", direction="legacy-to-new", selector="new", roots=[])
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+    assert report["late_legacy_writes"]["reason"] == "selection-record-incompatible"
 
 
 @pytest.mark.parametrize("mirror", [False, True])
@@ -265,12 +317,12 @@ def test_doctor_routes_preview_without_admitting_apply(
 ) -> None:
     from worktree_manager import doctor_cli
 
-    def report(*_args: object, **_options: object) -> dict[str, object]:
-        return {"schema": convergence.SCHEMA, "version": 1}
+    def report(*_args: object, **options: object) -> dict[str, object]:
+        return {"schema": convergence.SCHEMA, "version": 1, "late": options["inspect_late_writes"]}
 
     monkeypatch.setattr(convergence, "plan", report)
-    assert doctor_cli.cmd_doctor(["--footprint-convergence", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"schema": convergence.SCHEMA, "version": 1}
+    assert doctor_cli.cmd_doctor(["--footprint-convergence", "--inspect-late-writes", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"schema": convergence.SCHEMA, "version": 1, "late": True}
     with pytest.raises(SystemExit) as exc:
         doctor_cli.cmd_doctor(["--footprint-convergence", "--apply-daemon-health"])
     assert exc.value.code == 2

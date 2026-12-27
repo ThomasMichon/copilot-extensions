@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import hashlib
 from itertools import dropwhile
 import json
 import os
@@ -19,10 +20,11 @@ from plugin_resolve import resolve_promoted_marketplace_override
 from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS, REMOTE_MARKETPLACE_SOURCE_KINDS, SETTINGS_RELS
 from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
 
+from . import footprint_follow as follow
 from . import footprint_migration_processes as processes
 from . import main_marketplace
 from . import promoted_footprint as promoted
-from .footprint_migration_state import APPLICATIONS, SHARED_ROOTS, suite_root
+from .footprint_migration_state import APPLICATIONS, JOURNAL_SCHEMA, SHARED_ROOTS, migration_dir, suite_root
 from .harness_state import copilot_home
 from .self_install import _runtime_scripts
 
@@ -35,6 +37,12 @@ _FRONTDOORS = ("", ".sh", ".cmd", ".ps1")
 _MAX_ENTRIES = 4096
 _MAX_APPS = 64
 _MAX_FRONTDOOR_BYTES = 65536
+_MIGRATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_LATE_PAIR_LIMIT = 128
+_LATE_FILE_BYTES = 128 * 1024
+_LATE_JOURNAL_BYTES = 4 * 1024 * 1024
 
 
 def _read_file(path: Path, limit: int) -> bytes | None:
@@ -351,10 +359,100 @@ def _live_references(
     }
 
 
+def _late_record_pair(home: Path, entry: dict[str, Any]) -> tuple[Path, Path, str, str] | None:
+    fields = [
+        entry.get(key) for key in ("source", "target", "sourceRoot", "targetRoot", "sha256Before", "sha256After")
+    ]
+    if not all(isinstance(value, str) for value in fields):
+        return None
+    source, target, old_root, new_root, before, after = cast(list[str], fields)
+    legacy, new, old_base, new_base = map(Path, (source, target, old_root, new_root))
+    suite = suite_root(home)
+    if entry.get("rootKind") == "project":
+        name = entry.get("app")
+        if not isinstance(name, str) or not _PROJECT_NAME.fullmatch(name) or name.endswith("."):
+            return None
+        if old_base.parent != home or not old_base.name.startswith(".") or new_base != suite / "repos" / name:
+            return None
+    elif old_base != home / ".agent-worktrees" or new_base != suite / "apps" / "agent-worktrees":
+        return None
+    if not legacy.is_relative_to(old_base):
+        return None
+    rel = legacy.relative_to(old_base)
+    if ".." in rel.parts or new != new_base / rel:
+        return None
+    tracking = len(rel.parts) == 2 and rel.parts[0] == "worktrees" and rel.suffix == ".yaml"
+    attempt = (
+        rel.parts[:1] == ("launch-attempts",) or rel.parts[:2] == ("worktrees", "launch-attempts")
+    ) and rel.suffix == ".json"
+    if not (tracking or attempt) or entry.get("kind") != "file":
+        return None
+    if not _DIGEST.fullmatch(before) or not _DIGEST.fullmatch(after):
+        return None
+    return legacy, new, before, after
+
+
+def _late_legacy_writes(home: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {"scope": "recorded-worktree-files", "state": "unavailable"}
+    try:
+        raw = _read_file(follow.folder(home) / "selected.json", _LATE_JOURNAL_BYTES)
+        if raw is None:
+            return {**result, "reason": "selection-record-missing"}
+        selected = json.loads(raw)
+        migration_id = selected.get("migrationId")
+        if (
+            selected.get("schema") != follow.SCHEMA or selected.get("direction") != "legacy-to-new"
+            or not isinstance(migration_id, str) or not _MIGRATION_ID.fullmatch(migration_id)
+        ):
+            return {**result, "reason": "selection-record-incompatible"}
+        raw = _read_file(migration_dir(home, migration_id) / "journal.json", _LATE_JOURNAL_BYTES)
+        if raw is None:
+            return {**result, "reason": "journal-missing"}
+        journal = json.loads(raw)
+        entries = journal.get("entries")
+        if (
+            journal.get("schema") != JOURNAL_SCHEMA or journal.get("migrationId") != migration_id
+            or journal.get("direction") != "legacy-to-new" or journal.get("state") not in {"switched", "applied"}
+            or not isinstance(entries, list)
+        ):
+            return {**result, "reason": "journal-incompatible"}
+    except (OSError, ValueError, AttributeError):
+        return {**result, "reason": "journal-evidence-unreadable"}
+    inspected, unobserved, truncated = 0, 0, False
+    findings: list[dict[str, str]] = []
+    for row in entries:
+        pair = _late_record_pair(home, row) if isinstance(row, dict) else None
+        if pair is None:
+            continue
+        if inspected + unobserved >= _LATE_PAIR_LIMIT:
+            truncated = True
+            break
+        legacy, new, before, after = pair
+        try:
+            legacy_data = _read_file(legacy, _LATE_FILE_BYTES)
+            if legacy_data is None or (legacy_hash := hashlib.sha256(legacy_data).hexdigest()) == before:
+                inspected += 1
+                continue
+            new_data = _read_file(new, _LATE_FILE_BYTES)
+        except (OSError, ValueError):
+            unobserved += 1
+            continue
+        inspected += 1
+        new_hash = hashlib.sha256(new_data).hexdigest() if new_data is not None else None
+        if new_hash == legacy_hash:
+            continue
+        status = "target-missing" if new_hash is None else "legacy-only" if new_hash == after else "both-changed"
+        findings.append({"legacy": str(legacy), "new": str(new), "state": status})
+    return {**result, "state": "partial" if truncated or unobserved else "observed",
+            "migration_id": migration_id, "inspected": inspected, "unobserved": unobserved,
+            "truncated": truncated, "findings": findings}
+
+
 def plan(
     home: Path, copilot: Path, checkout: Path | None, *,
     enumerate_processes: processes.Enumerator = processes.enumerate_processes,
     plan_retirement: bool = False,
+    inspect_late_writes: bool = False,
 ) -> dict[str, Any]:
     root = suite_root(home)
     cache = copilot / "installed-plugins" / MARKETPLACE
@@ -399,6 +497,8 @@ def plan(
         "legacy_directories_complete": legacy_complete,
         "process_observations": process_observations,
         "retirement": retirement,
+        **({"late_legacy_writes": _late_legacy_writes(home) if selector.get("value") == "new" else
+            {"state": "unavailable", "reason": "not-selected-new"}} if inspect_late_writes else {}),
     }
 
 
@@ -406,13 +506,15 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--checkout", type=Path, help="include plugin settings from this checkout")
     parser.add_argument("--json", action="store_true", help="emit the versioned report")
     parser.add_argument("--plan-retirement", action="store_true", help="list exact runtime slots for owner review")
+    parser.add_argument("--inspect-late-writes", action="store_true", help="compare bounded, previously journaled worktree files")
 
 
 def render(args: argparse.Namespace) -> int:
     checkout = args.checkout
     if checkout is not None:
         checkout = checkout.absolute()
-    report = plan(Path.home(), copilot_home(), checkout, plan_retirement=args.plan_retirement)
+    report = plan(Path.home(), copilot_home(), checkout, plan_retirement=args.plan_retirement,
+                  inspect_late_writes=args.inspect_late_writes)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -432,6 +534,12 @@ def render(args: argparse.Namespace) -> int:
             print(f"  Legacy directory (report-only): {path}")
         live = report["process_observations"]
         print(f"  Process references: {live['state']}; no retirement inferred")
+        if args.inspect_late_writes:
+            late = report["late_legacy_writes"]
+            detail = late.get("reason", f"{len(late.get('findings', ()))} differences observed")
+            print(f"  Journaled late legacy writes: {late['state']} ({detail})")
+            for item in late.get("findings", ()):
+                print(f"    {item['state']}: {item['legacy']}")
         for item in live.get("legacy_references", ()):
             print(f"    PID {item['pid']}: {item['root']}")
         for item in live.get("application_slot_references", ()):

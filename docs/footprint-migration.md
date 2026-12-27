@@ -50,6 +50,14 @@ promoted source, observed command frontdoors, registration layers, application
 markers, and process references separate; a successful command means the
 report was produced, not that the profile is converged.
 
+On the new footprint, add `--inspect-late-writes` to compare previously
+journaled worktree tracking and launch-attempt files with the copied versions.
+It reports legacy-only edits, two-sided divergence, and a missing target for a
+changed legacy file. It checks at most 128 pairs and only ordinary files up to
+128 KiB; an unreadable or larger journal makes the evidence unavailable. A
+partial or empty result does not prove that no legacy writer remains. This
+preview does not reconcile anything or report newly created files or databases.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
