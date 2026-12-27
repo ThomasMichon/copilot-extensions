@@ -6,11 +6,14 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
+import signal
 import socket
 import sys
 from pathlib import Path
+from types import FrameType
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -80,6 +83,28 @@ def writer_lease_domain() -> str | None:
         return hashlib.sha256("\0".join((sys.platform, socket.gethostname(), *seed)).encode()).hexdigest()
     except (OSError, AttributeError, UnicodeError):
         return None
+
+
+def install_linux_writer_shutdown() -> None:
+    """Unwind the standalone CLI on SIGTERM, without changing its native exit."""
+    if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
+    terminating = False
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        nonlocal terminating
+        if not terminating:
+            terminating = True
+            raise SystemExit(128 + signum)
+
+    def restore_native_exit() -> None:
+        if terminating:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.raise_signal(signal.SIGTERM)
+
+    # The CLI registers this before it takes leases, so their atexit handlers run first.
+    atexit.register(restore_native_exit)
+    signal.signal(signal.SIGTERM, terminate)
 
 
 def _start_time_darwin(pid: int) -> str | None:

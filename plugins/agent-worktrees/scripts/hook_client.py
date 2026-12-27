@@ -991,4 +991,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        shutdown = getattr(_load_sibling("hook_process_identity.py"), "install_linux_writer_shutdown", None)
+        if callable(shutdown):
+            shutdown()
     raise SystemExit(main())
