@@ -1533,14 +1533,14 @@ def restart_worktree_copilot(
     )
     if driver_err is not None:
         return driver_err
-    if not had_session:
-        _stamp_mux_live_quiet(worktree_id, False)
-        return {"worktree_id": worktree_id, "had_session": False, "method": "none", "ok": True, **driver_fields}
     try:
         from . import psmux_restore_store
         psmux_restore_store.persist_explicit_stop_for_worktree(worktree_id)
     except Exception as exc:
-        return {"worktree_id": worktree_id, "had_session": True, "method": "failed", "ok": False, "error": f"could not persist Stop intent: {exc}", **driver_fields}
+        return {"worktree_id": worktree_id, "had_session": had_session, "method": "failed", "ok": False, "error": f"could not persist Stop intent: {exc}", **driver_fields}
+    if not had_session:
+        _stamp_mux_live_quiet(worktree_id, False)
+        return {"worktree_id": worktree_id, "had_session": False, "method": "none", "ok": True, **driver_fields}
     if graceful:
         from . import pane_lifecycle
 

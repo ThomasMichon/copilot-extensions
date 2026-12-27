@@ -1494,6 +1494,35 @@ def test_pass15_profile_replay_probe_failure_stop_strict_exec_leg_and_timestamp_
         stop_fail = sessions.restart_worktree_copilot("p15-wt-1", graceful=False)
         assert stop_fail["ok"] is False and "Stop intent" in str(stop_fail.get("error"))
         assert kill_called[0] is False
+
+        # Pass 16: missing mux branch ALSO fails closed if Stop persistence fails.
+        monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: False)
+        stop_missing_fail = sessions.restart_worktree_copilot("p15-wt-1", graceful=False)
+        assert stop_missing_fail["ok"] is False and "Stop intent" in str(stop_missing_fail.get("error"))
+
+        # Pass 16: unavailable SleepTimeBias (None) on post-resume absent sweep preserves snapshots.
+        bias_opt: list[int | None] = [0]
+        now2 = [100.0]
+        restorer2 = restore.ResidentPsmuxResumeRestorer(
+            sleep_bias_reader=lambda: bias_opt[0],
+            clock=lambda: now2[0],
+            settle_delay_s=5.0,
+            receipts=restore.RestoreReceiptStore(tmp_path / "receipts2"),
+        )
+        assert restorer2.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+        restorer2.observe_live_mux({"wt-p15-wt-1"}, managed_mux_cache=managed)
+        assert "p15-wt-1" in restorer2._tracked_live
+        bias_opt[0] = None
+        now2[0] = 200.0
+        restorer2.observe_live_mux(set(), managed_mux_cache={})
+        assert "p15-wt-1" in restorer2._tracked_live
+        assert restore.load_last_live("p15-wt-1", project="demo") is not None
+        # Once SleepTimeBias recovers with post-resume jump, session is still queued.
+        bias_opt[0] = 1200 * 10_000_000
+        assert restorer2.take_due_candidate("psmux.exe", managed_mux_cache={}) is None
+        now2[0] = 210.0
+        due_after_none = restorer2.take_due_candidate("psmux.exe", managed_mux_cache={})
+        assert due_after_none is not None and due_after_none.snapshot.worktree_id == "p15-wt-1"
     finally:
         restore.clear_explicit_stop("p15-wt-1", project="demo")
         restore.clear_last_live("p15-wt-1", project="demo")

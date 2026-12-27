@@ -225,6 +225,8 @@ class _PaneChild:
             return None
         if self._logical_returncode is not None:
             return self._logical_returncode
+        if sys.platform == "win32" and self._session_id and not self._terminating:
+            return None
         return self.proc.poll()
 
     async def wait(self) -> int:

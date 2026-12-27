@@ -408,25 +408,19 @@ def _confirm_native_head_started(
         time.sleep(min(poll_s, remaining))
 
 
-def _load_durable_snapshot(
-    worktree_id: str, *, project: str | None,
-) -> LiveMuxSnapshot | None:
+def _load_durable_snapshot(worktree_id: str, *, project: str | None) -> LiveMuxSnapshot | None:
     raw = load_last_live(worktree_id, project=project)
     if raw is None:
         return None
     try:
         return LiveMuxSnapshot(
-            worktree_id=str(raw["worktree_id"]),
-            project=str(raw["project"]),
-            worktree_path=str(raw["worktree_path"]),
-            mux_session=str(raw["mux_session"]),
+            worktree_id=str(raw["worktree_id"]), project=str(raw["project"]),
+            worktree_path=str(raw["worktree_path"]), mux_session=str(raw["mux_session"]),
             session_incarnation=str(raw.get("session_incarnation") or ""),
-            head_session_id=str(raw["head_session_id"]),
-            head_revision=int(raw["head_revision"]),
+            head_session_id=str(raw["head_session_id"]), head_revision=int(raw["head_revision"]),
             creation_nonce=str(raw.get("creation_nonce") or ""),
             observed_at=float(raw.get("observed_at") or 0.0),
-            yaml_mtime_ns=int(raw.get("yaml_mtime_ns") or 0),
-            yaml_size=int(raw.get("yaml_size") or 0),
+            yaml_mtime_ns=int(raw.get("yaml_mtime_ns") or 0), yaml_size=int(raw.get("yaml_size") or 0),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -698,16 +692,17 @@ class ResidentPsmuxResumeRestorer:
         now = self._clock()
         wt_live = {name for name in live_sessions if isinstance(name, str) and name.startswith("wt-")}
         bias = self._sleep_bias_reader()
-        resumed = (
-            bias is not None
+        normal_pre_resume = (
+            self._pending_epoch is None
+            and bias is not None
             and self._last_sleep_bias is not None
-            and bias > self._last_sleep_bias
+            and bias == self._last_sleep_bias
         )
-        if self._pending_epoch is None and not resumed:
-            # Prune sessions that disappeared on a normal pre-resume sweep so
+        if normal_pre_resume:
+            # Prune sessions that disappeared on a confirmed non-resume sweep so
             # intentionally stopped worktrees cannot be queued on a later wake.
             # Preserve durable last-live evidence for unresolved post-resume
-            # losses (e.g. after a transient pre-launch probe failure).
+            # losses and whenever the sleep counter read is temporarily unavailable.
             for wt_key in [
                 key for key, snap in self._tracked_live.items()
                 if snap.mux_session not in wt_live
@@ -817,19 +812,8 @@ class ResidentPsmuxResumeRestorer:
                 )
                 self._tracked_live[resolved_wt] = snap
                 self._post_resume_unresolved.discard(resolved_wt)
-                same_identity = (
-                    existing is not None
-                    and (
-                        existing.worktree_id, existing.project, existing.worktree_path,
-                        existing.mux_session, existing.session_incarnation,
-                        existing.head_session_id, existing.head_revision, existing.creation_nonce,
-                    ) == (
-                        snap.worktree_id, snap.project, snap.worktree_path,
-                        snap.mux_session, snap.session_incarnation,
-                        snap.head_session_id, snap.head_revision, snap.creation_nonce,
-                    )
-                )
-                if not same_identity:
+                key_fields = ("worktree_id", "project", "worktree_path", "mux_session", "session_incarnation", "head_session_id", "head_revision", "creation_nonce")
+                if existing is None or any(getattr(existing, f) != getattr(snap, f) for f in key_fields):
                     save_last_live(asdict(snap))
             except Exception:
                 continue

@@ -486,6 +486,20 @@ async def test_stale_lock_reused_pid_handle_failure_and_terminate_clear_survivor
     assert child.returncode == -9
     assert host.child_alive is False
 
+    # Finding 1 (Pass 16): even BEFORE wait() starts survivor discovery, an exited outer shim
+    # does not expose a non-None returncode on Windows, so explicit Host stop is never ignored.
+    child_pre = launcher._PaneChild(session_id=session_id)
+    pre_proc = SimpleNamespace(pid=1001, poll=lambda: 0, kill=lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pre_proc)
+    child_pre.launch(["copilot", "--resume", session_id])
+    assert child_pre.returncode is None
+    backend_pre = HeadedBackend(child_pre, session_id=session_id, nonce="a" * 64)
+    host_pre = SessionHost(cast(ChildProcess, backend_pre), nonce="b" * 64, lifetime_policy="cli")
+    assert host_pre.child_alive is True
+    await asyncio.wait_for(host_pre._terminate_child(), timeout=1.0)
+    assert child_pre.returncode == 0
+    assert host_pre.child_alive is False
+
 
 @pytest.mark.asyncio
 async def test_wait_for_session_survivors_handles_delayed_initial_and_successor_locks(
