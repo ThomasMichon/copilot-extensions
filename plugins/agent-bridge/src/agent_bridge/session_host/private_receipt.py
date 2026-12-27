@@ -7,8 +7,9 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
+from agent_remote_driver.session_host.acp_boundary import AcpWireStamp
 from pydantic import TypeAdapter
 from zdd.private_peer import PeerProcess
 from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PeerIdentity, PrivateIPCError, Refusal
@@ -16,7 +17,6 @@ from zdd.routing import Endpoint
 
 from ..predecessor_runtime import RetainedChannel, _matches_publication, _native_channel_type
 from ..resolver_runtime import _encode
-from .acp_boundary import AcpWireStamp
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,7 @@ class HostReceipt:
     frontend_data_endpoint: DataEndpoint | None = None
 
 
-_ADAPTER = TypeAdapter(HostReceipt)
+_ADAPTER: TypeAdapter[HostReceipt] = TypeAdapter(HostReceipt)
 
 
 def decode_host_receipt(payload: object) -> HostReceipt:
@@ -75,7 +75,8 @@ def decode_host_receipt(payload: object) -> HostReceipt:
             or not 0 <= receipt.ack_cursor <= receipt.max_seq
             or receipt.child_pid <= 0 or receipt.host.pid <= 0
             or not receipt.host.start_time or not receipt.host.principal
-            or receipt.frontend.pid <= 0 or not receipt.frontend.process_start_time
+            or receipt.frontend.pid is None or receipt.frontend.pid <= 0
+            or not receipt.frontend.process_start_time
             or receipt.frontend.generation <= 0
             or not 0 < receipt.frontend.port <= 65535
             or not receipt.frontend.version or not receipt.frontend.bind
@@ -97,10 +98,9 @@ def decode_host_receipt(payload: object) -> HostReceipt:
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
         return receipt
-    except PrivateIPCError:
-        raise
     except (TypeError, ValueError, AttributeError, RecursionError):
-        raise PrivateIPCError(Refusal.AUTHORITY) from None
+        pass
+    raise PrivateIPCError(Refusal.AUTHORITY)
 
 
 class VerifiedHostReceipt:
@@ -160,7 +160,7 @@ class VerifiedHostReceipt:
         deadline.remaining()
         if self._reference.exited(deadline):
             raise PrivateIPCError(Refusal.IDENTITY)
-        return json.loads(self._wire)
+        return cast(dict[str, object], json.loads(self._wire))
 
     def close(self) -> None:
         if os.getpid() != self._pid or threading.current_thread() is not self._thread:
