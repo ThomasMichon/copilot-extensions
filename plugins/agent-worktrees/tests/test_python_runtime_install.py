@@ -964,6 +964,7 @@ def test_profile_publication_refuses_an_older_selected_lifecycle(driver: ModuleT
 
 @pytest.mark.parametrize("tamper", [
     None, "source", "owner", "release", "artifact", "first-party", "dependency", "distributions",
+    "feed-policy", "feed-identity", "upload-time", "delivery-origin", "withdrawn", "yanked", "bare-file",
 ])
 def test_native_artifact_policy_associates_both_byte_owners(driver: ModuleType, tamper: str | None) -> None:
     from types import SimpleNamespace
@@ -981,6 +982,11 @@ def test_native_artifact_policy_associates_both_byte_owners(driver: ModuleType, 
     dependency: dict[str, str] = {
         "name": "fixture", "version": "1.0",
         "filename": "fixture-1.0-py3-none-any.whl", "sha256": "sha256:" + "c" * 64,
+    }
+    admitted_dependency = {
+        "filename": dependency["filename"], "sha256": dependency["sha256"], "size": 512,
+        "feed": "sha256:" + "a" * 64, "uploaded": "2026-01-01T00:00:00+00:00",
+        "source_origins": ["b" * 64], "yanked": False, "withdrawn": False,
     }
     manifest: dict[str, Any] = {
         "plugin": "agent-worktrees", "version": "1.0.0",
@@ -1007,7 +1013,7 @@ def test_native_artifact_policy_associates_both_byte_owners(driver: ModuleType, 
             "release_subject": "sha256:" + "1" * 64, "bundle": "sha256:" + "2" * 64,
             "acquisition": {
                 "schema": "copilot-extensions.wheel-acquisition", "version": 1,
-                "files": [dependency.copy()],
+                "policy_id": "sha256:" + "c" * 64, "files": [admitted_dependency],
             },
         },
         "distributions": {
@@ -1030,6 +1036,20 @@ def test_native_artifact_policy_associates_both_byte_owners(driver: ModuleType, 
         binding["acquisition"]["files"] = [first]
     elif tamper == "distributions":
         receipt["distributions"].pop("fixture")
+    elif tamper == "feed-policy":
+        binding["acquisition"].pop("policy_id")
+    elif tamper == "feed-identity":
+        admitted_dependency.pop("feed")
+    elif tamper == "upload-time":
+        admitted_dependency["uploaded"] = "2026-01-01T00:00:00"
+    elif tamper == "delivery-origin":
+        admitted_dependency["source_origins"] = []
+    elif tamper in {"withdrawn", "yanked"}:
+        admitted_dependency[tamper] = True
+    elif tamper == "bare-file":
+        binding["acquisition"]["files"] = [{
+            key: dependency[key] for key in ("filename", "sha256")
+        }]
     if tamper is None:
         assert driver.runtime_profile_policy(receipt, source) == policy
         binding["acquisition"] = None
