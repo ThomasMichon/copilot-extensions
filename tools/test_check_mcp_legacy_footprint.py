@@ -34,18 +34,22 @@ def test_bare_host_refuses_before_starting_installer(
 
 
 @pytest.mark.parametrize("settled", [False, True])
-def test_timeout_only_removes_fixture_after_child_settlement(
-    tmp_path: Path, settled: bool,
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_interrupted_installer_only_removes_fixture_after_child_settlement(
+    tmp_path: Path, settled: bool, interrupt: bool,
 ) -> None:
-    def timeout(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+    def fail(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         if settled:
             options["on_settled"]()
+        if interrupt:
+            raise KeyboardInterrupt
         raise subprocess.TimeoutExpired(command, 120)
 
-    expected = subprocess.TimeoutExpired if settled else TOOL.FixtureUnsettled
+    original = KeyboardInterrupt if interrupt else subprocess.TimeoutExpired
+    expected = original if settled else TOOL.FixtureUnsettled
     with pytest.raises(expected), TOOL.fixture_directory(tmp_path) as directory:
         (directory / "control").touch()
-        TOOL.run_installer(timeout, ["fixture-installer"], {}, directory, "install")
+        TOOL.run_installer(fail, ["fixture-installer"], {}, directory, "install")
     assert (tmp_path != directory and directory.exists()) is not settled
 
 

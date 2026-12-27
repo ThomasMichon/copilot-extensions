@@ -41,6 +41,9 @@ Qualify an unmodified packaged Agent MCP payload from Main with:
 python tools/check-mcp-legacy-footprint.py <packaged-agent-mcp> --scratch <private-test-directory>
 ```
 
+Container, init and network checks are sanity checks. The caller must select a
+disposable guest without shared PID or networking namespaces.
+
 The probe runs the actual legacy installer and uninstall in a fresh private
 home with serving disabled. It compares the observed runtime root, resolver
 directory and user command directory with `uninstall-profile.json`, lists

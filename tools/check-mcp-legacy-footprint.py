@@ -63,7 +63,7 @@ def run_installer(
             max_stdout_bytes=131_072, max_stderr_bytes=131_072,
             on_settled=confirm_settlement,
         )
-    except Exception as exc:
+    except BaseException as exc:
         if not settled:
             raise FixtureUnsettled(f"legacy {action} settlement unconfirmed; fixture retained") from exc
         raise
