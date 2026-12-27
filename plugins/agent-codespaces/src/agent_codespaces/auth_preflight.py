@@ -29,6 +29,12 @@ from urllib.parse import urlsplit
 from agent_procutil import no_window_flags
 from credential_relay.sources.git_credential import GitCredentialSource
 
+from ._relay_credential_probe import (
+    discover_serving_relay_port as _discover_serving_relay_port,
+    parse_relay_kv as _parse_relay_kv,
+    probe_serving_relay_github_credential as _probe_serving_relay_github_credential,
+    username_matches_bound_account as _username_matches_bound_account,
+)
 from .config import DOTFILES_DIR
 
 if TYPE_CHECKING:
@@ -435,6 +441,7 @@ class GithubCredentialPreflight:
     remedy: str = ""
     source: str | None = None
     account: str | None = None
+    context: str | None = None
 
     def to_dict(self) -> dict[str, str | bool | None]:
         return {
@@ -444,6 +451,7 @@ class GithubCredentialPreflight:
             "remedy": self.remedy,
             "source": self.source,
             "account": self.account,
+            "context": self.context,
         }
 
 
@@ -495,23 +503,75 @@ async def github_credential_preflight(
     *,
     git_source: GitCredentialSource | None = None,
     gcm_accounts: list[str] | None = None,
+    relay_port: int | None = None,
     timeout: float = 15.0,
 ) -> GithubCredentialPreflight:
     """Verify the relay can produce a github.com git credential on the host.
 
-    Mirrors the runtime relay order for CodeSpaces: non-interactive Git
-    Credential Manager with the per-connection username when available.
+    When a live Bridge credential relay is listening (and no custom
+    ``git_source`` is supplied), validates the actual serving relay over
+    loopback (``context="serving-relay"``) so preflight catches CWD, runtime,
+    or identity discrepancies before CodeSpace plugin installation. Otherwise
+    probes ``GitCredentialSource`` in a neutral non-repository directory
+    (``context="neutral-host"``).
     """
     import asyncio
     import time
 
     deadline = time.monotonic() + timeout
     login = (account or "").strip() or None
+
+    if git_source is None and relay_port != 0:
+        port = relay_port if relay_port is not None else _discover_serving_relay_port()
+        if port is not None and port > 0:
+            probe = await _probe_serving_relay_github_credential(
+                port,
+                login,
+                base_remedy=github_credential_remedy(login),
+                timeout=max(0.1, deadline - time.monotonic()),
+            )
+            if probe.reachable:
+                if probe.ok:
+                    return GithubCredentialPreflight(
+                        ok=True,
+                        source="serving-relay",
+                        account=login,
+                        context="serving-relay",
+                    )
+                if not login and not probe.identity_mismatch and not probe.missing_capability:
+                    remaining = deadline - time.monotonic()
+                    accounts = gcm_accounts if gcm_accounts is not None else (
+                        gcm_github_accounts(timeout=remaining) if remaining > 0.5 else []
+                    )
+                    if len(accounts) > 1:
+                        return GithubCredentialPreflight(
+                            ok=False,
+                            reason_code=GITHUB_CREDENTIAL_AMBIGUOUS,
+                            detail=(
+                                "github.com has multiple host GCM accounts and this CodeSpace "
+                                "has no bound account to pass as username"
+                            ),
+                            remedy=github_credential_remedy(None, ambiguous=True),
+                            source="serving-relay",
+                            context="serving-relay",
+                        )
+                return GithubCredentialPreflight(
+                    ok=False,
+                    reason_code=GITHUB_CREDENTIAL_UNAVAILABLE,
+                    detail=probe.detail,
+                    remedy=probe.remedy,
+                    source="serving-relay",
+                    account=login,
+                    context="serving-relay",
+                )
+
+    context = "custom-source" if git_source is not None else "neutral-host"
     fields = {"protocol": "https", "host": "github.com"}
     if login:
         fields["username"] = login
 
     sources = [git_source or GitCredentialSource(github_username=login)]
+    identity_mismatch_user: str | None = None
     for source in sources:
         try:
             # Bounded and cancellable: a hung helper is killed at the deadline
@@ -527,12 +587,35 @@ async def github_credential_preflight(
                 exc_info=True,
             )
             response = None
-        if response and "password=" in response and "quit=1" not in response:
-            return GithubCredentialPreflight(
-                ok=True,
-                source=getattr(source, "name", type(source).__name__),
-                account=login,
-            )
+        if response:
+            kv = _parse_relay_kv(response)
+            has_password = bool(kv.get("password"))
+            has_quit = kv.get("quit") == "1"
+            returned_user = kv.get("username", "").strip()
+            del kv
+            if has_password and not has_quit:
+                if _username_matches_bound_account(returned_user, login):
+                    return GithubCredentialPreflight(
+                        ok=True,
+                        source=getattr(source, "name", type(source).__name__),
+                        account=login,
+                        context=context,
+                    )
+                identity_mismatch_user = returned_user
+
+    if identity_mismatch_user is not None and login:
+        return GithubCredentialPreflight(
+            ok=False,
+            reason_code=GITHUB_CREDENTIAL_UNAVAILABLE,
+            detail=(
+                f"the host credential check ({context}) returned a github.com "
+                f"credential for '{identity_mismatch_user}' instead of bound "
+                f"account '{login}'"
+            ),
+            remedy=github_credential_remedy(login),
+            account=login,
+            context=context,
+        )
 
     remaining = deadline - time.monotonic()
     accounts = gcm_accounts if gcm_accounts is not None else (
@@ -547,19 +630,21 @@ async def github_credential_preflight(
                 "has no bound account to pass as username"
             ),
             remedy=github_credential_remedy(None, ambiguous=True),
+            context=context,
         )
 
     return GithubCredentialPreflight(
         ok=False,
         reason_code=GITHUB_CREDENTIAL_UNAVAILABLE,
         detail=(
-            "the host relay could not produce a non-interactive github.com "
-            f"credential for {login}" if login
-            else "the host relay could not produce a non-interactive "
+            f"the host relay preflight ({context}) could not produce a non-interactive "
+            f"github.com credential for {login}" if login
+            else f"the host relay preflight ({context}) could not produce a non-interactive "
             "github.com credential from Git Credential Manager"
         ),
         remedy=github_credential_remedy(login),
         account=login,
+        context=context,
     )
 
 
@@ -594,9 +679,11 @@ def run_github_credential_doctor_checks() -> list[GithubCredentialPreflight]:
 def emit_github_credential_doctor(result: GithubCredentialPreflight) -> None:
     if result.ok:
         who = f" for '{result.account}'" if result.account else ""
-        print(f"[OK] github.com credential relay preflight can produce a credential{who}.")
+        ctx = f" via {result.context}" if result.context else ""
+        print(f"[OK] github.com credential relay preflight can produce a credential{who}{ctx}.")
         return
-    print("[github-credential] relay credential issue:", file=sys.stderr)
+    ctx = f" ({result.context})" if result.context else ""
+    print(f"[github-credential] relay credential issue{ctx}:", file=sys.stderr)
     print(
         f"  - {result.reason_code}: {result.detail}\n"
         f"    Remedy: {result.remedy}",
