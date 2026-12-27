@@ -125,6 +125,7 @@ Common refusals and how to resolve them before proceeding:
 | `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
+| `writer-lease-scan-failed` | The writer census is unavailable. Have the installation owner inspect the lease directory and restore readability before re-planning. Do not remove leases to force the migration through. |
 
 ## Step 3 — Stop non-auto-quiesced writers through their owners
 
