@@ -1,27 +1,44 @@
 """The original local launcher owns an ACP Host until durable registration."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_bridge import hosted_cleanup_pending
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
-from agent_bridge.session_host.host_record import HostRecord
+from agent_bridge.session_host import startup_index
+from agent_bridge.session_host.host_index import HostIndex
+from agent_bridge.session_host.host_record import HostRecord, is_retiring
 from agent_bridge.session_host.local_spawner import LocalSpawner
+from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
 from agent_remote_driver.session_host.startup_admission import StartupHandoff
+
+
+def _record(
+    *, nonce: str = "fixture-launch", host_start: str | None = "fixture-host",
+    child_start: str | None = "fixture-child",
+) -> HostRecord:
+    return HostRecord("fixture", 1, 10, 11, nonce=nonce, extra={
+        "hosted_transport": "command",
+        "host_process_start": host_start,
+        "child_process_start": child_start,
+    })
 
 
 @pytest.mark.asyncio
 async def test_only_the_original_indexed_host_commits_the_startup_pipe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spawned = SimpleNamespace(nonce="fixture-launch", host_pid=10, child_pid=11)
+    spawned = PinnedSpawnedHost(
+        local_port=1, nonce="fixture-launch", host_pid=10, child_pid=11, protocol_version=1,
+        host_start="fixture-host", child_start="fixture-child",
+    )
     spawn = AsyncMock(return_value=spawned)
     monkeypatch.setattr(LocalSpawner, "spawn", spawn)
     custody = HostedLaunchCustody()
@@ -30,14 +47,74 @@ async def test_only_the_original_indexed_host_commits_the_startup_pipe(
     assert invocation is not None
     handoff = invocation.kwargs["startup_handoff"]
     try:
-        assert handoff.reader is not None
-        with pytest.raises(RuntimeError, match="durably indexed"):
-            custody.confirm_registration(HostRecord("fixture", 1, 10, 11, nonce="replacement"))
-        assert handoff.reader is not None
-        custody.confirm_registration(HostRecord("fixture", 1, 10, 11, nonce=spawned.nonce))
+        for record in (
+            _record(nonce="replacement"), _record(host_start=None), _record(child_start=None),
+            _record(host_start="wrong-host"), _record(child_start="wrong-child"),
+        ):
+            with pytest.raises(RuntimeError, match="creation-pinned"):
+                custody.registration_writer(record)
+        assert custody.registration_writer(_record()) == handoff.writer
+        custody.registered()
         assert handoff.reader is None
     finally:
         handoff.close()
+
+
+@pytest.mark.parametrize(
+    "failure", ["first-write", "before-byte", "final-write", None],
+    ids=["no durable record", "indexed without byte", "byte without publication", "completed"],
+)
+def test_interrupted_hosted_registration_is_never_adoptable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    HostIndex.provision_root(tmp_path / "hosts")
+    index_path = tmp_path / "hosts" / "index.json"
+    index = HostIndex(index_path)
+    record = _record()
+    flush, write = index._flush, startup_index.write_startup_commit
+    phases: list[str] = []
+
+    def flush_index(
+        records: dict[str, HostRecord] | None = None, *,
+        undecodable: dict[str, object] | None = None, durable: bool = False,
+    ) -> None:
+        assert durable
+        assert records is not None
+        phase = "first-write" if is_retiring(records[record.session_id]) else "final-write"
+        phases.append(phase)
+        if phase == failure:
+            raise OSError(phase)
+        flush(records, undecodable=undecodable, durable=durable)
+
+    def commit_pipe(writer: int) -> None:
+        phases.append("before-byte")
+        assert is_retiring(HostIndex(index_path).get(record.session_id))
+        if failure == "before-byte":
+            raise OSError(failure)
+        write(writer)
+
+    monkeypatch.setattr(index, "_flush", flush_index)
+    monkeypatch.setattr(startup_index, "write_startup_commit", commit_pipe)
+    handoff = StartupHandoff()
+    assert handoff.reader is not None
+    with os.fdopen(os.dup(handoff.reader), "rb") as reader:
+        try:
+            if failure is not None:
+                with pytest.raises(OSError, match=failure):
+                    index.register_hosted_startup(record, handoff.writer)
+            else:
+                index.register_hosted_startup(record, handoff.writer)
+        finally:
+            handoff.close()
+        assert reader.read() == (b"\x01" if failure in {"final-write", None} else b"")
+    phases_expected = ["first-write", "before-byte", "final-write"]
+    assert phases == (phases_expected if failure is None else phases_expected[:phases_expected.index(failure) + 1])
+    recovered = HostIndex(index_path).admit(record.session_id)
+    if failure == "first-write":
+        assert recovered is None
+    else:
+        assert recovered is not None
+        assert is_retiring(recovered) is (failure is not None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")

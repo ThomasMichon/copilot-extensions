@@ -1442,11 +1442,14 @@ are unchanged.
   sweep finds a Host that has no index record. That Host and its child keep
   running until they are stopped manually.
 - **Startup handoff.** The original launcher owns a private, one-way pipe to
-  the new local Host until its exact index record is committed. Losing that
-  launcher before commitment closes the writer and the Host runs its own
-  bounded teardown, even if neither the index record nor cleanup hold could
-  be written. The child never inherits the pipe. An indexed Host accepts the
-  commitment and keeps ordinary `acp` survival across frontend loss. This
+  the new local Host. The index writer requires both creation pins, durably
+  publishes a retirement-only record, writes the commitment byte, then
+  publishes the adoptable record under the same lock. Losing the launcher
+  before the byte closes the writer and the Host runs its own bounded
+  teardown, even if neither the index record nor cleanup hold could be
+  written. If any record remains before the final publication, a successor
+  retires it instead of attaching to an uncertain startup. The child never
+  inherits the pipe. A completed handoff keeps ordinary `acp` survival. This
   is not a process census, a frontend stop signal, or proof that teardown
   has finished; existing retirement and native identity rules still apply.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index

@@ -29,7 +29,9 @@ compare-and-set methods with plain arguments, and a :class:`LedgerJob` one
 ledger step. Nothing that could capture loop-owned state -- a closure, a bound
 method, a partial -- may be passed, so the writer thread never touches a
 session, a client or a manager map; the caller settles the outcome on the
-loop. A cancelled caller withdraws a job that has not started (a
+loop. Local Host startup registration may write its one-byte acknowledgement
+to the caller's retained private pipe under the index lock, between durable
+index writes. A cancelled caller withdraws a job that has not started (a
 ``concurrent.futures`` cancellation succeeds only then, so the job never
 runs) and returns at once with a cancelled future. A job that has started is
 waited for (:func:`held_wait`), so a caller holding a session's launch lock
@@ -93,7 +95,7 @@ class IndexWriterStoppedError(RuntimeError):
 
 
 _INDEX_OPS = frozenset({
-    "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register",
+    "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register", "register_hosted_startup",
     "reserve_launch", "set_resume_flag", "v2_launches",
 })
 _LEDGER_OPS = frozenset({"incomplete-index", "check-incomplete-index", "settle", "sweep"})

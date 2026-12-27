@@ -651,17 +651,22 @@ class HostedLaunchCustody(LocalSpawner):
         self.spawned = spawned
         return spawned
 
-    def confirm_registration(self, record: Any) -> None:
+    def registration_writer(self, record: Any) -> int | None:
         handoff, spawned = self._startup_handoff, self.spawned
         if handoff is None:
-            return
+            return None
+        host_start, child_start, _ = pinned_identities(spawned) if spawned is not None else (None, None, False)
         if (
-            spawned is None or record is None or record.child_pid != spawned.child_pid
-            or not same_launch(record, spawned.nonce, spawned.host_pid, pinned_identities(spawned)[0])
+            spawned is None or record is None or not host_start or not child_start
+            or record.child_pid != spawned.child_pid
+            or record.extra.get("child_process_start") != child_start
+            or not same_launch(record, spawned.nonce, spawned.host_pid, host_start)
         ):
-            raise RuntimeError("Startup commitment requires the original durably indexed Host")
-        handoff.commit()
-        self._startup_handoff = None
+            raise RuntimeError("Startup registration requires the original creation-pinned Host and child")
+        return handoff.writer
+
+    def registered(self) -> None:
+        self._close_startup_handoff()
 
     def _close_startup_handoff(self) -> None:
         if self._startup_handoff is not None:

@@ -23,6 +23,11 @@ _REASON_LIMIT = 512
 _STARTUP_COMMITTED = b"\x01"
 
 
+def write_startup_commit(writer: int) -> None:
+    if os.write(writer, _STARTUP_COMMITTED) != 1:
+        raise OSError("The Host did not receive its startup commitment")
+
+
 def detach_stdio_from_frontend() -> None:
     """Release startup output after readiness so the original frontend can exit."""
     try:
@@ -46,6 +51,12 @@ class StartupHandoff:
         self._writer: int | None
         self.reader, self._writer = os.pipe()
 
+    @property
+    def writer(self) -> int:
+        if self._writer is None:
+            raise RuntimeError("The Host startup handoff is already closed")
+        return self._writer
+
     def close_reader(self) -> None:
         if self.reader is not None:
             reader, self.reader = self.reader, None
@@ -60,11 +71,8 @@ class StartupHandoff:
                 os.close(writer)
 
     def commit(self) -> None:
-        if self._writer is None:
-            raise RuntimeError("The Host startup handoff is already closed")
         try:
-            if os.write(self._writer, _STARTUP_COMMITTED) != 1:
-                raise OSError("The Host did not receive its startup commitment")
+            write_startup_commit(self.writer)
         finally:
             self.close()
 

@@ -381,6 +381,11 @@ class HostIndex(_IndexCache):
             txn.records = {**txn.records, record.session_id: record}
         self.set_local_baseline(record)
 
+    def register_hosted_startup(self, record: HostRecord, writer: int) -> None:
+        from .startup_index import register_hosted_startup
+
+        register_hosted_startup(self, record, writer)
+
     def remove(self, session_id: str) -> bool:
         """Remove ``session_id``'s record; ``False`` when none was removed.
 
