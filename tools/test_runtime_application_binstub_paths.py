@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import os
 import shutil
 import subprocess
@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
 import runtime_application_binstubs
-from runtime_application_binstubs import global_binstubs
+from runtime_application_binstubs import _bootstrap_inside, global_binstubs
 from runtime_application_install import _global_replacements
 
 _READER = (
@@ -166,6 +166,20 @@ def test_short_global_renderer_refuses_a_bootstrap_link_into_the_application(tmp
             "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=root,
             short_selector=(external, _READER.read_text(encoding="utf-8")),
         )
+
+
+@pytest.mark.parametrize(("root", "extended"), [
+    (r"C:\fixture app", r"\\?\C:\fixture app"),
+    (r"\\example\fixture app\install", r"\\?\UNC\example\fixture app\install"),
+])
+def test_short_global_bootstrap_containment_checks_mixed_windows_spellings(
+    root: str, extended: str,
+) -> None:
+    ordinary = PureWindowsPath(root)
+    verbatim = PureWindowsPath(extended)
+    assert _bootstrap_inside(verbatim / "python.exe", ordinary)
+    assert _bootstrap_inside(ordinary / "python.exe", verbatim)
+    assert not _bootstrap_inside(verbatim.with_name(verbatim.name + "-other") / "python.exe", ordinary)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")

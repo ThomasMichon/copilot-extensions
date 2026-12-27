@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
@@ -725,15 +725,27 @@ if __name__ == "__main__":
 '''
 
 
+def _bootstrap_inside(bootstrap: PurePath, root: PurePath) -> bool:
+    def native_key(path: PurePath) -> PurePath:
+        if not isinstance(path, PureWindowsPath):
+            return path
+        text = str(path)
+        if text.startswith("\\\\?\\"):
+            return path
+        return PureWindowsPath("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
+
+    return native_key(bootstrap).is_relative_to(native_key(root))
+
+
 def _short_global_binstubs(
     name: str, root_environment: str, default_directory: str, root: Path,
     command: str, bootstrap: Path, ownership_reader: str,
 ) -> dict[str, str]:
-    if not bootstrap.is_absolute() or ".." in bootstrap.parts or bootstrap.is_relative_to(root):
+    if not bootstrap.is_absolute() or ".." in bootstrap.parts or _bootstrap_inside(bootstrap, root):
         raise ValueError("Short application selection requires a fixed external bootstrap")
     bootstrap = bootstrap.resolve(strict=True)
     if (
-        not bootstrap.is_file() or bootstrap.is_relative_to(root.resolve(strict=True))
+        not bootstrap.is_file() or _bootstrap_inside(bootstrap, root.resolve(strict=True))
         or any(c in str(bootstrap) for c in '\r\n"%!')
     ):
         raise ValueError("Short application selection requires a fixed external bootstrap")
