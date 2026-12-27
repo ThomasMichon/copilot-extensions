@@ -24,6 +24,7 @@ dependencies = []
 [tool.setuptools]
 py-modules = [
     "installation_context",
+    "_installation_slot_binding",
     "_installation_context_base",
     "_installation_context_files",
     "_installation_context_source",

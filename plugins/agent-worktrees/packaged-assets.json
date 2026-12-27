@@ -64,14 +64,15 @@
       "files": [
         "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_source.py",
         "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py", "versioned_runtime_construction.py",
-        "versioned_runtime_publication.py", "versioned_runtime_cache.py", "standalone_build.py", "versioned_runtime_native.ps1"
+        "versioned_runtime_publication.py", "versioned_runtime_cache.py", "_short_runtime_slot.py",
+        "standalone_build.py", "versioned_runtime_native.ps1"
       ]
     },
     {
       "canonicalDir": "libs/installation-context",
       "payloadDir": "scripts/project-manager-release/libs/installation-context",
       "files": [
-        "installation_context.py", "_installation_context_base.py", "_installation_context_files.py",
+        "installation_context.py", "_installation_context_base.py", "_installation_context_files.py", "_installation_slot_binding.py",
         "_installation_context_source.py", "_installation_context_lock_recovery.py", "_installation_context_receipts.py",
         "_installation_context_snapshot.py", "_installation_context_runtime_slot_ownership.py",
         "_installation_context_runtime_slot_completion.py", "_installation_context_resolution.py",
@@ -87,7 +88,7 @@
       "payloadDir": "scripts/project-manager-release/libs/agent-procutil/src/agent_procutil",
       "files": [
         "__init__.py", "_async.py", "_caller_owned.py", "_daemon_instance_child.py", "_daemon_instance_cli.py",
-        "_daemon_instance_clock.py", "_daemon_instance_identity.py", "_daemon_instance_io.py",
+        "_daemon_instance_clock.py", "_daemon_instance_identity.py", "_daemon_instance_io.py", "_short_runtime_slot.py",
         "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
         "_daemon_instance_prune.py", "_daemon_instance_records.py", "_daemon_instance_reconcile.py", "_daemon_instance_shell_windows.py",
         "_daemon_instance_shell.py", "_daemon_instance_store.py", "_darwin_caller_owned.py",
