@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+import hashlib
 import importlib
 import json
 import os
@@ -133,23 +134,40 @@ def preserved_controls(
     root: Path, entries: set[str],
 ) -> dict[str, tuple[int, int, int, bytes | None]]:
     result: dict[str, tuple[int, int, int, bytes | None]] = {}
-    for name in names(root) & entries:
-        path = root / name
+    pending = [root / name for name in names(root) & entries]
+    while pending:
+        path = pending.pop()
+        name = path.relative_to(root).as_posix()
         info = path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_size <= 65_536:
-            contents = path.read_bytes()
+        if stat.S_ISREG(info.st_mode):
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                while chunk := stream.read(65_536):
+                    digest.update(chunk)
+            contents = digest.digest()
         elif stat.S_ISDIR(info.st_mode):
             contents = None
+            pending.extend(path.iterdir())
         else:
             raise ValueError(f"unsupported preserved fixture entry: {name}")
         result[name] = (info.st_dev, info.st_ino, info.st_mode, contents)
     return result
 
 
+def require_preserved_controls(
+    root: Path, entries: set[str],
+) -> dict[str, tuple[int, int, int, bytes | None]]:
+    controls = preserved_controls(root, entries)
+    if not controls:
+        raise ValueError("the fresh install exposed no declared preservation controls")
+    return controls
+
+
 def verify_preserved_controls(
     root: Path, controls: dict[str, tuple[int, int, int, bytes | None]],
 ) -> None:
-    if preserved_controls(root, set(controls)) != controls:
+    observed = preserved_controls(root, {name.split("/", 1)[0] for name in controls})
+    if any(observed.get(name) != expected for name, expected in controls.items()):
         raise ValueError("uninstall removed or changed an observed coordination entry")
 
 
@@ -166,8 +184,13 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
     root = home / ".agent-mcp"
     env = install_environment(home, scratch, prepared)
     command = ["bash", str(marketplace / "scripts" / "init.sh")]
-    sys.path.insert(0, str(payload / "libs/agent-procutil/src"))
+    owner_root = marketplace / "libs/agent-procutil/src"
+    sys.path.insert(0, str(owner_root))
     owner = importlib.import_module("agent_procutil.owned_process")
+    if owner.__file__ is None or Path(owner.__file__).resolve() != (
+        owner_root / "agent_procutil/owned_process.py"
+    ).resolve():
+        raise ValueError("installer ownership helper did not load from the private payload")
 
     def run(action: str) -> None:
         run_installer(
@@ -181,6 +204,13 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
     report = observe(root, home, contract)
     if not (root / "deploy-manifest.json").is_file() or not (home / ".local/bin/agent-mcp").is_file():
         raise ValueError("the legacy installer did not publish a ready runtime and command")
+    preserved = {
+        name
+        for effect in contract["effects"].values()
+        if effect["scope"] == "runtime-root" and effect["disposition"] == "preserve"
+        for name in effect["entries"]
+    }
+    controls = require_preserved_controls(root, preserved)
     fixtures = {
         root / "bridges" / "fixture.txt": b"fixture data\n",
         root / "bin" / "operator-control": b"fixture command\n",
@@ -189,15 +219,6 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(content)
 
-    preserved = {
-        name
-        for effect in contract["effects"].values()
-        if effect["scope"] == "runtime-root" and effect["disposition"] == "preserve"
-        for name in effect["entries"]
-    }
-    controls = preserved_controls(root, preserved)
-    if not controls:
-        raise ValueError("the fresh install exposed no declared preservation controls")
     run("uninstall")
     retained = names(root) - {"bin", "bridges"}
     if retained - preserved:
@@ -214,7 +235,9 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
         "version": manifest["version"], "profile_revision": profile["revision"],
         **report, "retained_root_entries": sorted(retained | {"bin", "bridges"}),
         "verified_preserved_entries": sorted(controls),
-        "declared_preserved_not_observed": sorted(preserved - controls.keys()),
+        "declared_preserved_not_observed": sorted(
+            preserved - {name.split("/", 1)[0] for name in controls}
+        ),
     }
 
 

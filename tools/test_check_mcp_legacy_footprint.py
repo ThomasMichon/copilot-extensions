@@ -53,11 +53,26 @@ def test_interrupted_installer_only_removes_fixture_after_child_settlement(
     assert (tmp_path != directory and directory.exists()) is not settled
 
 
-def test_uninstall_cannot_drop_an_observed_coordination_entry(tmp_path: Path) -> None:
-    lock = tmp_path / ".install.lock"
+@pytest.mark.parametrize("replace", [False, True])
+def test_uninstall_cannot_drop_or_replace_an_observed_nested_lock(tmp_path: Path, replace: bool) -> None:
+    leases = tmp_path / ".construction-leases"
+    leases.mkdir()
+    lock = leases / "fixture.lock"
     lock.write_bytes(b"fixture lock")
-    controls = TOOL.preserved_controls(tmp_path, {".install.lock", ".not-observed"})
+    controls = TOOL.require_preserved_controls(tmp_path, {leases.name, ".not-observed"})
+    (leases / "additional.lock").touch()
     TOOL.verify_preserved_controls(tmp_path, controls)
-    lock.unlink()
+    if replace:
+        replacement = tmp_path / "new-lock"
+        replacement.write_bytes(lock.read_bytes())
+        replacement.replace(lock)
+    else:
+        lock.unlink()
     with pytest.raises(ValueError, match="removed or changed an observed coordination entry"):
         TOOL.verify_preserved_controls(tmp_path, controls)
+
+
+def test_fresh_install_must_have_its_own_preservation_controls(tmp_path: Path) -> None:
+    (tmp_path / "versions").mkdir()
+    with pytest.raises(ValueError, match="fresh install exposed no declared preservation controls"):
+        TOOL.require_preserved_controls(tmp_path, {".install.lock", "bridges"})
