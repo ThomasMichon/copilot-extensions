@@ -1,0 +1,9 @@
+{
+  "comment": "Keep a blocked retained interrupt from starving ordinary inbox input",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
