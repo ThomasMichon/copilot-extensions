@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve ordinary Dispatch state and Worktrees registry roots from the active footprint.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

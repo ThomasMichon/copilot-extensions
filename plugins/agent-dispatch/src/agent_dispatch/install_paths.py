@@ -107,10 +107,15 @@ def install_dir() -> Path:
             if app_root is not None and _selector_is_new(app_root.parent.parent):
                 return app_root
         return override_path
+    data_home = os.environ.get("AGENT_DISPATCH_HOME")
+    if data_home:
+        return Path(data_home).expanduser()
     app_root = _running_application_install_dir()
     if app_root is not None:
         return app_root
-    return legacy_install_dir()
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-dispatch", respect_env=False, strict=True)
 
 
 def uses_legacy_install_dir(path: Path | None = None) -> bool:
@@ -155,7 +160,9 @@ def worktrees_registry_dir(path: Path | None = None) -> Path:
     candidate = (install_dir() if path is None else path).expanduser()
     if uses_application_install_dir(candidate):
         return candidate.parent.parent / "registry"
-    return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow registry
+    from agent_procutil.footprint import registry_root
+
+    return registry_root(respect_env=False, strict=True)
 
 
 def installation_suffix(path: Path | None = None) -> str:

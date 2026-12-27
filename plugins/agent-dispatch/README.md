@@ -245,6 +245,12 @@ isolation or schedule automatic renewal on its own.
 
 ## Install
 
+Ordinary Dispatch clients without a retained application slot or an explicit
+`AGENT_DISPATCH_INSTALL_DIR` or `AGENT_DISPATCH_HOME` use the selected
+footprint for queue, rendezvous, and registrar state. Scoped application
+roots keep their paired Worktrees registry. Explicit state and registry
+overrides remain in effect; selecting a footprint does not migrate state.
+
 Dispatch's direct startup resolver accepts both flat versioned environments
 (`versions/<version>/bin|Scripts/python`) and physical application environments
 (`versions/<version>/.venv/bin|Scripts/python`), preferring the latter within a

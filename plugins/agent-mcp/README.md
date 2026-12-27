@@ -20,10 +20,12 @@ policy for custom agents or the runtime decision to delegate. Use
 ownership, readiness sections, and anti-self-delegation. This tool boundary
 does not prescribe a general delegation strategy.
 
-## Legacy state home
+## State home
 
-The supported legacy layout uses `~/.agent-mcp` when `AGENT_MCP_HOME` is
-unset or empty. A nonempty override selects that directory; a relative value
+With `AGENT_MCP_HOME` unset or empty, the legacy footprint uses `~/.agent-mcp`
+and the new footprint uses `~/.copilot-extensions/apps/agent-mcp`. An explicit
+`AGENT_MCP_INSTALL_DIR` still selects runtime code independently. A nonempty
+home override selects that directory; a relative value
 is made absolute against the launch directory, collapsing `..` lexically
 without expanding literal path text or dereferencing symlinks. Selection alone
 creates nothing. Resident admission still refuses a linked runtime parent.
