@@ -61,6 +61,7 @@ def test_legacy_promotion_does_not_query_source_identity(
 @pytest.mark.parametrize("fault", [
     "", "duplicate-source", "remote-source", "absolute-source", "extra-marker", "namespace-root", "module-collision",
     "setup-config", "sdist-manifest", "backend-path", "setuptools-extension", "setuptools-floor", "legacy-dev",
+    "missing-version",
 ])
 def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fault: str) -> None:
     from source_application_embedding import embed_libraries
@@ -75,7 +76,8 @@ def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fau
     (library / "NOTICE").write_text("notice", encoding="utf-8")
     data = (
         '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
-        '[project]\nname = "alpha-lib"\nversion = "1"\nlicense-files = ["COPYING", "NOTICE"]\n'
+        '[project]\nname = "alpha-lib"\nversion = "1"\nrequires-python = ">=3.11"\n'
+        'license-files = ["COPYING", "NOTICE"]\n'
         'dependencies = ["network>=1"]\n'
         '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
     )
@@ -113,6 +115,8 @@ def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fau
         data = data.replace("setuptools>=68", "setuptools>=90")
     elif fault == "legacy-dev":
         manifest["tool"]["uv"]["dev-dependencies"] = ["alpha-lib"]
+    elif fault == "missing-version":
+        data = data.replace('version = "1"\n', "")
     (library / "pyproject.toml").write_text(data, encoding="utf-8")
     if fault:
         with pytest.raises(ValueError, match="embedded library|library-local extra marker"):

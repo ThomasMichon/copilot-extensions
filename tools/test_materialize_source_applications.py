@@ -373,7 +373,7 @@ def embedding_app(candidate: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         library = app / "libs" / directory
         _write(library, "pyproject.toml", (
             build +
-            f'[project]\nname = "{directory}-lib"\nversion = "1.0"\n' + settings
+            f'[project]\nname = "{directory}-lib"\nversion = "1.0"\nrequires-python = ">=3.11"\n' + settings
             + '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
         ))
         _write(library, "LICENSE", directory + " license")
@@ -449,6 +449,17 @@ def emitted_logger(candidate: Path) -> Path:
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert _seal(app) == legacy
     return candidate / "apps/agent-logger"
+
+
+def test_unselected_source_app_preserves_the_ordinary_path_dependency(
+    candidate: Path, embedding_app: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(applications, "_EMBEDDED_SOURCE_APPS", {"agent-logger"})
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    output = candidate / "apps" / embedding_app.name
+    assert (output / "pyproject.toml").read_bytes() == (embedding_app / "pyproject.toml").read_bytes()
+    assert (output / "libs/alpha/src/alpha_lib/__init__.py").is_file()
+    assert not (output / "src/alpha_lib").exists()
 
 
 def test_logger_builds_with_embedded_libraries_after_relocation(

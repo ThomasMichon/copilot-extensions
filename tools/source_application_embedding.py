@@ -185,9 +185,19 @@ def _setuptools_floor(backend: dict[str, Any]) -> Version:
     raise ValueError("embedded library build requires a plain setuptools minimum")
 
 
+def _project(metadata: dict[str, Any]) -> dict[str, Any]:
+    project = metadata.get("project")
+    if not isinstance(project, dict) or not all(
+        isinstance(project.get(key), str) and project[key] for key in ("name", "requires-python")
+    ):
+        raise ValueError("embedded source project needs a name and Python requirement")
+    return project
+
+
 def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str, Path]) -> EmbeddedLibraries:
     uv = manifest.get("tool", {}).get("uv", {})
     setuptools = manifest.get("tool", {}).get("setuptools", {})
+    application = _project(manifest)
     if setuptools.get("packages") != _SRC_FINDER:
         raise ValueError("embedding requires the ordinary application src package finder")
     minimum = _setuptools_floor(manifest.get("build-system", {}))
@@ -206,17 +216,19 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     taken.update(name.casefold() for name in setuptools.get("py-modules", []))
     for name, directory in sorted(libraries.items()):
         metadata = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
-        project = metadata["project"]
+        project = _project(metadata)
         settings = metadata.get("tool", {}).get("setuptools", {})
-        if canonicalize_name(project["name"]) != name or settings.get("packages") != _SRC_FINDER:
+        if (
+            canonicalize_name(project["name"]) != name or settings.get("packages") != _SRC_FINDER
+            or not isinstance(project.get("version"), str) or not project["version"]
+        ):
             raise ValueError(f"embedded library identity or package finder differs: {name}")
         if (
             set(project) & {"scripts", "gui-scripts", "entry-points", "dynamic"}
             or set(settings) - {"packages", "package-data"}
             or _custom_setup(directory)
             or any((directory / filename).exists() for filename in ("setup.cfg", "MANIFEST.in"))
-            or project.get("requires-python", manifest["project"]["requires-python"])
-            != manifest["project"]["requires-python"]
+            or project["requires-python"] != application["requires-python"]
         ):
             raise ValueError(f"unsupported build, entry points or data-file metadata for embedded library: {name}")
         if _setuptools_floor(metadata.get("build-system", {})) > minimum:
@@ -225,7 +237,7 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
         projects[name] = project
         _add_members(directory, project, settings, taken, members, package_data)
 
-    project = dict(manifest["project"])
+    project = dict(application)
     project["dependencies"] = _requirements(project.get("dependencies", []), projects)
     if "optional-dependencies" in project:
         project["optional-dependencies"] = {
