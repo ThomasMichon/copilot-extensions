@@ -177,6 +177,21 @@ def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner
     ) for line in pins.splitlines())
     assert "Host node-8\n" in fragment.read_text(encoding="utf-8")
     assert unrelated.read_text(encoding="utf-8") == "Host unrelated\n"
+
+    latest = fragment.read_bytes()
+    members.remove("node-1")
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    assert "mediation hop has no managed inbound profile" in entrypoint("status")["detail"]
+    assert entrypoint("setup", "--apply")["state"] == "planned"
+    assert fragment.read_bytes() == latest and revisions == [1, 2]
+    members.insert(1, "node-1")
+    machines["node-1"]["ssh"]["gateway"]["inbound"] = False
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    assert "mediation hop has no managed inbound profile" in entrypoint("status")["detail"]
+    assert entrypoint("setup", "--apply")["state"] == "planned"
+    assert fragment.read_bytes() == latest and revisions == [1, 2]
+    machines["node-1"]["ssh"]["gateway"]["inbound"] = True
+    path.write_text(json.dumps(registry), encoding="utf-8")
     reader.current = update(1, 8)
     assert "directory unavailable" in entrypoint("setup", "--apply")["detail"]
     assert revisions == [1, 2]

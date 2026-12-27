@@ -98,6 +98,7 @@ def run_member(
         if topology.local_outbound and not local["effective_outbound"]:
             return "planned", "directory policy does not admit local outbound profiles"
         rows = {row["machine"]: row for row in directory["machines"]}
+        managed_hops = {peer.machine for peer in topology.peers if peer.inbound}
         for peer in topology.peers:
             if not peer.inbound or not topology.local_outbound:
                 continue
@@ -118,6 +119,11 @@ def run_member(
                 or (peer.host_key is None and not rows.get(peer.machine, {}).get("host_key"))
             ):
                 return "planned", "directory policy or accepted pins do not prove the declared mediation path"
+            elif any(
+                hop["machine"] != topology.local_machine and hop["machine"] not in managed_hops
+                for hop in path
+            ):
+                return "planned", "declared mediation hop has no managed inbound profile"
     except Exception:
         return "planned", "directory unavailable: member admission or revision validation failed"
 
