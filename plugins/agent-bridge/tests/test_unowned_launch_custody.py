@@ -270,9 +270,10 @@ async def test_the_next_launch_waits_for_a_retained_launch_to_be_reaped(
     with pytest.raises(HostedCleanupPendingError):
         await harness.connect_session()
     assert harness.spawner.spawn.await_count == 1
-    assert harness.reap.await_count == 2  # The retry of the retained stop.
+    assert harness.reap.await_count == 1  # Admission never retries the stop.
 
     harness.reap.return_value = (True, False)
+    await hosted_transport_prepare.settle_local_launch_for_session_end(harness.manager, _SID, exact=False)
     with pytest.raises(ConnectError) as raised:
         await harness.connect_session()
 
@@ -571,20 +572,20 @@ async def test_a_reap_without_a_confirmed_stop_is_retained_on_the_record(
     assert retained.record is record and retained.reaped is None
     harness.streams.aclose.assert_awaited_once()
 
-    # Every next launch retries that record's retirement first, and is
-    # refused while it cannot finish.
+    # A new admission does not take over the retained record's retirement.
     for _ in range(2):
         with pytest.raises(HostedCleanupPendingError):
             await harness.connect_session()
         assert hosted_transport_prepare._UNSETTLED[_SID] is retained
     assert harness.spawner.spawn.await_count == 1
-    assert [call.args[0] for call in reap_launch.await_args_list] == [record] * 3
+    assert [call.args[0] for call in reap_launch.await_args_list] == [record]
 
     reap_launch.side_effect = None
     # The next registration commits without a cancellation.
     monkeypatch.setattr(index_writer, "index_job_outcome", real)
+    await hosted_transport_prepare.settle_local_launch_for_session_end(harness.manager, _SID, exact=False)
     await harness.connect_session()
-    assert reap_launch.await_count == 4 and harness.spawner.spawn.await_count == 2
+    assert reap_launch.await_count == 2 and harness.spawner.spawn.await_count == 2
     assert _SID not in hosted_transport_prepare._UNSETTLED
 
 
@@ -605,12 +606,13 @@ async def test_a_bridge_owned_relaunch_settles_a_retained_launch_first(
 
     with pytest.raises(HostedCleanupPendingError):
         await harness.manager._retire_before_owned_spawn(session)
-    assert harness.reap.await_count == 2  # The retry of the retained stop.
+    assert harness.reap.await_count == 1  # Admission does not own the retained stop.
     assert _SID in hosted_transport_prepare._UNSETTLED
 
     harness.reap.return_value = (True, False)
+    await hosted_transport_prepare.settle_local_launch_for_session_end(harness.manager, _SID, exact=False)
     await harness.manager._retire_before_owned_spawn(session)
-    assert harness.reap.await_count == 3
+    assert harness.reap.await_count == 2
     assert _SID not in hosted_transport_prepare._UNSETTLED
 
 

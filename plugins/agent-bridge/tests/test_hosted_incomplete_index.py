@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_bridge import hosted_cleanup_pending as ledger
-from agent_bridge import hosted_transport_launch as launch
 from agent_bridge.db import Database
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
@@ -83,6 +82,46 @@ async def test_no_usable_record_preserves_receipt_across_restart_without_reaping
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["from-empty", "holder", "handle"])
+async def test_admission_cannot_accept_a_replacement_without_durable_evidence(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    change: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    if change == "from-empty":
+        monkeypatch.delitem(_UNSETTLED, SID)
+    monkeypatch.setattr(ledger, "exited", lambda pid, *_args: pid in {123, 124})
+    replacement = HostedLaunchCustody()
+    replacement.spawned = PinnedSpawnedHost(
+        local_port=1235, host_pid=125, child_pid=126, protocol_version=1, nonce="replacement",
+    )
+    replacement_reap = AsyncMock(side_effect=AssertionError("replacement lacks durable evidence"))
+    monkeypatch.setattr(replacement, "reap", replacement_reap)
+
+    run_job = index_writer.run_index_job
+
+    async def observe_then_change(job: Any, what: str) -> Any:
+        result = await run_job(job, what)
+        if job.op == "check-incomplete-index":
+            if change == "handle":
+                retained.spawned = replacement.spawned
+            else:
+                _UNSETTLED[SID] = replacement
+        return result
+
+    monkeypatch.setattr(index_writer, "run_index_job", observe_then_change)
+    reap = AsyncMock(side_effect=AssertionError("admission cannot reap"))
+    monkeypatch.setattr(retained, "reap", reap)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    assert _UNSETTLED[SID] is (retained if change == "handle" else replacement)
+    assert getattr(_UNSETTLED[SID], "spawned") is replacement.spawned
+    reap.assert_not_awaited()
+    replacement_reap.assert_not_awaited()
+    assert not ledger._path(SID, "replacement").exists()
+
+
+@pytest.mark.asyncio
 async def test_receipt_write_failure_does_not_admit_or_discard_custody(
     retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -100,35 +139,6 @@ async def test_receipt_write_failure_does_not_admit_or_discard_custody(
 
 
 @pytest.mark.asyncio
-async def test_index_replacement_before_retirement_cannot_authorize_a_signal(
-    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    manager = manager_at(tmp_path)
-    index = manager._host_index
-    assert index is not None
-    index.register(HostRecord(
-        SID, 1234, 123, 124, nonce=NONCE,
-        extra={"host_process_start": "original-host", "child_process_start": "original-child"},
-    ))
-    replacement = HostRecord(SID, 1234, 123, 125, nonce="replacement")
-    mark = launch.mark_index_retiring
-
-    def replace_and_mark(*args: Any, **kwargs: Any) -> Any:
-        index.register(replacement)
-        return mark(*args, **kwargs)
-
-    monkeypatch.setattr(launch, "mark_index_retiring", replace_and_mark)
-    monkeypatch.setattr(ledger, "exited", lambda *_args: False)
-    monkeypatch.setattr(launch, "signal_pinned", lambda *_args: pytest.fail("ambiguous signal"))
-    with pytest.raises(ledger.HostedCleanupPendingError):
-        await settle_local_launch_for_admission(manager, SID)
-    assert index.admit(SID) == replacement
-    assert _UNSETTLED[SID] is retained
-    receipt = ledger._read(ledger._path(SID, NONCE))
-    assert receipt is not None and receipt["evidence"] == "incomplete-index"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("matching", [False, True])
 async def test_confirmed_exit_or_matching_index_does_not_create_an_incomplete_receipt(
     retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, matching: bool,
@@ -143,16 +153,17 @@ async def test_confirmed_exit_or_matching_index_does_not_create_an_incomplete_re
         ))
     monkeypatch.setattr(ledger, "exited", lambda *_args: not matching)
 
-    async def settle(*_args: object, require_index: bool) -> None:
-        assert require_index
-        retained.reaped = {"reaped": True}
-
-    reap = AsyncMock(side_effect=settle)
+    reap = AsyncMock(side_effect=AssertionError("admission cannot reap"))
     monkeypatch.setattr(retained, "reap", reap)
-    await settle_local_launch_for_admission(manager, SID)
-    assert reap.await_count == int(matching)
+    if matching:
+        with pytest.raises(ledger.HostedCleanupPendingError):
+            await settle_local_launch_for_admission(manager, SID)
+        assert _UNSETTLED[SID] is retained
+    else:
+        await settle_local_launch_for_admission(manager, SID)
+        assert SID not in _UNSETTLED
+    reap.assert_not_awaited()
     assert not ledger._path(SID, NONCE).exists()
-    assert SID not in _UNSETTLED
 
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process group absence observation")

@@ -287,14 +287,14 @@ def spawner_stderr_tail(spawner: Any) -> str:
 # before its index record existed and whose cleanup hold could not be written,
 # or a relaunch whose retirement did not confirm its stop (a committed retiring
 # marker does not refuse a launch by itself), has no
-# other obligation, so the next launch of the session settles it first. Each
+# other obligation, so admission refuses while the holder remains. Each
 # holder is an ``async reap(manager, session_id, reason)`` with ``reaped``
 # left ``None`` until nothing more is owed.
 _UNSETTLED: dict[str, Any] = {}
 
 
 async def _settle_unsettled(
-    manager: Any, session_id: str, *, allow_reap: bool = True, require_index: bool = False,
+    manager: Any, session_id: str, *, allow_reap: bool = True,
 ) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
     custody = _UNSETTLED.get(session_id)
@@ -305,10 +305,7 @@ async def _settle_unsettled(
     try:
         if custody.reaped is None:
             with contextlib.suppress(Exception):
-                await custody.reap(
-                    manager, session_id, "settling an earlier failed launch",
-                    **({"require_index": True} if require_index else {}),
-                )
+                await custody.reap(manager, session_id, "settling an earlier failed launch")
     finally:
         if custody.reaped is not None and _UNSETTLED.get(session_id) is custody:
             del _UNSETTLED[session_id]
@@ -324,7 +321,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
 
     custody = _UNSETTLED.get(session_id)
     spawned = getattr(custody, "spawned", None)
-    require_index = False
+    observed_exit = False
 
     def verify_holder() -> None:
         current = _UNSETTLED.get(session_id)
@@ -357,10 +354,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
                 if pending:
                     raise hosted_cleanup_pending.HostedCleanupPendingError()
                 verify_holder()
-                del _UNSETTLED[session_id]
-                custody, spawned = None, None
-            else:
-                require_index = True
+                observed_exit = True
     try:
         clear = await run_index_job(
             LedgerJob("check-incomplete-index", session_id),
@@ -371,7 +365,10 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     if not clear:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
     verify_holder()
-    await _settle_unsettled(manager, session_id, require_index=require_index)
+    if custody is not None:
+        if not observed_exit:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        del _UNSETTLED[session_id]
 
 
 async def settle_local_launch_for_session_end(
@@ -434,8 +431,7 @@ class _HostedTransportMixin:
         :meth:`_admitted_record`) carries a committed ``retiring`` decision.
         A failure or cancellation retires whatever Host this call started,
         through its custody; a reap that does not finish keeps that custody
-        for the session, and the next call settles it before admitting
-        another launch.
+        for the session, and admission refuses until the holder is settled.
         """
         from .connect import ConnectTracker
         from .owned_workspace import prepare_session as prepare_owned_workspace

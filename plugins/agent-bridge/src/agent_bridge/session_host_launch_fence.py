@@ -790,8 +790,8 @@ class _SessionHostLaunchFenceMixin:
         bridge-owned child (``core.spawn``) -- runs only once no Session Host
         launch for the session remains: a client shutdown merely detaches from
         a Host, and a failed reattach keeps a live one indexed. Under the
-        caller's launch lock an unsettled earlier launch is settled first, or
-        refuses; the record is then admitted (:meth:`_admit_relaunch`), stopped
+        caller's launch lock an unsettled earlier launch refuses admission;
+        the indexed record is then admitted (:meth:`_admit_relaunch`), stopped
         and retired -- a local launch through :meth:`_reap_launch`. A remote
         one follows the same durable-intent order: its ``retiring`` marker is
         committed (with this daemon's forward and relays detached under that

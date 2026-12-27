@@ -189,8 +189,8 @@ class RelaunchRound:
         launch another writer indexed since is left alone. One whose
         retirement does not finish -- including a stop signalled under a
         committed ``retiring`` marker but not yet seen to exit -- stays
-        unsettled for the session, so its next launch settles it first and is
-        refused while it cannot.
+        unsettled for the session, so its next admission refuses until the
+        existing retirement owner settles it.
         """
         started, self.started = self.started, None
         if started is None:

@@ -1419,8 +1419,10 @@ are unchanged.
   `incomplete-index` receipt; no stop or replacement is attempted to resolve
   that uncertainty. A known original group remains held even without a birth
   pin; direct-process exits cannot substitute for confirmed group absence.
-  Admission rechecks the original in-memory holder after asynchronous reads
-  or writes and never retries retirement against a replacement holder.
+  Admission observes but never reaps a retained holder. After asynchronous
+  evidence reads or writes, it releases only the exact observed holder
+  with positive exit proof. Otherwise the existing retirement owner must
+  settle it before admission can proceed.
   A fresh frontend checks the receipt before launch, and
   a failed write still refuses admission without discarding custody. A bridge
   exit before the receipt can be persisted in that double-failure window drops the

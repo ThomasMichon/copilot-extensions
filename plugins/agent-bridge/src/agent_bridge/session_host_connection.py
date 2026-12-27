@@ -80,9 +80,8 @@ class _SessionHostConnectionMixin(
         or cancellation of the spawn, connection setup, ACP start or
         registration, a cancellation of this task directly -- leaves it
         indexed, reaped, or retained with the pending-cleanup classification.
-        An earlier launch of the session left retained is settled before any
-        launch other than a hosted one (whose preparation settles it), and
-        refuses this one while its stop cannot be confirmed.
+        Admission refuses while an earlier launch remains retained; hosted
+        launch preparation checks the same fence.
         ``on_registered`` receives such a launch's index record (``None``
         without an index) once it is registered, so a caller can retire
         exactly that launch if it fails later.
