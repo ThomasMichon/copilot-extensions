@@ -91,7 +91,8 @@ def delivered_context(
     Data is not authority: consumers must still apply their own source, trust
     and operation gates. The launcher reserves this name after user env merge.
     """
-    raw = (os.environ if environment is None else environment).get(CONTEXT_ENV, "")
+    env = os.environ if environment is None else environment
+    raw = env.get(CONTEXT_ENV, "")
     if not raw:
         return None
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_REPORT_BYTES:
@@ -106,7 +107,12 @@ def delivered_context(
         or Path(context["base_root"]).resolve() != Path(repository_root).resolve()
     ):
         return None
-    return cast(dict[str, Any], report)
+    delivered = cast(dict[str, Any], report)
+    if env.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return delivered
+    from .footprint import route_delivered_report
+
+    return route_delivered_report(delivered, Path.home())
 
 
 def read_owner_context(

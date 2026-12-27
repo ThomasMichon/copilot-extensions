@@ -1229,6 +1229,12 @@ Known gaps _(agent-recommended)_:
   slot refuses to report a configuration owner while the selector is
   legacy, so an app-footprint caller resolves an owner only after the
   switch commits.
+- An inherited `AGENT_CONFIGURATION_CONTEXT` for the default registry follows
+  the selected footprint using its published migration root map. Only the
+  registry cell and an exact mapped repository-machine root change; checkout
+  paths, repository identity and namespaced context remain unchanged. Rollback
+  uses the same map in reverse. An unconfirmed transition does not authorize
+  reads from the opposite footprint.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [x] Legacy global and payload launchers honor the selector (forwarding shims

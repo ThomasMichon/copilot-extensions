@@ -8,14 +8,22 @@ never inherited root variables, so an invocation stays on its own footprint.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from configuration_layers import ConfigurationError
+
 SUITE_DIRECTORY = ".copilot-extensions"
 LEGACY_REGISTRY_DIRECTORY = ".agent-worktrees"  # marketplace-isolation: allow registry
+_FOLLOW_SCHEMA = "copilot-extensions.footprint-follow"
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_FOLLOW_BOUND = 256 * 1024
 
 
 def application_root(
@@ -80,3 +88,137 @@ def same_owner(fresh: Mapping[str, Any], delivered: Mapping[str, Any]) -> bool:
     return fresh["repository_id"] == delivered["repository_id"] and same_installation_cell(
         fresh["installation_cell"], delivered["installation_cell"],
     )
+
+
+def _small_file(path: Path, bound: int) -> bytes:
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_size > bound or path.resolve(strict=True) != path
+        or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+    ):
+        raise ValueError("routing metadata is not a small ordinary owned file")
+    with path.open("rb") as stream:
+        data = stream.read(bound + 1)
+    if len(data) > bound:
+        raise ValueError("routing metadata exceeds its read budget")
+    return data
+
+
+def _selected(suite: Path) -> str | None:
+    try:
+        raw = _small_file(suite / "install-footprint", 8)
+    except FileNotFoundError:
+        return None
+    for side in (b"legacy", b"new"):
+        if raw in (side, side + b"\n", side + b"\r\n"):
+            return side.decode("ascii")
+    raise ValueError("invalid install footprint selector")
+
+
+def _no_duplicates(entries: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in entries:
+        if key in result:
+            raise ValueError("ambiguous footprint routing metadata")
+        result[key] = value
+    return result
+
+
+def _project_pair(row: dict[str, Any], home: Path, suite: Path) -> tuple[Path, Path]:
+    name, old, new = row.get("app"), row.get("legacy"), row.get("new")
+    if (
+        not isinstance(name, str) or not isinstance(old, str) or not isinstance(new, str)
+        or _PROJECT_NAME.fullmatch(name) is None or name.endswith(".")
+    ):
+        raise ValueError("invalid project routing root")
+    legacy, current = Path(old), Path(new)
+    if (
+        legacy.parent != home or legacy in (suite, home / LEGACY_REGISTRY_DIRECTORY)
+        or current != suite / "repos" / name or row.get("only") or row.get("skip")
+    ):
+        raise ValueError("project pair is not within the default profile")
+    return legacy, current
+
+
+def _followed_project_root(
+    home: Path, suite: Path, *, selected: str, root: Path | None,
+) -> Path | None:
+    old_registry, new_registry = home / LEGACY_REGISTRY_DIRECTORY, suite / "registry"
+    raw = _small_file(suite / "footprint-migration" / "selected.json", _FOLLOW_BOUND)
+    row = json.loads(raw, object_pairs_hook=_no_duplicates)
+    if (
+        not isinstance(row, dict) or row.get("schema") != _FOLLOW_SCHEMA
+        or type(row.get("version")) is not int or row["version"] != 1
+        or not isinstance(row.get("migrationId"), str) or not row["migrationId"]
+        or not isinstance(row.get("roots"), list)
+    ):
+        raise ValueError("unrecognized footprint routing record")
+    registries = 0
+    projects: list[dict[str, Any]] = []
+    for entry in row["roots"]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid footprint routing root")
+        if entry.get("kind") == "registry":
+            registries += (
+                entry.get("app") == "agent-worktrees" and entry.get("legacy") == str(old_registry)
+                and entry.get("new") == str(new_registry)
+            )
+        elif entry.get("kind") == "project":
+            projects.append(entry)
+    if registries != 1 or any(
+        path.resolve(strict=False) != path for path in (old_registry, new_registry)
+    ):
+        raise ValueError("default registry pair is unconfirmed")
+    if root is None:
+        return None
+    source, destination = ("legacy", "new") if selected == "new" else ("new", "legacy")
+    matches = [
+        entry for entry in projects
+        if isinstance(entry.get(source), str) and Path(entry[source]) == root
+    ]
+    if not matches:
+        if selected == "legacy" and root.is_relative_to(suite / "repos"):
+            raise ValueError("selected project root has no verified reverse route")
+        return root
+    if len(matches) != 1:
+        raise ValueError("ambiguous project root routing")
+    legacy, current = _project_pair(matches[0], home, suite)
+    target = current if selected == "new" else legacy
+    if (
+        sum(isinstance(entry.get(destination), str) and Path(entry[destination]) == target
+            for entry in projects) != 1
+        or any(path.resolve(strict=False) != path for path in (legacy, current))
+    ):
+        raise ValueError("project root route is ambiguous or redirected")
+    return target
+
+
+def route_delivered_report(report: dict[str, Any], home: Path) -> dict[str, Any]:
+    """Follow a launch-time default-cell report through the Manager's published state map."""
+    suite = home / SUITE_DIRECTORY
+    context = report["context"]
+    cell = Path(context["installation_cell"])
+    old_registry, new_registry = home / LEGACY_REGISTRY_DIRECTORY, suite / "registry"
+    if cell not in (old_registry, new_registry):
+        return report
+    try:
+        selected = _selected(suite)
+        if selected is None or (selected == "new") == (cell == new_registry):
+            return report
+        raw = report.get("repository_machine_root")
+        root = _followed_project_root(
+            home, suite, selected=selected, root=Path(raw) if raw is not None else None,
+        )
+        result = {**report, "context": {
+            **context, "installation_cell": str(new_registry if selected == "new" else old_registry),
+        }}
+        if root is not None and root != Path(raw):
+            result["repository_machine_root"] = str(root)
+        if _selected(suite) != selected:
+            raise ValueError("footprint selection changed during configuration routing")
+        return result
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ConfigurationError(
+            "Inherited configuration footprint routing is unconfirmed",
+        ) from error
