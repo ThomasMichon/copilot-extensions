@@ -9,10 +9,13 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Protocol, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "libs/installer-engine"), str(ROOT / "services/index/src")]
@@ -21,22 +24,33 @@ import installer_dependency_policy as dependencies
 from agent_index_service.release import inspect_wheel as inspect_release_wheel
 from agent_index_service.release import verify_descriptor
 from core_native_delivery import _producer_procutil, _read_document
-from core_native_feed_errors import GuardedWitnessError
+from core_native_feed_errors import GuardedSelectionError, GuardedWitnessError
 from core_native_feed_resolution import (
     compile_guarded, hold_compile_inputs, verify_guarded_cutoffs, verify_guarded_projects,
 )
 from core_native_feed_seed import HeldWheel
 from core_native_feed_witness import lock_witness_offers
-from installer_native_feed import capture_native_feed_inputs
+from installer_native_feed import NativeFeedInputs, capture_native_feed_inputs
 from installer_wheel_acquisition import AcquisitionLimits, _unique, acquire_wheel_inputs
-from installer_wheel_inputs import WheelError, _check_deadline, _ordinary, inspect_wheel
+from installer_wheel_inputs import WheelError, WheelLimits, _check_deadline, _ordinary, inspect_wheel
 from installer_wheel_snapshot import retain_wheel_inputs
-from local_install_profile import _reachable, registry_roots, wheel_limits
+from local_install_profile import registry_roots, wheel_limits
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.tags import sys_tags
-from runtime_profile import ProfileError
+from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
+from runtime_profile import ProfileError, _reachable
 from runtime_source_lock import _wheel_pins
+
+_Record = dict[str, Any]
+_procutil = cast(Callable[[], ModuleType], _producer_procutil)
+
+
+class _WheelPaths(Protocol):
+    @property
+    def paths(self) -> Mapping[str, Path]: ...
 
 
 def _bound_document(path: Path, expected: str, deadline: float) -> bytes:
@@ -46,9 +60,18 @@ def _bound_document(path: Path, expected: str, deadline: float) -> bytes:
     return content
 
 
-def _release_inputs(descriptor, commit, expected, target, deadline):
-    _bound_document(descriptor, expected, deadline)
+def _require_python(requirement: str | None, version: str) -> None:
+    if requirement and not SpecifierSet(requirement).contains(version, prereleases=True):
+        raise ProfileError("wheel Requires-Python does not admit the selected interpreter")
+
+
+def _release_inputs(
+    descriptor: Path, commit: str, expected: str, target: _Record, deadline: float,
+) -> tuple[dict[str, _Record], list[str], list[str]]:
+    bound_release = json.loads(_bound_document(descriptor, expected, deadline), object_pairs_hook=_unique)
     release = verify_descriptor(descriptor, expected_source_commit=commit, profile="cpu-query")
+    if json.dumps(release, sort_keys=True) != json.dumps(bound_release, sort_keys=True):
+        raise ProfileError("verified release differs from the digest-bound descriptor")
     names = frozenset(row["distribution"] for row in release["artifacts"])
     wheels = {}
     for row in release["artifacts"]:
@@ -57,6 +80,7 @@ def _release_inputs(descriptor, commit, expected, target, deadline):
         value = inspect_release_wheel(descriptor.parent / row["file"], distributions=names)
         if value["artifact"] != row:
             raise ProfileError("released first-party wheel differs from its descriptor")
+        _require_python(value["requires_python"], target["environment"]["python_full_version"])
         wheels[name] = {
             "version": row["version"], "requires_dist": value["requires_dist"],
             "provides_extras": value["provides_extra"],
@@ -71,13 +95,16 @@ def _release_inputs(descriptor, commit, expected, target, deadline):
     return wheels, roots, requirements
 
 
-def _capture(transaction, projections, uv, cutoff_policy, deadline, *, wheels, exclusions):
+def _capture(
+    transaction: dependencies.RetainedUVInstall, projections: list[str], uv: str, cutoff_policy: _Record,
+    deadline: float, *, wheels: Sequence[Mapping[str, Any]], exclusions: tuple[str, ...],
+) -> NativeFeedInputs:
     def public_identity(value: str) -> str:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     feed = capture_native_feed_inputs(
         transaction, projections[1], projections[0], None, cutoff_policy, uv, deadline,
-        wheels=wheels, profile_policy="native-source-profile", opaque_identity=public_identity,
+        wheels=[dict(wheel) for wheel in wheels], profile_policy="native-source-profile", opaque_identity=public_identity,
         excluded_local_packages=exclusions, allow_public_indexes=True,
     )
     if (
@@ -88,7 +115,10 @@ def _capture(transaction, projections, uv, cutoff_policy, deadline, *, wheels, e
     return feed
 
 
-def _check_graph(first, roots, selected, retained, target, limits, deadline):
+def _check_graph(
+    first: dict[str, _Record], roots: list[str], selected: Sequence[Mapping[str, Any]], retained: _WheelPaths,
+    target: _Record, limits: WheelLimits, deadline: float,
+) -> dict[str, set[str]]:
     observed = dict(first)
     for item in selected:
         name, filename = item["name"], item["filename"]
@@ -96,18 +126,28 @@ def _check_graph(first, roots, selected, retained, target, limits, deadline):
             raise ProfileError("CPU closure contains a first-party replacement or an accelerator package")
         path = retained.paths[filename]
         facts = inspect_wheel(path, sha256=item["sha256"], limits=limits, deadline=deadline)
+        wheel_name, wheel_version, _, tags = parse_wheel_filename(filename)
+        if (
+            wheel_name != name or wheel_version != Version(item["version"])
+            or canonicalize_name(facts.name) != wheel_name or Version(facts.version) != wheel_version
+            or set(facts.tags) != {str(tag) for tag in tags}
+        ):
+            raise ProfileError("inspected wheel identity or tags differ from the selected file")
+        _require_python(facts.requires_python, target["environment"]["python_full_version"])
         observed[name] = {
             "version": facts.version, "requires_dist": facts.requires_dist,
             "provides_extras": list(facts.provides_extras),
         }
     graph = {name: (wheel, [Requirement(req) for req in wheel["requires_dist"]]) for name, wheel in observed.items()}
+    if any(req.url is not None for _, requirements in graph.values() for req in requirements):
+        raise ProfileError("inspected closure contains a direct dependency")
     wanted = _reachable(graph, roots, target["environment"], deadline)
     if set(wanted) != set(observed):
         raise ProfileError("CPU closure contains an unreachable wheel")
     return wanted
 
 
-def _seed_inputs(receipt, expected, deadline):
+def _seed_inputs(receipt: Path, expected: str, deadline: float) -> tuple[tuple[HeldWheel, ...], datetime]:
     document = json.loads(_bound_document(receipt, expected, deadline), object_pairs_hook=_unique)
     if document.get("schema") != 1 or not isinstance(document.get("files"), list):
         raise ProfileError("unsupported held-wheel receipt")
@@ -129,7 +169,11 @@ def _seed_inputs(receipt, expected, deadline):
 
 
 @contextmanager
-def _complete_wheel_inputs(lock, selected, witness, downloads, seeds, feed, limits, deadline, procutil):
+def _complete_wheel_inputs(
+    lock: bytes, selected: Sequence[Mapping[str, Any]], witness: _Record, downloads: Path,
+    seeds: tuple[HeldWheel, ...], feed: NativeFeedInputs, limits: AcquisitionLimits,
+    deadline: float, procutil: ModuleType,
+) -> Iterator[tuple[dict[str, Path], dict[str, str], AcquisitionLimits]]:
     offers, served = lock_witness_offers(lock, selected, witness, deadline)
     held = {seed.path.name: seed for seed in seeds}
     paths, remote = {}, []
@@ -154,7 +198,7 @@ def _complete_wheel_inputs(lock, selected, witness, downloads, seeds, feed, limi
             }
             held_bytes += _ordinary(seed.path).st_size
         else:
-            remote.append(item)
+            remote.append(dict(item))
     remaining = replace(
         limits,
         max_requests=limits.max_requests - witness["usage"]["requests"],
@@ -208,14 +252,17 @@ def _complete_wheel_inputs(lock, selected, witness, downloads, seeds, feed, limi
         raise
 
 
-def resolve(descriptor, commit, release_sha, receipt, receipt_sha, output, uv, *, timeout, max_bytes):
+def resolve(
+    descriptor: Path, commit: str, release_sha: str, receipt: Path, receipt_sha: str, output: Path, uv: str,
+    *, timeout: int, max_bytes: int,
+) -> _Record:
     if any(not isinstance(path, Path) or not path.is_absolute() for path in (descriptor, receipt, output)):
         raise ProfileError("CPU qualification requires absolute input and output paths")
     if os.path.lexists(output) or any(output.is_relative_to(path.parent) for path in (descriptor, receipt)):
         raise ProfileError("CPU qualification needs a new, disjoint output directory")
     deadline = time.monotonic() + timeout
     environment = default_environment()
-    target = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
+    target: _Record = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
     first, roots, requirements = _release_inputs(descriptor, commit, release_sha, target, deadline)
     seeds, cutoff = _seed_inputs(receipt, receipt_sha, deadline)
     policy = {
@@ -236,7 +283,7 @@ def resolve(descriptor, commit, release_sha, receipt, receipt_sha, output, uv, *
             "PATH": os.defpath, "HOME": temp, "XDG_CONFIG_HOME": temp, "TMPDIR": temp,
             "UV_CONFIG_FILE": str(config), "UV_CACHE_DIR": str(work / "cache"),
         }
-        projection = []
+        projection: list[str] = []
         with dependencies.retain_uv_compile(
             uv, [
                 str(requirements_file), "--python", sys.executable, "--python-version",
@@ -246,7 +293,7 @@ def resolve(descriptor, commit, release_sha, receipt, receipt_sha, output, uv, *
             excluded_local_packages=exclusions, _projection=projection, now=cutoff + timedelta(days=7),
         ) as transaction, hold_compile_inputs(transaction, deadline):
             feed = _capture(transaction, projection, uv, policy, deadline, wheels=[], exclusions=exclusions)
-            procutil = _producer_procutil()
+            procutil = _procutil()
             with compile_guarded(
                 transaction, projection[1], feed, floor=cutoff, cutoffs={}, exclusions=exclusions,
                 target_tags=target["tags"], limits=limits, wheel_limits=wheel_limits(),
@@ -290,11 +337,11 @@ def resolve(descriptor, commit, release_sha, receipt, receipt_sha, output, uv, *
                     )
                     staged = work / "verified-wheels"
                     staged.mkdir(mode=0o700)
-                    for filename, file in retained.archives.items():
+                    for filename, archive in retained.archives.items():
                         _check_deadline(deadline)
-                        file.seek(0)
+                        archive.seek(0)
                         with (staged / filename).open("xb") as destination:
-                            shutil.copyfileobj(file, destination, length=1 << 20)
+                            shutil.copyfileobj(archive, destination, length=1 << 20)
                     retained.verify()
         _bound_document(receipt, receipt_sha, deadline)
         _release_inputs(descriptor, commit, release_sha, target, deadline)
@@ -313,7 +360,7 @@ def resolve(descriptor, commit, release_sha, receipt, receipt_sha, output, uv, *
     return {"selected": len(selected), "held": len(seeds), "source_commit": commit}
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("descriptor", "receipt", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
@@ -329,6 +376,10 @@ def main(argv=None):
         result = resolve(**vars(args))
     except GuardedWitnessError as error:
         parser.exit(2, f"{error}\n")
+    except GuardedSelectionError as error:
+        if str(error) == "guarded candidate changed after acquisition":
+            parser.exit(2, "WITNESS_HASH_MISMATCH: guarded candidate changed after acquisition\n")
+        raise
     print(json.dumps(result, sort_keys=True))
 
 

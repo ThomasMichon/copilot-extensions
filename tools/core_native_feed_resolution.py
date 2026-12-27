@@ -7,16 +7,20 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
+from typing import Any, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,24 +34,31 @@ import installer_wheel_acquisition as acquisition
 import installer_wheel_inputs as inspection
 import installer_wheel_snapshot as snapshots
 from core_native_feed_errors import GuardedSelectionError, guarded_stop_reason
-from core_native_feed_seed import hold_seeds, project_for_seed, read_seed
-from core_native_feed_target import project_for_target as _target_project, require_native_target
+from core_native_feed_seed import HeldWheel, hold_seeds, project_for_seed, read_seed
+from core_native_feed_target import project_for_target, require_native_target
 from core_native_feed_witness import (
     verify_guarded_cutoffs as verify_guarded_cutoffs,
     verify_lock_witness as verify_lock_witness,
 )
 from installer_engine_process import ChildLaunchError, ChildTimeoutExpired, run_owned
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.tags import sys_tags
+from packaging.tags import Tag, sys_tags
 from runtime_wheel_inspection import inspect_wheel_facts
 
 _PLACEHOLDER = "http://127.0.0.1:1/guarded-index-placeholder/simple/"
 _SOURCE_LIMIT = 1 << 20
 _CONTROL_LIMIT = 4 << 20
+_Record = dict[str, Any]
+_Project = tuple[list[_Record], str, str, str]
+_ServerRequest = socket.socket | tuple[bytes, socket.socket]
+_target_project = cast(
+    Callable[[_Project | None, str, frozenset[Tag], inspection.WheelLimits, float], _Project | None],
+    project_for_target,
+)
 
 
 @contextmanager
-def hold_compile_inputs(transaction, deadline: float):
+def hold_compile_inputs(transaction: dependencies.RetainedUVInstall, deadline: float) -> Iterator[None]:
     """Keep the exact retained configuration and requirement files through publication."""
     if transaction.sources:
         raise GuardedSelectionError("guarded selection requires flat retained requirements")
@@ -133,7 +144,9 @@ def _worker_sources(deadline: float) -> dict[str, bytes]:
     return sources
 
 
-def _local_configuration(transaction, directory: Path) -> tuple[list[str], dict[str, str], str]:
+def _local_configuration(
+    transaction: dependencies.RetainedUVInstall, directory: Path,
+) -> tuple[list[str], dict[str, str], str]:
     argv = list(transaction.argv)
     pairs = list(dependencies._argument_pairs(argv[3:]))
     forbidden = dependencies._INDEX_OPTIONS | {"-f", "--find-links", "--allow-insecure-host", "--no-index"}
@@ -224,7 +237,7 @@ def _check_local_projection(original: str, observed: str, expected: str) -> None
         raise GuardedSelectionError("guarded resolver index is not confined to loopback")
 
 
-def _project_url(feed, name: str) -> str:
+def _project_url(feed: acquisition.WheelFeed, name: str) -> str:
     parsed = urlsplit(feed.index_url)
     return urlunsplit((
         parsed.scheme, parsed.netloc, parsed.path.rstrip("/") + "/" + name + "/",
@@ -232,7 +245,10 @@ def _project_url(feed, name: str) -> str:
     ))
 
 
-def _fetch_project(feed, name, limits, deadline, context, budget):
+def _fetch_project(
+    feed: acquisition.WheelFeed, name: str, limits: acquisition.AcquisitionLimits,
+    deadline: float, context: ssl.SSLContext, budget: acquisition._Budget,
+) -> _Project | None:
     client = acquisition._Client(limits, deadline, context, {}, budget)
     location = _project_url(feed, name)
     origin = acquisition._url(location)[1]
@@ -262,8 +278,12 @@ class _GuardedIndex(ThreadingHTTPServer):
     block_on_close = True
     allow_reuse_address = False
 
-    def __init__(self, feed, origins, floor, cutoffs, exclusions, limits, wheel_limits,
-                 deadline, context, control_bytes, compatible_tags, seeds):
+    def __init__(
+        self, feed: acquisition.WheelFeed, origins: set[str], floor: datetime, cutoffs: dict[str, datetime],
+        exclusions: tuple[str, ...], limits: acquisition.AcquisitionLimits, wheel_limits: inspection.WheelLimits,
+        deadline: float, context: ssl.SSLContext, control_bytes: int, compatible_tags: frozenset[Tag],
+        seeds: dict[str, _Record],
+    ) -> None:
         self.request_queue_size = limits.max_workers * 2
         super().__init__(("127.0.0.1", 0), _Handler)
         self.feed, self.origins = feed, origins
@@ -289,54 +309,54 @@ class _GuardedIndex(ThreadingHTTPServer):
         self.index_url = self.base + "/simple/"
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(limits.max_workers)
-        self.project_locks = {}
-        self.wheel_locks = {}
-        self.projects = {}
-        self.files = {}
-        self.offered = {}
-        self.admitted = {}
-        self.served = set()
-        self.cache = {}
+        self.project_locks: dict[str, Any] = {}
+        self.wheel_locks: dict[str, Any] = {}
+        self.projects: dict[str, _Record] = {}
+        self.files: dict[str, tuple[str, str, str | None]] = {}
+        self.offered: dict[str, _Record] = {}
+        self.admitted: dict[str, _Record] = {}
+        self.served: set[str] = set()
+        self.cache: dict[str, bytes] = {}
         self.local_requests = 0
         self.candidate_count = 0
-        self.filenames = set()
+        self.filenames: set[str] = set()
 
-    def process_request(self, request, client_address):
+    def process_request(self, request: _ServerRequest, client_address: Any) -> None:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0 or not self.slots.acquire(timeout=remaining):
             self.shutdown_request(request)
             return
         try:
-            request.settimeout(max(0.001, self.deadline - time.monotonic()))
+            cast(socket.socket, request).settimeout(max(0.001, self.deadline - time.monotonic()))
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
             raise
 
-    def process_request_thread(self, request, client_address):
+    def process_request_thread(self, request: _ServerRequest, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
 
-    def handle_error(self, _request, _client_address):
+    def handle_error(self, _request: _ServerRequest, _client_address: Any) -> None:
         self.budget.fail(GuardedSelectionError("guarded loopback request failed"))
 
-    def count_request(self):
+    def count_request(self) -> None:
         with self.lock:
             self.budget.check()
             self.local_requests += 1
             if self.local_requests > self.limits.max_requests:
                 raise GuardedSelectionError("guarded loopback request budget exceeded")
 
-    def _project(self, name):
+    def _project(self, name: str) -> _Project | None:
         if name in self.seeds:
             return project_for_seed(self.seeds[name], self.feed.index_url)
         return _fetch_project(
             self.feed, name, self.limits, self.deadline, self.context, self.budget,
         )
 
-    def page(self, name):
+    def page(self, name: str) -> bytes | None:
         name = acquisition._name(name)
         if name in self.exclusions:
             raise GuardedSelectionError("guarded selection encountered a local package")
@@ -348,7 +368,7 @@ class _GuardedIndex(ThreadingHTTPServer):
             project_lock = self.project_locks[name]
         with project_lock:
             if name in self.projects:
-                return self.projects[name]["page"]
+                return cast("bytes | None", self.projects[name]["page"])
             project = _target_project(
                 self._project(name), name, self.compatible_tags, self.wheel_limits, self.deadline,
             )
@@ -401,7 +421,7 @@ class _GuardedIndex(ThreadingHTTPServer):
             }
             return page
 
-    def wheel(self, path):
+    def wheel(self, path: str) -> bytes | None:
         with self.lock:
             candidate = self.files.get(path)
             if candidate is None:
@@ -459,17 +479,17 @@ class _GuardedIndex(ThreadingHTTPServer):
             return content
 
 class _Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_arguments):
+    def log_message(self, *_arguments: Any) -> None:
         pass
 
-    def do_HEAD(self):
+    def do_HEAD(self) -> None:
         self.respond(head=True)
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         self.respond(head=False)
 
-    def respond(self, *, head):
-        server = self.server
+    def respond(self, *, head: bool) -> None:
+        server = cast(_GuardedIndex, self.server)
         try:
             server.count_request()
             parsed = urlsplit(self.path)
@@ -518,10 +538,10 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
 
 
-def _run_uv(argv, options, server, deadline):
+def _run_uv(argv: list[str], options: _Record, server: _GuardedIndex, deadline: float) -> None:
     process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, **options)
 
-    def stop():
+    def stop() -> None:
         if process.poll() is None:
             try:
                 process.kill()
@@ -549,11 +569,11 @@ def _run_uv(argv, options, server, deadline):
             stop()
 
 
-def _serve(server):
+def _serve(server: _GuardedIndex) -> None:
     server.serve_forever(poll_interval=0.05)
 
 
-def _request_feed(request):
+def _request_feed(request: _Record) -> acquisition.WheelFeed:
     feed_record = request["feed"]
     return acquisition.WheelFeed(
         feed_record["identity"], feed_record["index_url"],
@@ -561,21 +581,21 @@ def _request_feed(request):
     )
 
 
-def _usage(budget):
+def _usage(budget: acquisition._Budget) -> dict[str, int]:
     return {
         key: budget.current(key)
         for key in ("requests", "redirects", "metadata_bytes", "wheel_bytes")
     }
 
 
-def _request_tags(request):
+def _request_tags(request: _Record) -> frozenset[Tag]:
     tags = tuple(sys_tags())
     if request.get("target_tags") != [str(tag) for tag in tags]:
         raise GuardedSelectionError("guarded worker target differs from the native interpreter")
     return frozenset(tags)
 
 
-def _worker(request, control: Path) -> dict:
+def _worker(request: _Record, control: Path) -> _Record:
     feed = _request_feed(request)
     limits = acquisition.AcquisitionLimits(**request["limits"])
     limits.verify()
@@ -611,7 +631,7 @@ def _worker(request, control: Path) -> dict:
                 options = {
                     "cwd": request["cwd"], "env": request["environment"],
                     "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-                    "creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 }
                 projection = subprocess.run(
                     [*request["argv"], "--show-settings"], stdout=subprocess.PIPE, check=False,
@@ -650,7 +670,7 @@ def _worker(request, control: Path) -> dict:
     }
 
 
-def _verify_worker(request) -> dict:
+def _verify_worker(request: _Record) -> _Record:
     feed = _request_feed(request)
     limits = acquisition.AcquisitionLimits(**request["limits"])
     limits.verify()
@@ -696,7 +716,7 @@ def _worker_main(control: str) -> None:
     print(json.dumps(result, sort_keys=True, separators=(",", ":")), flush=True)
 
 
-def _validate_usage(usage, limits):
+def _validate_usage(usage: Any, limits: acquisition.AcquisitionLimits) -> None:
     if not isinstance(usage, dict) or set(usage) != {"requests", "redirects", "metadata_bytes", "wheel_bytes"}:
         raise GuardedSelectionError("guarded resolver returned invalid evidence")
     maximums = {
@@ -707,7 +727,7 @@ def _validate_usage(usage, limits):
         raise GuardedSelectionError("guarded resolver returned invalid resource evidence")
 
 
-def _validate_projects(projects, limits):
+def _validate_projects(projects: Any, limits: acquisition.AcquisitionLimits) -> None:
     if not isinstance(projects, dict) or len(projects) > limits.max_packages:
         raise GuardedSelectionError("guarded resolver returned invalid project evidence")
     for name, identity in projects.items():
@@ -720,7 +740,7 @@ def _validate_projects(projects, limits):
             raise GuardedSelectionError("guarded resolver returned invalid project evidence")
 
 
-def _validate_response(response, limits, deadline):
+def _validate_response(response: Any, limits: acquisition.AcquisitionLimits, deadline: float) -> None:
     if not isinstance(response, dict) or set(response) != {
         "status", "offered", "served", "admitted", "projects", "usage",
     }:
@@ -780,7 +800,7 @@ def _validate_response(response, limits, deadline):
             raise GuardedSelectionError("guarded resolver returned invalid upload evidence") from None
 
 
-def _feed_request(feed):
+def _feed_request(feed: native_feed.NativeFeedInputs) -> _Record:
     if (
         not isinstance(feed, native_feed.NativeFeedInputs) or len(feed.feeds) != 1
         or not isinstance(feed.context, ssl.SSLContext) or not feed.context.check_hostname
@@ -799,7 +819,10 @@ def _feed_request(feed):
     }
 
 
-def _run_isolated(request, root, sources, limits, deadline, procutil):
+def _run_isolated(
+    request: _Record, root: Path, sources: dict[str, bytes], limits: acquisition.AcquisitionLimits,
+    deadline: float, procutil: ModuleType,
+) -> _Record:
     template = request.get("template", "")
     while True:
         content = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
@@ -851,7 +874,7 @@ def _run_isolated(request, root, sources, limits, deadline, procutil):
             if isinstance(reason, str) and reason.isascii() and len(reason) <= 128:
                 raise GuardedSelectionError(reason)
             raise GuardedSelectionError("guarded native feed selection was refused")
-        return response
+        return cast(_Record, response)
     except GuardedSelectionError:
         raise
     except ChildTimeoutExpired:
@@ -862,10 +885,11 @@ def _run_isolated(request, root, sources, limits, deadline, procutil):
 
 @contextmanager
 def compile_guarded(
-    transaction, projection: str, feed, *, floor: datetime, cutoffs: dict,
-    exclusions: tuple[str, ...], target_tags: list[str], limits, wheel_limits, deadline: float, procutil,
-    held_wheels=(), max_held_bytes: int = 0,
-):
+    transaction: dependencies.RetainedUVInstall, projection: str, feed: native_feed.NativeFeedInputs, *,
+    floor: datetime, cutoffs: dict[str, datetime], exclusions: tuple[str, ...], target_tags: list[str],
+    limits: acquisition.AcquisitionLimits, wheel_limits: inspection.WheelLimits, deadline: float, procutil: ModuleType,
+    held_wheels: tuple[HeldWheel, ...] = (), max_held_bytes: int = 0,
+) -> Iterator[tuple[_Record, Path, int]]:
     """Run native UV against inspected, origin-guarded candidates and retain their bytes."""
     inspection._check_deadline(deadline)
     limits.verify()
@@ -914,7 +938,9 @@ def compile_guarded(
 
 
 def verify_guarded_projects(
-    feed, projects, *, limits, wheel_limits, target_tags, deadline: float, procutil,
+    feed: native_feed.NativeFeedInputs, projects: dict[str, str | None], *,
+    limits: acquisition.AcquisitionLimits, wheel_limits: inspection.WheelLimits,
+    target_tags: list[str], deadline: float, procutil: ModuleType,
 ) -> None:
     """Recheck the observed candidate indexes after final wheel acquisition."""
     inspection._check_deadline(deadline)

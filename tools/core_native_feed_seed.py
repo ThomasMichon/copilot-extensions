@@ -3,15 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import installer_wheel_acquisition as acquisition
 import installer_wheel_inputs as inspection
 import installer_wheel_snapshot as snapshots
 from core_native_feed_errors import GuardedSelectionError, GuardedWitnessError
+from packaging.tags import Tag
 from packaging.utils import parse_wheel_filename
+
+_Record = dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -24,7 +30,11 @@ class HeldWheel:
 
 
 @contextmanager
-def hold_seeds(wheels, *, floor, cutoffs, exclusions, tags, limits, wheel_limits, max_bytes, deadline):
+def hold_seeds(
+    wheels: tuple[HeldWheel, ...], *, floor: datetime, cutoffs: dict[str, datetime],
+    exclusions: tuple[str, ...], tags: frozenset[Tag], limits: acquisition.AcquisitionLimits,
+    wheel_limits: inspection.WheelLimits, max_bytes: int, deadline: float,
+) -> Iterator[dict[str, _Record]]:
     """Snapshot caller-admitted exact bytes and reapply the target's admission rules."""
     if not wheels:
         yield {}
@@ -34,7 +44,10 @@ def hold_seeds(wheels, *, floor, cutoffs, exclusions, tags, limits, wheel_limits
         or type(max_bytes) is not int or not 0 < max_bytes <= limits.max_closure_bytes
     ):
         raise GuardedSelectionError("held wheels require an explicit byte and count budget")
-    paths, hashes, names, records = {}, {}, set(), {}
+    paths: dict[str, Path] = {}
+    hashes: dict[str, str] = {}
+    names: set[str] = set()
+    records: dict[str, _Record] = {}
     for wheel in wheels:
         if (
             not isinstance(wheel, HeldWheel) or not isinstance(wheel.path, Path) or not wheel.path.is_absolute()
@@ -43,9 +56,10 @@ def hold_seeds(wheels, *, floor, cutoffs, exclusions, tags, limits, wheel_limits
             raise GuardedSelectionError("held wheel requires an absolute admitted path")
         filename = wheel.path.name
         try:
-            name, _version, _, wheel_tags = parse_wheel_filename(filename)
+            normalized, _version, _, wheel_tags = parse_wheel_filename(filename)
         except ValueError:
             raise GuardedSelectionError("held wheel has an invalid filename") from None
+        name = str(normalized)
         if name in names or name in exclusions or wheel_tags.isdisjoint(tags):
             raise GuardedSelectionError("held wheel is duplicate, excluded or incompatible")
         names.add(name)
@@ -74,14 +88,14 @@ def hold_seeds(wheels, *, floor, cutoffs, exclusions, tags, limits, wheel_limits
         snapshot.verify()
 
 
-def project_for_seed(record, base):
+def project_for_seed(record: _Record, base: str) -> tuple[list[_Record], str, str, str]:
     entry = {key: value for key, value in record.items() if key not in {"path", "size"}}
-    digest = entry["hashes"]["sha256"]
+    digest = str(entry["hashes"]["sha256"])
     return [entry], base, acquisition._url(base)[1], digest
 
 
-def read_seed(record, expected, budget, deadline):
-    size = record["size"]
+def read_seed(record: _Record, expected: _Record, budget: acquisition._Budget, deadline: float) -> bytes:
+    size = int(record["size"])
     budget.reserve("wheel_bytes", size)
     path = Path(record["path"])
     before = inspection._ordinary(path)
@@ -97,7 +111,7 @@ def read_seed(record, expected, budget, deadline):
     return content
 
 
-def require_selected_seeds(records, selected):
+def require_selected_seeds(records: Mapping[str, _Record], selected: Sequence[Mapping[str, Any]]) -> None:
     selected_by_name = {item["name"]: item for item in selected}
     for name, row in records.items():
         item = selected_by_name.get(name)

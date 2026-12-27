@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+from collections.abc import Mapping, Sequence
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import installer_dependency_policy as dependencies
@@ -11,16 +13,20 @@ from core_native_feed_errors import GuardedSelectionError, GuardedWitnessError
 from core_native_feed_seed import require_selected_seeds
 from packaging.utils import canonicalize_name
 
+_Record = dict[str, Any]
+
 
 def lock_witness_offers(
-    content: bytes, selected: list[dict], witness: dict, deadline: float,
+    content: bytes, selected: Sequence[Mapping[str, Any]], witness: _Record, deadline: float,
 ) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Bind all lock rows to their exact offers before any further acquisition."""
     try:
         document = dependencies._toml_parser().loads(content.decode("utf-8"))
         offered, served = witness["offered"], set(witness["served"])
         selected_keys = {(item["name"], item["filename"], item["sha256"]) for item in selected}
-        locked_keys, matches, observed = set(), {}, {}
+        locked_keys: set[tuple[str, str, str]] = set()
+        matches: dict[str, list[str]] = {}
+        observed: dict[str, str] = {}
         for package in document.get("packages", []):
             name = canonicalize_name(package["name"], validate=True)
             for wheel in package["wheels"]:
@@ -56,7 +62,9 @@ def lock_witness_offers(
         raise GuardedWitnessError("WITNESS_MISSING", "guarded native lock lacks its candidate witness") from None
 
 
-def verify_lock_witness(content: bytes, selected: list[dict], witness: dict, deadline: float) -> dict[str, str]:
+def verify_lock_witness(
+    content: bytes, selected: Sequence[Mapping[str, Any]], witness: _Record, deadline: float,
+) -> dict[str, str]:
     """Require every lock URL to be offered locally and every selected wheel served."""
     matches, observed = lock_witness_offers(content, selected, witness, deadline)
     if matches.keys() != observed.keys():
@@ -64,7 +72,10 @@ def verify_lock_witness(content: bytes, selected: list[dict], witness: dict, dea
     return observed
 
 
-def verify_guarded_cutoffs(selected, urls, witness, cutoffs, *, deadline: float) -> None:
+def verify_guarded_cutoffs(
+    selected: Sequence[Mapping[str, Any]], urls: Mapping[str, str], witness: _Record,
+    cutoffs: Mapping[str, datetime], *, deadline: float,
+) -> None:
     """Reapply the acquisition owner's file-admission rules to the held selection."""
     for item in selected:
         inspection._check_deadline(deadline)
@@ -83,4 +94,4 @@ def verify_guarded_cutoffs(selected, urls, witness, cutoffs, *, deadline: float)
             }
         except (KeyError, TypeError, AttributeError):
             raise GuardedSelectionError("guarded selection lacks file-admission evidence") from None
-        acquisition._selected([entry], item, url, cutoff)
+        acquisition._selected([entry], dict(item), url, cutoff)

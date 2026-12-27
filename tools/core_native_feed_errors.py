@@ -59,7 +59,7 @@ _SAFE_REASONS = {
     "guarded candidate count exceeds its budget": "guarded candidate count exceeds its budget",
     "guarded index exceeds its byte budget": "guarded index exceeds its byte budget",
     "guarded index contains invalid admission evidence": "guarded index contains invalid admission evidence",
-    "guarded candidate changed after acquisition": "WITNESS_HASH_MISMATCH: guarded candidate changed after acquisition",
+    "guarded candidate changed after acquisition": "guarded candidate changed after acquisition",
     "selected wheel index digest differs from the exact lock": "WITNESS_HASH_MISMATCH: feed and selected digests differ",
     "held wheel changed before resolution": "WITNESS_HASH_MISMATCH: held wheel changed before resolution",
     "guarded candidate has invalid dependencies": "guarded candidate has invalid dependencies",
