@@ -902,17 +902,37 @@ def _rollback_failed_startup(
 
 
 def _global_replacements(
-    _installer: ModuleType, slot: Path, record: dict[str, Any], global_bin: Path | None
+    _installer: ModuleType, slot: Path, record: dict[str, Any], global_bin: Path | None, *,
+    verified_short_sources: tuple[bytes, bytes] | None = None,
 ) -> dict[Path, bytes]:
+    """Short renderer and reader bytes must come from verified inputs outside the slot."""
     root = slot.parent.parent
-    launchers = _installer._load(
-        slot / "runtime_application_binstubs.py", "_application_binstubs"
-    )
+    renderer = slot / "runtime_application_binstubs.py"
+    selector: dict[str, tuple[Path, str]] = {}
+    if slot.name.casefold().startswith("~s-"):
+        if verified_short_sources is None:
+            raise ValueError("Short application selection requires externally verified sources")
+        renderer_bytes, reader_bytes = verified_short_sources
+        retained = slot / ".runtime-bootstrap"
+        publication_directory(_installer, retained)
+        if (
+            _installer._read(renderer) != renderer_bytes
+            or _installer._read(retained / "_short_runtime_slot.py") != reader_bytes
+        ):
+            raise ValueError("Short application selection sources differ from verified inputs")
+        base = getattr(_installer.sys, "_base_executable", None)
+        if not base:
+            raise ValueError("Short application selection requires an existing bootstrap")
+        selector["short_selector"] = (Path(base), reader_bytes.decode("utf-8"))
+        launchers = ModuleType("_verified_application_binstubs")
+        exec(compile(renderer_bytes, str(renderer), "exec"), launchers.__dict__)
+    else:
+        launchers = _installer._load(renderer, "_application_binstubs")
     globals_text: dict[str, str] = {}
     for name in record["commands"]:
         globals_text.update(
             launchers.global_binstubs(
-                name, record["root_environment"], record["default_directory"], root=root
+                name, record["root_environment"], record["default_directory"], root=root, **selector,
             )
         )
     directory = global_bin or Path.home() / ".local" / "bin"

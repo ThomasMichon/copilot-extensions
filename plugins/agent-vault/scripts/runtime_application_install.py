@@ -724,10 +724,12 @@ def _run(
 
 
 def _global_replacements(
-    slot: Path, record: dict[str, Any], global_bin: Path | None,
+    slot: Path, record: dict[str, Any], global_bin: Path | None, *,
+    verified_short_sources: tuple[bytes, bytes] | None = None,
 ) -> dict[Path, bytes]:
     return cast(dict[Path, bytes], _qualification()._global_replacements(
         sys.modules[__name__], slot, record, global_bin,
+        verified_short_sources=verified_short_sources,
     ))
 
 

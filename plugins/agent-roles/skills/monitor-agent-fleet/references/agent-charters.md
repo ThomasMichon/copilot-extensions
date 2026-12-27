@@ -221,7 +221,14 @@ pick the smallest steer that moves it toward resolution:
 2. **Finish line.** When the criteria appear met but the agent has not
    finalized, ask it to verify the criteria against current evidence and
    finalize through its own finalization flow. The monitor never finalizes,
-   abandons or retires a worker itself.
+   abandons or retires a worker itself — with one narrow lifecycle exception:
+   verified merged worktrees with zero open follow-ups that pass all PR/effort
+   disposition, claims, pairs, history/artifacts, liveness, retention, exact
+   cleanup scope, `git stash list`, claimed child-worktree, and explicit-hold
+   checks may be finalized and removed through the native, non-forced operation
+   without a separate operator approval (unmerged, uncertain, unused,
+   conversation-only, and forced removals still require explicit operator
+   authorization).
 3. **Rework the charter or plan.** When the plan has drifted, the charter has
    grown beyond its original source, or acceptance is stale, ask the agent to
    rework its own charter and internal plan. It should restate the acceptance
