@@ -365,7 +365,8 @@ class ReceiverSteps:
 
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
-        admit_maintenance: bool = True,
+        admit_maintenance: bool = True, enclosing: Mapping[str, Any] | None = None,
+        earlier_failures: Sequence[str] = (),
     ) -> tuple[list[str], list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
@@ -373,6 +374,25 @@ class ReceiverSteps:
         advice: list[str] = []
         order = services.service_order()
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
+
+        def invoke(
+            app: str, verb: tuple[str, ...], *, may_detach: bool = False,
+            extra_env: Mapping[str, str] | None = None,
+        ) -> int:
+            try:
+                return self._verb(
+                    context, app, verb, side=side, admit_maintenance=admit_maintenance,
+                    may_detach=may_detach, extra_env=extra_env,
+                )
+            except OwnedCleanupError as error:
+                partial = getattr(error, "partial", None)
+                setattr(error, "partial", {
+                    **(enclosing or {}), **(partial if isinstance(partial, dict) else {}),
+                    "started": list(done), "failures": [*earlier_failures, *failures],
+                    "notes": [*self._notes(done), *advice],
+                })
+                raise
+
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
             entry = services.service(app)
@@ -380,9 +400,7 @@ class ReceiverSteps:
             verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(
-                    context, app, verb, side=side, admit_maintenance=admit_maintenance, may_detach=True,
-                )
+                code = invoke(app, verb, may_detach=True)
             except OwnedCleanupError:
                 raise
             except Exception as error:  # noqa: BLE001 - every later service still starts
@@ -416,10 +434,7 @@ class ReceiverSteps:
                 failures.append(f"{app} start exited {code}")
                 continue
             if entry.verify:
-                vcode = self._verb(
-                    context, app, (*options, *entry.verify), side=side,
-                    extra_env=dict(entry.verify_env), admit_maintenance=admit_maintenance,
-                )
+                vcode = invoke(app, (*options, *entry.verify), extra_env=dict(entry.verify_env))
                 if vcode != 0:
                     self.started.pop()
                     failures.append(f"{app} readiness check exited {vcode}")
@@ -597,6 +612,7 @@ class ReceiverSteps:
             reg_errors = [*reg_errors, *(logon_report.get("errors") or ())]
         result["started"], failures, advice = self._attempt_start(
             context, starting, side=self._side(context, outgoing=False),
+            enclosing=result, earlier_failures=reg_errors,
         )
         result["notes"] = [*self._notes(result["started"]), *advice]
         failures = [*reg_errors, *failures]
@@ -756,6 +772,9 @@ class ReceiverSteps:
                     context, self._manager_root(context, outgoing=False),
                     side=self._side(context, outgoing=False),
                 )
+            except OwnedCleanupError as error:
+                setattr(error, "partial", result)
+                raise
             except Exception as error:  # noqa: BLE001 - the services still start
                 failures.append(f"manager hand-off failed: {_failure(error)}")
         _outgoing, incoming = self._sides(context)
@@ -774,6 +793,7 @@ class ReceiverSteps:
             failures.append(f"registration alignment failed: {_failure(error)}")
         result["started"], started_failures, advice = self._attempt_start(
             context, [*self.stopped, *self.owed], side=self._side(context, outgoing=False),
+            enclosing=result, earlier_failures=failures,
         )
         if advice:
             result["notes"] = [*self._notes(result["started"]), *advice]
@@ -800,6 +820,7 @@ class ReceiverSteps:
             failures.append(f"registration alignment failed: {_failure(error)}")
         started, start_failures, advice = self._attempt_start(
             context, self.stopped, side=self._side(context, outgoing=True),
+            enclosing=result, earlier_failures=failures,
         )
         result["started"] = started
         if advice:
@@ -833,6 +854,11 @@ class ReceiverSteps:
                         f"promoted-footprint overlay refresh finished with status "
                         f"{overlay_report.get('status')!r}; run 'agent-worktrees refresh-promoted-overlays' to inspect"
                     )
+            except OwnedCleanupError as error:
+                setattr(error, "partial", result)
+                self._lifecycle_cleanup = error
+                context.uncertain = "lifecycle-cleanup-unconfirmed"
+                raise
             except Exception as error:  # noqa: BLE001 - overlay refresh is best-effort post-switch
                 result["promotedOverlays"] = {"status": "error", "error": _failure(error), "side": side}
                 notes.append(f"promoted-footprint overlay refresh skipped: {_failure(error)}")

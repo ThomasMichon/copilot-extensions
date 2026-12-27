@@ -2120,6 +2120,67 @@ def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch
     assert steps._lifecycle_cleanup is failure
 
 
+@pytest.mark.parametrize("verb", ["start", "installer-readiness"])
+def test_uncertain_later_command_preserves_confirmed_recovery_results(home: Path, verb: str) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    for app in ("agent-vault", "agent-bridge"):
+        install_launcher(home, app, f"legacy {app}\n")
+    world = World(home)
+    failure = OwnedCleanupError(None)
+    calls: list[tuple[str, ...]] = []
+
+    def run_verb(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        calls.append(tuple(argv))
+        if argv[-1] == verb and any(Path(arg).stem == "agent-bridge" for arg in argv):
+            raise failure
+        return world.runner(argv, env, timeout, log)
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, {}), runner=run_verb)
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "keep", lambda: steps._attempt_start(
+            context, ["agent-vault", "agent-bridge"], enclosing={"registrations": {"held": ["fixture"]}},
+            earlier_failures=["another registration was not enabled"],
+        ))
+
+    assert raised.value is failure
+    result = context.steps[-1]["result"]
+    assert result["started"] == ["agent-vault"]
+    assert result["registrations"] == {"held": ["fixture"]}
+    assert result["failures"] == ["another registration was not enabled"]
+    assert any("vault service restarts locked" in note for note in result["notes"])
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+    assert calls[-1][-1] == verb
+
+
+def test_unsettled_overlay_refresh_preserves_deferred_start_evidence(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    failure = OwnedCleanupError(None)
+
+    def unsettled(*_args: Any) -> Any:
+        raise failure
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, {}), overlay_refresher=unsettled)
+    monkeypatch.setattr(steps, "_attempt_start", lambda *_args, **_kwargs: (["agent-bridge"], [], []))
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "restore-deferred", lambda: steps.restore_deferred(context, outgoing=False))
+
+    assert raised.value is failure
+    assert context.steps[-1]["result"]["started"] == ["agent-bridge"]
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+
+
 @pytest.mark.parametrize("phase", ["switch", "unswitch"])
 def test_uncertain_post_switch_cleanup_leaves_rollback_discoverable(
     home: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
