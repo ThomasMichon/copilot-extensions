@@ -412,6 +412,7 @@
         "launch_wrapper_assets_ref.py",
         "local_install_profile.py",
         "local_install_source.py",
+        "local_install_wheel_cache.py",
         "local_install_adopter.py",
         "local_install_export.py",
         "local_install_hash.py",

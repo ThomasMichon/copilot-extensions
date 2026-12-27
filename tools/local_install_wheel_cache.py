@@ -93,7 +93,7 @@ def resolve_private_cache_root(search_root: Path) -> Path | None:
     return candidate
 
 
-def resolve_shared_toolchain_dir(search_root: Path) -> Path | None:
+def resolve_shared_toolchain_dir(search_root: Path, *, create: bool = True) -> Path | None:
     """Return an owner-private shared ``build-tools`` slot under *search_root*, or ``None``."""
     import source_preparation_process as preparation_process
 
@@ -108,6 +108,8 @@ def resolve_shared_toolchain_dir(search_root: Path) -> Path | None:
             if not _is_ordinary_nonlink(cache_dir) or not cache_dir.is_dir():
                 return None
             permissions.check(cache_dir, private=True)
+        elif not create:
+            return None
         else:
             owner.mkdir_private(cache_dir, exist_ok=True)
             if not _is_ordinary_nonlink(cache_dir):
@@ -121,16 +123,22 @@ def resolve_shared_toolchain_dir(search_root: Path) -> Path | None:
 def verify_existing_toolchain_dir(
     toolchain_dir: Path, *, deadline: float | None = None,
 ) -> bool:
-    """Verify an existing toolchain directory is private and bytecode-clean before executing it."""
+    """Verify an existing toolchain directory and its parent are private and bytecode-clean."""
     import prepare_runtime_source as preparation
     import source_preparation_process as preparation_process
 
     if not os.path.lexists(toolchain_dir):
         return True
     try:
-        if not _is_ordinary_nonlink(toolchain_dir) or not toolchain_dir.is_dir():
+        if (
+            not _is_ordinary_nonlink(toolchain_dir.parent)
+            or not toolchain_dir.parent.is_dir()
+            or not _is_ordinary_nonlink(toolchain_dir)
+            or not toolchain_dir.is_dir()
+        ):
             return False
         permissions = preparation_process.procutil_module("python_cache_permissions")
+        permissions.check(toolchain_dir.parent, private=True)
         permissions.check(toolchain_dir, private=True)
         seconds = preparation._remaining(deadline) if deadline is not None else 60.0
         permissions.check_bytecode(toolchain_dir, max_entries=100_000, seconds=seconds)
@@ -153,15 +161,43 @@ def find_reusable_toolchain_dir(
     except (OSError, ValueError):
         pass
     if search_root is not None:
-        private_root = resolve_private_cache_root(search_root)
-        if private_root is not None:
-            shared = private_root / TOOLCHAIN_CACHE_DIR / "build-tools"
-            if shared.is_dir():
-                candidates.append(shared)
+        shared = resolve_shared_toolchain_dir(search_root, create=False)
+        if shared is not None and shared.is_dir():
+            candidates.append(shared)
     for candidate in candidates:
         if verify_existing_toolchain_dir(candidate, deadline=deadline):
             return candidate
     return None
+
+
+def _build_tree_hash(directory: Path) -> str:
+    """Hash every build-input file under *directory*, excluding only deployment sidecars."""
+    from build_python_artifacts import _PAYLOAD_IGNORE_DIR_NAMES, _PAYLOAD_IGNORE_SUFFIXES
+    from build_toolchain_lock import _hash_fields
+    from versioned_runtime_source import SOURCE_FILE
+
+    if not _is_ordinary_nonlink(directory) or not directory.is_dir():
+        raise ValueError(f"build input directory is not an ordinary directory: {directory}")
+    sidecars = frozenset({SOURCE_FILE, "snapshot-provenance.json"})
+    entries: list[tuple[str, str]] = []
+    for path in sorted(directory.rglob("*")):
+        rel_parts = path.relative_to(directory).parts
+        if ".test-runs" in rel_parts:
+            continue
+        if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
+            continue
+        if any(part.endswith(".egg-info") for part in rel_parts):
+            continue
+        if not _is_ordinary_nonlink(path):
+            raise ValueError(f"build input contains a symlink or reparse point: {path}")
+        if not path.is_file():
+            continue
+        if len(rel_parts) == 1 and rel_parts[0] in sidecars:
+            continue
+        if path.suffix in _PAYLOAD_IGNORE_SUFFIXES:
+            continue
+        entries.append((path.relative_to(directory).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
+    return _hash_fields(*(field for pair in sorted(entries) for field in pair))
 
 
 def _sha256_file(path: Path) -> str:
@@ -206,6 +242,8 @@ class _SiblingWheelCandidate:
     row: dict[str, Any]
     wheel_path: Path
     sha256: str
+    inputs_dir: Path
+    source_rel: str
 
 
 class WheelBuildCache:
@@ -256,25 +294,30 @@ class WheelBuildCache:
             return None
         return next((name for name, path in COMPONENTS.items() if path == relative), None)
 
-    def _resource_hashes(self, source_dir: Path, component: str | None) -> tuple[str, ...]:
+    def _resource_hashes(
+        self, source_dir: Path, component: str | None, *, candidate_root: Path | None = None,
+        hash_fn: Callable[[Path], str] | None = None,
+    ) -> tuple[str, ...]:
+        root = self._candidate_root if candidate_root is None else candidate_root.resolve()
+        compute = self.directory_hash if hash_fn is None else hash_fn
         if component is not None:
             from standalone_consumers import standalone_build_resources
             from standalone_python_artifacts import COMPONENTS, embedded_projects
 
-            roots = list(standalone_build_resources(COMPONENTS[component], source_root=self._candidate_root))
+            roots = list(standalone_build_resources(COMPONENTS[component], source_root=root))
             if component == "worktree-manager":
                 roots.extend(directory for directory, _data in embedded_projects(source_dir).values())
             return tuple(
-                f"{path.resolve().relative_to(self._candidate_root).as_posix()}:{self.directory_hash(path)}"
+                f"{path.resolve().relative_to(root).as_posix()}:{compute(path)}"
                 for path in sorted({p.resolve() for p in roots}, key=str)
                 if path.is_dir()
             )
         if (source_dir / "setup.py").is_file() and not self._adopter:
             from plugin_runtime_resources import build_resource_roots
 
-            roots = list(build_resource_roots(source_dir, root=self._candidate_root))
+            roots = list(build_resource_roots(source_dir, root=root))
             return tuple(
-                f"{path.resolve().relative_to(self._candidate_root).as_posix()}:{self.directory_hash(path)}"
+                f"{path.resolve().relative_to(root).as_posix()}:{compute(path)}"
                 for path in sorted({p.resolve() for p in roots}, key=str)
                 if path.is_dir()
             )
@@ -365,10 +408,12 @@ class WheelBuildCache:
                     filename = row.get("filename")
                     sha256 = row.get("sha256")
                     dist_name = row.get("name")
+                    source_rel = row.get("source")
                     if (
                         not isinstance(filename, str)
                         or not isinstance(sha256, str)
                         or not isinstance(dist_name, str)
+                        or not isinstance(source_rel, str)
                         or row.get("generator") != self._toolchain_generator
                     ):
                         continue
@@ -390,7 +435,10 @@ class WheelBuildCache:
                         continue
                     bucket_digests.add(sha256)
                     index.setdefault(key, []).append(
-                        _SiblingWheelCandidate(row=row, wheel_path=wheel_path, sha256=sha256)
+                        _SiblingWheelCandidate(
+                            row=row, wheel_path=wheel_path, sha256=sha256,
+                            inputs_dir=inputs_dir, source_rel=source_rel,
+                        )
                     )
         return index
 
@@ -418,9 +466,18 @@ class WheelBuildCache:
 
         import prepare_runtime_source as preparation
         from build_toolchain_lock import ArtifactBuildError, _assert_toolchain_satisfies_build_requires
+        from install_source import _member
         from installer_wheel_snapshot import retain_wheel_inputs
         from packaging.tags import parse_tag, sys_tags
         from promotion_python_artifacts import PromotionArtifactError, validate_wheel
+
+        try:
+            current_tree_hash = _build_tree_hash(source_dir)
+            current_resource_hashes = self._resource_hashes(
+                source_dir, component, candidate_root=self._candidate_root, hash_fn=_build_tree_hash,
+            )
+        except (OSError, ValueError):
+            return None
 
         if self._compatible_tags is None:
             self._compatible_tags = frozenset(sys_tags())
@@ -436,6 +493,15 @@ class WheelBuildCache:
                     "produced earlier in this same invocation -- a real filename collision, not a retry"
                 )
             try:
+                sibling_source_root = _member(candidate.inputs_dir, "source")
+                sibling_source_dir = _member(sibling_source_root, candidate.source_rel)
+                if _build_tree_hash(sibling_source_dir) != current_tree_hash:
+                    continue
+                sibling_resource_hashes = self._resource_hashes(
+                    sibling_source_dir, component, candidate_root=sibling_source_root, hash_fn=_build_tree_hash,
+                )
+                if sibling_resource_hashes != current_resource_hashes:
+                    continue
                 tag_str = "-".join(str(row[field]) for field in ("python_tag", "abi_tag", "platform_tag"))
                 if not self._compatible_tags.intersection(parse_tag(tag_str)):
                     continue

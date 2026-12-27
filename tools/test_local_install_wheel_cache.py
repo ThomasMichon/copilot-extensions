@@ -418,3 +418,116 @@ def test_find_reusable_toolchain_dir_supports_shared_cache_and_refuses_symlinks(
 
     found = wheel_cache.find_reusable_toolchain_dir(previous, search_root=apps_root)
     assert found == shared
+
+
+def test_find_reusable_toolchain_dir_verifies_cache_parent_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apps_root = _make_private_dir(tmp_path / "applications")
+    previous = _make_private_dir(apps_root / "prev-run")
+    _make_private_dir(previous / "inputs")
+    shared = wheel_cache.resolve_shared_toolchain_dir(apps_root)
+    assert shared is not None
+    _make_private_dir(shared)
+    cache_parent = apps_root / wheel_cache.TOOLCHAIN_CACHE_DIR
+
+    permissions = prep_proc.procutil_module("python_cache_permissions")
+    real_check = permissions.check
+
+    def reject_cache_parent(path: Path, **kwargs: Any) -> Any:
+        if Path(path).resolve() == cache_parent.resolve():
+            raise PermissionError("writable cache parent")
+        return real_check(path, **kwargs)
+
+    monkeypatch.setattr(permissions, "check", reject_cache_parent)
+    assert wheel_cache.find_reusable_toolchain_dir(previous, search_root=apps_root) is None
+
+
+@pytest.mark.parametrize("edit_kind", ["description", "readme"])
+def test_cross_run_invalidates_description_and_readme_only_changes(
+    tmp_path: Path, edit_kind: str,
+) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for metadata-only invalidation test")
+    toolchain = _local_toolchain(tmp_path)
+    apps_root = _make_private_dir(tmp_path / "applications")
+
+    def write_meta_pkg(root: Path, *, desc: str, readme: str) -> None:
+        pkg = root / "plugins" / "meta-app"
+        src = pkg / "src" / "meta_app"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (pkg / "README.md").write_text(readme, encoding="utf-8")
+        (pkg / "pyproject.toml").write_text(
+            '[build-system]\n'
+            'requires = ["setuptools>=68", "wheel"]\n'
+            'build-backend = "setuptools.build_meta"\n\n'
+            '[project]\n'
+            'name = "meta-app"\n'
+            'version = "1.0.0"\n'
+            f'description = {json.dumps(desc)}\n'
+            'readme = "README.md"\n'
+            'requires-python = ">=3.10"\n\n'
+            '[tool.setuptools.packages.find]\n'
+            'where = ["src"]\n',
+            encoding="utf-8",
+        )
+
+    run1 = _make_private_dir(apps_root / "run-1")
+    source1 = run1 / "inputs" / "source"
+    write_meta_pkg(source1, desc="Original summary", readme="Original readme\n")
+    builder1 = _load_isolated_builder(source1)
+    manifest1 = builder1.build_plugin_artifacts(
+        "meta-app", out_dir=run1 / "inputs" / "wheels" / "meta-app",
+        toolchain=toolchain, uv=uv, deadline=time.monotonic() + 180.0,
+    )
+    _write_completed_sibling(run1, source1, {"meta-app": manifest1}, commit="1" * 40, tree="a" * 40)
+
+    run2 = _make_private_dir(apps_root / "run-2")
+    source2 = run2 / "inputs" / "source"
+    write_meta_pkg(
+        source2,
+        desc="Updated summary" if edit_kind == "description" else "Original summary",
+        readme="Updated readme\n" if edit_kind == "readme" else "Original readme\n",
+    )
+    builder2 = _load_isolated_builder(source2)
+    cache2 = wheel_cache.install_builder_wheel_cache(
+        builder2,
+        toolchain=toolchain,
+        candidate_root=source2,
+        adopter=False,
+        search_roots=(apps_root,),
+        deadline=time.monotonic() + 180.0,
+    )
+    assert cache2 is not None
+    manifest2 = builder2.build_plugin_artifacts(
+        "meta-app", out_dir=run2 / "inputs" / "wheels" / "meta-app",
+        toolchain=toolchain, uv=uv, deadline=time.monotonic() + 180.0,
+    )
+    assert cache2.stats.fresh_builds == 1
+    assert cache2.stats.cross_run_hits == 0
+    row2 = next(r for r in manifest2["wheels"] if r["role"] == "plugin")
+    wheel2 = run2 / "inputs" / "wheels" / "meta-app" / row2["filename"]
+    with zipfile.ZipFile(wheel2) as zf:
+        metadata_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+        metadata_text = zf.read(metadata_name).decode("utf-8")
+    expected_token = "Updated summary" if edit_kind == "description" else "Updated readme"
+    assert expected_token in metadata_text
+
+
+def test_packaged_assets_registers_wheel_cache_beside_local_install_source() -> None:
+    checked_groups = 0
+    for manifest_path in (
+        REPO / "worktree-manager" / "packaged-assets.json",
+        REPO / "plugins" / "agent-worktrees" / "packaged-assets.json",
+    ):
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for group in data["groups"]:
+            files = group["files"]
+            if "local_install_source.py" in files:
+                checked_groups += 1
+                assert "local_install_wheel_cache.py" in files, (
+                    f"{manifest_path} ({group['payloadDir']}) omits local_install_wheel_cache.py"
+                )
+    assert checked_groups >= 3
