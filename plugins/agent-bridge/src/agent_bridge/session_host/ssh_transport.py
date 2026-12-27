@@ -66,17 +66,20 @@ import posixpath
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from remote_login_shell import POSIX_LOGIN_SHELLS
 from ssh_manager import (
     ConnectionManager,
+    MultiplexMode,
     SSHConfig,
     SSHProfileSource,
+    detect_platform,
     get_default_manager,
     is_transient_ssh_failure,
 )
+from ssh_manager.generated_profile import GeneratedHostProfile, RetainedGeneratedProfile
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
 from .ssh_destination import (
@@ -170,6 +173,8 @@ class MeshSshTransport:
         manager: ConnectionManager | None = None,
         source: Any | None = None,
         expected_destination: object = _LAUNCH,
+        generated: GeneratedHostProfile | None = None,
+        generated_identity: tuple[str, str] | None = None,
     ) -> None:
         # Only an SSH profile name, as in ``ssh borealis``: the profile decides
         # the login user, port and config, so none can be supplied here.
@@ -178,21 +183,34 @@ class MeshSshTransport:
         self._config = SSHConfig(host_alias=host_alias)
         rebuilt = expected_destination is not _LAUNCH
         self._expected = parse_destination(expected_destination) if rebuilt else None
-        self._source = PinnedProfileSource(
-            source or SSHProfileSource(
-                host_alias=host_alias, resolve_timeout=_RESOLVE_TIMEOUT,
-            ),
-            requested=self._config,
-            expected=self._expected,
-            require_expected=rebuilt,
-        )
-        self._manager = manager or get_default_manager()
+        self._generated: RetainedGeneratedProfile | None = None
+        self._generated_identity = generated_identity
+        self._source: PinnedProfileSource | RetainedGeneratedProfile
+        if generated is not None:
+            if generated.alias != host_alias or source is not None or rebuilt or reverse_forwards:
+                raise SshDestinationError("Generated mesh profile does not match its invocation")
+            self._generated = RetainedGeneratedProfile(generated)
+            self._source = self._generated
+            self._config = self._generated.ssh_config(forwarding=True)
+            self._manager = manager or ConnectionManager(
+                replace(detect_platform(), mode=MultiplexMode.DIRECT),
+            )
+        else:
+            self._source = PinnedProfileSource(
+                source or SSHProfileSource(
+                    host_alias=host_alias, resolve_timeout=_RESOLVE_TIMEOUT,
+                ),
+                requested=self._config,
+                expected=self._expected,
+                require_expected=rebuilt,
+            )
+            self._manager = manager or get_default_manager()
         # A key distinct from the interactive mesh path's alias key: sharing it
         # would make ensure_connected tear down that master's -R forwards. Once
         # the destination is pinned the key covers it too, so transports for
         # different machines behind one alias never share a master.
         self._key = _transport_key(self._config)
-        self._pinned = False
+        self._pinned = generated is not None
         self._reverse_forwards = list(reverse_forwards or [])
         if any(relay_spec_port(spec) is None for spec in self._reverse_forwards):
             raise ValueError("mesh SSH Session Host reverse forwards must be relay specs")
@@ -284,6 +302,8 @@ class MeshSshTransport:
         # long-lived recovery transport keeps working across master loss. The
         # shared manager's own logs, launches and errors for this key stay
         # value-free (its ``redact_diagnostics`` policy, sticky for the key).
+        if self._generated is not None:
+            self._generated.get_ssh_config()
         await self._manager.ensure_connected(
             self._key, self._source, [], redact_diagnostics=True,
         )
@@ -412,6 +432,8 @@ class MeshSshTransport:
                     "machine id than the recorded Session Host's"
                 )
         identity = (home, machine_id)
+        if self._generated_identity is not None and identity != self._generated_identity:
+            raise SshDestinationError("Generated mesh profile reached a different recorded target")
         if self._identity is not None and self._identity != identity:
             raise SshDestinationError(
                 "the mesh SSH far side differs from the identity this transport "
@@ -501,8 +523,9 @@ class MeshSshTransport:
     def ssh_config(self) -> SSHConfig:
         """The bare profile alias, carrying the destination pins once connected.
 
-        This is everything the control master was given: the profile source is
-        refused unless it returns exactly the requested alias (see
+        The generated route instead supplies its retained copy as ``-F``.
+        On the legacy route, this is the control master's config. The profile
+        source is refused unless it returns exactly the requested alias (see
         :func:`~.ssh_destination.supported_profile`), so an endpoint serialized
         from it rebuilds the same connection. Its SSH target is the alias
         alone (no login user, port or config file); each ``ssh -N`` forward
@@ -510,7 +533,14 @@ class MeshSshTransport:
         alias, and the pinned ``HostName``/``Port``/``User``/``HostKeyAlias``
         options win.
         """
+        if self._generated is not None:
+            return self._generated.ssh_config(forwarding=True)
         return self._config
+
+    async def ensure_route(self) -> None:
+        """Check a journaled peer before even a forward-only recovery operation."""
+        if self._generated is not None:
+            await self.home_dir()
 
     def destination(self) -> dict[str, str]:
         """The pinned destination plus far-side machine id, once both are known."""

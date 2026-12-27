@@ -818,9 +818,10 @@ class DriverRemoteVenueTransport:
         remote_port = reg.remote_port
         use_private_forward = self._forward_factory is None and os.name == "posix"
         try:
-            ensure_env = getattr(self._transport, "ensure_gh_env", None)
-            if callable(ensure_env):
-                await ensure_env()
+            for name in ("ensure_gh_env", "ensure_route"):
+                ensure = getattr(self._transport, name, None)
+                if callable(ensure):
+                    await ensure()
             config = self._transport.ssh_config()
             if self._forward_factory is not None:
                 forward = self._forward_factory(config, remote_port)

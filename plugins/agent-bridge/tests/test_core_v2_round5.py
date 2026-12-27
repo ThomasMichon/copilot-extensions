@@ -778,10 +778,17 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
             SpawnTarget(type="command", cwd="/ws", codespace={"name": "cs-1", "repo": "o/r"}),
             platform="linux",
         ) is False
-        ssh_tr = build_venue_transport(
-            "s-ssh",
-            {"target": SpawnTarget(type="ssh", host="box", cwd="/ws", ssh_shell="zsh").__dict__, "cwd": "/ws"},
-        )
+        from ssh_manager.generated_profile import GeneratedHostProfile
+        from agent_bridge.core_v2.mesh_profile import IDENTITY_KEY, KEY
+
+        ssh_tr = build_venue_transport("s-ssh", {
+            "target": SpawnTarget(type="ssh", host="box", cwd="/ws", ssh_shell="zsh").__dict__,
+            "cwd": "/ws",
+            KEY: GeneratedHostProfile(
+                "box", "a" * 64, b"Host box\n  User fixture\n  StrictHostKeyChecking yes\n",
+            ).payload(),
+            IDENTITY_KEY: ["/home/fixture", "a" * 32],
+        })
         assert isinstance(ssh_tr, DriverRemoteVenueTransport)
         assert ssh_tr._login_shell == "zsh"
         assert ssh_tr._policy_context is not None

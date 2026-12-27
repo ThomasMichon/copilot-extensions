@@ -1,0 +1,136 @@
+"""Generated-profile admission and exact SSH argument custody, without real SSH."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import Mock
+
+import pytest
+
+from agent_bridge.core_v2 import mesh_profile
+from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+from agent_bridge.core_v2.facade_compat import _FacadeCompatMixin
+from agent_bridge.core_v2.transport_builder import build_venue_transport
+from agent_bridge.core_v2.transports import TransportUnavailableError
+from agent_bridge.session_host import ssh_transport
+from agent_bridge.session_host.ssh_destination import SshDestinationError
+from agent_bridge.session_host.ssh_remote_scripts import HOME_COMMAND, HOME_END_MARKER
+from ssh_manager import SSHConfig, build_forward_ssh_args, build_remote_exec_args
+from ssh_manager.generated_profile import GeneratedHostProfile
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX profile custody")
+
+_ALIAS = "fixture-route"
+_ORIGINAL = (
+    b"Host fixture-route\n  HostName original.example.com\n  User fixture\n"
+    b"  IdentityFile ~/.ssh/fixture-original\n  StrictHostKeyChecking accept-new\n"
+)
+_REPLACEMENT = _ORIGINAL.replace(b"original", b"replacement")
+_MACHINE = "3" * 32
+
+
+class _Manager:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self.config: SSHConfig | None = None
+
+    async def ensure_connected(self, _key: str, source: Any, *_args: Any, **_kwargs: Any) -> None:
+        self.config = source.get_ssh_config()
+
+    async def exec_command(self, key: str, command: str, **kwargs: Any) -> Any:
+        raise AssertionError("test must install a fake argv observer")
+
+
+@pytest.mark.asyncio
+async def test_profile_swap_after_admission_cannot_change_commands_forward_or_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "mutable-generated-profile"
+    source.write_bytes(_ORIGINAL)
+    seen: list[tuple[str, list[str]]] = []
+    peer = _MACHINE
+
+    def source_export(alias: str) -> dict[str, Any]:
+        assert alias == _ALIAS
+        return GeneratedHostProfile(alias, "a" * 64, source.read_bytes()).payload()
+
+    async def exec_command(manager: _Manager, _key: str, command: str, **kwargs: Any) -> Any:
+        config = manager.config
+        assert config is not None
+        argv = build_remote_exec_args(config, command)
+        copy = Path(argv[argv.index("-F") + 1])
+        assert copy != source and copy.read_bytes() == _ORIGINAL
+        assert "StrictHostKeyChecking=yes" in argv and "ForwardAgent=no" in argv
+        assert "ForkAfterAuthentication=no" in argv
+        seen.append((command, argv))
+        output = f"/home/fixture\n{peer}\n{HOME_END_MARKER}" if command == HOME_COMMAND else "fixture-ok"
+        return SimpleNamespace(exit_code=0, stdout=output, stderr="")
+
+    monkeypatch.setattr(mesh_profile, "_read_owner_export", source_export)
+    monkeypatch.setattr(ssh_transport, "ConnectionManager", _Manager)
+    monkeypatch.setattr(_Manager, "exec_command", exec_command)
+    meta: dict[str, Any] = {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: {"untrusted": "caller input"},
+    }
+    await mesh_profile.prepare_mesh_profile(meta)
+    assert meta[mesh_profile.IDENTITY_KEY] == ["/home/fixture", _MACHINE]
+    source.write_bytes(_REPLACEMENT)
+
+    owner = build_venue_transport("fixture-session", meta)
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    remote = owner._transport
+    assert isinstance(remote, ssh_transport.MeshSshTransport)
+    await remote.ensure_route()
+    for command in ("fixture-ready", "fixture-launch", "fixture-stop"):
+        assert (await remote.run(command))[1] == "fixture-ok"
+    argv = build_forward_ssh_args(remote.ssh_config(), 40401, 40402)
+    assert argv[-1] == _ALIAS and "ClearAllForwardings=yes" not in argv
+    assert Path(argv[argv.index("-F") + 1]).read_bytes() == _ORIGINAL
+    assert len(seen) == 5
+
+    with pytest.raises(TransportUnavailableError, match="Recorded generated mesh profile"):
+        build_venue_transport("fixture-session", {"target": meta["target"]})
+    peer = "4" * 32
+    recovered_owner = build_venue_transport("fixture-session", meta)
+    assert isinstance(recovered_owner, DriverRemoteVenueTransport)
+    recovered = recovered_owner._transport
+    assert isinstance(recovered, ssh_transport.MeshSshTransport)
+    with pytest.raises(SshDestinationError, match="different recorded target"):
+        await recovered.ensure_route()
+    assert seen[-1][0] == HOME_COMMAND
+
+
+@pytest.mark.parametrize("options", [
+    b"  RemoteForward 1234\n", b"  ForwardAgent yes\n", b"  ForkAfterAuthentication yes\n",
+    b"Match exec fixture\n", b"  ProxyCommand fixture\n", b"  Include fixture\n",
+    b"  HostName replacement.example.com\n",
+])
+def test_unowned_directives_are_refused_before_config_creation(options: bytes) -> None:
+    with pytest.raises(ValueError, match="Unsupported generated SSH profile"):
+        GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL + options).payload()
+
+
+@pytest.mark.asyncio
+async def test_missing_generated_proof_refuses_before_registering_a_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(_alias: str) -> dict[str, Any]:
+        raise TransportUnavailableError("Fixture alias is unattributed")
+
+    monkeypatch.setattr(mesh_profile, "_read_owner_export", refuse)
+    registry = SimpleNamespace(get=lambda _sid: None, is_ended=lambda _sid: False, upsert=Mock())
+    facade = cast(_FacadeCompatMixin, SimpleNamespace(
+        _registry=registry, _legacy=SimpleNamespace(get_session=lambda _sid: None),
+        _transport_factory=build_venue_transport,
+    ))
+    with pytest.raises(TransportUnavailableError, match="unattributed"):
+        await _FacadeCompatMixin._register_prepared_session(
+            facade, "fixture-session", {
+                "target": {"type": "ssh", "host": _ALIAS},
+                mesh_profile.KEY: GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL).payload(),
+            }, "/home/fixture",
+        )
+    registry.upsert.assert_not_called()
