@@ -582,9 +582,9 @@ _follow_lease_held: list[tuple[int, str]] = []
 _LeaseKey = tuple[int, str]
 _resident_scope: ContextVar[frozenset[_LeaseKey]] = ContextVar("resident_footprint_leases", default=frozenset())
 # The client and resident nudge can load this file under different module names.
-_lease_lock, _scoped_leases = cast(
-    tuple[ContextManager[object], dict[_LeaseKey, Callable[[], None]]],
-    sys.__dict__.setdefault("_agent_worktrees_writer_scopes_v1", (threading.RLock(), {})),
+_lease_lock, _scoped_leases, _lifetime_writers = cast(
+    tuple[ContextManager[object], dict[_LeaseKey, Callable[[], None]], set[_LeaseKey]],
+    sys.__dict__.setdefault("_agent_worktrees_writer_scopes_v1", (threading.RLock(), {}, set())),
 )
 
 
@@ -650,7 +650,7 @@ def _follow_started() -> str:
 
 
 def _lease_key(suite: Path) -> _LeaseKey:
-    return os.getpid(), os.path.normcase(os.path.abspath(str(suite)))
+    return os.getpid(), os.path.normcase(os.path.realpath(suite))
 
 
 def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
@@ -706,13 +706,18 @@ def resident_writer_scope(home: Path) -> Iterator[bool]:
         return
     release = None
     with _lease_lock:
+        borrowed = False
         try:
             _path, release = _open_writer_lease(suite)
+            borrowed = key in _lifetime_writers
+            if borrowed and release is not None:
+                atexit.register(release)
+                release = None
         except OSError:
             pass
         if release is not None:
             _scoped_leases[key] = release
-    if release is None:
+    if release is None and not borrowed:
         yield False
         return
     token = _resident_scope.set(_resident_scope.get() | {key})
@@ -721,7 +726,7 @@ def resident_writer_scope(home: Path) -> Iterator[bool]:
     finally:
         _resident_scope.reset(token)
         with _lease_lock:
-            if _scoped_leases.get(key) is release:
+            if release is not None and _scoped_leases.get(key) is release:
                 _scoped_leases.pop(key)
                 release()
 
@@ -735,6 +740,7 @@ def _follow_lease(suite: Path) -> bool | None:
         if release := _scoped_leases.pop(key, None):
             atexit.register(release)
             _follow_lease_held.append(key)
+            _lifetime_writers.add(key)
             return False
         try:
             _path, release = _open_writer_lease(suite)
@@ -794,9 +800,8 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     leased = _follow_lease(suite)
     if leased is None:
         return None
-    if not folder.is_dir():
-        return runtime
-    fence = _follow_fence(folder)
+    has_migration = folder.is_dir()
+    fence = _follow_fence(folder) if has_migration else None
     if fence is not None:
         if not leased:
             # Already a writer: parking would excuse it from the drain.
@@ -821,8 +826,14 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
                 waiter.unlink()
             except OSError:
                 pass
-    if _follow_recovery(suite):
+    if has_migration and _follow_recovery(suite):
         return None
+    key = _lease_key(suite)
+    if key in _follow_lease_held and key not in _lifetime_writers:
+        with _lease_lock:
+            _lifetime_writers.add(key)
+    if not has_migration:
+        return runtime
     selected = _follow_record(suite)
     if selected is None:
         return runtime

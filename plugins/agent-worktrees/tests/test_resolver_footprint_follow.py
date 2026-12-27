@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -675,7 +676,9 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_worktrees import __main__ as core
-    from agent_worktrees import config, tracking as worktree_tracking
+    from agent_worktrees import config, git_ops, tracking as worktree_tracking
+    from agent_worktrees import session_binding_cli as bindings
+    from agent_worktrees.status_segment_cache import _StatusSegmentCache
 
     nudge = _load("nudge_status")
     tracking = home / "fixture.yaml"
@@ -699,34 +702,61 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     monkeypatch.setenv("AGENT_WORKTREES_AGENDA_NUDGE", "0")
     monkeypatch.setattr(worktree_tracking, "find_worktree_id_by_cwd", lambda _cwd: "fixture")
     monkeypatch.setattr(config, "tracking_dir", lambda: home)
+    monkeypatch.setattr(bindings, "_activate_project_for_path", lambda _cwd: None)
+    monkeypatch.setattr(bindings, "_bind_nudge_should_fire", lambda _record: True)
+    monkeypatch.setattr(worktree_tracking, "load_record", lambda _path: SimpleNamespace(worktree_path=str(home)))
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
     policy = core._ResidentHookPolicy(None)
-    monkeypatch.setattr(policy, "_module", lambda _name: nudge)
-    policy.post({"cwd": str(home)})
+    monkeypatch.setattr(policy, "_module", lambda name: nudge._hook_runtime() if name == "hook_runtime.py" else nudge)
+    monkeypatch.setattr(policy, "mutation_targets", lambda _payload: [])
+    cache = _StatusSegmentCache()
+    monkeypatch.setattr(cache, "activate_hook_project", lambda *_args: None)
+
+    def post() -> None:
+        core._resident_hook_decision("postToolUse", {"cwd": str(home)}, segment_cache=cache, policy=policy)
+
+    post()
     assert _leases(home) == []
     assert (_legacy(home) / "nudge-state/fixture.json").is_file()
-    policy.post({"cwd": str(home)})
+    post()
     assert _leases(home) == []
     assert not (fence.parent / "fence-waiters" / str(os.getpid())).exists()
+    assert not (home / "fixture.bind-nudge-at").exists()
 
     _publish(home, "new")
     fence.unlink()
     expected_root = _app(home)
-    policy.post({"cwd": str(home)})
+    monkeypatch.setattr(nudge, "_update_counter", original)
+    post()
     assert (_app(home) / "nudge-state/fixture.json").is_file()
+    assert (home / "fixture.bind-nudge-at").is_file()
     assert _leases(home) == []
 
 
 @pytest.mark.usefixtures("hook_env")
-def test_lifetime_lease_from_another_runtime_alias_is_not_released_by_resident(home: Path) -> None:
+@pytest.mark.parametrize(("linked", "preexisting"), [(False, False), (True, False), (False, True)])
+def test_lifetime_lease_from_another_runtime_alias_is_not_released_by_resident(
+    home: Path, linked: bool, preexisting: bool,
+) -> None:
+    alias = home
+    if linked:
+        alias = home.parent / "alias"
+        try:
+            alias.symlink_to(home, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"symlink unavailable: {error}")
     resident = _load("nudge_status")._hook_runtime()
     standalone = _load("hook_runtime")
+    if preexisting:
+        assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
     with resident.resident_writer_scope(home) as admitted:
         assert admitted and _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
-        assert standalone.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+        assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
     held = _leases(home)
     assert len(held) == 1
     with resident.resident_writer_scope(home) as admitted:
-        assert not admitted
+        assert admitted
+        assert resident.follow_runtime_root(home, _legacy(home)) == _legacy(home)
     assert _leases(home) == held
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 import sys
 from typing import Any, Callable, cast
 
@@ -792,7 +793,7 @@ def cmd_note_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _bind_nudge_decision(cwd: str, *, deadline: float | None = None) -> dict[str, Any]:
+def _bind_nudge_decision(cwd: str, *, deadline: float | None = None, follow: Callable[[Path], Path | None] = lambda path: path) -> dict[str, Any]:
     """Return the advisory bind reminder without importing a CLI subprocess."""
     import time as _time
 
@@ -804,14 +805,14 @@ def _bind_nudge_decision(cwd: str, *, deadline: float | None = None) -> dict[str
             return {}
         if not wt_id:
             return {}
-        yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"
-        if not yaml_path.exists():
+        yaml_path = follow(cfg.tracking_dir() / f"{wt_id}.yaml")
+        if yaml_path is None or not yaml_path.exists():
             return {}
         record = tracking.load_record(yaml_path)
         if not _bind_nudge_should_fire(record):
             return {}
 
-        stamp = cfg.tracking_dir() / f"{wt_id}.bind-nudge-at"
+        stamp = yaml_path.with_suffix(".bind-nudge-at")
         now = _time.time()
         try:
             if stamp.exists() and (now - stamp.stat().st_mtime) < _BIND_NUDGE_COOLDOWN_S:

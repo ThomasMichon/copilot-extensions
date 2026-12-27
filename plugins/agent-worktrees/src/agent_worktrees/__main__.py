@@ -4255,6 +4255,21 @@ class _ResidentHookPolicy:
             return {}
         return {"additionalContext": text} if text else {}
 
+    def binding_nudge(self, decide: Callable[..., Any], cwd: str, deadline: float | None) -> dict[str, Any]:
+        from .install_root import home_dir
+
+        runtime = self._module("hook_runtime.py")
+        scope = getattr(runtime, "resident_writer_scope", None)
+        if runtime is None or not callable(scope):
+            return {}
+        home = home_dir()
+        with scope(home) as admitted:
+            if admitted:
+                return cast(dict[str, Any], decide(
+                    cwd, deadline=deadline, follow=lambda path: runtime.follow_project_path(home, path),
+                ))
+        return {}
+
     def native_batch_targets(self, payload: dict[str, Any], *, include_shell: bool = False) -> list[str] | None:
         from .hook_ipc import HookUnavailable
 
@@ -4355,7 +4370,7 @@ def _resident_hook_decision(
                 for target in targets:
                     segment_cache.invalidate(target)
             advisory = policy.post(payload, deadline)
-            binding = _bind_nudge_decision(cwd, deadline=deadline) if (
+            binding = policy.binding_nudge(_bind_nudge_decision, cwd, deadline) if (
                 cfg.active_project() or not git_ops._windows_observation()
             ) else {}
             if advisory and binding:
