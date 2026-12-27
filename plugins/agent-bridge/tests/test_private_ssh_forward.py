@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -387,16 +387,22 @@ async def test_substituted_socket_is_not_dialed_or_unlinked(runner: _Runner) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("generated", [False, True])
 async def test_remote_driver_uses_private_route_without_weakening_v2_auth(
-    runner: _Runner, monkeypatch: pytest.MonkeyPatch,
+    runner: _Runner, monkeypatch: pytest.MonkeyPatch, generated: bool,
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("the v2 Host requires Linux identity")
     from test_far_side_client import _SECRET, _auth, _expected, _host
     from test_session_host_v2_auth import _LAUNCH
     from test_session_host_v2_shutdown import _subreaper
+    from agent_bridge.core_v2 import mesh_profile
 
     _subreaper(monkeypatch, set())
+    release_holders = [Mock(), Mock()]
+    hold_forward = Mock(side_effect=release_holders)
+    proof = AsyncMock(wraps=mesh_profile.verify_forward_peer)
+    monkeypatch.setattr(mesh_profile, "verify_forward_peer", proof)
     async with _host() as (host, remote_port):
         async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             receiver, sender = await asyncio.open_connection("127.0.0.1", remote_port)
@@ -423,7 +429,10 @@ async def test_remote_driver_uses_private_route_without_weakening_v2_auth(
 
         runner.handler = relay
         adapter = DriverRemoteVenueTransport(
-            SimpleNamespace(boundary="ssh", ssh_config=lambda: SSHConfig(_ALIAS)),
+            SimpleNamespace(
+                boundary="ssh", ssh_config=lambda: SSHConfig(_ALIAS),
+                requires_forward_identity=generated, hold_forward=hold_forward,
+            ),
             venue_id="fixture", child_argv=["fixture"], secret_lookup=lambda *_: _SECRET,
         )
         expected = _expected(remote_port)
@@ -446,6 +455,12 @@ async def test_remote_driver_uses_private_route_without_weakening_v2_auth(
         finally:
             await tunnel.close()
         assert await adapter.stop_host(reg)
+        assert proof.await_count == hold_forward.call_count == (2 if generated else 0)
+        if generated:
+            for call, release in zip(proof.await_args_list, release_holders, strict=True):
+                selected, local_port = tunnel_dial(call.args[0])
+                assert isinstance(selected, UnixEndpoint) and local_port is None
+                release.assert_called_once()
         assert all(process.returncode == 0 for process in runner.processes)
         assert all(not process.path.parent.exists() for process in runner.processes)
         assert (await far_side_client.inspect(endpoint, None, _auth(), expected))["state"] == "unavailable"

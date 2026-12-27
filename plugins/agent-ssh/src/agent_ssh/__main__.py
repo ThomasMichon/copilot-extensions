@@ -489,6 +489,12 @@ def _cmd_session_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_generated_profile(args: argparse.Namespace) -> int:
+    from .generated_host_profile import run
+
+    return run(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-ssh",
@@ -504,6 +510,13 @@ def build_parser() -> argparse.ArgumentParser:
     snapshot.add_argument("--json", action="store_true")
     snapshot.add_argument("--guidance", action="store_true", help=argparse.SUPPRESS)
     snapshot.set_defaults(func=_cmd_session_snapshot)
+    profile = sub.add_parser(
+        "export-generated-profile", help="Export a verified direct Host block without probing.",
+    )
+    profile.add_argument("alias")
+    profile.add_argument("--config-d", type=Path)
+    profile.add_argument("--json", action="store_true")
+    profile.set_defaults(func=_cmd_generated_profile)
 
     emit = sub.add_parser(
         "emit-profile",

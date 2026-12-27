@@ -225,6 +225,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             raise ValueError(f"Session {sid!r} has already ended")
         if facade._legacy.get_session(sid) is not None:
             raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
+        from .mesh_profile import prepare_mesh_profile
+        from .transport_builder import build_venue_transport
+
+        if facade._transport_factory is build_venue_transport:
+            await prepare_mesh_profile(meta)
         transport = facade._transport_factory(sid, meta)
         prepare_fn = getattr(transport, "prepare_launch", None)
         if callable(prepare_fn):
