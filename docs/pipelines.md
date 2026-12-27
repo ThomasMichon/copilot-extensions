@@ -373,6 +373,10 @@ An ambiguous supplementary upload timeout or explicit provider rate limit
 triggers a fresh release/tag and immutable asset inventory check. A timeout
 allows a bounded backoff and one retry for assets still absent; a rate limit
 allows that retry only when its advertised delay fits the short retry budget.
+Supplementary uploads target the verified release ID's GitHub upload URL
+directly, without resolving the tag again on the writer path. A 404 on a
+recently published release receives the same bounded retry only after
+rechecking the exact ID, URL, tag and admitted immutable inventory.
 Already uploaded assets are never replayed, and raw-byte readback is still
 required before the publication can qualify.
 

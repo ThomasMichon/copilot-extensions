@@ -272,12 +272,24 @@ class HostedRelease:
             self.release = {
                 "id": 1, "draft": False, "prerelease": True,
                 "tag_name": self.tag, "assets": [],
+                "upload_url": (
+                    f"https://uploads.github.com/repos/{argv[argv.index('--repo') + 1]}/releases/1/assets"
+                    "{?name,label}"
+                ),
             }
             if self.failure == "tag-race":
                 self.target = "f" * 40
             return result()
-        if argv[:2] == ["release", "upload"]:
-            for path in argv[argv.index("--repo") + 2:]:
+        if argv[:2] == ["release", "upload"] or argv[0] == "api" and "POST" in argv:
+            if argv[0] == "api":
+                assert self.release is not None
+                path = argv[argv.index("--input") + 1]
+                endpoint = self.release["upload_url"].removesuffix("{?name,label}")
+                assert argv[-1] == f"{endpoint}?name={Path(path).name}"
+                incoming = [path]
+            else:
+                incoming = argv[argv.index("--repo") + 2:]
+            for path in incoming:
                 name = Path(path).name
                 assert name not in self.assets
                 if self.failure == "upload" and name != artifacts.INDEX_NAME:
@@ -319,7 +331,7 @@ class HostedRelease:
 
     @property
     def writes(self) -> list[list[str]]:
-        return [argv for argv, _ in self.calls if argv[0] == "release"]
+        return [argv for argv, _ in self.calls if argv[0] == "release" or "POST" in argv]
 
 
 Hosted = tuple[Path, HostedRelease, dict[str, Any]]

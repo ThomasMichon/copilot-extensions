@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import NoReturn, cast
 
 import pytest
 
@@ -11,18 +14,23 @@ import promotion_build_source as build
 import promotion_release_evidence as evidence
 import promotion_source_archive as source_io
 import publish_python_artifacts as publisher
+from artifact_attestation import INDEX_NAME
+from artifact_source_build import PromotionArtifactError
 from promotion_complete_source import canonical_bytes
 from promotion_unit_tests import test_complete_source_publication
 from promotion_unit_tests.test_build_source import build_case
-from promotion_unit_tests.test_complete_source import case
+from promotion_unit_tests.test_complete_source_publication import JsonObject, Publication, source_fixture
 
 publication = test_complete_source_publication.publication
+build_fixture = cast(Callable[[], tuple[dict[str, bytes], JsonObject, bytes, JsonObject]], build_case)
 
 
-def test_valid_source_index_without_main_container_retains_verified_candidate_parent(tmp_path, monkeypatch):
+def test_valid_source_index_without_main_container_retains_verified_candidate_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from promotion_python_artifacts import SCHEMA, validate_artifacts
 
-    files, identity = case()
+    files, identity = source_fixture()
     index = {
         "schema": SCHEMA, "schema_version": 2, "dev_head": identity["dev_sha"],
         "content_tree": identity["content_tree"], "artifacts": [],
@@ -34,14 +42,14 @@ def test_valid_source_index_without_main_container_retains_verified_candidate_pa
     packages = tmp_path / "packages"
     packages.mkdir()
     index_raw = canonical_bytes(index)
-    (packages / publisher.INDEX_NAME).write_bytes(index_raw)
+    (packages / INDEX_NAME).write_bytes(index_raw)
     assert validate_artifacts(
         packages, content_tree=identity["content_tree"], dev_head=identity["dev_sha"],
         main_before=identity["main_before"], projects={},
     ) == index
-    def git(_repo, arguments, **kwargs):
+    def git(_repo: Path, arguments: list[str], **kwargs: object) -> bytes:
         if arguments[0] == "rev-parse":
-            return identity["tree"].encode()
+            return str(identity["tree"]).encode()
         assert arguments == ["cat-file", "commit", identity["candidate_sha"]]
         return f"tree {identity['tree']}\nparent {identity['main_before']}\n\ncandidate\n".encode()
     monkeypatch.setattr(source_io, "_git", git)
@@ -51,17 +59,17 @@ def test_valid_source_index_without_main_container_retains_verified_candidate_pa
         tmp_path / "subjects", repo=tmp_path, index_raw=index_raw, candidate_sha=identity["candidate_sha"],
     )
     assert manifest["main_before"] == identity["main_before"]
-    assert (packages / publisher.INDEX_NAME).read_bytes() == index_raw and "main_before" not in index
+    assert (packages / INDEX_NAME).read_bytes() == index_raw and "main_before" not in index
 
 
 @pytest.fixture
-def build_publication(publication, tmp_path, monkeypatch):
+def build_publication(publication: Publication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Publication:
     directory, arguments, _identity, assets, calls, admissions, downloads = publication
-    files, index, index_raw, identity = build_case()
+    files, index, index_raw, identity = build_fixture()
     index["artifacts"] = []
     index_raw = canonical_bytes(index)
-    (directory / publisher.INDEX_NAME).write_bytes(index_raw)
-    assets[publisher.INDEX_NAME].update(
+    (directory / INDEX_NAME).write_bytes(index_raw)
+    assets[INDEX_NAME].update(
         raw=index_raw, size=len(index_raw), digest="sha256:" + hashlib.sha256(index_raw).hexdigest(),
     )
     subjects = tmp_path / "build"
@@ -81,7 +89,9 @@ def build_publication(publication, tmp_path, monkeypatch):
     return directory, arguments, manifest, assets, calls, admissions, downloads
 
 
-def test_early_build_publication_attests_two_subjects_and_raw_reads_them_without_qualification(build_publication):
+def test_early_build_publication_attests_two_subjects_and_raw_reads_them_without_qualification(
+    build_publication: Publication,
+) -> None:
     directory, arguments, manifest, assets, calls, admissions, downloads = build_publication
     identity = {key: manifest[key] for key in build.IDENTITY_FIELDS}
     assert len(source_io.read_build_assets(arguments["source_directory"], identity=identity)) == 2
@@ -95,14 +105,16 @@ def test_early_build_publication_attests_two_subjects_and_raw_reads_them_without
     } for _name, _raw, values in admissions)
     before = {key: dict(value) for key, value in assets.items()}
     assert evidence.publish_build_source(directory, **arguments) == result
-    assert assets == before and len([argv for argv, _ in calls if argv[0] == "release"]) == 1
+    assert assets == before and len([argv for argv, _ in calls if "POST" in argv]) == 2
     assert readiness._assets(arguments["repository"], {
         "id": 9, "tag_name": arguments["tag"],
-    }, readiness._expected(directory, arguments["index"])).keys() == {publisher.INDEX_NAME}
+    }, readiness._expected(directory, arguments["index"])).keys() == {INDEX_NAME}
 
 
 @pytest.mark.parametrize("change", ["archive", "manifest", "index", "signer", "candidate", "tree", "parent", "missing", "extra", "attestation"])
-def test_invalid_build_subjects_refuse_before_any_supplementary_release_write(build_publication, monkeypatch, change):
+def test_invalid_build_subjects_refuse_before_any_supplementary_release_write(
+    build_publication: Publication, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     directory, arguments, _manifest, _assets, calls, _admissions, downloads = build_publication
     subjects = arguments["source_directory"]
     if change in ("archive", "manifest"):
@@ -110,7 +122,7 @@ def test_invalid_build_subjects_refuse_before_any_supplementary_release_write(bu
         path.write_bytes(path.read_bytes() + b"x")
     elif change == "index":
         arguments["index"]["artifacts"].append({"opaque": "changed"})
-        (directory / publisher.INDEX_NAME).write_bytes(canonical_bytes(arguments["index"]))
+        (directory / INDEX_NAME).write_bytes(canonical_bytes(arguments["index"]))
     elif change in ("signer", "candidate", "tree", "parent"):
         field = {"signer": "signer_digest", "candidate": "candidate_sha", "tree": "tree", "parent": "main_before"}[change]
         arguments[field] = "1" * 40
@@ -119,16 +131,18 @@ def test_invalid_build_subjects_refuse_before_any_supplementary_release_write(bu
     elif change == "extra":
         (subjects / "other").write_bytes(b"x")
     else:
-        def refuse(*args, **kwargs):
+        def refuse(*args: object, **kwargs: object) -> NoReturn:
             raise ValueError("untrusted original-source signer")
         monkeypatch.setattr(publisher, "verify_attestation_subject", refuse)
     with pytest.raises(ValueError):
         evidence.publish_build_source(directory, **arguments)
-    assert not [argv for argv, _ in calls if argv[0] == "release"] and not downloads
+    assert not [argv for argv, _ in calls if "POST" in argv] and not downloads
 
 
 @pytest.mark.parametrize("change", ["tag", "readback", "full"])
-def test_build_publication_preserves_owner_readback_and_shared_capacity(build_publication, monkeypatch, change):
+def test_build_publication_preserves_owner_readback_and_shared_capacity(
+    build_publication: Publication, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     directory, arguments, manifest, assets, calls, _admissions, _downloads = build_publication
     if change == "tag":
         monkeypatch.setattr(publisher, "_tag_commit", lambda *args: "1" * 40)
@@ -138,19 +152,19 @@ def test_build_publication_preserves_owner_readback_and_shared_capacity(build_pu
             assets[name] = {"name": name, "id": number + 2, "digest": "sha256:" + "1" * 64,
                             "state": "uploaded", "size": 1}
     else:
-        def refuse(*args):
+        def refuse(*args: object) -> NoReturn:
             raise ValueError("independent raw readback failed")
         monkeypatch.setattr(publisher, "verify_asset_downloads", refuse)
-    with pytest.raises((ValueError, publisher.PromotionArtifactError)):
+    with pytest.raises((ValueError, PromotionArtifactError)):
         evidence.publish_build_source(directory, **arguments)
-    assert len([argv for argv, _ in calls if argv[0] == "release"]) == int(change == "readback")
+    assert len([argv for argv, _ in calls if "POST" in argv]) == 2 * int(change == "readback")
 
 
 @pytest.mark.parametrize("kind", ["build-source", "build-manifest"])
 @pytest.mark.parametrize("change", ["none", "digest", "source", "extension", "size", "boolean"])
-def test_build_auxiliary_metadata_retains_existing_bounds(kind, change):
-    _files, _index, _raw, identity = build_case()
-    asset = {
+def test_build_auxiliary_metadata_retains_existing_bounds(kind: str, change: str) -> None:
+    _files, _index, _raw, identity = build_fixture()
+    asset: JsonObject = {
         "name": build.asset_name(kind, identity, "1" * 64), "id": 1, "state": "uploaded",
         "digest": "sha256:" + "1" * 64, "size": 1,
     }
@@ -167,8 +181,10 @@ def test_build_auxiliary_metadata_retains_existing_bounds(kind, change):
     assert evidence.supplementary_evidence_asset(asset, identity["dev_sha"]) is (change == "none")
 
 
-def test_build_preparation_refuses_index_tree_drift_before_creating_subject_directory(tmp_path, monkeypatch):
-    _files, _index, index_raw, identity = build_case()
+def test_build_preparation_refuses_index_tree_drift_before_creating_subject_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _files, _index, index_raw, identity = build_fixture()
     monkeypatch.setattr(source_io, "_git", lambda *args, **kwargs:
                         f"tree {identity['tree']}\nparent {identity['main_before']}\n\ncandidate\n".encode())
     monkeypatch.setattr(promotion, "_tree_excluding_state", lambda *args, **kwargs: "1" * 40)
@@ -181,18 +197,18 @@ def test_build_preparation_refuses_index_tree_drift_before_creating_subject_dire
 
 
 def test_prepare_cli_retains_original_source_after_code_readiness_without_issuing_landing_receipt(
-    build_publication, monkeypatch, tmp_path, capsys,
-):
+    build_publication: Publication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     directory, arguments, manifest, _assets, _calls, admissions, downloads = build_publication
     events = []
     monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "synthetic-consumer-authority")
-    def attest(*args, **kwargs):
+    def attest(*args: object, **kwargs: object) -> JsonObject:
         events.append("index-admitted")
-        return arguments["index"]
-    def prepare(*args, **kwargs):
+        return cast(JsonObject, arguments["index"])
+    def prepare(*args: object, **kwargs: object) -> str:
         events.append("code-ready")
         assert kwargs["candidate_commit"] == manifest["candidate_sha"]
-        return arguments["tag"]
+        return cast(str, arguments["tag"])
     monkeypatch.setattr(publisher, "verify_attestations", attest)
     monkeypatch.setattr(readiness, "prepare_artifacts", prepare)
     monkeypatch.setattr(promotion, "_git", lambda *args, **kwargs: manifest["tree"])
@@ -211,12 +227,14 @@ def test_prepare_cli_retains_original_source_after_code_readiness_without_issuin
 
 
 @pytest.mark.parametrize("change", ["no-consumer", "untrusted-ref", "different-source"])
-def test_build_prepare_cli_refuses_untrusted_authority_before_publisher_effects(tmp_path, monkeypatch, change):
-    _files, _index, _raw, identity = build_case()
+def test_build_prepare_cli_refuses_untrusted_authority_before_publisher_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    _files, _index, _raw, identity = build_fixture()
     monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "synthetic-consumer-authority")
     if change == "no-consumer":
         monkeypatch.delenv("ARTIFACT_VERIFY_TOKEN")
-    def refuse(*args, **kwargs):
+    def refuse(*args: object, **kwargs: object) -> NoReturn:
         raise AssertionError("untrusted invocation reached the publisher")
     monkeypatch.setattr(publisher, "verify_attestations", refuse)
     assert publisher.main([
@@ -230,8 +248,10 @@ def test_build_prepare_cli_refuses_untrusted_authority_before_publisher_effects(
 
 
 @pytest.mark.parametrize("change", ["root", "merge", "tree", "parent", "identity"])
-def test_original_build_candidate_parent_is_pinned_and_unambiguous(tmp_path, monkeypatch, change):
-    _files, _index, _raw, identity = build_case()
+def test_original_build_candidate_parent_is_pinned_and_unambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    _files, _index, _raw, identity = build_fixture()
     headers = f"tree {identity['tree']}\nparent {identity['main_before']}\n\ncandidate\n".encode()
     if change == "root":
         headers = f"tree {identity['tree']}\n\nroot\n".encode()

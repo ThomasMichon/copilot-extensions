@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import zipfile
@@ -112,6 +113,7 @@ def test_only_bounded_hash_named_same_source_auxiliary_metadata_is_admitted(chan
 @pytest.mark.parametrize(("outcome", "retry"), [
     ("timeout-complete", False), ("timeout-partial", True), ("rate-limit-partial", True),
     ("long-rate-limit", False), ("denied", False), ("owner-changed", False), ("second-timeout", True),
+    ("fresh-404", True), ("old-404", False), ("fresh-404-owner-changed", False), ("foreign-url", False),
 ])
 def test_supplementary_upload_reconciles_before_bounded_retry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str, retry: bool,
@@ -119,15 +121,21 @@ def test_supplementary_upload_reconciles_before_bounded_retry(
     subjects = {"archive.zip": b"archive", "manifest.json": b"manifest"}
     present: dict[str, dict[str, int]] = {"code": {"id": 1}}
     tag = f"python-artifacts-{DEV}"
-    writes: list[list[str]] = []
+    writes: list[str] = []
     delays: list[int] = []
     downloads: list[tuple[str, int, str]] = []
     release_reads: list[str] = []
 
-    def read_release(_repository: str, expected_tag: str) -> dict[str, int]:
+    def read_release(_repository: str, expected_tag: str) -> JsonObject:
         release_reads.append(expected_tag)
-        new_owner = outcome == "owner-changed" and len(release_reads) > 1
-        return {"id": 8 if new_owner else 7}
+        new_owner = outcome.endswith("owner-changed") and len(release_reads) > 1
+        release_id = 8 if new_owner else 7
+        published = datetime.now(timezone.utc) - timedelta(minutes=90 if outcome == "old-404" else 13)
+        host = "example.invalid" if outcome == "foreign-url" else "uploads.github.com"
+        return {
+            "id": release_id, "published_at": published.isoformat(),
+            "upload_url": f"https://{host}/repos/example/plugins/releases/{release_id}/assets{{?name,label}}",
+        }
 
     def assets(
         _repository: str, release: JsonObject, expected: dict[str, str],
@@ -141,22 +149,30 @@ def test_supplementary_upload_reconciles_before_bounded_retry(
             assert pending_evidence == tuple(subjects)
         return present.copy()
 
-    def upload(args: list[str], *, timeout: int) -> SimpleNamespace:
-        assert args[:5] == ["release", "upload", tag, "--repo", "example/plugins"] and timeout == 120
-        paths = [Path(path) for path in args[5:]]
-        assert all(path.read_bytes() == subjects[path.name] for path in paths)
-        writes.append([path.name for path in paths])
-        if len(writes) == 2 and outcome != "second-timeout":
+    def upload(args: list[str], *, timeout: float) -> SimpleNamespace:
+        assert args[:9] == [
+            "api", "--hostname", "github.com", "--include", "--method", "POST",
+            "--header", "Content-Type: application/octet-stream", "--input",
+        ]
+        path = Path(args[9])
+        assert args[10] == f"https://uploads.github.com/repos/example/plugins/releases/7/assets?name={path.name}"
+        assert 0 < timeout <= 120 and path.read_bytes() == subjects[path.name]
+        writes.append(path.name)
+        if path.name == "archive.zip":
+            present["archive.zip"] = {"id": 2}
+            return SimpleNamespace(returncode=0)
+        if len(writes) == 3 and outcome != "second-timeout":
             present["manifest.json"] = {"id": 3}
             return SimpleNamespace(returncode=0)
         if outcome == "denied":
-            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403: Resource not accessible")
-        present["archive.zip"] = {"id": 2}
+            return SimpleNamespace(returncode=1, stdout="HTTP/2 403 Forbidden\n\n", stderr="Resource not accessible")
         if outcome == "timeout-complete":
             present["manifest.json"] = {"id": 3}
         if "rate-limit" in outcome:
             delay = 7 if outcome == "rate-limit-partial" else 60
-            return SimpleNamespace(returncode=1, stdout="", stderr=f"HTTP 429: limited\nRetry-After: {delay}")
+            return SimpleNamespace(returncode=1, stdout=f"HTTP/2 429\nRetry-After: {delay}\n\n", stderr="limited")
+        if "404" in outcome:
+            return SimpleNamespace(returncode=1, stdout="HTTP/2 404 Not Found\n\n", stderr="gh: Not Found (HTTP 404)")
         raise subprocess.TimeoutExpired(args, timeout)
 
     monkeypatch.setattr(readiness, "_expected", lambda *_: {"code": "0" * 64})
@@ -174,16 +190,19 @@ def test_supplementary_upload_reconciles_before_bounded_retry(
             tmp_path, subjects=subjects, repository="example/plugins", tag=tag, dev_sha=DEV, index={},
         )
 
-    if outcome in {"owner-changed", "second-timeout", "long-rate-limit", "denied"}:
+    if outcome in {"owner-changed", "second-timeout", "long-rate-limit", "denied",
+                   "old-404", "fresh-404-owner-changed", "foreign-url"}:
         with pytest.raises((ValueError, subprocess.TimeoutExpired, PromotionArtifactError)):
             publish()
         assert not downloads
     else:
         assert publish().keys() == present.keys()
         assert [row[1] for row in downloads] == [2, 3]
-    assert writes == [["archive.zip", "manifest.json"]] + ([["manifest.json"]] if retry else [])
+    assert writes == ([] if outcome == "foreign-url" else ["archive.zip", "manifest.json"]) + (
+        ["manifest.json"] if retry else []
+    )
     expected_delays = [7] if outcome == "rate-limit-partial" else [5, 5] if outcome == "second-timeout" else (
-        [] if outcome in {"long-rate-limit", "denied"} else [5]
+        [] if outcome in {"long-rate-limit", "denied", "old-404", "foreign-url"} else [5]
     )
     assert delays == expected_delays
 
