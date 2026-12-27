@@ -170,12 +170,16 @@ def _prune(home: Path, observed: dict[str, Any]) -> dict[str, Any]:
         record.update(state="interrupted", error=str(error))
     else:
         record.update(state="pruned", completedAt=states.utc_now())
-    copying.write_json_private(path, record)
-    return {
+    result = {
         **observed, "outcome": "pruned" if record["state"] == "pruned" else "failed",
-        "removed": record["removed"], "receipt": str(path),
+        "removed": removed, "receipt": str(path), "progress": str(progress),
         **({"error": record["error"]} if "error" in record else {}),
     }
+    try:
+        copying.write_json_private(path, record)
+    except (OSError, ValueError) as error:
+        result.update(outcome="failed", receiptError=str(error))
+    return result
 
 
 def cleanup(home: Path, confirmation: str | None, owner: str | None) -> dict[str, Any]:

@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,7 +17,10 @@ from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_lease_cleanup as cleanup
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_copy as copying
+from worktree_manager import footprint_migration_monitor as monitor
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_services as services
+from worktree_manager import footprint_migration_writers as writers
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "scripts"
 _CHILD = (
@@ -161,6 +165,61 @@ def test_cleanup_journals_multiple_batches_without_rewriting_the_inventory(
     receipt = json.loads(Path(result["receipt"]).read_text("utf-8"))
     entries = Path(receipt["progress"]).read_text("ascii").splitlines()
     assert len(entries) == count and set(entries) == names
+
+
+def test_cleanup_result_keeps_progress_when_final_receipt_cannot_be_written(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lease = follow.writers_folder(home) / f"{os.getpid()}.42"
+    monkeypatch.setattr(cleanup, "_domain", lambda: "fixture")
+    monkeypatch.setattr(follow, "_start_ticks", lambda _pid: 12)
+    _write(lease, "v1 fixture\n")
+    preview = cleanup.cleanup(home, None, None)
+    write_json = copying.write_json_private
+
+    def fail_final_receipt(path: Path, payload: Any) -> None:
+        if path.name == "receipt.json" and payload["state"] == "pruned":
+            raise OSError("fixture: cannot persist final receipt")
+        write_json(path, payload)
+
+    monkeypatch.setattr(copying, "write_json_private", fail_final_receipt)
+    result = cleanup.cleanup(home, preview["fingerprint"], "fixture")
+    assert result["outcome"] == "failed" and "cannot persist final receipt" in result["receiptError"]
+    assert not lease.exists() and result["removed"] == [lease.name]
+    assert json.loads(Path(result["receipt"]).read_text("utf-8"))["state"] == "prepared"
+    assert Path(result["progress"]).read_text("ascii").splitlines() == [lease.name]
+
+
+def test_darwin_routing_identity_matches_census_without_enabling_retirement(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(writers, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(monitor, "sys", SimpleNamespace(platform="darwin"))
+    root = home / ".agent-worktrees"
+    routing = root / "status-monitor-routing" / "active.json"
+    process = processes.ProcessInfo(
+        35036, None, sys.executable, f'"{sys.executable}" -m agent_worktrees status-monitor',
+        started=1678901112023000,
+    )
+    identify = services.state_writers([root])
+
+    def write_route(birth: str) -> None:
+        _write(routing, json.dumps({"active": {"pid": process.pid, "process_start_time": birth}}))
+
+    write_route("1678901112:23000")
+    census = processes.census([root], enumerator=lambda: [process], writers=identify)
+    assert census.holders == (process,)
+    write_route("1678901112:23001")
+    assert not identify(process)
+    write_route("unknown")
+    assert identify(process)
+
+    def no_native_effect(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("birth evidence must not authorize Darwin monitor retirement")
+
+    assert monitor.retire([root], [process], terminate=no_native_effect, request=no_native_effect) == [
+        {"pid": process.pid, "method": "native-retirement-unqualified", "exited": False},
+    ]
 
 
 def test_darwin_census_brackets_process_info_with_birth_reads(monkeypatch: pytest.MonkeyPatch) -> None:
