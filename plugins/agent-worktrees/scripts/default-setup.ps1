@@ -404,19 +404,28 @@ function Invoke-CopilotInvokedLog {
 
 function Resolve-CopilotApplication {
     <# Forwarders may route literal multiline prompts through cmd.exe. Prefer
-       a concrete CLI, retaining the original fallback when none is available. #>
+       a concrete CLI, retaining the original fallback when none is available.
+       On Windows, reject non-executable shims (such as extensionless npm POSIX
+       shell scripts) before recording fallbacks or returning a candidate. #>
     $commands = @(Get-Command copilot -CommandType Application -All `
         -ErrorAction SilentlyContinue)
+    $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+    $windowsNative = @('.exe', '.com')
+    $windowsWrappers = @('.cmd', '.bat', '.ps1')
+    $windowsAllowed = $windowsNative + $windowsWrappers
     $fallback = $null
+    $windowsAppsFallback = $null
     foreach ($command in $commands) {
         $source = [string]$command.Source
+        if (-not $source) { continue }
+        $ext = [IO.Path]::GetExtension($source)
+        if ($isWindowsHost -and ($ext -notin $windowsAllowed)) { continue }
         if (
-            $source -and
             $source -notmatch '\\WindowsApps\\' -and
             (Test-Path -LiteralPath $source -PathType Leaf)
         ) {
             if (-not $fallback) { $fallback = $command }
-            if ([IO.Path]::GetExtension($source) -in @('.cmd', '.bat')) { continue }
+            if ($ext -in $windowsWrappers) { continue }
             $companion = Join-Path (Split-Path -Parent $source) 'copilot'
             if (Test-Path -LiteralPath $companion -PathType Leaf) {
                 $stream = $null
@@ -437,9 +446,18 @@ function Resolve-CopilotApplication {
             }
             return $command
         }
+        if (
+            $source -match '\\WindowsApps\\' -and
+            -not $windowsAppsFallback -and
+            (Test-Path -LiteralPath $source) -and
+            -not (Test-Path -LiteralPath $source -PathType Container)
+        ) {
+            $windowsAppsFallback = $command
+        }
     }
     if ($fallback) { return $fallback }
-    return $commands | Select-Object -First 1
+    if ($windowsAppsFallback) { return $windowsAppsFallback }
+    return $null
 }
 
 function Invoke-CopilotBackend {
