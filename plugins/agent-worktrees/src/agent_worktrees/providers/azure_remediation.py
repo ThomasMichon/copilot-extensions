@@ -43,6 +43,11 @@ class _LockedLedger(Protocol):
     def update(self, key: str, **fields: Any) -> None: ...
 
 
+def _row_comments(row: JsonRow) -> list[Any]:
+    comments = row.get("comments")
+    return comments if isinstance(comments, list) else []
+
+
 def _property_value(properties: object, key: str) -> Any:
     return cast(Callable[[object, str], Any], property_value)(properties, key)
 
@@ -217,7 +222,12 @@ class Remediator:
 
     def threads(self) -> tuple[JsonRow, ...]:
         rows = complete(self.reader.threads())
-        ids = [positive(row.get("id"), "Thread identity") for row in rows]
+        ids: list[int] = []
+        for row in rows:
+            if (_property_value(row.get("properties") or {}, "CodeReviewThreadType") == "VoteUpdate"
+                    and row.get("id") is None):
+                continue
+            ids.append(positive(row.get("id"), "Thread identity"))
         if len(set(ids)) != len(ids):
             raise RemediationError("Native thread identities are ambiguous")
         return rows
@@ -290,9 +300,14 @@ class Remediator:
 
     @staticmethod
     def marker_threads(rows: Iterable[JsonRow], marker: str) -> list[int]:
-        return sorted(row["id"] for row in rows if any(
-            marker in str(comment.get("content") or "")
-            for comment in row.get("comments") or []))
+        return sorted(
+            positive(row.get("id"), "Thread identity")
+            for row in rows
+            if any(
+                isinstance(comment, dict) and marker in str(comment.get("content") or "")
+                for comment in _row_comments(row)
+            )
+        )
 
     def requeue(self, selector: str, *, expected_head: str, reason: str,
                 evidence: str = "") -> JsonRow:
@@ -360,7 +375,7 @@ class Remediator:
 
     def fresh_thread(self, thread: int) -> JsonRow:
         rows = self.threads()
-        matches = [row for row in rows if row["id"] == thread]
+        matches = [row for row in rows if row.get("id") == thread]
         if len(matches) != 1:
             raise RemediationError("Discussion thread is unavailable or ambiguous")
         row = matches[0]
@@ -395,9 +410,12 @@ class Remediator:
             if prior and prior["request_hash"] != request_hash:
                 raise RemediationError("Idempotency key already binds a different reply")
             row = self.fresh_thread(thread)
-            marked = [(native["id"], comment) for native in self.threads()
-                      for comment in native.get("comments") or []
-                      if prefix in str(comment.get("content") or "")]
+            marked = [
+                (native.get("id"), comment)
+                for native in self.threads()
+                for comment in _row_comments(native)
+                if isinstance(comment, dict) and prefix in str(comment.get("content") or "")
+            ]
             if marked:
                 if (len(marked) != 1 or marked[0][0] != thread
                         or marked[0][1].get("content") != content

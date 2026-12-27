@@ -87,23 +87,32 @@ def discussions(reader: AdoReader, iteration_ids: set[int]) -> tuple[dict, ...]:
     return rows
 
 
+def _is_vote_update(row: dict[str, Any]) -> bool:
+    props = row.get("properties")
+    return isinstance(props, dict) and property_value(props, "CodeReviewThreadType") == "VoteUpdate"
+
+
 def validate_discussions(rows: tuple[dict, ...], iteration_ids: set[int]) -> None:
-    ids = [positive(row.get("id"), "Thread identity") for row in rows]
+    ids: list[int] = []
+    for row in rows:
+        if _is_vote_update(row) and row.get("id") is None:
+            continue
+        ids.append(positive(row.get("id"), "Thread identity"))
     if len(ids) != len(set(ids)):
         raise RemediationError("Native thread identities are ambiguous")
     for row in rows:
-        comments = row.get("comments")
-        if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
-            raise RemediationError("Native nested discussion evidence is unavailable")
-        if any(not isinstance(c.get("author"), dict) for c in comments):
-            raise RemediationError("Native discussion author evidence is unavailable")
         if (not isinstance(row.get("properties") or {}, dict)
                 or not isinstance(row.get("pullRequestThreadContext") or {}, dict)):
             raise RemediationError("Native discussion context is malformed")
-        if (row.get("isDeleted") is True
-                or property_value(row.get("properties") or {}, "CodeReviewThreadType") == "VoteUpdate"
-                or not any(c.get("commentType") in ("text", 1) and not c.get("isDeleted") for c in comments)):
+        if row.get("isDeleted") is True or _is_vote_update(row):
             continue
+        comments = row.get("comments")
+        if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
+            raise RemediationError("Native nested discussion evidence is unavailable")
+        if not any(c.get("commentType") in ("text", 1) and not c.get("isDeleted") for c in comments):
+            continue
+        if any(not isinstance(c.get("author"), dict) for c in comments):
+            raise RemediationError("Native discussion author evidence is unavailable")
         thread_fingerprint(row)
         comment_ids = {comment["id"] for comment in comments}
         if any(c["parentCommentId"] and c["parentCommentId"] not in comment_ids for c in comments):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from .azure_observation import identity, thread_evidence, validate_target
+from .azure_observation import discussion_rows, identity, validate_target
 from .azure_observation_reads import AdoReader
 from .azure_resolution_evidence import report_candidate, report_evidence
 
@@ -29,10 +29,9 @@ def get_report(provider, repo, number, *, api_base, token, reader_factory=AdoRea
     if error:
         return report
     try:
-        discussions, _ = thread_evidence(collection.records, (before.get("createdBy") or {}).get("id"))
-        by_id = {str(row["id"]): row for row in collection.records}
-        for discussion in discussions:
-            row = by_id[discussion.id]
+        for discussion, row in discussion_rows(
+            collection.records, (before.get("createdBy") or {}).get("id"),
+        ):
             comments = []
             for comment in row.get("comments") or []:
                 if comment.get("isDeleted") or comment.get("commentType") not in ("text", 1):

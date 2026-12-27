@@ -756,6 +756,92 @@ def test_discussion_read_retains_round_identity_when_source_moves() -> None:
     assert report["threads"][0]["iteration"] == 1
 
 
+@pytest.mark.parametrize("defect", [
+    "missing-actor",
+    "missing-timestamp",
+    "missing-identity-lookup",
+    "invalid-vote",
+    "missing-id",
+])
+def test_discussion_report_ignores_unrelated_incomplete_vote_updates_while_snapshot_stays_fail_closed(
+    defect: str,
+) -> None:
+    from agent_worktrees.providers.azure_discussions import get_report
+    from agent_worktrees.providers.azure_remediation import thread_fingerprint
+
+    reader = Reader()
+    discussion = thread(iteration=1)
+    discussion["isDeleted"] = False
+    discussion["comments"][0]["content"] = "Please guard the boundary."
+    discussion["comments"][0]["parentCommentId"] = 0
+    discussion["comments"][0]["isDeleted"] = False
+    discussion["pullRequestThreadContext"]["iterationContext"]["firstComparingIteration"] = 1
+
+    vote_row = event(number=50)
+    if defect == "missing-actor":
+        del vote_row["properties"]["CodeReviewVotedByTfId"]
+    elif defect == "missing-timestamp":
+        vote_row["publishedDate"] = ""
+    elif defect == "missing-identity-lookup":
+        vote_row["properties"]["CodeReviewVotedByIdentity"] = {"$value": "1"}
+        vote_row["identities"] = {}
+    elif defect == "invalid-vote":
+        vote_row["properties"]["CodeReviewVoteResult"] = {"$value": "not-a-vote"}
+    else:
+        del vote_row["id"]
+
+    reader.thread_rows = Collection((vote_row, discussion))
+    report = cast(Any, get_report)(
+        AzureDevOpsProvider(), "Project/repository", 7,
+        api_base="https://dev.azure.com/example", token=None,
+        reader_factory=lambda *args: reader,
+    )
+    assert report["complete"] is True
+    assert report["error"] == ""
+    assert len(report["threads"]) == 1
+    assert report["threads"][0]["id"] == str(discussion["id"])
+    assert report["threads"][0]["comments"][0]["text"] == "Please guard the boundary."
+    assert report["threads"][0]["fingerprint"] == thread_fingerprint(discussion)
+    assert report["threads"][0]["reply_error"] == ""
+
+    snapshot = read(reader)
+    assert not observed(snapshot).complete
+    assert "read_evidence" in observed(snapshot).to_dict()["unknown"]
+    assert gates(snapshot)["latest_push_approval"].state == "unknown"
+    assert snapshot.reviews_complete is False
+
+
+@pytest.mark.parametrize("defect", [
+    "missing-id",
+    "duplicate-id",
+    "invalid-comment-type",
+    "missing-content",
+])
+def test_discussion_report_rejects_malformed_discussion_records(defect: str) -> None:
+    from agent_worktrees.providers.azure_discussions import get_report
+
+    reader = Reader()
+    discussion = thread()
+    discussion["comments"][0]["content"] = "Valid text"
+    rows: list[dict[str, Any]] = [discussion]
+    if defect == "missing-id":
+        del discussion["id"]
+    elif defect == "duplicate-id":
+        rows.append(deepcopy(discussion))
+    elif defect == "invalid-comment-type":
+        discussion["comments"][0]["commentType"] = "bogus"
+    else:
+        discussion["comments"][0]["content"] = None
+    reader.thread_rows = Collection(tuple(rows))
+    report = cast(Any, get_report)(
+        AzureDevOpsProvider(), "Project/repository", 7,
+        api_base="https://dev.azure.com/example", token=None,
+        reader_factory=lambda *args: reader,
+    )
+    assert report["complete"] is False
+    assert report["error"]
+
+
 class Response(BytesIO):
     status = 200
 

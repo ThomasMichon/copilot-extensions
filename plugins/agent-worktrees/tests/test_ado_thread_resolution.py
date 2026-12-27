@@ -537,3 +537,40 @@ def test_actual_frontend_to_owner_to_native_transport_across_real_process(
     result = json.loads(capsys.readouterr().out)
     assert result["ok"] and result["thread"] == 9 and result["actor"] == ACTOR
     assert (tmp_path / "writes").read_text().splitlines() == ["PATCH"]
+
+
+def test_resolution_succeeds_with_unrelated_incomplete_vote_updates(backend: Backend) -> None:
+    backend.rows.extend([
+        {
+            "id": 50,
+            "comments": [{"commentType": "system"}],
+            "properties": {
+                "CodeReviewThreadType": {"$value": "VoteUpdate"},
+                "CodeReviewVoteResult": {"$value": "10"},
+            },
+        },
+        {
+            "comments": [{"commentType": "system"}],
+            "properties": {"CodeReviewThreadType": {"$value": "VoteUpdate"}},
+        },
+    ])
+    report = get_report(azure.AzureDevOpsProvider(), REPO, 7, api_base=ORG, token="fixture")
+    assert report["complete"] is True
+    assert report["resolution_candidate"]["available"] is True
+    expected = {
+        "expected_candidate": report["resolution_candidate"]["candidate"]["fingerprint"],
+        "expected_thread": report["threads"][0]["fingerprint"],
+        "operation_id": "fix:thread-9-with-vote",
+    }
+    result = execute(backend, **expected)
+    assert result["ok"] and status(result) == "confirmed"
+    assert len(backend.writes) == 1
+
+    vote_result = resolve(
+        azure.AzureDevOpsProvider(), REPO, 7, 50, api_base=ORG, token="fixture",
+        operation_id="fix:vote-50",
+        expected_candidate=expected["expected_candidate"],
+        expected_thread=expected["expected_thread"],
+    )
+    assert status(vote_result) == "not-attempted" and vote_result["error"]
+    assert len(backend.writes) == 1

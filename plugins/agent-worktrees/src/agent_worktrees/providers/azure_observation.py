@@ -95,72 +95,128 @@ def votes_from_pr(pr: Row) -> tuple[Vote, ...]:
     return tuple(sorted(votes, key=lambda vote: vote.actor_id))
 
 
+def _is_vote_update(row: Row) -> bool:
+    props = row.get("properties")
+    return isinstance(props, dict) and property_value(props, "CodeReviewThreadType") == "VoteUpdate"
+
+
+def _parse_vote_event(row: Row) -> ApprovalEvent:
+    props = row.get("properties") or {}
+    value = property_value(props, "CodeReviewVoteResult")
+    actor = property_value(props, "CodeReviewVotedByTfId")
+    reference = property_value(props, "CodeReviewVotedByIdentity")
+    if "CodeReviewVotedByIdentity" in props:
+        identities = row.get("identities")
+        native = (identities.get(reference) if isinstance(reference, str)
+                  and reference and reference == reference.strip()
+                  and isinstance(identities, dict) else None)
+        resolved = native.get("id") if isinstance(native, dict) else None
+        if (not isinstance(resolved, str) or not resolved.strip()
+                or resolved != resolved.strip()
+                or (actor is not None and identity(actor) != identity(resolved))):
+            raise ValueError("vote event identity reference is unavailable or conflicting")
+        actor = resolved
+    try:
+        if type(value) is not int and not (
+            isinstance(value, str) and value in ("-10", "-5", "0", "5", "10")
+        ):
+            raise ValueError("unsupported native vote value")
+        vote = int(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("vote event is invalid") from exc
+    if (vote not in (-10, -5, 0, 5, 10) or not isinstance(actor, str)
+            or not actor.strip() or actor != actor.strip()
+            or type(row.get("id")) is not int or not instant(row.get("publishedDate"))):
+        raise ValueError("vote event identity or timestamp is unavailable")
+    return ApprovalEvent(str(row["id"]), identity(actor), vote, row["publishedDate"])
+
+
+def _parse_discussion_comments(row: Row) -> list[Row]:
+    comments = row.get("comments") or []
+    if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
+        raise ValueError("discussion comment evidence is invalid")
+    if any(not comment_type_valid(comment)
+           or ("isDeleted" in comment and type(comment["isDeleted"]) is not bool)
+           for comment in comments):
+        raise ValueError("discussion comment type or deletion evidence is unavailable")
+    return comments
+
+
+def _parse_discussion_body(row: Row, comments: Sequence[Row], author_id: object) -> Discussion | None:
+    text = [comment for comment in comments if not comment.get("isDeleted")
+            and comment.get("commentType") in ("text", 1)]
+    if not text:
+        return None
+    if type(row.get("id")) is not int:
+        raise ValueError("discussion identity is unavailable")
+    last = text[-1]
+    context = row.get("threadContext") or {}
+    iteration = (row.get("pullRequestThreadContext") or {}).get("iterationContext") or {}
+    author = identity((last.get("author") or {}).get("id"))
+    return Discussion(
+        str(row["id"]), str(row.get("status", "")).casefold(),
+        iteration.get("secondComparingIteration"),
+        str(last.get("id") or ""), str(last.get("lastUpdatedDate") or row.get("lastUpdatedDate") or ""),
+        author, str(context.get("filePath") or ""),
+        (context.get("rightFileStart") or {}).get("line"),
+        str(row.get("status", "")).casefold() in ("active", "pending") and author != identity(author_id),
+        revision_fingerprint=fingerprint(row),
+    )
+
+
+def discussion_rows(
+    rows: Iterable[Row], author_id: object,
+) -> tuple[tuple[Discussion, Row], ...]:
+    """Extract discussion threads independently of unrelated VoteUpdate event parsing."""
+    pairs: list[tuple[Discussion, Row]] = []
+    seen_ids: set[int] = set()
+    for row in rows:
+        if "isDeleted" in row and type(row["isDeleted"]) is not bool:
+            raise ValueError("discussion deletion evidence is invalid")
+        if row.get("isDeleted") or _is_vote_update(row):
+            continue
+        comments = _parse_discussion_comments(row)
+        discussion = _parse_discussion_body(row, comments, author_id)
+        if discussion is None:
+            continue
+        tid = int(discussion.id)
+        if tid in seen_ids:
+            raise ValueError("discussion identity is ambiguous")
+        seen_ids.add(tid)
+        pairs.append((discussion, row))
+    pairs.sort(key=lambda item: int(item[0].id))
+    return tuple(pairs)
+
+
+def discussion_evidence(
+    rows: Iterable[Row], author_id: object,
+) -> tuple[Discussion, ...]:
+    return tuple(discussion for discussion, _ in discussion_rows(rows, author_id))
+
+
 def thread_evidence(
     rows: Iterable[Row], author_id: object,
 ) -> tuple[tuple[Discussion, ...], tuple[ApprovalEvent, ...]]:
     discussions: list[Discussion] = []
     events: list[ApprovalEvent] = []
+    seen_discussion_ids: set[int] = set()
     for row in rows:
         if "isDeleted" in row and type(row["isDeleted"]) is not bool:
             raise ValueError("discussion deletion evidence is invalid")
         if row.get("isDeleted"):
             continue
-        props = row.get("properties") or {}
-        comments = row.get("comments") or []
-        if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
-            raise ValueError("discussion comment evidence is invalid")
-        if any(not comment_type_valid(comment)
-               or ("isDeleted" in comment and type(comment["isDeleted"]) is not bool)
-               for comment in comments):
-            raise ValueError("discussion comment type or deletion evidence is unavailable")
-        if property_value(props, "CodeReviewThreadType") == "VoteUpdate":
-            value = property_value(props, "CodeReviewVoteResult")
-            actor = property_value(props, "CodeReviewVotedByTfId")
-            reference = property_value(props, "CodeReviewVotedByIdentity")
-            if "CodeReviewVotedByIdentity" in props:
-                identities = row.get("identities")
-                native = (identities.get(reference) if isinstance(reference, str)
-                          and reference and reference == reference.strip()
-                          and isinstance(identities, dict) else None)
-                resolved = native.get("id") if isinstance(native, dict) else None
-                if (not isinstance(resolved, str) or not resolved.strip()
-                        or resolved != resolved.strip()
-                        or (actor is not None and identity(actor) != identity(resolved))):
-                    raise ValueError("vote event identity reference is unavailable or conflicting")
-                actor = resolved
-            try:
-                if type(value) is not int and not (
-                    isinstance(value, str) and value in ("-10", "-5", "0", "5", "10")
-                ):
-                    raise ValueError("unsupported native vote value")
-                vote = int(value)
-            except (ValueError, TypeError) as exc:
-                raise ValueError("vote event is invalid") from exc
-            if (vote not in (-10, -5, 0, 5, 10) or not isinstance(actor, str)
-                    or not actor.strip() or actor != actor.strip()
-                    or type(row.get("id")) is not int or not instant(row.get("publishedDate"))):
-                raise ValueError("vote event identity or timestamp is unavailable")
-            events.append(ApprovalEvent(str(row["id"]), identity(actor), vote, row["publishedDate"]))
+        comments = _parse_discussion_comments(row)
+        if _is_vote_update(row):
+            events.append(_parse_vote_event(row))
             continue
-        text = [comment for comment in comments if not comment.get("isDeleted")
-                and comment.get("commentType") in ("text", 1)]
-        if not text:
+        discussion = _parse_discussion_body(row, comments, author_id)
+        if discussion is None:
             continue
-        if type(row.get("id")) is not int:
-            raise ValueError("discussion identity is unavailable")
-        last = text[-1]
-        context = row.get("threadContext") or {}
-        iteration = (row.get("pullRequestThreadContext") or {}).get("iterationContext") or {}
-        author = identity((last.get("author") or {}).get("id"))
-        discussions.append(Discussion(
-            str(row["id"]), str(row.get("status", "")).casefold(),
-            iteration.get("secondComparingIteration"),
-            str(last.get("id") or ""), str(last.get("lastUpdatedDate") or row.get("lastUpdatedDate") or ""),
-            author, str(context.get("filePath") or ""),
-            (context.get("rightFileStart") or {}).get("line"),
-            str(row.get("status", "")).casefold() in ("active", "pending") and author != identity(author_id),
-            revision_fingerprint=fingerprint(row),
-        ))
+        tid = int(discussion.id)
+        if tid in seen_discussion_ids:
+            raise ValueError("discussion identity is ambiguous")
+        seen_discussion_ids.add(tid)
+        discussions.append(discussion)
     return (tuple(sorted(discussions, key=lambda thread: int(thread.id))),
             tuple(sorted(events, key=lambda event: (instant(event.at), int(event.id)))))
 
