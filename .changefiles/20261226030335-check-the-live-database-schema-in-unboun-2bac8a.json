@@ -1,0 +1,9 @@
+{
+  "comment": "Check the live database schema in unbound HTTP-50 recovery probes while preserving exact captured evidence.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
