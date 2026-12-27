@@ -138,7 +138,9 @@ def _read_record(path: Path) -> dict[str, Any]:
     return value
 
 
-def context(environment: Mapping[str, str] | None = None) -> Path:
+def context(
+    environment: Mapping[str, str] | None = None, *, plugin: str = "agent-worktrees",
+) -> Path:
     environment = os.environ if environment is None else environment
     root = diagnostic_root(environment)
     attempt = environment.get("COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT", "")
@@ -150,7 +152,7 @@ def context(environment: Mapping[str, str] | None = None) -> Path:
     receipt = _read_record(directory / "attempt.json")
     if (receipt.get("schema") != "copilot-extensions.installer-diagnostics"
             or receipt.get("attempt") != attempt
-            or receipt.get("plugin") != "agent-worktrees"):
+            or receipt.get("plugin") != plugin):
         raise ValueError("installer diagnostics correlation mismatch")
     return directory
 
@@ -184,8 +186,12 @@ def _record(path: Path, document: Mapping[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
-def reserve_launch(environment: Mapping[str, str]) -> dict[str, str]:
+def reserve_launch(
+    environment: Mapping[str, str], *, plugin: str = "agent-worktrees",
+) -> dict[str, str]:
     """Reserve correlation, not evidence that an installer executed."""
+    if re.fullmatch("[a-z][a-z0-9-]{0,63}", plugin) is None:
+        raise ValueError("invalid installer diagnostic plugin name")
     environment = dict(environment)
     root = diagnostic_root(environment)
     ordinary(root.parent)
@@ -195,7 +201,7 @@ def reserve_launch(environment: Mapping[str, str]) -> dict[str, str]:
     directory = files().private_directory(root / attempt, create=True)
     _record(directory / "attempt.json", {
         "schema": "copilot-extensions.installer-diagnostics", "attempt": attempt,
-        "plugin": "agent-worktrees", "attribution": "UNATTRIBUTED",
+        "plugin": plugin, "attribution": "UNATTRIBUTED",
         "producer": "launch-request", "started": datetime.now(timezone.utc).isoformat(),
     })
     _record(directory / "launch-request.json", {"attempt": attempt, "kind": "launch-request"})
@@ -208,9 +214,11 @@ def reserve_launch(environment: Mapping[str, str]) -> dict[str, str]:
     return environment
 
 
-def launch_reference(environment: Mapping[str, str]) -> dict[str, Any]:
+def launch_reference(
+    environment: Mapping[str, str], *, plugin: str = "agent-worktrees",
+) -> dict[str, Any]:
     """Read only bounded producer evidence; launch metadata is not entry proof."""
-    directory = context(environment)
+    directory = context(environment, plugin=plugin)
     result: dict[str, Any] = {
         "attempt": directory.name, "directory": str(directory),
         "attribution": "UNATTRIBUTED", "installer_entry": "missing",
@@ -305,19 +313,64 @@ def phase(name: str) -> None:
     notice(text)
 
 
+_CALLER_PHASE = re.compile(
+    rb"(?m)^Source wheel phase: phase="
+    rb"(source-selection|retention|payload-snapshot|preparation|acquisition|offline)"
+    rb" state=(starting|completed|failed)\b"
+)
+
+
+def _caller_output(directory: Path, prefix: Mapping[str, bytes]) -> dict[str, Any]:
+    result: dict[str, Any] = {"status": "available" if any(prefix.values()) else "empty", "phases": {}}
+    for channel in ("stdout", "stderr"):
+        data = prefix.get(channel, b"")
+        if len(data) > 4096 or (data and not data.endswith(b"\n")):
+            raise ValueError("caller output is not a bounded complete-line prefix")
+        matches = list(_CALLER_PHASE.finditer(data))
+        if matches:
+            phase, state = matches[-1].groups()
+            result["phases"][channel] = {
+                "phase": phase.decode("ascii"), "state": state.decode("ascii"),
+            }
+    stderr = prefix.get("stderr", b"")
+    if stderr:
+        redact = _redactor()
+        lines: list[str] = []
+        records = Lines(lambda text: lines.append(_safe(redact, text)))
+        records.feed(stderr.decode("utf-8", errors="replace"))
+        records.finish()
+        path = directory / "caller-stderr.log"
+        with os.fdopen(files().open_file(path, create=True), "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines)[:4096] + "\n")
+        result["stderr_log"] = path.name
+    return result
+
+
 def complete_launch(
-    environment: Mapping[str, str], outcome: str, native_exit: int | None = None,
+    environment: Mapping[str, str], outcome: str, native_exit: int | None = None, *,
+    plugin: str = "agent-worktrees", relay_exit: int | None = None,
+    receipt_matched: bool = False, output_prefix: Mapping[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Persist the caller's outcome without completing any inherited writer."""
-    directory = context(environment)
+    directory = context(environment, plugin=plugin)
     if outcome not in {"returned", "interrupted", "timeout", "spawn-failed"}:
         raise ValueError("invalid diagnostic launch outcome")
     if native_exit is not None and type(native_exit) is not int:
         raise ValueError("invalid diagnostic native exit")
-    result = launch_reference(environment)
+    if relay_exit is not None and type(relay_exit) is not int:
+        raise ValueError("invalid diagnostic relay exit")
+    result = launch_reference(environment, plugin=plugin)
+    result.update(
+        plugin=plugin, outcome=outcome, native_exit=native_exit, relay_exit=relay_exit,
+        publication="receipt-matched" if receipt_matched else "unverified",
+    )
+    if output_prefix is not None:
+        try:
+            result["caller_output"] = _caller_output(directory, output_prefix)
+        except Exception:
+            result["caller_output"] = {"status": "missing"}
     _record(directory / "launch-result.json", {
-        **result, "outcome": outcome, "native_exit": native_exit,
-        "finished": datetime.now(timezone.utc).isoformat(),
+        **result, "finished": datetime.now(timezone.utc).isoformat(),
     })
     return result
 

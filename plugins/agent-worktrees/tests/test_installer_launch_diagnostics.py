@@ -134,24 +134,25 @@ def test_publication_handoff_bounds_presentation_without_losing_native_capture(
         os.close(reader)
 
 
-def test_other_runtime_steps_do_not_enable_representative_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    captured = []
+def test_module_update_emits_its_caller_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reference = {"attempt": "c" * 32, "installer_entry": "missing"}
+    events: list[tuple[str, str, dict[str, str]]] = []
 
     def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
-        captured.append(kwargs)
-        return SimpleNamespace(status="OK")
+        assert kwargs["diagnostics"] is True and kwargs["diagnostic_plugin"] == "agent-example"
+        return SimpleNamespace(status="installer exited 7", diagnostics=reference)
 
     monkeypatch.setattr(runtime, "_run_human_installer", run)
     monkeypatch.setattr(
         update_events, "installer_diagnostics",
-        lambda *args: pytest.fail("other consumers have not opted into capture"),
+        lambda component, diagnostics, *, phase: events.append((phase, component, diagnostics)),
     )
     step = update_runtime_plan.RuntimeUpdateStep(
-        name="agent-example", phase="registered", payload=tmp_path,
+        name="agent-example", phase="module_update", payload=tmp_path,
         argv=("owned-installer",), deadline_s=30,
     )
-    assert runtime._execute_runtime_step(step) == "OK"
-    assert len(captured) == 1 and "diagnostics" not in captured[0]
+    assert runtime._execute_runtime_step(step) == "installer exited 7"
+    assert events == [("module_update", "agent-example@copilot-extensions", reference)]
 
 
 @pytest.fixture

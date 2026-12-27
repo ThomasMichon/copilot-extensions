@@ -4697,6 +4697,18 @@ timeout or interrupted outcome without completing inherited writers. Parser,
 signature or policy refusal before native entry therefore never masquerades as
 successful installer logging. Diagnostic presentation uses stderr and does not
 replace protocol stdout or native process ownership.
+
+Module and runtime reconciliation also reserve private, per-app caller
+attempts. Non-Worktrees installers are not given a producer identity by this
+reservation. On the Windows runtime path, the caller collects at most 4 KiB
+per stream before presentation. It retains recognized phase labels and a
+redacted stderr log from complete lines; it does not archive opaque stdout.
+This evidence is not an
+installer-owned log or proof that the installer entered. The terminal record
+keeps relay exit, native installer exit observed before cleanup, and a matched
+deployment receipt separate. If the relay exits without a receipt and the
+installer has not exited, the native installer result and publication remain
+unverified. A relay failure never authorizes a fallback install.
 Caller announcements and missing-diagnostics warnings are bounded best-effort
 notifications, not synchronous writes on the installer path. At most one raw
 descriptor writer is outstanding per caller module, with a 50 ms presentation

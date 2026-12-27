@@ -1,0 +1,108 @@
+"""Fixture-owned installers exercise private caller evidence and relay outcomes."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+import agent_procutil as procutil
+from agent_worktrees import installer_diagnostics, installer_run
+
+
+pytestmark = pytest.mark.real_installer_processes
+
+
+@pytest.fixture
+def private_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    path = Path(__file__).resolve().parents[1] / "scripts" / "installer_diagnostics.py"
+    spec = importlib.util.spec_from_file_location("fixture_installer_diagnostics", path)
+    assert spec is not None and spec.loader is not None
+    helper: ModuleType = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    monkeypatch.setattr(installer_diagnostics, "_helper", lambda: helper)
+    environment = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    for key in ("ATTEMPT", "DIRECTORY", "WRITER"):
+        environment.pop(f"COPILOT_EXTENSIONS_DIAGNOSTICS_{key}", None)
+    return environment
+
+
+def test_module_failure_records_redacted_caller_evidence(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notices: list[str] = []
+    monkeypatch.setattr(installer_diagnostics, "_notify", notices.append)
+    program = (
+        "import os, sys\n"
+        "assert 'COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT' not in os.environ\n"
+        "print('Source wheel phase: phase=retention state=starting', flush=True)\n"
+        "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-credential\\n')\n"
+        "sys.stderr.write('retention fixture failed\\n' + 'x'*5000 + '\\n')\n"
+        "sys.exit(7)\n"
+    )
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c", program],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-bridge", output_fd=stream.fileno(),
+        )
+    assert result.status == "installer exited 7"
+    assert result.diagnostics is not None
+    directory = Path(result.diagnostics["directory"])
+    record = json.loads((directory / "launch-result.json").read_text(encoding="utf-8"))
+    assert record["plugin"] == "agent-bridge"
+    assert record["native_exit"] == 7
+    assert record["relay_exit"] is None
+    assert record["publication"] == "unverified"
+    assert record["installer_entry"] == "missing"
+    assert not any("unavailable" in notice for notice in notices)
+    assert record["caller_output"]["phases"]["stdout"] == {
+        "phase": "retention", "state": "starting",
+    }
+    stderr = (directory / "caller-stderr.log").read_text(encoding="utf-8")
+    assert "retention fixture failed" in stderr
+    assert "synthetic-credential" not in stderr
+    assert "xxxx" not in stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
+def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn = procutil.spawn_sync_in_kill_on_close_job
+
+    def spawn_failing_relay(
+        _argv: list[str], **kwargs: Any,
+    ) -> tuple[subprocess.Popen[bytes], Any]:
+        return spawn(
+            [sys.executable, "-I", "-B", "-c",
+             "import sys; sys.stdin.buffer.read(1); sys.exit(1)"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(procutil, "spawn_sync_in_kill_on_close_job", spawn_failing_relay)
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             "import time; print('staged', flush=True); time.sleep(20)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-index", output_fd=stream.fileno(),
+            receipt=lambda: pytest.fail("relay failure must not judge publication"),
+        )
+    assert "installer exit unknown" in result.status
+    assert result.rc is None and not result.receipt_complete
+    assert result.diagnostics is not None
+    directory = Path(result.diagnostics["directory"])
+    record = json.loads((directory / "launch-result.json").read_text(encoding="utf-8"))
+    assert record["plugin"] == "agent-index"
+    assert record["outcome"] == "interrupted"
+    assert record["native_exit"] is None
+    assert record["relay_exit"] == 1
+    assert record["publication"] == "unverified"

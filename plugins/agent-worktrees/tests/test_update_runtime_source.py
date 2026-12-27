@@ -322,7 +322,7 @@ def test_source_execution_revalidates_without_legacy_install_retry(selected: Sel
     monkeypatch.setattr(update_runtime, "_run_human_installer", run)
     monkeypatch.setattr(
         update_events, "installer_diagnostics",
-        lambda component, reference: references.append((component, reference)),
+        lambda component, reference, *, phase: references.append((component, reference)),
     )
     assert update_runtime._execute_runtime_step(step) == "installer exited 1"
     assert len(captured) == 1
@@ -378,7 +378,7 @@ def test_source_footprint_refusal_retains_installer_diagnostic_event(
     monkeypatch.setattr(update_runtime, "_run_human_installer", run)
     monkeypatch.setattr(
         update_events, "installer_diagnostics",
-        lambda component, diagnostics: references.append((component, diagnostics)),
+        lambda component, diagnostics, *, phase: references.append((component, diagnostics)),
     )
     monkeypatch.setattr(update_runtime_plan, "_runtime_footprint_current", footprint)
     assert update_runtime._execute_runtime_step(step).startswith("source deployment receipt invalid:")
