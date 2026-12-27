@@ -7,6 +7,7 @@ import hashlib
 from collections.abc import Callable
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib.request import ProxyHandler, build_opener
 import zipfile
 
 import pytest
@@ -527,6 +529,58 @@ def emitted_index(candidate: Path) -> Path:
     return candidate / "apps/agent-index"
 
 
+@pytest.fixture
+def emitted_bridge(candidate: Path) -> Path:
+    from materialize_launch_wrapper_assets import materialize_into
+    from materialize_main import materialize_uv_editable_ref_into
+
+    source = ROOT / "plugins/agent-bridge"
+    app = candidate / "plugins/agent-bridge"
+    shutil.copytree(source, app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    for materializer in (materialize_uv_editable_ref_into, materialize_into):
+        report = materializer(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
+        assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for entry in (app / "libs").iterdir():
+        target = candidate / "libs" / entry.name / "pyproject.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry / "pyproject.toml", target)
+    legacy = _seal(app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _seal(app) == legacy
+    return candidate / "apps/agent-bridge"
+
+
+def test_bridge_source_app_builds_with_transport_and_receiving_assets(
+    candidate: Path, emitted_bridge: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-bridge"
+    emitted_bridge.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_bridge/ui_static/index.html",
+            "agent_bridge/receiving_assets/plugins/agent-remote-driver/bin/control-session.mjs",
+            "machine_transport/__init__.py",
+            "agent_remote_driver/bridge_extension/native-connector.mjs",
+            "ssh_manager/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
+        assert any(name.endswith("/share/copilot-extensions/agent_bridge/readiness-isolation.json") for name in names)
+        metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = archive.read(metadata).decode().splitlines()
+        assert "Requires-Dist: agent-procutil[metrics]" in requirements
+        assert not any(row.startswith("Requires-Dist: agent-machine-transport") for row in requirements)
+
+
 def test_index_source_app_embeds_libraries_without_promoting_host_dependencies(
     candidate: Path, emitted_index: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -575,7 +629,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
         }
 
 
-@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index"])
+@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index", "emitted_bridge"])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
     candidate: Path, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
@@ -612,11 +666,50 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
         assert "Runtime inputs do not declare the canonical agent-procutil dependency" in result.stderr
 
 
+def _assert_staged_bridge_lifecycle(
+    slot: Path, home: Path, environment: dict[str, str], tmp_path: Path,
+) -> None:
+    log = tmp_path / "bridge.log"
+    env = {
+        **environment,
+        "AGENT_BRIDGE_CONFIG_DIR": str(home / "bridge-config"),
+        "AGENT_BRIDGE_INSTALL_DIR": str(slot.parent.parent),
+        "AGENT_BRIDGE_DYNAMIC_PORT": "1",
+    }
+    opener = build_opener(ProxyHandler({}))
+    with log.open("wb") as output, subprocess.Popen(
+        [str(slot / ".venv/bin/python"), "-I", "-u", "-m", "agent_bridge",
+         "start", "--bind", "127.0.0.1", "--passive", "--idle-shutdown", "10"],
+        cwd=home, env=env, stdout=output, stderr=subprocess.STDOUT,
+    ) as child:
+        try:
+            deadline = time.monotonic() + 30
+            while child.poll() is None and time.monotonic() < deadline:
+                match = re.search(r"Starting on 127\.0\.0\.1:(\d+)", log.read_text(errors="replace"))
+                if match:
+                    try:
+                        with opener.open(f"http://127.0.0.1:{match[1]}/health?probe=liveness", timeout=1) as response:
+                            health = json.load(response)
+                    except OSError:
+                        pass
+                    else:
+                        assert health["status"] == "ok" and health["service"] == "agent-bridge"
+                        break
+                time.sleep(0.1)
+            else:
+                pytest.fail(log.read_text(errors="replace"))
+            assert child.wait(timeout=25) == 0, log.read_text(errors="replace")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 @pytest.mark.parametrize(("name", "emitter", "selector_var"), [
     ("agent-logger", "emitted_logger", "QUALIFY_LOGGER_SOURCE_STAGE"),
     ("agent-index", "emitted_index", "QUALIFY_INDEX_SOURCE_STAGE"),
+    ("agent-bridge", "emitted_bridge", "QUALIFY_BRIDGE_SOURCE_STAGE"),
 ])
-def test_emitted_client_stages_and_runs_without_changing_selection(
+def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest, name: str, emitter: str, selector_var: str,
 ) -> None:
@@ -673,6 +766,8 @@ def test_emitted_client_stages_and_runs_without_changing_selection(
         assert client_only.returncode == 0, client_only.stderr
     else:
         assert name in launched.stdout
+    if name == "agent-bridge":
+        _assert_staged_bridge_lifecycle(slot, home, environment, tmp_path)
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

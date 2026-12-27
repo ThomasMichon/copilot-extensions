@@ -763,7 +763,8 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
-The source emitter also embeds ordinary local libraries for `agent-index` and `agent-logger`:
+The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-index`,
+and `agent-logger`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
