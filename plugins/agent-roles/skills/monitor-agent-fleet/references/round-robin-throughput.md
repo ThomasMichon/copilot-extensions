@@ -32,17 +32,22 @@ intervention:
    Windows RAM reserve dip) pauses new launches on **that host only** — never
    halt rotations on another host (such as WSL or Linux) that still has free
    slots and headroom.
-2. **Process verified-clean `parked-closeout` candidates.** Under a recorded
-   closeout grant, batch-finalize candidates only after confirming each
-   candidate is a **verified, non-finalized standalone harness target** (never
-   a child-repository, `expose_agent: false`, or other-harness row), verifying
-   current intent (no remaining acceptance work), confirming the candidate
-   host's native maintenance status and active holds allow closeout (treating
-   an unavailable read as unknown, never clearance), and verifying `ahead == 0`,
-   `dirty == 0`, zero open PRs, no attributable or uncertain stash WIP in
-   `git stash list` (which is clone-wide; leave unrelated owners' entries
-   untouched), and clean claimed child worktrees with no hidden attributable
-   stash or unmerged WIP.
+2. **Process verified-clean `parked-closeout` candidates.** Verified merged
+   worktrees with zero open follow-ups may be finalized and removed through the
+   native, non-forced operation without a separate operator approval once every
+   safety check passes: confirm each candidate is a **verified, non-finalized
+   standalone harness target** (never a child-repository, `expose_agent: false`,
+   or other-harness row), verify PR/effort disposition and current intent (no
+   remaining acceptance work or open follow-ups), verify settled claims, paired
+   worktree joint-cleanup rules, history/artifact preservation, inactive
+   liveness, retention gates, exact cleanup scope, and the candidate host's
+   native maintenance status and active holds (treating an unavailable read as
+   unknown, never clearance), and verify `ahead == 0`, `dirty == 0`, zero open
+   PRs, no attributable or uncertain stash WIP in `git stash list` (which is
+   clone-wide; leave unrelated owners' entries untouched), and clean claimed
+   child worktrees with no hidden attributable stash or unmerged WIP. Unmerged,
+   uncertain, unused, conversation-only, or forced removals still require
+   explicit operator authorization.
 3. **Cycle out idle merged/waiting sessions and retire finished burst ACP
    sessions.** Reclaim slots and RAM from clean milestone-complete or
    externally-waiting headed sessions and finished headless burst/triage ACP
@@ -137,9 +142,12 @@ changes or their next check is due:
    (without a matching steering grant, such as in a read-only sweep, report the
    verified next action instead of messaging the owner).
 4. **Act on verified disposition in shared priority order:**
-   - *Verified-clean closeout candidates* -> after target-set, current-intent,
-     and native hold checks pass, use authorized batch closeout (step 2 above)
-     without spending a rotation slot.
+   - *Verified-clean closeout candidates* -> once target-set, PR/effort
+     disposition, zero open follow-ups, claims, pairs, history/artifacts,
+     liveness, retention, exact cleanup scope, and native hold checks pass,
+     finalize and remove through the native, non-forced operation (step 2
+     above) without a separate operator approval and without spending a
+     rotation slot.
    - *Owners that still need reconciliation or settlement* (merged tracked PR
      still needing local reconciliation, unsettled owned claims, or remaining
      effort closeout) -> once current-intent triage and hold checks clear the
@@ -234,10 +242,12 @@ worktrees are never auto-reactivated:
 ### Five-step closeout for counter-course worktrees
 
 Discarding superseded WIP, resetting branches, abandoning efforts, closing
-tracking issues, or finalizing another owner's worktree always requires
-explicit operator authorization. Once the operator authorizes salvage-and-abandon
-closeout for confirmed counter-course or superseded worktrees, execute or drive
-five ordered steps per worktree:
+tracking issues, forcing cleanup, or disposing of unmerged, uncertain, unused,
+or conversation-only worktrees always requires explicit operator authorization
+(distinct from native, non-forced finalization and removal of a verified merged
+worktree with zero open follow-ups). Once the operator authorizes
+salvage-and-abandon closeout for confirmed counter-course or superseded
+worktrees, execute or drive five ordered steps per worktree:
 
 1. **Salvage.** Inspect all unmerged commits, dirty/untracked files,
    `git stash list` (clone-wide: scope to entries attributable to this
@@ -297,6 +307,11 @@ defaults advance. When [the charter](../assets/CHARTER.md) specifies a
 Codifying round-robin rotation, legacy triage, and model enforcement grants no
 automatic effect authority. Round-robin cycle-out and reactivation require
 recorded reactivation and planned-lifecycle grants; model override requires a
-recorded `Model requirement`; and any branch reset, WIP discard, effort
-abandonment, issue closure, or worktree finalization requires explicit operator
-authorization and preserves existing review, safety, and ownership gates.
+recorded `Model requirement`; verified merged worktrees with zero open
+follow-ups may be finalized and removed through the native, non-forced
+operation without a separate operator approval once all PR/effort disposition,
+claims, pairs, history/artifacts, liveness, retention, exact cleanup scope, and
+explicit-hold checks pass; and any branch reset, WIP discard, effort
+abandonment, issue closure, forced cleanup, or disposal of unmerged, uncertain,
+unused, or conversation-only worktrees requires explicit operator authorization
+and preserves existing review, safety, and ownership gates.
