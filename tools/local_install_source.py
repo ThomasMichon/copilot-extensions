@@ -501,14 +501,15 @@ def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, 
 @contextmanager
 def _built_projects(
     output: Path, record: dict[str, Any], *, projects: tuple[str, ...] | None = None,
-    source_policy: str = "governed", min_age_days: int | None = None,
-    reuse_source: Path | None = None,
-    uv: str | Path | None = None, deadline: float | None = None,
-    retain_toolchain: bool = False,
+    source_policy: str = "governed", min_age_days: int | None = None, reuse_source: Path | None = None,
+    uv: str | Path | None = None, deadline: float | None = None, retain_toolchain: bool = False,
 ) -> Iterator[tuple[dict[str, Any], ToolchainLock | None]]:
     """Keep one existing builder/toolchain alive through complete profile readback."""
     import build_python_artifacts as builder_module
     from build_toolchain_lock import resolve_toolchain_lock
+    from local_install_wheel_cache import (
+        active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, verify_existing_toolchain_dir,
+    )
     from promotion_python_artifacts import project_key
     from standalone_python_artifacts import build_standalone_artifacts
     from versioned_runtime_source import assembly_hash
@@ -545,15 +546,25 @@ def _built_projects(
         workspace = _build_workspace(
             source, output, selected, builder, retain_toolchain=retain_toolchain,
         )
-    with declared_sources(record), workspace as (build_source, toolchain_dir, verify_workspace):
+    with declared_sources(record), workspace as (build_source, default_toolchain_dir, verify_workspace):
         toolchain = None
         if reused is None:
             cast("_Builder", builder).REPO = build_source
             cast("_Builder", builder).PLUGINS_DIR, cast("_Builder", builder).LIBS_DIR = build_source / "plugins", build_source / "libs"
+            wheel_cache_roots = active_reuse_roots()
+            shared_toolchain_dir = next((d for r in wheel_cache_roots if (d := resolve_shared_toolchain_dir(r)) is not None), None)
+            selected_toolchain_dir = (
+                shared_toolchain_dir
+                if shared_toolchain_dir is not None and verify_existing_toolchain_dir(shared_toolchain_dir, deadline=deadline)
+                else default_toolchain_dir
+            )
             toolchain = resolve_toolchain_lock(
-                toolchain_dir, python=getattr(sys, "_base_executable", sys.executable),
-                source_policy=source_policy, min_age_days=min_age_days,
-                **execution,
+                selected_toolchain_dir, python=getattr(sys, "_base_executable", sys.executable),
+                source_policy=source_policy, min_age_days=min_age_days, **execution,
+            )
+            install_builder_wheel_cache(
+                builder, toolchain=toolchain, candidate_root=build_source,
+                adopter=record.get("project_inventory") == DECLARED_INVENTORY, search_roots=wheel_cache_roots, deadline=deadline,
             )
         prepared = {}
         for key in selected:
@@ -593,8 +604,10 @@ def _built_projects(
             prepared["worktree-manager" if key == "standalone:worktree-manager" else key] = project
         if deadline is not None:
             preparation._remaining(deadline)
-        if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
-            raise ValueError("local artifact construction changed its associated source payload")
+        # On Windows, verify_workspace() already re-hashes every retained root (including all payloads).
+        if os.name != "nt" or builder is None:
+            if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
+                raise ValueError("local artifact construction changed its associated source payload")
         verify_workspace()
         preparation._remaining(deadline)
         record["projects"].update(prepared)
@@ -721,14 +734,15 @@ def _reused_applications(
     for _modified, previous, old in sorted(candidates, reverse=True)[:32]:
         preparation._remaining(deadline)
         try:
+            from local_install_wheel_cache import find_reusable_toolchain_dir
+
             permissions.check(previous, private=True)
-            permissions.check_bytecode(
-                previous, max_entries=100_000,
-                seconds=preparation._remaining(deadline),
-            )
+            permissions.check_bytecode(previous, max_entries=100_000, seconds=preparation._remaining(deadline))
+            reusable_toolchain = find_reusable_toolchain_dir(previous, search_root=output.parent, deadline=deadline)
+            if reusable_toolchain is None:
+                continue
             toolchain = resolve_toolchain_lock(
-                _member(previous, "inputs/build-tools"),
-                python=getattr(sys, "_base_executable", sys.executable),
+                reusable_toolchain, python=getattr(sys, "_base_executable", sys.executable),
                 uv=uv, deadline=deadline, reuse_only=True,
             )
             projects = old.get("projects")
@@ -760,6 +774,7 @@ def prepare_applications(
     source_descriptor: dict[str, Any] | None = None,
     published_applications: bool = False,
     adopter_ref: str | None = None,
+    reuse_root: Path | None = None,
 ) -> dict[str, str]:
     """Prepare complete applications through the existing composition/profile owners.
 
@@ -854,7 +869,10 @@ def prepare_applications(
                 raise ValueError("source checkout changed during application reuse")
             preparation._remaining(deadline)
             return reused
-        with _built_projects(
+        from local_install_wheel_cache import reuse_roots_scope
+
+        cache_roots = tuple(dict.fromkeys((*([] if reuse_root is None else [reuse_root]), output.parent)))
+        with reuse_roots_scope(cache_roots), _built_projects(
             built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
         ) as (_record, toolchain):
             snapshots = _prepare_profiles(
@@ -878,10 +896,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-descriptor", type=json.loads, help="Existing installation source descriptor")
     parser.add_argument("--main-head", help="Fetched Main head; required only for --finalized-main")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--reuse-install-source", type=Path,
-        help="Reuse matching first-party wheels from this explicitly selected prior snapshot",
-    )
+    parser.add_argument("--reuse-install-source", type=Path, help="Reuse matching first-party wheels from this explicitly selected prior snapshot")
+    parser.add_argument("--reuse-root", type=Path, help="Optional private preparation directory to scan for verified wheel/toolchain reuse")
     parser.add_argument("--finalized-main", action="store_true")
     parser.add_argument("--prepare-applications", action="store_true")
     parser.add_argument("--application-extras", type=json.loads)
@@ -945,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
                 components=components, branch=args.branch, uv=args.uv,
                 deadline=time.monotonic() + 600 if deadline is None else deadline,
                 extras=extras, source_descriptor=args.source_descriptor,
-                adopter_ref=args.adopter_ref,
+                adopter_ref=args.adopter_ref, reuse_root=args.reuse_root,
             )
         print(json.dumps(snapshots, sort_keys=True))
         return 0

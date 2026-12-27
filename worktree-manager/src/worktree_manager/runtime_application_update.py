@@ -155,6 +155,8 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
 
                     def _prepare_from_acquire(acq_root: Path, *, compact: bool) -> tuple[str, str, Path]:
                         attempt_output = acquisition_root / "footprints" / uuid.uuid4().hex
+                        apps_reuse = root / "runtime-sources" / "applications"
+                        reuse_root = apps_reuse if apps_reuse.is_dir() else None
                         with acquire(
                             selection, root=acq_root, environment=environment,
                             deadline=deadline, compact=compact,
@@ -162,13 +164,21 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                             promoted_footprint.validate_promoted_commit(
                                 resolved.checkout, resolved.commit, deadline=deadline,
                             )
+                            footprint_path = (
+                                prepare_footprint(
+                                    preparer(), resolved, attempt_output, deadline=deadline,
+                                    environment=environment, reuse_root=reuse_root,
+                                )
+                                if reuse_root is not None
+                                else prepare_footprint(
+                                    preparer(), resolved, attempt_output, deadline=deadline,
+                                    environment=environment,
+                                )
+                            )
                             return (
                                 resolved.commit,
                                 resolved.tree,
-                                prepare_footprint(
-                                    preparer(), resolved, attempt_output, deadline=deadline,
-                                    environment=environment,
-                                ),
+                                footprint_path,
                             )
 
                     if cached_root is not None:
