@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
@@ -671,9 +671,170 @@ def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root:
     )
 
 
+_GLOBAL_SLOT_SELECTOR = r'''
+
+def _selected_application_leaf(root: Path, command: str) -> str:
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("Application root must be absolute")
+    for path in (*reversed(root.parents), root, root / "versions"):
+        if not _short_runtime_ordinary(_short_runtime_native(path).lstat(), stat.S_IFDIR):
+            raise ValueError("Application selection requires ordinary directories")
+    selector = _short_runtime_native(root / "current-version")
+    before = selector.lstat()
+    if not _short_runtime_ordinary(before, stat.S_IFREG):
+        raise ValueError("Application selector is not an ordinary file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(selector, flags), "rb") as stream:
+        actual = os.fstat(stream.fileno())
+        if _short_runtime_stamp(before) != _short_runtime_stamp(actual):
+            raise ValueError("Application selector changed before read")
+        raw = stream.read(257)
+        if (
+            _short_runtime_stamp(actual) != _short_runtime_stamp(os.fstat(stream.fileno()))
+            or _short_runtime_stamp(actual) != _short_runtime_stamp(selector.lstat())
+        ):
+            raise ValueError("Application selector changed during read")
+    version = raw.decode("ascii").rstrip("\r\n")
+    if len(raw) > 256 or not re.fullmatch(r"[0-9][A-Za-z0-9._+-]{0,127}", version) or version.endswith("."):
+        raise ValueError("Invalid current application version")
+    versions = root / "versions"
+    slot = find_short_runtime_slot(versions, version) or versions / version
+    if not _short_runtime_ordinary(_short_runtime_native(slot).lstat(), stat.S_IFDIR):
+        raise ValueError("Selected application slot is not an ordinary directory")
+    if not re.fullmatch(r"(?:[a-z0-9]+(?:-[a-z0-9]+)*/)?[a-z0-9]+(?:-[a-z0-9]+)*\.(?:sh|ps1|cmd)", command):
+        raise ValueError("Invalid selected application command")
+    entry = slot / command
+    if not _short_runtime_ordinary(_short_runtime_native(entry.parent).lstat(), stat.S_IFDIR):
+        raise ValueError("Selected application command directory is not ordinary")
+    if not _short_runtime_ordinary(_short_runtime_native(entry).lstat(), stat.S_IFREG):
+        raise ValueError("Selected application command is not an ordinary file")
+    return slot.name
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+            raise ValueError("Application selection requires an isolated bootstrap")
+        selected = _selected_application_leaf(Path(os.environ[sys.argv[1]]), sys.argv[2])
+    except (OSError, ValueError, KeyError) as error:
+        print(f"Application selection refused: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
+    print(selected)
+'''
+
+
+def _bootstrap_inside(bootstrap: PurePath, root: PurePath) -> bool:
+    def native_key(path: PurePath) -> PurePath:
+        if not isinstance(path, PureWindowsPath):
+            return path
+        text = str(path)
+        if text.startswith("\\\\?\\"):
+            return path
+        return PureWindowsPath("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
+
+    return native_key(bootstrap).is_relative_to(native_key(root))
+
+
+def _short_global_binstubs(
+    name: str, root_environment: str, default_directory: str, root: Path,
+    command: str, bootstrap: Path, ownership_reader: str,
+) -> dict[str, str]:
+    if not bootstrap.is_absolute() or ".." in bootstrap.parts or _bootstrap_inside(bootstrap, root):
+        raise ValueError("Short application selection requires a fixed external bootstrap")
+    bootstrap = bootstrap.resolve(strict=True)
+    if (
+        not bootstrap.is_file() or _bootstrap_inside(bootstrap, root.resolve(strict=True))
+        or any(c in str(bootstrap) for c in '\r\n"%!')
+    ):
+        raise ValueError("Short application selection requires a fixed external bootstrap")
+    helper = f"{name}-select-slot.py"
+    ps_bootstrap = "'" + str(bootstrap).replace("'", "''") + "'"
+    cmd_bootstrap = str(bootstrap)
+    windows_command = command.replace("/", "\\")
+    function = (
+        "$selector = Join-Path $PSScriptRoot '" + helper + "'\n"
+        f"    $selected = & {ps_bootstrap} -I -S -B $selector '{root_environment}' '{command}.ps1'\n"
+        "    if ($LASTEXITCODE -ne 0 -or $selected -isnot [string] -or "
+        "$selected -cnotmatch '^(?:~s-[0-9a-f]{24}|[0-9][A-Za-z0-9._+-]*)$') {\n"
+        "        throw 'Application selection refused'\n"
+        "    }\n"
+        "    $slot = Join-Path (Join-Path $root 'versions') $selected\n"
+    )
+    shell = (
+        "#!/bin/sh\n"
+        + _inherited_shell_root(root_environment, default_directory, root)
+        + 'selector_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
+        'lookup_root=$root\n'
+        f'lookup_helper="$selector_dir/{helper}"\n'
+        f'bootstrap={shlex.quote(str(bootstrap))}\n'
+        'if command -v cygpath >/dev/null 2>&1; then\n'
+        '    lookup_root=$(cygpath -aw "$root") || exit\n'
+        '    lookup_helper=$(cygpath -aw "$lookup_helper") || exit\n'
+        '    bootstrap=$(cygpath -au "$bootstrap") || exit\n'
+        'fi\n'
+        f'selected=$({root_environment}="$lookup_root" "$bootstrap" '
+        f'-I -S -B "$lookup_helper" {root_environment} {command}.sh) || exit\n'
+        'case "$selected" in [0-9]*|~s-*) ;; *) exit 1;; esac\n'
+        'case "$selected" in *[!0-9A-Za-z._+~-]*) exit 1;; esac\n'
+        f'{root_environment}=$root\n'
+        f'export {root_environment}\n'
+        f'exec "$root/versions/$selected/{command}.sh" "$@"\n'
+    )
+    return {
+        name: shell,
+        name + ".sh": shell,
+        name + ".ps1": (
+            "$ErrorActionPreference = 'Stop'\n"
+            + _inherited_powershell_root(root_environment, default_directory, root)
+            + f"$priorRoot = $env:{root_environment}\n"
+            f"$env:{root_environment} = $root\n"
+            "try {\n"
+            + "    " + function
+            + "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    } else {\n"
+            f"        & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    }\n"
+            "} finally {\n"
+            f"    $env:{root_environment} = $priorRoot\n"
+            "}\n"
+            "exit $LASTEXITCODE\n"
+        ),
+        name + ".cmd": (
+            "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+            + _inherited_cmd_root(root_environment, default_directory, str(root).replace("%", "%%"))
+            + 'set "SELECTED="\r\n'
+            'set "SELECTOR_EXTRA="\r\n'
+            f'for /f "usebackq delims=" %%S in (`""{cmd_bootstrap}" -I -S -B "%~dp0{helper}" '
+            f'{root_environment} {command}.cmd"`) do (\r\n'
+            '    if defined SELECTED set "SELECTOR_EXTRA=1"\r\n'
+            '    set "SELECTED=%%S"\r\n'
+            ')\r\n'
+            "if defined SELECTOR_EXTRA exit /b 1\r\n"
+            "if not defined SELECTED exit /b 1\r\n"
+            "setlocal EnableDelayedExpansion\r\n"
+            'if "!SELECTED:~0,3!"=="~s-" (\r\n'
+            '    if "!SELECTED:~26,1!"=="" exit /b 1\r\n'
+            '    if not "!SELECTED:~27,1!"=="" exit /b 1\r\n'
+            '    for /f "delims=0123456789abcdef" %%I in ("!SELECTED:~3!") do exit /b 1\r\n'
+            ") else (\r\n"
+            '    for /f "delims=0123456789" %%I in ("!SELECTED:~0,1!") do exit /b 1\r\n'
+            '    for /f "delims=0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._+-" '
+            '%%I in ("!SELECTED!") do exit /b 1\r\n'
+            ")\r\n"
+            'for /f "delims=" %%I in ("!SELECTED!") do (\r\n'
+            '    endlocal\r\n    set "SELECTED=%%I"\r\n)\r\n'
+            f'"%{root_environment}%\\versions\\%SELECTED%\\{windows_command}.cmd" %*\r\n'
+        ),
+        helper: ownership_reader.rstrip() + "\n" + _GLOBAL_SLOT_SELECTOR,
+    }
+
+
 def global_binstubs(
     name: str, root_environment: str, default_directory: str, *, root: Path | None = None,
-    slot_directory: str = "",
+    slot_directory: str = "", short_selector: tuple[Path, str] | None = None,
 ) -> dict[str, str]:
     """Globals only resolve the current marker and invoke the slot-local app.
 
@@ -684,6 +845,9 @@ def global_binstubs(
     migrate`` switched the footprint (or before a rollback) keeps that pin, and
     honoring it would run the unselected footprint's layout. An explicit
     binding anywhere else, such as an isolated test root, is honored.
+
+    Only the explicitly short-capable publication uses the fixed bootstrap
+    and bundled reader. Existing legacy launchers do not require either.
     """
     if (
         not _NAME.fullmatch(name) or not _ENVIRONMENT.fullmatch(root_environment)
@@ -695,6 +859,12 @@ def global_binstubs(
     windows_command = command.replace("/", "\\")
     if root is not None:
         root = _launcher_root(root)
+    if short_selector is not None:
+        if root is None:
+            raise ValueError("Short application selection requires its publication root")
+        return _short_global_binstubs(
+            name, root_environment, default_directory, root, command, *short_selector,
+        )
     shell_root = (
         f'root="${{{root_environment}:-$HOME/{default_directory}}}"\n' if root is None else
         _inherited_shell_root(root_environment, default_directory, root)

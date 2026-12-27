@@ -30,11 +30,14 @@ def _short_runtime_ordinary(info: os.stat_result, mode: int) -> bool:
     return stat.S_IFMT(info.st_mode) == mode and not getattr(info, "st_file_attributes", 0) & 0x400
 
 
-def _short_runtime_native(path: Path) -> Path:
-    text = os.fspath(path)
-    if os.name != "nt" or text.startswith("\\\\?\\"):
+def _short_runtime_windows_spelling(path: str) -> str:
+    if path.startswith("\\\\?\\"):
         return path
-    return Path("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def _short_runtime_native(path: Path) -> Path:
+    return Path(_short_runtime_windows_spelling(os.fspath(path))) if os.name == "nt" else path
 
 
 def _short_runtime_exists(path: Path) -> bool:
@@ -94,7 +97,7 @@ def read_short_runtime_version(slot: Path) -> str:
         or not isinstance(runtime["version"], str) or short_runtime_name(runtime["version"]) != slot.name
         or not isinstance(runtime["root"], str)
         or not Path(runtime["root"]).is_absolute() or ".." in Path(runtime["root"]).parts
-        or Path(runtime["root"]) != slot
+        or _short_runtime_native(Path(runtime["root"])) != _short_runtime_native(slot)
     ):
         raise ValueError("Short runtime slot ownership does not match the physical slot")
     return runtime["version"]

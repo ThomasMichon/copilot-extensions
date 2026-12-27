@@ -99,7 +99,11 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     named owner and resource obligations are settled; an exploratory target's
     path is owned by the operator (next step: set a goal with the operator,
     or conclude) and its agent gets no steer; executed by the target's own
-    head agent>
+    head agent (except verified merged worktrees with zero open follow-ups
+    passing all PR/effort disposition, claims, pairs, history/artifacts,
+    liveness, retention, exact cleanup scope, and explicit-hold checks, which
+    may be finalized and removed through the native, non-forced operation
+    without a separate operator approval)>
   Dormant resume order: <urgent PR action (PR NEEDS ACTION across the full
     eligible pool), then critical-path work verified harness dependents wait
     on, then age (oldest-first burn-down) by default per
@@ -110,7 +114,13 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     (target_active_min..target_active_max, max_slots) run as a continuous
     automatic recurring-cycle step on every tick: separate standing specialists
     from rotating milestone-bounded slices, check vacated/below-cap host slots,
-    process verified-clean parked-closeout candidates under closeout grant,
+    process verified-clean parked-closeout candidates (verified merged
+    worktrees with zero open follow-ups may be finalized and removed through
+    the native, non-forced operation without a separate operator approval once
+    all PR/effort disposition, claims, pairs, history/artifacts, liveness,
+    retention, exact cleanup scope, and explicit-hold checks pass; unmerged,
+    uncertain, unused, conversation-only, and forced removals still require
+    explicit operator authorization),
     cycle clean idle merged/waiting headed sessions out via graceful /exit and
     explicitly retire finished burst/triage headless ACP sessions while
     retaining required_wait/productive_wait ledger records, and rotate the next
@@ -119,8 +129,11 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Vision-alignment triage gate: <pre-reactivation audit of dormant worktrees
     against current visions persisted in worktrees.triage_status (unreviewed |
     aligned | parked-resteer | parked-superseded | parked-closeout) while
-    preserving lifecycle disposition; counter-course salvage/reset/abandon/
-    finalize requires separate explicit operator authorization>
+    preserving lifecycle disposition; counter-course salvage/reset/abandon,
+    forced cleanup, and unmerged/uncertain/unused/conversation-only disposal
+    require separate explicit operator authorization (distinct from native,
+    non-forced finalization and removal of verified merged worktrees with zero
+    open follow-ups)>
 
 Steering scope (only if explicitly granted; else "none")
   Recipients: <owners/selectors allowed to receive steers>
