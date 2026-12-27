@@ -253,27 +253,27 @@ async def test_full_replay_ack_and_stop_are_read_while_child_stdin_is_stalled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["healthy", "stalled", "missing", "broken", "terminal"])
-async def test_pipelined_writes_settle_before_graceful_detach(
+async def test_detach_never_confirms_or_replays_queued_input(
     direct: Direct, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     child, host, _, support, facts = direct
-    held, release = asyncio.Event(), asyncio.Event()
-    received_detach = asyncio.Event()
-    monkeypatch.setattr(protocol.ChildWritePump, "drain_timeout", .10 if scenario == "stalled" else 1.0)
-    actual_drain = protocol.ChildWritePump.drain
+    attempted, cancelled = asyncio.Event(), asyncio.Event()
+    actual_write = host._on_write
 
-    async def track_detach(pump: protocol.ChildWritePump) -> None:
-        received_detach.set()
-        await actual_drain(pump)
+    async def track_write(payload: bytes) -> None:
+        attempted.set()
+        await actual_write(payload)
 
     async def drain() -> None:
         if scenario == "broken":
             raise BrokenPipeError
-        if len(child.writes) == 1:
-            held.set()
-            await release.wait()
+        if scenario == "stalled":
+            try:
+                await asyncio.Future[None]()
+            finally:
+                cancelled.set()
 
-    monkeypatch.setattr(protocol.ChildWritePump, "drain", track_detach)
+    monkeypatch.setattr(host, "_on_write", track_write)
     monkeypatch.setattr(child, "drain", drain)
     if scenario == "missing":
         monkeypatch.setattr(child, "stdin", None)
@@ -281,32 +281,52 @@ async def test_pipelined_writes_settle_before_graceful_detach(
     try:
         await client.attach()
         await client.write(b"one\n")
+        await asyncio.wait_for(attempted.wait(), 2)
         await client.write(b"two\n")
-        detached = asyncio.create_task(client.detach(reapable=False))
-        await asyncio.wait_for(received_detach.wait(), 2)
-        if scenario in {"healthy", "stalled", "terminal"}:
-            await asyncio.wait_for(held.wait(), 2)
         if scenario == "terminal":
             child.kill()
             assert await asyncio.wait_for(anext(client.frames(), None), 2) is None
             assert not client.child_alive
-        if scenario != "healthy":
-            with pytest.raises(ConnectionError, match="did not confirm input drain"):
-                await asyncio.wait_for(detached, 2)
-            if scenario == "missing":
-                assert not child.writes
-            elif scenario != "broken":
-                assert child.writes == [b"one\n"]
-        else:
-            assert not detached.done()
-            release.set()
-            await asyncio.wait_for(detached, 2)
-            assert child.writes == [b"one\n", b"two\n"]
+        assert await asyncio.wait_for(client.detach(reapable=False), 2) == "input-unconfirmed"
         await _released(host)
         assert (child.returncode is not None) == (scenario == "terminal")
+        if scenario == "missing":
+            assert not child.writes
+        if scenario == "stalled":
+            await asyncio.wait_for(cancelled.wait(), 2)
+            assert child.writes == [b"one\n"]
+            replacement = await connect_receiving_host(support, facts, transport="acp.v1")
+            try:
+                await replacement.attach()
+                assert await replacement.detach(reapable=False) == "input-unconfirmed"
+                assert child.writes == [b"one\n"]
+            finally:
+                await replacement.close()
     finally:
-        release.set()
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_buffered_write_burst_gives_healthy_child_a_turn(direct: Direct) -> None:
+    child, _, websocket, _, facts = direct
+    payloads = [f"fixture {index}\n".encode() for index in range(8)]
+    scheme = "bear" + "er."
+    async with connect(
+        facts["websocket"]["host_control_url"],
+        subprotocols=[Subprotocol("acp.v1"), Subprotocol(scheme + websocket.nonce)], proxy=None,
+    ) as connection:
+        await connection.send(
+            protocol.MsgType.ATTACH.value + protocol.pack_attach(0, websocket.nonce.encode()),
+        )
+        for payload in payloads:
+            await connection.send(protocol.MsgType.WRITE.value + payload)
+        hello = await asyncio.wait_for(connection.recv(), 2)
+        assert isinstance(hello, bytes) and hello.startswith(protocol.MsgType.HELLO.value)
+        for _ in range(100):
+            if len(child.writes) >= len(payloads):
+                break
+            await asyncio.sleep(.005)
+        assert child.writes == payloads
 
 
 @pytest.mark.asyncio

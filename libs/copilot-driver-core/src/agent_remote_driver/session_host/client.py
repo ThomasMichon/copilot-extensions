@@ -17,7 +17,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
 
@@ -124,16 +124,17 @@ class HostConnection(ABC):
         except (OSError, ConnectionError):
             pass
 
-    async def detach(self, reapable: bool) -> None:
+    async def detach(self, reapable: bool) -> Literal["input-unconfirmed"] | None:
         """Signal a GRACEFUL disconnect (vs a hard drop) and the child's current
         reapable state, so the host reaps a reapable child promptly instead of
         after the unexpected-disconnect grace window. Best-effort (#51)."""
         if self._closed:
-            return
+            return None
         try:
             await self._channel.send(proto.MsgType.DETACH, proto.pack_flag(reapable))
         except (OSError, ConnectionError):
             pass
+        return None
 
     async def terminate(self) -> None:
         """Request the host reap the child (explicit, sanctioned termination)."""

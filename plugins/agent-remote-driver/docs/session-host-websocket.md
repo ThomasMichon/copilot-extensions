@@ -51,10 +51,10 @@ frames. ACKs release that window. Observed child exit or explicit termination
 gives final output a bounded drain. If it cannot complete, the client receives
 an incomplete-drain error rather than a successful terminal marker. No output
 is implicitly ACKed.
-The resumable client requires a detach-specific WebSocket close receipt
-(code `4000`). It means queued input drained to the child pipe in order, not
-that the child processed it. Missing or failed input cannot earn that receipt,
-and a normal child exit or disconnect does not confirm or replay queued input.
+DETACH requests a bounded disconnect and returns `input-unconfirmed`.
+Queued input might have reached the child pipe or been cancelled when the
+controller disconnected. No close code or terminal message confirms that
+input, and it is never replayed automatically.
 Clients may select `tcp-frame` explicitly
 for older receivers; a refused or malformed upgrade never triggers fallback.
 

@@ -561,13 +561,10 @@ class SessionHost:
                     if writes is None:
                         await self._on_write(payload)
                     else:
-                        writes.submit(payload)
+                        await writes.submit(payload)
                 elif mtype == proto.MsgType.STATUS:
                     self._last_reapable = proto.unpack_flag(payload)
                 elif mtype == proto.MsgType.DETACH:
-                    if writes is not None:
-                        await writes.drain()
-                        front.confirm_detach()
                     self._last_reapable = proto.unpack_flag(payload)
                     self._graceful_detach = True
                     break
@@ -605,7 +602,7 @@ class SessionHost:
             if self._replay_window is not None:
                 self._replay_window.discard(len(line))
 
-    async def _on_write(self, payload: bytes) -> bool:
+    async def _on_write(self, payload: bytes) -> None:
         # Observe (never gate) the client->agent frame for turn state, then relay
         # the bytes verbatim.
         self._observe_frame(payload, to_child=True)
@@ -615,7 +612,7 @@ class SessionHost:
         if stdin is None:
             if self._private_acp_boundary is not None:
                 self._private_acp_boundary.invalidate()
-            return False
+            return
         try:
             stdin.write(payload)
             await stdin.drain()
@@ -627,8 +624,6 @@ class SessionHost:
             if self._private_acp_boundary is not None:
                 self._private_acp_boundary.invalidate()
             log.warning("failed to relay WRITE to child stdin")
-            return False
-        return True
 
     # -- protocol-aware turn state (observational; never gates the relay) ---
     _PROMPT_METHOD = "session/prompt"

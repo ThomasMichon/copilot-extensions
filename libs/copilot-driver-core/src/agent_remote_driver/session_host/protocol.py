@@ -217,9 +217,6 @@ class Front:
     def close(self) -> None:
         raise NotImplementedError
 
-    def confirm_detach(self) -> None:
-        pass
-
 
 class StreamFront(Front):
     def __init__(
@@ -295,18 +292,21 @@ class ReplayWindow:
 class ChildWritePump:
     """Keep ACK and TERMINATE readable while the child input pipe is paused."""
 
-    drain_timeout = 1.0
-
-    def __init__(self, write: Callable[[bytes], Awaitable[bool]]) -> None:
+    def __init__(self, write: Callable[[bytes], Awaitable[None]]) -> None:
         self._write = write
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
         self._bytes = 0
         self._task: asyncio.Task[None] | None = None
-        self._failed = False
 
-    def submit(self, payload: bytes) -> None:
-        if self._queue.full() or self._bytes + len(payload) > MAX_MESSAGE_BYTES:
-            raise ConnectionError("Session Host child input queue is full")
+    def _full(self, size: int) -> bool:
+        return self._queue.full() or self._bytes + size > MAX_MESSAGE_BYTES
+
+    async def submit(self, payload: bytes) -> None:
+        if self._full(len(payload)):
+            # Buffered receives can fill the queue without letting its writer run.
+            await asyncio.sleep(0)
+            if self._full(len(payload)):
+                raise ConnectionError("Session Host child input queue is full")
         self._queue.put_nowait(payload)
         self._bytes += len(payload)
         if self._task is None:
@@ -315,27 +315,13 @@ class ChildWritePump:
     async def _run(self) -> None:
         while True:
             payload = await self._queue.get()
-            if not await self._write(payload):
-                self._failed = True
+            await self._write(payload)
             self._bytes -= len(payload)
-            self._queue.task_done()
-
-    async def drain(self) -> None:
-        try:
-            await asyncio.wait_for(self._queue.join(), self.drain_timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            raise WriteDrainIncomplete("Session Host child input drain incomplete") from None
-        if self._failed:
-            raise WriteDrainIncomplete("Session Host could not write to child input")
 
     async def close(self) -> None:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-
-
-class WriteDrainIncomplete(ConnectionError):
-    """Graceful detach did not finish handing its queued writes to the child."""
 
 
 async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:

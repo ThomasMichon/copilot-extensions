@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection, connect
@@ -16,7 +17,7 @@ from websockets.typing import Subprotocol
 from . import inspection
 from . import protocol as proto
 from .client import Hello, HostConnection
-from .ws_front import CONTROL_PATH, DETACHED_CLOSE_CODE, IO_TIMEOUT, WebSocketMessages
+from .ws_front import CONTROL_PATH, IO_TIMEOUT, WebSocketMessages
 
 
 async def connect_websocket_host(
@@ -104,10 +105,12 @@ class WebSocketHostClient(HostConnection):
             self._closed = True
             await self._socket.close()
 
-    async def detach(self, reapable: bool) -> None:
-        if self._closed:
-            return
-        await self._channel.send(proto.MsgType.DETACH, proto.pack_flag(reapable))
-        await asyncio.wait_for(self._socket.wait_closed(), IO_TIMEOUT)
-        if self._socket.close_code != DETACHED_CLOSE_CODE:
-            raise ConnectionError("Session Host did not confirm input drain before detach")
+    async def detach(self, reapable: bool) -> Literal["input-unconfirmed"]:
+        if not self._closed:
+            try:
+                with contextlib.suppress(OSError, TimeoutError, asyncio.TimeoutError):
+                    await self._channel.send(proto.MsgType.DETACH, proto.pack_flag(reapable))
+                    await asyncio.wait_for(self._socket.wait_closed(), IO_TIMEOUT)
+            finally:
+                await self.close()
+        return "input-unconfirmed"
