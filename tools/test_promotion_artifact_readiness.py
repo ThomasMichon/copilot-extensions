@@ -360,7 +360,10 @@ class HostedRelease:
                 payload = json.dumps(payload)
             return subprocess.CompletedProcess(argv, code, payload, error)
 
-        if argv[0] == "api" and "POST" in argv and any(value.endswith("/releases") for value in argv):
+        release_path = next(
+            (value for value in argv if value.startswith("repos/") and value.endswith("/releases")), None,
+        )
+        if argv[0] == "api" and "POST" in argv and release_path is not None:
             if self.failure == "create":
                 return result(code=1, error="publication unavailable")
             self.tag = next(value.removeprefix("tag_name=") for value in argv if value.startswith("tag_name="))
@@ -370,7 +373,7 @@ class HostedRelease:
                 "id": 1, "draft": False, "prerelease": True,
                 "tag_name": self.tag, "assets": [],
                 "upload_url": (
-                    f"https://uploads.github.com/repos/{argv[argv.index('--repo') + 1]}/releases/1/assets"
+                    f"https://uploads.github.com/{release_path}/1/assets"
                     "{?name,label}"
                 ),
             }
