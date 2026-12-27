@@ -3,38 +3,50 @@ from __future__ import annotations
 
 import hashlib
 import json
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+import random
+import re
+import subprocess
+import time
+from typing import Any
 
 import publish_python_artifacts as publisher
-from artifact_release_discovery import read_release
+from artifact_attestation import _check
+from artifact_release_discovery import read_release, tag_commit
 from promotion_python_artifacts import INDEX_NAME, PromotionArtifactError
 from promotion_release_evidence import EVIDENCE_PREFIXES, MAX_EVIDENCE_ASSETS, supplementary_evidence_asset
 
+JsonObject = dict[str, Any]
+_CREATE_BUDGET = 8 * 60
 
-def _expected(directory: Path, index: dict) -> dict[str, str]:
+
+def _expected(directory: Path, index: JsonObject) -> dict[str, str]:
     return {
         INDEX_NAME: hashlib.sha256((directory / INDEX_NAME).read_bytes()).hexdigest(),
         **{entry["filename"]: entry["sha256"] for entry in index["artifacts"]},
     }
 
 
-def _read_release(repository: str, tag: str) -> dict | None:
-    return read_release(repository, tag, runner=publisher._gh)
+def _read_release(repository: str, tag: str) -> JsonObject | None:
+    return read_release(repository, tag, runner=getattr(publisher, "_gh"))
 
 
 def _assets(
-    repository: str, release: dict, expected: dict[str, str], *, pending_evidence: str | tuple[str, ...] = "",
-) -> dict[str, dict]:
-    result = publisher._gh(
+    repository: str, release: JsonObject, expected: dict[str, str], *, pending_evidence: str | tuple[str, ...] = "",
+) -> dict[str, JsonObject]:
+    result = getattr(publisher, "_gh")(
         ["api", "--paginate", "--slurp",
          f"repos/{repository}/releases/{release['id']}/assets?per_page=100"],
         verification=True, timeout=120,
     )
     try:
-        pages = json.loads(publisher._check(result))
+        pages = json.loads(_check(result))
         if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
             raise ValueError("invalid asset pages")
-        assets, seen, evidence_count = {}, set(), 0
+        assets: dict[str, JsonObject] = {}
+        seen: set[str] = set()
+        evidence_count = 0
         pending = (pending_evidence,) if isinstance(pending_evidence, str) and pending_evidence else pending_evidence
         if not set(pending) <= expected.keys():
             raise ValueError("pending evidence has no expected digest")
@@ -70,7 +82,7 @@ def _assets(
 
 
 def _verify_downloads(
-    repository: str, tag: str, assets: dict[str, dict], expected: dict[str, str],
+    repository: str, tag: str, assets: dict[str, JsonObject], expected: dict[str, str],
 ) -> None:
     if assets.keys() != expected.keys():
         raise PromotionArtifactError(f"{tag}: candidate artifact publication is incomplete")
@@ -81,12 +93,95 @@ def _verify_downloads(
 
 def _validated_set(
     directory: Path, *, candidate_commit: str, dev_head: str, repo: Path,
-) -> tuple[str, str, dict[str, str], dict]:
+) -> tuple[str, str, dict[str, str], JsonObject]:
     index = publisher.validate_commit_artifacts(
         directory, commit=candidate_commit, dev_head=dev_head, repo=repo,
     )
     target = dev_head if index["schema_version"] == 2 else candidate_commit
     return f"python-artifacts-{target}", target, _expected(directory, index), index
+
+
+def _throttle_delay(result: subprocess.CompletedProcess[str], now: float) -> tuple[str, float | None] | None:
+    head = result.stdout.replace("\r\n", "\n").split("\n\n", 1)[0]
+    lines = head.splitlines()
+    status = re.match(r"^HTTP/[0-9.]+ (403|429)\b", lines[0]) if lines else None
+    if status is None:
+        return None
+    headers = {}
+    for line in lines[1:]:
+        key, separator, value = line.partition(":")
+        key = key.lower()
+        if separator and key in {"retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"}:
+            headers[key] = value.strip() if key not in headers else ""
+    remaining = headers.get("x-ratelimit-remaining")
+    secondary = "secondary rate limit" in result.stderr.lower()
+    if status[1] != "429" and remaining != "0" and not secondary and "api rate limit" not in result.stderr.lower():
+        return None
+    retry = headers.get("retry-after", "")
+    if re.fullmatch(r"[0-9]{1,9}", retry):
+        return ("secondary" if secondary else "provider"), float(retry)
+    if retry:
+        try:
+            return ("secondary" if secondary else "provider"), max(0.0, parsedate_to_datetime(retry).timestamp() - now)
+        except (OverflowError, TypeError, ValueError):
+            return ("secondary" if secondary else "provider"), None
+    reset = headers.get("x-ratelimit-reset", "")
+    if not secondary and remaining == "0" and re.fullmatch(r"[0-9]{1,11}", reset):
+        return "primary quota", max(0.0, int(reset) - now)
+    return ("secondary" if secondary else "provider"), None
+
+
+def _create_candidate_release(repository: str, tag: str, source: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise PromotionArtifactError("invalid candidate release repository")
+    if not re.fullmatch(r"[0-9a-f]{40}", source) or tag != f"python-artifacts-{source}":
+        raise PromotionArtifactError("invalid candidate release owner")
+    args = [
+        "api", "--hostname", "github.com", "--include", "--method", "POST",
+        f"repos/{repository}/releases",
+        "--raw-field", f"tag_name={tag}",
+        "--raw-field", f"target_commitish={source}",
+        "--raw-field", f"name={tag}",
+        "--field", "draft=false", "--field", "prerelease=true", "--raw-field", "make_latest=false",
+        "--raw-field", "body=Attested candidate inputs, not a promoted source release or dependency-policy approval. "
+        "Consume only after independently verifying the selected source and artifact provenance.",
+    ]
+    deadline = time.monotonic() + _CREATE_BUDGET
+
+    def invoke(
+        argv: list[str], *, verification: bool = False, binary: bool = False, timeout: float = 120,
+    ) -> subprocess.CompletedProcess[Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PromotionArtifactError(f"{tag}: candidate release create budget exhausted")
+        call = getattr(publisher, "_gh")
+        result: subprocess.CompletedProcess[Any] = call(
+            argv, verification=verification, binary=binary, timeout=min(timeout, remaining),
+        )
+        return result
+
+    result = invoke(args)
+    if not result.returncode:
+        return
+    throttle = _throttle_delay(result, time.time())
+    if throttle is None:
+        raise PromotionArtifactError(f"{tag}: candidate release create failed: {result.stderr.strip()}")
+    kind, delay = throttle
+    if delay is None:
+        raise PromotionArtifactError(f"{tag}: release creation hit {kind} throttling without a bounded reset")
+    wait = delay + random.uniform(0.25, 1.0)
+    if wait >= deadline - time.monotonic():
+        raise PromotionArtifactError(f"{tag}: release creation hit {kind} throttling beyond the retry budget")
+    time.sleep(wait)
+    release = read_release(repository, tag, runner=invoke)
+    target = tag_commit(repository, tag, runner=invoke)
+    if (release is not None or target is not None) and target != source:
+        raise PromotionArtifactError(f"{tag}: candidate release owner changed during quota backoff")
+    if release is not None:
+        return
+    result = invoke(args)
+    if result.returncode:
+        raise PromotionArtifactError(f"{tag}: candidate release create failed after {kind} backoff: {result.stderr.strip()}")
 
 
 def prepare_artifacts(
@@ -101,19 +196,14 @@ def prepare_artifacts(
     if target is not None and target != source:
         raise PromotionArtifactError(f"{tag}: candidate tag points to a different commit")
     if release is None:
-        publisher._check(publisher._gh([
-            "release", "create", tag, "--repo", repository, "--target", source,
-            "--prerelease", "--latest=false", "--title", tag, "--notes",
-            "Attested candidate inputs, not a promoted source release or dependency-policy approval. "
-            "Consume only after independently verifying the selected source and artifact provenance.",
-        ], timeout=120))
+        _create_candidate_release(repository, tag, source)
         release = _read_release(repository, tag)
     if release is None or publisher._tag_commit(repository, tag) != source:
         raise PromotionArtifactError(f"{tag}: candidate release/tag creation was not verified")
     assets = _assets(repository, release, expected)
     missing = [str(directory / name) for name in expected if name not in assets]
     if missing:
-        publisher._check(publisher._gh([
+        _check(getattr(publisher, "_gh")([
             "release", "upload", tag, "--repo", repository, *missing,
         ], timeout=120))
     return verify_ready_artifacts(
@@ -135,7 +225,7 @@ def verify_ready_artifacts(
 
 def verify_ready_artifact_set(
     directory: Path, *, repository: str, candidate_commit: str, dev_head: str, repo: Path,
-) -> tuple[str, dict]:
+) -> tuple[str, JsonObject]:
     """Return the source index only after candidate validation and complete raw readback."""
     tag, source, expected, index = _validated_set(
         directory, candidate_commit=candidate_commit, dev_head=dev_head, repo=repo,
