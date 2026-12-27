@@ -23,9 +23,9 @@ from .transports import (
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
-    UnixTunnelHandle,
     VenueTransport,
     select_registration,
+    tunnel_dial,
 )
 
 if TYPE_CHECKING:
@@ -98,7 +98,7 @@ class ReconcileResult:
 
 
 AttachFn = Callable[
-    [str, int, HostRegistration, SessionHostTarget],
+    ["str | UnixEndpoint", int | None, HostRegistration, SessionHostTarget],
     Awaitable[Any],
 ]
 
@@ -278,10 +278,8 @@ class RegistrationReconciler:
             )
 
         try:
-            if isinstance(tunnel, UnixTunnelHandle):
-                attachment = await attach_driver_v2(tunnel.unix_endpoint, None, reg, target)
-            else:
-                attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
+            connect_host, connect_port = tunnel_dial(tunnel)
+            attachment = await self._attach_fn(connect_host, connect_port, reg, target)
         except far_side_v2.FarSideError as exc:
             await self._close_or_retain(target.session_id, tunnel)
             if exc.code in {"unavailable", "timed_out"}:

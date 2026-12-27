@@ -13,11 +13,15 @@ import stat
 import sys
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
-from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError, tunnel_dial
+from agent_bridge.core_v2.reconciler import ReconcileOutcome, RegistrationReconciler, SessionHostTarget
+from agent_bridge.core_v2.transports import (
+    HostRegistration, TransportUnavailableError, VenueCapabilities, VenueTransport, tunnel_dial,
+)
 from agent_bridge.session_host import far_side_client, far_side_v2
 from ssh_manager import PrivateUnixForward, SSHConfig, UnixEndpoint, private_forward
 from ssh_manager.redaction import RedactedSSHConnectionError
@@ -254,6 +258,31 @@ async def test_remote_adapter_keeps_failed_forward_owner_until_cleanup(
         runner.termination_unconfirmed = False
         await adapter.close_pending_tunnels()
     assert not runner.processes[0].path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_reconciler_uses_supplied_attach_callback_for_unix_forward(runner: _Runner) -> None:
+    owner = _owner()
+    endpoint = await owner.establish()
+    closer = AsyncMock()
+    tunnel = SimpleNamespace(unix_endpoint=endpoint, close=closer)
+    reg = HostRegistration("fixture", "fixture-launch", 43126, 123)
+    target = SessionHostTarget(reg.session_id, "a" * 64, launch_id=reg.launch_id)
+    venue = cast(VenueTransport, SimpleNamespace(
+        capabilities=VenueCapabilities(),
+        is_target_awake=AsyncMock(return_value=True),
+        list_registrations=AsyncMock(return_value=[reg]),
+        open_tunnel=AsyncMock(return_value=tunnel),
+    ))
+    custom = AsyncMock(return_value=object())
+    try:
+        result = await RegistrationReconciler(attach_fn=custom).reconcile_once(target, venue)
+        assert result.outcome == ReconcileOutcome.RECONNECTED and result.connected is not None
+        custom.assert_awaited_once_with(endpoint, None, reg, target)
+        await result.connected.close()
+        closer.assert_awaited_once()
+    finally:
+        await owner.cancel(endpoint)
 
 
 @pytest.mark.asyncio
