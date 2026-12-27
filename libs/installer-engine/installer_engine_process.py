@@ -562,7 +562,7 @@ def _retained_windows(
         execution_deadline = min(quiet_end, deadline) if deadline is not None else quiet_end
     if execution_deadline is not None:
         startup_deadline = min(startup_deadline, execution_deadline)
-    packet = _guardian_packet(cast(ModuleType, procutil), runtime_path, guardian_sources, short=short_slot is not None)
+    packet = _guardian_packet(cast(ModuleType, procutil), runtime_path, guardian_sources, **({"short": True} if short_slot is not None else {}))
     reader, writer = os.pipe()
     process = None
     capture: Any = None

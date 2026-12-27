@@ -193,7 +193,8 @@ def test_application_preparation_uses_wheel_assets_without_rewriting_wheel(
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
     source_scripts = Path(__file__).resolve().parents[1] / "scripts"
-    _copy_application_lifecycle(source_scripts, scripts, candidate._LIFECYCLE_FILES)
+    for name in candidate._LIFECYCLE_FILES:
+        shutil.copyfile(source_scripts / name, scripts / name)
     shutil.copytree(
         source_scripts / "installation-context", scripts / "installation-context",
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -224,14 +225,6 @@ def test_application_preparation_uses_wheel_assets_without_rewriting_wheel(
     assert not (environment / ".runtime-bootstrap").exists()
 
 
-def _copy_application_lifecycle(source: Path, destination: Path, names: tuple[str, ...]) -> None:
-    for name in names:
-        path = source / name
-        if name == "installer_engine_short_slot.py" and not path.exists():
-            path = source.parents[2] / "libs" / "installer-engine" / name
-        shutil.copyfile(path, destination / name)
-
-
 @pytest.mark.parametrize("layout", [
     "legacy", pytest.param("long", marks=pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")),
     "short", "missing", "collision",
@@ -254,7 +247,8 @@ def test_application_preparation_retains_its_source_without_a_payload(
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
     source_scripts = Path(__file__).resolve().parents[1] / "scripts"
-    _copy_application_lifecycle(source_scripts, scripts, candidate._LIFECYCLE_FILES)
+    for name in candidate._LIFECYCLE_FILES:
+        shutil.copyfile(source_scripts / name, scripts / name)
     shutil.copytree(source_scripts / "installation-context", scripts / "installation-context")
     (slot / ".runtime-bootstrap").mkdir()
     (slot / "application.json").write_text("{}", encoding="utf-8")

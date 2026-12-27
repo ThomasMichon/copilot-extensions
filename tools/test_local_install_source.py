@@ -4161,6 +4161,22 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert not (slot / "install-success.json").exists()
     assert not (home / ".local" / "bin").exists()
 
+    failed_root = tmp_path / "failed-app"
+
+    def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
+        (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
+        raise RuntimeError("fixture construction stopped")
+
+    monkeypatch.setattr(source.engine, "_construct", fail_build)
+    with pytest.raises(RuntimeError, match="fixture construction stopped"):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    partial = failed_root / "versions" / slot.name
+    with pytest.raises(source.engine.HealthRepairRequired):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    assert (partial / "partial-build").read_bytes() == b"retain this incomplete candidate"
+    assert not (partial / ".install-complete.json").exists()
+    assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
+
 
 def test_short_application_budget_counts_windows_working_directory_and_payload_paths(
     application_adapter: SimpleNamespace,
