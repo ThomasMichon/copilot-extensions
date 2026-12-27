@@ -1,15 +1,207 @@
 """Equivalent Windows file roots must not make published launchers stale."""
 from __future__ import annotations
 
-from pathlib import Path
+import json
+from pathlib import Path, PureWindowsPath
 import os
+import shutil
 import subprocess
 import sys
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
-from runtime_application_binstubs import global_binstubs
+import runtime_application_binstubs
+from runtime_application_binstubs import _bootstrap_inside, global_binstubs
+from runtime_application_install import _global_replacements
+
+_READER = (
+    Path(__file__).resolve().parents[1]
+    / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py"
+)
+_APPLICATION = {
+    "commands": ["fixture-app"],
+    "root_environment": "FIXTURE_APP_HOME",
+    "default_directory": ".fixture-app",
+}
+
+
+def _short_sources(slot: Path) -> tuple[bytes, bytes]:
+    renderer = Path(runtime_application_binstubs.__file__).read_bytes()
+    reader = _READER.read_bytes()
+    retained = slot / ".runtime-bootstrap"
+    retained.mkdir()
+    (slot / "runtime_application_binstubs.py").write_bytes(renderer)
+    (retained / _READER.name).write_bytes(reader)
+    return renderer, reader
+
+
+def _slot(root: Path, version: str, *, short: bool, label: str) -> Path:
+    if short:
+        import hashlib
+
+        physical = "~s-" + hashlib.sha256(version.encode("ascii")).hexdigest()[:24]
+    else:
+        physical = version
+    slot = root / "versions" / physical
+    slot.mkdir(parents=True)
+    if short:
+        recorded = str(slot)
+        if os.name == "nt":
+            recorded = "\\\\?\\UNC\\" + recorded[2:] if recorded.startswith("\\\\") else "\\\\?\\" + recorded
+        (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership",
+            "version": 1,
+            "runtime": {"root": recorded, "version": version},
+        }), encoding="utf-8")
+    (slot / "fixture-app.sh").write_text(
+        f"#!/bin/sh\nprintf '%s\\n' '{label}' \"$@\"\n", encoding="utf-8",
+    )
+    (slot / "fixture-app.sh").chmod(0o700)
+    (slot / "fixture-app.ps1").write_text(
+        f"'{label}'\n$args | ForEach-Object {{ $_ }}\nexit 0\n", encoding="utf-8",
+    )
+    (slot / "fixture-app.cmd").write_bytes(
+        f"@echo off\r\necho {label}\r\necho %~1\r\nexit /b 0\r\n".encode("ascii"),
+    )
+    return slot
+
+
+@pytest.mark.parametrize("host", ["sh", "powershell", "cmd"])
+def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path, host: str) -> None:
+    if host == "cmd":
+        entry = os.environ.get("COMSPEC") if os.name == "nt" else None
+        prefix = [entry, "/d", "/c"] if entry else []
+        suffix = ".cmd"
+    elif host == "powershell":
+        entry = shutil.which("pwsh") or shutil.which("powershell")
+        prefix = [entry, "-NoProfile", "-NonInteractive", "-File"] if entry else []
+        suffix = ".ps1"
+    else:
+        entry = shutil.which("sh")
+        prefix = [entry] if entry else []
+        suffix = ".sh"
+    if not prefix:
+        pytest.skip(f"{host} launcher host is unavailable")
+
+    root = tmp_path / "application"
+    _slot(root, "1.0", short=False, label="legacy")
+    first = _slot(root, "2.0+source.first", short=True, label="first")
+    second = _slot(root, "2.0+source.second", short=True, label="second")
+    current = root / "current-version"
+    lkg = root / "last-known-good"
+    lkg.write_text("2.0+source.first\n", encoding="ascii")
+    directory = tmp_path / "global bin"
+    directory.mkdir()
+    files = _global_replacements(first, _APPLICATION, directory, verified_short_sources=_short_sources(first))
+    for path, content in files.items():
+        path.write_bytes(content)
+    frontdoor = directory / ("fixture-app" + suffix)
+    if host == "cmd":
+        invocation = subprocess.list2cmdline([str(frontdoor), "a value"])
+        command: str | list[str] = f'"{prefix[0]}" /d /s /c "{invocation}"'
+    else:
+        command = [*prefix, str(frontdoor), "a value"]
+
+    def invoke() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=tmp_path, env={**os.environ, "FIXTURE_APP_HOME": str(root)},
+            capture_output=True, text=True, timeout=20,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
+
+    for version, label in [
+        ("1.0", "legacy"), ("2.0+source.first", "first"),
+        ("2.0+source.second", "second"), (lkg.read_text(encoding="ascii").strip(), "first"),
+    ]:
+        current.write_text(version + "\n", encoding="ascii")
+        result = invoke()
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [label, "a value"]
+        assert current.read_text(encoding="ascii").strip() == version
+        assert lkg.read_text(encoding="ascii").strip() == "2.0+source.first"
+
+    current.write_text(second.name + "\n", encoding="ascii")
+    rejected = invoke()
+    assert rejected.returncode != 0 and not rejected.stdout
+    current.write_text("2.0+source.second\n", encoding="ascii")
+    receipt = second / ".runtime-slot-ownership.json"
+    with receipt.open("rb") as stream:
+        original = stream.read()
+    receipt.write_text("{}", encoding="ascii")
+    rejected = invoke()
+    assert rejected.returncode != 0 and not rejected.stdout
+    receipt.write_bytes(original)
+    _slot(root, "2.0+source.second", short=False, label="ambiguous")
+    rejected = invoke()
+    assert rejected.returncode != 0 and not rejected.stdout
+    assert lkg.read_text(encoding="ascii").strip() == "2.0+source.first"
+    assert first.is_dir() and second.is_dir()
+
+
+@pytest.mark.parametrize("member", ["none", "runtime_application_binstubs.py", ".runtime-bootstrap/_short_runtime_slot.py"])
+def test_short_global_renderer_requires_verified_sources(tmp_path: Path, member: str) -> None:
+    slot = _slot(tmp_path / "app", "2.0", short=True, label="short")
+    sources = _short_sources(slot)
+    if member != "none":
+        path = slot / member
+        path.write_bytes(path.read_bytes() + b"\n# changed after source verification\n")
+    with pytest.raises(ValueError, match="verified"):
+        _global_replacements(
+            slot, _APPLICATION, tmp_path / "bin",
+            verified_short_sources=sources if member != "none" else None,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_short_global_renderer_refuses_a_bootstrap_link_into_the_application(tmp_path: Path) -> None:
+    root = tmp_path / "app"
+    root.mkdir()
+    slot_owned = root / "not-a-bootstrap"
+    slot_owned.touch()
+    external = tmp_path / "linked-bootstrap"
+    external.symlink_to(slot_owned)
+    with pytest.raises(ValueError, match="external bootstrap"):
+        global_binstubs(
+            "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=root,
+            short_selector=(external, _READER.read_text(encoding="utf-8")),
+        )
+
+
+@pytest.mark.parametrize(("root", "extended"), [
+    (r"C:\fixture app", r"\\?\C:\fixture app"),
+    (r"\\example\fixture app\install", r"\\?\UNC\example\fixture app\install"),
+])
+def test_short_global_bootstrap_containment_checks_mixed_windows_spellings(
+    root: str, extended: str,
+) -> None:
+    ordinary = PureWindowsPath(root)
+    verbatim = PureWindowsPath(extended)
+    assert _bootstrap_inside(verbatim / "python.exe", ordinary)
+    assert _bootstrap_inside(ordinary / "python.exe", verbatim)
+    assert not _bootstrap_inside(verbatim.with_name(verbatim.name + "-other") / "python.exe", ordinary)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")
+def test_legacy_frontdoor_dispatches_without_a_bootstrap_interpreter(tmp_path: Path) -> None:
+    root = tmp_path / "application"
+    _slot(root, "1.0", short=False, label="legacy")
+    (root / "current-version").write_text("1.0\n", encoding="ascii")
+    command = tmp_path / "fixture-app.sh"
+    files = global_binstubs("fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=root)
+    command.write_text(files[command.name], encoding="utf-8")
+    path = tmp_path / "commands"
+    path.mkdir()
+    cat = shutil.which("cat")
+    assert cat is not None
+    (path / "cat").symlink_to(cat)
+    result = subprocess.run(
+        ["/bin/sh", str(command), "a value"], cwd=tmp_path,
+        env={"PATH": str(path), "HOME": str(tmp_path), "FIXTURE_APP_HOME": str(root)},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["legacy", "a value"]
 
 
 @pytest.mark.parametrize("ordinary,extended", [

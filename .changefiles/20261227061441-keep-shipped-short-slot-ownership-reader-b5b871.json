@@ -1,0 +1,37 @@
+{
+  "comment": "Keep shipped short-slot ownership readers consistent across Windows path spellings",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "dev"
+    },
+    {
+      "plugin": "fleet-manager",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/ssh",
+      "type": "dev"
+    },
+    {
+      "plugin": "wsl-setup",
+      "type": "dev"
+    }
+  ]
+}
