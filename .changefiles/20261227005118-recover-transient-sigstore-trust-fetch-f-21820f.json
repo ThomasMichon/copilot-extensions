@@ -1,0 +1,13 @@
+{
+  "comment": "Recover transient Sigstore trust fetch failures within caller deadlines without retrying verifier rejections.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
