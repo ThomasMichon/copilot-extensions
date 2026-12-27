@@ -1,0 +1,13 @@
+{
+  "comment": "Deduplicate intra-run vendored-lib wheels, reuse content-verified wheels and private build toolchains across full-suite preparation runs, and preserve .toolchain-cache during pruning",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
