@@ -1175,6 +1175,43 @@ def test_restore_releases_real_launch_fence_before_confirming_native_start(
     assert admitted_during_launch[0] is True
     assert admitted_during_confirm[0] is True
 
+    # Verify _confirm_native_head_started requires hosting in a live pane of the target mux:
+    # 1) Live head bound to live pane %1 in wt-fence-wt-1 -> confirmed restored.
+    ok_hosted, reason_hosted = restore._confirm_native_head_started(
+        "wt-fence-wt-1",
+        HEAD_UUID,
+        observe_mux=lambda _s: Observation("present", panes=(Pane("%1", False, True, ""),)),
+        check_liveness=lambda _sid: "live",
+        check_mux_binding=lambda _sid, _mux: {"session_name": "wt-fence-wt-1", "pane_id": "%1"},
+        timeout_s=0.05,
+        poll_s=0.01,
+    )
+    assert ok_hosted is True and reason_hosted == "restored"
+
+    # 2) Live head owned by a bare/concurrent resume (no target-pane binding) -> refused.
+    ok_bare, reason_bare = restore._confirm_native_head_started(
+        "wt-fence-wt-1",
+        HEAD_UUID,
+        observe_mux=lambda _s: Observation("present", panes=(Pane("%1", False, True, ""),)),
+        check_liveness=lambda _sid: "live",
+        check_mux_binding=lambda _sid, _mux: None,
+        timeout_s=0.03,
+        poll_s=0.01,
+    )
+    assert ok_bare is False and reason_bare == "native_head_not_hosted_in_target_pane"
+
+    # 3) Live head when target mux disappeared -> refused immediately as pane_exited_before_native_start.
+    ok_gone, reason_gone = restore._confirm_native_head_started(
+        "wt-fence-wt-1",
+        HEAD_UUID,
+        observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _sid: "live",
+        check_mux_binding=lambda _sid, _mux: {"session_name": "wt-fence-wt-1", "pane_id": "%1"},
+        timeout_s=0.05,
+        poll_s=0.01,
+    )
+    assert ok_gone is False and reason_gone == "pane_exited_before_native_start"
+
     # Verify record_explicit_stop and clear_explicit_stop_if_before serialize via per-key lock.
     import threading
     import time as _time

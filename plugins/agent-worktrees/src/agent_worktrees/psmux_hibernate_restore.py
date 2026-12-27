@@ -338,20 +338,27 @@ def _launch_same_head_restore(
     )
 
 
+def _default_mux_binding(head_session_id: str, mux_session: str) -> dict[str, Any] | None:
+    return sessions.mux_binding_for_session(
+        head_session_id, expected_session_name=mux_session,
+    )
+
+
 def _confirm_native_head_started(
     mux_session: str,
     head_session_id: str,
     *,
     observe_mux: Callable[[str], Observation],
     check_liveness: Callable[[str], str],
+    check_mux_binding: Callable[[str, str], dict[str, Any] | None] = _default_mux_binding,
     timeout_s: float = 5.0,
     poll_s: float = 0.25,
 ) -> tuple[bool, str]:
-    """Wait briefly for the deferred command to start ``head_session_id`` inside the pane."""
+    """Wait briefly for ``head_session_id`` to be live AND hosted in a live target pane."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
+    saw_unhosted_live = False
     while True:
-        if check_liveness(head_session_id) == "live":
-            return True, "restored"
+        obs: Observation | None = None
         try:
             obs = observe_mux(mux_session)
             if obs.status == "absent":
@@ -359,10 +366,33 @@ def _confirm_native_head_started(
             if obs.status == "present" and obs.panes and all(pane.dead for pane in obs.panes):
                 return False, "pane_failed_before_native_start"
         except Exception:
-            pass
+            obs = None
+        if (
+            obs is not None
+            and obs.status == "present"
+            and check_liveness(head_session_id) == "live"
+        ):
+            live_pane_ids = {pane.pane_id for pane in obs.panes if not pane.dead}
+            try:
+                binding = check_mux_binding(head_session_id, mux_session)
+            except Exception:
+                binding = None
+            if (
+                isinstance(binding, dict)
+                and binding.get("session_name") == mux_session
+                and isinstance(binding.get("pane_id"), str)
+                and binding["pane_id"] in live_pane_ids
+            ):
+                return True, "restored"
+            saw_unhosted_live = True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False, "native_launch_unconfirmed"
+            return (
+                False,
+                "native_head_not_hosted_in_target_pane"
+                if saw_unhosted_live
+                else "native_launch_unconfirmed",
+            )
         time.sleep(min(poll_s, remaining))
 
 
