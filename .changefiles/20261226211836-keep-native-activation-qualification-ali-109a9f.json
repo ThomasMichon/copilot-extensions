@@ -1,0 +1,9 @@
+{
+  "comment": "Keep native activation qualification aligned with the documented OCI registry capabilities.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    }
+  ]
+}
