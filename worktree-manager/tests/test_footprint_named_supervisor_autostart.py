@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any, TypeAlias
 
 import pytest
 from _footprint_migration_fixtures import isolate_home, run, write
@@ -29,7 +31,7 @@ class Systemd:
         self.dropins: dict[str, str] = {}
         self.failure: str | None = None
 
-    def __call__(self, argv: list[str]) -> tuple[int, str]:
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str]:
         self.calls.append(list(argv))
         if argv[0] == "is-active":
             return 3, "inactive\n" * (len(argv) - 1)
@@ -85,8 +87,12 @@ class Systemd:
         return self.units / f"{base}-{profile}.service"
 
 
+_Migration: TypeAlias = Callable[..., dict[str, Any]]
+_Setup: TypeAlias = tuple[Path, Systemd, list[str], Callable[[_Migration], dict[str, Any]]]
+
+
 @pytest.fixture
-def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
     home = isolate_home(tmp_path, monkeypatch)
     dispatch_profile(home)
     systemd = Systemd(home)
@@ -94,9 +100,11 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     world.start("agent-dispatch", "legacy")
     footprints = FakeFootprints(home, DISPATCH)
     backend = backends.SystemdBackend(systemd.units, systemctl=systemd)
-    rendered = []
+    rendered: list[str] = []
 
-    def fake_child(argv, *, cwd, env, **kwargs):
+    def fake_child(
+        argv: list[str], *, cwd: Path, env: dict[str, str], **kwargs: Any,
+    ) -> subprocess.CompletedProcess[bytes]:
         assert argv[:3] == [
             str(home / ".local" / "bin" / "agent-dispatch"),
             "__source-systemd-supervisor", "render",
@@ -112,7 +120,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(named, "run_caller_owned", fake_child)
 
-    def execute(verb):
+    def execute(verb: _Migration) -> dict[str, Any]:
         steps = world.steps(footprints)
         steps.registrations = backend
         return run(verb, home, steps, enumerator=world.enumerate)
@@ -120,7 +128,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return home, systemd, rendered, execute
 
 
-def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(setup) -> None:
+def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(setup: _Setup) -> None:
     home, sd, rendered, execute = setup
     legacy = sd.legacy("alpha")
     sd.legacy("opt-out", enabled=False)
@@ -151,7 +159,9 @@ def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(set
 
 
 @pytest.mark.parametrize("operator_state", ["masked", "disabled", "drop-in"])
-def test_selected_operator_unit_is_never_replaced_or_enabled(setup, operator_state: str) -> None:
+def test_selected_operator_unit_is_never_replaced_or_enabled(
+    setup: _Setup, operator_state: str,
+) -> None:
     _, sd, rendered, execute = setup
     sd.legacy("alpha")
     selected = sd.selected("alpha")
@@ -174,7 +184,7 @@ def test_selected_operator_unit_is_never_replaced_or_enabled(setup, operator_sta
         assert not selected.exists()
 
 
-def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup) -> None:
+def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup: _Setup) -> None:
     home, sd, _, execute = setup
     legacy = sd.legacy("alpha")
     selected = sd.selected("alpha")
@@ -188,7 +198,7 @@ def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup) -> No
 
 
 def test_enable_link_failure_does_not_strand_the_owned_unit(
-    setup, monkeypatch: pytest.MonkeyPatch,
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home, sd, _, execute = setup
     legacy = sd.legacy("alpha")
@@ -196,7 +206,9 @@ def test_enable_link_failure_does_not_strand_the_owned_unit(
     link = sd.wants / selected.name
     symlink = os.symlink
 
-    def fail_selected(source, target, *args, **kwargs):
+    def fail_selected(
+        source: str | os.PathLike[str], target: str | os.PathLike[str], *args: Any, **kwargs: Any,
+    ) -> None:
         if target == link:
             assert selected.is_file()
             raise OSError("injected failure publishing the selected enablement link")
@@ -216,7 +228,7 @@ def test_enable_link_failure_does_not_strand_the_owned_unit(
     assert not (sd.wants / legacy.name).exists()
 
 
-def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(setup) -> None:
+def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(setup: _Setup) -> None:
     home, sd, rendered, execute = setup
     legacy = sd.legacy("older-payload")
     selected = sd.selected("older-payload")

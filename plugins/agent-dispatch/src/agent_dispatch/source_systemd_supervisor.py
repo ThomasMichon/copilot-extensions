@@ -63,9 +63,10 @@ def _read_profile(path: Path) -> tuple[dict[str, str], str]:
     from .registrar_discovery import _parse_env_file
 
     info = path.lstat()
+    getuid = getattr(os, "getuid", None)
     if (
         not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_PROFILE
-        or path.resolve(strict=True) != path or info.st_uid != os.getuid()
+        or getuid is None or path.resolve(strict=True) != path or info.st_uid != getuid()
     ):
         raise ValueError("native supervisor profile is not an ordinary owned file")
     with path.open("rb") as stream:

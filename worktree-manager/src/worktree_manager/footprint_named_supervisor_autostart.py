@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -27,7 +28,11 @@ _APP = "agent-dispatch"
 def _ordinary(path: Path, *, directory: bool = False) -> bool:
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    return kind(info.st_mode) and info.st_uid == os.getuid() and path.resolve(strict=True) == path
+    getuid = getattr(os, "getuid", None)
+    return (
+        getuid is not None and kind(info.st_mode) and info.st_uid == getuid()
+        and path.resolve(strict=True) == path
+    )
 
 
 def _read(path: Path) -> bytes:
@@ -128,9 +133,10 @@ def _render(home: Path, root: Path, name: str) -> bytes:
         [str(launcher), "__source-systemd-supervisor", "render", name], cwd=root, env=env,
         timeout=20, max_stdout_bytes=_LIMIT, max_stderr_bytes=4096, binary=True,
     )
-    if output.returncode or not output.stdout.startswith(_MARKER.encode("ascii")):
+    body = output.stdout
+    if output.returncode or not isinstance(body, bytes) or not body.startswith(_MARKER.encode("ascii")):
         raise ValueError("selected Dispatch slot does not qualify the named boot entry")
-    return output.stdout
+    return body
 
 
 def _same_link(path: Path, fragment: Path) -> bool:
@@ -140,6 +146,8 @@ def _same_link(path: Path, fragment: Path) -> bool:
 def _publish(
     backend: backends.SystemdBackend, name: str, body: bytes, initial: Mapping[str, str],
 ) -> str:
+    if sys.platform != "linux":
+        raise ValueError("named systemd registration requires Linux")
     directory = backend.unit_dir
     fragment = directory / name
     wants = directory / "default.target.wants"

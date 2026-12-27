@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import sys
 from pathlib import Path
@@ -49,9 +50,9 @@ def test_render_then_start_named_lane_without_loading_peers(
 ) -> None:
     root, profile = selected
     (profile.parent / "unrelated.env").write_text("not valid or selected\n", encoding="utf-8")
-    calls = []
+    calls: list[tuple[list[str], str, str, str]] = []
 
-    def launch(args):
+    def launch(args: argparse.Namespace) -> int:
         import os
 
         calls.append((

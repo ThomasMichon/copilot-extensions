@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from typing import cast
 
 from .delegated_waiter_contract import CALLBACK_COMMAND
 
@@ -12,16 +13,16 @@ def dispatch(argv: list[str]) -> int | None:
     if argv[:1] == ["__source-systemd-supervisor"] and not any(
         name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ
     ):
-        from .source_systemd_supervisor import command
+        from .source_systemd_supervisor import command as systemd_supervisor
 
-        return command(argv[1:])
+        return systemd_supervisor(argv[1:])
     if argv[:2] == ["supervise", "serve"] and "--source-candidate" in argv and not any(
         name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ
     ):
         from .supervise_registration_cli import build_profile_parser
 
         args = build_profile_parser().parse_args(argv)
-        return args.func(args)
+        return cast(int, args.func(args))
     if argv[:1] == ["__source-start"] and not any(
         name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ
     ):
@@ -38,7 +39,7 @@ def dispatch(argv: list[str]) -> int | None:
         parser = argparse.ArgumentParser(prog="agent-dispatch", allow_abbrev=False)
         register(parser.add_subparsers(dest="command", required=True))
         args = parser.parse_args(argv)
-        return args.func(args)
+        return cast(int, args.func(args))
     if argv[:1] == [CALLBACK_COMMAND]:
         from .delegated_waiter_callback import main
 
@@ -51,7 +52,7 @@ def dispatch(argv: list[str]) -> int | None:
         parser = argparse.ArgumentParser(prog="agent-dispatch", allow_abbrev=False)
         register_actions(parser.add_subparsers(dest="command", required=True))
         args = parser.parse_args(argv)
-        return args.func(args)
+        return cast(int, args.func(args))
     if (
         argv[:2] not in (["workers", "catalog"], ["workers", "save"])
         or any(name.startswith("AGENT_DISPATCH_TASK_") for name in os.environ)
@@ -64,4 +65,4 @@ def dispatch(argv: list[str]) -> int | None:
     workers = sub.add_parser("workers")
     register_commands(workers.add_subparsers(dest="workers_command", required=True))
     args = parser.parse_args(argv)
-    return args.func(args)
+    return cast(int, args.func(args))
