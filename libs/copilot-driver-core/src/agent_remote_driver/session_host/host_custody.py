@@ -231,10 +231,7 @@ async def reap_child(
             waiter = asyncio.ensure_future(child.wait())
         _done, pending = await asyncio.wait({waiter}, timeout=grace)
         if pending:
-            close = getattr(getattr(child, "_transport", None), "close", None)
-            if callable(close):
-                with contextlib.suppress(Exception):
-                    close()
+            _close_child_transport(child)
             await asyncio.wait({waiter}, timeout=grace)
     finally:
         if waiter is not None and not waiter.done():
@@ -257,16 +254,38 @@ def _kill_retained_child(child: Any) -> None:
             kill()
 
 
+def _close_child_transport(child: Any) -> None:
+    close = getattr(getattr(child, "_transport", None), "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
+
+
+async def _wait_local_child_exit(child: Any, deadline: float) -> object:
+    waiter = asyncio.ensure_future(child.wait())
+    try:
+        grace = max(0.0, min(_CHILD_PIPE_GRACE_S, deadline - time.monotonic()))
+        _, pending = await asyncio.wait({waiter}, timeout=grace)
+        if pending:
+            # wait() may be gated on a paused stdout transport even after
+            # the retained process exits. Close our pipes, not its wait status.
+            _close_child_transport(child)
+        return int(await waiter)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+
+
 async def drain_local_child_tree(child: Any) -> None:
     """Stop the dedicated Linux Host's own children, including adopted orphans."""
     from .host_shutdown import SHUTDOWN_DEADLINE_S, drain
 
-    waiter = asyncio.ensure_future(child.wait())
+    deadline = time.monotonic() + SHUTDOWN_DEADLINE_S
+    waiter = asyncio.create_task(_wait_local_child_exit(child, deadline))
     try:
         _kill_retained_child(child)
         remaining = await drain(
-            [(waiter, child.pid)], time.monotonic() + SHUTDOWN_DEADLINE_S,
-            require_pin=True,
+            [(waiter, child.pid)], deadline, require_pin=True,
         )
         if remaining:
             raise RuntimeError("Local Session Host descendant drain is incomplete")
