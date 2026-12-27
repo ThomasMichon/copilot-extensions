@@ -89,6 +89,8 @@ def deferred_command(
                 raise RuntimeError("Native POSIX setup requires the standard env utility")
             return [utility, "BASH_ENV=", *native]
         return native
+    if automatic_restore:
+        raise ValueError("Automatic restoration requires native post-setup admission")
     prefix = [
         sys.executable, "-m", "agent_worktrees.launch_seed_exec",
         "--record", str(record_path),

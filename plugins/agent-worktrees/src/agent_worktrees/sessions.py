@@ -1589,7 +1589,14 @@ def _stamp_mux_live_quiet(worktree_id: str, live: bool) -> None:
         # and durability before the next populate is preferred over off-loading.
         tracking.stamp_mux_live(worktree_id, live, sync=True)
         if not live:
-            psmux_hibernate_restore.record_explicit_stop(worktree_id)
+            owning_dir = tracking._owning_tracking_dir(worktree_id)
+            yaml_path = owning_dir / f"{worktree_id}.yaml"
+            owning_project: str | None = None
+            if yaml_path.is_file():
+                owning_project = tracking.load_record(yaml_path).repo or owning_dir.parent.name
+            elif owning_dir.name == "worktrees":
+                owning_project = owning_dir.parent.name
+            psmux_hibernate_restore.record_explicit_stop(worktree_id, project=owning_project)
     except Exception:
         pass
 

@@ -949,6 +949,34 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
     assert len(seen_native) == 1 and seen_native[0]["automatic_restore"] is True
     assert "-LaunchAutomaticRestore" in built
 
+    # Legacy setup without native post-setup admission must fail closed for automatic restoration.
+    monkeypatch.setattr(launch_seed_exec, "_native_setup_command", lambda *_a, **_kw: None)
+    with pytest.raises(ValueError, match="native post-setup admission"):
+        launch_seed_exec.deferred_command(
+            ["pwsh", "-File", "tools/setup/setup.ps1"],
+            yaml_path,
+            admission_only=True,
+            native_resume_session=HEAD_UUID,
+            automatic_restore=True,
+            mux=True,
+        )
+
+    # Cross-project hard Stop records the Stop marker under the owning project (not ambient).
+    other_root = tmp_path / "other-owner" / "worktrees"
+    other_root.mkdir(parents=True)
+    other_rec = _make_record(tmp_path, worktree_id="xproj-stop-1")
+    other_rec.repo = "other-owner"
+    tracking.save_record(other_rec, other_root / "xproj-stop-1.yaml")
+    monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda _wid, repo=None: other_root)
+    monkeypatch.setattr(tracking, "stamp_mux_live", lambda *_a, **_kw: None)
+    try:
+        with project_context.project_scope("ambient-proj"):
+            sessions._stamp_mux_live_quiet("xproj-stop-1", False)
+        assert restore.has_explicit_stop("xproj-stop-1", project="other-owner") is True
+        assert restore.has_explicit_stop("xproj-stop-1", project="ambient-proj") is False
+    finally:
+        restore.clear_explicit_stop("xproj-stop-1", project="other-owner")
+
 
 def test_governance_deferral_requeues_restore_candidate_until_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
