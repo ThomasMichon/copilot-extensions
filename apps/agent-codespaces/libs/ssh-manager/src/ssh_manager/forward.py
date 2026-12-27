@@ -30,6 +30,7 @@ import math
 import socket
 
 from .config_sources import SSHConfig
+from .local_endpoint import _SocketLease
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
@@ -72,6 +73,7 @@ def build_forward_ssh_args(
     reverse_forwards: list[str] | None = None,
     extra_options: dict[str, str] | None = None,
     exit_on_forward_failure: bool | None = None,
+    _unix_lease: _SocketLease | None = None,
 ) -> list[str]:
     """Build the ``ssh -N`` argv for a dedicated forward process.
 
@@ -94,10 +96,13 @@ def build_forward_ssh_args(
     live relay for the whole session -- and a ``refresh()`` brings both the ``-L``
     endpoint and the ``-R`` relay back together after a transport drop.
     """
-    if local_port is None and not reverse_forwards:
+    if _unix_lease is not None and local_port is not None:
+        raise ValueError("local socket and local port are mutually exclusive")
+    local_forward = local_port is not None or _unix_lease is not None
+    if not local_forward and not reverse_forwards:
         raise ValueError("at least one local or reverse forward is required")
-    if local_port is not None and remote_port is None:
-        raise ValueError("remote_port is required when local_port is set")
+    if local_forward and remote_port is None:
+        raise ValueError("remote_port is required for a local forward")
 
     args = ["ssh"]
     if config.config_file:
@@ -132,15 +137,29 @@ def build_forward_ssh_args(
     # it sees, and command-line options beat the ``-F`` config file, so neither
     # a generated config nor an option map can override the per-shape choice.
     if exit_on_forward_failure is None:
-        exit_on_forward_failure = local_port is not None and not reverse_forwards
+        exit_on_forward_failure = local_forward and not reverse_forwards
     args += ["-o", f"ExitOnForwardFailure={'yes' if exit_on_forward_failure else 'no'}"]
+    decided = _FORWARD_DECIDED_OPTIONS
+    if _unix_lease is not None:
+        _unix_lease.check_directory()
+        decided |= {
+            "streamlocalbindmask", "streamlocalbindunlink", "forkafterauthentication", "ignoreunknown",
+        }
+        args += [
+            "-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no",
+            # IgnoreUnknown predates Unix forwarding; older clients can't
+            # background from profile config and ignore only this newer knob.
+            "-o", "IgnoreUnknown=ForkAfterAuthentication", "-o", "ForkAfterAuthentication=no",
+        ]
     for key, val in [*config.extra_options.items(), *(extra_options or {}).items()]:
         # Control and per-shape forward options are decided above.
-        if key.lower() in _FORWARD_DECIDED_OPTIONS:
+        if key.lower() in decided:
             continue
         args += ["-o", f"{key}={val}"]
     if local_port is not None:
         args += ["-L", f"127.0.0.1:{local_port}:{remote_host}:{remote_port}"]
+    elif _unix_lease is not None:
+        args += ["-L", f"{_unix_lease.path}:{remote_host}:{remote_port}"]
     for spec in reverse_forwards or []:
         args += ["-R", spec]
     args.append(config.ssh_target)

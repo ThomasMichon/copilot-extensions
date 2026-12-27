@@ -589,9 +589,8 @@ class _SessionStartMixin:
                             ),
                             copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                         ),
-                        remote_cwd=remote_cwd,
-                        model=model,
-                        effort=effort,
+                        remote_cwd=remote_cwd, controller_cwd=controller_cwd,
+                        model=model, effort=effort,
                         parity_fault_result=session.parity_fault_result,
                     )
                 except Exception as exc:
@@ -717,9 +716,8 @@ class _SessionStartMixin:
                         mcp_servers=mcp_servers,
                         spawner=cs_spawner,
                         remote_child_argv=remote_argv,
-                        remote_cwd=remote_cwd,
-                        model=model,
-                        effort=effort,
+                        remote_cwd=remote_cwd, controller_cwd=controller_cwd,
+                        model=model, effort=effort,
                         parity_fault_result=session.parity_fault_result,
                     )
             elif self._is_codespace_target(target):
@@ -770,12 +768,16 @@ class _SessionStartMixin:
                         mode="process",
                         boundary=getattr(target, "type", "unknown"),
                     )
+                    from .acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
+                    repo_hint = await resolve_local_repo_hint(
+                        target, local_cwd=getattr(target, "cwd", None),
+                        caller_session_id=session.caller_session_id,
+                        affinity_id=session.caller_id, remote=(target.type != "local"),
+                    )
+                    client_opts = await prepare_caller_acp_options(client_preferences(target), repo_hint)
                     client = core.AcpClient(
-                        on_event=on_acp_event,
-                        on_permission=permission_callback,
-                        model_override=model,
-                        effort_override=effort,
-                        **client_preferences(target),
+                        on_event=on_acp_event, on_permission=permission_callback,
+                        model_override=model, effort_override=effort, **client_opts,
                     )
                     if permission_callback:
                         client.auto_approve = False

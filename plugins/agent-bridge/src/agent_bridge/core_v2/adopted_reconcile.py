@@ -158,9 +158,12 @@ async def probe_adopted_turn_state(
                     host_start_ticks=str(reg.host_start_ticks),
                     boot_id=reg.boot_id,
                 )
+                from .transports import tunnel_dial
+
+                connect_host, connect_port = tunnel_dial(tunnel)
                 observed = await far_side_client.inspect(
-                    tunnel.local_host,
-                    tunnel.local_port,
+                    connect_host,
+                    connect_port,
                     auth,
                     expected,
                     timeout=adopted_turn.INSPECT_TIMEOUT_S,

@@ -391,6 +391,7 @@ class ToolchainLock:
         self.provenance = provenance
         self._marker_environment: dict[str, str] | None = None
         self._deadline = deadline
+        self._verified_build_requires: set[tuple[str, ...]] = set()
 
     @property
     def generator(self) -> str:
@@ -951,16 +952,13 @@ def _assert_toolchain_satisfies_build_requires(
     dependency JSON through an invocation-owned file retained until the child
     settles, avoiding native command-line limits; ordinary callers use stdin."""
     requires = _read_build_system_requires(source_dir)
+    requires_key = tuple(requires)
+    if run is None and requires_key in getattr(toolchain, "_verified_build_requires", ()):
+        return
     if run is None and deadline is not None and toolchain._marker_environment is None:
         toolchain._marker_environment = _query_marker_environment(toolchain.venv_python, deadline=deadline)
     marker_environment = toolchain.marker_environment if run is None else None
-    payload = json.dumps(
-        {
-            "requires": requires,
-            "locked_packages": toolchain.packages,
-            "marker_environment": marker_environment,
-        }
-    )
+    payload = json.dumps({"requires": requires, "locked_packages": toolchain.packages, "marker_environment": marker_environment})
     if run is not None:
         with tempfile.TemporaryDirectory(prefix="build-requires-") as temporary:
             payload_path = Path(temporary) / "requirements.json"
@@ -988,7 +986,6 @@ def _assert_toolchain_satisfies_build_requires(
             f"{toolchain.venv_python} produced non-JSON output: {exc}"
         ) from exc
     if not outcome.get("ok"):
-        raise ArtifactBuildError(
-            f"{source_dir}: "
-            f"{outcome.get('error', 'unknown build-requirement verification failure')}"
-        )
+        raise ArtifactBuildError(f"{source_dir}: {outcome.get('error', 'unknown build-requirement verification failure')}")
+    if run is None and hasattr(toolchain, "_verified_build_requires"):
+        toolchain._verified_build_requires.add(requires_key)

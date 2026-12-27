@@ -166,6 +166,7 @@ All defaults/types below come from `ServiceConfig` and its nested models:
 | `session_host_unexpected_reap_seconds`, `session_host_active_reap_seconds` | Integers `60`, `1800` for supported legacy Hosts; new core ACP Hosts do not expire from disconnect/status alone. Existing native child custody remains required. |
 | `live_stall_interrupt_after_s` | Integer `900`; nonpositive disables threshold-based interruption. |
 | `session_modes` | Native `SessionModes` object; see `preference_models.py` and existing machine-config session-mode section. |
+| `acp_defaults` | Native `AcpDefaults` object (`model`, `reasoning_effort`, both optional non-empty strings; default unset). Optional `<config_dir>/acp-defaults.json` provides a machine-local JSON drop-in with the same schema, overridden per field by `config.yaml#acp_defaults` and in-repo `RepoBridgeConfig.acp_defaults`. |
 | `remote_acp`, `remote_acp_bindings`, `remote_acp_auth_sources` | Maps of target/binding/approval objects from `remote_acp_config.py`; protected remote relationship and credential-custody inputs. |
 | `local_execution_space` | Native execution identity selector from `execution_identity_models.py`, not hostname or portable preference. |
 | `preference_source` | `caller-settings` default or `target-settings`; protected preference-source contract inherited from `PreferencePolicyFields`. |

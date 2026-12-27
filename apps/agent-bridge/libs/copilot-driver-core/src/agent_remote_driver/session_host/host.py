@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
@@ -103,7 +103,8 @@ class SessionHost:
                  preference_receipt: dict[str, Any] | None = None,
                  lifetime_policy: str = "legacy",
                  v2_auth: host_auth.HostAuth | None = None,
-                 drain_complete: Callable[[], None] | None = None) -> None:
+                 drain_complete: Callable[[], None] | None = None,
+                 local_child_drain: Callable[[], Awaitable[None]] | None = None) -> None:
         if lifetime_policy not in {"legacy", "acp", "cli"}:
             raise ValueError("Unsupported Session Host lifetime policy")
         if v2_auth is not None and (not isinstance(v2_auth, host_auth.HostAuth) or nonce):
@@ -112,6 +113,7 @@ class SessionHost:
             raise ValueError("CLI lifetime requires its exact native termination owner")
         self._lifetime_policy = lifetime_policy
         self._child = child
+        self.local_child_drain = local_child_drain
         self._inspection_generation = secrets.token_hex(16)
         self._last_child_frame_at: float | None = None
         self._preference_receipt = validate_receipt(preference_receipt, child.pid or 0)
@@ -710,6 +712,9 @@ class SessionHost:
 
     async def _terminate_child(self) -> None:
         """Explicit, sanctioned reap (goal 1's only allowed termination path)."""
+        if self.local_child_drain is not None:
+            await self.local_child_drain()
+            return
         rc = self._child.returncode
         if rc is not None:
             return

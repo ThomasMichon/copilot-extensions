@@ -55,8 +55,12 @@ class ColdManager:
         return self.result
 
 
+PolicyCommands = list[tuple[str, list[str], str | None]]
+Boundary = tuple[ModuleType, ColdManager, PolicyCommands]
+
+
 @pytest.fixture
-def boundary(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, ColdManager, list]:
+def boundary(monkeypatch: pytest.MonkeyPatch) -> Boundary:
     def unavailable(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("SSH policy query must not use local policy or agent preparation")
 
@@ -87,7 +91,7 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, ColdManager, 
         "repository_policy", AgentHostingError=HostingRefused,
         require_agent_hosting=unavailable, validate_hosting_result=unavailable,
     )
-    commands: list[tuple[str, list[str], str | None]] = []
+    commands: PolicyCommands = []
 
     def command(project: str, arguments: list[str], shell: str | None) -> str:
         commands.append((project, arguments, shell))
@@ -136,7 +140,7 @@ def target(**changes: Any) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_cold_policy_query_connects_before_exec(boundary: tuple) -> None:
+def test_cold_policy_query_connects_before_exec(boundary: Boundary) -> None:
     policy, manager, commands = boundary
     result = run(policy.query_ssh_policy(target(), operation="launch"))
     assert result == {"version": 1, "allowed": True}
@@ -151,7 +155,7 @@ def test_cold_policy_query_connects_before_exec(boundary: tuple) -> None:
     ], None)]
 
 
-def test_policy_query_preserves_existing_connection_forwards(boundary: tuple) -> None:
+def test_policy_query_preserves_existing_connection_forwards(boundary: Boundary) -> None:
     policy, manager, _commands = boundary
     manager.connected = True
     manager.forwards = ["-R 12345:127.0.0.1:23456"]
@@ -164,7 +168,7 @@ def test_policy_query_preserves_existing_connection_forwards(boundary: tuple) ->
     OSError("connection unavailable"), ConnectionError("connection unavailable"),
     TimeoutError("connection unavailable"), AsyncDeadlineError("connection unavailable"),
 ], ids=["os-error", "connection-error", "timeout", "async-timeout"])
-def test_connection_failure_is_explicit_before_policy_exec(boundary: tuple, failure: BaseException) -> None:
+def test_connection_failure_is_explicit_before_policy_exec(boundary: Boundary, failure: BaseException) -> None:
     policy, manager, _commands = boundary
     manager.failure = failure
     with pytest.raises(HostingRefused, match="SSH policy check") as refused:
@@ -178,7 +182,7 @@ def test_connection_failure_is_explicit_before_policy_exec(boundary: tuple, fail
     SimpleNamespace(timed_out=False, exit_code=2, stdout="", stderr="receiver refused"),
     SimpleNamespace(timed_out=False, exit_code=0, stdout="{invalid", stderr=""),
 ], ids=["timeout", "receiver-refused", "invalid-json"])
-def test_connected_receiver_failure_never_returns_allow(boundary: tuple, result: Any) -> None:
+def test_connected_receiver_failure_never_returns_allow(boundary: Boundary, result: Any) -> None:
     policy, manager, _commands = boundary
     manager.result = result
     with pytest.raises(HostingRefused):
@@ -186,7 +190,7 @@ def test_connected_receiver_failure_never_returns_allow(boundary: tuple, result:
     assert [name for name, _ in manager.calls] == ["connect", "exec"]
 
 
-def test_unexpected_connection_bug_is_not_hidden_as_policy_refusal(boundary: tuple) -> None:
+def test_unexpected_connection_bug_is_not_hidden_as_policy_refusal(boundary: Boundary) -> None:
     policy, manager, _commands = boundary
     manager.failure = RuntimeError("unexpected connection-owner defect")
     with pytest.raises(RuntimeError, match="unexpected connection-owner defect"):
@@ -198,7 +202,7 @@ def test_unexpected_connection_bug_is_not_hidden_as_policy_refusal(boundary: tup
     "missing-client", "invalid-config", "empty-config", "profile-timeout",
 ])
 def test_real_profile_resolution_failure_is_a_hosting_refusal(
-    boundary: tuple, monkeypatch: pytest.MonkeyPatch, condition: str,
+    boundary: Boundary, monkeypatch: pytest.MonkeyPatch, condition: str,
 ) -> None:
     policy, manager, _commands = boundary
     config = sys.modules["promotion_ssh_manager.config_sources"]
@@ -214,10 +218,10 @@ def test_real_profile_resolution_failure_is_a_hosting_refusal(
             raise config.subprocess.TimeoutExpired(arguments, 30)
         return SimpleNamespace(
             returncode=255 if condition == "invalid-config" else 0,
-            stdout="", stderr="invalid SSH configuration" if condition == "invalid-config" else "",
+            stdout=b"", stderr=b"invalid SSH configuration" if condition == "invalid-config" else b"",
         )
 
-    monkeypatch.setattr(config.subprocess, "run", resolve)
+    monkeypatch.setattr(config, "run_caller_owned", resolve)
 
     async def connect(host: str, source: Any, **options: Any) -> None:
         assert manager.under_deadline

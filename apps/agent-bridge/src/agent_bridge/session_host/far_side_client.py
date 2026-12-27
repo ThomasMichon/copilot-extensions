@@ -15,7 +15,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from agent_remote_driver.session_host import host_auth, host_shutdown, inspection
 from agent_remote_driver.session_host import protocol as proto
@@ -24,6 +24,9 @@ from agent_remote_driver.session_host.strict_json import StrictJsonError, strict
 from agent_remote_driver.session_preferences import MAX_RECEIPT_BYTES, validate_receipt
 
 from .far_side_v2 import VERSION, FarSideError, _int_in, _obj, _require
+
+if TYPE_CHECKING:
+    from ssh_manager import UnixEndpoint
 
 # A terminating Host answers within its shutdown deadline plus the ``X``
 # write bound; the margin covers the forward and the handshake.
@@ -126,7 +129,7 @@ async def _close(writer: asyncio.StreamWriter) -> None:
 
 
 async def _exchange(
-    connect_host: str, connect_port: int, limit: int, timeout: float,
+    connect_host: str | UnixEndpoint, connect_port: int | None, limit: int, timeout: float,
     body: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[_T]],
     *, keep_open: Callable[[_T], bool] = lambda _result: False,
 ) -> _T:
@@ -141,9 +144,16 @@ async def _exchange(
         loop = asyncio.get_running_loop()
         reader = _EofTrackingReader(limit=limit)
         protocol = asyncio.StreamReaderProtocol(reader)
-        transport, _ = await loop.create_connection(
-            lambda: protocol, connect_host, connect_port,
-        )
+        if isinstance(connect_host, str) and connect_port is not None:
+            transport, _ = await loop.create_connection(
+                lambda: protocol, connect_host, connect_port,
+            )
+        else:
+            from ssh_manager import UnixEndpoint
+
+            if not isinstance(connect_host, UnixEndpoint) or connect_port is not None:
+                raise FarSideError("bad-arguments")
+            transport, _ = await connect_host.connect(loop, lambda: protocol)
         writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         return await body(reader, writer)
 
@@ -166,7 +176,7 @@ async def _exchange(
 
 
 async def inspect(
-    connect_host: str, connect_port: int, auth: host_auth.HostAuth,
+    connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = INSPECT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """One authenticated inspection over an existing route; never retries.
@@ -228,7 +238,7 @@ def _parse_hello(payload: bytes) -> Hello:
 
 
 async def open_attach(
-    connect_host: str, connect_port: int, auth: host_auth.HostAuth,
+    connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, last_acked: int,
     timeout: float = ATTACH_TIMEOUT_S,
 ) -> Attachment:
@@ -255,7 +265,7 @@ async def open_attach(
 
 
 async def terminate(
-    connect_host: str, connect_port: int, auth: host_auth.HostAuth,
+    connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = TERMINATE_TIMEOUT_S,
 ) -> tuple[str, int]:
     """Ask the Host to shut down; return its MAC-verified ``(status, remaining)``.

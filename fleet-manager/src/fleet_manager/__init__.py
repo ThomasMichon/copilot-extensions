@@ -1,6 +1,6 @@
 """Non-mutating fleet planning; no provider, server or credential side effects."""
 
-__version__ = "0.7.8-dev2"
+__version__ = "0.7.9-dev1"
 
 from .planning import PlanError, plan, verify_plan
 

@@ -6,7 +6,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
+from typing import Any
 
 from artifact_source_build import PromotionArtifactError
 
@@ -14,6 +17,22 @@ INDEX_NAME = "python-artifacts.json"
 INDEX_SCHEMA = "copilot-extensions.promotion-python-artifacts"
 INDEX_LIMIT = 1 << 20
 _ATTESTATION_TIMEOUT = 120
+_TRUST_FETCH_TIMEOUT = 20
+_TRUST_FETCH_BACKOFF = (1.0, 2.0)
+_TRUST_REFRESH_LOCK = threading.Lock()
+_TRUST_CACHE_ENV = ("GH_CONFIG_DIR", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA", "APPDATA", "USERPROFILE")
+_TrustRefresh = tuple[object, tuple[str | None, ...]]
+_last_trust_refresh: _TrustRefresh | None = None
+_TRUST_MIRROR = r"https://(?:tuf-repo\.github\.com|tuf-repo-cdn\.sigstore\.dev)/[^ \",]+"
+_TRANSIENT_TRUST_FETCH = re.compile(
+    r"^Failed to verify the TUF repository: "
+    r"(?:failed to create TUF client|failed to retrieve trusted root trusted_root\.json via TUF): "
+    rf".*(?:failed to download {_TRUST_MIRROR}, http status code: (?P<status>5[0-9]{{2}})|"
+    rf'Get "{_TRUST_MIRROR}": .*'
+    r"(?P<network>context deadline exceeded(?: \(Client\.Timeout exceeded while awaiting headers\))?|"
+    r"i/o timeout|TLS handshake timeout|connection reset by peer|connection refused|"
+    r"temporary failure in name resolution|unexpected EOF|EOF))$"
+)
 _VERIFIER_INIT_ERRORS = {
     "Error: failed to choose verifier based on provided bundle issuer: "
     "public good verifier is not available (initialization may have failed)",
@@ -24,18 +43,20 @@ _VERIFIER_INIT_ERRORS = {
 def _gh(
     argv: list[str], *, verification: bool = False, binary: bool = False,
     timeout: float = _ATTESTATION_TIMEOUT,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[Any]:
     env = os.environ.copy()
+    env["GH_HOST"] = "github.com"
     if verification and "ARTIFACT_VERIFY_TOKEN" in env:
         env["GH_TOKEN"] = env["ARTIFACT_VERIFY_TOKEN"]
     env.pop("ARTIFACT_VERIFY_TOKEN", None)
-    return subprocess.run(
+    result: subprocess.CompletedProcess[Any] = subprocess.run(
         ["gh", *argv], capture_output=True, text=not binary, env=env, timeout=timeout,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
+    return result
 
 
-def _check(result: subprocess.CompletedProcess) -> str:
+def _check(result: subprocess.CompletedProcess[Any]) -> Any:
     if result.returncode:
         raise PromotionArtifactError(
             f"gh failed ({result.returncode}):\n{result.stdout}\n{result.stderr}"
@@ -43,9 +64,60 @@ def _check(result: subprocess.CompletedProcess) -> str:
     return result.stdout
 
 
+def _refresh_trust_metadata(
+    invoke: Callable[..., subprocess.CompletedProcess[str]], deadline: float, previous: _TrustRefresh | None,
+) -> bool:
+    global _last_trust_refresh
+
+    argv = ["attestation", "trusted-root", "--hostname", "github.com", "--verify-only"]
+    cache = None if os.getenv("CODESPACES") == "true" else tuple(os.getenv(key) for key in _TRUST_CACHE_ENV)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _TRUST_REFRESH_LOCK.acquire(timeout=remaining):
+        return False
+    last_failure = None
+    try:
+        current = _last_trust_refresh
+        if (
+            cache is not None and current is not None and current is not previous
+            and current[0] is invoke and current[1] == cache
+        ):
+            return time.monotonic() < deadline
+        for delay in (0.0, *_TRUST_FETCH_BACKOFF):
+            if deadline - time.monotonic() <= delay:
+                break
+            if delay:
+                time.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                result = invoke(argv, verification=True, timeout=min(_TRUST_FETCH_TIMEOUT, remaining))
+            except subprocess.TimeoutExpired:
+                last_failure = "trust fetch subprocess timed out"
+                continue
+            if result.returncode == 0:
+                if cache is not None:
+                    _last_trust_refresh = (invoke, cache)
+                return True
+            transient = _TRANSIENT_TRUST_FETCH.fullmatch(result.stderr.strip())
+            if result.returncode != 1 or transient is None:
+                _check(result)
+            else:
+                status = transient["status"]
+                last_failure = f"HTTP {status}" if status else transient["network"]
+        if last_failure is not None:
+            raise PromotionArtifactError(
+                f"Sigstore trust metadata fetch exhausted its transport retry budget; last failure: {last_failure}"
+            )
+        return False
+    finally:
+        _TRUST_REFRESH_LOCK.release()
+
+
 def verify_attestation_subject(
     path: Path, *, repository: str, signer_digest: str, source_digest: str,
-    source_ref: str, runner=None,
+    source_ref: str, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Authenticate one immutable subject against the pinned hosted producer."""
     if (
@@ -64,15 +136,25 @@ def verify_attestation_subject(
         "--source-ref", source_ref, "--deny-self-hosted-runners",
     ]
     invoke = runner or _gh
-    deadline = time.monotonic() + _ATTESTATION_TIMEOUT
-    result = invoke(argv, verification=True)
+    previous = _last_trust_refresh
+    started = time.monotonic()
+    expires = started + _ATTESTATION_TIMEOUT if deadline is None else min(deadline, started + _ATTESTATION_TIMEOUT)
+    if expires <= started:
+        raise PromotionArtifactError("Attestation verification deadline expired before launch")
+    result = (
+        invoke(argv, verification=True) if deadline is None
+        else invoke(argv, verification=True, timeout=expires - started)
+    )
     error_lines = result.stderr.strip().splitlines()
-    if result.returncode == 1 and error_lines and error_lines[-1] in _VERIFIER_INIT_ERRORS:
-        remaining = deadline - time.monotonic()
+    if (
+        result.returncode == 1 and error_lines and error_lines[-1] in _VERIFIER_INIT_ERRORS
+        and _refresh_trust_metadata(invoke, expires, previous)
+    ):
+        remaining = expires - time.monotonic()
         if remaining > 0:
             print(
-                "gh attestation: Sigstore verifier initialization unavailable; "
-                "retrying once with unchanged policy and remaining deadline",
+                "gh attestation: Sigstore trust metadata refreshed and verified; "
+                "resuming pinned verification within the original deadline",
                 file=sys.stderr,
             )
             result = invoke(argv, verification=True, timeout=remaining)

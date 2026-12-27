@@ -9,11 +9,15 @@ import subprocess
 import sys
 import time
 import zipfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
+from typing import Any, TypedDict
 
 import core_release_inputs as intake
 import promotion_python_artifacts as artifacts
 import pytest
+from installer_wheel_snapshot import WheelSnapshot, retain_wheel_inputs
 from test_core_native_delivery import delivery  # noqa: F401
 from test_promotion_artifact_readiness import HostedRelease
 from test_promotion_python_artifacts import _wheel_bytes
@@ -25,8 +29,24 @@ MAIN = "d" * 40
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class IntakeOptions(TypedDict):
+    repository: str
+    dev_head: str
+    main_head: str
+    content_tree: str
+    is_ancestor: Callable[[str, str], bool]
+    deadline: float
+    max_bytes: int
+    max_wheels: int
+
+
+Delivery = tuple[ModuleType, dict[str, Any], object]
+Release = tuple[ModuleType, dict[str, Any], HostedRelease, list[str], dict[str, Any], IntakeOptions]
+Reconstruction = tuple[dict[str, Any], HostedRelease, list[str]]
+
+
 @pytest.fixture
-def release(tmp_path, monkeypatch, delivery):  # noqa: F811
+def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: Delivery) -> Release:  # noqa: F811
     producer, arguments, _calls = delivery
     directory = tmp_path / "release-assets"
     directory.mkdir()
@@ -53,10 +73,15 @@ def release(tmp_path, monkeypatch, delivery):  # noqa: F811
             "id": number, "name": path.name, "state": "uploaded", "size": len(data),
             "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "payload": data,
         }
-    proofs = []
+    proofs: list[str] = []
 
-    def verify(path, *, repository, signer_digest, source_digest, source_ref, runner):
+    def verify(
+        path: Path, *, repository: str, signer_digest: str, source_digest: str, source_ref: str,
+        runner: Callable[..., subprocess.CompletedProcess[Any]], deadline: float | None = None,
+    ) -> None:
         proofs.append(path.name)
+        if getattr(runner, "__self__", None) is not server:
+            assert deadline == options["deadline"]
         assert path.read_bytes() == server.assets[path.name]["payload"]
         assert (repository, signer_digest, source_digest, source_ref) == (
             "example/plugins", SIGNER, SIGNER, "refs/heads/main",
@@ -64,7 +89,7 @@ def release(tmp_path, monkeypatch, delivery):  # noqa: F811
 
     monkeypatch.setattr(intake, "_gh", server.gh)
     monkeypatch.setattr(intake, "verify_attestation_subject", verify)
-    options = {
+    options: IntakeOptions = {
         "repository": "example/plugins", "dev_head": DEV, "main_head": MAIN,
         "content_tree": TREE, "is_ancestor": lambda ancestor, descendant: (
             ancestor == SIGNER and descendant == MAIN
@@ -74,7 +99,7 @@ def release(tmp_path, monkeypatch, delivery):  # noqa: F811
     return producer, arguments, server, proofs, entry, options
 
 
-def test_release_intake_feeds_existing_core_producer(release):
+def test_release_intake_feeds_existing_core_producer(release: Release) -> None:
     producer, arguments, server, proofs, entry, options = release
     destination = arguments["destination"]
     arguments["destination"] = destination.with_name("staged-delivery.zip")
@@ -96,7 +121,7 @@ def test_release_intake_feeds_existing_core_producer(release):
 
 
 @pytest.fixture
-def reconstruction(release, tmp_path):
+def reconstruction(release: Release, tmp_path: Path) -> Iterator[Reconstruction]:
     _producer, arguments, server, proofs, entry, options = release
     with zipfile.ZipFile(io.BytesIO(server.assets[entry["filename"]]["payload"])) as archive:
         manifest_data = archive.read("manifest.json")
@@ -107,7 +132,7 @@ def reconstruction(release, tmp_path):
     extra.write_bytes(_wheel_bytes("extra", "1.0"))
     paths[extra.name] = extra
     expected[extra.name] = "sha256:" + hashlib.sha256(extra.read_bytes()).hexdigest()
-    with intake.retain_wheel_inputs(
+    with retain_wheel_inputs(
         paths, expected, max_wheels=256, max_archive_bytes=4 << 20,
         max_total_bytes=4 << 20, max_snapshot_bytes=4 << 20,
         deadline=options["deadline"],
@@ -118,7 +143,7 @@ def reconstruction(release, tmp_path):
         }, server, proofs
 
 
-def test_reconstructed_core_matches_source_and_remains_available_for_attestation(reconstruction):
+def test_reconstructed_core_matches_source_and_remains_available_for_attestation(reconstruction: Reconstruction) -> None:
     options, server, proofs = reconstruction
     with intake.retain_reconstructed_core(**options) as path:
         assert path.read_bytes() == server.assets[options["entry"]["filename"]]["payload"]
@@ -135,7 +160,7 @@ def test_reconstructed_core_matches_source_and_remains_available_for_attestation
     "digest", "identity", "filename", "version", "manifest", "missing-wheel",
     "bytes", "count", "deadline",
 ])
-def test_reconstruction_refuses_changed_or_over_budget_inputs(reconstruction, failure):
+def test_reconstruction_refuses_changed_or_over_budget_inputs(reconstruction: Reconstruction, failure: str) -> None:
     options, _server, _proofs = reconstruction
     options = dict(options)
     options["entry"] = dict(options["entry"])
@@ -167,20 +192,22 @@ def test_reconstruction_refuses_changed_or_over_budget_inputs(reconstruction, fa
         pytest.fail("unmatched core bytes were exposed")
 
 
-def test_reconstruction_holds_its_subject_until_exit(reconstruction):
+def test_reconstruction_holds_its_subject_until_exit(reconstruction: Reconstruction) -> None:
     options, _server, _proofs = reconstruction
     with pytest.raises((ValueError, OSError)), intake.retain_reconstructed_core(**options) as path:
         path.write_bytes(b"changed")
 
 
-def test_reconstruction_obeys_its_own_deadline_during_final_wheel_check(reconstruction, monkeypatch):
+def test_reconstruction_obeys_its_own_deadline_during_final_wheel_check(
+    reconstruction: Reconstruction, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     options, _server, _proofs = reconstruction
     deadline = time.monotonic() + 10
     assert deadline < options["wheels"]._deadline
-    verify = intake.WheelSnapshot.verify
-    calls = []
+    verify = WheelSnapshot.verify
+    calls: list[None] = []
 
-    def expire_during_final_check(snapshot):
+    def expire_during_final_check(snapshot: WheelSnapshot) -> None:
         calls.append(None)
         if len(calls) == 3:
             with monkeypatch.context() as scope:
@@ -188,14 +215,14 @@ def test_reconstruction_obeys_its_own_deadline_during_final_wheel_check(reconstr
                 return verify(snapshot)
         return verify(snapshot)
 
-    monkeypatch.setattr(intake.WheelSnapshot, "verify", expire_during_final_check)
+    monkeypatch.setattr(WheelSnapshot, "verify", expire_during_final_check)
     with pytest.raises(ValueError, match="deadline"):
         with intake.retain_reconstructed_core(**(options | {"deadline": deadline})):
             pass
     assert len(calls) == 3
 
 
-def test_reconstruction_rejects_a_different_retained_wheel(reconstruction, tmp_path):
+def test_reconstruction_rejects_a_different_retained_wheel(reconstruction: Reconstruction, tmp_path: Path) -> None:
     options, _server, _proofs = reconstruction
     original = options["wheels"]
     name = json.loads(options["manifest_data"])["wheels"][0]["filename"]
@@ -205,7 +232,7 @@ def test_reconstruction_rejects_a_different_retained_wheel(reconstruction, tmp_p
     paths[name] = changed
     expected = dict(original.digests)
     expected[name] = "sha256:" + hashlib.sha256(changed.read_bytes()).hexdigest()
-    with intake.retain_wheel_inputs(
+    with retain_wheel_inputs(
         paths, expected, max_wheels=256, max_archive_bytes=4 << 20,
         max_total_bytes=4 << 20, max_snapshot_bytes=4 << 20, deadline=options["deadline"],
     ) as snapshot:
@@ -214,7 +241,7 @@ def test_reconstruction_rejects_a_different_retained_wheel(reconstruction, tmp_p
             pytest.fail("different wheel was exposed")
 
 
-def test_authenticated_core_still_requires_the_selected_source(release):
+def test_authenticated_core_still_requires_the_selected_source(release: Release) -> None:
     producer, arguments, _server, _proofs, _entry, options = release
     source = arguments["source"] / "plugins" / "agent-sample" / "src" / "agent_sample" / "__init__.py"
     source.write_text("VALUE = 2\n", encoding="utf-8")
@@ -229,7 +256,9 @@ def test_authenticated_core_still_requires_the_selected_source(release):
 @pytest.mark.parametrize("failure", [
     "missing", "permission", "bundle-digest", "bundle-signature", "source", "ancestry", "manifest-identity",
 ])
-def test_release_intake_rejects_untrusted_or_unavailable_inputs(release, monkeypatch, failure):
+def test_release_intake_rejects_untrusted_or_unavailable_inputs(
+    release: Release, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
     _producer, _arguments, server, proofs, entry, options = release
     if failure == "missing":
         server.release = None
@@ -246,20 +275,20 @@ def test_release_intake_rejects_untrusted_or_unavailable_inputs(release, monkeyp
         data = json.dumps(index).encode()
         asset.update(payload=data, size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
     elif failure == "bundle-signature":
-        original = intake.verify_attestation_subject
+        original_verify = intake.verify_attestation_subject
 
-        def verify(path, **identity):
+        def verify(path: Path, **identity: Any) -> None:
             if path.name == entry["filename"]:
                 raise artifacts.PromotionArtifactError("bundle signature refused")
-            return original(path, **identity)
+            original_verify(path, **identity)
 
         monkeypatch.setattr(intake, "verify_attestation_subject", verify)
     else:
-        original = server.gh
+        original_request = server.gh
         bundle_id = str(server.assets[entry["filename"]]["id"])
 
-        def gh(argv, **kwargs):
-            result = original(argv, **kwargs)
+        def gh(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            result = original_request(argv, **kwargs)
             if kwargs.get("binary") and any(value.endswith("/" + bundle_id) for value in argv):
                 return subprocess.CompletedProcess(argv, 0, b"tampered", b"")
             return result
@@ -273,11 +302,13 @@ def test_release_intake_rejects_untrusted_or_unavailable_inputs(release, monkeyp
         assert not proofs
 
 
-def test_release_intake_rejects_index_mutation_during_bundle_verification(release, monkeypatch):
+def test_release_intake_rejects_index_mutation_during_bundle_verification(
+    release: Release, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _producer, _arguments, _server, _proofs, entry, options = release
     original = intake.verify_attestation_subject
 
-    def mutate(path, **identity):
+    def mutate(path: Path, **identity: Any) -> None:
         original(path, **identity)
         if path.name == entry["filename"]:
             (path.parent / "python-artifacts.json").write_bytes(b"changed")
@@ -288,7 +319,7 @@ def test_release_intake_rejects_index_mutation_during_bundle_verification(releas
         pytest.fail("changed source index was exposed")
 
 
-def test_release_intake_rejects_an_extra_archive_member(release, tmp_path):
+def test_release_intake_rejects_an_extra_archive_member(release: Release, tmp_path: Path) -> None:
     _producer, _arguments, server, _proofs, entry, options = release
     bundle = server.assets[entry["filename"]]
     archive = io.BytesIO(bundle["payload"])
@@ -310,7 +341,7 @@ def test_release_intake_rejects_an_extra_archive_member(release, tmp_path):
     assert not (tmp_path / "escaped").exists()
 
 
-def test_release_intake_rejects_duplicate_signed_index_properties(release):
+def test_release_intake_rejects_duplicate_signed_index_properties(release: Release) -> None:
     _producer, _arguments, server, _proofs, _entry, options = release
     asset = server.assets["python-artifacts.json"]
     data = b'{"schema":"other",' + asset["payload"][1:]
@@ -319,7 +350,7 @@ def test_release_intake_rejects_duplicate_signed_index_properties(release):
         pytest.fail("ambiguous signed index was exposed")
 
 
-def test_release_intake_refuses_an_expired_deadline_before_network(release):
+def test_release_intake_refuses_an_expired_deadline_before_network(release: Release) -> None:
     _producer, _arguments, server, proofs, _entry, options = release
     options["deadline"] = time.monotonic() - 1
     with pytest.raises(ValueError), intake.retain_released_core(**options):
@@ -328,13 +359,15 @@ def test_release_intake_refuses_an_expired_deadline_before_network(release):
 
 
 @pytest.mark.parametrize("stage", ["release", "index", "bundle", "attestation"])
-def test_release_intake_normalizes_a_timed_out_request(release, monkeypatch, stage):
+def test_release_intake_normalizes_a_timed_out_request(
+    release: Release, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
     _producer, _arguments, server, _proofs, entry, options = release
     original_gh = intake._gh
     original_verify = intake.verify_attestation_subject
-    reached = []
+    reached: list[str] = []
 
-    def request(argv, **kwargs):
+    def request(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         target = (
             stage == "release" and any("/releases/tags/" in item for item in argv)
             or stage == "index" and kwargs.get("binary") and any(
@@ -350,10 +383,10 @@ def test_release_intake_normalizes_a_timed_out_request(release, monkeypatch, sta
             raise subprocess.TimeoutExpired(["gh", "sensitive-request-details"], 1)
         return original_gh(argv, **kwargs)
 
-    def verify(path, **identity):
+    def verify(path: Path, **identity: Any) -> None:
         if stage == "attestation":
             identity["runner"](["attestation", "fixture"], verification=True)
-        return original_verify(path, **identity)
+        original_verify(path, **identity)
 
     monkeypatch.setattr(intake, "_gh", request)
     monkeypatch.setattr(intake, "verify_attestation_subject", verify)
@@ -363,7 +396,7 @@ def test_release_intake_normalizes_a_timed_out_request(release, monkeypatch, sta
     assert reached == [stage] and "sensitive-request-details" not in str(failure.value)
 
 
-def test_release_intake_refuses_an_oversized_core_before_downloading_it(release):
+def test_release_intake_refuses_an_oversized_core_before_downloading_it(release: Release) -> None:
     _producer, _arguments, server, proofs, entry, options = release
     options["max_bytes"] = 1
     with pytest.raises(artifacts.PromotionArtifactError), intake.retain_released_core(**options):
@@ -377,18 +410,18 @@ def test_release_intake_refuses_an_oversized_core_before_downloading_it(release)
 
 
 @pytest.mark.parametrize("kind", ["index", "bundle", "manifest"])
-def test_release_intake_holds_authenticated_inputs_until_exit(release, kind):
+def test_release_intake_holds_authenticated_inputs_until_exit(release: Release, kind: str) -> None:
     _producer, _arguments, _server, _proofs, _entry, options = release
     with pytest.raises((ValueError, OSError)), intake.retain_released_core(**options) as core:
         path = {"index": core.index_path, "bundle": core.bundle_path, "manifest": core.manifest_path}[kind]
         path.write_bytes(b"changed")
 
 
-def test_release_intake_imports_without_ambient_python_paths(tmp_path):
+def test_release_intake_imports_without_ambient_python_paths(tmp_path: Path) -> None:
     script = "import sys; sys.path.insert(0, sys.argv[1]); import core_release_inputs"
     result = subprocess.run(
         [sys.executable, "-I", "-c", script, str(ROOT / "tools")],
         cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr

@@ -9,6 +9,8 @@ import sys
 from pathlib import Path, PurePath
 from typing import Any
 
+from ._short_runtime_slot import find_short_runtime_slot, is_short_runtime_name, read_short_runtime_version
+
 
 def runtime_slot_paths(prefix: str | os.PathLike[str]) -> tuple[str, PurePath, PurePath] | None:
     """Describe supported prefix layouts without granting installation authority."""
@@ -17,6 +19,16 @@ def runtime_slot_paths(prefix: str | os.PathLike[str]) -> tuple[str, PurePath, P
         return None
     slot = path.parent if path.name == ".venv" else path
     if slot.parent.name != "versions" or slot.name in ("", ".", "..", ".venv"):
+        return None
+    if is_short_runtime_name(slot.name):
+        if not isinstance(slot, Path):
+            return None
+        try:
+            version = read_short_runtime_version(slot)
+            if find_short_runtime_slot(slot.parent, version) == slot:
+                return version, slot, slot.parent.parent
+        except (OSError, ValueError):
+            return None
         return None
     return slot.name, slot, slot.parent.parent
 

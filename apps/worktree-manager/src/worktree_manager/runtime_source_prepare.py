@@ -232,6 +232,7 @@ def prepare_footprint(
     deadline: float, environment: dict[str, str] | None = None,
     applications: tuple[str, ...] = (),
     extras: Mapping[str, tuple[str, ...]] | None = None,
+    reuse_root: Path | None = None,
 ) -> Path:
     """Export a complete footprint with the running payload's producer.
 
@@ -272,6 +273,8 @@ def prepare_footprint(
 
     if install_footprint() == "new":
         command.append("--published-applications")
+    if reuse_root is not None and reuse_root.is_absolute() and reuse_root.is_dir():
+        command.extend(["--reuse-root", native(reuse_root)])
     _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)

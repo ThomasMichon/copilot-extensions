@@ -547,6 +547,10 @@ def main(argv: list[str] | None = None) -> int:
         "--application-extras",
         help="Per-application extras as a JSON object mapping component name to extra names",
     )
+    parser.add_argument(
+        "--reuse-root", type=Path,
+        help="Optional private preparation directory to scan for verified wheel/toolchain reuse",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
@@ -586,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
                 components=components, branch=args.branch, uv=uv, deadline=deadline,
                 extras=extras or None,
                 published_applications=args.published_applications,
+                reuse_root=args.reuse_root,
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),
             )

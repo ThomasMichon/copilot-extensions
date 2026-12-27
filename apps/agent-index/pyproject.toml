@@ -11,64 +11,16 @@ cache-keys = [
 exclude-newer = "7 days"
 
 [project]
-name = "agent-index"
-version = "0.12.69-dev2"
-description = "Portable indexing and semantic-search engine for a harness repo and its immediate ecosystem."
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-configuration-layers",
-    # Light, ARM64-friendly base: the CLI entry point and the project-aware
-    # transport (a client delegates read commands to the indexer host over SSH).
-    # A CLIENT installs ONLY this -- it runs no local store/server, and no local
-    # embedding engine. The FastAPI/uvicorn/pydantic service shell is the
-    # separate [server] extra (see agent-index-server-venv-split); the
-    # indexing + vector-store stack is the [store] extra (host); the heavy
-    # embedding stack is the separate agent-index-engine package
-    # (plugins/agent-index/server/ -- see agent-index-server-package-split).
-    # These base deps all ship Windows-ARM64 wheels, so a client provisions on
-    # ARM64 laptops.
-    "httpx>=0.27",
-    "agent-zdd",
-    # Windows-headless process-spawn helpers (module ``agent_procutil``); vendored
-    # per plugin, byte-identical src across copies.
-    "agent-procutil",
-    # Structured adoption config (.agent-index/config.yaml: role, indexer
-    # designation, routing). Small, pure-Python.
-    "pyyaml>=6.0",
-    # Shared providers.d scan/classify primitive (external content-domain
-    # providers); vendored per plugin, byte-identical src across copies.
-    "agent-dropin-registry",
-]
-
-[tool.uv.sources]
-agent-configuration-layers = { path = "libs/configuration-layers" }
-# zero-downtime cutover primitives -- the routing table + cutover orchestrator
-# (module ``zdd``), extracted from agent-bridge so other services reuse them.
-agent-zdd = { path = "libs/zdd" }
-# `path` escapes this plugin's own root and resolves live to
-# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
-# manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-procutil = { path = "libs/agent-procutil" }
-agent-update-driver = { path = "libs/update-driver" }
-agent-single-instance-lease = { path = "libs/single-instance-lease" }
-agent-dropin-registry = { path = "libs/dropin-registry" }
-
-[project.optional-dependencies]
-"native-installer" = ["agent-update-driver"]
-"fleet" = []
-"store" = ["numpy>=2.2.6", "pyarrow>=25.0.1", "lancedb", "pylance>=13.0.0,<16", "tree-sitter>=0.26.0,<1.0", "tree-sitter-python>=0.25.0,<1.0", "tree-sitter-javascript>=0.25.0,<1.0", "tree-sitter-typescript>=0.23.2,<1.0", "tree-sitter-bash>=0.25.1,<1.0"]
-"stdio-mcp" = ["mcp>=2.0,<3.0"]
-"server" = ["fastapi>=0.166.0", "opentelemetry-api>=1.44.0,<1.47.0", "uvicorn>=0.52.3", "pydantic>=2.0"]
-"dev" = ["pytest", "httpx", "tomli>=2 ; python_version < '3.11'", "agent-index[store,server,stdio-mcp,fleet]"]
-
-[project.scripts]
-agent-index = "agent_index.__main__:main"
+"name" = "agent-index"
+"version" = "0.12.70-dev1"
+"description" = "Portable indexing and semantic-search engine for a harness repo and its immediate ecosystem."
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["httpx>=0.27", "pyyaml>=6.0"]
+"optional-dependencies" = { "native-installer" = [], "fleet" = [], "store" = ["numpy>=2.2.6", "pyarrow>=25.0.1", "lancedb", "pylance>=13.0.0,<16", "tree-sitter>=0.26.0,<1.0", "tree-sitter-python>=0.25.0,<1.0", "tree-sitter-javascript>=0.25.0,<1.0", "tree-sitter-typescript>=0.23.2,<1.0", "tree-sitter-bash>=0.25.1,<1.0"], "stdio-mcp" = ["mcp>=2.0,<3.0"], "server" = ["fastapi>=0.166.0", "opentelemetry-api>=1.44.0,<1.47.0", "uvicorn>=0.52.3", "pydantic>=2.0"], "dev" = ["pytest", "httpx", "tomli>=2 ; python_version < '3.11'", "agent-index[store,server,stdio-mcp,fleet]"] }
+"scripts" = { "agent-index" = "agent_index.__main__:main" }
 
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
@@ -94,3 +46,13 @@ testpaths = ["tests"]
 markers = [
     "guard: fast structural/contract guard tests run automatically in the pre-push hook",
 ]
+
+[tool.setuptools.package-data]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"dropin_registry" = ["LICENSE"]
+"agent_procutil" = ["LICENSE", "_daemon_instance_bootstrap_guard.ps1", "_daemon_instance_bootstrap_io.ps1", "_native_bootstrap_entry.ps1", "daemon_instance_bootstrap.ps1", "daemon_instance_runtime.pyz", "daemon_instances.ps1", "daemon_instances.sh", "footprint_paths.ps1", "footprint_paths.sh", "native_bootstrap_launch.ps1", "native_capture.sh", "native_daemon.ps1", "native_daemon.sh", "native_owned.ps1", "native_owned.sh", "private_paths.ps1", "private_paths.sh", "windows_broker_task.ps1"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+"update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
+"zdd" = ["LICENSE"]
+

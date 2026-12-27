@@ -58,6 +58,18 @@ changed legacy file. It checks at most 128 pairs and only ordinary files up to
 partial or empty result does not prove that no legacy writer remains. This
 preview does not reconcile anything or report newly created files or databases.
 
+On Linux or WSL with the new footprint selected, add `--inspect-posix-autostart`
+to compare the primary Vault, Bridge, Dispatch coordinator and Dispatch
+supervisor user-systemd registrations with their selected application launchers.
+The report distinguishes persistent enablement, missing or masked units, stale or
+foreign launcher targets, and incomplete manager evidence such as a pending
+reload or a drop-in. It also shows the corresponding legacy unit's enablement.
+Declared startup overrides or an existing environment file make the result
+unverified; the preview does not read potentially credential-bearing files.
+It checks the default scoped unit names, not named profiles, and does not infer
+that a missing or disabled unit should be enabled. It never writes a unit,
+reloads the manager, or checks whether the daemon is serving.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
@@ -157,6 +169,12 @@ or retry them. Finite verbs keep a bounded diagnostic excerpt; service start
 and Manager hand-off append to `services.log` directly so inherited output
 remains writable after the command exits. A failed switch or deferred restore
 records cleanup uncertainty without erasing which footprint was selected.
+
+The resident Worktrees nudge hook holds its writer lease only while evaluating
+a callback. It yields without writing if the migration fence is already up.
+An in-flight writer remains visible until it finishes; finishing the nudge
+does not release a separate lifetime lease used by another writer.
+
 Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:

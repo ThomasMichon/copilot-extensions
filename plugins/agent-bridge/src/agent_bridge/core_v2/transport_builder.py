@@ -267,7 +267,31 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     if target.type == "ssh" and target.host:
         from agent_bridge.session_host.ssh_transport import MeshSshTransport
 
-        remote_ssh = MeshSshTransport(target.host)
+        if os.name == "posix":
+            from ssh_manager.generated_profile import GeneratedHostProfile
+
+            from agent_bridge.session_host.ssh_destination import machine_id_of
+            from agent_bridge.session_host.ssh_remote_scripts import is_home
+
+            from .mesh_profile import IDENTITY_KEY, KEY
+            from .transports import TransportUnavailableError
+
+            try:
+                profile = GeneratedHostProfile.from_payload(metadata.get(KEY), target.host)
+            except ValueError:
+                raise TransportUnavailableError("Recorded generated mesh profile unavailable") from None
+            peer = metadata.get(IDENTITY_KEY)
+            if (
+                not isinstance(peer, list) or len(peer) != 2
+                or not isinstance(peer[0], str) or not is_home(peer[0])
+                or not isinstance(peer[1], str) or machine_id_of(peer[1]) != peer[1]
+            ):
+                raise TransportUnavailableError("Recorded generated mesh target identity unavailable")
+            remote_ssh = MeshSshTransport(
+                target.host, generated=profile, generated_identity=(peer[0], peer[1]),
+            )
+        else:
+            remote_ssh = MeshSshTransport(target.host)
         raw_shell = target.ssh_shell
         login_shell = (
             raw_shell.strip().lower()

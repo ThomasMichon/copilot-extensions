@@ -133,6 +133,20 @@ def read_completion(path: Path, *, object_pairs_hook: Callable[[list[tuple[str, 
     return json.loads(content.decode("utf-8"), object_pairs_hook=object_pairs_hook)
 
 
+def read_version_dir(root: Path, version: str, *, component: Callable[[str], Any],
+                     versions_root: Callable[[Path], Path], version_dir: Callable[[Path, str], Path]) -> Path:
+    legacy = version_dir(root, version)
+    try:
+        reader = component("_short_runtime_slot")
+    except FileNotFoundError:
+        return legacy
+    try:
+        short_slot = reader.find_short_runtime_slot(versions_root(root).absolute(), version)
+    except OSError as error:
+        raise ValueError("Short runtime slot ownership is unreadable") from error
+    return cast(Path, short_slot) if short_slot is not None else legacy
+
+
 def resolve_completed_python(
     root: Path, *, current_version: Callable[[Path], str | None],
     read_last_known_good: Callable[[Path], str | None],
@@ -235,58 +249,40 @@ def retain_helpers(slot: Path, *, complete: bool, context_source: Path | None = 
         "versioned_runtime_construction.py", "versioned_runtime_publication.py",
         "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
     )
-    contents = {}
-    for name in names:
-        path = source / name
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise RuntimeError("Runtime retention helper source must be an ordinary file")
-        contents[name] = path.read_bytes()
     bootstrap = slot / ".runtime-bootstrap"
-    if not complete:
-        bootstrap.mkdir()
-    info = bootstrap.lstat()
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        raise RuntimeError("Runtime retention helpers require an ordinary directory")
-    for name, content in contents.items():
-        path = bootstrap / name
-        if complete:
-            info = path.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                or path.read_bytes() != content
-            ):
-                raise RuntimeError("Completed runtime retention helpers differ from their source")
-        else:
-            with path.open("xb") as stream:
-                stream.write(content)
-    if context_source is not None:
-        directory = bootstrap / "installation-context"
+
+    def ordinary(path: Path, mode: int) -> bool:
+        info = path.lstat()
+        return stat.S_IFMT(info.st_mode) == mode and not getattr(info, "st_file_attributes", 0) & 0x400
+
+    def retain(directory: Path, sources: list[tuple[Path, str]], optional: Path) -> None:
+        if os.path.lexists(optional) and (not complete or os.path.lexists(directory / optional.name)):
+            sources.append((optional, optional.name))
+        contents = {}
+        for path, name in sources:
+            if not ordinary(path, stat.S_IFREG):
+                raise RuntimeError("Runtime retention helper source must be an ordinary file")
+            contents[name] = path.read_bytes()
         if not complete:
             directory.mkdir()
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise RuntimeError("Cell retention helpers require an ordinary directory")
-        sources = [
-            (context_source, "installation_context.py"),
-            *((path, path.name) for path in sorted(context_source.parent.glob("_installation_context_*.py"))),
-        ]
-        for source_path, name in sources:
-            info = source_path.lstat()
-            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise RuntimeError("Cell retention helper source must be an ordinary file")
-            content = source_path.read_bytes()
+        if not ordinary(directory, stat.S_IFDIR):
+            raise RuntimeError("Runtime retention helpers require an ordinary directory")
+        for name, content in contents.items():
             target = directory / name
             if complete:
-                info = target.lstat()
-                if (
-                    not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                    or target.read_bytes() != content
-                ):
-                    raise RuntimeError("Completed cell retention helpers differ from their source")
+                if not ordinary(target, stat.S_IFREG) or target.read_bytes() != content:
+                    raise RuntimeError("Completed runtime retention helpers differ from their source")
             else:
                 with target.open("xb") as stream:
                     stream.write(content)
+
+    retain(bootstrap, [(source / name, name) for name in names], source / "_short_runtime_slot.py")
+    if context_source is not None:
+        parent = context_source.parent
+        retain(bootstrap / "installation-context", [
+            (context_source, "installation_context.py"),
+            *((path, path.name) for path in sorted(parent.glob("_installation_context_*.py"))),
+        ], parent / "_installation_slot_binding.py")
 
 
 def discard_failed_candidate(runtime: CleanupOperations, root: Path, version: str, *,

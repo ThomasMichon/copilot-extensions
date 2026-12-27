@@ -41,6 +41,7 @@ from .carrier import (
 from .config_sources import ConfigSource, SSHConfig, SSHProfileResolutionError, SSHProfileSource
 from .forward import LocalForward, build_forward_ssh_args, build_remote_exec_args, pick_free_local_port
 from .health import HealthStatus, check_health, ensure_healthy
+from .local_endpoint import TcpEndpoint, UnixEndpoint
 from .locks import LockHolder, TargetBusyError, TargetLock, locks_dir, pid_alive
 from .command_retry import TRANSIENT_SSH_STDERR, exec_with_retry, is_transient_ssh_failure
 from .manager import (
@@ -51,6 +52,7 @@ from .manager import (
     get_default_manager,
 )
 from .platform import MultiplexMode, PlatformInfo, detect_platform
+from .private_forward import PrivateUnixForward
 from .relay_channel import RelayPreflightDenied, SupervisedRelayForward
 
 __all__ = [
@@ -77,6 +79,7 @@ __all__ = [
     "MultiplexMode",
     "PlatformInfo",
     "PersistentCarrier",
+    "PrivateUnixForward",
     "RelayPreflightDenied",
     "SSHConfig",
     "SSHProfileResolutionError",
@@ -84,6 +87,7 @@ __all__ = [
     "SupervisedRelayForward",
     "TargetBusyError",
     "TargetLock",
+    "TcpEndpoint",
     "StdioCarrierServer",
     "build_forward_ssh_args",
     "build_remote_exec_args",
@@ -101,4 +105,5 @@ __all__ = [
     "pid_alive",
     "read_envelope",
     "validate_hello",
+    "UnixEndpoint",
 ]
