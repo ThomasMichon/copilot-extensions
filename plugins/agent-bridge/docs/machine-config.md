@@ -448,6 +448,13 @@ This is how shared auth services such as the credential relay are made
 available to remote agents. The relay server runs automatically as part
 of agent-bridge, so hooks only describe how to forward it over SSH.
 
+Classic SSH launches from a multiplexed Bridge (Linux, macOS or WSL) require
+confirmation of the session reverse forwards before opening the agent
+channel. If OpenSSH cannot confirm a required forward, the launch refuses at
+`TARGET_AUTH_ENV`. Profile-declared forwards retain their existing policy.
+The Bridge does not choose another remote port or change a native Windows
+direct launch.
+
 > **The `git-credential-relay` port is sourced from the live relay.** For the
 > hook named `git-credential-relay`, agent-bridge overrides the declared
 > `local_port`/`remote_port` and `LC_GIT_CREDENTIAL_RELAY` with the port the

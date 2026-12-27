@@ -7,12 +7,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
 from ssh_manager.config_sources import SSHConfig, SSHProfileSource
+from ssh_manager.confirmed_forwards import ForwardConfirmationError
 from ssh_manager.manager import (
     CommandResult,
     ConnectionInfo,
@@ -46,6 +48,88 @@ def win_platform(tmp_path: Path) -> PlatformInfo:
 def source() -> SSHProfileSource:
     """A basic SSH profile source."""
     return SSHProfileSource(host_alias="test-host")
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_cannot_claim_forward_confirmation(
+    win_platform: PlatformInfo, source: SSHProfileSource,
+) -> None:
+    manager = ConnectionManager(win_platform)
+    with pytest.raises(ForwardConfirmationError):
+        await manager.ensure_connected(
+            "test-host", source, ["-R 20417:127.0.0.1:20418"],
+            confirm_session_remote_forwards=True,
+        )
+    assert not manager.list_connections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", [0, 1], ids=["confirmed", "unconfirmed"])
+async def test_session_forwards_are_confirmed_before_the_master_is_published(
+    unix_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch, ack: int,
+) -> None:
+    manager = ConnectionManager(unix_platform)
+    master = SimpleNamespace(returncode=None)
+    config = SSHConfig("test-host", effective_config=(("localforward", "1234 127.0.0.1:1235"),))
+    source = SSHProfileSource(host_alias="test-host")
+    monkeypatch.setattr(source, "get_ssh_config", lambda: config)
+    start = AsyncMock(return_value=master)
+    terminate = AsyncMock()
+    monkeypatch.setattr(manager, "_connect_with_retry", start)
+    monkeypatch.setattr("ssh_manager.manager._terminate_process_tree", terminate)
+    forward = "-R 20417:127.0.0.1:20418"
+    ready = asyncio.Event()
+    ack_received = asyncio.Event()
+
+    async def wait() -> int:
+        ready.set()
+        await ack_received.wait()
+        return ack
+
+    client = AsyncMock(return_value=SimpleNamespace(returncode=ack, wait=wait))
+    monkeypatch.setattr("ssh_manager.confirmed_forwards.create_ssh_subprocess", client)
+    connect = asyncio.create_task(manager.ensure_connected(
+        "test-host", source, [forward], confirm_session_remote_forwards=True,
+    ))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=2.0)
+        assert not manager.list_connections()
+        start_call, client_call = start.await_args, client.await_args
+        assert start_call is not None and client_call is not None
+        assert start_call.args[2] == []
+        assert client_call.args == (
+            "ssh", "-F", "none", "-S", str(start_call.args[1]), "-O", "forward",
+            "-R", "20417:127.0.0.1:20418", "--", "test-host",
+        )
+    finally:
+        ack_received.set()
+    if ack:
+        with pytest.raises(ForwardConfirmationError) as refused:
+            await connect
+        assert refused.value.index == 0
+        assert not manager.list_connections()
+        terminate.assert_awaited_once_with(master, redact=ANY)
+    else:
+        info = await connect
+        assert info.session_forwards_confirmed
+        assert await manager.ensure_connected(
+            "test-host", source, preserve_existing_forwards=True,
+        ) is info
+        start.assert_awaited_once()
+        client.assert_awaited_once()
+        channel = AsyncMock(return_value=SimpleNamespace(returncode=None))
+        monkeypatch.setattr("ssh_manager.manager.create_ssh_subprocess", channel)
+        with pytest.raises(ForwardConfirmationError):
+            await manager.open_stdio_channel(
+                "test-host", "echo ok",
+                required_session_forwards=["-R 20419:127.0.0.1:20418"],
+            )
+        channel.assert_not_awaited()
+        await manager.open_stdio_channel("test-host", "echo ok", required_session_forwards=[forward])
+        channel_call = channel.await_args
+        assert channel_call is not None
+        assert channel_call.args[1:3] == ("-S", str(info.socket_path))
+        assert "ProxyCommand=false" in channel_call.args
 
 
 class TestCommandResult:

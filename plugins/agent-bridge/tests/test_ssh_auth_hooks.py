@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_bridge import transport
-from agent_bridge.connect import ConnectStage, ConnectTracker
+from agent_bridge.connect import ConnectError, ConnectStage, ConnectTracker
 from agent_bridge.ssh_auth_hooks import RELAY_HOOK_NAME, plan_auth_hooks
 from agent_bridge.transport import SpawnTarget, prepare_ssh_launch
+from ssh_manager.confirmed_forwards import ForwardConfirmationError
 
 _RELAY = {
     "name": RELAY_HOOK_NAME, "local_port": 7001, "remote_port": 7001,
@@ -94,6 +95,7 @@ async def test_ssh_launch_merges_hook_env_beneath_the_target_env(
     assert manager is connected
     assert forwards == ["-R 7002:127.0.0.1:7002"]
     assert connected.ensure_connected.await_args.kwargs["port_forwards"] == forwards
+    assert connected.ensure_connected.await_args.kwargs["confirm_session_remote_forwards"]
     assert target.env == {"LC_GIT_CREDENTIAL_RELAY": expected}
     assert f"export LC_GIT_CREDENTIAL_RELAY={expected}" in remote_cmd
 
@@ -124,3 +126,23 @@ async def test_ssh_launch_starts_the_auth_stage_before_the_relay_lookup(
     assert [(e["stage_name"], e["status"]) for e in events][:2] == [
         (auth, "started"), (auth, "reached"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_auth_hook_refuses_before_launch(
+    connected: MagicMock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connected.ensure_connected.side_effect = ForwardConfirmationError(0)
+    monkeypatch.setattr(transport, "get_default_manager", lambda: connected)
+    target = SpawnTarget(
+        type="ssh", host="mesh-host", project="proj", cwd="/w", explicit_cwd=True,
+        auth_hooks=[dict(_RELAY)],
+    )
+    with pytest.raises(ConnectError) as refused:
+        await transport.spawn_ssh(target, connect_timeout=30)
+    assert refused.value.stage == ConnectStage.TARGET_AUTH_ENV
+    assert not refused.value.retryable
+    assert RELAY_HOOK_NAME in str(refused.value)
+    assert "7002" not in str(refused.value)
+    connected.ensure_connected.assert_awaited_once()
+    connected.open_stdio_channel.assert_not_called()

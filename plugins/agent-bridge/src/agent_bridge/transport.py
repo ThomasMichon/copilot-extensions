@@ -18,12 +18,11 @@ import shlex
 import shutil
 import signal
 import sys
-import time
 from typing import Any
 
 from agent_procutil import no_window_flags
 from agent_remote_driver.windows_env import windows_spawn_env
-from ssh_manager import SSHProfileSource, get_default_manager
+from ssh_manager import ConnectionManager, SSHProfileSource, get_default_manager
 
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
@@ -43,7 +42,9 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
-from .ssh_auth_hooks import RELAY_HOOK_NAME as RELAY_HOOK_NAME, plan_auth_hooks
+from .ssh_auth_hooks import (
+    RELAY_HOOK_NAME as RELAY_HOOK_NAME, connect_with_auth_hooks, open_auth_stdio, plan_auth_hooks,
+)
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -921,7 +922,7 @@ async def prepare_ssh_launch(
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
-) -> tuple[Any, str, list[str]]:
+) -> tuple[ConnectionManager, str, list[str]]:
     """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
     Returns ``(manager, remote_cmd, port_forwards)``: the connected ssh-manager
@@ -959,46 +960,9 @@ async def prepare_ssh_launch(
         target.env = merged
 
     manager = get_default_manager()
-    source = SSHProfileSource(host_alias=target.host)
-
-    # Stage 3: establish the SSH connection -- patient (retry to deadline) when
-    # connect_timeout is set, else a single fast attempt.
-    tracker.started(ConnectStage.SSH_TO_TARGET, f"host={target.host}")
-    deadline = (time.monotonic() + connect_timeout) if connect_timeout else None
-    attempt = 0
-    backoff = 2.0
-    while True:
-        attempt += 1
-        try:
-            await manager.ensure_connected(
-                target.host, source, port_forwards=port_forwards or None,
-            )
-            tracker.reached(
-                ConnectStage.SSH_TO_TARGET, f"host={target.host} attempt={attempt}"
-            )
-            break
-        except (ConnectionError, TimeoutError) as exc:
-            # Transient: the host may still be booting / waking. Retry until the
-            # deadline, then fail fast with a staged, retryable error.
-            now = time.monotonic()
-            if deadline is None or now + backoff >= deadline:
-                tracker.failed(
-                    ConnectStage.SSH_TO_TARGET,
-                    f"Failed to establish SSH connection to {target.host}: {exc}",
-                    retryable=True,
-                )
-                raise ConnectError(
-                    ConnectStage.SSH_TO_TARGET,
-                    f"Failed to establish SSH connection to {target.host}: {exc}",
-                    retryable=True,
-                    cause=exc,
-                ) from exc
-            log.info(
-                "SSH connect to %s not ready (attempt %d): %s -- retrying in %.0fs",
-                target.host, attempt, exc, backoff,
-            )
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 1.5, 15.0)
+    await connect_with_auth_hooks(
+        manager, target.host, SSHProfileSource(host_alias=target.host), hooks, tracker, connect_timeout,
+    )
 
     # Bind the worktree identity for remote sessions (parity with the local
     # spawn path): resolve up-front so worktree_id + cwd persist onto the
@@ -1112,10 +1076,12 @@ async def spawn_ssh(
     session_id: str = "",
 ) -> AgentProcess:
     """Run :func:`prepare_ssh_launch`'s command over the manager's stdio channel."""
-    manager, remote_cmd, _ = await prepare_ssh_launch(
+    tracker = tracker or ConnectTracker(session_id=session_id)
+    manager, remote_cmd, forwards = await prepare_ssh_launch(
         target, tracker=tracker, connect_timeout=connect_timeout, session_id=session_id,
     )
-    proc = await manager.open_stdio_channel(target.host, remote_cmd)
+    assert target.host is not None
+    proc = await open_auth_stdio(manager, target.host, remote_cmd, forwards, tracker)
     return AgentProcess(proc, target)
 
 
