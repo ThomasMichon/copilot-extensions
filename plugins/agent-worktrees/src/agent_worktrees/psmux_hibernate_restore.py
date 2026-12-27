@@ -494,50 +494,53 @@ def restore_worktree_mux(
                     **recheck, "ok": False, "restored": False, "dry_run": False,
                     "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}",
                 }
-            if launch_result.get("ok") is True and launch_result.get("created") is not False:
-                if confirm_native_start is not None:
-                    confirmed, confirm_reason = confirm_native_start(recheck["mux_session"], head_id)
-                else:
-                    confirmed, confirm_reason = _confirm_native_head_started(
-                        recheck["mux_session"],
-                        head_id,
-                        observe_mux=observe_mux,
-                        check_liveness=check_liveness,
-                    )
-                if not confirmed:
-                    return {
-                        **recheck, "ok": False, "restored": False, "pane_created": True,
-                        "dry_run": False, "resume_epoch": resume_epoch,
-                        "reason": confirm_reason, "launch": launch_result,
-                    }
-                try:
-                    store.mark_restored(
-                        worktree_id, head_id, resume_epoch,
-                        detail=str(launch_result.get("session") or ""),
-                    )
-                except ReceiptStoreError:
-                    pass
-                try:
-                    activity.log_event(
-                        "psmux_hibernate_restored",
-                        worktree_id=worktree_id,
-                        session_id=head_id,
-                        mux_session=recheck["mux_session"],
-                        resume_epoch=resume_epoch,
-                    )
-                except Exception:
-                    pass
+        # Release parent launch_fence BEFORE confirming native startup so the
+        # deferred setup/admission child inside the new pane can acquire
+        # launch_admission.guard() without colliding with this caller.
+        if launch_result.get("ok") is True and launch_result.get("created") is not False:
+            if confirm_native_start is not None:
+                confirmed, confirm_reason = confirm_native_start(recheck["mux_session"], head_id)
+            else:
+                confirmed, confirm_reason = _confirm_native_head_started(
+                    recheck["mux_session"],
+                    head_id,
+                    observe_mux=observe_mux,
+                    check_liveness=check_liveness,
+                )
+            if not confirmed:
                 return {
-                    **recheck, "ok": True, "restored": True, "dry_run": False,
-                    "resume_epoch": resume_epoch, "reason": "restored",
-                    "launch": launch_result,
+                    **recheck, "ok": False, "restored": False, "pane_created": True,
+                    "dry_run": False, "resume_epoch": resume_epoch,
+                    "reason": confirm_reason, "launch": launch_result,
                 }
+            try:
+                store.mark_restored(
+                    worktree_id, head_id, resume_epoch,
+                    detail=str(launch_result.get("session") or ""),
+                )
+            except ReceiptStoreError:
+                pass
+            try:
+                activity.log_event(
+                    "psmux_hibernate_restored",
+                    worktree_id=worktree_id,
+                    session_id=head_id,
+                    mux_session=recheck["mux_session"],
+                    resume_epoch=resume_epoch,
+                )
+            except Exception:
+                pass
             return {
-                **recheck, "ok": False, "restored": False, "dry_run": False,
-                "resume_epoch": resume_epoch,
-                "reason": str(launch_result.get("error") or "launch_unconfirmed"),
+                **recheck, "ok": True, "restored": True, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "restored",
                 "launch": launch_result,
             }
+        return {
+            **recheck, "ok": False, "restored": False, "dry_run": False,
+            "resume_epoch": resume_epoch,
+            "reason": str(launch_result.get("error") or "launch_unconfirmed"),
+            "launch": launch_result,
+        }
 
 
 def _managed_mux_entries(managed_mux_cache: Any) -> list[Mapping[str, Any]]:

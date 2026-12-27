@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 from uuid import uuid4
@@ -757,8 +758,6 @@ def _prepare(
             return launch_failure.refuse(
                 record_path, "native-resume-cold-check-refused", cold_error, execution=execution,
             )
-        if not automatic_restore:
-            psmux_restore_store.clear_explicit_stop(record.worktree_id, project=record.repo)
     if admission_only:
         if (
             record.pending_seed
@@ -845,6 +844,7 @@ def _launch(
     automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
+    started_at = time.time()
     # Head writers use this record lock, not the independent launch lease.
     with (
         worktree_lifecycle.guard(record_path)
@@ -898,6 +898,16 @@ def _launch(
                 execution=execution, error=exc,
             )
     cleanup_failed = False
+    if not automatic_restore:
+        from . import psmux_restore_store
+
+        try:
+            proj = tracking.load_record(record_path).repo
+        except Exception:
+            proj = None
+        psmux_restore_store.clear_explicit_stop_if_before(
+            record_path.stem, before_ts=started_at, project=proj,
+        )
     if execution:
         execution.spawned(process.pid, invoke=invoke)
     if receipt:

@@ -217,6 +217,34 @@ def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None
         pass
 
 
+def clear_explicit_stop_if_before(
+    worktree_id: str, *, before_ts: float, project: str | None = None,
+) -> bool:
+    """Clear a Stop marker only if its valid ``stopped_at`` predates ``before_ts``.
+
+    Preserves newer concurrent Stops and corrupt/unparseable markers fail-closed.
+    """
+    try:
+        effective_project = project or cfg.project_name()
+        target = _stop_marker_path(effective_project, worktree_id)
+        try:
+            raw = target.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return False
+        stopped_at = data.get("stopped_at")
+        if not isinstance(stopped_at, (int, float)) or isinstance(stopped_at, bool):
+            return False
+        if float(stopped_at) > float(before_ts):
+            return False
+        target.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
 def has_explicit_stop(worktree_id: str, *, project: str | None = None) -> bool:
     """True whenever an explicit Stop marker file exists for this worktree.
 

@@ -829,8 +829,55 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
             native_resume_session=HEAD_UUID, automatic_restore=False,
         )
         assert isinstance(stopped_explicit, launch_seed_exec.PreparedLaunch)
-        # Explicit user resume admission clears the prior Stop marker.
+        # Preparation alone (before actual spawn) must NOT clear the Stop marker.
+        assert restore.has_explicit_stop("pane-admit-1", project="demo") is True
+        # Refused admission (e.g. pending_seed set) leaves the Stop marker intact.
+        rec.pending_seed = "staged"
+        tracking.save_record(rec, yaml_path)
+        refused_pending = launch_seed_exec._prepare(
+            yaml_path, ["copilot", "--resume", HEAD_UUID],
+            invoke=False, seed_id=None, admission_only=True,
+            native_resume_session=HEAD_UUID, automatic_restore=False,
+        )
+        assert isinstance(refused_pending, int) and refused_pending != 0
+        assert restore.has_explicit_stop("pane-admit-1", project="demo") is True
+        rec.pending_seed = None
+        tracking.save_record(rec, yaml_path)
+
+        # Ordinary explicit Resume (omitting native_resume_session) clears only a PRIOR Stop
+        # after Popen succeeds, while preserving any newer concurrent Stop.
+        from agent_worktrees import worktree_lifecycle
+
+        monkeypatch.setattr(
+            subprocess, "Popen",
+            lambda *_a, **_kw: SimpleNamespace(pid=4321, wait=lambda: 0),
+        )
+        monkeypatch.setattr(
+            "agent_worktrees.session_shell.startup_command",
+            lambda argv, **_kw: argv,
+        )
+        monkeypatch.setattr(worktree_lifecycle, "guard", lambda _p: nullcontext())
+        rc_ord = launch_seed_exec._launch(
+            yaml_path, ["pwsh", "-File", "default-setup.ps1"],
+            invoke=False, seed_id=None, admission_only=True,
+            native_resume_session=None, automatic_restore=False,
+        )
+        assert rc_ord == 0
         assert restore.has_explicit_stop("pane-admit-1", project="demo") is False
+
+        # Newer concurrent Stop arriving after launch started is preserved.
+        def popen_races_stop(*_a: Any, **_kw: Any) -> Any:
+            restore.record_explicit_stop("pane-admit-1", project="demo")
+            return SimpleNamespace(pid=4322, wait=lambda: 0)
+
+        monkeypatch.setattr(subprocess, "Popen", popen_races_stop)
+        rc_race = launch_seed_exec._launch(
+            yaml_path, ["pwsh", "-File", "default-setup.ps1"],
+            invoke=False, seed_id=None, admission_only=True,
+            native_resume_session=None, automatic_restore=False,
+        )
+        assert rc_race == 0
+        assert restore.has_explicit_stop("pane-admit-1", project="demo") is True
     finally:
         restore.clear_explicit_stop("pane-admit-1", project="demo")
 
@@ -1042,6 +1089,55 @@ def test_session_options_ps1_sets_pane_scoped_remain_on_exit_failed(
     assert res.returncode == 0, res.stderr
     lines = log_file.read_text(encoding="utf-8").splitlines()
     assert any("set-option -p -t wt-ordinary-launch remain-on-exit failed" in line for line in lines)
+
+
+def test_restore_releases_real_launch_fence_before_confirming_native_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import agent_policy, launch_admission
+
+    tracking_dir = tmp_path / "tracking-real-fence"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
+    monkeypatch.setattr(agent_policy, "require_record", lambda _p: None)
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    wt_root = tmp_path / "worktrees"
+    wt_root.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        tracking, "_repo_for_record",
+        lambda _c, _r: SimpleNamespace(anchor=str(anchor), worktree_root=str(wt_root)),
+    )
+
+    rec = _make_record(tmp_path, worktree_id="fence-wt-1")
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    # Confirm child's launch_admission.guard() succeeds during confirm_native_start
+    # (proving restore_worktree_mux released the real launch_fence before waiting).
+    child_admitted = [False]
+
+    def child_confirm(_mux: str, _head: str) -> tuple[bool, str]:
+        with launch_admission.guard(yaml_path):
+            child_admitted[0] = True
+        return True, "restored"
+
+    res = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=55555,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+        observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _sid: "dead",
+        has_conversation=lambda _sid: True,
+        find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: set(),
+        launcher=lambda _c, r, _h: {"ok": True, "created": True, "session": f"wt-{r.worktree_id}"},
+        confirm_native_start=child_confirm,
+    )
+    assert res["ok"] is True and res["restored"] is True
+    assert child_admitted[0] is True
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(

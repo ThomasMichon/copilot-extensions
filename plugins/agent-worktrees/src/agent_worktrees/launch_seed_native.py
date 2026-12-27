@@ -455,6 +455,19 @@ def spawned(
             raise ValueError("Backend started, but its seed completion is unconfirmed")
     if execution.failed:
         raise ValueError("Backend started, but its spawn observation is unconfirmed")
+    try:
+        from datetime import datetime, timezone
+        from . import psmux_restore_store, tracking
+
+        first_at = saved["events"][0].get("at") if saved.get("events") else None
+        if isinstance(first_at, str) and first_at:
+            before_ts = datetime.fromisoformat(first_at.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
+            proj = tracking.load_record(record_path).repo
+            psmux_restore_store.clear_explicit_stop_if_before(
+                record_path.stem, before_ts=before_ts, project=proj,
+            )
+    except Exception:
+        pass
 
 
 def spawn_failed(
