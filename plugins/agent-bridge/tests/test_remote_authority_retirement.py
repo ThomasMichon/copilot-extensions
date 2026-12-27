@@ -162,7 +162,10 @@ def test_launch_reset_publication_and_retirement_share_directory_exclusion(
                 False, "authority retirement failed", "failed",
             )
             publication = writer.submit(write_host_state, launch.state, replacement)
-            assert not publication.done() and launch.state.read_bytes() == original
+            with pytest.raises(BlockingIOError):
+                publication.result(timeout=1)
+            assert launch.state.read_bytes() == original
         finally:
             os.close(fd)
-        assert publication.result(5) and json.loads(launch.state.read_bytes()) == replacement
+        assert writer.submit(write_host_state, launch.state, replacement).result(timeout=1)
+        assert json.loads(launch.state.read_bytes()) == replacement

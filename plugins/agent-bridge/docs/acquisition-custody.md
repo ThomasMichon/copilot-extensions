@@ -128,7 +128,8 @@ evidence for the original session, launch nonce, and process identity. It
 first syncs a private capture journal in the held authority directory. A
 retry reopens and syncs that directory and receipt, rechecks exit, and resolves
 the capture even when the original name is gone. Launch reset and publication
-take the same directory lock as capture. The abort never replaces a
+take the same directory lock as capture and fail promptly on contention.
+The abort never replaces a
 successor to restore a raced-in record. Ambiguous capture, restore, or cleanup
 keeps the existing target reservation; ordinary stop does not retire authority.
 
