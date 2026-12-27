@@ -162,12 +162,12 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
         "contents": "read", "pull-requests": "read", "checks": "write", "statuses": "write",
     }
     assert guard["if"] == (
-        "needs.resolve.outputs.head_groups != '[]' && "
+        "!cancelled() && (needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') != '[]' && "
         "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
     )
     assert guard["concurrency"] == {
         "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
-        "cancel-in-progress": False,
+        "cancel-in-progress": False, "queue": "max",
     }
     assert "source-attribution" not in current["jobs"]
     assert any(
@@ -218,6 +218,150 @@ def test_source_workflow_admission_counts(
     assert [
         name for name in (LOCKDOWN, SIGNAL) if admitted(metadata_workflows[name], action, base)
     ] == [SIGNAL]
+
+
+GUARD_HEAD_DRY_RUN = """
+const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const { marker, context, pr, core, headFixture } = require("./.github/actions/source-attribution-test-fixture.cjs");
+const signal = require("./.github/actions/pr-signal.cjs");
+const { base, departed, head, shape, scripts } = input;
+function pull(number, sha) {
+  return { ...pr(marker), number, head: { sha }, base: { ref: "dev", sha: base },
+    user: { login: shape === "forbidden" ? "outside-user" : "owner" } };
+}
+const values = [pull(1, head)];
+if (shape === "mixed") values.push(pull(2, departed));
+if (shape === "shared") values.push(pull(2, head));
+const fixture = headFixture(values);
+const github = fixture.github;
+github.rest.repos.checkCollaborator = async () => {
+  throw Object.assign(new Error("not requested in this fixture"), { status: 404 });
+};
+github.rest.pulls.listFiles = async () => [];
+const paginate = github.paginate;
+github.paginate = Object.assign(
+  (method, options) => method === github.rest.pulls.listFiles ? input.files : paginate(method, options),
+  { iterator: paginate.iterator },
+);
+const event = { ...context, eventName: "workflow_run", payload: {
+  workflow_run: { path: signal.SIGNAL_PATH, head_sha: head,
+    display_title: "Pull request signal " + departed, pull_requests: [{ number: 1 }] },
+} };
+const outputs = {};
+const output = core();
+const failures = [];
+output.setOutput = (key, value) => { outputs[key] = value; };
+output.setFailed = (message) => { failures.push(message); };
+const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+const execute = source => new AsyncFunction("github", "context", "core", "require", source)(
+  github, event, output, require,
+);
+(async () => {
+  process.env.INLINE_HEAD = head;
+  await execute(scripts.resolve);
+  const fallback = JSON.parse(outputs.head_groups);
+  const inline = outputs.guard_group ? JSON.parse(outputs.guard_group) : null;
+  for (const group of inline ? [inline] : fallback) {
+    const before = failures.length;
+    Object.assign(process.env, {
+      PR_HEAD: group.head, BOUND_HEAD: group.head, ALLOWED_LOGIN: "owner",
+      PR_NUMBERS: JSON.stringify(group.numbers), PR_PULLS: JSON.stringify(group.pulls),
+    });
+    await execute(scripts.start);
+    await execute(scripts.protected);
+    process.env.OUTCOME = failures.length === before ? "success" : "failure";
+    if (shape === "moved") values[0].head = { sha: departed };
+    await execute(scripts.finish);
+    await execute(scripts.attribution);
+  }
+  process.stdout.write(JSON.stringify({inline, fallback, statuses: fixture.created, failures}));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+@pytest.mark.parametrize("shape,allocations", [
+    ("singleton", 1), ("mixed", 3), ("shared", 2), ("moved", 1), ("forbidden", 1),
+])
+@pytest.mark.skipif(
+    not all((ROOT / ".github" / "actions" / "node_modules" / package).is_dir() for package in ("commonmark", "parse5")),
+    reason="full disposable-head preflight requires the existing locked metadata parser installation",
+)
+def test_dry_run_binds_disposable_git_heads_and_shares_guard_steps(
+    metadata_workflows: dict[str, dict[Any, Any]], baseline_fixture: tuple[Any, ...],
+    shape: str, allocations: int,
+) -> None:
+    run, git, repository, _, source, base, temporary = baseline_fixture
+    source.write_text("value = 2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "departed PR head")
+    departed = git("rev-parse", "HEAD")
+    sentinel = repository / ".github" / "actions" / "untrusted-fixture.cjs"
+    if shape == "forbidden":
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("throw new Error('disposable PR code must remain inert');\n", encoding="utf-8")
+    else:
+        source.write_text("value = 3\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "disposable current PR head")
+    head = git("rev-parse", "HEAD")
+    jobs = metadata_workflows[LOCKDOWN]["jobs"]
+    inline, fallback = jobs["resolve-guards"], jobs["workflow-lockdown-guard"]
+    assert inline["steps"][2:] == fallback["steps"][1:]
+    assert inline["permissions"] == {**fallback["permissions"], "issues": "read"}
+    assert "statuses" not in jobs["resolve"]["permissions"]
+    assert inline["concurrency"] == {
+        "group": fallback["concurrency"]["group"].replace("matrix.group.head", "github.event.workflow_run.head_sha"),
+        "cancel-in-progress": False, "queue": "max",
+    }
+    selected = {
+        "resolve": "Resolve open dev pull requests from the API",
+        "start": "Start workflow-lockdown-guard status",
+        "protected": "Check protected-path changes are submitted by the repo owner",
+        "finish": "Publish workflow-lockdown-guard result",
+        "attribution": "Require public-safe source metadata",
+    }
+    scripts = {
+        key: next(step["with"]["script"] for step in inline["steps"] if step.get("name") == name)
+        for key, name in selected.items()
+    }
+    files = [{"filename": name} for name in git("diff", "--name-only", base, head).splitlines()]
+    result = subprocess.run(
+        ["node", "-e", GUARD_HEAD_DRY_RUN], cwd=ROOT, text=True, capture_output=True,
+        input=json.dumps({"scripts": scripts, "files": files, "base": base, "departed": departed,
+                          "head": head, "shape": shape}),
+        env={key: value for key, value in os.environ.items() if not key.startswith(("GH_", "GITHUB_"))},
+        timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert 1 + len(evidence["fallback"]) == allocations
+    groups = evidence["fallback"] or [evidence["inline"]]
+    assert [(item["head"], item["numbers"]) for item in groups] == (
+        [(head, [1]), (departed, [2])] if shape == "mixed" else
+        [(head, [1, 2])] if shape == "shared" else [(head, [1])]
+    )
+    final = {(item["sha"], item["context"]): item["state"] for item in evidence["statuses"]}
+    assert final[(head, "workflow-lockdown-guard")] == ("failure" if shape in {"moved", "forbidden"} else "success")
+    expected_source = {"moved": None, "shared": "failure"}.get(shape, "success")
+    assert final.get((head, "source-attribution")) == expected_source
+    if shape == "mixed":
+        assert final[(departed, "workflow-lockdown-guard")] == final[(departed, "source-attribution")] == "success"
+    assert bool(evidence["failures"]) is (shape == "forbidden")
+
+    fetch = next(step["run"] for step in inline["steps"] if step.get("name") ==
+                 "Fetch publication candidates as inert Git objects")
+    fetch_script = temporary / "guard-fetch.sh"
+    fetch_script.write_bytes(fetch.encode("utf-8"))
+    receiver = temporary / "trusted-receiver"
+    probe = run(
+        'git init -q "$RECEIVER"\ncd "$RECEIVER"\n'
+        'git remote add origin "$FIXTURE_ORIGIN"\nsource "$FETCH_SCRIPT"\n'
+        'git cat-file -e "$HEAD^{commit}"\ntest -z "$(git ls-files)"\n'
+        'test ! -e .github/actions/untrusted-fixture.cjs\n',
+        RECEIVER=receiver.as_posix(), FIXTURE_ORIGIN=repository.as_posix(), FETCH_SCRIPT=fetch_script.as_posix(),
+        HEAD=head, PR_PULLS=json.dumps(groups[0]["pulls"]),
+    )
+    assert probe.returncode == 0, probe.stderr
 
 
 @pytest.mark.parametrize("shape,expected", [
