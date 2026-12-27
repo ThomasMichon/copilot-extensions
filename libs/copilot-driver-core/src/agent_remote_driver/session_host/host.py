@@ -309,12 +309,7 @@ class SessionHost:
         if code is not None:
             self._record_exit(code)
         if (front := self._front) is not None:
-            payload = b"" if code is None else proto.pack_liveness(False, code)
-            try:
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                    await asyncio.wait_for(self._safe_send(front, proto.MsgType.DRAIN_INCOMPLETE, payload), 1)
-            finally:
-                front.close()
+            await proto.report_expired_drain(front, code)
         log.warning("Session Host output drain incomplete")
         if code is None:
             raise RuntimeError("Session Host child exit unconfirmed")
@@ -558,9 +553,9 @@ class SessionHost:
             )
             # Buffered frames must precede the terminal liveness marker.
             await self._flush_front(front)
+            front.replay_ready = True
             if self._replay_window is not None and self._replay_window.expired:
-                payload = b"" if self._child_exit is None else proto.pack_liveness(False, self._child_exit)
-                await self._safe_send(front, proto.MsgType.DRAIN_INCOMPLETE, payload)
+                await proto.report_expired_drain(front, self._child_exit)
                 return
             if self._child_done.is_set():
                 await self._safe_send(front, proto.MsgType.LIVENESS,

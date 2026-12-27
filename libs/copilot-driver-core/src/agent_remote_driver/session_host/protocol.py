@@ -211,6 +211,8 @@ class Front:
         self.next_seq = next_seq
         self.send_lock = asyncio.Lock()
         self.closed = False
+        self.replay_ready = False
+        self.terminal_claimed = False
 
     def close(self) -> None:
         raise NotImplementedError
@@ -300,3 +302,18 @@ async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
         return await asyncio.wait_for(child.wait(), 1)
     return None
+
+
+async def report_expired_drain(front: Front, code: int | None) -> None:
+    """Before replay finishes, only the attaching front can send the terminal."""
+    if not front.replay_ready or front.terminal_claimed or front.closed:
+        return
+    front.terminal_claimed = True
+    payload = b"" if code is None else pack_liveness(False, code)
+    try:
+        async with front.send_lock:
+            if not front.closed:
+                with contextlib.suppress(OSError, TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(front.channel.send(MsgType.DRAIN_INCOMPLETE, payload), 1)
+    finally:
+        front.close()

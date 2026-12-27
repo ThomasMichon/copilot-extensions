@@ -23,7 +23,7 @@ from agent_remote_driver.session_host.client import HostConnection, SessionHostC
 from agent_remote_driver.session_host.protocol import ReplayWindow
 from agent_remote_driver.session_host.host import ChildProcess, SessionHost
 from agent_remote_driver.session_host.support import support_info
-from agent_remote_driver.session_host.ws_front import DirectWebSocket
+from agent_remote_driver.session_host.ws_front import DirectWebSocket, WebSocketMessages
 from agent_remote_driver.session_host.ws_transport import WebSocketTransport
 from agent_remote_driver.session_host import launcher
 from agent_remote_driver.session_host import ws_transport
@@ -198,6 +198,58 @@ async def test_direct_child_exit_cannot_wait_forever_for_ack_of_a_full_window(
                 await reattached.close()
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_expiry_settlement_during_hello_cannot_overtake_replay(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, _, support, facts = direct
+    settling, release_exit = asyncio.Event(), asyncio.Event()
+    hello_started, release_hello = asyncio.Event(), asyncio.Event()
+    original_send = WebSocketMessages.send
+
+    async def settle(_: ChildProcess) -> int:
+        settling.set()
+        await release_exit.wait()
+        return 0
+
+    async def send(messages: WebSocketMessages, mtype: protocol.MsgType, payload: bytes = b"") -> None:
+        if mtype == protocol.MsgType.HELLO:
+            hello_started.set()
+            await release_hello.wait()
+        await original_send(messages, mtype, payload)
+
+    first = await connect_receiving_host(support, facts, transport="acp.v1")
+    await first.attach()
+    child.stdout.feed_data(b"one\ntwo\nthree\n")
+    assert await asyncio.wait_for(anext(first.frames()), 2) == (1, b"one\n")
+    assert await asyncio.wait_for(anext(first.frames()), 2) == (2, b"two\n")
+    monkeypatch.setattr(protocol, "settle_child_after_expired_drain", settle)
+    child.kill()
+    await first.close()
+    await _released(host)
+    await asyncio.wait_for(settling.wait(), 2)
+    monkeypatch.setattr(WebSocketMessages, "send", send)
+    replacement = await connect_receiving_host(support, facts, transport="acp.v1")
+    attaching = asyncio.create_task(replacement.attach())
+    try:
+        await asyncio.wait_for(hello_started.wait(), 2)
+        release_exit.set()
+        await asyncio.wait_for(host.wait_child(), 2)
+        release_hello.set()
+        assert (await asyncio.wait_for(attaching, 2)).max_seq == 2
+        assert await asyncio.wait_for(anext(replacement.frames()), 2) == (1, b"one\n")
+        assert await asyncio.wait_for(anext(replacement.frames()), 2) == (2, b"two\n")
+        with pytest.raises(ConnectionError, match="output drain incomplete"):
+            await asyncio.wait_for(anext(replacement.frames(), None), 2)
+        assert not replacement.child_alive and host.ack_cursor == 0
+    finally:
+        release_exit.set()
+        release_hello.set()
+        attaching.cancel()
+        await asyncio.gather(attaching, return_exceptions=True)
+        await replacement.close()
 
 
 @pytest.mark.asyncio
