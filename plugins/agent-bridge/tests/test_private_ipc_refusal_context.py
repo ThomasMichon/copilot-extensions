@@ -6,7 +6,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from zdd.private_protocol import Deadline, PrivateIPCError, Refusal
+from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PrivateIPCError, Refusal
 
 from agent_bridge.session_host.private_attachment import PrivateAttachment, _owning_loop
 from agent_bridge.session_host.private_receipt import decode_host_receipt
@@ -28,6 +28,15 @@ def test_private_receipt_validation_does_not_retain_parser_context() -> None:
         with pytest.raises(PrivateIPCError) as rejected:
             decode_host_receipt({"session_id": "fixture-observation"})
         _assert_unchained(rejected.value, Refusal.AUTHORITY)
+
+
+def test_private_receipt_size_guard_drops_the_caller_context() -> None:
+    try:
+        raise RuntimeError("synthetic caller diagnostic")
+    except RuntimeError:
+        with pytest.raises(PrivateIPCError) as rejected:
+            decode_host_receipt({"session_id": "x" * MAX_FRAME_BYTES})
+        _assert_unchained(rejected.value, Refusal.SIZE)
 
 
 @pytest.mark.asyncio

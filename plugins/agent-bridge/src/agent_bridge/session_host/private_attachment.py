@@ -72,7 +72,7 @@ class _Stage:
 def _self() -> PeerIdentity:
     token = process_start_time(os.getpid())
     if token is None:
-        raise PrivateIPCError(Refusal.IDENTITY)
+        refuse_unchained(Refusal.IDENTITY)
     if sys.platform == "win32":
         principal = Native().current_sid()
     else:
@@ -118,7 +118,7 @@ class PrivateAttachment:
             or host._private_acp_boundary is not None
             or (acp_wire_boundary and (host._max_seq or host._frames or host._reader_task))
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         self._loop = _owning_loop()
         self._thread = threading.current_thread()
         self._self = _self()
@@ -152,7 +152,7 @@ class PrivateAttachment:
             or threading.current_thread() is not self._thread
             or loop is not self._loop or _self() != self._self
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
 
     def _check(self) -> None:
         self._check_owner()
@@ -173,7 +173,7 @@ class PrivateAttachment:
             or not 0 <= self._host._ack_cursor <= self._host._max_seq
             or self._host._front not in (None, self._owned_front)
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         try:
             self._check_listener()
         except (OSError, AttributeError, ValueError, TypeError, IndexError):
@@ -185,7 +185,7 @@ class PrivateAttachment:
     def _check_listener(self) -> None:
         server = self._host._server
         if type(server) is not asyncio.Server or not server.is_serving():
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         sockets = tuple(cast(_RawServerSockets, server)._sockets or ())
         if self._server is None:
             self._server, self._sockets = server, sockets
@@ -196,7 +196,7 @@ class PrivateAttachment:
             or sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
             or sockets[0].getsockname()[0] not in ("127.0.0.1", "::1")
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
 
     def register(
         self, peer: PeerIdentity, endpoint: Endpoint, operation: AttachmentOperation,
@@ -224,7 +224,7 @@ class PrivateAttachment:
                     and snapshot != self._snapshot)
             ))
         ):
-            raise PrivateIPCError(Refusal.IDENTITY)
+            refuse_unchained(Refusal.IDENTITY)
         # Expired registrations cannot consume capacity indefinitely.
         for token, grant in tuple(self._grants.items()):
             try:
@@ -232,7 +232,7 @@ class PrivateAttachment:
             except PrivateIPCError:
                 del self._grants[token]
         if len(self._grants) >= 16:
-            raise PrivateIPCError(Refusal.CAPACITY)
+            refuse_unchained(Refusal.CAPACITY)
         token = secrets.token_hex(32)
         self._grants[token] = _Grant(peer, endpoint, operation, deadline, snapshot)
         return token
@@ -244,15 +244,15 @@ class PrivateAttachment:
             type(request) is not dict or set(request) != {"grant"}
             or type(request["grant"]) is not str
         ):
-            raise PrivateIPCError(Refusal.PROTOCOL)
+            refuse_unchained(Refusal.PROTOCOL)
         grant = self._grants.pop(request["grant"], None)
         if grant is None:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         try:
             self._check()
             grant.deadline.remaining()
             if type(channel) is not _native_channel_type():
-                raise PrivateIPCError(Refusal.IDENTITY)
+                refuse_unchained(Refusal.IDENTITY)
             with routing.routing_lock(
                 self._root, deadline=time.monotonic() + grant.deadline.remaining(),
             ):
@@ -263,7 +263,7 @@ class PrivateAttachment:
                     channel.peer != grant.peer or type(table) is not dict
                     or not _matches_publication(table.get("active"), grant.endpoint)
                 ):
-                    raise PrivateIPCError(Refusal.AUTHORITY)
+                    refuse_unchained(Refusal.AUTHORITY)
                 if grant.operation is AttachmentOperation.CAPTURE:
                     result = self._capture(grant)
                 elif grant.operation is AttachmentOperation.RESERVE:
@@ -284,7 +284,7 @@ class PrivateAttachment:
         """Serve one framed native request without blocking the host event loop."""
         self._check()
         if type(channel) is not _native_channel_type():
-            raise PrivateIPCError(Refusal.IDENTITY)
+            refuse_unchained(Refusal.IDENTITY)
         wire = cast(Channel, channel)
         request = await asyncio.to_thread(read_frame, wire, deadline)
         try:
@@ -311,7 +311,7 @@ class PrivateAttachment:
             or self._owned_front.closed or self._owned_front.reader.at_eof()
             or self._stage is not None
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         stamp = (
             self._acp_boundary.capture(self._host.ack_cursor, self._host.max_seq)
             if self._acp_boundary is not None else None
@@ -326,14 +326,14 @@ class PrivateAttachment:
     def _receipt(self, stamp: AcpWireStamp | None) -> dict[str, object]:
         front, endpoint = self._owned_front, self._endpoint
         if front is None or endpoint is None:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         peer = front.writer.get_extra_info("peername")
         if (
             type(peer) is not tuple or len(peer) not in (2, 4)
             or peer[0] not in ("127.0.0.1", "::1")
             or type(peer[1]) is not int or not 0 < peer[1] <= 65535
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         return {
             "schema": 1, "host": dict(self._self.__dict__), "instance": self._instance,
             "session_id": self._session, "config_identity": self._identity,
@@ -363,20 +363,20 @@ class PrivateAttachment:
             or self._owned_front.closed or self._owned_front.reader.at_eof()
             or self._owned_front.writer.is_closing()
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         stamp = (
             self._acp_boundary.capture(self._host.ack_cursor, self._host.max_seq)
             if self._acp_boundary is not None else None
         )
         if self._acp_boundary is not None and stamp != self._snapshot_acp:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if self._host.ack_cursor != self._snapshot_cursor:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         return self._receipt(stamp)
 
     def _reserve(self, channel: RetainedChannel, grant: _Grant) -> dict[str, object]:
         if self._stage is not None:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if self._owner is not None:
             if self._acp_boundary is not None:
                 self._acp_boundary.require_unchanged(
@@ -391,16 +391,16 @@ class PrivateAttachment:
                 or not self._owner.exited(grant.deadline)
                 or self._host.ack_cursor < self._snapshot_cursor
             ):
-                raise PrivateIPCError(Refusal.AUTHORITY)
+                refuse_unchained(Refusal.AUTHORITY)
         elif self._generation or grant.snapshot is not None:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         reference = channel.retain_peer(grant.deadline)
         try:
             if (
                 type(reference) is not PeerProcess or reference.peer != grant.peer
                 or reference.exited(grant.deadline)
             ):
-                raise PrivateIPCError(Refusal.IDENTITY)
+                refuse_unchained(Refusal.IDENTITY)
             channel.check_peer(grant.deadline)
             ticket = secrets.token_hex(32).encode("ascii")
             stage = _Stage(
@@ -425,7 +425,7 @@ class PrivateAttachment:
         self._check()
         stage = self._stage
         if stage is None or stage.front is not None:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         try:
             remaining = stage.deadline.remaining()
             return await asyncio.wait_for(
@@ -447,7 +447,7 @@ class PrivateAttachment:
             stage is None or stage.front is not None or type(ticket) is not bytes
             or not secrets.compare_digest(ticket, stage.ticket)
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         stage.deadline.remaining()
         front = _Front(reader, writer, next_seq=0)
         stage.front = front
@@ -457,7 +457,7 @@ class PrivateAttachment:
             )
             self._check()
             if self._owned_front is not front or self._host._front is not front:
-                raise PrivateIPCError(Refusal.AUTHORITY)
+                refuse_unchained(Refusal.AUTHORITY)
             return front
         except BaseException:
             if self._stage is stage:
@@ -478,7 +478,7 @@ class PrivateAttachment:
                 or self._host.ack_cursor < self._snapshot_cursor
             ))
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         stage.deadline.remaining()
         grant.deadline.remaining()
         if self._owner is not None and self._acp_boundary is not None:
@@ -531,7 +531,7 @@ class PrivateAttachment:
             threading.current_thread() is not self._thread
             or os.getpid() != self._self.pid or asyncio.get_running_loop() is not self._loop
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if not self._closed:
             self._closed = True
             self._grants.clear()
