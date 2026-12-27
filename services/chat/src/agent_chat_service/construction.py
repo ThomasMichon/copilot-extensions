@@ -10,7 +10,6 @@ from contextlib import contextmanager
 import hashlib
 import importlib as importlib
 import importlib.util
-from importlib.machinery import SourceFileLoader
 import os
 from pathlib import Path
 import sys as sys
@@ -31,6 +30,8 @@ class _Constructor(NamedTuple):
 
 
 _ENGINE: _Constructor | None = None
+_RUNTIME: tuple[str, ModuleType] | None = None
+_RUNTIME_NAME = "agent_chat_service._versioned_runtime"
 _IMPORT_LOCK = threading.RLock()
 _INSTALLER_NAMES = (
     "versioned_runtime", "versioned_runtime_source",
@@ -66,16 +67,49 @@ def _check_bound(constructor: _Constructor) -> None:
         raise _import_conflict()
 
 
+def _verified_runtime(catalog: dict[str, Any]) -> ModuleType:
+    global _RUNTIME
+    expected: str = catalog["resource_sha256s"]["_versioned_runtime.py"]
+    with _IMPORT_LOCK:
+        if _RUNTIME is not None:
+            digest, module = _RUNTIME
+            if digest != expected or sys.modules.get(_RUNTIME_NAME) is not module:
+                raise _import_conflict()
+            return module
+        if _RUNTIME_NAME in sys.modules:
+            raise _import_conflict()
+        path = Path(__file__).with_name("_versioned_runtime.py")
+        content = _resource(path)
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ClientError("construction_resource_changed", "Chat construction input changed.")
+        spec = importlib.util.spec_from_file_location(_RUNTIME_NAME, path)
+        if spec is None or spec.loader is None:
+            raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
+        module = importlib.util.module_from_spec(spec)
+        owned: dict[str, ModuleType] = {}
+        try:
+            _lend_names(((_RUNTIME_NAME, module),), owned)
+            exec(compile(content, str(path), "exec"), module.__dict__)
+            if sys.modules.get(_RUNTIME_NAME) is not module:
+                raise _import_conflict()
+            _RUNTIME = expected, module
+        except BaseException:
+            _restore_names(owned.items())
+            raise
+        return module
+
+
 def _engine() -> ModuleType:
     global _ENGINE
     if sys.version_info < (3, 11):
         raise ClientError(
             "construction_python_unavailable", "Chat setup requires Python 3.11 or newer.",
         )
-    installed_catalog()
+    catalog = installed_catalog()
     with _IMPORT_LOCK:
         if _ENGINE is not None:
             _check_bound(_ENGINE)
+            _verified_runtime(catalog)
             return _ENGINE.engine
         root = Path(__file__).parent
         aliases: dict[str, ModuleType] = {}
@@ -85,17 +119,7 @@ def _engine() -> ModuleType:
         if any(name in sys.modules for name in borrowed):
             raise _import_conflict()
         try:
-            runtime = importlib.import_module("agent_chat_service._versioned_runtime")
-            spec = runtime.__spec__
-            origin = getattr(runtime, "__file__", None)
-            expected = _path_key(root / "_versioned_runtime.py")
-            if (
-                spec is None or spec.name != "agent_chat_service._versioned_runtime"
-                or not isinstance(spec.loader, SourceFileLoader) or spec.origin is None
-                or _path_key(Path(spec.origin)) != expected
-                or not isinstance(origin, str) or _path_key(Path(origin)) != expected
-            ):
-                raise _import_conflict()
+            runtime = _verified_runtime(catalog)
             aliases["versioned_runtime"] = runtime
             for name in (*_INSTALLER_NAMES[1:], "installer_engine"):
                 qualified = "agent_chat_service." + name
@@ -112,7 +136,7 @@ def _engine() -> ModuleType:
             aliases["installer_dependency_config"] = aliases["installer_dependency_policy"]._configuration
             constructor = _Constructor(
                 aliases["installer_engine"],
-                (("agent_chat_service._versioned_runtime", runtime), *loaded.items()),
+                ((_RUNTIME_NAME, runtime), *loaded.items()),
                 tuple(aliases.items()),
             )
             _check_bound(constructor)
@@ -188,7 +212,7 @@ def _prepare_client(data: dict[str, Any]) -> None:
         raise ClientError("construction_slot_invalid", "Chat construction has inconsistent inputs.")
     catalog = installed_catalog()
     slot = _client_slot()
-    runtime = importlib.import_module("agent_chat_service._versioned_runtime")
+    runtime = _verified_runtime(catalog)
     if os.path.lexists(runtime.marker_path(slot.parent.parent, slot.name)):
         raise ClientError("construction_slot_complete", "A completed Chat slot cannot be prepared.")
     bootstrap = slot / ".runtime-bootstrap"
@@ -207,7 +231,7 @@ def validate_client() -> None:
     slot = _client_slot()
     bootstrap = slot / ".runtime-bootstrap"
     expected = set(_BOOTSTRAP.values())
-    runtime = importlib.import_module("agent_chat_service._versioned_runtime")
+    runtime = _verified_runtime(catalog)
     if runtime.is_complete(slot.parent.parent, slot.name):
         expected.add("runtime-generation")
         try:

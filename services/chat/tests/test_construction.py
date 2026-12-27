@@ -119,7 +119,7 @@ def test_completed_slot_cannot_prepare_bootstrap(tmp_path: Path, monkeypatch: py
         claimed_slot = slot
     runtime: Any = ModuleType("agent_chat_service._versioned_runtime")
     runtime.marker_path = lambda root, version: marker
-    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog: runtime)
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     for rejected_slot in (str(foreign), "relative", None):
@@ -163,9 +163,10 @@ def test_installed_health_refuses_bootstrap_drift(
             setattr(module, attribute, refuse_effect)
         monkeypatch.setitem(sys.modules, name, module)
         modules[name] = module
+    runtime = construction.importlib.import_module("agent_chat_service._versioned_runtime")
+    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog: runtime)
     construction.validate_client()
     construction.validate_service()
-    runtime = construction.importlib.import_module("agent_chat_service._versioned_runtime")
     runtime.mark_complete(slot.parent.parent, slot.name, payload_hash="synthetic-inputs")
     construction.validate_client()
     construction.validate_service()

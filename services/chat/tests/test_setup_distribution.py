@@ -50,8 +50,8 @@ import importlib,json,sys
 from pathlib import Path
 import agent_chat_service as chat
 root=Path(chat.__file__).parent
-runtime=importlib.import_module("agent_chat_service._versioned_runtime")
 if sys.version_info < (3,11):
+    runtime=importlib.import_module("agent_chat_service._versioned_runtime")
     sys.modules["versioned_runtime"]=runtime
     sys.path.insert(0,str(root))
     try:
@@ -62,7 +62,9 @@ if sys.version_info < (3,11):
         raise AssertionError("canonical constructor unexpectedly supports this bootstrap")
     print(json.dumps({"construction":"requires-python-3.11"}))
     raise SystemExit(0)
-from agent_chat_service.construction import _engine
+from agent_chat_service.catalog import installed_catalog
+from agent_chat_service.construction import _engine, _verified_runtime
+runtime=_verified_runtime(installed_catalog())
 engine=_engine()
 assert Path(engine.__file__).parent == root
 assert engine.runtime is runtime
@@ -98,8 +100,10 @@ def test_installed_construction_refuses_foreign_imports_without_mutation(
     tmp_path: Path, installed_chat: SimpleNamespace,
 ) -> None:
     probe = """
-import json,sys
+import importlib.util,json,sys
+from pathlib import Path
 from types import ModuleType
+import agent_chat_service
 from agent_chat_service.client import ClientError
 from agent_chat_service.construction import _construction_imports, _engine
 names=("versioned_runtime","versioned_runtime_source",
@@ -123,6 +127,21 @@ for name in names:
     assert not any("agent_chat_service."+item in sys.modules for item in names[1:])
     del sys.modules[name]
 if sys.version_info >= (3,11):
+    runtime_name="agent_chat_service._versioned_runtime"
+    runtime_path=Path(agent_chat_service.__file__).with_name("_versioned_runtime.py")
+    unowned=ModuleType(runtime_name)
+    unowned.__file__=str(runtime_path)
+    unowned.__spec__=importlib.util.spec_from_file_location(runtime_name,runtime_path)
+    sys.modules[runtime_name]=unowned
+    try:
+        _engine()
+    except ClientError as error:
+        assert error.code=="construction_import_conflict"
+    else:
+        raise AssertionError("an unowned preloaded runtime was accepted")
+    assert sys.modules[runtime_name] is unowned
+    assert not any(name in sys.modules for name in names)
+    del sys.modules[runtime_name]
     engine=_engine()
     alias="installer_engine_short_slot"
     qualified="agent_chat_service."+alias
