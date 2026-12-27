@@ -6,6 +6,7 @@ import json
 import subprocess
 import threading
 from pathlib import Path
+from typing import Any, TypedDict
 
 import pytest
 
@@ -18,28 +19,42 @@ from test_promotion_python_artifacts import DEV, MAIN, TREE, _index, _publish_fi
 from verify_promotion_workflows import VerificationError
 
 
+class AttestationArgs(TypedDict):
+    repository: str
+    signer_digest: str
+    source_digest: str
+    source_ref: str
+
+
+class PublicationArgs(TypedDict):
+    repository: str
+    dev_head: str
+    repo: Path
+
+
 @pytest.mark.parametrize("failure", [None, "signer", "timeout"])
 def test_bundle_attestations_are_bounded_joined_and_keep_every_identity(
-    tmp_path, monkeypatch, failure,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
-    index = {"schema_version": 1, "artifacts": []}
+    entries: list[dict[str, str]] = []
     for identifier in range(9):
         filename = f"bundle-{identifier}.zip"
         (tmp_path / filename).write_bytes(b"synthetic subject")
-        index["artifacts"].append({"filename": filename})
+        entries.append({"filename": filename})
+    index = {"schema_version": 1, "artifacts": entries}
     (tmp_path / artifacts.INDEX_NAME).write_text(json.dumps(index), encoding="utf-8")
     lock, first_wave = threading.Lock(), threading.Event()
     active = peak = 0
-    observed = []
+    observed: list[str] = []
     validated = False
 
-    def validate(*args, **kwargs):
+    def validate(*args: object, **kwargs: object) -> dict[str, object]:
         nonlocal validated
         assert observed == [artifacts.INDEX_NAME]
         validated = True
         return index
 
-    def verify(argv, **kwargs):
+    def verify(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         nonlocal active, peak
         subject = Path(argv[2]).name
         assert argv == [
@@ -73,22 +88,22 @@ def test_bundle_attestations_are_bounded_joined_and_keep_every_identity(
 
     monkeypatch.setattr(publisher, "validate_artifacts", validate)
     monkeypatch.setattr(publisher, "_gh", verify)
-    kwargs = dict(repository="example/plugins", signer_digest=MAIN, source_digest=MAIN,
-                  source_ref="refs/heads/main")
+    kwargs = AttestationArgs(repository="example/plugins", signer_digest=MAIN, source_digest=MAIN,
+                             source_ref="refs/heads/main")
     if failure:
         error = subprocess.TimeoutExpired if failure == "timeout" else artifacts.PromotionArtifactError
         with pytest.raises(error):
             publisher.verify_attestations(tmp_path, **kwargs)
     else:
         publisher.verify_attestations(tmp_path, **kwargs)
-        assert sorted(observed[1:]) == sorted(entry["filename"] for entry in index["artifacts"])
+        assert sorted(observed[1:]) == sorted(entry["filename"] for entry in entries)
     assert peak == 4 and active == 0
     assert len(observed) == len(set(observed))
 
 
 @pytest.mark.parametrize("failure", [None, "ancestry", "signer"])
 def test_original_admission_is_verified_before_any_bundle_worker(
-    prepared, monkeypatch, failure,
+    prepared: Prepared, monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
     directory, service, _, _, _ = prepared
     index = json.loads((directory / artifacts.INDEX_NAME).read_text(encoding="utf-8"))
@@ -96,14 +111,14 @@ def test_original_admission_is_verified_before_any_bundle_worker(
     index["admission"]["signer_digest"] = original
     index["admission"]["source_digest"] = original
     _write_index(directory, index)
-    observed = []
+    observed: list[tuple[str, str]] = []
 
-    def ancestor(before, after, **kwargs):
+    def ancestor(before: str, after: str, **kwargs: object) -> bool:
         assert (before, after) == (original, MAIN)
         assert observed == [(artifacts.INDEX_NAME, MAIN)]
         return failure != "ancestry"
 
-    def verify(argv, **kwargs):
+    def verify(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[:2] == ["attestation", "verify"]
         assert kwargs == {"verification": True}
         subject = Path(argv[2]).name
@@ -118,14 +133,14 @@ def test_original_admission_is_verified_before_any_bundle_worker(
     monkeypatch.setattr(promotion, "_is_ancestor", ancestor)
     monkeypatch.setattr(publisher, "_gh", verify)
     before = list(service.writes)
-    kwargs = dict(repository="example/plugins", signer_digest=MAIN, source_digest=MAIN,
-                  source_ref="refs/heads/main", repo=directory.parent)
+    kwargs = AttestationArgs(repository="example/plugins", signer_digest=MAIN, source_digest=MAIN,
+                             source_ref="refs/heads/main")
     if failure:
         with pytest.raises(artifacts.PromotionArtifactError):
-            publisher.verify_attestations(directory, **kwargs)
+            publisher.verify_attestations(directory, repo=directory.parent, **kwargs)
         assert all(subject == artifacts.INDEX_NAME for subject, _ in observed)
     else:
-        publisher.verify_attestations(directory, **kwargs)
+        publisher.verify_attestations(directory, repo=directory.parent, **kwargs)
         assert observed == [
             (artifacts.INDEX_NAME, MAIN), (artifacts.INDEX_NAME, original),
             (index["artifacts"][0]["filename"], MAIN),
@@ -133,7 +148,7 @@ def test_original_admission_is_verified_before_any_bundle_worker(
     assert service.writes == before
 
 
-def test_raw_readback_is_bounded_parallel_and_checks_every_exact_asset(monkeypatch) -> None:
+def test_raw_readback_is_bounded_parallel_and_checks_every_exact_asset(monkeypatch: pytest.MonkeyPatch) -> None:
     payloads = {identifier: bytes([identifier]) for identifier in range(1, 10)}
     expected = [
         (f"release-{identifier}/payload.zip", identifier, hashlib.sha256(payload).hexdigest())
@@ -141,9 +156,9 @@ def test_raw_readback_is_bounded_parallel_and_checks_every_exact_asset(monkeypat
     ]
     lock, first_wave = threading.Lock(), threading.Event()
     active = peak = 0
-    observed = []
+    observed: list[int] = []
 
-    def download(argv, **kwargs):
+    def download(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         nonlocal active, peak
         identifier = int(argv[1].rsplit("/", 1)[1])
         assert argv == [
@@ -172,15 +187,15 @@ def test_raw_readback_is_bounded_parallel_and_checks_every_exact_asset(monkeypat
 
 @pytest.mark.parametrize("failure", ["http", "digest", "text", "timeout"])
 def test_raw_readback_propagates_worker_failure_and_joins_all_workers(
-    monkeypatch, failure,
+    monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     active = 0
-    observed = []
+    observed: list[int] = []
     lock, first_wave = threading.Lock(), threading.Event()
     payload = b"expected"
     digest = hashlib.sha256(payload).hexdigest()
 
-    def download(argv, **kwargs):
+    def download(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes | str]:
         nonlocal active
         identifier = int(argv[1].rsplit("/", 1)[1])
         with lock:
@@ -215,7 +230,7 @@ def test_raw_readback_propagates_worker_failure_and_joins_all_workers(
 
 @pytest.mark.parametrize("invalid_last_metadata", [False, True])
 def test_final_raw_reads_start_only_after_every_release_identity_is_validated(
-    tmp_path, monkeypatch, invalid_last_metadata,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_last_metadata: bool,
 ) -> None:
     entries = [
         {"plugin": name, "version": "1.0", "filename": f"{name}.zip", "sha256": str(i) * 64}
@@ -224,15 +239,16 @@ def test_final_raw_reads_start_only_after_every_release_identity_is_validated(
     index = {"schema_version": 1, "artifacts": entries}
     monkeypatch.setattr(publisher, "validate_commit_artifacts", lambda *a, **kw: index)
     monkeypatch.setattr(publisher, "_tag_commit", lambda *a: TREE)
-    bindings = []
+    bindings: list[dict[str, str]] = []
     monkeypatch.setattr(publisher, "_validate_tag_binding", lambda *a, **kw: bindings.append(a[1]))
-    downloads = []
+    downloads: list[tuple[tuple[str, list[tuple[str, int, str]]], list[dict[str, str]]]] = []
     monkeypatch.setattr(
         publisher, "verify_asset_downloads", lambda *args: downloads.append((args, list(bindings))),
     )
 
-    def metadata(argv, **kwargs):
+    def metadata(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert kwargs.get("verification") and not kwargs.get("binary")
+        payload: object
         if "/releases/tags/" in argv[1]:
             tag = argv[1].rsplit("/", 1)[1]
             identifier = 1 if tag.startswith("first-") else 2
@@ -249,15 +265,13 @@ def test_final_raw_reads_start_only_after_every_release_identity_is_validated(
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
     monkeypatch.setattr(publisher, "_gh", metadata)
-    kwargs = dict(
-        repository="example/plugins", candidate_commit=TREE, dev_head=DEV, repo=tmp_path,
-    )
+    kwargs = PublicationArgs(repository="example/plugins", dev_head=DEV, repo=tmp_path)
     if invalid_last_metadata:
         with pytest.raises(artifacts.PromotionArtifactError):
-            publisher.verify_published_artifacts(tmp_path, **kwargs)
+            publisher.verify_published_artifacts(tmp_path, candidate_commit=TREE, **kwargs)
         assert not downloads
     else:
-        assert publisher.verify_published_artifacts(tmp_path, **kwargs) is index
+        assert publisher.verify_published_artifacts(tmp_path, candidate_commit=TREE, **kwargs) is index
         assert downloads == [(("example/plugins", [
             ("first-v1.0/first.zip", 1, "1" * 64),
             ("second-v1.0/second.zip", 2, "2" * 64),
@@ -266,17 +280,17 @@ def test_final_raw_reads_start_only_after_every_release_identity_is_validated(
 
 class PublicationService:
     def __init__(self) -> None:
-        self.calls: list[tuple[list[str], dict]] = []
-        self.releases: dict[str, dict] = {}
+        self.calls: list[tuple[list[str], dict[str, object]]] = []
+        self.releases: dict[str, dict[str, Any]] = {}
         self.tags: dict[str, str] = {}
-        self.assets: dict[int, dict] = {}
+        self.assets: dict[int, dict[str, Any]] = {}
         self.failure: str | None = None
 
-    def gh(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+    def gh(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[Any]:
         self.calls.append((argv, kwargs))
         binary = kwargs.get("binary", False)
 
-        def result(payload: object = "", code: int = 0, error: str = "") -> subprocess.CompletedProcess:
+        def result(payload: object = "", code: int = 0, error: str = "") -> subprocess.CompletedProcess[Any]:
             if not binary and not isinstance(payload, str):
                 payload = json.dumps(payload)
             return subprocess.CompletedProcess(argv, code, payload, error)
@@ -286,13 +300,19 @@ class PublicationService:
                 self.failure == "bundle-attestation" and Path(argv[2]).name != artifacts.INDEX_NAME
             )
             return result(code=1, error="invalid signer") if refused else result()
-        if argv[:2] == ["release", "create"]:
-            tag = argv[2]
+        if argv[:2] == ["release", "create"] or argv[0] == "api" and "POST" in argv:
+            if argv[0] == "api":
+                tag = next(value.removeprefix("tag_name=") for value in argv if value.startswith("tag_name="))
+                target = next(value.removeprefix("target_commitish=")
+                              for value in argv if value.startswith("target_commitish="))
+            else:
+                tag = argv[2]
+                target = argv[argv.index("--target") + 1]
             assert tag not in self.releases and "--clobber" not in argv
-            self.tags[tag] = argv[argv.index("--target") + 1]
+            self.tags[tag] = target
             self.releases[tag] = {
                 "id": len(self.releases) + 1, "tag_name": tag, "draft": False,
-                "prerelease": "--prerelease" in argv, "assets": [],
+                "prerelease": "--prerelease" in argv or "prerelease=true" in argv, "assets": [],
             }
             return result()
         if argv[:2] == ["release", "upload"]:
@@ -301,13 +321,14 @@ class PublicationService:
             for filename in argv[argv.index("--repo") + 2:]:
                 path = Path(filename)
                 payload = path.read_bytes()
+                identifier = len(self.assets) + 1
                 asset = {
-                    "id": len(self.assets) + 1, "name": path.name, "state": "uploaded",
+                    "id": identifier, "name": path.name, "state": "uploaded",
                     "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
                 }
                 assert not any(existing["name"] == path.name for existing in self.releases[tag]["assets"])
                 self.releases[tag]["assets"].append(asset)
-                self.assets[asset["id"]] = {**asset, "payload": payload, "tag": tag}
+                self.assets[identifier] = {**asset, "payload": payload, "tag": tag}
             return result()
         assert argv[0] == "api", argv
         endpoint = next(item for item in argv if item.startswith("repos/"))
@@ -340,11 +361,14 @@ class PublicationService:
 
     @property
     def writes(self) -> list[list[str]]:
-        return [argv for argv, _ in self.calls if argv[0] == "release"]
+        return [argv for argv, _ in self.calls if argv[0] == "release" or "POST" in argv]
+
+
+Prepared = tuple[Path, PublicationService, list[dict[str, object]], list[str], Path]
 
 
 @pytest.fixture
-def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Prepared:
     monkeypatch.setenv("GH_TOKEN", "synthetic-publication-authority")
     monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "synthetic-consumer-read-authority")
     directory, _ = _publish_fixture(tmp_path, monkeypatch)
@@ -362,9 +386,9 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
     )
     receipt, output = tmp_path / "qualification.json", tmp_path / "output"
     receipt.write_text("{}", encoding="utf-8")
-    observed: list[dict] = []
+    observed: list[dict[str, object]] = []
 
-    def verify(receipt: dict, **kwargs: object) -> str:
+    def verify(receipt: dict[str, object], **kwargs: object) -> str:
         observed.append(kwargs)
         assert kwargs["candidate_sha"] == TREE and kwargs["dev_sha"] == DEV
         assert kwargs["main_before"] == MAIN and kwargs["control_sha"] == MAIN
@@ -384,15 +408,15 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
 
 
 def test_real_prepublish_cli_checks_qualification_signatures_and_final_downloads_before_receipt(
-    prepared: tuple, monkeypatch: pytest.MonkeyPatch,
+    prepared: Prepared, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     directory, service, observed, argv, output = prepared
     validate = publisher.validate_commit_artifacts
-    validations = []
+    validations: list[tuple[Path, str, str, Path]] = []
 
-    def record_validation(*args, **kwargs):
-        validations.append((args, kwargs))
-        return validate(*args, **kwargs)
+    def record_validation(directory: Path, *, commit: str, dev_head: str, repo: Path) -> dict[str, Any]:
+        validations.append((directory, commit, dev_head, repo))
+        return validate(directory, commit=commit, dev_head=dev_head, repo=repo)
 
     monkeypatch.setattr(publisher, "validate_commit_artifacts", record_validation)
     before = len(service.calls)
@@ -420,7 +444,7 @@ def test_real_prepublish_cli_checks_qualification_signatures_and_final_downloads
 
 
 def test_source_publication_does_not_read_or_mutate_another_sources_version_alias(
-    prepared: tuple,
+    prepared: Prepared,
 ) -> None:
     _, service, _, argv, output = prepared
     alias = "demo-v1.0"
@@ -439,7 +463,7 @@ def test_source_publication_does_not_read_or_mutate_another_sources_version_alia
 
 
 def test_source_publication_still_refuses_changed_candidate_sources(
-    prepared: tuple,
+    prepared: Prepared,
 ) -> None:
     directory, service, _, argv, output = prepared
     source = directory.parent / "plugins" / "demo" / "src" / "demo" / "__init__.py"
@@ -452,7 +476,7 @@ def test_source_publication_still_refuses_changed_candidate_sources(
     assert not output.exists()
 
 
-def test_source_publication_never_repairs_a_missing_prepared_set(prepared: tuple) -> None:
+def test_source_publication_never_repairs_a_missing_prepared_set(prepared: Prepared) -> None:
     directory, service, _, _, _ = prepared
     del service.releases[f"python-artifacts-{DEV}"]
     before = list(service.writes)
@@ -467,7 +491,7 @@ def test_source_publication_never_repairs_a_missing_prepared_set(prepared: tuple
 
 
 def test_distinct_dev_sources_can_publish_different_bytes_with_the_same_plugin_version(
-    prepared: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    prepared: Prepared, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     directory, service, _, argv, _ = prepared
     assert publisher.main(argv) == 0
@@ -493,7 +517,7 @@ def test_distinct_dev_sources_can_publish_different_bytes_with_the_same_plugin_v
     original_index = json.loads((directory / artifacts.INDEX_NAME).read_text("utf-8"))
     assert index["artifacts"][0]["version"] == original_index["artifacts"][0]["version"]
     assert index["artifacts"][0]["sha256"] != original_index["artifacts"][0]["sha256"]
-    arguments = dict(repository="example/plugins", dev_head=other_dev, repo=other_root)
+    arguments = PublicationArgs(repository="example/plugins", dev_head=other_dev, repo=other_root)
 
     readiness.prepare_artifacts(other_directory, candidate_commit=TREE, **arguments)
     publisher.publish_artifacts(other_directory, merged_commit=TREE, **arguments)
@@ -507,7 +531,7 @@ def test_distinct_dev_sources_can_publish_different_bytes_with_the_same_plugin_v
 
 @pytest.mark.parametrize("failure", ["read", "digest", "attestation", "bundle-attestation"])
 def test_no_success_receipt_when_required_final_publication_evidence_fails(
-    prepared: tuple, failure: str,
+    prepared: Prepared, failure: str,
 ) -> None:
     _, service, _, argv, output = prepared
     service.failure = failure
@@ -519,7 +543,7 @@ def test_no_success_receipt_when_required_final_publication_evidence_fails(
 
 
 def test_missing_or_stale_qualification_prevents_all_new_release_writes(
-    prepared: tuple, monkeypatch: pytest.MonkeyPatch,
+    prepared: Prepared, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, service, _, argv, output = prepared
     before = list(service.writes)
@@ -534,7 +558,7 @@ def test_missing_or_stale_qualification_prevents_all_new_release_writes(
 
 
 def test_offline_v2_export_without_admission_cannot_create_an_unrecoverable_public_source_set(
-    prepared: tuple,
+    prepared: Prepared,
 ) -> None:
     directory, service, _, argv, output = prepared
     index = json.loads((directory / artifacts.INDEX_NAME).read_text("utf-8"))
@@ -547,7 +571,7 @@ def test_offline_v2_export_without_admission_cannot_create_an_unrecoverable_publ
 
 
 def test_writer_only_view_cannot_authorize_candidate_publication(
-    prepared: tuple, monkeypatch: pytest.MonkeyPatch,
+    prepared: Prepared, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, service, observed, argv, output = prepared
     monkeypatch.delenv("ARTIFACT_VERIFY_TOKEN")

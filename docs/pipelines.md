@@ -369,6 +369,11 @@ qualification authority. The separately attested code/index inventory remains
 exact; foreign, malformed, duplicate or arbitrary extra assets are refused.
 Actions artifacts remain the original producing-job evidence, while the
 release copy retains the verified packet after Actions retention expires.
+Candidate release creation backs off once for an explicit GitHub rate limit
+with a usable provider delay or exhausted-quota reset, inside an eight-minute
+create budget. It rechecks the exact tag and source before retrying; a
+matching release found during the wait is reused and still requires raw
+readback. A longer or unclassified denial does not authorize another write.
 An ambiguous supplementary upload timeout or explicit provider rate limit
 triggers a fresh release/tag and immutable asset inventory check. A timeout
 allows a bounded backoff and one retry for assets still absent; a rate limit
