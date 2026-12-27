@@ -57,14 +57,14 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
     digest = hashlib.sha256(str(root).lower().encode("utf-8")).hexdigest().upper()[:24]
     mutex = "Local\\CopilotExtensions.AgentMachines.Stamp." + digest
     ready = tmp_path / "holder-ready"
-    ready_arg = str(ready).replace("'", "''")
     script = (
         f"$m=[Threading.Mutex]::new($false,'{mutex}'); [void]$m.WaitOne();"
-        f"[IO.File]::WriteAllText('{ready_arg}','held');"
+        "[IO.File]::WriteAllText($env:MACHINES_TEST_HOLDER_READY,'held');"
         "[Console]::In.ReadLine() | Out-Null; $m.ReleaseMutex(); $m.Dispose()"
     )
     holder = subprocess.Popen(  # noqa: S603 -- exact owned per-stamp helper barrier
-        [host, "-NoProfile", "-NonInteractive", "-Command", script], env=env,
+        [host, "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**env, "MACHINES_TEST_HOLDER_READY": str(ready)},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -83,19 +83,23 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
         assert not (root / "payload-dir").exists()
     finally:
         try:
-            holder.communicate("\n", timeout=10)
-        except subprocess.TimeoutExpired:
-            holder.kill()
-            holder.communicate(timeout=10)
-        if publisher is not None:
-            stdout, stderr = publisher.communicate(timeout=35)
-            assert publisher.returncode == 0, stdout + stderr
+            try:
+                holder.communicate("\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.communicate(timeout=10)
+                raise
+        finally:
+            if publisher is not None:
+                stdout, stderr = publisher.communicate(timeout=35)
+                assert publisher.returncode == 0, stdout + stderr
     assert (root / "payload-dir").is_file()
     assert (Path(env["HOME"]) / ".local/bin/agent-machines.cmd").is_file()
     with (root / ".install.lock").open("r+b"):
         pass
 
 
+@pytest.mark.timeout(150)
 def test_actual_constructor_retains_transaction_until_failed_admission(tmp_path: Path) -> None:
     host = _host()
     env = native._environment(tmp_path / "home")
