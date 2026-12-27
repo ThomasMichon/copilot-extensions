@@ -1,0 +1,9 @@
+{
+  "comment": "Optionally report bounded late changes in journaled worktree tracking and launch-attempt records without writing either footprint.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
