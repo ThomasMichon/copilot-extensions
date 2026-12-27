@@ -446,7 +446,9 @@ def restore_worktree_mux(
                 "resume_epoch": resume_epoch, "reason": "missing_repository_config",
             }
 
-        with bridge_acquisition_launch.launch_fence(repo, yaml_path):
+        with bridge_acquisition_launch.launch_fence(
+            repo, yaml_path, include_launch_admission=False,
+        ):
             fresh = tracking.load_record(yaml_path)
             recheck = evaluate_worktree_for_restore(
                 fresh,

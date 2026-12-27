@@ -188,22 +188,23 @@ def record_explicit_stop(
         effective_project = project or cfg.project_name()
         target = _stop_marker_path(effective_project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1, "worktree_id": worktree_id, "project": effective_project,
-            "head_session_id": head_session_id, "stopped_at": time.time(),
-        }
-        fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(payload, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, target)
-        finally:
+        with tracking._RecordLock(target, require_sidecar=True):
+            payload = {
+                "version": 1, "worktree_id": worktree_id, "project": effective_project,
+                "head_session_id": head_session_id, "stopped_at": time.time(),
+            }
+            fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     except Exception:
         pass
 
@@ -212,7 +213,11 @@ def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None
     """Clear explicit Stop marker once a worktree is live again."""
     try:
         effective_project = project or cfg.project_name()
-        _stop_marker_path(effective_project, worktree_id).unlink(missing_ok=True)
+        target = _stop_marker_path(effective_project, worktree_id)
+        if not target.parent.exists():
+            return
+        with tracking._RecordLock(target, require_sidecar=True):
+            target.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -222,25 +227,30 @@ def clear_explicit_stop_if_before(
 ) -> bool:
     """Clear a Stop marker only if its valid ``stopped_at`` predates ``before_ts``.
 
+    Serialized with :func:`record_explicit_stop` via a per-key cross-process
+    lock so a newer concurrent Stop cannot be replaced between read and unlink.
     Preserves newer concurrent Stops and corrupt/unparseable markers fail-closed.
     """
     try:
         effective_project = project or cfg.project_name()
         target = _stop_marker_path(effective_project, worktree_id)
-        try:
-            raw = target.read_text(encoding="utf-8")
-        except FileNotFoundError:
+        if not target.parent.exists():
             return False
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            return False
-        stopped_at = data.get("stopped_at")
-        if not isinstance(stopped_at, (int, float)) or isinstance(stopped_at, bool):
-            return False
-        if float(stopped_at) > float(before_ts):
-            return False
-        target.unlink(missing_ok=True)
-        return True
+        with tracking._RecordLock(target, require_sidecar=True):
+            try:
+                raw = target.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return False
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return False
+            stopped_at = data.get("stopped_at")
+            if not isinstance(stopped_at, (int, float)) or isinstance(stopped_at, bool):
+                return False
+            if float(stopped_at) > float(before_ts):
+                return False
+            target.unlink(missing_ok=True)
+            return True
     except Exception:
         return False
 

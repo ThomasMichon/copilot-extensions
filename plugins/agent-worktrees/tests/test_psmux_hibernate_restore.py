@@ -242,7 +242,7 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
     monkeypatch.setattr(tracking, "_repo_for_record", lambda _c, _r: object())
     monkeypatch.setattr(
-        bridge_acquisition_launch, "launch_fence", lambda _repo, _p: nullcontext(),
+        bridge_acquisition_launch, "launch_fence", lambda _repo, _p, **_kw: nullcontext(),
     )
 
     rec = _make_record(tmp_path, worktree_id="idem-wt-1234")
@@ -487,7 +487,7 @@ def test_unmanaged_path_lookup_handoff_invalidation_and_project_scope(
     monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
     monkeypatch.setattr(tracking, "_repo_for_record", lambda _c, _r: object())
     monkeypatch.setattr(
-        bridge_acquisition_launch, "launch_fence", lambda _repo, _p: nullcontext(),
+        bridge_acquisition_launch, "launch_fence", lambda _repo, _p, **_kw: nullcontext(),
     )
     monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
 
@@ -1115,13 +1115,20 @@ def test_restore_releases_real_launch_fence_before_confirming_native_start(
     yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
     tracking.save_record(rec, yaml_path)
 
-    # Confirm child's launch_admission.guard() succeeds during confirm_native_start
-    # (proving restore_worktree_mux released the real launch_fence before waiting).
-    child_admitted = [False]
+    # Confirm child's launch_admission.guard() succeeds BOTH while launcher() is
+    # starting the pane AND during confirm_native_start (proving parent launch_fence
+    # keeps lifecycle exclusion without holding the child's admission lease).
+    admitted_during_launch = [False]
+    admitted_during_confirm = [False]
+
+    def launcher_runs_child_guard(_c: Any, r: tracking.WorktreeRecord, _h: str) -> dict[str, Any]:
+        with launch_admission.guard(yaml_path):
+            admitted_during_launch[0] = True
+        return {"ok": True, "created": True, "session": f"wt-{r.worktree_id}"}
 
     def child_confirm(_mux: str, _head: str) -> tuple[bool, str]:
         with launch_admission.guard(yaml_path):
-            child_admitted[0] = True
+            admitted_during_confirm[0] = True
         return True, "restored"
 
     res = restore.restore_worktree_mux(
@@ -1133,11 +1140,48 @@ def test_restore_releases_real_launch_fence_before_confirming_native_start(
         has_conversation=lambda _sid: True,
         find_bound_copilots=lambda _w, _p: [],
         find_bridge_worktrees=lambda: set(),
-        launcher=lambda _c, r, _h: {"ok": True, "created": True, "session": f"wt-{r.worktree_id}"},
+        launcher=launcher_runs_child_guard,
         confirm_native_start=child_confirm,
     )
     assert res["ok"] is True and res["restored"] is True
-    assert child_admitted[0] is True
+    assert admitted_during_launch[0] is True
+    assert admitted_during_confirm[0] is True
+
+    # Verify record_explicit_stop and clear_explicit_stop_if_before serialize via per-key lock.
+    import threading
+    import time as _time
+    from agent_worktrees import psmux_restore_store
+
+    psmux_restore_store.record_explicit_stop("lock-wt-1", project="demo")
+    marker = psmux_restore_store._stop_marker_path("demo", "lock-wt-1")
+    before = _time.time() + 1.0
+    in_lock = threading.Event()
+    release_lock = threading.Event()
+    writer_done = threading.Event()
+
+    def concurrent_writer() -> None:
+        in_lock.wait(timeout=5.0)
+        psmux_restore_store.record_explicit_stop("lock-wt-1", project="demo")
+        writer_done.set()
+
+    worker = threading.Thread(target=concurrent_writer, daemon=True)
+    worker.start()
+    try:
+        with tracking._RecordLock(marker, require_sidecar=True):
+            in_lock.set()
+            _time.sleep(0.15)
+            # Concurrent writer MUST wait while our lock is held!
+            assert not writer_done.is_set()
+        worker.join(timeout=5.0)
+        assert writer_done.is_set()
+        # Newer marker written after `before - 2.0` is NOT cleared by an earlier cutoff.
+        assert psmux_restore_store.clear_explicit_stop_if_before(
+            "lock-wt-1", before_ts=before - 2.0, project="demo",
+        ) is False
+        assert psmux_restore_store.has_explicit_stop("lock-wt-1", project="demo") is True
+    finally:
+        release_lock.set()
+        psmux_restore_store.clear_explicit_stop("lock-wt-1", project="demo")
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(
