@@ -1963,10 +1963,11 @@ def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> Non
     ) == 3
     assert receivers.run_logged([str(tmp_path / "missing-launcher")], env, 60, log) == 127
     assert receivers.run_logged(
-        [sys.executable, "-c", "import time; time.sleep(30)"], env, 0.5, log,
+        [sys.executable, "-c", "import time; print('before timeout', flush=True); time.sleep(30)"], env, 2, log,
     ) == 124
     text = log.read_text(encoding="utf-8")
     assert "stopping" in text
+    assert "before timeout\n" in text
     assert text.count("$ ") == 3
 
 
@@ -2032,6 +2033,31 @@ def test_lifecycle_cleanup_retry_never_relaunches_the_command(
     assert "command result unavailable" in log.read_text(encoding="utf-8")
 
 
+def test_log_write_failure_cannot_mask_unconfirmed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import owned_process
+    from worktree_manager import footprint_migration_footprints as footprints
+
+    log = tmp_path / "services.log"
+    failure = owned_process.OwnedCleanupError(None)
+    original = Path.open
+
+    def broken_log(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == log:
+            raise OSError("fixture log unavailable")
+        return original(path, *args, **kwargs)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        monkeypatch.setattr(Path, "open", broken_log)
+        raise failure
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", refuse)
+    with pytest.raises(owned_process.OwnedCleanupError) as raised:
+        footprints.run_logged(["fixture-launcher"], {}, 60, log)
+    assert raised.value is failure
+
+
 def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil.owned_process import OwnedCleanupError
 
@@ -2053,6 +2079,34 @@ def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch
     assert result["maintenance"]["released"] is False
     assert len(calls) == 1
     assert steps._lifecycle_cleanup is failure
+
+
+def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home), quiesced=True,
+    )
+    maintenance = migration.Maintenance(home, "fixture-owner", "test fixture")
+    maintenance.enter(60)
+    result: dict[str, Any] = {"outcome": "applied", "maintenance": maintenance.release()}
+
+    def restore(_context: migration.Context, *, outgoing: bool) -> None:
+        assert maintenance.token is None
+        context.uncertain = "lifecycle-cleanup-unconfirmed"
+        raise OwnedCleanupError(None)
+
+    services.finish_deferred_restore(
+        context, SimpleNamespace(restore_deferred=restore), result,
+        lambda _context, _name, action: action(), maintenance=maintenance,
+    )
+    assert result["outcome"] == "failed"
+    assert result["uncertain"] == result["maintenance"]["held"] == "lifecycle-cleanup-unconfirmed"
+    assert result["maintenance"]["released"] is False
+    assert maintenance.marker.is_file()
+    assert maintenance.release()["released"] is True
 
 
 def test_timed_out_start_reports_a_detached_service_without_replaying(

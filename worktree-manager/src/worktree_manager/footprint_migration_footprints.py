@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -258,34 +259,52 @@ def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log:
     """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
     from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
 
+    from .footprint_migration_command import OUTPUT_BYTES
+
     log.parent.mkdir(parents=True, exist_ok=True)
     def log_line(line: str) -> None:
         with log.open("ab") as stream:
             stream.write((line + "\n").encode("utf-8", errors="replace"))
 
     log_line(f"$ {' '.join(argv)}")
+    descriptor, name = tempfile.mkstemp(prefix=".lifecycle-output-", dir=log.parent)
+    os.close(descriptor)
+    captured = Path(name)
+    settled = True
     try:
         completed = run_installation_owned(
             [sys.executable, "-I", "-B", "-m", "worktree_manager.footprint_migration_command",
-             str(log), *argv],
+             str(captured), *argv],
             env=dict(env), timeout=timeout, max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
+        result = completed.returncode
+        notice = f"-> exit {result}"
     except subprocess.TimeoutExpired:
-        log_line(f"-> timeout ({timeout}s); owned command settled, exit {_TIMED_OUT}")
-        return _TIMED_OUT
+        result, notice = _TIMED_OUT, f"-> timeout ({timeout}s); owned command settled, exit {_TIMED_OUT}"
     except OwnedCleanupError as error:
         try:
             error.retry_cleanup(deadline=time.monotonic() + 2.0)
         except Exception as retry:
-            log_line("-> owned command settlement unconfirmed; inspect migration state")
+            settled = False
+            with contextlib.suppress(OSError):
+                log_line(f"-> owned command settlement unconfirmed; retained output: {captured.name}")
             raise error from retry
-        log_line("-> owned command settled on cleanup retry; command result unavailable")
-        return _UNLAUNCHABLE
+        result, notice = _UNLAUNCHABLE, "-> owned command settled on cleanup retry; command result unavailable"
     except OSError as error:
-        log_line(f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}")
-        return _UNLAUNCHABLE
-    log_line(f"-> exit {completed.returncode}")
-    return completed.returncode
+        result, notice = _UNLAUNCHABLE, f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}"
+    finally:
+        if settled:
+            try:
+                with captured.open("rb") as source, log.open("ab") as target:
+                    data = source.read(OUTPUT_BYTES + 1)
+                    target.write(data[:OUTPUT_BYTES])
+                    if len(data) > OUTPUT_BYTES:
+                        target.write(b"\n-> lifecycle output truncated\n")
+            finally:
+                with contextlib.suppress(OSError):
+                    captured.unlink()
+    log_line(notice)
+    return result
 
 
 def retire_other(root: Path) -> dict[str, Any]:

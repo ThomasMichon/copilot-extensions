@@ -372,6 +372,8 @@ def finish_deferred_restore(
     steps: Any,
     result: dict[str, Any],
     run_step: Callable[[Any, str, Callable[[], Any]], Any],
+    *,
+    maintenance: Any = None,
 ) -> None:
     """Restore deferred services (e.g. agent-bridge) after maintenance releases."""
     restore = getattr(steps, "restore_deferred", None)
@@ -389,6 +391,15 @@ def finish_deferred_restore(
         result["restoreError"] = detail
         result.setdefault("error", f"deferred restore failed: {detail}")
         result["outcome"] = "failed"
+        if context.uncertain == "lifecycle-cleanup-unconfirmed":
+            recovery = "Verify and settle the outstanding lifecycle command before releasing maintenance or retrying migration."
+            result.update(uncertain=context.uncertain, recovery=recovery)
+            if maintenance is not None:
+                try:
+                    maintenance.enter(7200)
+                    result["maintenance"] = maintenance.hold(context.uncertain, recovery)
+                except Exception as hold:  # noqa: BLE001 - never overwrite an intervening maintenance owner
+                    result["recoveryHoldError"] = f"{type(hold).__name__}: {hold}"
         return
     failures = restored.get("failures") if isinstance(restored, dict) else None
     if isinstance(failures, list) and failures:
