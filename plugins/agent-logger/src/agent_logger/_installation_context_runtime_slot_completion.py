@@ -5,11 +5,14 @@ from __future__ import annotations
 def _runtime_slot_completion_paths(
     validated: Mapping[str, Any],
     runtime_version: str,
+    *,
+    allow_short: bool = False,
 ) -> tuple[Path, Path, Path, Path]:
     _, slot_root, ownership_path = _runtime_slot_paths(
         validated,
         runtime_version,
         require_existing=True,
+        allow_short=allow_short,
     )
     build_path = slot_root / BUILD_COMPLETION_FILE
     completion_path = slot_root / RUNTIME_SLOT_COMPLETION_FILE
@@ -153,9 +156,11 @@ def _validated_runtime_slot_completion(
     snapshot: Mapping[str, Any],
     ownership: Mapping[str, Any],
     runtime_version: str,
+    *,
+    allow_short: bool = False,
 ) -> dict[str, Any]:
     slot_root, ownership_path, build_path, completion_path = (
-        _runtime_slot_completion_paths(validated, runtime_version)
+        _runtime_slot_completion_paths(validated, runtime_version, allow_short=allow_short)
     )
     snapshot_content_sha256 = _snapshot_content_sha256(
         Path(_string_property(snapshot, "snapshotRoot"))
@@ -361,12 +366,14 @@ def validate_runtime_slot_completion(
         validated,
         snapshot,
         runtime_version,
+        allow_short=True,
     )
     return _validated_runtime_slot_completion(
         validated,
         snapshot,
         ownership,
         runtime_version,
+        allow_short=True,
     )
 
 
