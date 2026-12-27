@@ -14,7 +14,7 @@ from test_codespaces_installer_bootstrap import (
     Seed, _quote, prepared_uninstall_python as prepared_uninstall_python,
     seed as seed, support,
 )
-from test_codespaces_installer_construction import _run
+from test_codespaces_installer_construction import _run, measure_candidate_files
 from test_mcp_installer_bootstrap import _function
 
 pytestmark = [
@@ -59,6 +59,7 @@ def test_mcp_application_construction(
         "'config':os.environ.get('UV_CONFIG_FILE'),'selector':os.environ.get('UV_PYTHON')}))"
     )
     samples = []
+    footprints = []
     for sample in range(2 if scenario == "install" else 1):
         candidate = seed.root / "versions" / f"candidate-{sample}"
         application = candidate / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -127,10 +128,14 @@ def test_mcp_application_construction(
             assert not proof.exists() and not candidate.exists()
         assert all(Path(path).read_bytes() == value for path, value in before.items())
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+        footprint = measure_candidate_files(candidate)
+        assert (footprint["logical_bytes"] > 0) == (scenario == "install")
+        footprints.append(footprint)
     record_property("mcp_application_construction", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
         "bootstrap_request": "cpython@3.12.16", "application_request": "3.12",
         "network": "disabled", "samples_seconds": samples, "ambient_calls": 0,
+        "candidate_files": footprints,
     }, sort_keys=True))
 
 
