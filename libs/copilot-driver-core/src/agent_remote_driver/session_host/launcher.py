@@ -47,6 +47,7 @@ from .. import windows_env, winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
+from .child_io import detach_stdio_from_frontend as _detach_stdio_from_frontend
 from .host import SessionHost
 from .host_custody import (
     boot_id, created_start_token, drain_local_child_tree, install_owner_stop, is_group_leader,
@@ -512,33 +513,6 @@ def apply_host_survival() -> None:
         except OSError:
             # Already a session/group leader (spawned with start_new_session).
             pass
-
-
-def _detach_stdio_from_frontend() -> None:
-    """Redirect this (host) process's own stdout/stderr to ``os.devnull``.
-
-    The frontend's :func:`launch_session_host` pipes the host's stdout/stderr
-    only to capture a crash-tail for its own ready-wait loop
-    (:class:`_CrashTailCapture`); that pipe's sole reader is a daemon thread
-    in the frontend process. The host is explicitly required to outlive the
-    frontend (module docstring), so once it has published readiness it must
-    stop depending on that pipe -- otherwise a later frontend exit/restart
-    closes the read end and any subsequent host stdout/stderr write raises
-    ``BrokenPipeError``. ``os.dup2`` over the inherited fds closes the pipe's
-    write end too, which cleanly ends the frontend's drain thread (read()
-    returns EOF) instead of leaving it blocked. Idempotent and best-effort.
-    """
-    try:
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull_fd, sys.stdout.fileno())
-        os.dup2(devnull_fd, sys.stderr.fileno())
-    except (OSError, ValueError):
-        pass
-    finally:
-        os.close(devnull_fd)
 
 
 def _resolve_child_exe(argv: list[str], path: str | None) -> list[str]:
