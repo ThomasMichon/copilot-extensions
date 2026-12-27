@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -667,6 +668,32 @@ def test_native_post_tool_runtime_follows_and_is_fenced(home: Path) -> None:
 def _leases(home: Path) -> list[str]:
     folder = home / ".copilot-extensions" / "footprint-writers"
     return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX first-creation mode")
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.usefixtures("hook_env")
+def test_python_hook_creates_private_lease_directories_without_rechmod(
+    tmp_path: Path, existing: bool,
+) -> None:
+    runtime = _load("hook_runtime")
+    home = tmp_path / "home"
+    home.mkdir()
+    suite = home / ".copilot-extensions"
+    writers = suite / "footprint-writers"
+    previous_umask = os.umask(0o002)
+    try:
+        if existing:
+            suite.mkdir(mode=0o750)
+            writers.mkdir(mode=0o750)
+        assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    finally:
+        os.umask(previous_umask)
+
+    mode = 0o750 if existing else 0o700
+    assert stat.S_IMODE(suite.stat().st_mode) == stat.S_IMODE(writers.stat().st_mode) == mode
+    (lease,) = writers.iterdir()
+    assert stat.S_IMODE(lease.stat().st_mode) == 0o600
 
 
 @pytest.mark.usefixtures("hook_env")

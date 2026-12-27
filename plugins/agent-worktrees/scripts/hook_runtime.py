@@ -658,7 +658,14 @@ def _follow_lease(suite: Path) -> bool | None:
         return False
     path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+            except FileNotFoundError:
+                suite.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         if sys.platform == "win32":
             # Held open for the process's life: deleted however it ends, never inherited.

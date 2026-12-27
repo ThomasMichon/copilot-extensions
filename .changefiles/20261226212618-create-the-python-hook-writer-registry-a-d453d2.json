@@ -1,0 +1,9 @@
+{
+  "comment": "Create the Python hook writer registry and absent suite directory with owner-only permissions on POSIX.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
