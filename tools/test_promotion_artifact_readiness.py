@@ -459,10 +459,33 @@ def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_rea
     assert set(uploads[0][5:]) == {str(path) for path in directory.iterdir()}
     reads = [argv for argv, options in server.calls if options.get("binary")]
     assert len(reads) == len(server.assets)
-    writes = list(server.writes)
+    server.calls.clear()
     assert readiness.prepare_artifacts(directory, **kwargs) == tag
-    assert server.writes == writes
+    assert not server.writes
+    endpoints = [arg for argv, _ in server.calls for arg in argv if arg.startswith("repos/")]
+    assert sum("/releases/tags/" in endpoint for endpoint in endpoints) == 1
+    assert sum(endpoint.endswith("/assets?per_page=100") for endpoint in endpoints) == 1
+    assert sum("/git/ref/tags/" in endpoint for endpoint in endpoints) == 2
+    assert sum(options.get("binary", False) for _, options in server.calls) == len(reads)
     assert all(options["timeout"] == 120 for _, options in server.calls if "timeout" in options)
+
+
+def test_prepare_reused_release_refuses_tag_change_after_readback(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory, server, kwargs = hosted
+    readiness.prepare_artifacts(directory, **kwargs)
+    downloads = publisher.verify_asset_downloads
+
+    def readback(repository: str, assets: list[tuple[str, int, str]]) -> None:
+        downloads(repository, assets)
+        server.target = "f" * 40
+
+    monkeypatch.setattr(publisher, "verify_asset_downloads", readback)
+    writes = list(server.writes)
+    with pytest.raises(artifacts.PromotionArtifactError, match="tag changed during raw readback"):
+        readiness.prepare_artifacts(directory, **kwargs)
+    assert server.writes == writes
 
 
 def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted: Hosted) -> None:
