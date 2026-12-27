@@ -32,6 +32,7 @@ _DECLARATION = "application-source.json"
 _APPLICATION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HELPER = "_standalone_runtime_build.py"
 _OUTSIDE = "application source requires first-party projects outside its source closure: "
+_EMBEDDED_SOURCE_APPS = {"agent-chat-service"}
 
 
 class ApplicationOmitted(ValueError):
@@ -808,12 +809,21 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
     manifest = _project_manifest(source)
     if not isinstance(tomllib.loads(manifest).get("project"), dict):
         raise ValueError("application source requires a [project] table")
-    local = _local_members(source, _setting(tomllib.loads(manifest), "tool", "uv", "sources"))
+    local_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
     omitted: list[str] = []
     closure = _Closure(names=set())
     embedded = bool(_embedded(source))
     if not embedded:
         manifest, omitted, closure = _close_manifest(manifest, source, root, first_party())
+    library_members: dict[str, Path] = {}
+    if name in _EMBEDDED_SOURCE_APPS:
+        from source_application_embedding import rewrite_embedded_source
+        if embedded or closure.placed or closure.conditional & closure.origin.keys():
+            raise ValueError("source application embedding requires an ordinary local library closure")
+        manifest, library_members = rewrite_embedded_source(source, manifest, closure.origin, first_party(), _table)
+        local_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
+        embedded = True
+    local = _local_members(source, local_sources)
     metadata = tomllib.loads(manifest)["project"]
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
@@ -836,6 +846,9 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
                 raise ValueError("application source commands collide")
             launchers[filename] = text
     members = _project_members(root, source, tomllib.loads(manifest), resources, local)
+    if library_members and _path_collision([*members, *library_members]):
+        raise ValueError("embedded library member collides with a project input")
+    members.update(library_members)
     for entry, path in closure.files.items():
         if members.setdefault(entry, path) != path and members[entry].read_bytes() != path.read_bytes():
             raise ApplicationOmitted("carried sibling application input collides with a project input")

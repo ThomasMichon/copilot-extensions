@@ -1,0 +1,17 @@
+{
+  "comment": "Embed the Chat source application library closure without changing its legacy project build",
+  "changes": [
+    {
+      "plugin": "chat-service",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

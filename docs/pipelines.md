@@ -741,11 +741,15 @@ makes (its manifest is copied unchanged) are not adopted; that application is om
 requirement selects on a copied library are followed through that library's own
 extras, so `lib[feature]` counts as a dependency on whatever `feature`
 requires, while an integration extra reaching a sibling is emptied of it like
-any other. An application needing neither adoption nor trimming keeps its
-project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
-has its project metadata rewritten. The declared set is
+any other. An application needing no adoption, trimming or embedding keeps its
+project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
+The source emitter also embeds ordinary local libraries for `agent-chat-service`:
+it puts their packages, typed-package markers, declared data and notices in
+`src/`, and rewrites its emitted requirements so selected library extras and
+platform markers still resolve to the appropriate external dependencies.
+This does not change how the application or its libraries build standalone.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,

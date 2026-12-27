@@ -353,6 +353,122 @@ def _tree(root: Path) -> dict[str, bytes]:
     }
 
 
+@pytest.fixture
+def embedding_app(candidate: Path) -> Path:
+    app = _add_plugin_application(candidate, "agent-chat-service")
+    (app / "pyproject.toml").write_text(_plugin_manifest("agent-chat-service", [
+        "alpha-lib[client]>=1; sys_platform == 'linux'",
+    ]), encoding="utf-8")
+    for directory, settings in {
+        "alpha": (
+            'dependencies = ["beta-lib"]\n[project.optional-dependencies]\n'
+            'client = ["httpx>=0.28; python_version >= \'3.11\'"]\n'
+            '[tool.uv.sources]\nbeta-lib = {path = "../beta"}\n'
+        ),
+        "beta": 'dependencies = ["packaging>=24"]\n',
+    }.items():
+        library = app / "libs" / directory
+        _write(library, "pyproject.toml", (
+            '[build-system]\nbuild-backend = "setuptools.build_meta"\n'
+            f'[project]\nname = "{directory}-lib"\nversion = "1.0"\n' + settings
+            + '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+        ))
+        _write(library, "LICENSE", directory + " license")
+        shutil.copytree(library, candidate / "libs" / directory)
+    _write(app, "libs/alpha/src/alpha_lib/py.typed", "")
+    return app
+
+
+def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    from packaging.requirements import Requirement
+
+    before = _seal(embedding_app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), report
+    emitted = candidate / "apps/agent-chat-service"
+    manifest = tomllib.loads((emitted / "pyproject.toml").read_text(encoding="utf-8"))
+    assert not (emitted / "libs").exists()
+    assert not manifest.get("tool", {}).get("uv", {}).get("sources")
+    dependencies = {requirement.name: requirement for item in manifest["project"]["dependencies"]
+                    if (requirement := Requirement(item))}
+    assert set(dependencies) == {"packaging", "httpx"}
+    assert dependencies["packaging"].marker.evaluate({"sys_platform": "linux"})
+    assert not dependencies["packaging"].marker.evaluate({"sys_platform": "win32"})
+    assert dependencies["httpx"].marker.evaluate({"sys_platform": "linux", "python_version": "3.11"})
+    assert not dependencies["httpx"].marker.evaluate({"sys_platform": "linux", "python_version": "3.10"})
+    assert (emitted / "src/alpha_lib/LICENSE").read_text(encoding="utf-8") == "alpha license"
+    assert (emitted / "src/beta_lib/__init__.py").is_file()
+    assert (emitted / "src/alpha_lib/py.typed").is_file()
+    assert manifest["tool"]["setuptools"]["package-data"] == {
+        "alpha_lib": ["LICENSE", "py.typed"], "beta_lib": ["LICENSE"],
+    }
+    assert _seal(embedding_app) == before
+
+
+@pytest.mark.parametrize(("path", "value", "diagnostic"), [
+    ("src/alpha_lib/__init__.py", "VALUE = 'app'\n", "package collides"),
+    ("libs/alpha/setup.py", "from setuptools import setup\nsetup(cmdclass={})\n", "unsupported build"),
+])
+def test_opted_in_application_rejects_unsupported_library_inputs(
+    candidate: Path, embedding_app: Path, path: str, value: str, diagnostic: str,
+) -> None:
+    _write(embedding_app, path, value)
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and diagnostic in line for line in report), report
+    assert not (candidate / "apps/agent-chat-service").exists()
+
+
+def test_chat_service_builds_with_embedded_libraries_after_relocation(
+    candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = candidate / "services/chat"
+    shutil.copytree(ROOT / "services/chat", app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    for name in ("agent-procutil", "endpoint-rendezvous", "single-instance-lease", "zdd"):
+        shutil.copytree(ROOT / "libs" / name, candidate / "libs" / name,
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=app, dest_consumer_dir=app, canonical_root=candidate,
+    )
+    assert report and all(line.startswith("OK") for line in report), report
+    legacy = _seal(app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _seal(app) == legacy
+    relocated = tmp_path / "relocated-chat"
+    (candidate / "apps/agent-chat-service").rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert not (relocated / "libs").exists()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        assert {
+            "agent_chat_service/__init__.py",
+            "agent_procutil/daemon_instance_runtime.pyz",
+            "endpoint_rendezvous/__init__.py",
+            "single_instance_lease/operation.sh",
+            "zdd/LICENSE",
+        } <= set(archive.namelist())
+        metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+        assert not any(row.startswith("Requires-Dist: agent-") for row in archive.read(metadata).decode().splitlines())
+
+
+def test_opted_in_application_rejects_ambiguous_library_identity(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    shutil.copytree(candidate / "libs/alpha", candidate / "libs/another-alpha")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "known first-party libraries" in line for line in report), report
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
 def test_second_application_emits_beside_manager_with_its_nested_libraries(
     candidate: Path,
 ) -> None:
