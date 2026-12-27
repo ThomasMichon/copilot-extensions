@@ -183,6 +183,18 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
   into the coordinator's context.
 
+**The ledger tracks steward prose; core services own fresh runtime state.**
+Keep `fleet-steward-ledger` focused on steward prose and governance — themes,
+root goals, next steps, analyzed dependencies, blocking info, grants/holds,
+threads, and steers — rather than reimplementing mechanical process/turn/mux
+state tracking. All idle, turn, live, status, and mux readings come fresh from
+`agent-worktrees` and `agent-bridge` (with mux presence treated strictly as
+*alive*, never *busy*, and read-only mux scanning used when turn state is
+unset or in doubt). Consumer adapters should carry only assertiveness
+overrides (such as drive posture, standing grants/holds, and capacity bounds)
+and venue-specific inventory (such as extra hosts or services to manage), not
+custom state management duplicating these defaults.
+
 **The ledger is an index and working cache, not an authoritative override of
 live state.** Rank eligible `required_wait`, `parked-closeout`, and
 `parked-resteer` rows from cached passive inventory using the shared rotation

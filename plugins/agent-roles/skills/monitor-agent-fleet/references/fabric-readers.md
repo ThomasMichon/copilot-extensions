@@ -63,15 +63,20 @@ a later timeout never discards earlier results. Projects not read by the outer
 deadline are unobserved, not empty or offline.
 
 Live work is rows whose derived `state == "active"`. Do not use lifecycle
-`status == "active"`, a nonempty `live_session_ids` or `--glance` as liveness:
-they include idle rows and dead or retained sessions. Keep each row's
-`live_rest`, `fact_provenance` and `observed_at`, and each read's
-`availability` and `projection.observed_at`, so busy, live-idle,
-awaiting-operator and saved work stay distinct. Count a paired sibling (shared
-`pair_id`) or a session that appears in several rows once. Record an identity
-conflict, such as two rows naming one native session or a worktree's last
-session differing from its live-session registration, as a finding; it never
-selects an alternate steering recipient.
+`status == "active"`, a nonempty `live_session_ids`, `--glance`, or mux
+presence alone as proof of busy work: mux presence proves only that the agent
+process is *alive*, not that it is *busy* (an agent loaded in a mux pane can be
+sitting idle, paused at a continuation limit, or stopped on an error). Read
+fresh idle/active/turn/mux status directly from `agent-bridge` and
+`agent-worktrees`, and inspect the mux pane read-only for final status whenever
+turn state is unset, unregistered, or in doubt. Keep each row's `live_rest`,
+`fact_provenance` and `observed_at`, and each read's `availability` and
+`projection.observed_at`, so busy, live-idle, awaiting-operator and saved work
+stay distinct. Count a paired sibling (shared `pair_id`) or a session that
+appears in several rows once. Record an identity conflict, such as two rows
+naming one native session or a worktree's last session differing from its
+live-session registration, as a finding; it never selects an alternate steering
+recipient.
 
 Keep coverage honest. Report unreachable hosts, saved, stale or partial
 rosters, projects that are unregistered, unadopted or unavailable on a host,
@@ -151,6 +156,16 @@ When the selected Bridge client/service has a documented no-wake read path:
 <bridge-argv> read <session> --range <first>:<last>
 <bridge-argv> read <session> --tail <count>
 ```
+
+**Core-service ownership of runtime state:** `agent-bridge list --fleet --json`
+(`live: true`, `status: "running"`) and open mux panes indicate only that a
+session is *alive*, not *busy*. Obtain fresh idle/active, `turn_state`,
+`last_activity_at`, and mux status from the core `agent-bridge` and
+`agent-worktrees` services (and scan the mux pane read-only for final status
+when turn state is `null`, unregistered, or in doubt). Do not build parallel
+runtime state machines in `fleet-steward-ledger` or consumer adapters: the
+ledger tracks steward prose (themes, next steps, analyzed dependencies,
+blocking info), while live runtime state comes fresh from core services.
 
 **Central fleet status caches (sync into the ledger every tick):** both
 `agent-worktrees` (`worktree-status-cache.sqlite3`, queried passively via
