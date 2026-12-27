@@ -344,7 +344,8 @@ async def _run_headed_once(
         from ..session_host.ws_transport import WebSocketTransport
     owner: _PaneChild | AuthPaneChild
     if auth_receiver is None:
-        owner = _PaneChild(session_id=session_id)
+        owner = _PaneChild()
+        owner._session_id = session_id
     else:
         from .auth_child import AuthPaneChild
 
