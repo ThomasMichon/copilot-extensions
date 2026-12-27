@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,7 @@ from . import (
     bridge_acquisition_launch,
     config as cfg,
     embody_resume,
+    launch_seed_state,
     output,
     reclaim,
     session_driver,
@@ -58,8 +60,12 @@ CONTRACT = "agent-worktrees.psmux-hibernate-restore.v1"
 _RESTORE_ENV = "AGENT_WORKTREES_PSMUX_RESTORE"
 _OFF = frozenset({"0", "false", "no", "off"})
 _DEFAULT_SETTLE_DELAY_S = 10.0
-_MAX_RECEIPT_ENTRIES = 256
 _MAX_SNAPSHOT_AGE_S = 86400.0
+_VALID_RECEIPT_STATES = frozenset({"uncertain", "restored"})
+
+
+class ReceiptStoreError(RuntimeError):
+    """Unreadable or corrupt receipt history; never treat as empty or overwrite."""
 
 
 def restore_enabled() -> bool:
@@ -111,8 +117,10 @@ class LiveMuxSnapshot:
     """Pre-resume proof that a worktree held a live PSMux session."""
 
     worktree_id: str
+    project: str
     worktree_path: str
     mux_session: str
+    session_incarnation: str
     head_session_id: str
     head_revision: int
     creation_nonce: str
@@ -120,80 +128,150 @@ class LiveMuxSnapshot:
 
 
 class RestoreReceiptStore:
-    """Bounded, atomic per-epoch receipt store preventing duplicate restores."""
+    """Independently atomic per-key receipt files preventing duplicate restores.
 
-    def __init__(self, path: Path | None = None) -> None:
-        self._path = path
+    Each ``(worktree_id, head_session_id, resume_epoch)`` owns its own receipt
+    file so concurrent restores across repositories cannot overwrite each other.
+    Missing files mean no prior attempt; any unreadable, malformed, or schema-
+    mismatched file raises :class:`ReceiptStoreError` so restoration fails
+    closed without overwriting history or dispatching a duplicate.
+    """
+
+    def __init__(self, directory: Path | None = None) -> None:
+        self._directory = directory
 
     @property
-    def path(self) -> Path:
-        return self._path if self._path is not None else _receipt_dir() / "receipts.json"
+    def directory(self) -> Path:
+        return self._directory if self._directory is not None else _receipt_dir() / "receipts"
 
     @staticmethod
     def key(worktree_id: str, head_session_id: str, resume_epoch: int) -> str:
         return f"{worktree_id}:{head_session_id}:{resume_epoch}"
 
-    def _load(self) -> dict[str, dict[str, Any]]:
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(data, dict) or data.get("version") != 1:
-            return {}
-        entries = data.get("entries")
-        if not isinstance(entries, dict):
-            return {}
-        return {
-            str(k): dict(v)
-            for k, v in entries.items()
-            if isinstance(k, str) and isinstance(v, dict)
-        }
+    def entry_path(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> Path:
+        digest = hashlib.sha256(
+            self.key(worktree_id, head_session_id, resume_epoch).encode("utf-8"),
+        ).hexdigest()
+        return self.directory / f"{digest}.json"
+
+    def _validate_entry(
+        self,
+        data: object,
+        *,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+    ) -> dict[str, Any]:
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or data.get("worktree_id") != worktree_id
+            or data.get("head_session_id") != head_session_id
+            or data.get("resume_epoch") != resume_epoch
+            or data.get("state") not in _VALID_RECEIPT_STATES
+        ):
+            raise ReceiptStoreError("Invalid or mismatched restore receipt schema")
+        return dict(data)
 
     def get(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> dict[str, Any] | None:
-        return self._load().get(self.key(worktree_id, head_session_id, resume_epoch))
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        try:
+            raw = target.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ReceiptStoreError(f"Unreadable restore receipt: {exc}") from exc
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ReceiptStoreError(f"Malformed restore receipt JSON: {exc}") from exc
+        return self._validate_entry(
+            data, worktree_id=worktree_id, head_session_id=head_session_id,
+            resume_epoch=resume_epoch,
+        )
 
-    def record(
+    def _write_temp(self, entry: dict[str, Any]) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".receipt-", suffix=".tmp", dir=str(self.directory),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(entry, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return Path(tmp_name)
+
+    def reserve_uncertain(
         self,
         worktree_id: str,
         head_session_id: str,
         resume_epoch: int,
         *,
-        state: str,
-        detail: str = "",
-    ) -> dict[str, Any]:
-        entries = self._load()
-        entry_key = self.key(worktree_id, head_session_id, resume_epoch)
+        detail: str = "launch-dispatched",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically claim one attempt; returns ``(reserved, entry)``."""
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
         entry: dict[str, Any] = {
+            "version": 1,
             "worktree_id": worktree_id,
             "head_session_id": head_session_id,
             "resume_epoch": resume_epoch,
-            "state": state,
+            "state": "uncertain",
             "detail": detail,
             "updated_at": time.time(),
         }
-        entries[entry_key] = entry
-        if len(entries) > _MAX_RECEIPT_ENTRIES:
-            ordered = sorted(
-                entries.items(),
-                key=lambda item: float(item[1].get("updated_at") or 0.0),
-                reverse=True,
-            )
-            entries = dict(ordered[:_MAX_RECEIPT_ENTRIES])
-        target = self.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent),
-        )
+        tmp = self._write_temp(entry)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump({"version": 1, "entries": entries}, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, target)
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                existing = self.get(worktree_id, head_session_id, resume_epoch)
+                if existing is None:
+                    raise ReceiptStoreError("Restore receipt vanished during conflict check")
+                return False, existing
+            except OSError as exc:
+                raise ReceiptStoreError(f"Could not reserve restore receipt: {exc}") from exc
+            return True, entry
         finally:
             try:
-                os.unlink(tmp)
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def mark_restored(
+        self,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+        *,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """Atomically upgrade one reserved receipt file to ``restored``."""
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        entry: dict[str, Any] = {
+            "version": 1,
+            "worktree_id": worktree_id,
+            "head_session_id": head_session_id,
+            "resume_epoch": resume_epoch,
+            "state": "restored",
+            "detail": detail,
+            "updated_at": time.time(),
+        }
+        tmp = self._write_temp(entry)
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise ReceiptStoreError(f"Could not update restore receipt: {exc}") from exc
+        finally:
+            try:
+                tmp.unlink()
             except OSError:
                 pass
         return entry
@@ -229,6 +307,7 @@ def _default_live_bridge_worktrees() -> set[str]:
 def evaluate_worktree_for_restore(
     record: tracking.WorktreeRecord,
     *,
+    yaml_path: Path | None = None,
     snapshot: LiveMuxSnapshot | None = None,
     managed_mux_live: bool = False,
     observe_mux: Callable[[str], Observation] = _default_observe_mux,
@@ -256,6 +335,12 @@ def evaluate_worktree_for_restore(
         return {**base, "reason": "pending_handoff"}
     if record.pending_seed:
         return {**base, "reason": "pending_seed"}
+    seed_yaml = yaml_path if yaml_path is not None else record.yaml_path
+    try:
+        if launch_seed_state.peek(seed_yaml, read_only=True) is not None:
+            return {**base, "reason": "pending_seed"}
+    except (OSError, ValueError):
+        return {**base, "reason": "pending_seed_unverified"}
     if (
         record.execution_leg_opaque
         or record.session_backend_opaque
@@ -374,6 +459,7 @@ def restore_worktree_mux(
     worktree_id: str,
     *,
     resume_epoch: int,
+    project: str | None = None,
     dry_run: bool = False,
     snapshot: LiveMuxSnapshot | None = None,
     managed_mux_live: bool = False,
@@ -387,7 +473,8 @@ def restore_worktree_mux(
 ) -> dict[str, Any]:
     """Evaluate and (unless dry_run) durably restore one worktree's lost PSMux session."""
     store = receipts if receipts is not None else RestoreReceiptStore()
-    yaml_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
+    effective_project = project or (snapshot.project if snapshot is not None and snapshot.project else None)
+    yaml_path = cfg.tracking_dir(effective_project) / f"{worktree_id}.yaml"
     if not yaml_path.is_file():
         return {
             "contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run,
@@ -396,6 +483,7 @@ def restore_worktree_mux(
     record = tracking.load_record(yaml_path)
     decision = evaluate_worktree_for_restore(
         record,
+        yaml_path=yaml_path,
         snapshot=snapshot,
         managed_mux_live=managed_mux_live,
         observe_mux=observe_mux,
@@ -411,7 +499,13 @@ def restore_worktree_mux(
             "resume_epoch": resume_epoch,
         }
 
-    prior = store.get(worktree_id, head_id, resume_epoch)
+    try:
+        prior = store.get(worktree_id, head_id, resume_epoch)
+    except ReceiptStoreError:
+        return {
+            **decision, "ok": False, "restored": False, "dry_run": dry_run,
+            "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
+        }
     if prior is not None:
         return {
             **decision,
@@ -430,7 +524,7 @@ def restore_worktree_mux(
             "resume_epoch": resume_epoch,
         }
 
-    config = cfg.load_config()
+    config = cfg.load_config(project=effective_project) if effective_project else cfg.load_config()
     repo = tracking._repo_for_record(config, record)
     if repo is None:
         return {
@@ -442,6 +536,7 @@ def restore_worktree_mux(
         fresh = tracking.load_record(yaml_path)
         recheck = evaluate_worktree_for_restore(
             fresh,
+            yaml_path=yaml_path,
             snapshot=snapshot,
             managed_mux_live=managed_mux_live,
             observe_mux=observe_mux,
@@ -456,24 +551,28 @@ def restore_worktree_mux(
                 **recheck, "ok": False, "restored": False, "dry_run": False,
                 "resume_epoch": resume_epoch,
             }
-        prior = store.get(worktree_id, head_id, resume_epoch)
-        if prior is not None:
+        # Reserve atomically as uncertain BEFORE spawning so concurrent callers
+        # or interrupted launches never dispatch a duplicate session.
+        try:
+            reserved, receipt_entry = store.reserve_uncertain(
+                worktree_id, head_id, resume_epoch, detail="launch-dispatched",
+            )
+        except ReceiptStoreError:
+            return {
+                **recheck, "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
+            }
+        if not reserved:
             return {
                 **recheck,
-                "ok": prior.get("state") == "restored",
-                "restored": prior.get("state") == "restored",
+                "ok": receipt_entry.get("state") == "restored",
+                "restored": receipt_entry.get("state") == "restored",
                 "already_attempted": True,
-                "prior_state": prior.get("state"),
+                "prior_state": receipt_entry.get("state"),
                 "dry_run": False,
                 "resume_epoch": resume_epoch,
                 "reason": "already_attempted",
             }
-        # Reserve as uncertain BEFORE spawning so any interrupted/failed launch
-        # is never retried blindly into a duplicate session.
-        store.record(
-            worktree_id, head_id, resume_epoch,
-            state="uncertain", detail="launch-dispatched",
-        )
         try:
             launch_result = launcher(config, fresh, head_id)
         except Exception as exc:
@@ -482,10 +581,13 @@ def restore_worktree_mux(
                 "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}",
             }
         if launch_result.get("ok") is True and launch_result.get("created") is not False:
-            store.record(
-                worktree_id, head_id, resume_epoch,
-                state="restored", detail=str(launch_result.get("session") or ""),
-            )
+            try:
+                store.mark_restored(
+                    worktree_id, head_id, resume_epoch,
+                    detail=str(launch_result.get("session") or ""),
+                )
+            except ReceiptStoreError:
+                pass
             try:
                 activity.log_event(
                     "psmux_hibernate_restored",
@@ -509,28 +611,41 @@ def restore_worktree_mux(
         }
 
 
-def _managed_mux_live_for(
-    managed_mux_cache: Any, worktree_id: str,
-) -> bool:
+def _managed_mux_entries(managed_mux_cache: Any) -> list[Mapping[str, Any]]:
     if managed_mux_cache is None:
-        return False
-    reader = getattr(managed_mux_cache, "entries", None)
-    items = reader() if callable(reader) else managed_mux_cache
+        return []
+    snapshot = getattr(managed_mux_cache, "snapshot", None)
+    if callable(snapshot):
+        items = snapshot()
+    else:
+        reader = getattr(managed_mux_cache, "entries", None)
+        items = reader() if callable(reader) else managed_mux_cache
     values: Iterable[Any]
     if isinstance(items, Mapping):
         values = items.values()
     elif isinstance(items, (list, tuple, set)):
         values = items
     else:
-        return False
-    for entry in values:
-        if (
-            isinstance(entry, Mapping)
-            and entry.get("worktree_id") == worktree_id
-            and entry.get("live") is True
-        ):
-            return True
-    return False
+        return []
+    return [entry for entry in values if isinstance(entry, Mapping)]
+
+
+def _managed_mux_live_for(
+    managed_mux_cache: Any, worktree_id: str,
+) -> bool:
+    return any(
+        entry.get("worktree_id") == worktree_id and entry.get("live") is True
+        for entry in _managed_mux_entries(managed_mux_cache)
+    )
+
+
+@dataclass(frozen=True)
+class DueRestoreCandidate:
+    """Snapshot popped under state_lock and executed outside it."""
+
+    snapshot: LiveMuxSnapshot
+    resume_epoch: int
+    managed_mux_live: bool
 
 
 class ResidentPsmuxResumeRestorer:
@@ -539,14 +654,12 @@ class ResidentPsmuxResumeRestorer:
     def __init__(
         self,
         *,
-        activate_project: Callable[..., None],
         sleep_bias_reader: Callable[[], int | None] = read_windows_sleep_bias,
         clock: Callable[[], float] = time.monotonic,
         settle_delay_s: float = _DEFAULT_SETTLE_DELAY_S,
         receipts: RestoreReceiptStore | None = None,
         restore_fn: Callable[..., dict[str, Any]] = restore_worktree_mux,
     ) -> None:
-        self._activate_project = activate_project
         self._sleep_bias_reader = sleep_bias_reader
         self._clock = clock
         self._settle_delay_s = max(0.0, float(settle_delay_s))
@@ -558,41 +671,95 @@ class ResidentPsmuxResumeRestorer:
         self._pending_settle_until: float = 0.0
         self._pending_queue: list[LiveMuxSnapshot] = []
 
-    def observe(self, mux_session: str, worktree_path: str) -> None:
-        """Record a live Windows ``wt-*`` session observed before hibernation."""
-        if not mux_session.startswith("wt-") or not worktree_path:
-            return
-        try:
-            self._activate_project(worktree_path, force=True)
-            wt_id = sessions.worktree_id_from_mux_session(mux_session)
-            yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"
-            if not yaml_path.is_file():
-                stems = [entry.stem for entry in cfg.tracking_dir().glob("*.yaml")]
-                wt_id = sessions.worktree_id_from_mux_session(mux_session, stems)
-                yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"
-                if not yaml_path.is_file():
-                    return
-            record = tracking.load_record(yaml_path)
-            head_id = record.resolved_head_session
-            if record.status != "active" or not _canonical_uuid(head_id):
-                return
-            assert head_id is not None
-            self._tracked_live[wt_id] = LiveMuxSnapshot(
-                worktree_id=wt_id,
-                worktree_path=record.worktree_path,
-                mux_session=mux_session,
-                head_session_id=head_id,
-                head_revision=record.head_revision,
-                creation_nonce=record.creation_nonce,
-                observed_at=self._clock(),
-            )
-        except Exception:
-            return
+    def observe_live_mux(
+        self,
+        live_sessions: Iterable[str],
+        *,
+        managed_mux_cache: Any = None,
+        session_projects: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record verified live Windows PSMux ``wt-*`` sessions from native sweep data.
 
-    def step(
+        Reuses cached managed-mux and project mappings without running Git
+        discovery or re-reading tracking YAML on unchanged ticks.
+        """
+        if not restore_enabled():
+            return
+        now = self._clock()
+        wt_live = {name for name in live_sessions if isinstance(name, str) and name.startswith("wt-")}
+        if not wt_live:
+            return
+        by_mux: dict[str, Mapping[str, Any]] = {}
+        for entry in _managed_mux_entries(managed_mux_cache):
+            mux_name = entry.get("mux_session")
+            if isinstance(mux_name, str) and mux_name in wt_live and entry.get("live") is True:
+                by_mux[mux_name] = entry
+
+        for mux_session in sorted(wt_live):
+            matched: Mapping[str, Any] | None = by_mux.get(mux_session)
+            project = ""
+            wt_id = ""
+            incarnation = ""
+            if matched is not None:
+                project = str(matched.get("project") or "")
+                wt_id = str(matched.get("worktree_id") or "")
+                incarnation = str(matched.get("session_incarnation") or "")
+            if not project and session_projects:
+                project = str(session_projects.get(mux_session) or "")
+            if not project:
+                continue
+            existing = self._tracked_live.get(wt_id) if wt_id else None
+            if (
+                existing is not None
+                and existing.project == project
+                and existing.mux_session == mux_session
+                and (not incarnation or existing.session_incarnation == incarnation)
+            ):
+                self._tracked_live[wt_id] = LiveMuxSnapshot(
+                    worktree_id=existing.worktree_id,
+                    project=existing.project,
+                    worktree_path=existing.worktree_path,
+                    mux_session=existing.mux_session,
+                    session_incarnation=incarnation or existing.session_incarnation,
+                    head_session_id=existing.head_session_id,
+                    head_revision=existing.head_revision,
+                    creation_nonce=existing.creation_nonce,
+                    observed_at=now,
+                )
+                continue
+            try:
+                tracking_root = cfg.tracking_dir(project)
+                resolved_wt = wt_id or sessions.worktree_id_from_mux_session(mux_session)
+                yaml_path = tracking_root / f"{resolved_wt}.yaml"
+                if not yaml_path.is_file():
+                    stems = [item.stem for item in tracking_root.glob("*.yaml")]
+                    resolved_wt = sessions.worktree_id_from_mux_session(mux_session, stems)
+                    yaml_path = tracking_root / f"{resolved_wt}.yaml"
+                    if not yaml_path.is_file():
+                        continue
+                record = tracking.load_record(yaml_path)
+                head_id = record.resolved_head_session
+                if record.status != "active" or not _canonical_uuid(head_id):
+                    continue
+                assert head_id is not None
+                self._tracked_live[resolved_wt] = LiveMuxSnapshot(
+                    worktree_id=resolved_wt,
+                    project=project,
+                    worktree_path=record.worktree_path,
+                    mux_session=mux_session,
+                    session_incarnation=incarnation,
+                    head_session_id=head_id,
+                    head_revision=record.head_revision,
+                    creation_nonce=record.creation_nonce,
+                    observed_at=now,
+                )
+            except Exception:
+                continue
+
+    def take_due_candidate(
         self, mux_bin: str | None, *, managed_mux_cache: Any = None,
-    ) -> dict[str, Any] | None:
-        """Check for Windows resume transition and process at most one candidate per tick."""
+    ) -> DueRestoreCandidate | None:
+        """Non-blocking check under state_lock; pops at most one due candidate."""
         if not mux_bin or not is_psmux(mux_bin) or not restore_enabled():
             return None
         now = self._clock()
@@ -613,32 +780,67 @@ class ResidentPsmuxResumeRestorer:
             return None
         if now < self._pending_settle_until:
             return None
-
         snapshot = self._pending_queue.pop(0)
         epoch = self._pending_epoch
         if not self._pending_queue:
             self._pending_epoch = None
+        return DueRestoreCandidate(
+            snapshot=snapshot,
+            resume_epoch=epoch,
+            managed_mux_live=_managed_mux_live_for(managed_mux_cache, snapshot.worktree_id),
+        )
+
+    def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
+        """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
         try:
-            self._activate_project(snapshot.worktree_path, force=True)
             return self._restore_fn(
-                snapshot.worktree_id,
-                resume_epoch=epoch,
+                due.snapshot.worktree_id,
+                resume_epoch=due.resume_epoch,
+                project=due.snapshot.project,
                 dry_run=False,
-                snapshot=snapshot,
-                managed_mux_live=_managed_mux_live_for(managed_mux_cache, snapshot.worktree_id),
+                snapshot=due.snapshot,
+                managed_mux_live=due.managed_mux_live,
                 receipts=self._receipts,
             )
         except Exception:
             return None
 
+    def step(
+        self, mux_bin: str | None, *, managed_mux_cache: Any = None,
+    ) -> dict[str, Any] | None:
+        """Convenience wrapper for direct/test invocation (take + execute)."""
+        due = self.take_due_candidate(mux_bin, managed_mux_cache=managed_mux_cache)
+        if due is None:
+            return None
+        return self.execute_candidate(due)
 
-def fanout_pane_observer(
-    *observers: Callable[[str, str], None],
-) -> Callable[[str, str], None]:
-    """Compose multiple resident pane observers cleanly."""
-    def _observe(session_name: str, worktree_path: str) -> None:
-        for observer in observers:
-            observer(session_name, worktree_path)
+
+def create_monitor_restorer(mux: str | None) -> ResidentPsmuxResumeRestorer | None:
+    """Create a resident restorer only on Windows PSMux hosts."""
+    if sys.platform == "win32" and mux == "psmux":
+        return ResidentPsmuxResumeRestorer()
+    return None
+
+
+def monitor_catalog_observer(
+    base_observer: Callable[[set[str]], object],
+    resume_restorer: ResidentPsmuxResumeRestorer | None,
+    *,
+    managed_mux_cache: Any,
+    session_projects: Mapping[str, str],
+) -> Callable[[set[str]], None]:
+    """Compose native mux catalog observation with zero overhead off Windows/PSMux."""
+    if resume_restorer is None:
+        def _base_only(names: set[str]) -> None:
+            base_observer(names)
+
+        return _base_only
+
+    def _observe(names: set[str]) -> None:
+        base_observer(names)
+        resume_restorer.observe_live_mux(
+            names, managed_mux_cache=managed_mux_cache, session_projects=session_projects,
+        )
 
     return _observe
 
@@ -647,23 +849,20 @@ def run_resident_reconcile_steps(
     *,
     reconciler: Any,
     pane_reconciler: Any,
-    resume_restorer: ResidentPsmuxResumeRestorer,
+    resume_restorer: ResidentPsmuxResumeRestorer | None,
     mux_bin: str | None,
     governance: Any,
     managed_mux_cache: Any,
     deferred_exc: type[BaseException],
-) -> None:
-    """Run resident session, pane, and post-resume PSMux restoration steps."""
+) -> DueRestoreCandidate | None:
+    """Run in-lock session/pane steps and pop at most one due restore candidate."""
     from . import loop_governance
 
-    for checkpoint, action in (
+    steps: tuple[tuple[str, Callable[[], object]], ...] = (
         ("pre-mutation:reconcile-sessions", lambda: reconciler.step()),
         ("pre-mutation:reap-panes", lambda: pane_reconciler.step(mux_bin)),
-        (
-            "pre-mutation:restore-psmux",
-            lambda: resume_restorer.step(mux_bin, managed_mux_cache=managed_mux_cache),
-        ),
-    ):
+    )
+    for checkpoint, action in steps:
         try:
             loop_governance.recheck_status_monitor(governance, checkpoint)
             action()
@@ -671,6 +870,31 @@ def run_resident_reconcile_steps(
             raise
         except Exception:
             pass
+    if resume_restorer is None:
+        return None
+    try:
+        return resume_restorer.take_due_candidate(mux_bin, managed_mux_cache=managed_mux_cache)
+    except Exception:
+        return None
+
+
+def run_due_restore_step(
+    *,
+    resume_restorer: ResidentPsmuxResumeRestorer,
+    due: DueRestoreCandidate,
+    governance: Any,
+    deferred_exc: type[BaseException],
+) -> dict[str, Any] | None:
+    """Execute a due restore candidate outside state_lock under loop governance."""
+    from . import loop_governance
+
+    try:
+        loop_governance.recheck_status_monitor(governance, "pre-mutation:restore-psmux")
+        return resume_restorer.execute_candidate(due)
+    except deferred_exc:
+        raise
+    except Exception:
+        return None
 
 
 def add_restore_mux_parser(sub: argparse._SubParsersAction[Any]) -> None:

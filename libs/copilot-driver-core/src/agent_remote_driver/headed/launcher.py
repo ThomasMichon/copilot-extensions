@@ -142,6 +142,8 @@ class _PaneChild:
         self._cleanup_task: asyncio.Task[None] | None = None
         self._session_id = session_id
         self._launched_birth: str | None = None
+        self._session_state_root: Path | None = None
+        self._survivor_waiting = False
         self._terminating = False
 
     def launch(
@@ -150,6 +152,12 @@ class _PaneChild:
     ) -> None:
         if self.proc is not None:
             raise RuntimeError("A native incarnation cannot be launched twice")
+        from . import survivor_wait
+
+        raw_env = kwargs.get("env")
+        self._session_state_root = survivor_wait.session_state_root_from_env(
+            raw_env if isinstance(raw_env, dict) else None,
+        )
         if native_handoff is None:
             # headless-guard: allow: the interactive child inherits the caller's existing pane console
             self.proc = subprocess.Popen(argv, **kwargs)
@@ -175,21 +183,29 @@ class _PaneChild:
 
     @property
     def returncode(self) -> int | None:
-        return self.proc.poll() if self.proc is not None else None
+        if self.proc is None or self._survivor_waiting:
+            return None
+        return self.proc.poll()
 
     async def wait(self) -> int:
         await self.started.wait()
-        while (result := self.returncode) is None:
+        assert self.proc is not None
+        while (result := self.proc.poll()) is None:
             await asyncio.sleep(0.05)
         if not self._terminating and self._session_id and sys.platform == "win32":
             from . import survivor_wait
 
-            await survivor_wait.wait_for_session_survivors(
-                self._session_id,
-                exited_pid=self.pid,
-                launched_birth=self._launched_birth,
-                stop_requested=lambda: self._terminating,
-            )
+            self._survivor_waiting = True
+            try:
+                await survivor_wait.wait_for_session_survivors(
+                    self._session_id,
+                    exited_pid=self.pid,
+                    launched_birth=self._launched_birth,
+                    stop_requested=lambda: self._terminating,
+                    session_state_root=self._session_state_root,
+                )
+            finally:
+                self._survivor_waiting = False
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
         return result
@@ -230,7 +246,7 @@ class _PaneChild:
         self._terminating = True
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
-        elif self.proc is not None and self.returncode is None:
+        elif self.proc is not None and self.proc.poll() is None:
             # The retained Popen owns this exact child; never re-resolve a PID or mux name.
             self.proc.kill()
         await self.wait()

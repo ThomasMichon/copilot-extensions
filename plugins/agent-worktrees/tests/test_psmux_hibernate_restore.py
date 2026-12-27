@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,9 +16,11 @@ from agent_remote_driver.mux_observation_types import Observation, Pane
 from agent_worktrees import (
     bridge_acquisition_launch,
     config as cfg,
+    launch_seed_state,
     mux_session_options,
     psmux_hibernate_restore as restore,
     sessions,
+    status_monitor_runtime,
     tracking,
 )
 
@@ -166,6 +171,26 @@ def test_evaluate_worktree_for_restore_enforces_fail_closed_safety_gates(
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, pending_seed="pending"), **kwargs,
     )["reason"] == "pending_seed"
+    # Authoritative launch-seed.json sidecar with legacy record.pending_seed=None must refuse.
+    seed_dir = tmp_path / "seed-tracking"
+    seed_dir.mkdir()
+    seeded_rec = _make_record(tmp_path, worktree_id="seeded-wt-1234", pending_seed=None)
+    seeded_yaml = seed_dir / f"{seeded_rec.worktree_id}.yaml"
+    tracking.save_record(seeded_rec, seeded_yaml)
+    sidecar = launch_seed_state.state_path(seeded_yaml)
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text(
+        json.dumps({"version": 1, "seed_id": "s1", "kind": "resume", "text": "hello", "revision": 1}),
+        encoding="utf-8",
+    )
+    assert restore.evaluate_worktree_for_restore(
+        seeded_rec, yaml_path=seeded_yaml, **kwargs,
+    )["reason"] == "pending_seed"
+    # Corrupt launch-seed.json sidecar fails closed.
+    sidecar.write_text("{corrupt", encoding="utf-8")
+    assert restore.evaluate_worktree_for_restore(
+        seeded_rec, yaml_path=seeded_yaml, **kwargs,
+    )["reason"] == "pending_seed_unverified"
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, status="finalized"), **kwargs,
     )["reason"] == "terminal_worktree"
@@ -183,7 +208,7 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     tracking_dir = tmp_path / "tracking"
     tracking_dir.mkdir()
     monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
-    monkeypatch.setattr(cfg, "load_config", lambda: object())
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
     monkeypatch.setattr(tracking, "_repo_for_record", lambda _c, _r: object())
     monkeypatch.setattr(
         bridge_acquisition_launch, "launch_fence", lambda _repo, _p: nullcontext(),
@@ -192,7 +217,7 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     rec = _make_record(tmp_path, worktree_id="idem-wt-1234")
     tracking.save_record(rec, tracking_dir / f"{rec.worktree_id}.yaml")
 
-    store = restore.RestoreReceiptStore(tmp_path / "receipts.json")
+    store = restore.RestoreReceiptStore(tmp_path / "receipts")
     launches: list[tuple[str, str]] = []
 
     def ok_launcher(_cfg: Any, record: tracking.WorktreeRecord, head_id: str) -> dict[str, Any]:
@@ -244,8 +269,35 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     assert retry["prior_state"] == "uncertain"
     assert len(launches) == 2
 
+    # Corrupt receipt file fails closed without overwriting or launching.
+    corrupt_path = store.entry_path(rec.worktree_id, HEAD_UUID, 999000)
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_text("{corrupt-json", encoding="utf-8")
+    corrupt_res = restore.restore_worktree_mux(
+        rec.worktree_id, dry_run=False, **{**common, "resume_epoch": 999000},
+    )
+    assert corrupt_res["ok"] is False and corrupt_res["reason"] == "receipt_store_unavailable"
+    assert corrupt_path.read_text(encoding="utf-8") == "{corrupt-json"
+    assert len(launches) == 2
 
-def test_resident_psmux_resume_restorer_waits_for_settle_after_sleep_bias_jump(
+    # Concurrent reservations across distinct keys preserve all entries; same-key admits exactly one.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        same_key = list(pool.map(
+            lambda _i: store.reserve_uncertain("race-wt", HEAD_UUID, 12345)[0],
+            range(6),
+        ))
+        distinct = list(pool.map(
+            lambda i: store.reserve_uncertain(f"wt-{i}", HEAD_UUID, 54321)[0],
+            range(6),
+        ))
+    assert same_key.count(True) == 1
+    assert all(distinct)
+    for i in range(6):
+        found = store.get(f"wt-{i}", HEAD_UUID, 54321)
+        assert found is not None and found["state"] == "uncertain"
+
+
+def test_resident_psmux_resume_restorer_wires_native_sweep_caches_and_runs_off_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tracking_dir = tmp_path / "tracking"
@@ -255,57 +307,110 @@ def test_resident_psmux_resume_restorer_waits_for_settle_after_sleep_bias_jump(
     tracking.save_record(rec, tracking_dir / f"{rec.worktree_id}.yaml")
     monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
 
+    # Non-PSMux / non-Windows hosts do not create a resident restorer.
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert restore.create_monitor_restorer("tmux") is None
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert restore.create_monitor_restorer("tmux") is None
+    assert restore.create_monitor_restorer("psmux") is not None
+
     now = [100.0]
     sleep_bias = [0]
-    restored_calls: list[tuple[str, int]] = []
+    restored_calls: list[tuple[str, str | None, int]] = []
+    yaml_loads = [0]
+    real_load = tracking.load_record
+
+    def counting_load(path: Path) -> tracking.WorktreeRecord:
+        yaml_loads[0] += 1
+        return real_load(path)
+
+    monkeypatch.setattr(tracking, "load_record", counting_load)
 
     def fake_restore(
-        worktree_id: str, *, resume_epoch: int, **_kwargs: Any,
+        worktree_id: str, *, project: str | None = None, resume_epoch: int, **_kwargs: Any,
     ) -> dict[str, Any]:
-        restored_calls.append((worktree_id, resume_epoch))
+        restored_calls.append((worktree_id, project, resume_epoch))
         return {"ok": True, "restored": True, "worktree_id": worktree_id}
 
     restorer = restore.ResidentPsmuxResumeRestorer(
-        activate_project=lambda _path, force=True: None,
         sleep_bias_reader=lambda: sleep_bias[0],
         clock=lambda: now[0],
         settle_delay_s=10.0,
-        receipts=restore.RestoreReceiptStore(tmp_path / "receipts.json"),
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
         restore_fn=fake_restore,
     )
+    managed_cache = {
+        "k1": {
+            "project": "demo",
+            "worktree_id": "wake-wt-5678",
+            "mux_session": "wt-wake-wt-5678",
+            "session_incarnation": "$1:100",
+            "live": True,
+        }
+    }
 
-    # Pre-resume: observe live session and baseline SleepTimeBias = 0.
-    restorer.observe("wt-wake-wt-5678", rec.worktree_path)
-    assert restorer.step("psmux.exe") is None
+    # Native PSMux publish_mux_observation feeds catalog_observer directly (never pane_observer).
+    observed_catalog: list[set[str]] = []
+    catalog_cb = restore.monitor_catalog_observer(
+        lambda names: observed_catalog.append(names),
+        restorer,
+        managed_mux_cache=managed_cache,
+        session_projects={},
+    )
+    monkeypatch.setattr(sessions, "_is_psmux", lambda _m: True)
+    served = status_monitor_runtime.publish_mux_observation(
+        "psmux.exe",
+        {"wt-wake-wt-5678": (0, "$1:100")},
+        catalog_cb,
+        lambda: None,
+        None,
+    )
+    assert served == 1
+    assert observed_catalog == [{"wt-wake-wt-5678"}]
+    assert yaml_loads[0] == 1
+
+    # Repeated sweep with unchanged incarnation reuses cached snapshot (zero extra YAML reads).
+    status_monitor_runtime.publish_mux_observation(
+        "psmux.exe",
+        {"wt-wake-wt-5678": (0, "$1:100")},
+        catalog_cb,
+        lambda: None,
+        None,
+    )
+    assert yaml_loads[0] == 1
+
+    # Baseline SleepTimeBias = 0 -> no due candidate yet.
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
     assert restored_calls == []
 
     # Hibernate-resume occurs: SleepTimeBias jumps by 30 minutes (1800s in 100ns ticks).
     now[0] = 200.0
     sleep_bias[0] = 1800 * 10_000_000
-    # Immediately after wake (t=200s < settle 210s): must wait past the ~6s exit window.
-    assert restorer.step("psmux.exe") is None
-    assert restored_calls == []
-
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
     now[0] = 206.0
-    assert restorer.step("psmux.exe") is None
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
+
+    # Past settle window (t=210.5s): take_due_candidate pops under lock WITHOUT invoking restore_fn.
+    now[0] = 210.5
+    due = restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache)
+    assert due is not None and due.snapshot.worktree_id == "wake-wt-5678"
+    assert due.snapshot.project == "demo"
     assert restored_calls == []
 
-    # Past settle window (t=210.5s): restores once for the observed pre-resume session.
-    now[0] = 210.5
-    outcome = restorer.step("psmux.exe")
+    # Off-lock execution restores once with explicit project context.
+    outcome = restorer.execute_candidate(due)
     assert outcome is not None and outcome["restored"] is True
-    assert restored_calls == [("wake-wt-5678", 1800 * 10_000_000)]
+    assert restored_calls == [("wake-wt-5678", "demo", 1800 * 10_000_000)]
 
-    # Subsequent steady-state ticks with unchanged SleepTimeBias do zero work.
+    # Steady-state ticks do zero work; killswitch skips observe_live_mux and take_due_candidate.
     now[0] = 240.0
-    assert restorer.step("psmux.exe") is None
-    assert len(restored_calls) == 1
-
-    # Killswitch disables automatic restoration cleanly.
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
     monkeypatch.setenv("AGENT_WORKTREES_PSMUX_RESTORE", "0")
+    restorer.observe_live_mux({"wt-other-9999"}, managed_mux_cache=managed_cache)
+    assert yaml_loads[0] == 1
     now[0] = 300.0
     sleep_bias[0] = 3600 * 10_000_000
-    assert restorer.step("psmux.exe") is None
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
     assert len(restored_calls) == 1
 
 

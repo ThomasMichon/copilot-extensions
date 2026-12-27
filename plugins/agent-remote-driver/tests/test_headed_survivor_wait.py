@@ -180,6 +180,77 @@ async def test_pane_child_wait_holds_for_windows_inner_survivor_and_terminate_br
     await asyncio.wait_for(child2.terminate(), timeout=1.0)
 
 
+@pytest.mark.asyncio
+async def test_pane_child_uses_child_env_copilot_home_and_reports_alive_for_host_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+    from agent_remote_driver.headed.backend import HeadedBackend
+    from agent_remote_driver.session_host.host import ChildProcess, SessionHost
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(launcher, "process_start_time", lambda _pid: "134400000000000000")
+
+    parent_home = tmp_path / "parent-home"
+    child_home = tmp_path / "child-home"
+    parent_home.mkdir()
+    child_home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(parent_home))
+
+    session_id = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+    child_session_dir = child_home / "session-state" / session_id
+    child_session_dir.mkdir(parents=True)
+    (child_session_dir / "inuse.9090.lock").write_text("9090", encoding="utf-8")
+
+    # Verify child env overrides coordinator env for session_state_root.
+    seen_roots: list[Path | None] = []
+    entered_wait = asyncio.Event()
+
+    async def fake_wait(
+        sid: str,
+        *,
+        exited_pid: int | None,
+        launched_birth: str | None,
+        stop_requested: object,
+        session_state_root: Path | None = None,
+        **_kwargs: object,
+    ) -> bool:
+        _ = (sid, exited_pid, launched_birth)
+        seen_roots.append(session_state_root)
+        entered_wait.set()
+        while not (callable(stop_requested) and stop_requested()):
+            await asyncio.sleep(0.005)
+        return True
+
+    monkeypatch.setattr(survivor_wait, "wait_for_session_survivors", fake_wait)
+
+    child = launcher._PaneChild(session_id=session_id)
+    fake_proc = SimpleNamespace(pid=4242, poll=lambda: 0, kill=lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+    child.launch(
+        ["copilot", "--resume", session_id],
+        env={"COPILOT_HOME": str(child_home)},
+    )
+
+    backend = HeadedBackend(child, session_id=session_id, nonce="a" * 64)
+    host = SessionHost(cast(ChildProcess, backend), nonce="b" * 64, lifetime_policy="cli")
+
+    wait_task = asyncio.create_task(child.wait())
+    await asyncio.wait_for(entered_wait.wait(), timeout=1.0)
+
+    # Finding 1: survivor discovery receives child's COPILOT_HOME/session-state.
+    assert seen_roots == [child_home / "session-state"]
+    # Finding 2: logical child still reads alive during survivor wait and Host stop releases it.
+    assert child.returncode is None
+    assert backend.returncode is None
+    assert host.child_alive is True
+
+    await asyncio.wait_for(host._terminate_child(), timeout=1.0)
+    assert await asyncio.wait_for(wait_task, timeout=1.0) == 0
+    assert child.returncode == 0
+    assert host.child_alive is False
+
+
 def test_session_host_bundle_includes_survivor_wait_module(tmp_path: Path) -> None:
     archive, _digest = bundle.build_session_host_bundle(tmp_path)
     with zipfile.ZipFile(archive) as zf:

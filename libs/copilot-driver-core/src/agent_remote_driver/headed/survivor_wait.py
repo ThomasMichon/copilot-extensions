@@ -12,7 +12,7 @@ stranding the conversation without a mux host.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import os
 from pathlib import Path
 import re
@@ -49,17 +49,34 @@ def _is_reparse_or_link(info: os.stat_result) -> bool:
     )
 
 
-def _default_session_state_root() -> Path | None:
-    copilot_home = os.environ.get("COPILOT_HOME", "").strip()
+def _env_value(env: Mapping[str, str], name: str) -> str:
+    direct = env.get(name)
+    if direct is not None:
+        return direct.strip()
+    folded = name.casefold()
+    for key, value in env.items():
+        if key.casefold() == folded:
+            return value.strip()
+    return ""
+
+
+def session_state_root_from_env(env: Mapping[str, str] | None = None) -> Path | None:
+    """Resolve the session-state root from the child's effective environment."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    copilot_home = _env_value(source, "COPILOT_HOME")
     if copilot_home:
         candidate = Path(copilot_home)
         if candidate.is_absolute():
             return candidate / "session-state"
-    home = os.environ.get("USERPROFILE", "").strip() or os.environ.get("HOME", "").strip()
+    home = _env_value(source, "USERPROFILE") or _env_value(source, "HOME")
     if not home:
         return None
     candidate = Path(home)
     return candidate / ".copilot" / "session-state" if candidate.is_absolute() else None
+
+
+def _default_session_state_root() -> Path | None:
+    return session_state_root_from_env(None)
 
 
 def _session_dir(session_id: str, session_state_root: Path | None = None) -> Path | None:
