@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from agent_procutil.owned_process import OwnedCleanupError
 from agent_worktrees import (
     _peer_launch, bridge_turn_evidence as turns, config, list_views_cli as fleet,
     list_cache, session_tracking_cli, tracking, worktrees_client,
@@ -207,3 +208,21 @@ def test_same_cell_keeps_no_ensure_fence_but_discards_caller_bridge_routing() ->
     )
     assert environment["AGENT_BRIDGE_NO_ENSURE"] == "1"
     assert environment["AGENT_BRIDGE_INSTALL_DIR"] == "peer"
+
+
+def test_unconfirmed_bridge_child_cleanup_preserves_custody(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _roster_row("lab-wsl", "wsl", "head")
+    job = object()
+    retained = OwnedCleanupError(None, job=job)
+    _fake_peer(monkeypatch, None)
+
+    def fail(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise retained
+
+    monkeypatch.setattr(turns, "run_caller_owned", fail)
+    with pytest.raises(OwnedCleanupError) as error:
+        turns.annotate_list([row], Namespace())
+    assert error.value is retained and error.value.job is job
+    assert not set(_FIELDS).intersection(row)

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
-from agent_procutil.owned_process import run_caller_owned
+from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from worktree_identity import WorktreeMachineIdentityError, execution_machine_from_fields
 
 Identity = tuple[str, str, str, str]
@@ -164,6 +164,8 @@ def _observe(project: str | None, *, fleet: bool, deadline: float | None) -> obj
             max_stdout_bytes=8 * 1024 * 1024, max_stderr_bytes=64 * 1024,
         )
         return json.loads(response.stdout) if response.returncode == 0 else None
+    except OwnedCleanupError:
+        raise
     except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
 
