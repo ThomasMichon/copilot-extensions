@@ -29,12 +29,15 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNames
     publication = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, publication)
     cast(importlib.machinery.SourceFileLoader, spec.loader).exec_module(publication)
-    monkeypatch.setattr(setup, "_publication", lambda: publication)
     runtime = SimpleNamespace(
         is_complete=lambda root, version, **kwargs: (root / "versions" / version).is_dir(),
         slot_python=lambda root, version: root / "versions" / version / "python",
     )
-    monkeypatch.setattr(setup, "_engine", lambda: SimpleNamespace(runtime=runtime))
+    @contextmanager
+    def construction(**_: Any) -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(runtime=runtime, publication=publication)
+
+    monkeypatch.setattr(setup, "_construction", construction)
     calls = []
 
     @contextmanager

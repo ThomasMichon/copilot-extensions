@@ -50,8 +50,8 @@ import importlib,json,sys
 from pathlib import Path
 import agent_chat_service as chat
 root=Path(chat.__file__).parent
-runtime=importlib.import_module("agent_chat_service._versioned_runtime")
 if sys.version_info < (3,11):
+    runtime=importlib.import_module("agent_chat_service._versioned_runtime")
     sys.modules["versioned_runtime"]=runtime
     sys.path.insert(0,str(root))
     try:
@@ -62,26 +62,26 @@ if sys.version_info < (3,11):
         raise AssertionError("canonical constructor unexpectedly supports this bootstrap")
     print(json.dumps({"construction":"requires-python-3.11"}))
     raise SystemExit(0)
-from agent_chat_service.construction import _engine
-engine=_engine()
-assert Path(engine.__file__).parent == root
-assert engine.runtime is runtime
-for name in ("versioned_runtime_source","installer_engine_process","installer_dependency_policy",
-             "installer_wheel_inputs","installer_wheel_snapshot",
-             "installer_provider_roots",
-             "installer_source_wheel_cache","installer_source_build","installer_engine_health"):
-    assert Path(sys.modules["agent_chat_service."+name].__file__).parent == root
-    assert name not in sys.modules
+from agent_chat_service.construction import _construction
+with _construction(installer=True) as held:
+    engine=held.engine
+    runtime=held.runtime
+    assert Path(engine.__file__).parent == root
+    assert engine.runtime is runtime
+    for name in ("versioned_runtime_source","installer_engine_process","installer_dependency_policy",
+                 "installer_wheel_inputs","installer_wheel_snapshot","installer_provider_roots",
+                 "installer_source_wheel_cache","installer_source_build","installer_engine_health"):
+        assert Path(sys.modules["agent_chat_service."+name].__file__).parent == root
+        assert sys.modules[name] is sys.modules["agent_chat_service."+name]
+    files=(root/"__init__.py",)
+    assert engine._construction_hash(files,()) == runtime.fingerprint_source(files)
+    policy=sys.modules["agent_chat_service.installer_dependency_policy"]
+    assert Path(policy._configuration.__file__).parent == root
+    assert Path(policy._configuration._content.__file__).parent == root
+    assert callable(engine.numbered_candidate)
+    assert engine.check_construction.__module__ == "agent_chat_service.installer_provider_roots"
+    assert callable(runtime.remove_owned_candidate)
 assert "versioned_runtime" not in sys.modules
-files=(root/"__init__.py",)
-assert engine._construction_hash(files,()) == runtime.fingerprint_source(files)
-assert "versioned_runtime" not in sys.modules
-policy=sys.modules["agent_chat_service.installer_dependency_policy"]
-assert Path(policy._configuration_path).parent == root
-assert Path(policy._configuration._content_path).parent == root
-assert callable(engine.numbered_candidate)
-assert engine.check_construction.__module__ == "agent_chat_service.installer_provider_roots"
-assert callable(runtime.remove_owned_candidate)
 print(json.dumps({"construction":"ready","artifact_contained":True}))
 """
     result = json.loads(installed_chat.run(
@@ -99,9 +99,11 @@ def test_installed_construction_refuses_foreign_imports_without_mutation(
 ) -> None:
     probe = """
 import json,sys
+from pathlib import Path
 from types import ModuleType
+from agent_chat_service import construction, setup
 from agent_chat_service.client import ClientError
-from agent_chat_service.construction import _engine
+from agent_chat_service.construction import _construction
 names=("versioned_runtime","versioned_runtime_source",
        "installer_dependency_policy","installer_engine_process",
        "installer_wheel_inputs","installer_wheel_snapshot",
@@ -111,7 +113,8 @@ for name in names:
     foreign=ModuleType(name)
     sys.modules[name]=foreign
     try:
-        _engine()
+        with _construction(installer=True):
+            raise AssertionError("foreign construction was entered")
     except ClientError as error:
         expected="construction_python_unavailable" if sys.version_info<(3,11) else (
             "construction_import_conflict"
@@ -122,6 +125,64 @@ for name in names:
     assert sys.modules[name] is foreign
     assert not any("agent_chat_service."+item in sys.modules for item in names[1:])
     del sys.modules[name]
+root=Path.cwd()
+original_snapshot=construction._construction_catalog
+snapshots=[]
+operations={
+    "status": lambda: setup.status(root,"fixture"),
+    "catalog": lambda: setup.catalog(root,"fixture"),
+    "install": lambda: setup.install(root,"fixture",config=root,version="1.0",project=root,uv=root,python=root),
+    "recover": lambda: setup.recover(root,"fixture"),
+    "uninstall": lambda: setup.uninstall(root,"fixture"),
+    "prepare": lambda: construction._prepare_client({"slot":str(root),"frozen_plugin":"fixture"}),
+    "client health": construction.validate_client,
+    "service health": construction.validate_service,
+}
+construction._client_slot=lambda:root
+def snapshot():
+    value=original_snapshot()
+    snapshots.append(value)
+    return value
+construction._construction_catalog=snapshot
+resources=("versioned_runtime_publication","versioned_runtime_leases","runtime_launcher")
+for resource in resources:
+    qualified="agent_chat_service."+resource
+    foreign=ModuleType(qualified)
+    sys.modules[qualified]=foreign
+    for operation in operations.values():
+        try:
+            operation()
+        except ClientError as error:
+            assert error.code in {"construction_import_conflict","construction_python_unavailable"}
+        else:
+            raise AssertionError("a consumer accepted an unowned companion")
+        assert sys.modules[qualified] is foreign
+    assert sys.modules.pop(qualified) is foreign
+assert not snapshots
+prior=None
+for _ in range(2):
+    with _construction() as held:
+        assert held.runtime._runtime_component("versioned_runtime_publication") is held.publication
+        assert held.publication._leases is held.runtime._runtime_component("versioned_runtime_leases")
+        assert held.launcher is sys.modules["agent_chat_service.runtime_launcher"]
+        if prior is not None:
+            assert all(getattr(held,name) is not getattr(prior,name)
+                       for name in ("runtime","publication","launcher"))
+        prior=held
+    assert not any("agent_chat_service."+name in sys.modules for name in resources)
+assert len(snapshots)==2
+if sys.version_info >= (3,11):
+    catalog,contents=original_snapshot()
+    helper_files={name for name in catalog["resource_sha256s"] if name.startswith("installer_")}
+    for resource in helper_files:
+        broken={**contents,resource:contents[resource]+b"\\n"}
+        construction._construction_catalog=lambda:(catalog,broken)
+        try:
+            with _construction(installer=True):
+                raise AssertionError("an altered installed helper was accepted")
+        except ClientError as error:
+            assert error.code=="construction_resource_changed"
+        assert not any("agent_chat_service."+name[:-3] in sys.modules for name in helper_files)
 print(json.dumps({"foreign_imports_preserved":len(names)}))
 """
     assert json.loads(installed_chat.run(
@@ -176,16 +237,17 @@ if sys.version_info < (3,11):
         assert not root.exists()
     print(json.dumps({"construction":"requires-python-3.11"}))
     raise SystemExit(0)
-from agent_chat_service.construction import _engine
+from agent_chat_service.construction import _construction
 from agent_chat_service import hosting
 import tomllib
 def refuse_hosting(*args,**kwargs):
     raise AssertionError("candidate construction entered hosting")
 for name in ("HostedChat","ChatStore","initialize_storage","probe_health"):
     setattr(hosting,name,refuse_hosting)
-engine=_engine()
-runtime=engine.runtime
-assert Path(engine.__file__).parent==resources
+with _construction(installer=True) as held:
+    engine=held.engine
+    assert Path(engine.__file__).parent==resources
+    stale_error=engine.ContentRepairRequired
 assert not any(name in sys.modules for name in (
     "versioned_runtime","versioned_runtime_source",
     "installer_dependency_policy","installer_engine_process",
@@ -207,10 +269,11 @@ with client_candidate(root,"0.1.0+client",**arguments) as candidate:
     assert receipt["extras"]==["client"]
     assert receipt["local_packages"]==list(expected)
     assert set(receipt["packages"])==set(expected)
-    assert runtime.is_complete(root,candidate.slot.name,expect_hash=candidate.payload_hash)
+    active=sys.modules["versioned_runtime"]
+    assert active.is_complete(root,candidate.slot.name,expect_hash=candidate.payload_hash)
     assert {
         tomllib.loads((package/"pyproject.toml").read_text())["project"]["name"]
-        for package in engine._package_roots(candidate.frozen_plugin)
+        for package in sys.modules["installer_engine"]._package_roots(candidate.frozen_plugin)
     }=={
         "agent-chat-service","agent-endpoint-rendezvous","agent-procutil",
         "agent-single-instance-lease","agent-zdd",
@@ -218,12 +281,14 @@ with client_candidate(root,"0.1.0+client",**arguments) as candidate:
     assert (candidate.frozen_plugin/"_standalone_runtime_build.py").is_file()
     frozen=candidate.frozen_plugin
 assert not frozen.exists()
-assert runtime.current_version(root) is None
+with _construction() as held:
+    assert held.runtime.current_version(root) is None
 with client_candidate(root,"0.1.0+client",**{
     **arguments,"uv":root/"absent-uv","python":root/"absent-python",
 }) as reused:
     assert reused.reused and reused.local_packages==expected
-assert runtime.current_version(root) is None
+with _construction() as held:
+    assert held.runtime.current_version(root) is None
 service_packages=(*expected,"agent-single-instance-lease")
 with service_candidate(root,"0.1.0+service",**arguments) as service:
     assert not service.reused
@@ -232,7 +297,7 @@ with service_candidate(root,"0.1.0+service",**arguments) as service:
     assert receipt["extras"]==["service"]
     assert receipt["local_packages"]==list(service_packages)
     assert set(receipt["packages"])==set(service_packages)
-    assert runtime.is_complete(root,service.slot.name,expect_hash=service.payload_hash)
+    assert sys.modules["versioned_runtime"].is_complete(root,service.slot.name,expect_hash=service.payload_hash)
 with service_candidate(root,"0.1.0+service",**{
     **arguments,"uv":root/"absent-uv","python":root/"absent-python",
 }) as reused:
@@ -246,13 +311,14 @@ for constructor,version in (
     try:
         with constructor(root,version,**arguments):
             raise AssertionError("an incompatible completed role was reused")
-    except engine.ContentRepairRequired:
-        pass
+    except RuntimeError as error:
+        assert type(error).__name__=="ContentRepairRequired" and type(error) is not stale_error
     assert marker.read_bytes()==before
-assert runtime.current_version(root) is None
+with _construction() as held:
+    assert held.runtime.current_version(root) is None
+    python=held.runtime.slot_python(root,candidate.slot.name)
 assert not (root/"last-known-good").exists()
 shutil.rmtree(project.parents[1])
-python=runtime.slot_python(root,candidate.slot.name)
 command=[str(python),"-I","-S","-B",
          str(candidate.slot/".runtime-bootstrap"/"runtime_launcher.py"),
          "-m","agent_chat_service.cli","catalog"]
@@ -320,7 +386,8 @@ else:
     assert not sys.argv[1:]
 print(json.dumps({"service_imports":True,"hosting_started":False}))
 ''',encoding="utf-8")
-service_python=runtime.slot_python(root,service.slot.name)
+with _construction() as held:
+    service_python=held.runtime.slot_python(root,service.slot.name)
 service_command=[str(service_python),"-I","-S","-B",
     str(service.slot/".runtime-bootstrap"/"runtime_launcher.py"),str(validation)]
 before={name:(root/name).read_bytes() if (root/name).exists() else None
@@ -338,7 +405,8 @@ for drift in (False,True):
     assert json.loads(checked.stdout)=={"service_imports":True,"hosting_started":False}
 assert {name:(root/name).read_bytes() if (root/name).exists() else None
         for name in before}==before
-assert runtime.current_version(root) is None
+with _construction() as held:
+    assert held.runtime.current_version(root) is None
 assert not (root/"last-known-good").exists()
 assert not (service.slot/".runtime-bootstrap"/"__pycache__").exists()
 print(json.dumps({"construction":"complete","reused":True,"selected":False}))

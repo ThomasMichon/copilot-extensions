@@ -5,7 +5,7 @@ This is an internal setup seam, not installation ownership or release selection.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib as importlib
 import importlib.util
@@ -14,16 +14,34 @@ from pathlib import Path
 import sys as sys
 import threading
 from types import ModuleType
-from typing import Any, Iterator, TYPE_CHECKING
+from typing import Any, Iterator, NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from installer_engine import ReadyCandidate
 
-from .catalog import _path_key, _resource, installed_catalog
+from .catalog import _construction_catalog, _path_key, _resource
 from .client import ClientError
 
-_ENGINE: ModuleType | None = None
-_IMPORT_LOCK = threading.Lock()
+_IMPORT_LOCK = threading.RLock()
+_RUNTIME_NAMES = (
+    "versioned_runtime_leases", "versioned_runtime_construction", "versioned_runtime_identity",
+    "versioned_runtime_fingerprint", "versioned_runtime_publication", "versioned_runtime_cache",
+    "versioned_runtime_source",
+)
+_INSTALLER_NAMES = (
+    "installer_engine_process", "installer_dependency_policy", "installer_wheel_inputs",
+    "installer_wheel_snapshot", "installer_provider_roots", "installer_source_wheel_cache",
+    "installer_source_build", "installer_engine_health", "installer_engine_short_slot",
+    "installer_engine",
+)
+_INSTALLER_HELPERS: dict[str, dict[str, str]] = {
+    "installer_dependency_arguments": {},
+    "installer_retained_content": {},
+    "installer_dependency_config": {
+        "_retained_arguments": "installer_dependency_arguments",
+        "_retained_content": "installer_retained_content",
+    },
+}
 _CLIENT_PACKAGES = ("agent-endpoint-rendezvous", "agent-procutil")
 _SERVICE_PACKAGES = (*_CLIENT_PACKAGES, "agent-single-instance-lease")
 _BOOTSTRAP = {
@@ -38,64 +56,103 @@ _BOOTSTRAP = {
 }
 
 
-def _engine() -> ModuleType:
-    global _ENGINE
-    if sys.version_info < (3, 11):
+class _Construction(NamedTuple):
+    runtime: ModuleType
+    publication: ModuleType
+    launcher: ModuleType
+    engine: Any
+    catalog: dict[str, Any]
+    sources: dict[str, bytes]
+
+
+def _import_conflict() -> ClientError:
+    return ClientError(
+        "construction_import_conflict", "Chat requires its own verified construction resources.",
+    )
+
+
+@contextmanager
+def _construction(*, installer: bool = False) -> Iterator[_Construction]:
+    if installer and sys.version_info < (3, 11):
         raise ClientError(
             "construction_python_unavailable", "Chat setup requires Python 3.11 or newer.",
         )
-    installed_catalog()
     with _IMPORT_LOCK:
-        if _ENGINE is not None:
-            return _ENGINE
-        root = Path(__file__).parent
-        aliases = {}
-        loaded = []
-        names = (
-            "versioned_runtime", "versioned_runtime_source",
-            "installer_engine_process", "installer_dependency_policy",
-            "installer_wheel_inputs", "installer_wheel_snapshot",
-            "installer_provider_roots",
-            "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
-            "installer_engine_short_slot",
+        runtime_names = ("_versioned_runtime", *_RUNTIME_NAMES, "runtime_launcher")
+        installer_names = (*_INSTALLER_HELPERS, *_INSTALLER_NAMES) if installer else ()
+        names = (*runtime_names, *installer_names)
+        aliases = (
+            ("versioned_runtime", "versioned_runtime_source", "installer_dependency_config", *_INSTALLER_NAMES)
+            if installer else ()
         )
-        if any(name in sys.modules for name in names):
-            raise ClientError(
-                "construction_import_conflict",
-                "Chat setup requires a process without another canonical installer loaded.",
-            )
+        if any(name in sys.modules for name in (*aliases, *("agent_chat_service." + n for n in names))):
+            raise _import_conflict()
+        catalog, sources = _construction_catalog()
+        owned: dict[str, ModuleType] = {}
+
+        def bind(name: str, module: ModuleType) -> None:
+            if name in sys.modules or sys.modules.setdefault(name, module) is not module:
+                raise _import_conflict()
+            owned[name] = module
+
+        def load(name: str, **bindings: Any) -> ModuleType:
+            resource = name + ".py"
+            if hashlib.sha256(sources[resource]).hexdigest() != catalog["resource_sha256s"][resource]:
+                raise ClientError("construction_resource_changed", "Chat construction input changed.")
+            path = Path(__file__).with_name(resource)
+            qualified = "agent_chat_service." + name
+            spec = importlib.util.spec_from_file_location(qualified, path)
+            if spec is None or spec.loader is None:
+                raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
+            module = importlib.util.module_from_spec(spec)
+            bind(qualified, module)
+            module.__dict__.update(bindings)
+            exec(compile(sources[resource], str(path), "exec"), module.__dict__)
+            if name in aliases:
+                bind(name, module)
+            return module
+
+        components: dict[str, ModuleType] = {}
+
+        def component(name: str) -> ModuleType:
+            try:
+                found = components[name]
+            except KeyError:
+                raise FileNotFoundError(f"Chat runtime component is unavailable: {name}") from None
+            if sys.modules.get(found.__name__) is not found:
+                raise _import_conflict()
+            return found
+
         try:
-            aliases["versioned_runtime"] = importlib.import_module(
-                "agent_chat_service._versioned_runtime",
-            )
-            for name in (*names[1:], "installer_engine"):
-                qualified = "agent_chat_service." + name
-                if qualified in sys.modules:
-                    raise ClientError(
-                        "construction_import_conflict",
-                        "Chat setup requires its own installed construction resources.",
+            for name in _RUNTIME_NAMES[:-1]:
+                components[name] = load(name)
+            publication = component("versioned_runtime_publication")
+            setattr(publication, "_leases", component("versioned_runtime_leases"))
+            runtime = load("_versioned_runtime", _retained_runtime_components=components)
+            setattr(runtime, "_runtime_component", component)
+            if installer:
+                bind("versioned_runtime", runtime)
+            name = _RUNTIME_NAMES[-1]
+            components[name] = load(name, _retained_runtime=runtime)
+            launcher = load("runtime_launcher")
+            engine = None
+            if installer:
+                helpers: dict[str, ModuleType] = {}
+                for name, inputs in _INSTALLER_HELPERS.items():
+                    helpers[name] = load(name, **{key: helpers[dep] for key, dep in inputs.items()})
+                for name in _INSTALLER_NAMES:
+                    kwargs = (
+                        {"_retained_configuration": helpers["installer_dependency_config"]}
+                        if name == "installer_dependency_policy" else {}
                     )
-                spec = importlib.util.spec_from_file_location(qualified, root / (name + ".py"))
-                if spec is None or spec.loader is None:
-                    raise ClientError(
-                        "construction_unavailable", "Installed Chat construction is unavailable.",
-                    )
-                module = importlib.util.module_from_spec(spec)
-                loaded.append(qualified)
-                sys.modules[qualified] = module
-                for alias, resource in aliases.items():
-                    sys.modules[alias] = resource
-                spec.loader.exec_module(module)
-                aliases[name] = module
-            _ENGINE = aliases["installer_engine"]
-        except BaseException:
-            for name in loaded:
-                sys.modules.pop(name, None)
-            raise
+                    engine = load(name, **kwargs)
+            if any(sys.modules.get(name) is not module for name, module in owned.items()):
+                raise _import_conflict()
+            yield _Construction(runtime, publication, launcher, engine, catalog, sources)
         finally:
-            for name in names:
-                sys.modules.pop(name, None)
-        return _ENGINE
+            for name, module in reversed(tuple(owned.items())):
+                if sys.modules.get(name) is module:
+                    del sys.modules[name]
 
 
 def _client_slot() -> Path:
@@ -123,33 +180,31 @@ def _prepare_client(data: dict[str, Any]) -> None:
         same_slot = False
     if not same_slot:
         raise ClientError("construction_slot_invalid", "Chat construction has inconsistent inputs.")
-    catalog = installed_catalog()
     slot = _client_slot()
-    runtime = importlib.import_module("agent_chat_service._versioned_runtime")
-    if os.path.lexists(runtime.marker_path(slot.parent.parent, slot.name)):
-        raise ClientError("construction_slot_complete", "A completed Chat slot cannot be prepared.")
-    bootstrap = slot / ".runtime-bootstrap"
-    bootstrap.mkdir()
-    for name, target in _BOOTSTRAP.items():
-        contents = _resource(Path(__file__).with_name(name))
-        if hashlib.sha256(contents).hexdigest() != catalog["resource_sha256s"][name]:
-            raise ClientError("construction_resource_changed", "Chat construction input changed.")
-        with (bootstrap / target).open("xb") as stream:
-            stream.write(contents)
+    with _construction() as held:
+        if os.path.lexists(held.runtime.marker_path(slot.parent.parent, slot.name)):
+            raise ClientError("construction_slot_complete", "A completed Chat slot cannot be prepared.")
+        bootstrap = slot / ".runtime-bootstrap"
+        bootstrap.mkdir()
+        for name, target in _BOOTSTRAP.items():
+            with (bootstrap / target).open("xb") as stream:
+                stream.write(held.sources[name])
 
 
 def validate_client() -> None:
     """Installed health includes the exact slot-local retention bootstrap."""
-    catalog = installed_catalog()
+    with _construction() as held:
+        _validate_client(held)
+
+
+def _validate_client(held: _Construction) -> None:
     slot = _client_slot()
     bootstrap = slot / ".runtime-bootstrap"
     expected = set(_BOOTSTRAP.values())
-    runtime = importlib.import_module("agent_chat_service._versioned_runtime")
-    if runtime.is_complete(slot.parent.parent, slot.name):
+    if held.runtime.is_complete(slot.parent.parent, slot.name):
         expected.add("runtime-generation")
         try:
-            launcher = importlib.import_module("agent_chat_service.runtime_launcher")
-            launcher.runtime_identity(slot)
+            held.launcher.runtime_identity(slot)
         except (OSError, ValueError):
             raise ClientError(
                 "construction_bootstrap_invalid", "Chat retained runtime identity is invalid.",
@@ -158,14 +213,15 @@ def validate_client() -> None:
         raise ClientError("construction_bootstrap_invalid", "Chat retention bootstrap is incomplete.")
     for name, target in _BOOTSTRAP.items():
         if hashlib.sha256(_resource(bootstrap / target)).hexdigest() != (
-            catalog["resource_sha256s"][name]
+            held.catalog["resource_sha256s"][name]
         ):
             raise ClientError("construction_bootstrap_invalid", "Chat retention bootstrap changed.")
 
 
 def validate_service() -> None:
     """Validate installed imports and retention, not serving or storage readiness."""
-    validate_client()
+    with _construction() as held:
+        _validate_client(held)
     slot = _client_slot().resolve()
     for name in (
         "agent_chat_service.hosting", "agent_procutil.daemon_instances",
@@ -191,27 +247,23 @@ def validate_service() -> None:
 @contextmanager
 def client_candidate(
     root: Path, version: str, *, project: Path, uv: Path, python: Path,
-    wait_timeout: float = 180, child_timeout: float = 180,
+    wait_timeout: float = 180, child_timeout: float = 180, held: _Construction | None = None,
 ) -> Iterator[ReadyCandidate]:
     """Retain a completed client candidate without publishing or selecting it.
 
     ``project`` supplies complete independent source-distribution build inputs
     and the unchanged declared local library layout, not a live runtime.
     """
-    engine = _engine()
-    if TYPE_CHECKING:
-        from installer_engine import numbered_candidate
-    else:
-        numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
-        root, version, plugin=project, uv=uv, base_python=python,
-        extras=("client",), local_packages=_CLIENT_PACKAGES,
-        health_module="agent_chat_service.construction", health_callable="validate_client",
-        construction_callable="agent_chat_service.construction:_prepare_client",
-        construction_data={"slot": str(root.resolve() / "versions" / version)},
-        wait_timeout=wait_timeout, child_timeout=child_timeout,
-    ) as candidate:
-        yield candidate
+    scope = _construction(installer=True) if held is None else nullcontext(held)
+    with scope as selected, selected.engine.numbered_candidate(
+            root, version, plugin=project, uv=uv, base_python=python,
+            extras=("client",), local_packages=_CLIENT_PACKAGES,
+            health_module="agent_chat_service.construction", health_callable="validate_client",
+            construction_callable="agent_chat_service.construction:_prepare_client",
+            construction_data={"slot": str(root.resolve() / "versions" / version)},
+            wait_timeout=wait_timeout, child_timeout=child_timeout,
+        ) as candidate:
+            yield candidate
 
 
 @contextmanager
@@ -224,12 +276,7 @@ def service_candidate(
     Validation imports the installed host and its dependencies; it never opens
     storage, acquires a live writer lease or publishes a serving endpoint.
     """
-    engine = _engine()
-    if TYPE_CHECKING:
-        from installer_engine import numbered_candidate
-    else:
-        numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
+    with _construction(installer=True) as held, held.engine.numbered_candidate(
         root, version, plugin=project, uv=uv, base_python=python,
         extras=("service",), local_packages=_SERVICE_PACKAGES,
         health_module="agent_chat_service.construction", health_callable="validate_service",
