@@ -923,6 +923,7 @@ def _candidate(
                                 "versioned_runtime_fingerprint.py", "versioned_runtime_construction.py",
                                 "versioned_runtime_publication.py", "versioned_runtime_cache.py",
                                 "daemon_instance_runtime.pyz",
+                                *(("_short_runtime_slot.py",) if short is not None else ()),
                             ):
                                 source = (
                                     slot / "runtime" if inputs.application is not None

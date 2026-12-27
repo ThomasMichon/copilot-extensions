@@ -4161,6 +4161,47 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert not (slot / "install-success.json").exists()
     assert not (home / ".local" / "bin").exists()
 
+    bootstrap = slot / ".runtime-bootstrap"
+    python = runtime._slot_python_at(slot)
+    assert python is not None
+    identity = (
+        (bootstrap / "runtime-generation").read_text(encoding="ascii").strip()
+        + ":" + hashlib.sha256(before).hexdigest()
+    )
+    probe = tmp_path / "retained-app-probe.py"
+    probe.write_text("from demo_app import main\nraise SystemExit(main())\n", encoding="utf-8")
+    argv = [
+        str(python), "-I", "-S", "-B", str(bootstrap / "runtime_launcher.py"),
+        "--runtime-identity", identity, str(probe),
+    ]
+
+    def launch(command: list[str] = argv) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    staged = launch()
+    assert staged.returncode != 0 and "must already be the current generation" in staged.stderr
+    selectors[0].write_text(version + "\n", encoding="ascii")
+    selected_launch = launch()
+    assert selected_launch.returncode == 0, selected_launch.stderr
+    assert selected_launch.stdout == "prepared application ready\n"
+    foreign = launch([sys.executable, *argv[1:]])
+    assert foreign.returncode != 0 and "requires its own interpreter" in foreign.stderr
+    launcher = importlib.import_module("runtime_launcher")
+    with monkeypatch.context() as simulated:
+        simulated.setattr(sys, "executable", str(tmp_path / "other-environment" / python.parent.name / python.name))
+        simulated.setattr(Path, "samefile", lambda *_args: True)
+        with pytest.raises(RuntimeError, match="requires its own interpreter"):
+            launcher._require_short_environment(runtime, slot, python)
+    unpinned = launch(argv[:5] + argv[7:])
+    assert unpinned.returncode != 0 and "requires a selected build identity" in unpinned.stderr
+    owner = slot / ".runtime-slot-ownership.json"
+    owner.rename(slot / ".fixture-missing-ownership")
+    unbound = launch()
+    assert unbound.returncode != 0 and not unbound.stdout
+
     failed_root = tmp_path / "failed-app"
 
     def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
