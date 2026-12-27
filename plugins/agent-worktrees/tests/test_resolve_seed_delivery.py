@@ -1229,6 +1229,48 @@ def test_plain_open_retained_handoff_still_revalidates_seed_identity(
     assert launch_seed_state.peek(record.yaml_path) == newer
 
 
+def test_json_resume_defers_retained_warning_only_when_requested_and_traces_trust_and_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AGENT_WORKTREES_RETAINED_SEED_PLANS", "1")
+    monkeypatch.setenv("AGENT_WORKTREES_DEFER_RETAINED_WARNING", "1")
+    monkeypatch.delenv("WORKTREE_VERBOSE", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_LAUNCH_PROGRESS", raising=False)
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory,
+    )
+    _stub_launch_plumbing(monkeypatch, config)
+    recorded_phases: list[str] = []
+    monkeypatch.setattr(
+        activity, "log_event",
+        lambda kind, **fields: recorded_phases.append(str(fields.get("phase")))
+        if kind == "launch_preparation" and fields.get("state") == "finished" else None,
+    )
+    seed = launch_seed_state.stage(record.yaml_path, kind="new", text="must not replay")
+    assert seed is not None
+    launch_seed_state.take(record.yaml_path, seed_id=seed.seed_id)
+
+    assert resolve_cli.cmd_resolve(_args()) == 0
+    captured = capfd.readouterr()
+    assert "opening without submitting it again" not in captured.err
+    assert "launch/" not in captured.err
+    assert "Preparing launch trust and overlays" in recorded_phases
+    assert "Preparing native launch wrapper" in recorded_phases
+
+    # Interactive resolver prints the notice cleanly indented once.
+    code, _plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface="interactive", preserve_seed_id=seed.seed_id,
+    )
+    assert code == 0
+    interactive_err = capfd.readouterr().err
+    assert interactive_err.count("opening without submitting it again") == 1
+    assert "   Launch prompt retained; opening without submitting it again." in interactive_err
+
+
 def test_unqualified_caller_cannot_drop_retained_identity_during_delegation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:

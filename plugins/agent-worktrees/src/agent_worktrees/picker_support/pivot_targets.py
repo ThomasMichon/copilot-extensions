@@ -280,6 +280,35 @@ def _owned_pointer_identity(existing: object) -> tuple[str, str] | None:
     return None
 
 
+def _has_canonical_replacement(
+    entry: Path,
+    *,
+    source: str,
+    template_name: str,
+) -> bool:
+    """Return True when ``entry`` is non-canonical and a valid canonical entry exists for the same ``(source, template_name)``."""
+    if entry.name == template_name:
+        return False
+    canonical = entry.parent / template_name
+    try:
+        info = canonical.lstat()
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+            return False
+        existing = _read_json(canonical)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if _owned_pointer_identity(existing) != (source, template_name) or not isinstance(existing, dict):
+        return False
+    if set(existing) == _MANAGED_BRIDGE_KEYS:
+        return True
+    raw_root = existing.get("plugin_root")
+    if not isinstance(raw_root, str) or not raw_root.strip():
+        return False
+    if existing.get("schema_version") == MANAGED_SCHEMA_VERSION:
+        return set(existing) == {"schema_version", "plugin", "plugin_root", "template"}
+    return existing.get("schema_version") == 2
+
+
 def _publish_managed_pointer(
     target: Path, content: str, *, source: str, template_name: str
 ) -> bool:

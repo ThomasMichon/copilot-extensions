@@ -1,0 +1,13 @@
+{
+  "comment": "Clean up noisy CLI output on worktree-manager launch and worktree resume (demote expected not-enabled pivot warnings and prune verified disabled hashed duplicates, gate verbose launch phase traces behind WORKTREE_VERBOSE/AGENT_WORKTREES_LAUNCH_PROGRESS with trust/wrapper timing spans, and deduplicate retained launch-prompt notice on relocated local resume)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

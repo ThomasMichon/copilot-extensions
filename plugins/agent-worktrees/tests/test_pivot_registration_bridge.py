@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from dropin_registry import EntryDecision, ScanAuthority
 from plugin_activation import ActivationReport, ActivePlugin
 
@@ -188,3 +189,57 @@ def test_tampered_bridge_rejected_and_v2_precedence_is_unknown_legacy(tmp_path: 
     )
     assert len(legacy.contributions) == 1
     assert legacy.contributions[0].entry_class == "unknown-legacy"
+
+
+def test_disabled_not_enabled_warning_is_debug_only_and_prunes_only_verified_hashed_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from dropin_registry import WarningTracker
+
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    _command(root)
+    _template(root, label="Canonical")
+    disabled_activation = ActivationReport(ScanAuthority.COMPLETE, {})
+    v3_pointer = json.dumps({
+        "schema_version": 3, "plugin": source, "plugin_root": str(root.resolve()), "template": "sample.json",
+    })
+
+    # Hashed + valid canonical for disabled plugin -> only hashed is pruned, canonical stays not-enabled.
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    hashed = both_dir / "sample.95a04d7c2907.json"
+    canonical = both_dir / "sample.json"
+    hashed.write_text(v3_pointer, encoding="utf-8")
+    canonical.write_text(v3_pointer, encoding="utf-8")
+    report = pivots.scan_pivot_registry(both_dir, materialize=False, activation_report=disabled_activation)
+    reasons = {Path(f.entry).name: f.reason for f in report.findings}
+    assert reasons == {"sample.95a04d7c2907.json": "identity-mismatch", "sample.json": "not-enabled"}
+
+    pruned = pivots.prune_stale_entries(report, base=both_dir, apply=True)
+    assert [Path(str(item["entry"])).name for item in pruned if item["removed"]] == ["sample.95a04d7c2907.json"]
+    assert not hashed.exists()
+    assert canonical.exists()
+
+    # Remaining canonical not-enabled finding stays in doctor report, logs only at DEBUG, never WARNING.
+    after = pivots.scan_pivot_registry(both_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in after.findings] == ["not-enabled"]
+    monkeypatch.setattr(
+        pivots, "_WARNING_TRACKER", WarningTracker(limit=10, repeat_after_seconds=3600),
+    )
+    with caplog.at_level(logging.DEBUG, logger="agent-worktrees"):
+        pivots.warn_pivot_findings(after)
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(rec.levelno == logging.DEBUG and "reason=not-enabled" in rec.message for rec in caplog.records)
+    assert any(isinstance(h, logging.NullHandler) for h in pivots.log.handlers)
+
+    # Sole hashed manifest without canonical replacement is NOT auto-pruned.
+    alone_dir = tmp_path / "alone"
+    alone_dir.mkdir()
+    sole = alone_dir / "sample.95a04d7c2907.json"
+    sole.write_text(v3_pointer, encoding="utf-8")
+    alone_report = pivots.scan_pivot_registry(alone_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in alone_report.findings] == ["not-enabled"]
+    assert pivots.prune_stale_entries(alone_report, base=alone_dir, apply=True) == []
+    assert sole.exists()

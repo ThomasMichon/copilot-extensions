@@ -325,3 +325,74 @@ def test_combined_dispatch_tasks_pivot_matches_current_request_action(
     )
     with pytest.raises(ValueError, match="unavailable or changed"):
         requests.current_request_action(contract)
+
+
+def test_disabled_not_enabled_warning_is_debug_only_and_keeps_doctor_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from dropin_registry import WarningTracker
+
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    _command(root)
+    _template(root, label="Canonical")
+    registry = tmp_path / "pivots"
+    pivots.scan_pivot_registry(registry, activation_report=_active_report(source, root))
+    disabled = pivots.scan_pivot_registry(
+        registry,
+        materialize=False,
+        activation_report=ActivationReport(ScanAuthority.COMPLETE, {}),
+    )
+    assert len(disabled.findings) == 1
+    assert disabled.findings[0].reason == "not-enabled"
+
+    monkeypatch.setattr(
+        pivot_registry_scan, "_WARNING_TRACKER", WarningTracker(limit=10, repeat_after_seconds=3600),
+    )
+    with caplog.at_level(logging.DEBUG, logger="agent-worktrees"):
+        pivots.warn_pivot_findings(disabled)
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any(rec.levelno == logging.DEBUG and "reason=not-enabled" in rec.message for rec in caplog.records)
+    assert any(isinstance(h, logging.NullHandler) for h in pivot_registry_scan.log.handlers)
+
+
+def test_disabled_hashed_duplicate_requires_valid_canonical_replacement(tmp_path: Path) -> None:
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    _command(root)
+    _template(root, label="Canonical")
+    disabled_activation = ActivationReport(ScanAuthority.COMPLETE, {})
+
+    # 1. Both hashed + valid canonical exist: hashed becomes prunable identity-mismatch, canonical stays not-enabled.
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    hashed = both_dir / "sample.95a04d7c2907.json"
+    canonical = both_dir / "sample.json"
+    v3_pointer = json.dumps({
+        "schema_version": 3, "plugin": source, "plugin_root": str(root.resolve()), "template": "sample.json",
+    })
+    hashed.write_text(v3_pointer, encoding="utf-8")
+    canonical.write_text(v3_pointer, encoding="utf-8")
+    both_report = pivots.scan_pivot_registry(both_dir, materialize=False, activation_report=disabled_activation)
+    reasons_both = {Path(f.entry).name: f.reason for f in both_report.findings}
+    assert reasons_both == {"sample.95a04d7c2907.json": "identity-mismatch", "sample.json": "not-enabled"}
+
+    # 2. Hashed file alone (no canonical): stays not-enabled so auto-prune never deletes sole registration.
+    alone_dir = tmp_path / "alone"
+    alone_dir.mkdir()
+    (alone_dir / "sample.95a04d7c2907.json").write_text(v3_pointer, encoding="utf-8")
+    alone_report = pivots.scan_pivot_registry(alone_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in alone_report.findings] == ["not-enabled"]
+
+    # 3. Canonical belongs to a foreign plugin: hashed stays not-enabled.
+    foreign_dir = tmp_path / "foreign"
+    foreign_dir.mkdir()
+    (foreign_dir / "sample.95a04d7c2907.json").write_text(v3_pointer, encoding="utf-8")
+    (foreign_dir / "sample.json").write_text(
+        json.dumps({"plugin": "other@example-marketplace", "template": "sample.json"}),
+        encoding="utf-8",
+    )
+    foreign_report = pivots.scan_pivot_registry(foreign_dir, materialize=False, activation_report=disabled_activation)
+    reasons_foreign = {Path(f.entry).name: f.reason for f in foreign_report.findings}
+    assert reasons_foreign["sample.95a04d7c2907.json"] == "not-enabled"

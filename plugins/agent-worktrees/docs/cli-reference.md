@@ -1931,11 +1931,16 @@ that prompt again. Existing history selection is unchanged.
 The call-scoped `AGENT_WORKTREES_RETAINED_SEED_PLANS=1` hint requests a plan with
 `seed_preserved_id` and `seed_preservation_version: 1`. Manager forwards that identity as
 `resolve --worktree-id <id> --preserve-seed-id <seed-id>` when the local launcher
-resolves again. That selector never requests delivery, even if the original
+resolves again, and sets `AGENT_WORKTREES_DEFER_RETAINED_WARNING=1` on the
+initial pre-resolve so the retained-prompt notice prints once inside the
+interactive resume summary rather than twice. That selector never requests delivery, even if the original
 handoff has since been released. A missing, replaced or conflicting selection
 refuses before staging another intent. Combining preservation with `--restore`
 refuses before any bound-process recovery. The launchers also skip legacy prompt
-delivery for a preserved plan.
+delivery for a preserved plan. Verbose timestamped `launch/<Phase>` progress
+lines are gated behind `WORKTREE_VERBOSE=1` or `AGENT_WORKTREES_LAUNCH_PROGRESS=1`,
+while durable `activity.jsonl` timing and delayed slow-stage wait notices remain
+active by default.
 
 Older Managers do not request these plans and keep the original safe refusal.
 Older Engines may ignore the optional hint, but reject an unsupported explicit

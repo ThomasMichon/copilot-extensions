@@ -23,6 +23,7 @@ from .pivot_manifest import (
 )
 from .pivot_targets import (
     TargetUnusableError,
+    _has_canonical_replacement,
     _managed_manifest_data,
     _read_json,
     _read_verified_template,
@@ -282,6 +283,25 @@ def _classify_managed(
             activation=activation,
         )
         if verdict is not None:
+            if (
+                verdict.status is EntryStatus.INACTIVE
+                and verdict.findings
+                and verdict.findings[0].reason == "not-enabled"
+                and _has_canonical_replacement(entry, source=source, template_name=template_name)
+            ):
+                return EntryDecision.inactive(
+                    _finding(
+                        entry,
+                        "identity-mismatch",
+                        target=entry.parent / template_name,
+                        entry_class=effective_class,
+                        owner=source,
+                        detail=(
+                            f"non-canonical pivot manifest {entry.name!r} "
+                            f"is superseded by {template_name!r}"
+                        ),
+                    )
+                )
             return verdict
         active = cast(ActivePlugin, active)
         try:

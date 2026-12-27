@@ -640,7 +640,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             args.bare_resume = False
 
     if retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id):
-        print(RETAINED_HANDOFF_WARNING, file=sys.stderr)
+        print(f"   {RETAINED_HANDOFF_WARNING}", file=sys.stderr)
     bare_resume = getattr(args, "bare_resume", False)
     plan_work_dir = os.path.expanduser("~") if bare_resume else record.worktree_path
     launch_preflight = context.launch_preflight or _preflight_launch(config, args, plan_work_dir)
