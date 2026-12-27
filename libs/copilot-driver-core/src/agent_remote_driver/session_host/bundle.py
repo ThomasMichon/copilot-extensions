@@ -29,6 +29,7 @@ _DRIVER_MODULES = (
     "headed/backend.py",
     "headed/staging.py",
     "headed/launcher.py",
+    "headed/survivor_wait.py",
     "headed/native_handoff.py",
     "headed/receipt.py",
     "headed/recovery.py",

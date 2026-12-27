@@ -1,0 +1,186 @@
+"""Strictly-typed Windows regressions for headed inner-Copilot survivor waiting."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+from agent_remote_driver.headed import launcher, survivor_wait
+from agent_remote_driver.session_host import bundle
+
+
+def test_find_live_session_copilot_validates_image_birth_and_safety(
+    tmp_path: Path,
+) -> None:
+    session_id = "11111111-2222-3333-4444-555555555555"
+    state_dir = tmp_path / session_id
+    state_dir.mkdir()
+    (state_dir / "inuse.100.lock").write_text("100", encoding="utf-8")
+    (state_dir / "inuse.200.lock").write_text("200", encoding="utf-8")
+    (state_dir / "inuse.300.lock").write_text("300", encoding="utf-8")
+    (state_dir / "inuse.400.lock").write_text("400", encoding="utf-8")
+
+    outer_birth = 134_400_000_000_000_000
+    procs: dict[int, tuple[bool, int | None, str | None]] = {
+        # Exited outer wrapper (excluded by exclude_pid)
+        100: (True, outer_birth, r"C:\Users\demo\AppData\Local\Microsoft\WinGet\Links\copilot.exe"),
+        # Pre-existing older process (rejected by birth floor)
+        200: (True, outer_birth - 100_000_000, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe"),
+        # Copilot Desktop app (rejected by image filter)
+        300: (True, outer_birth + 5_000_000, r"C:\Program Files (x86)\Microsoft\Copilot\Application\copilot.exe"),
+        # Genuine inner Copilot CLI launched after outer shim
+        400: (True, outer_birth + 10_000_000, r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\copilot.exe"),
+    }
+
+    found = survivor_wait.find_live_session_copilot(
+        session_id,
+        exclude_pid=100,
+        min_birth_filetime=outer_birth,
+        session_state_root=tmp_path,
+        inspect_process=lambda pid: procs.get(pid, (False, None, None)),
+    )
+    assert found == (400, outer_birth + 10_000_000)
+
+    # Path traversal / invalid session IDs fail closed.
+    assert survivor_wait.find_live_session_copilot(
+        "../escape",
+        session_state_root=tmp_path,
+        inspect_process=lambda pid: procs.get(pid, (False, None, None)),
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_session_survivors_holds_until_chained_inner_copilots_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    state_dir = tmp_path / session_id
+    state_dir.mkdir()
+    (state_dir / "inuse.2000.lock").write_text("2000", encoding="utf-8")
+
+    outer_birth = 134_400_000_000_000_000
+    polls: dict[int, int] = {2000: 0, 3000: 0}
+
+    def fake_inspect(pid: int) -> tuple[bool, int | None, str | None]:
+        if pid == 2000:
+            polls[2000] += 1
+            if polls[2000] <= 2:
+                return True, outer_birth + 5_000_000, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe"
+            # Simulate chained self-update handing off to pid 3000
+            (state_dir / "inuse.2000.lock").unlink(missing_ok=True)
+            (state_dir / "inuse.3000.lock").write_text("3000", encoding="utf-8")
+            return False, None, None
+        if pid == 3000:
+            polls[3000] += 1
+            if polls[3000] <= 2:
+                return True, outer_birth + 9_000_000, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe.old-1"
+            (state_dir / "inuse.3000.lock").unlink(missing_ok=True)
+            return False, None, None
+        return False, None, None
+
+    waited = await survivor_wait.wait_for_session_survivors(
+        session_id,
+        exited_pid=1000,
+        launched_birth=str(outer_birth),
+        stop_requested=lambda: False,
+        poll_interval=0.005,
+        session_state_root=tmp_path,
+        inspect_process=fake_inspect,
+    )
+    assert waited is True
+    assert polls[2000] >= 3
+    assert polls[3000] >= 3
+
+
+@pytest.mark.asyncio
+async def test_wait_for_session_survivors_fails_closed_without_birth_or_on_non_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = "11111111-2222-3333-4444-555555555556"
+    state_dir = tmp_path / session_id
+    state_dir.mkdir()
+    (state_dir / "inuse.2000.lock").write_text("2000", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert await survivor_wait.wait_for_session_survivors(
+        session_id,
+        exited_pid=1000,
+        launched_birth=None,
+        stop_requested=lambda: False,
+        poll_interval=0.005,
+        session_state_root=tmp_path,
+        inspect_process=lambda _pid: (True, 134_400_000_000_000_000, r"C:\bin\copilot.exe"),
+    ) is False
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert await survivor_wait.wait_for_session_survivors(
+        session_id,
+        exited_pid=1000,
+        launched_birth="134400000000000000",
+        stop_requested=lambda: False,
+        poll_interval=0.005,
+        session_state_root=tmp_path,
+        inspect_process=lambda _pid: (True, 134_400_000_000_000_000, r"C:\bin\copilot.exe"),
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_pane_child_wait_holds_for_windows_inner_survivor_and_terminate_breaks_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(launcher, "process_start_time", lambda _pid: "134400000000000000")
+
+    release_survivor = asyncio.Event()
+    observed: list[tuple[str, int | None, str | None]] = []
+
+    async def fake_wait(
+        session_id: str,
+        *,
+        exited_pid: int | None,
+        launched_birth: str | None,
+        stop_requested: object,
+        **_kwargs: object,
+    ) -> bool:
+        observed.append((session_id, exited_pid, launched_birth))
+        while not release_survivor.is_set() and not callable(stop_requested):
+            await asyncio.sleep(0.01)
+        while not release_survivor.is_set():
+            if callable(stop_requested) and stop_requested():
+                return True
+            await asyncio.sleep(0.005)
+        return True
+
+    monkeypatch.setattr(survivor_wait, "wait_for_session_survivors", fake_wait)
+
+    child = launcher._PaneChild(session_id="99999999-8888-7777-6666-555555555555")
+    fake_proc = SimpleNamespace(pid=4242, poll=lambda: 0, kill=lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+    child.launch(["copilot", "--resume", "99999999-8888-7777-6666-555555555555"])
+
+    wait_task = asyncio.create_task(child.wait())
+    await asyncio.sleep(0.03)
+    assert not wait_task.done()
+    assert observed == [("99999999-8888-7777-6666-555555555555", 4242, "134400000000000000")]
+
+    release_survivor.set()
+    assert await wait_task == 0
+
+    # Explicit terminate() bypasses survivor waiting cleanly.
+    release_survivor.clear()
+    child2 = launcher._PaneChild(session_id="99999999-8888-7777-6666-555555555555")
+    child2.launch(["copilot", "--resume", "99999999-8888-7777-6666-555555555555"])
+    await asyncio.wait_for(child2.terminate(), timeout=1.0)
+
+
+def test_session_host_bundle_includes_survivor_wait_module(tmp_path: Path) -> None:
+    archive, _digest = bundle.build_session_host_bundle(tmp_path)
+    with zipfile.ZipFile(archive) as zf:
+        assert "agent_remote_driver/headed/survivor_wait.py" in zf.namelist()

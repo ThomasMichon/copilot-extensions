@@ -223,6 +223,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
 
     reconciler = session_catalog.ResidentSessionReconciler(register_monitor_session=_register_unmanaged_monitor_session)
     pane_reconciler = pane_reaper.ResidentPaneReconciler(activate_project=activate_project_for_path)
+    from . import psmux_hibernate_restore
+    resume_restorer = psmux_hibernate_restore.ResidentPsmuxResumeRestorer(activate_project=activate_project_for_path)
     try:
         cache_ttl = float(os.environ.get("AGENT_WORKTREES_STATUS_CACHE_SECONDS", "60"))
     except ValueError:
@@ -881,7 +883,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         worktrees_runtime.pending_refresh_ids(),
                         interval=interval,
                     ),
-                    catalog_observer=reconciler.observe_mux, pane_observer=pane_reconciler.observe,
+                    catalog_observer=reconciler.observe_mux,
+                    pane_observer=psmux_hibernate_restore.fanout_pane_observer(pane_reconciler.observe, resume_restorer.observe),
                     segment_cache=segment_cache, published=published, incarnations=incarnations,
                     session_projects=session_projects, project_lock=state_lock,
                     lifecycle_priority=lifecycle_priority, governance=governance,
@@ -902,20 +905,12 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 fast_project_resolver.refresh_sessions()
                 wait_for_lifecycle_priority(lifecycle_priority)
                 with state_lock:
-                    try:
-                        loop_governance.recheck_status_monitor(governance, "pre-mutation:reconcile-sessions")
-                        reconciler.step()
-                    except status_monitor_governance_deferred:
-                        raise
-                    except Exception:
-                        pass
-                    try:
-                        loop_governance.recheck_status_monitor(governance, "pre-mutation:reap-panes")
-                        pane_reconciler.step(mux_bin)
-                    except status_monitor_governance_deferred:
-                        raise
-                    except Exception:
-                        pass
+                    psmux_hibernate_restore.run_resident_reconcile_steps(
+                        reconciler=reconciler, pane_reconciler=pane_reconciler,
+                        resume_restorer=resume_restorer, mux_bin=mux_bin,
+                        governance=governance, managed_mux_cache=managed_mux_runtime.cache,
+                        deferred_exc=status_monitor_governance_deferred,
+                    )
                 sweep_active = False
             except status_monitor_governance_deferred as exc:
                 sweep_active = False

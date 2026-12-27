@@ -100,6 +100,8 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--sudo", dest="force_sudo", action=argparse.BooleanOptionalAction, default=None, help="Force (--sudo) or forbid (--no-sudo) running reptyr under sudo -A. Needed when the yama ptrace_scope forbids attaching a non-descendant; auto-detected by default.")
     p.add_argument("--yes", action="store_true", help="Windows only: reclaim the confirmed unreachable owner (without it, report the recovery plan)")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
+    from . import psmux_hibernate_restore
+    psmux_hibernate_restore.add_restore_mux_parser(sub)
 
 def cmd_reclaim(args: argparse.Namespace) -> int:
     """``reclaim`` -- free the exact Copilot process(es) bound to a session.

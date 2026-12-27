@@ -6066,7 +6066,7 @@ def _load_full_command_surface() -> None:
         "reap-sessions": cmd_reap_sessions,
         "reap-shells": cmd_reap_shells, "sweep-finished-sessions": cmd_sweep_finished_sessions, "sweep-managed": cmd_sweep_managed,
         "reclaim": cmd_reclaim,
-        "remux": cmd_remux,
+        "remux": cmd_remux, "restore-mux": lambda a: __import__(f"{__package__}.psmux_hibernate_restore", fromlist=["cmd_restore_mux"]).cmd_restore_mux(a),
         "restart": cmd_restart,
         "sync": cmd_sync,
         "repair": cmd_repair,

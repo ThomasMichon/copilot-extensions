@@ -1,0 +1,242 @@
+"""Stdlib-only Windows wait for verified inner Copilot CLI descendants.
+
+When ``session-host --mode headed`` launches an outer Windows Copilot shim or
+self-updating launcher (for example WinGet Links / WindowsApps alias or a
+``--prefer-version`` re-exec), that outer process can exit while the real inner
+``copilot.exe`` holding the same session's ``inuse.<pid>.lock`` continues
+running. Waiting on verified inner survivors keeps the headed coordinator,
+pane wrapper, and PSMux server alive instead of triggering ``EXIT_EMPTY`` and
+stranding the conversation without a mux host.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+_STILL_ACTIVE = 259
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_BIRTH_TOLERANCE_100NS = 20_000_000  # 2 seconds in 100ns FILETIME ticks
+_MAX_LOCK_ENTRIES = 128
+_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_COPILOT_CLI_IMAGES = frozenset({"copilot.exe", "copilot"})
+
+
+def _is_copilot_cli_image(image_path: str) -> bool:
+    """Confirm a Windows executable path is Copilot CLI, never Copilot Desktop."""
+    normalized = image_path.replace("\\", "/")
+    lower_path = normalized.casefold()
+    exe_name = lower_path.rsplit("/", 1)[-1]
+    if "/microsoft/copilot/" in lower_path or "/windowsapps/microsoft.copilot" in lower_path:
+        return False
+    return (
+        exe_name in _COPILOT_CLI_IMAGES
+        or exe_name == "copilot.exe.old"
+        or exe_name.startswith("copilot.exe.old-")
+    )
+
+
+def _is_reparse_or_link(info: os.stat_result) -> bool:
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or (getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
+def _default_session_state_root() -> Path | None:
+    copilot_home = os.environ.get("COPILOT_HOME", "").strip()
+    if copilot_home:
+        candidate = Path(copilot_home)
+        if candidate.is_absolute():
+            return candidate / "session-state"
+    home = os.environ.get("USERPROFILE", "").strip() or os.environ.get("HOME", "").strip()
+    if not home:
+        return None
+    candidate = Path(home)
+    return candidate / ".copilot" / "session-state" if candidate.is_absolute() else None
+
+
+def _session_dir(session_id: str, session_state_root: Path | None = None) -> Path | None:
+    if not isinstance(session_id, str) or not _SAFE_SESSION_ID.fullmatch(session_id):
+        return None
+    root = session_state_root if session_state_root is not None else _default_session_state_root()
+    if root is None:
+        return None
+    target = root / session_id
+    try:
+        info = target.lstat()
+    except OSError:
+        return None
+    if _is_reparse_or_link(info) or not stat.S_ISDIR(info.st_mode):
+        return None
+    return target
+
+
+def _lock_pids(session_dir: Path) -> list[int]:
+    pids: list[int] = []
+    try:
+        with os.scandir(session_dir) as entries:
+            for count, entry in enumerate(entries):
+                if count >= _MAX_LOCK_ENTRIES:
+                    break
+                folded = entry.name.casefold()
+                if not (folded.startswith("inuse.") and folded.endswith(".lock")):
+                    continue
+                stem_parts = entry.name[:-5].split(".")
+                if len(stem_parts) == 2 and stem_parts[1].isascii() and stem_parts[1].isdigit():
+                    pid = int(stem_parts[1])
+                    if pid > 0:
+                        pids.append(pid)
+    except OSError:
+        return []
+    return pids
+
+
+def _inspect_windows_process(pid: int) -> tuple[bool, int | None, str | None]:
+    """Return ``(alive, creation_filetime, image_path)`` for one Windows PID."""
+    if sys.platform != "win32" or pid <= 0:
+        return False, None, None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False, None, None
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != _STILL_ACTIVE:
+            return False, None, None
+        created = wintypes.FILETIME()
+        exited = wintypes.FILETIME()
+        kernel = wintypes.FILETIME()
+        user = wintypes.FILETIME()
+        creation_ft: int | None = None
+        if kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited),
+            ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            value = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+            if value > 0:
+                creation_ft = value
+        buf_len = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        image_path: str | None = None
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            image_path = buf.value
+        return True, creation_ft, image_path
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _parse_birth_ticks(value: str | None) -> int | None:
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def find_live_session_copilot(
+    session_id: str,
+    *,
+    exclude_pid: int | None = None,
+    min_birth_filetime: int | None = None,
+    session_state_root: Path | None = None,
+    inspect_process: Callable[[int], tuple[bool, int | None, str | None]] = _inspect_windows_process,
+) -> tuple[int, int] | None:
+    """Find a verified live inner Copilot CLI process holding ``session_id``'s lock."""
+    target_dir = _session_dir(session_id, session_state_root=session_state_root)
+    if target_dir is None:
+        return None
+    floor = (
+        max(0, min_birth_filetime - _BIRTH_TOLERANCE_100NS)
+        if min_birth_filetime is not None
+        else None
+    )
+    for pid in _lock_pids(target_dir):
+        if exclude_pid is not None and pid == exclude_pid:
+            continue
+        alive, creation_ft, image_path = inspect_process(pid)
+        if not alive or creation_ft is None or not image_path:
+            continue
+        if not _is_copilot_cli_image(image_path):
+            continue
+        if floor is not None and creation_ft < floor:
+            continue
+        return pid, creation_ft
+    return None
+
+
+async def wait_for_session_survivors(
+    session_id: str,
+    *,
+    exited_pid: int | None,
+    launched_birth: str | None,
+    stop_requested: Callable[[], bool],
+    poll_interval: float = 0.25,
+    session_state_root: Path | None = None,
+    inspect_process: Callable[[int], tuple[bool, int | None, str | None]] = _inspect_windows_process,
+) -> bool:
+    """Keep the headed coordinator alive while a verified inner Copilot CLI runs.
+
+    Returns True if at least one verified inner Copilot CLI survivor was
+    observed and awaited; returns False immediately if none exists or on
+    non-Windows platforms.
+    """
+    if sys.platform != "win32" or not session_id or stop_requested():
+        return False
+    min_birth = _parse_birth_ticks(launched_birth)
+    if min_birth is None:
+        # Without the outer launch birth token we cannot prove a lock holder
+        # was spawned by/after this launch; fail closed rather than attaching
+        # to an unrelated pre-existing process.
+        return False
+    waited = False
+    while not stop_requested():
+        survivor = find_live_session_copilot(
+            session_id,
+            exclude_pid=exited_pid,
+            min_birth_filetime=min_birth,
+            session_state_root=session_state_root,
+            inspect_process=inspect_process,
+        )
+        if survivor is None:
+            return waited
+        waited = True
+        pid, expected_birth = survivor
+        while not stop_requested():
+            alive, current_birth, image_path = inspect_process(pid)
+            if (
+                not alive
+                or current_birth != expected_birth
+                or not image_path
+                or not _is_copilot_cli_image(image_path)
+            ):
+                break
+            await asyncio.sleep(poll_interval)
+    return waited

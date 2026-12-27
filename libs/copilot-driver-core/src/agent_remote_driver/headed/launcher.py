@@ -135,11 +135,14 @@ def _extension_command(argv: list[str], plugin: Path | None) -> list[str]:
 
 
 class _PaneChild:
-    def __init__(self) -> None:
+    def __init__(self, *, session_id: str = "") -> None:
         self.proc: subprocess.Popen[Any] | None = None
         self.started = asyncio.Event()
         self.job: JobHandle | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._session_id = session_id
+        self._launched_birth: str | None = None
+        self._terminating = False
 
     def launch(
         self, argv: list[str], *, native_handoff: WindowsNativeHandoff | None = None,
@@ -152,6 +155,7 @@ class _PaneChild:
             self.proc = subprocess.Popen(argv, **kwargs)
         else:
             self.proc, self.job = native_handoff.launch(argv, **kwargs)
+        self._launched_birth = process_start_time(self.proc.pid)
         self.started.set()
 
     def _settle_handoff(self) -> None:
@@ -177,6 +181,15 @@ class _PaneChild:
         await self.started.wait()
         while (result := self.returncode) is None:
             await asyncio.sleep(0.05)
+        if not self._terminating and self._session_id and sys.platform == "win32":
+            from . import survivor_wait
+
+            await survivor_wait.wait_for_session_survivors(
+                self._session_id,
+                exited_pid=self.pid,
+                launched_birth=self._launched_birth,
+                stop_requested=lambda: self._terminating,
+            )
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
         return result
@@ -214,6 +227,7 @@ class _PaneChild:
             raise failure from error
 
     async def terminate(self) -> None:
+        self._terminating = True
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
         elif self.proc is not None and self.returncode is None:
@@ -330,7 +344,7 @@ async def _run_headed_once(
         from ..session_host.ws_transport import WebSocketTransport
     owner: _PaneChild | AuthPaneChild
     if auth_receiver is None:
-        owner = _PaneChild()
+        owner = _PaneChild(session_id=session_id)
     else:
         from .auth_child import AuthPaneChild
 
