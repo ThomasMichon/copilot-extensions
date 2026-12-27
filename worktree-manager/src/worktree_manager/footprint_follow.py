@@ -454,12 +454,14 @@ def read_fence(home: Path) -> dict[str, Any] | None:
 
 def describe_fence(home: Path) -> dict[str, Any]:
     """Report fence evidence without releasing, replacing, or raising a fence."""
+    path = folder(home) / "fence"
     try:
         fence = read_fence(home)
-    except OSError:
-        return {"state": "unreadable"}
+    except OSError as error:
+        return {"state": "unreadable", "path": str(path),
+                "error": f"{type(error).__name__}: {error.strerror or error}"}
     if fence is None:
-        return {"state": "unreadable" if os.path.lexists(folder(home) / "fence") else "absent"}
+        return {"state": "invalid", "path": str(path)} if os.path.lexists(path) else {"state": "absent"}
     active = now() < fence["expiresAt"] and _alive(fence["pid"])
     return {"state": "active" if active else "inactive", **fence}
 

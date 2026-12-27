@@ -125,7 +125,7 @@ Common refusals and how to resolve them before proceeding:
 | `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
-| `fence-unreadable` | Inspect the `writeFence` state in `--plan` or `--status`. Have the migration owner verify the writer and journal and resolve the read I/O problem before re-planning. Do not remove or replace the fence to force progress. |
+| `fence-unreadable`, `fence-invalid` | Inspect the `writeFence` path and any read error in `--plan` or `--status`. Have the migration owner verify the writer and journal and resolve the I/O or invalid-record problem before re-planning. Do not remove or replace the fence to force progress. |
 | `stage-chat-host-unqualified` | Have the Chat deployment owner qualify a separate migration of the existing installation, including its hosting profile and data. A core-only Chat artifact is not a substitute for an existing host. |
 
 Forward plans list `requiredApplicationExtras` for detected legacy application
