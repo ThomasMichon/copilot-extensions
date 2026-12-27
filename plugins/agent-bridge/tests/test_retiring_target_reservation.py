@@ -103,7 +103,7 @@ async def test_a_restart_reserves_the_retiring_venue_until_its_stop_is_confirmed
     restarted._host_index.register(make())
     far_side["state"] = "pending"
 
-    assert restarted._finish_interrupted_retirements() == 0
+    assert await restarted._finish_interrupted_retirements() == 0
 
     with pytest.raises(RuntimeError, match="already owned by bridge session s1"):
         _competing_session(restarted, kind)
@@ -222,7 +222,7 @@ async def test_recovery_finding_no_authority_keeps_another_writers_retirement(
         _competing_session(restarted, kind)
 
     # The retirement's verified stop retires the record and frees the venue.
-    restarted._finish_interrupted_retirements()
+    await restarted._finish_interrupted_retirements()
     assert await restarted.retry_remote_retirements() == 1
     await _settle(restarted)
     assert HostIndex(path).get("s1") is None
@@ -265,7 +265,7 @@ async def test_live_recovery_keeps_a_reclaimed_venue_only_for_a_retirement(
     with pytest.raises(RuntimeError, match="already owned by bridge session s1"):
         _competing_session(restarted, kind)
 
-    restarted._finish_interrupted_retirements()
+    await restarted._finish_interrupted_retirements()
     assert await restarted.retry_remote_retirements() == 1
     await _settle(restarted)
     assert HostIndex(path).get("s1") is None
@@ -366,7 +366,7 @@ async def test_no_reservation_for_mesh_ssh_or_a_retained_launch(
     monkeypatch.setattr(restarted._db, "retained_recovery_held", lambda sid: sid == "s1")
 
     assert restarted._reserve_retiring_targets() == 0
-    restarted._finish_interrupted_retirements()
+    await restarted._finish_interrupted_retirements()
 
     assert restarted._codespace_lock_sessions == {}
     assert restarted._container_lock_sessions == {}
@@ -389,7 +389,7 @@ async def test_a_live_competitor_keeps_its_lock_and_the_stop_still_runs(
 
         with caplog.at_level(logging.WARNING):
             assert restarted._reserve_retiring_targets() == 0
-            assert restarted._finish_interrupted_retirements() == 0
+            assert await restarted._finish_interrupted_retirements() == 0
         refusals = [r for r in caplog.records if "cannot reserve codespace" in r.getMessage()]
         assert len(refusals) == 1
         assert restarted._codespace_lock_sessions == {}
@@ -424,7 +424,7 @@ async def test_daemon_startup_reserves_before_a_stalled_reattach(
     monkeypatch.setattr(app_module, "stop_worktree_cache", AsyncMock())
     monkeypatch.setattr(app_module, "_start_credential_relay", AsyncMock(return_value=None))
     monkeypatch.setattr(app_module, "shutdown_ssh", AsyncMock())
-    monkeypatch.setattr(SessionManager, "sweep_stranded_hosts", lambda _self: 0)
+    monkeypatch.setattr(SessionManager, "sweep_stranded_hosts", AsyncMock(return_value=0))
     stalled = asyncio.Event()
 
     async def reattach(_self: SessionManager, **_kwargs: Any) -> int:
