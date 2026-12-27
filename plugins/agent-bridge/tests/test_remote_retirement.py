@@ -223,6 +223,43 @@ async def test_startup_notes_a_retiring_remote_record_for_the_heartbeat(
 
 
 @pytest.mark.asyncio
+async def test_local_reap_does_not_restore_a_remote_retirement_that_finished(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    local = _retiring(_record(session_id="local", boundary="local", endpoint={}))
+    remote = _retiring(_record())
+    manager._host_index.register(local)
+    manager._host_index.register(remote)
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    reserve = MagicMock(return_value=True)
+    monkeypatch.setattr("agent_bridge.session_host_recovery_outcomes.reserve_retiring_target", reserve)
+
+    def wait_for_exit(_pins: Any, _group: Any = None) -> bool:
+        loop.call_soon_threadsafe(entered.set)
+        return release.wait(5)
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", wait_for_exit)
+    finish: asyncio.Task[int] = asyncio.create_task(manager._finish_interrupted_retirements())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        manager._note_remote_retirement(remote)
+        assert await manager._finish_remote_retirement(remote)
+        assert manager._host_index.get(remote.session_id) is None
+        assert len(far_side["commands"]) == 1
+        reserve.reset_mock()
+    finally:
+        release.set()
+        assert await finish == 1
+    reserve.assert_not_called()
+    assert remote.session_id not in manager._retirement_book()._entries
+    assert manager._host_index.all() == []
+
+
+@pytest.mark.asyncio
 async def test_a_replaced_launch_is_still_stopped_and_its_replacement_kept(
     manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

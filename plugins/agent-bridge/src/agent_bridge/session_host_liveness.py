@@ -252,7 +252,7 @@ class _HostLivenessMixin:
             if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
                 continue
             if is_hosted_transport(r):
-                if self._background_reap_matches(r):
+                if self._current_background_reap(r) is not None:
                     self._schedule_hosted_reap(r, "Session Host exited")
                 continue
             with contextlib.suppress(Exception):
@@ -300,24 +300,27 @@ class _HostLivenessMixin:
             if not is_retiring(r):
                 continue
             if getattr(r, "boundary", "local") != "local":
-                if not self._db.retained_recovery_held(r.session_id):
-                    reserve_retiring_target(self, r)  # idempotent
-                    self._note_remote_retirement(r)
+                current = self._current_background_reap(r)
+                if current is not None and is_retiring(current):
+                    reserve_retiring_target(self, current)  # idempotent
+                    self._note_remote_retirement(current)
                 continue
             if await self._reap_unless_busy(r, "finishing an interrupted retirement"):
                 finished += 1
         return finished
 
-    def _background_reap_matches(self, rec: Any) -> bool:
+    def _current_background_reap(self, rec: Any) -> Any:
         self = cast("SessionManager", self)
         from .session_host.host_index import launch_identity
 
         sid = rec.session_id
-        return (
-            self._host_index is not None
-            and launch_identity(self._host_index.get(sid)) == launch_identity(rec)
-            and not self._db.retained_recovery_held(sid)
-        )
+        current = self._host_index.get(sid) if self._host_index is not None else None
+        if (
+            current is None or launch_identity(current) != launch_identity(rec)
+            or self._db.retained_recovery_held(sid)
+        ):
+            return None
+        return current
 
     async def _reap_unless_busy(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
         """Reap ``rec`` from a background pass unless its session is busy.
@@ -339,7 +342,7 @@ class _HostLivenessMixin:
         local = getattr(rec, "boundary", "local") == "local"
         if local and not is_hosted_transport(rec):
             return await self._reap_legacy_local(rec, reason)
-        if not self._background_reap_matches(rec):
+        if self._current_background_reap(rec) is None:
             return False
         if local:
             return self._schedule_hosted_reap(rec, reason, require_exit=require_exit)
@@ -355,10 +358,10 @@ class _HostLivenessMixin:
         if not await lock.acquire_if_idle():
             return False
         try:
-            if not self._background_reap_matches(rec):
+            if self._current_background_reap(rec) is None:
                 return False
             # A session rehydrated during an orphan reap starts with a
-            # different lock and joins this reservation before relaunch.
+            # different lock and joins this reservation before launch admission.
             finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             task = asyncio.current_task()
             assert task is not None

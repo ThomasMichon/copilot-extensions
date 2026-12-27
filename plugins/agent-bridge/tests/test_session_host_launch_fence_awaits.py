@@ -666,9 +666,11 @@ async def test_slow_background_reaps_yield_between_each_legacy_local_exit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("orphan", [False, True], ids=["loaded", "orphan"])
-async def test_cancelled_sweep_holds_relaunch_until_legacy_worker_finishes(
-    session_manager: Any, monkeypatch: pytest.MonkeyPatch, orphan: bool,
+@pytest.mark.parametrize(("orphan", "operation"), [
+    (False, "resume"), (True, "resume"), (True, "stop"), (True, "end"),
+])
+async def test_cancelled_sweep_holds_lifecycle_until_legacy_worker_finishes(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, orphan: bool, operation: str,
 ) -> None:
     from agent_bridge.session_manager import Session
 
@@ -693,6 +695,10 @@ async def test_cancelled_sweep_holds_relaunch_until_legacy_worker_finishes(
     relaunch: asyncio.Task[Any] | None = None
 
     async def admit() -> Any:
+        if operation == "stop":
+            return await manager.stop_session(rec.session_id, reap_host=True)
+        if operation == "end":
+            return await manager.end_session(rec.session_id)
         async with launch_lock_scope(session):
             return await manager._admit_relaunch(session)
 
@@ -701,6 +707,10 @@ async def test_cancelled_sweep_holds_relaunch_until_legacy_worker_finishes(
         for task in asyncio.all_tasks() - extant:
             task.cancel()
         if orphan:
+            session.status = SessionStatus.STOPPED
+            manager._db.create_session(
+                rec.session_id, session.name, None, "/w", "local", "stopped", time.time(),
+            )
             manager._sessions[rec.session_id] = session
         relaunch = asyncio.create_task(admit())
         done, _ = await asyncio.wait({sweep, relaunch}, timeout=0.05)
