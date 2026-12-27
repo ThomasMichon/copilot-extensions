@@ -1,0 +1,9 @@
+{
+  "comment": "Make project-wide claim sweeps manual previews in single-worktree closeout plans.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
