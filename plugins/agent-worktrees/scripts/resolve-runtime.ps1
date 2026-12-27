@@ -120,12 +120,15 @@ function _Aw-FenceActive([string]$path) {
       Start-Sleep -Milliseconds 10
     }
   }
-  if ($null -eq $parts) { return '?' }
-  if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\d+$' -or $parts[1] -cnotmatch '^\d+$') { return '' }
-  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$parts[1]) { return '' }
+  $fencePid = 0
+  $fenceExpiry = 0L
+  if ($null -eq $parts -or $parts.Count -ne 3 -or
+      $parts[0] -cnotmatch '^[0-9]+$' -or -not [int]::TryParse($parts[0], [ref]$fencePid) -or $fencePid -le 0 -or
+      $parts[1] -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($parts[1], [ref]$fenceExpiry)) { return '?' }
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $fenceExpiry) { return '' }
   # The migration's own children (its lifecycle verbs) are never fenced.
   if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ceq $parts[2]) { return '' }
-  if (-not (Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue)) { return '' }
+  if (-not (Get-Process -Id $fencePid -ErrorAction SilentlyContinue)) { return '' }
   return $parts[2]
 }
 
@@ -163,7 +166,11 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $_awHome) {
         try { [IO.File]::Delete($_awWaiter) } catch {}
       }
       if ($_awFenceId) {
-        [Console]::Error.WriteLine("footprint migration $_awFenceId is copying state; retry shortly")
+        if ($_awFenceId -ceq '?') {
+          [Console]::Error.WriteLine("footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'")
+        } else {
+          [Console]::Error.WriteLine("footprint migration $_awFenceId is copying state; retry shortly")
+        }
         $_awFollowBlocked = $true
         $AwFenced = $_awFenceId
       }

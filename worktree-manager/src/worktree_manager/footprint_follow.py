@@ -58,8 +58,11 @@ that do carry ``MARKER``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -119,7 +122,8 @@ def _selector(home: Path) -> str | None:
     return None
 
 
-def _write(path: Path, data: bytes) -> None:
+def _write(path: Path, data: bytes, *,
+           before_replace: Callable[[Path], None] | None = None, attempts: int = 40) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -127,7 +131,9 @@ def _write(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        _replace(temporary, path)
+        if before_replace is not None:
+            before_replace(Path(temporary))
+        _replace(temporary, path, attempts)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
@@ -314,45 +320,153 @@ def renewal_ticker(renew: Callable[[], None], interval: float) -> Callable[[], N
     return tick
 
 
-def raise_fence(home: Path, migration_id: str, seconds: float) -> None:
+def raise_fence(home: Path, migration_id: str, seconds: float) -> int:
     _clear_waiters(home)
     expires = int(now() + max(1.0, seconds))
-    _write(folder(home) / "fence", f"{os.getpid()} {expires} {migration_id}\n".encode("ascii"))
+    _publish_fence(home, migration_id, expires)
+    return expires
+
+
+def fence_process_scope() -> str | None:
+    identity: tuple[str, ...]
+    try:
+        if sys.platform.startswith("linux"):
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return None  # The mounted procfs would resolve PIDs in another namespace.
+            identity = (
+                Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+                os.readlink("/proc/self/ns/pid"),
+            )
+        elif sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                identity = (winreg.QueryValueEx(key, "MachineGuid")[0],)
+        else:
+            return None
+    except (OSError, UnicodeError):
+        return None
+    if not all(isinstance(part, str) and part for part in identity):
+        return None
+    return hashlib.sha256("\0".join((sys.platform, socket.gethostname(), *identity)).encode()).hexdigest()
+
+
+def fence_file_id(path: Path) -> tuple[int, int] | None:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & 0x400):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def same_fence_object(left: Path, right: Path) -> bool:
+    try:
+        identity = fence_file_id(left)
+        return identity is not None and identity == fence_file_id(right)
+    except FileNotFoundError:
+        return False
+
+
+def fence_witness_slots(path: Path) -> tuple[Path, Path]:
+    return path.with_name(".fence-owner-0"), path.with_name(".fence-owner-1")
+
+
+def _publish_fence(home: Path, migration_id: str, expires: int, *,
+                   before_replace: Callable[[], None] | None = None) -> None:
+    fence = folder(home) / "fence"
+    pid = os.getpid()
+    scope, start = fence_process_scope(), started_token(pid)
+
+    def prepare(staged: Path) -> None:
+        if scope is not None and start != "-":
+            try:
+                file_id = fence_file_id(staged)
+                if file_id is not None:
+                    first, second = fence_witness_slots(fence)
+                    link = second if same_fence_object(first, fence) else first
+                    # A hard link pins the identity; retain the current slot until replacement.
+                    link.unlink(missing_ok=True)
+                    os.link(staged, link)
+                    _write(link.with_suffix(".json"), json.dumps({
+                        "version": 1, "fileId": list(file_id), "migrationId": migration_id,
+                        "pid": pid, "start": start, "scope": scope,
+                    }).encode("utf-8"), attempts=1)
+            except OSError:
+                pass  # The fence still works; unsupported witnesses cannot prove an orphan.
+        if before_replace is not None:
+            before_replace()
+
+    _write(fence, f"{pid} {expires} {migration_id}\n".encode("ascii"),
+           before_replace=prepare, attempts=1 if before_replace else 40)
 
 
 def extend_fence(home: Path, migration_id: str, seconds: float) -> bool:
     """Keep this migration's fence up for ``seconds`` more; registered waiters stay."""
     fence = read_fence(home)
-    if fence is None or fence["migrationId"] != migration_id:
+    if fence is None or fence["migrationId"] != migration_id or fence["pid"] != os.getpid():
         return False
     expires = max(fence["expiresAt"], int(now() + max(1.0, seconds)))
-    _write(folder(home) / "fence", f"{fence['pid']} {expires} {migration_id}\n".encode("ascii"))
+    _publish_fence(home, migration_id, expires)
     return True
 
 
-def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5.0) -> bool:
+def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5.0, *,
+                known_expiry: int | None = None,
+                report_retry: Callable[[OSError], None] | None = None) -> int | None:
     """Extend this migration's fence only while it still holds with ``margin`` to spare.
 
-    ``False`` once the fence lapsed or is about to: fenced writers may already
+    The confirmed expiry, or ``None`` if the fence is lost/about to lapse: writers may
     have resumed, so the caller must stop rather than raise it again.
     """
-    delays = (0.05, 0.1)
-    for attempt in range(len(delays) + 1):
+    wall_limit = known_expiry - margin if known_expiry is not None else None
+    deadline = None if wall_limit is None else time.monotonic() + (wall_limit - now())
+    delay = 0.05
+    first_error: OSError | None = None
+
+    def remaining() -> float:
+        if deadline is None or wall_limit is None:
+            return 0
+        return min(deadline - time.monotonic(), wall_limit - now())
+
+    def check_deadline() -> None:
+        if remaining() <= 0:
+            raise TimeoutError("write fence reached its renewal safety margin") from first_error
+
+    if deadline is not None and remaining() <= 0:
+        return None
+
+    while True:
         try:
+            if deadline is not None:
+                check_deadline()
             fence = read_fence(home)
             if fence is None or fence["migrationId"] != migration_id or fence["pid"] != os.getpid():
-                return False
+                return None
             observed = now()
-            if observed + margin >= fence["expiresAt"]:
-                return False
+            observed_limit = fence["expiresAt"] - margin
+            wall_limit = observed_limit if wall_limit is None else min(wall_limit, observed_limit)
+            bound = time.monotonic() + (wall_limit - observed)
+            deadline = bound if deadline is None else min(deadline, bound)
+            if remaining() <= 0:
+                return None
             expires = max(fence["expiresAt"], int(observed + max(1.0, seconds)))
-            _write(folder(home) / "fence", f"{fence['pid']} {expires} {migration_id}\n".encode("ascii"))
-            return True
-        except OSError:
-            if attempt == len(delays):
+            _publish_fence(home, migration_id, expires, before_replace=check_deadline)
+            return expires
+        except InvalidFenceRecord:
+            return None
+        except OSError as error:
+            budget = remaining()
+            if budget <= 0:
                 raise
-            time.sleep(delays[attempt])
-    raise AssertionError("unreachable fence retry")
+            if first_error is None:
+                first_error = error
+                if report_retry is not None:
+                    report_retry(error)
+            time.sleep(min(delay, budget))
+            delay = min(delay * 2, 1.0)
 
 
 class FenceHeartbeat:
@@ -409,7 +523,14 @@ def lower_fence(home: Path, migration_id: str) -> bool:
     fence = read_fence(home)
     if fence is None or fence["migrationId"] != migration_id:
         return False
-    (folder(home) / "fence").unlink(missing_ok=True)
+    path = folder(home) / "fence"
+    path.unlink(missing_ok=True)
+    for link in fence_witness_slots(path):
+        for sidecar in (link, link.with_suffix(".json")):
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
     _clear_waiters(home)
     # A migration that stopped before copying leaves no trace of its fence.
     for empty in (folder(home) / "fence-waiters", folder(home)):
@@ -448,8 +569,12 @@ class InvalidFenceRecord(OSError):
     """A numeric fence field that cannot be used for a safe owner probe."""
 
 
+def _max_fence_pid() -> int:
+    return (1 << (32 if sys.platform == "win32" else 31)) - 1
+
+
 def read_fence(home: Path) -> dict[str, Any] | None:
-    """The fence, or ``None`` when there is none (or it is malformed).
+    """The fence, or ``None`` when there is none.
 
     Raises :class:`OSError` when the fence exists but stays unreadable: callers
     must not take a fence they could not read for no fence.
@@ -457,22 +582,31 @@ def read_fence(home: Path) -> dict[str, Any] | None:
     path = folder(home) / "fence"
     for attempt in range(_FENCE_READ_ATTEMPTS):
         try:
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                raise IsADirectoryError("fence path is a directory")
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise InvalidFenceRecord("fence is not a small ordinary file")
             parts = path.read_text("ascii").split()
             break
-        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+        except FileNotFoundError:
             return None
+        except UnicodeError as error:
+            raise InvalidFenceRecord("fence is not ASCII") from error
+        except (InvalidFenceRecord, IsADirectoryError):
+            raise
         except OSError:  # being replaced (a sharing violation on Windows)
             if attempt + 1 >= _FENCE_READ_ATTEMPTS:
                 raise
             time.sleep(_FENCE_READ_PAUSE)
     if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
-        return None
-    max_pid = (1 << (32 if sys.platform == "win32" else 31)) - 1
-    if len(parts[0]) > 10 or not 0 < (pid := int(parts[0])) <= max_pid:
+        raise InvalidFenceRecord("invalid fence fields")
+    if len(parts[0]) > 10 or not 0 < (pid := int(parts[0])) <= _max_fence_pid():
         raise InvalidFenceRecord("unsupported fence owner PID")
-    if len(parts[1]) > 19:
+    if len(parts[1]) > 19 or (expires := int(parts[1])) > (1 << 63) - 1:
         raise InvalidFenceRecord("unsupported fence expiry")
-    return {"pid": pid, "expiresAt": int(parts[1]), "migrationId": parts[2]}
+    return {"pid": pid, "expiresAt": expires, "migrationId": parts[2]}
 
 
 def describe_fence(home: Path) -> dict[str, Any]:
@@ -489,7 +623,8 @@ def describe_fence(home: Path) -> dict[str, Any]:
         return {"state": "invalid", "path": str(path)} if os.path.lexists(path) else {"state": "absent"}
     owner_alive = _alive(fence["pid"])
     active = now() < fence["expiresAt"] and owner_alive
-    return {"state": "active" if active else "inactive", "ownerAlive": owner_alive, **fence}
+    return {"state": "active" if active else "inactive", "path": str(path),
+            "ownerAlive": owner_alive, **fence}
 
 
 def _alive(pid: int) -> bool:
@@ -681,9 +816,10 @@ def wait_for_fence(home: Path, timeout: float = FENCE_WAIT_SECONDS,
         fence = {"migrationId": "?"}
     if fence is None:
         return True
-    if os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
+    if fence["migrationId"] != "?" and os.environ.get(FENCE_OWNER_ENV) == fence["migrationId"]:
         return True
-    marker = folder(home) / "fence-waiters" / str(os.getpid()) if register else None
+    marker = (folder(home) / "fence-waiters" / str(os.getpid())
+              if register and fence["migrationId"] != "?" else None)
     if marker is not None:
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -725,8 +861,10 @@ def admit(home: Path | None = None, timeout: float | None = None, *,
                           register=register):
         try:
             fence = read_fence(target) or {"migrationId": "?"}
-        except OSError:
-            fence = {"migrationId": "?"}
+        except OSError as error:
+            raise FenceRefused(
+                "footprint migration write fence is unreadable or invalid; "
+                "inspect with 'worktree-manager footprint migrate --status'") from error
         raise FenceRefused(
             f"footprint migration {fence['migrationId']} is copying state; "
             "retry once it finishes")

@@ -484,12 +484,16 @@ fi
 
 _fallback_fence_active() {
     local fdir="$1" fpid="" fexp="" fid="" fextra=""
-    [[ -f "$fdir/fence" ]] || return 0
+    [[ -e "$fdir/fence" || -L "$fdir/fence" ]] || return 0
+    if [[ ! -f "$fdir/fence" || -L "$fdir/fence" ]]; then printf '?'; return 0; fi
     { read -r fpid fexp fid fextra; } < "$fdir/fence" 2>/dev/null || true
-    case "$fpid" in ''|*[!0-9]*) return 0 ;; esac
-    case "$fexp" in ''|*[!0-9]*) return 0 ;; esac
-    [[ -n "$fid" && -z "$fextra" ]] || return 0
-    (( $(date +%s 2>/dev/null || echo 0) < fexp )) || return 0
+    case "$fpid" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
+    case "$fexp" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
+    if ! { [ "$fpid" -gt 0 ] && [ "$fpid" -le 2147483647 ] &&
+           [ "$fexp" -le 9223372036854775807 ] && [[ -n "$fid" && -z "$fextra" ]]; } 2>/dev/null; then
+        printf '?'; return 0
+    fi
+    [ "$(date +%s 2>/dev/null || echo 0)" -lt "$fexp" ] || return 0
     [[ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$fid" ]] || return 0
     kill -0 "$fpid" 2>/dev/null || [[ -d "/proc/$fpid" ]] || return 0
     printf '%s' "$fid"
@@ -545,7 +549,11 @@ _fallback_resolve_root() {
         rm -f "$fdir/fence-waiters/$$" 2>/dev/null || true
         [[ "$self_pid" == "$$" ]] || rm -f "$fdir/fence-waiters/$self_pid" 2>/dev/null || true
         if [[ -n "$fence_id" ]]; then
-            printf '%s\n' "footprint migration $fence_id is copying state; retry shortly" >&2
+            if [[ "$fence_id" == '?' ]]; then
+                printf '%s\n' "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'" >&2
+            else
+                printf '%s\n' "footprint migration $fence_id is copying state; retry shortly" >&2
+            fi
             return 1
         fi
     fi

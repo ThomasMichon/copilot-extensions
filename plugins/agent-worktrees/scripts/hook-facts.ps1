@@ -366,17 +366,24 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
         try {
             $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-            $fence = @()
+            break
         } catch {
             Start-Sleep -Milliseconds 10
         }
     }
-    if ($null -eq $fence) { throw "footprint migration ? is copying state" }
-    if ($fence.Count -eq 3 -and $fence[0] -cmatch '^\d+$' -and $fence[1] -cmatch '^\d+$' -and
-        [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$fence[1] -and
-        $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
-        (Get-Process -Id ([int]$fence[0]) -ErrorAction SilentlyContinue)) {
-        throw "footprint migration $($fence[2]) is copying state"
+    if ($attempt -ge 50 -or $null -ne $fence) {
+        $fencePid = 0
+        $fenceExpiry = 0L
+        if ($null -eq $fence -or $fence.Count -ne 3 -or
+            $fence[0] -cnotmatch '^[0-9]+$' -or -not [int]::TryParse($fence[0], [ref]$fencePid) -or $fencePid -le 0 -or
+            $fence[1] -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($fence[1], [ref]$fenceExpiry)) {
+            throw "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'"
+        }
+        if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $fenceExpiry -and
+            $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
+            (Get-Process -Id $fencePid -ErrorAction SilentlyContinue)) {
+            throw "footprint migration $($fence[2]) is copying state"
+        }
     }
     $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
     $selected = 'legacy'

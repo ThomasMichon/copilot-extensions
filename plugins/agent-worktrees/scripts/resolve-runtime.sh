@@ -94,12 +94,16 @@ fi
 # (callers no-op) rather than write a side the copy already read.
 # AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
 _aw_fence_active() {
-  [ -f "$_aw_fdir/fence" ] || return 0
+  [ -e "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ] || return 0
+  if [ ! -f "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ]; then printf '?'; return 0; fi
   _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
   { read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra; } < "$_aw_fdir/fence" 2>/dev/null || true
-  case "$_aw_fpid" in ''|*[!0-9]*) return 0 ;; esac
-  case "$_aw_fexp" in ''|*[!0-9]*) return 0 ;; esac
-  [ -n "$_aw_fid" ] && [ -z "$_aw_fextra" ] || return 0
+  case "$_aw_fpid" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
+  case "$_aw_fexp" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
+  if ! { [ "$_aw_fpid" -gt 0 ] && [ "$_aw_fpid" -le 2147483647 ] &&
+         [ "$_aw_fexp" -le 9223372036854775807 ] && [ -n "$_aw_fid" ] && [ -z "$_aw_fextra" ]; } 2>/dev/null; then
+    printf '?'; return 0
+  fi
   [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fexp" ] || return 0
   # The migration's own children (its lifecycle verbs) are never fenced.
   [ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$_aw_fid" ] || return 0
@@ -180,7 +184,11 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${_aw_home:-}" ]; then
       rm -f "$_aw_fdir/fence-waiters/$$" 2>/dev/null || true
       [ -z "$_aw_sub_pid" ] || [ "$_aw_sub_pid" = "$$" ] || rm -f "$_aw_fdir/fence-waiters/$_aw_sub_pid" 2>/dev/null || true
       if [ -n "$_aw_fence_id" ]; then
-        printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
+        if [ "$_aw_fence_id" = '?' ]; then
+          printf '%s\n' "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'" >&2
+        else
+          printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
+        fi
         _aw_follow_blocked=1
         AW_FENCED="$_aw_fence_id"
       fi
