@@ -412,6 +412,9 @@ agent-vault show "API/OpenAI" -s
 agent-vault lock
 ```
 
+Passwords supplied to `add` or `set-password` must be single-line. For a
+multi-line value, use a single-line encoding or store it as an attachment.
+
 For API requests, let a supported authenticated CLI/MCP tool hold the credential.
 For generic gaps, use [URL-bound authenticated curl](docs/authenticated-http.md)
 with an owner-approved opt-in binding, never a manual token/header construction:

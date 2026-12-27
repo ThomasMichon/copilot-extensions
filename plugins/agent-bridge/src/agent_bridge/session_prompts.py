@@ -922,6 +922,8 @@ class _SessionPromptMixin:
         sid, client, epoch = session.session_id, session.client, admission_epoch(session)
         if session._lifecycle_lock.locked() or teardown_active(session):
             return
+        if queued_recovery.waiting_for_startup_owner(self, session):
+            return
         owed = queued_recovery.owed(session)
         if owed and self._client_running(session):
             queued_recovery.settle(session)  # recovered by another route

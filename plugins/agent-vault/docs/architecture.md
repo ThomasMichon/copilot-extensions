@@ -333,7 +333,8 @@ The POSIX installer writes a systemd user unit (`agent-vault.service`) when syst
 The installed helper selects the completed slot's shared OS-cache policy or
 disables bytecode writes for an unsealed or older provider before invoking
 `agent_vault.service`. The unit's selected runtime and captured configuration
-remain explicit; no resident cache collector is added.
+remain explicit; no resident cache collector is added. The POSIX unit carries
+the Unix socket path. It does not emit the Windows named-pipe directive.
 
 The Windows installer can register an `AgentVault` scheduled task, triggered at
 logon with a 15-second delay. Its stable `service.ps1` launcher resolves the
