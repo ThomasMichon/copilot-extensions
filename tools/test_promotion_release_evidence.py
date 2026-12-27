@@ -57,8 +57,8 @@ def test_existing_release_owner_retains_exact_evidence_and_reuses_only_code(
     assert result["filename"] in server.assets
     assert result["qualification_digest"] == digest and result["packet_digest"] == receipt["packet_digest"]
     assert server.writes[:-1] == before
-    assert server.writes[-1][:2] == ["release", "upload"]
-    assert "--clobber" not in server.writes[-1]
+    assert server.writes[-1][0] == "api" and "POST" in server.writes[-1]
+    assert server.writes[-1][-1].endswith(f"/releases/1/assets?name={result['filename']}")
     writes = list(server.writes)
     assert evidence.publish_evidence(directory, **arguments) == result
     assert server.writes == writes
