@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
 import re
 import shutil
@@ -12,12 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from . import test_legacy_runtime_uninstall as native
+
 PLUGIN = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location(
-    "legacy_publisher_native_fixture", PLUGIN / "tests/test_legacy_runtime_uninstall.py",
-)
-native = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(native)
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Real Windows native publisher proof")
 
 
@@ -60,19 +56,24 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
     root.mkdir()
     digest = hashlib.sha256(str(root).lower().encode("utf-8")).hexdigest().upper()[:24]
     mutex = "Local\\CopilotExtensions.AgentMachines.Stamp." + digest
+    ready = tmp_path / "holder-ready"
     script = (
         f"$m=[Threading.Mutex]::new($false,'{mutex}'); [void]$m.WaitOne();"
-        "[Console]::Out.WriteLine('held'); [Console]::Out.Flush();"
+        "[IO.File]::WriteAllText($env:MACHINES_TEST_HOLDER_READY,'held');"
         "[Console]::In.ReadLine() | Out-Null; $m.ReleaseMutex(); $m.Dispose()"
     )
     holder = subprocess.Popen(  # noqa: S603 -- exact owned per-stamp helper barrier
-        [host, "-NoProfile", "-NonInteractive", "-Command", script], env=env,
+        [host, "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**env, "MACHINES_TEST_HOLDER_READY": str(ready)},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     publisher = None
     try:
-        assert holder.stdout.readline().strip() == "held"
+        deadline = time.monotonic() + 10
+        while not ready.is_file() and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.is_file() and holder.poll() is None, "fixture mutex holder never reported ready"
         publisher = _start(host, root, env, "stamp")
         _observe_owned_transaction(root, publisher)
         contender = native._run(host, None, env, action="stamp-binstub")
@@ -81,16 +82,24 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
         assert publisher.poll() is None
         assert not (root / "payload-dir").exists()
     finally:
-        holder.communicate("\n", timeout=10)
-        if publisher is not None:
-            stdout, stderr = publisher.communicate(timeout=35)
-            assert publisher.returncode == 0, stdout + stderr
+        try:
+            try:
+                holder.communicate("\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.communicate(timeout=10)
+                raise
+        finally:
+            if publisher is not None:
+                stdout, stderr = publisher.communicate(timeout=35)
+                assert publisher.returncode == 0, stdout + stderr
     assert (root / "payload-dir").is_file()
     assert (Path(env["HOME"]) / ".local/bin/agent-machines.cmd").is_file()
     with (root / ".install.lock").open("r+b"):
         pass
 
 
+@pytest.mark.timeout(150)
 def test_actual_constructor_retains_transaction_until_failed_admission(tmp_path: Path) -> None:
     host = _host()
     env = native._environment(tmp_path / "home")

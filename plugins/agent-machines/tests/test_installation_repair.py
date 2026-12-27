@@ -151,7 +151,10 @@ def write_json(path: Path, value: object) -> None:
 
 
 @pytest.fixture
-def repair_fixture(tmp_path: Path) -> RepairFixture:
+def repair_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RepairFixture:
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    if getattr(installation_context, "_is_wsl_guest")():
+        monkeypatch.setenv("WSL_DISTRO_NAME", "fixture-wsl")
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     project.mkdir()
@@ -2607,6 +2610,7 @@ def test_outer_apply_timeout_reaps_installers_and_preserves_fence(
         pytest.skip("Linux caller-loss and PID-handle control")
     import shlex
     import signal
+    from agent_procutil._linux_pidfd import open_pidfd, send_pidfd_signal
     from agent_procutil.owned_process import run_caller_owned
 
     home, project, payload, _, identity = repair_fixture
@@ -2654,10 +2658,10 @@ def test_outer_apply_timeout_reaps_installers_and_preserves_fence(
             for item in json.loads(marker.read_text()):
                 descriptor = None
                 try:
-                    descriptor = os.pidfd_open(item["pid"])
+                    descriptor = open_pidfd(item["pid"])
                     current = Path(f"/proc/{item['pid']}/stat").read_text().split(") ", 1)[1]
                     if current.split()[19] == item["start"]:
-                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        send_pidfd_signal(descriptor, signal.SIGKILL)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
                 finally:
