@@ -13,13 +13,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -277,6 +277,7 @@ class _GuardedIndex(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
     allow_reuse_address = False
+    seeds: Mapping[str, _Record] = MappingProxyType({})
 
     def __init__(
         self, feed: acquisition.WheelFeed, origins: set[str], floor: datetime, cutoffs: dict[str, datetime],
