@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -212,7 +214,7 @@ async def test_gitless_and_opaque_affinity_remain_not_applicable(
 ) -> None:
     target = target_for(tmp_path)
     target.caller_worktree = "driver/acquisition:delivery"
-    target = venue_plugins.with_controller_origin(  # type: ignore[no-untyped-call]
+    target = venue_plugins.with_controller_origin(
         target, "affinity",
     )
     args, _, _ = await transport.resolve_local_launch(target)
@@ -268,6 +270,61 @@ async def test_cancel_waits_for_worker_quiescence(
     with pytest.raises(asyncio.CancelledError):
         await pending
     assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isolated", [False, True], ids=["prepare", "prune"])
+async def test_shutdown_waits_for_checkout_worker_quiescence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None, isolated: bool,
+) -> None:
+    root = checkout(tmp_path / "target")
+    target = target_for(root)
+    if isolated:
+        target.plugin_policy = "isolated"
+    loop = asyncio.get_running_loop()
+    entered, stopped = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    saw_cancellation = threading.Event()
+    context: ContextVar[bool] = ContextVar("checkout_context", default=False)
+
+    def mutate(*_args: Any, check_cancelled: Callable[[], None], **_kwargs: Any) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert context.get()
+            assert release.wait(5)
+            check_cancelled()
+        except InterruptedError:
+            saw_cancellation.set()
+            raise
+        finally:
+            loop.call_soon_threadsafe(stopped.set)
+
+    worker = (
+        "agent_bridge.venue_plugins._prune_local_projected_plugins"
+        if isolated else "plugin_resolve.preparation.prepare"
+    )
+    monkeypatch.setattr(worker, mutate)
+    existing = asyncio.all_tasks()
+    token = context.set(True)
+    try:
+        pending = asyncio.create_task(venue_plugins.prepare_local_plugins(target, str(root), dict(os.environ)))
+    finally:
+        context.reset(token)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for task in asyncio.all_tasks() - existing:
+            task.cancel()
+        done, _ = await asyncio.wait({pending}, timeout=0.05)
+        assert not done and not stopped.is_set()
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        (outcome,) = await asyncio.gather(pending, return_exceptions=True)
+        if entered.is_set():
+            await asyncio.wait_for(stopped.wait(), 3)
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert saw_cancellation.is_set()
 
 
 def test_installer_uses_child_override_not_acp_command(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -346,7 +403,7 @@ async def test_controller_session_qualifier_survives_local_preparation(
     payload = marketplace(controller)
     target = target_for(root, controller)
     target.caller_owner_ref = "synthetic/control/controller#caller-session"
-    target = venue_plugins.with_controller_origin(  # type: ignore[no-untyped-call]
+    target = venue_plugins.with_controller_origin(
         target, "explicit", caller_session_id="caller-session",
     )
     owner = AsyncMock(return_value={"worktrees": [{

@@ -122,9 +122,26 @@ class ReceiverSteps:
         return registrations_mod.NEW, registrations_mod.LEGACY
 
     def describe(self, context: Context) -> dict[str, Any]:
-        return self._registrations(context.home).describe()
+        report = self._registrations(context.home).describe()
+        if context.direction == FORWARD:
+            extras = lifecycle.footprint_extras(
+                context.home, installed_apps(context.home),
+                running_apps=services.services(context.holders),
+            )
+            report["requiredApplicationExtras"] = {app: list(values) for app, values in extras.items()}
+        return report
 
     # -- planning -------------------------------------------------------------
+
+    @staticmethod
+    def _chat_host_refusal(home: Path) -> list[dict[str, Any]]:
+        if "agent-chat-service" not in installed_apps(home):
+            return []
+        return [{
+            "step": "stage", "reason": "stage-chat-host-unqualified", "apps": ["agent-chat-service"],
+            "detail": "the existing Chat installation has no qualified host migration; "
+            "have its deployment owner validate a separate migration that preserves its hosting profile and data",
+        }]
 
     def _selection(self, home: Path, footprint: Path) -> tuple[list[AppPlan], list[dict[str, Any]]]:
         apps_root = states.suite_root(home) / "apps"
@@ -158,6 +175,7 @@ class ReceiverSteps:
         home = context.home
         refusals: list[dict[str, Any]] = []
         if context.direction == FORWARD:
+            refusals += self._chat_host_refusal(home)
             refusals += self.footprints.preflight(home, self.footprint is not None)
             if self.footprint is not None and not self.footprint.is_dir():
                 refusals.append({"step": "stage", "reason": "stage-footprint-missing",
@@ -408,6 +426,8 @@ class ReceiverSteps:
         if context.direction != FORWARD:
             return {"status": "not-applicable"}
         home = context.home
+        if blocked := self._chat_host_refusal(home):
+            raise StepFailed(["legacy Chat requires a separately qualified host migration"], {"refusals": blocked})
         deadline = time.monotonic() + self.stage_deadline
         footprint = self.footprint
         produced = footprint is None

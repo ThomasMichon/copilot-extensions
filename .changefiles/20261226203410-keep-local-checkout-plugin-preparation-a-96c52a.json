@@ -1,0 +1,9 @@
+{
+  "comment": "Keep local checkout plugin preparation and pruning inside launch custody until workers quiesce during shutdown.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

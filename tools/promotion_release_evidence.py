@@ -6,11 +6,14 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
+import time
 from typing import Any
 import zipfile
 
-from artifact_attestation import INDEX_NAME, _check
+from artifact_attestation import INDEX_NAME
+from artifact_source_build import PromotionArtifactError
 from candidate_qualification_receipt import (
     PACKET_FILES, canonical_digest, regular_bytes,
 )
@@ -24,6 +27,10 @@ from artifact_release_discovery import (
 )
 
 _SHA = re.compile(r"[0-9a-f]{40}")
+_UPLOAD_TIMEOUT = 120
+_UPLOAD_BACKOFF = 5
+_RATE_LIMIT = re.compile(r"(?im)^.*HTTP (?:429\b|403:\s+(?:API rate limit|You have exceeded a secondary rate limit))")
+_RETRY_AFTER = re.compile(r"(?im)^\s*retry-after:\s*([0-9]{1,2})\s*$")
 
 
 def evidence_name(dev_sha: str, candidate_sha: str, digest: str) -> str:
@@ -139,11 +146,39 @@ def _publish_subjects(
                 (Path(temporary) / name).write_bytes(subjects[name])
             # Resolve gh through the publisher at call time: it is the seam tests replace.
             gh = getattr(publisher, "_gh")
-            _check(gh([
-                "release", "upload", tag, "--repo", repository,
-                *(str(Path(temporary) / name) for name in missing),
-            ], timeout=120))
-        assets = readiness._assets(repository, release, expected)
+            allow_retry = True
+            while missing:
+                args = ["release", "upload", tag, "--repo", repository,
+                        *(str(Path(temporary) / name) for name in missing)]
+                try:
+                    upload = gh(args, timeout=_UPLOAD_TIMEOUT)
+                except subprocess.TimeoutExpired as error:
+                    failure: Exception = error
+                    delay = _UPLOAD_BACKOFF
+                else:
+                    if not upload.returncode:
+                        assets = readiness._assets(repository, release, expected)
+                        break
+                    failure = PromotionArtifactError(
+                        f"gh failed ({upload.returncode}):\n{upload.stdout}\n{upload.stderr}"
+                    )
+                    if not _RATE_LIMIT.search(upload.stderr):
+                        raise failure
+                    match = _RETRY_AFTER.search(upload.stderr)
+                    delay = max(_UPLOAD_BACKOFF, int(match[1])) if match else 0
+                if 0 < delay <= 15:
+                    time.sleep(delay)
+                # An upload can finish on the server after the client loses its response.
+                fresh = readiness._read_release(repository, tag)
+                if fresh is None or fresh["id"] != release["id"] or publisher._tag_commit(repository, tag) != dev_sha:
+                    raise ValueError("release evidence owner changed after an unconfirmed upload") from failure
+                assets = readiness._assets(repository, fresh, expected, pending_evidence=tuple(subjects))
+                if set(expected) - set(assets) - subjects.keys():
+                    raise ValueError("release code-artifact readiness changed after an unconfirmed upload") from failure
+                missing = [name for name in missing if name not in assets]
+                if missing and (not allow_retry or not 0 < delay <= 15):
+                    raise failure
+                allow_retry = False
     if assets.keys() != expected.keys():
         raise ValueError("release evidence or code-artifact publication is incomplete")
     publisher.verify_asset_downloads(repository, [
