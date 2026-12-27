@@ -50,6 +50,7 @@ AUTHORITY_MODULES = (
     "agent_remote_driver.session_host.entry",
     "agent_remote_driver.session_host.boot_identity",
     "agent_remote_driver.session_host.protocol",
+    "agent_remote_driver.session_host.front",
     "agent_remote_driver.session_host.client",
     "agent_remote_driver.session_host.inspection",
     "agent_remote_driver.session_host.host_auth",
