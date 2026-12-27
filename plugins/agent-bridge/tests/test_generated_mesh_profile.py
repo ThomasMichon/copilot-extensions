@@ -199,3 +199,40 @@ async def test_generated_transport_refuses_each_replacement_forward_before_host_
     assert len(forwards) == 4
     for fixture in forwards:
         fixture.cancel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rejected_forward_must_settle_before_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
+    meta = {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: profile.payload(),
+        mesh_profile.IDENTITY_KEY: ["/home/fixture", _MACHINE],
+    }
+    monkeypatch.setattr(ssh_transport.MeshSshTransport, "ensure_route", AsyncMock())
+    owner = build_venue_transport("fixture-session", meta)
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    reg = HostRegistration(
+        "fixture-session", "a" * 32, 40402, 4242, 50,
+        "00000000-0000-4000-8000-000000000001",
+    )
+    owner.register_secret(reg.session_id, reg.launch_id, "b" * 64)
+    rejected = SimpleNamespace(
+        establish=AsyncMock(return_value=40500),
+        cancel=AsyncMock(side_effect=[OSError(), OSError(), None]),
+    )
+    replacement = SimpleNamespace(establish=AsyncMock(return_value=40501), cancel=AsyncMock())
+    factory = Mock(side_effect=[rejected, replacement])
+    monkeypatch.setattr(owner, "_forward_factory", factory)
+    proof = AsyncMock(side_effect=[{"state": "rejected"}, {"state": "responsive"}])
+    monkeypatch.setattr(far_side_client, "inspect", proof)
+
+    with pytest.raises(TransportUnavailableError, match="did not authenticate"):
+        await owner.open_tunnel(reg)
+    with pytest.raises(TransportUnavailableError, match="pending-tunnel-cleanup"):
+        await owner.open_tunnel(reg)
+    assert factory.call_count == 1 and proof.await_count == 1
+    reopened = await owner.open_tunnel(reg)
+    await reopened.close()
+    assert rejected.cancel.await_count == 3 and factory.call_count == 2 and proof.await_count == 2
+    replacement.cancel.assert_awaited_once()

@@ -484,24 +484,18 @@ class DriverRemoteVenueTransport:
         lock = self._borrow_cleanup_lock(session_id)
         try:
             async with lock:
-                pending = list(self._unclosed_tunnels.get(session_id, ()))
-                if not pending:
-                    return True
-                all_closed = True
-                for tunnel in pending:
-                    try:
-                        await tunnel.close()
-                    except Exception:
-                        all_closed = False
-                    else:
-                        bucket = self._unclosed_tunnels.get(session_id)
-                        if bucket is not None and tunnel in bucket:
-                            bucket.remove(tunnel)
-                            if not bucket:
-                                self._unclosed_tunnels.pop(session_id, None)
-                return all_closed and not self._unclosed_tunnels.get(session_id)
+                return await self._settle_tunnels_locked(session_id)
         finally:
             self._release_cleanup_lock(session_id)
+
+    async def _settle_tunnels_locked(self, session_id: str) -> bool:
+        for tunnel in tuple(self._unclosed_tunnels.get(session_id, ())):
+            if await self._close_or_retain(session_id, tunnel):
+                bucket = self._unclosed_tunnels[session_id]
+                bucket.remove(tunnel)
+                if not bucket:
+                    del self._unclosed_tunnels[session_id]
+        return not self._unclosed_tunnels.get(session_id)
 
     async def close_pending_tunnels(self) -> None:
         """Retry cleanup for any retained unclosed tunnels from prior ``stop_host`` calls."""
@@ -815,6 +809,16 @@ class DriverRemoteVenueTransport:
         return await self._filter_live_remote_registrations(regs)
 
     async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
+        lock = self._borrow_cleanup_lock(reg.session_id)
+        try:
+            async with lock:
+                if not await self._settle_tunnels_locked(reg.session_id):
+                    raise TransportUnavailableError("pending-tunnel-cleanup")
+                return await self._establish_forward(reg)
+        finally:
+            self._release_cleanup_lock(reg.session_id)
+
+    async def _establish_forward(self, reg: HostRegistration) -> TunnelHandle:
         """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
         remote_port = reg.remote_port
         use_private_forward = self._forward_factory is None and os.name == "posix"
