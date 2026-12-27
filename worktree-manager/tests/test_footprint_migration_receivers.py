@@ -1963,8 +1963,390 @@ def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> Non
     ) == 3
     assert receivers.run_logged([str(tmp_path / "missing-launcher")], env, 60, log) == 127
     assert receivers.run_logged(
-        [sys.executable, "-c", "import time; time.sleep(30)"], env, 0.5, log,
+        [sys.executable, "-c", "import time; print('before timeout', flush=True); time.sleep(30)"], env, 2, log,
     ) == 124
     text = log.read_text(encoding="utf-8")
     assert "stopping" in text
+    assert "before timeout\n" in text
     assert text.count("$ ") == 3
+
+
+def test_source_manager_runs_lifecycle_wrapper_without_importing_the_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    log = tmp_path / "services.log"
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    available = subprocess.run(
+        [python, "-I", "-S", "-c", "import importlib.util; assert not importlib.util.find_spec('worktree_manager')"],
+        capture_output=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert available.returncode == 0, available.stderr
+    monkeypatch.setattr(sys, "executable", python)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "untrusted-module-path")}
+    command = [python, "-I", "-c", "print('lifecycle command ran'); raise SystemExit(4)"]
+    assert receivers.run_logged(command, env, 15, log) == 4
+    assert "lifecycle command ran" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX subprocess signal exit status")
+@pytest.mark.parametrize("may_detach", [False, True])
+def test_lifecycle_preserves_signal_and_ordinary_exit_status(tmp_path: Path, may_detach: bool) -> None:
+    import signal
+
+    log = tmp_path / "services.log"
+    env = dict(os.environ)
+    killed = [sys.executable, "-c", "import signal; signal.raise_signal(signal.SIGTERM)"]
+    ordinary = [sys.executable, "-c", "print('lifecycle-signal:15'); raise SystemExit(241)"]
+    assert receivers.run_logged(killed, env, 15, log, may_detach=may_detach) == -signal.SIGTERM
+    assert receivers.run_logged(ordinary, env, 15, log, may_detach=may_detach) == 241
+    assert "-> exit -15" in log.read_text(encoding="utf-8")
+
+
+def test_lifecycle_timeout_retires_the_owned_helper(tmp_path: Path) -> None:
+    from importlib import import_module
+
+    psutil = import_module("psutil")
+    log = tmp_path / "services.log"
+    ready = tmp_path / "child"
+    child = (
+        "import os, sys, time; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(8)"
+    )
+    parent = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]).wait()"
+    )
+    assert receivers.run_logged(
+        [sys.executable, "-c", parent, child, str(ready)], dict(os.environ), 2, log,
+    ) == 124
+    pid = int(ready.read_text(encoding="utf-8"))
+    try:
+        assert psutil.Process(pid).status() == psutil.STATUS_ZOMBIE, "owned helper still running"
+    except psutil.NoSuchProcess:
+        pass
+    assert "owned command settled" in log.read_text(encoding="utf-8")
+
+
+def test_lifecycle_logging_retains_bounded_binary_output_without_failing(tmp_path: Path) -> None:
+    from worktree_manager.footprint_migration_command import OUTPUT_BYTES
+
+    log = tmp_path / "services.log"
+    code = (
+        "import sys; sys.stderr.buffer.write(bytes([255])); sys.stderr.buffer.flush(); "
+        "sys.stdout.buffer.write(bytes([254]) + b'x' * (2 << 20))"
+    )
+    assert receivers.run_logged([sys.executable, "-c", code], dict(os.environ), 60, log) == 0
+    result = log.read_bytes()
+    assert b"\xff\xfe" in result and b"lifecycle output truncated" in result
+    assert result.endswith(b"-> exit 0\n") and len(result) < OUTPUT_BYTES + 512
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture uses a separate POSIX session")
+@pytest.mark.parametrize("timeout", [False, True])
+def test_detached_lifecycle_output_remains_writable_after_wrapper_exit(tmp_path: Path, timeout: bool) -> None:
+    import time
+
+    log, ready, release, finished = (tmp_path / name for name in ("services.log", "ready", "release", "finished"))
+    child = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "ready, release, finished = map(Path, sys.argv[1:])\n"
+        "ready.touch()\n"
+        "for _ in range(500):\n"
+        "    if release.exists():\n"
+        "        print('detached stdout', flush=True)\n"
+        "        print('detached stderr', file=sys.stderr, flush=True)\n"
+        "        finished.touch()\n"
+        "        break\n"
+        "    time.sleep(0.01)\n"
+    )
+    parent = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', *sys.argv[1:5]], start_new_session=True); "
+        "time.sleep(float(sys.argv[5]))"
+    )
+    result = receivers.run_logged(
+        [sys.executable, "-c", parent, child, str(ready), str(release), str(finished), "8" if timeout else "0"],
+        dict(os.environ), 2 if timeout else 5, log, may_detach=True,
+    )
+    assert result == (124 if timeout else 0)
+    release.touch()
+    deadline = time.monotonic() + 3
+    while not finished.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ready.exists() and finished.exists()
+    observed = log.read_text(encoding="utf-8")
+    assert {"detached stdout", "detached stderr"} <= set(observed.splitlines())
+    assert not list(tmp_path.glob(".lifecycle-output-*"))
+
+
+def test_lifecycle_cleanup_retry_never_relaunches_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_procutil import owned_process
+
+    calls: list[str] = []
+
+    def retry(deadline: float) -> None:
+        assert 0 < deadline - time.monotonic() <= 2.0
+        calls.append("settle")
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("launch")
+        raise owned_process.OwnedCleanupError(None, cleanup_retry=retry)
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", refuse)
+    log = tmp_path / "services.log"
+    assert receivers.run_logged(["fixture-launcher"], {}, 60, log) == 127
+    assert calls == ["launch", "settle"]
+    assert "command result unavailable" in log.read_text(encoding="utf-8")
+
+
+def test_log_write_failure_cannot_mask_unconfirmed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import owned_process
+    from worktree_manager import footprint_migration_footprints as footprints
+
+    log = tmp_path / "services.log"
+    failure = owned_process.OwnedCleanupError(None)
+    original = Path.open
+
+    def broken_log(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == log:
+            raise OSError("fixture log unavailable")
+        return original(path, *args, **kwargs)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        monkeypatch.setattr(Path, "open", broken_log)
+        raise failure
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", refuse)
+    with pytest.raises(owned_process.OwnedCleanupError) as raised:
+        footprints.run_logged(["fixture-launcher"], {}, 60, log)
+    assert raised.value is failure
+
+
+def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    failure = OwnedCleanupError(None)
+    calls: list[list[str]] = []
+
+    def unsettled(argv: Sequence[str], _env: Mapping[str, str], _timeout: float, _log: Path) -> int:
+        calls.append(list(argv))
+        raise failure
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, DISPATCH), runner=unsettled)
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert result["outcome"] == "failed"
+    assert result["uncertain"] == result["resumeSkipped"] == "lifecycle-cleanup-unconfirmed"
+    assert result["maintenance"]["released"] is False
+    assert len(calls) == 1
+    assert steps._lifecycle_cleanup is failure
+
+
+def test_later_unsettled_stop_preserves_confirmed_quiesce_results(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    legacy_profile(home)
+    for app in ("agent-vault", "agent-dispatch"):
+        install_launcher(home, app, f"legacy {app}\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    failure = OwnedCleanupError(None)
+    steps = world.steps(FakeFootprints(home, {}))
+    monkeypatch.setattr(
+        steps, "_registrations",
+        lambda _home: SimpleNamespace(hold=lambda *_args: {"held": ["fixture-owner"]}),
+    )
+
+    def run_verb(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        if argv[-1] == "stop":
+            raise failure
+        return world.runner(argv, env, timeout, log)
+
+    steps.runner = run_verb
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home), enumerator=world.enumerate,
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "quiesce", lambda: steps.quiesce(context))
+
+    assert raised.value is failure
+    result = context.steps[-1]["result"]
+    assert result["stopped"] == ["agent-dispatch"]
+    assert result["uncertain"] == ["agent-vault"]
+    assert result["registrations"] == {"held": ["fixture-owner"]}
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+    assert world.side("agent-dispatch") is None
+
+
+@pytest.mark.parametrize("verb", ["start", "installer-readiness"])
+def test_uncertain_later_command_preserves_confirmed_recovery_results(home: Path, verb: str) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    for app in ("agent-vault", "agent-bridge"):
+        install_launcher(home, app, f"legacy {app}\n")
+    world = World(home)
+    failure = OwnedCleanupError(None)
+    calls: list[tuple[str, ...]] = []
+
+    def run_verb(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        calls.append(tuple(argv))
+        if argv[-1] == verb and any(Path(arg).stem == "agent-bridge" for arg in argv):
+            raise failure
+        return world.runner(argv, env, timeout, log)
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, {}), runner=run_verb)
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "keep", lambda: steps._attempt_start(
+            context, ["agent-vault", "agent-bridge"], enclosing={"registrations": {"held": ["fixture"]}},
+            earlier_failures=["another registration was not enabled"],
+        ))
+
+    assert raised.value is failure
+    result = context.steps[-1]["result"]
+    assert result["started"] == ["agent-vault"]
+    assert result["registrations"] == {"held": ["fixture"]}
+    assert result["failures"] == ["another registration was not enabled"]
+    assert any("vault service restarts locked" in note for note in result["notes"])
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+    assert calls[-1][-1] == verb
+
+
+def test_unsettled_overlay_refresh_preserves_deferred_start_evidence(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    failure = OwnedCleanupError(None)
+
+    def unsettled(*_args: Any) -> Any:
+        raise failure
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, {}), overlay_refresher=unsettled)
+    monkeypatch.setattr(steps, "_attempt_start", lambda *_args, **_kwargs: (["agent-bridge"], [], []))
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "restore-deferred", lambda: steps.restore_deferred(context, outgoing=False))
+
+    assert raised.value is failure
+    assert context.steps[-1]["result"]["started"] == ["agent-bridge"]
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+
+
+@pytest.mark.parametrize("phase", ["switch", "unswitch"])
+def test_uncertain_post_switch_cleanup_leaves_rollback_discoverable(
+    home: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    steps = world.steps(FakeFootprints(home, DISPATCH))
+
+    def unsettled(context: migration.Context) -> Any:
+        context.restart_options["agent-dispatch"] = ["--fixture-option"]
+        context.uncertain = "lifecycle-cleanup-unconfirmed"
+        raise OwnedCleanupError(None)
+
+    monkeypatch.setattr(steps, phase, unsettled)
+    if phase == "unswitch":
+        monkeypatch.setattr(steps, "verify", lambda _context: [{"reason": "fixture"}])
+    else:
+        monkeypatch.setattr(steps, "unswitch", lambda _context: pytest.fail("unsettled command compensated"))
+
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "new\n"
+    assert result["maintenance"]["held"] == "lifecycle-cleanup-unconfirmed"
+    recorded = states.latest_applied(home)
+    assert recorded is not None
+    assert recorded["migrationId"] == result["migrationId"]
+    assert recorded["state"] == "switched" and recorded["uncertainty"] == result["uncertain"]
+    assert states.owed_starts(home, forward=False, current="rollback") == ["agent-dispatch"]
+    assert states.owed_start_options(home, forward=False, current="rollback") == {
+        "agent-dispatch": ("--fixture-option",),
+    }
+
+
+def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home), quiesced=True,
+    )
+    maintenance = migration.Maintenance(home, "fixture-owner", "test fixture")
+    maintenance.enter(60)
+    receipt = write(states.migration_dir(home, context.migration_id) / "receipt.json", '{"selector":"new"}')
+    result: dict[str, Any] = {"outcome": "applied", "maintenance": maintenance.release(), "receipt": str(receipt)}
+
+    def restore(_context: migration.Context, *, outgoing: bool) -> None:
+        assert maintenance.token is None
+        context.uncertain = "lifecycle-cleanup-unconfirmed"
+        raise OwnedCleanupError(None)
+
+    services.finish_deferred_restore(
+        context, SimpleNamespace(restore_deferred=restore), result,
+        lambda _context, _name, action: action(), maintenance=maintenance,
+    )
+    assert result["outcome"] == "failed"
+    assert result["uncertain"] == result["maintenance"]["held"] == "lifecycle-cleanup-unconfirmed"
+    assert result["maintenance"]["released"] is False
+    assert maintenance.marker.is_file()
+    assert json.loads(receipt.read_text("utf-8")) == {
+        "selector": "new", "uncertainty": result["uncertain"],
+        "restoreError": result["restoreError"], "recovery": result["recovery"],
+    }
+    assert maintenance.release()["released"] is True
+
+
+def test_timed_out_start_reports_a_detached_service_without_replaying(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    install_launcher(home, "agent-bridge", "legacy bridge launcher\n")
+    calls: list[list[str]] = []
+
+    def timeout(argv: Sequence[str], _env: Mapping[str, str], _timeout: float, log: Path) -> int:
+        calls.append(list(argv))
+        write(log, "synthetic timeout\n")
+        return 124
+
+    steps = receivers.ReceiverSteps(runner=timeout)
+    daemon = ProcessInfo(4242, None, sys.executable, "python -m agent_bridge service start")
+    assert services.service("agent-bridge").matches(daemon)
+    monkeypatch.setattr(processes, "census", lambda *_args, **_kwargs: processes.Census((daemon,), ()))
+    context = migration.Context(
+        migration_id="timed-out-start", direction=migration.FORWARD, home=home,
+        state=states.build_map(home),
+    )
+    started, failures, advice = steps._attempt_start(context, ("agent-bridge",), side="legacy")
+    assert not started and not advice
+    assert len(calls) == 1 and calls[0][-2:] == ["service", "start"]
+    assert failures == ["agent-bridge start exited 124; selected-side service PIDs: 4242"]
+    assert steps.started == ["agent-bridge"]

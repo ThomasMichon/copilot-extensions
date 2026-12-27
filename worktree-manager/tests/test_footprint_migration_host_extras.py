@@ -251,7 +251,6 @@ def test_prepare_footprint_forwards_application_extras(
     write(tool_dir / "application_footprint.py", "")
     output = tmp_path / "out"
     exported = output / "footprint"
-    exported.mkdir(parents=True)
 
     commands: list[list[str]] = []
 
@@ -263,6 +262,7 @@ def test_prepare_footprint_forwards_application_extras(
         @staticmethod
         def run_owned(command: list[str], **_kwargs: Any) -> SimpleNamespace:
             commands.append(command)
+            exported.mkdir(parents=True)
             return SimpleNamespace(returncode=0, stdout=json.dumps({"footprint": str(exported)}), stderr="")
 
     monkeypatch.setattr(prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FakeEngine()))
@@ -307,7 +307,6 @@ def test_prepare_local_footprint_forwards_index_host_flag_and_rejects_unknown_ex
     write(tool_dir / "bootstrap_manager_release.py", "")
     output = tmp_path / "out"
     exported = output / "footprint"
-    exported.mkdir(parents=True)
 
     commands: list[list[str]] = []
 
@@ -319,6 +318,7 @@ def test_prepare_local_footprint_forwards_index_host_flag_and_rejects_unknown_ex
         @staticmethod
         def run_owned(command: list[str], **_kwargs: Any) -> SimpleNamespace:
             commands.append(command)
+            exported.mkdir(parents=True)
             return SimpleNamespace(returncode=0, stdout=f"{exported}\n", stderr="")
 
     monkeypatch.setattr(prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FakeEngine()))
@@ -377,7 +377,12 @@ def test_real_footprints_produce_passes_index_host_extras_when_legacy_host_exist
     def _fake_root(*_args: Any, **_kwargs: Any) -> Any:
         yield tmp_path / "acq"
 
-    monkeypatch.setattr(promoted_footprint, "resolve_promoted_footprint_override", lambda **_kw: None)
+    @contextmanager
+    def _no_override(*_args: Any, **_kwargs: Any) -> Any:
+        yield None
+
+    monkeypatch.setattr(prepare, "resolve_leased_promoted_override", _no_override)
+    monkeypatch.setenv(promoted_footprint.OVERRIDE_DISABLE_ENV, "1")
     monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
     monkeypatch.setattr(source_config, "resolved_repo", lambda _m: "https://example.invalid/repo.git")
     monkeypatch.setattr(source_config, "resolved_ref", lambda _m: "main")
@@ -412,7 +417,6 @@ def test_running_host_only_evidence_flows_from_stage_into_produce_and_local_prep
     from worktree_manager import (
         footprint_migration_processes as processes,
         footprint_migration_state as states,
-        promoted_footprint,
     )
 
     home = tmp_path / "home"
@@ -461,22 +465,19 @@ def test_running_host_only_evidence_flows_from_stage_into_produce_and_local_prep
     local_captured: list[dict[str, Any]] = []
 
     @contextmanager
-    def _fake_lease(*_args: Any, **_kwargs: Any) -> Any:
-        yield tmp_path / "leased"
+    def _fake_override(*_args: Any, **_kwargs: Any) -> Any:
+        yield (
+            tmp_path / "promoted",
+            {"kind": "local-promotion", "manifest": {"source_commit": "a" * 40}},
+            tmp_path / "leased",
+        )
 
     def _fake_local_prepare(_tool: Path, _folder: Path, out: Path, **kw: Any) -> Path:
         local_captured.append(kw)
         return out
 
-    monkeypatch.setattr(
-        promoted_footprint, "resolve_promoted_footprint_override",
-        lambda **_kw: (
-            tmp_path / "promoted",
-            {"kind": "local-promotion", "manifest": {"source_commit": "a" * 40}},
-        ),
-    )
+    monkeypatch.setattr(prepare, "resolve_leased_promoted_override", _fake_override)
     monkeypatch.setattr(prepare, "preparer", lambda: tmp_path / "local_install_source.py")
-    monkeypatch.setattr(prepare, "lease_local_footprint", _fake_lease)
     monkeypatch.setattr(prepare, "prepare_local_footprint", _fake_local_prepare)
 
     receivers.RealFootprints().produce(

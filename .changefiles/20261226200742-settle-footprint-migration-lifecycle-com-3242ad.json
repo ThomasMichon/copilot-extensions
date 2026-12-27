@@ -1,0 +1,9 @@
+{
+  "comment": "Settle footprint migration lifecycle command trees on timeout",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
