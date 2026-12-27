@@ -1,3 +1,3 @@
 """agent-pull-requests package."""
 
-__version__ = "0.21.39-dev2"
+__version__ = "0.21.40-dev1"
