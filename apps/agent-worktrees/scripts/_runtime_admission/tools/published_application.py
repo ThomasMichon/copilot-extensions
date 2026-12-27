@@ -24,6 +24,14 @@ def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def source_manifest_in(members: dict[str, Path], helper: str) -> str:
+    return (
+        ("include " + helper + "\n" if "setup.py" in members else "")
+        + ("include _build_runtime_resource.py\n" if "_build_runtime_resource.py" in members else "")
+        + "recursive-include src *\n"
+    )
+
+
 def _identity_owner() -> tuple[Any, Any]:
     """The trusted source-identity and fingerprint modules."""
     from standalone_python_artifacts import TRUSTED_ROOT

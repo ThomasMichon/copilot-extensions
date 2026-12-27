@@ -483,16 +483,51 @@ else
 fi
 
 _fallback_fence_active() {
-    local fdir="$1" fpid="" fexp="" fid="" fextra=""
-    [[ -f "$fdir/fence" ]] || return 0
-    { read -r fpid fexp fid fextra; } < "$fdir/fence" 2>/dev/null || true
+    local fdir="$1" fpid="" fexp="" fid="" fextra="" bytes=""
+    fence_id=""
+    [[ -e "$fdir/fence" || -L "$fdir/fence" ]] || return 0
+    fence_id='?'
+    if [[ ! -f "$fdir/fence" || -L "$fdir/fence" ]]; then return 0; fi
+    bytes=$(LC_ALL=C od -An -v -tu1 -N4097 "$fdir/fence" 2>/dev/null) || return 0
+    # These cache variables belong to _fallback_resolve_root in this shell.
+    if [[ "$bytes" != "$fence_cached_bytes" ]]; then
+        fence_cached_bytes=$bytes
+        fence_record=$(printf '%s\n' "$bytes" | LC_ALL=C awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    b = $i + 0
+                    if (++n > 4096 || (b != 9 && b != 10 && b != 13 && (b < 32 || b > 126))) { bad = 1; exit }
+                    text = text sprintf("%c", b)
+                }
+            }
+            END {
+                if (bad) exit 1
+                n = split(text, lines, "\n")
+                for (i = 1; i <= n; i++) {
+                    $0 = lines[i]
+                    gsub(/\r/, " ")
+                    if (NF) {
+                        if (seen++ || NF != 3) exit 1
+                        record = $1 " " $2 " " $3
+                    }
+                }
+                if (seen != 1) exit 1
+                print record
+            }
+        ') || fence_record=""
+    fi
+    read -r fpid fexp fid fextra <<< "$fence_record"
     case "$fpid" in ''|*[!0-9]*) return 0 ;; esac
     case "$fexp" in ''|*[!0-9]*) return 0 ;; esac
-    [[ -n "$fid" && -z "$fextra" ]] || return 0
-    (( $(date +%s 2>/dev/null || echo 0) < fexp )) || return 0
+    if ! { [ "$fpid" -gt 0 ] && [ "$fpid" -le 2147483647 ] &&
+           [ "$fexp" -le 9223372036854775807 ] && [[ -n "$fid" && -z "$fextra" ]]; } 2>/dev/null; then
+        return 0
+    fi
+    fence_id=""
+    [ "$(date +%s 2>/dev/null || echo 0)" -lt "$fexp" ] || return 0
     [[ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$fid" ]] || return 0
     kill -0 "$fpid" 2>/dev/null || [[ -d "/proc/$fpid" ]] || return 0
-    printf '%s' "$fid"
+    fence_id=$fid
 }
 
 _fallback_process_started() {
@@ -523,8 +558,8 @@ _fallback_resolve_root() {
     if [[ -z "$side" || ! -d "$fdir" ]]; then
         return 0
     fi
-    local fence_id
-    fence_id="$(_fallback_fence_active "$fdir")"
+    local fence_id="" fence_cached_bytes="" fence_record=""
+    _fallback_fence_active "$fdir"
     if [[ -n "$fence_id" ]]; then
         local self_pid="${BASHPID:-$$}"
         {
@@ -540,12 +575,16 @@ _fallback_resolve_root() {
         local deadline=$(( $(date +%s 2>/dev/null || echo 0) + fence_wait ))
         while [[ -n "$fence_id" ]] && (( $(date +%s 2>/dev/null || echo 0) < deadline )); do
             sleep 0.25 2>/dev/null || sleep 1
-            fence_id="$(_fallback_fence_active "$fdir")"
+            _fallback_fence_active "$fdir"
         done
         rm -f "$fdir/fence-waiters/$$" 2>/dev/null || true
         [[ "$self_pid" == "$$" ]] || rm -f "$fdir/fence-waiters/$self_pid" 2>/dev/null || true
         if [[ -n "$fence_id" ]]; then
-            printf '%s\n' "footprint migration $fence_id is copying state; retry shortly" >&2
+            if [[ "$fence_id" == '?' ]]; then
+                printf '%s\n' "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'" >&2
+            else
+                printf '%s\n' "footprint migration $fence_id is copying state; retry shortly" >&2
+            fi
             return 1
         fi
     fi

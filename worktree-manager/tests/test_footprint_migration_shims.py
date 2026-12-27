@@ -473,7 +473,7 @@ def test_agent_worktrees_slot_shims_enforce_fence_in_all_shell_variants(
         res_cmd_own = subprocess.run(cmd_cmd, env=owner_env, capture_output=True, text=True, check=False)
         assert res_cmd_own.returncode == 0 and "new-slot-ok" in res_cmd_own.stdout
         # Expired fence allows entry.
-        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1.0 mig-owner-1\n")
+        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1 mig-owner-1\n")
         assert subprocess.run(ps1_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
         assert subprocess.run(cmd_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
         follow.lower_fence(home, "mig-owner-1")
@@ -497,7 +497,7 @@ def test_agent_worktrees_slot_shims_enforce_fence_in_all_shell_variants(
         assert subprocess.run(sh_cmd, env=env, capture_output=True, text=True, check=False).returncode == 126
         res_sh_own = subprocess.run(sh_cmd, env=owner_env, capture_output=True, text=True, check=False)
         assert res_sh_own.returncode == 0 and "new-slot-ok" in res_sh_own.stdout
-        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1.0 mig-owner-1\n")
+        _write(home / ".copilot-extensions" / "footprint-migration" / "fence", f"{os.getpid()} 1 mig-owner-1\n")
         assert subprocess.run(sh_cmd, env=env, capture_output=True, text=True, check=False).returncode == 0
         follow.lower_fence(home, "mig-owner-1")
         _write(home / ".copilot-extensions" / "footprint-migration" / "recovery", "mig-owner-1\n")

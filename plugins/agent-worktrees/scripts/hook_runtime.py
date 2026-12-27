@@ -623,30 +623,23 @@ def _follow_alive(pid: int) -> bool:
     return True
 
 
-def _follow_started() -> str:
-    """This process's start time in the migration census's units, or ``-``.
-
-    Windows: creation FILETIME ticks; Linux: ``/proc`` start time (stat field 22).
-    """
+@cache
+def _writer_identity() -> ModuleType | None:
     try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
+        return _load_runtime_file(Path(__file__).with_name("hook_process_identity.py"), "_aw_writer_identity")
+    except (ImportError, OSError):
+        return None
 
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-            kernel.GetProcessTimes.restype = wintypes.BOOL
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(t) for t in times)):
-                return "-"
-            return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-        if sys.platform.startswith("linux"):
-            text = Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
-            return str(int(text[text.rindex(")") + 2:].split()[19]))
-    except (OSError, ValueError, IndexError, AttributeError):
-        pass
-    return "-"
+
+def _follow_started() -> str:
+    """This process's start time in the migration census's units, or ``-``."""
+    helper = _writer_identity()
+    if helper is None:
+        return "-"
+    try:
+        return str(helper.writer_lease_start(os.getpid()))
+    except (OSError, ValueError, AttributeError):
+        return "-"
 
 
 def _lease_key(suite: Path) -> _LeaseKey:
@@ -654,7 +647,8 @@ def _lease_key(suite: Path) -> _LeaseKey:
 
 
 def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
-    path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
+    start = _follow_started()
+    path = suite / "footprint-writers" / f"{os.getpid()}.{start}"
     try:
         if os.name == "posix":
             try:
@@ -678,6 +672,13 @@ def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
         os.close(fd)
         raise
     owner = os.getpid()
+    if os.name == "posix" and start != "-" and (helper := _writer_identity()) is not None:
+        try:
+            domain = helper.writer_lease_domain()
+            if domain:
+                os.write(fd, f"v1 {domain}\n".encode("ascii"))
+        except (OSError, AttributeError):
+            pass  # The filename still fences writers; absent evidence cannot authorize cleanup.
 
     def release() -> None:
         if os.getpid() != owner:
@@ -759,21 +760,40 @@ def _follow_fence(folder: Path) -> str | None:
     A fence being replaced can be briefly unreadable on Windows; one that stays
     unreadable holds this caller (``?``) rather than reading as no fence.
     """
+    path = folder / "fence"
     for attempt in range(_FOLLOW_FENCE_READS):
         try:
-            parts = (folder / "fence").read_text("ascii").split()
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                return "?"
+            text = path.read_text("ascii")
+            if any(char not in "\t\r\n" and not " " <= char <= "~" for char in text):
+                return "?"
+            parts = text.split()
             break
-        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+        except FileNotFoundError:
             return None
+        except UnicodeError:
+            return "?"
         except OSError:
             if attempt + 1 >= _FOLLOW_FENCE_READS:
                 return "?"
             time.sleep(_FOLLOW_FENCE_READ_PAUSE_S)
-    if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+    max_pid = (1 << (32 if sys.platform == "win32" else 31)) - 1
+    if (len(parts) != 3 or len(parts[0]) > 10 or len(parts[1]) > 19
+            or not parts[0].isdigit() or not parts[1].isdigit()
+            or not 0 < (pid := int(parts[0])) <= max_pid
+            or (expires := int(parts[1])) > (1 << 63) - 1):
+        return "?"
+    if time.time() >= expires or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
         return None
-    if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
-        return None
-    return parts[2] if _follow_alive(int(parts[0])) else None
+    return parts[2] if _follow_alive(pid) else None
+
+
+def _warn_damaged_fence() -> None:
+    print("footprint migration write fence is unreadable or invalid; inspect with "
+          "'worktree-manager footprint migrate --status'", file=sys.stderr)
 
 
 def _follow_same(left: Path, right: Path) -> bool:
@@ -805,6 +825,8 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if fence is not None:
         if not leased:
             # Already a writer: parking would excuse it from the drain.
+            if fence == "?":
+                _warn_damaged_fence()
             return None
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
@@ -817,8 +839,10 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
         except OSError:
             pass
         try:
-            while _follow_fence(folder) is not None:
+            while (current := _follow_fence(folder)) is not None:
                 if time.monotonic() >= _follow_fence_deadline[0]:
+                    if current == "?":
+                        _warn_damaged_fence()
                     return None
                 time.sleep(0.25)
         finally:

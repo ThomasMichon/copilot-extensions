@@ -11,15 +11,19 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-logger"
-"version" = "0.9.26-dev1"
+"version" = "0.9.27-dev1"
 "description" = "Reusable Copilot CLI session logging -- segmenter, log writer, local/rescue session-sync, and orchestrator"
 "readme" = "README.md"
 "license" = "MIT"
 "requires-python" = ">=3.11"
 "authors" = [{ "name" = "Thomas Michon" }]
-"dependencies" = ["pyyaml>=6.0"]
+"dependencies" = ["pyyaml>=6.0", "agent-procutil", "agent-zdd; sys_platform == 'win32'"]
 "scripts" = { "agent-logger" = "agent_logger.__main__:main", "collate-session" = "agent_logger.segmenter.collate:main", "read-session-digest" = "agent_logger.segmenter.read_digest:main", "prepare-session-log" = "agent_logger.segmenter.prepare_log:main", "ramp-up-session" = "agent_logger.segmenter.ramp_up:main", "session-sync" = "agent_logger.sync.engine:main" }
 "optional-dependencies" = { "dev" = ["pytest>=8.0", "setuptools>=83.0.0", "wheel"] }
+
+[tool.uv.sources]
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-zdd" = { "path" = "libs/zdd" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -60,8 +64,6 @@ markers = [
 "dropin_registry" = ["LICENSE"]
 "plugin_activation" = ["LICENSE"]
 "plugin_resolve" = ["LICENSE"]
-"agent_procutil" = ["LICENSE", "_daemon_instance_bootstrap_guard.ps1", "_daemon_instance_bootstrap_io.ps1", "_native_bootstrap_entry.ps1", "daemon_instance_bootstrap.ps1", "daemon_instance_runtime.pyz", "daemon_instances.ps1", "daemon_instances.sh", "footprint_paths.ps1", "footprint_paths.sh", "native_bootstrap_launch.ps1", "native_capture.sh", "native_daemon.ps1", "native_daemon.sh", "native_owned.ps1", "native_owned.sh", "private_paths.ps1", "private_paths.sh", "windows_broker_task.ps1"]
 "single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
 "update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
-"zdd" = ["LICENSE"]
 

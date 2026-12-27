@@ -6,6 +6,9 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -37,6 +40,46 @@ def process_start_time(pid: int) -> str | None:
     if sys.platform == "darwin":
         return _start_time_darwin(pid)
     return _start_time_posix(pid)
+
+
+def writer_lease_start(pid: int) -> str:
+    """Return the common decimal fence lease token (Darwin: epoch microseconds)."""
+    token = process_start_time(pid)
+    if not token:
+        return "-"
+    if sys.platform == "darwin":
+        seconds, microseconds = token.split(":")
+        return str(int(seconds) * 1_000_000 + int(microseconds))
+    return token
+
+
+def writer_lease_domain() -> str | None:
+    """Bind new lease evidence to the native boot and PID domain."""
+    seed: tuple[str, ...]
+    try:
+        if sys.platform.startswith("linux") and os.readlink("/proc/self") == str(os.getpid()):
+            seed = (Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+                    os.readlink("/proc/self/ns/pid"))
+        elif sys.platform == "darwin":
+            import ctypes
+
+            libc = ctypes.CDLL(None)
+            query = libc.sysctlbyname
+            query.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                              ctypes.c_void_p, ctypes.c_size_t]
+            query.restype = ctypes.c_int
+            value = ctypes.create_string_buffer(128)
+            size = ctypes.c_size_t(len(value))
+            if query(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0) != 0:
+                return None
+            seed = (value.value.decode("ascii"),)
+        else:
+            return None
+        if not all(seed):
+            return None
+        return hashlib.sha256("\0".join((sys.platform, socket.gethostname(), *seed)).encode()).hexdigest()
+    except (OSError, AttributeError, UnicodeError):
+        return None
 
 
 def _start_time_darwin(pid: int) -> str | None:

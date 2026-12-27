@@ -1,6 +1,7 @@
 """Flatten ordinary first-party libraries into an emitted application project."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import ast
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -22,6 +23,25 @@ else:
 _SRC_FINDER = {"find": {"where": ["src"]}}
 _DEFAULT_SETUP = ast.dump(ast.parse("from setuptools import setup\nsetup()"))
 _DEFAULT_NOTICES = ("LICEN[CS]E*", "COPYING*", "NOTICE*", "AUTHORS*")
+_INSTALLER_PROCESS_OWNER = "agent-procutil"
+
+
+def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
+    owners = []
+    for root in roots:
+        manifest = root / "pyproject.toml"
+        if not manifest.is_file():
+            continue
+        project = tomllib.loads(manifest.read_text(encoding="utf-8")).get("project")
+        if not isinstance(project, dict) or not isinstance(project.get("name"), str) or not project["name"]:
+            raise ValueError("Frozen runtime package input has no ordinary project name")
+        if project.get("name") == _INSTALLER_PROCESS_OWNER:
+            owners.append(root)
+    if (
+        len(owners) != 1 or not (owners[0] / "src/agent_procutil/__init__.py").is_file()
+        or (application / "src/agent_procutil").exists()
+    ):
+        raise ValueError("Application source must retain exactly one canonical agent-procutil distribution")
 
 
 @dataclass
@@ -96,16 +116,26 @@ def _notices(library: Path, project: dict[str, Any]) -> dict[str, Path]:
     return files
 
 
-def _add_members(
-    library: Path, project: dict[str, Any], settings: dict[str, Any],
-    taken: set[str], members: dict[str, Path], package_data: dict[str, Any],
-) -> None:
-    base = library / "src"
+def _reserve_import_roots(base: Path, taken: set[str]) -> list[Path]:
     roots = sorted(path for path in base.iterdir() if path.is_dir() and path.name.isidentifier())
     if not roots or any(not (root / "__init__.py").is_file() for root in roots):
         raise ValueError("embedded library has no ordinary import roots")
     if any(path.is_file() and path.suffix in {".py", ".pyi"} for path in base.iterdir()):
         raise ValueError("embedded library has unsupported top-level modules")
+    for root in roots:
+        key = root.name.casefold()
+        if key in taken:
+            raise ValueError(f"embedded library package collides: {root.name}")
+        taken.add(key)
+    return roots
+
+
+def _add_members(
+    library: Path, project: dict[str, Any], settings: dict[str, Any],
+    taken: set[str], members: dict[str, Path], package_data: dict[str, Any],
+) -> None:
+    base = library / "src"
+    roots = _reserve_import_roots(base, taken)
     files = {
         path.relative_to(base).as_posix(): path
         for root in roots for path in root.rglob("*")
@@ -113,10 +143,6 @@ def _add_members(
     }
     notices = _notices(library, project)
     for root in roots:
-        key = root.name.casefold()
-        if not root.name.isidentifier() or key in taken:
-            raise ValueError(f"embedded library package collides or is invalid: {root.name}")
-        taken.add(key)
         for name, path in notices.items():
             member = f"{root.name}/{name}"
             if files.setdefault(member, path) != path:
@@ -194,6 +220,19 @@ def _project(metadata: dict[str, Any]) -> dict[str, Any]:
     return project
 
 
+def _installer_source_closure(libraries: dict[str, Path]) -> set[str]:
+    pending = [_INSTALLER_PROCESS_OWNER]
+    retained: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in retained or name not in libraries:
+            continue
+        retained.add(name)
+        manifest = tomllib.loads((libraries[name] / "pyproject.toml").read_text(encoding="utf-8"))
+        pending.extend(canonicalize_name(key) for key in manifest.get("tool", {}).get("uv", {}).get("sources", {}))
+    return retained
+
+
 def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str, Path]) -> EmbeddedLibraries:
     uv = manifest.get("tool", {}).get("uv", {})
     setuptools = manifest.get("tool", {}).get("setuptools", {})
@@ -206,6 +245,8 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     ):
         raise ValueError("embedded library in legacy dev-dependencies; use dependency-groups")
     _same_sources(source, uv.get("sources", {}), libraries, application=True)
+    # Keep the installer process owner and its declared source closure as separate distributions.
+    retained = _installer_source_closure(libraries)
     package_data = dict(setuptools.get("package-data", {}))
     projects: dict[str, Any] = {}
     members: dict[str, Path] = {}
@@ -234,6 +275,9 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
         if _setuptools_floor(metadata.get("build-system", {})) > minimum:
             raise ValueError(f"application setuptools minimum is too low for embedded library: {name}")
         _same_sources(directory, metadata.get("tool", {}).get("uv", {}).get("sources", {}), libraries)
+        if name in retained:
+            _reserve_import_roots(directory / "src", taken)
+            continue
         projects[name] = project
         _add_members(directory, project, settings, taken, members, package_data)
 
@@ -246,6 +290,9 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     sources = {
         key: value for key, value in uv.get("sources", {}).items() if canonicalize_name(key) not in projects
     }
+    mapped = {canonicalize_name(key) for key in sources}
+    for name in sorted(retained - mapped):
+        sources[name] = {"path": libraries[name].relative_to(source).as_posix()}
     groups = {key: _requirements(items, projects) for key, items in manifest.get("dependency-groups", {}).items()}
     return EmbeddedLibraries(project, sources, groups, package_data, members)
 

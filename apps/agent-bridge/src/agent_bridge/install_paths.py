@@ -34,7 +34,7 @@ def legacy_install_dir() -> Path:
 
 def install_dir() -> Path:
     """The primary agent-bridge install root for this process."""
-    override = os.environ.get(INSTALL_DIR_ENV)
+    override = os.environ.get(INSTALL_DIR_ENV) or os.environ.get("AGENT_BRIDGE_HOME")
     if override:
         return Path(override).expanduser()
 
@@ -59,7 +59,9 @@ def install_dir() -> Path:
         if candidate.name.casefold() == ELEVATED_SUBDIR:
             return candidate.parent
 
-    return legacy_install_dir()
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-bridge", respect_env=False, strict=True)
 
 
 def effective_config_dir() -> Path:
@@ -94,7 +96,7 @@ def worktrees_registry_dir(path: Path | None = None) -> Path:
     candidate = (install_dir() if path is None else path).expanduser()
     if uses_application_install_dir(candidate):
         return candidate.parent.parent / "registry"
-    return registry_root(respect_env=False)
+    return registry_root(respect_env=False, strict=True)
 
 
 def installation_suffix(path: Path | None = None) -> str:

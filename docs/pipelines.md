@@ -767,6 +767,14 @@ The source emitter also embeds ordinary local libraries for `agent-index` and `a
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
+It retains `agent-procutil` as a declared, contained source distribution in
+`libs/agent-procutil`, not a duplicate import package under the application's
+`src/`, and retains the owner's own local source closure alongside it. The
+installer requires that distinct process owner in its frozen source graph
+or retained wheel set before it starts owned construction. The emitter
+verifies the final source graph for applications using the frozen-input
+loader, including subsequent opt-ins. Manager retains its dedicated embedded
+composition and installer path.
 This does not change how the application or its libraries build standalone.
 Index's emitted base keeps the client dependencies; the third-party indexing
 and server requirements remain in their existing optional roles.
@@ -1516,15 +1524,6 @@ native gh-aw origin forms and concrete manual repair steps. Encryption remains
 optional, and syntax validation is not proof of actual source ownership.
 
 #### Required contexts are commit statuses
-
-For an ordinary PR signal whose trusted resolver finds exactly one open Dev PR
-still on the signalled head, the resolver and both source guards share one
-Ubuntu runner instead of reserving a second one. They run the same steps under
-the same per-head serialization as the fallback. Signals that select departed
-or shared heads, manual rechecks and review-only routing retain their existing
-paths. Unresolved signals sharing a head queue without replacing each other;
-the separate licensed review-request job stays isolated. No PR checkout or
-new trigger is involved.
 
 `workflow-lockdown-guard`, `source-attribution` and `maintainer-approval` are
 published as commit statuses (`statuses: write`), not check runs. A check run

@@ -490,7 +490,7 @@ def install_application(
     snapshot: Path, component: str, payload: Path, root: Path, *,
     uv: Path, base_python: Path, health_module: str,
     expected_version: str, expected_hash: str, arguments: tuple[str, ...] = (),
-    repair: bool = False, global_bin: Path | None = None,
+    repair: bool = False, global_bin: Path | None = None, short_stage: bool = False,
 ) -> dict[str, str]:
     """Compose existing construction and application owners for a prepared source.
 
@@ -498,6 +498,8 @@ def install_application(
     consistency and this adapter's contract declaration do not grant that trust.
     Application callbacks retain service-specific setup, readiness and recovery.
     """
+    if short_stage and (repair or arguments or global_bin is not None):
+        raise ValueError("Short staging does not publish commands, repair, or run application callbacks.")
     if base_python.resolve(strict=True) != Path(sys.executable).resolve(strict=True):
         raise ValueError("source construction must use its selected base interpreter")
     if not root.is_absolute() or not uv.is_absolute():
@@ -548,7 +550,7 @@ def install_application(
         if global_bin is not None:
             require_publication_selection(application / "install.py")
         version = expected_version + (".repair." + uuid.uuid4().hex if repair else "")
-        if not repair:
+        if not repair and not short_stage:
             try:
                 current = engine.runtime.current_version(root)
             except ValueError:
@@ -622,11 +624,12 @@ def install_application(
                         application=application, process_retention=True, reuse_generations=False,
                         expected_source_identity=selection["identity"], validate_candidate=validate,
                         **({"closed_wheel_source": True} if selected.closed_wheel_source else {}),
+                        **({"short_application_slot": True} if short_stage else {}),
                     ))
                 except (engine.ContentRepairRequired, engine.HealthRepairRequired) as error:
                     if (
                         isinstance(error, _ApplicationDeclarationConflict)
-                        or repair or attempt or not existing
+                        or short_stage or repair or attempt or not existing
                     ):
                         raise
                     inputs.verify()
@@ -641,6 +644,8 @@ def install_application(
             if _read(application / "application.json") != declaration:
                 raise ValueError("prepared application declaration changed during construction")
             validate(candidate.slot)
+            if short_stage:
+                return {"state": "staged", "slot": str(candidate.slot), "version": version}
             if (
                 candidate.reused and not repair and not arguments
                 and not declaration.get("setup") and not declaration.get("start")
@@ -787,6 +792,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--native-inputs", action="store_true")
     mode.add_argument("--native-session", action="store_true")
     mode.add_argument("--install-application", action="store_true")
+    mode.add_argument("--stage-short-application", action="store_true",
+                      help="Explicitly stage an unpublished short application candidate")
     mode.add_argument("--native-current", action="store_true")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--uv", type=Path)
@@ -854,22 +861,22 @@ def main(argv: list[str] | None = None) -> int:
         args.root, args.uv, args.base_python, args.health_module,
         args.expected_runtime_version, args.expected_payload_hash,
     )
-    if args.native_session or args.install_application:
+    if args.native_session or args.install_application or args.stage_short_application:
         if args.payload is None or any(value is None for value in construction):
             parser.error("construction requires payload, root, uv, base Python, module and selection")
     elif any(value is not None for value in construction) or args.repair:
-        parser.error("construction arguments require --native-session or --install-application")
+        parser.error("construction arguments require a native or application construction mode")
     selected = select_project(args.install_source, args.component)
     if args.payload is not None and sources.read_source_identity(
         args.payload, selected.identity.package_version, plugin=args.component,
     ) != selected.identity:
         parser.error("invocation payload differs from selected installation source")
-    if args.install_application:
+    if args.install_application or args.stage_short_application:
         result = install_application(
             args.install_source, args.component, args.payload, args.root,
             uv=args.uv, base_python=args.base_python, health_module=args.health_module,
             expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-            arguments=tuple(args.arguments[1:]), repair=args.repair,
+            arguments=tuple(args.arguments[1:]), repair=args.repair, short_stage=args.stage_short_application,
             **({"global_bin": args.global_bin} if args.global_bin is not None else {}),
         )
         print(json.dumps(result, sort_keys=True))

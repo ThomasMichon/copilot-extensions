@@ -145,7 +145,7 @@ Common refusals and how to resolve them before proceeding:
 | `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
-| `fence-unreadable`, `fence-invalid` | Inspect the `writeFence` path and any read error in `--plan` or `--status`. Have the migration owner verify the writer and journal and resolve the I/O or invalid-record problem before re-planning. Do not remove or replace the fence to force progress. |
+| `fence-unreadable`, `fence-invalid` | Inspect `writeFence` in `--plan` or `--status`, then follow [orphan fence recovery](#recover-an-orphaned-write-fence). Do not remove or replace the fence to force progress. |
 | `stage-chat-host-unqualified` | Have the Chat deployment owner qualify a separate migration of the existing installation, including its hosting profile and data. A core-only Chat artifact is not a substitute for an existing host. |
 | `writer-lease-scan-failed` | The writer census is unavailable. Have the installation owner inspect the lease directory and restore readability before re-planning. Do not remove leases to force the migration through. |
 
@@ -153,6 +153,39 @@ Forward plans list `requiredApplicationExtras` for detected legacy application
 roles. An Index host requires `server` and `store`; a client-only Index needs
 neither. Preparation requests these extras and rejects a staged artifact that
 lacks them.
+
+### Recover an orphaned write fence
+
+When writers report an unreadable or invalid fence, inspect it without
+changing anything:
+
+```shell
+worktree-manager footprint migrate --status
+worktree-manager footprint migrate --repair-fence
+```
+
+Only if the preview says `ready: true`, and the installation owner approves
+the recovery, confirm the preview's `fingerprint` from the same profile:
+
+```shell
+worktree-manager footprint migrate --repair-fence --confirm-fence <fingerprint> --owner-session <session>
+```
+
+The command refuses if a runner may still migrate, maintenance is held, the
+original process may still write, or the observed fence has changed. Its
+owner witness covers the same file generation, including across renewals.
+An expired lease or an unrecognizable PID is not evidence that the owner
+exited. Older fences, non-file obstructions, unsupported filesystems or
+process domains (including a different Linux boot/PID namespace), and lost
+or damaged provenance may not be repairable by this command. Leave such
+fences closed and have the installation owner establish custody.
+
+On success the original file and a before/after `receipt.json` are in the
+reported private quarantine directory. Inspect the receipt and repeat
+`--status` before retrying writes. The repair does not rerun migration,
+change the selector, settle a launch, or release a separate selector-recovery
+hold. If a repair was interrupted, use its prepared receipt to inspect the
+source and destination before considering another action.
 
 ## Step 3 — Stop non-auto-quiesced writers through their owners
 
@@ -174,6 +207,23 @@ The resident Worktrees nudge hook holds its writer lease only while evaluating
 a callback. It yields without writing if the migration fence is already up.
 An in-flight writer remains visible until it finishes; finishing the nudge
 does not release a separate lifetime lease used by another writer.
+
+On Linux and macOS, the Python writer lease records the process's birth and,
+when available, the current boot and PID domain. Darwin lease birth values
+use native epoch microseconds, matching the migration census. Lease inventory
+and migration plan/status remain read-only by default. To inspect or prune
+provably stale Python leases outside a migration, use:
+
+```shell
+worktree-manager footprint leases
+worktree-manager footprint leases --confirm <fingerprint> --owner-session <session>
+```
+
+Confirmation uses user maintenance exclusion, rechecks the exact observation,
+and records which stale leases it removed. A missing domain, unreadable
+inventory, changed file, or live owner is not permission to remove anything.
+Older leases without the domain record are left alone by this command.
+Native PowerShell lease behavior is unchanged.
 
 Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`

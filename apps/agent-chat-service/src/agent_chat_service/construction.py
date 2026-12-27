@@ -57,6 +57,7 @@ def _engine() -> ModuleType:
             "installer_wheel_inputs", "installer_wheel_snapshot",
             "installer_provider_roots",
             "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
+            "installer_engine_short_slot",
         )
         if any(name in sys.modules for name in names):
             raise ClientError(

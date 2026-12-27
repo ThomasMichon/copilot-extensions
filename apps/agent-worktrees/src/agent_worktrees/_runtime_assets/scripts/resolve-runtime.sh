@@ -94,17 +94,54 @@ fi
 # (callers no-op) rather than write a side the copy already read.
 # AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
 _aw_fence_active() {
-  [ -f "$_aw_fdir/fence" ] || return 0
+  _aw_fence_id=""
+  [ -e "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ] || return 0
+  _aw_fence_id='?'
+  if [ ! -f "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ]; then return 0; fi
   _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
-  { read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra; } < "$_aw_fdir/fence" 2>/dev/null || true
+  _aw_bytes=$(LC_ALL=C od -An -v -tu1 -N4097 "$_aw_fdir/fence" 2>/dev/null) || return 0
+  # Cache exact bytes, not timestamps: a same-size in-place change still gets parsed.
+  if [ "$_aw_bytes" != "$_aw_fence_cached_bytes" ]; then
+    _aw_fence_cached_bytes=$_aw_bytes
+    _aw_fence_record=$(printf '%s\n' "$_aw_bytes" | LC_ALL=C awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          b = $i + 0
+          if (++n > 4096 || (b != 9 && b != 10 && b != 13 && (b < 32 || b > 126))) { bad = 1; exit }
+          text = text sprintf("%c", b)
+        }
+      }
+      END {
+        if (bad) exit 1
+        n = split(text, lines, "\n")
+        for (i = 1; i <= n; i++) {
+          $0 = lines[i]
+          gsub(/\r/, " ")
+          if (NF) {
+            if (seen++ || NF != 3) exit 1
+            record = $1 " " $2 " " $3
+          }
+        }
+        if (seen != 1) exit 1
+        print record
+      }
+    ') || _aw_fence_record=""
+  fi
+  read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra <<EOF
+$_aw_fence_record
+EOF
   case "$_aw_fpid" in ''|*[!0-9]*) return 0 ;; esac
   case "$_aw_fexp" in ''|*[!0-9]*) return 0 ;; esac
-  [ -n "$_aw_fid" ] && [ -z "$_aw_fextra" ] || return 0
+  if ! { [ "$_aw_fpid" -gt 0 ] && [ "$_aw_fpid" -le 2147483647 ] &&
+         [ "$_aw_fexp" -le 9223372036854775807 ] && [ -n "$_aw_fid" ] && [ -z "$_aw_fextra" ]; } 2>/dev/null; then
+    return 0
+  fi
+  _aw_fence_id=""
   [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fexp" ] || return 0
   # The migration's own children (its lifecycle verbs) are never fenced.
   [ "${COPILOT_FOOTPRINT_FENCE_OWNER:-}" != "$_aw_fid" ] || return 0
   kill -0 "$_aw_fpid" 2>/dev/null || [ -d "/proc/$_aw_fpid" ] || return 0
-  printf '%s' "$_aw_fid"
+  _aw_fence_id=$_aw_fid
 }
 
 _aw_follow_selector() {
@@ -152,7 +189,8 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${_aw_home:-}" ]; then
     "$_aw_suite/apps/agent-worktrees") _aw_side=new ;;
   esac
   if [ -n "$_aw_side" ] && [ -d "$_aw_fdir" ]; then
-    _aw_fence_id=$(_aw_fence_active)
+    _aw_fence_cached_bytes=""; _aw_fence_record=""
+    _aw_fence_active
     if [ -n "$_aw_fence_id" ]; then
       # Registered so the migration's drain does not count this caller as a writer;
       # bound to the migration and this process incarnation, never a reused PID.
@@ -175,12 +213,16 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${_aw_home:-}" ]; then
       while [ -n "$_aw_fence_id" ] &&
             [ "$(date +%s 2>/dev/null || echo 0)" -lt "$_aw_fence_deadline" ]; do
         sleep 0.25 2>/dev/null || sleep 1
-        _aw_fence_id=$(_aw_fence_active)
+        _aw_fence_active
       done
       rm -f "$_aw_fdir/fence-waiters/$$" 2>/dev/null || true
       [ -z "$_aw_sub_pid" ] || [ "$_aw_sub_pid" = "$$" ] || rm -f "$_aw_fdir/fence-waiters/$_aw_sub_pid" 2>/dev/null || true
       if [ -n "$_aw_fence_id" ]; then
-        printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
+        if [ "$_aw_fence_id" = '?' ]; then
+          printf '%s\n' "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'" >&2
+        else
+          printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
+        fi
         _aw_follow_blocked=1
         AW_FENCED="$_aw_fence_id"
       fi
@@ -460,6 +502,7 @@ if [ "${AGENT_RT_RESOLVE_TRACE_MODE:-}" = ready ] &&
 fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
   _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
+  _aw_bytes _aw_fence_cached_bytes _aw_fence_record \
   _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_rid _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
   _aw_self_src _aw_self_bin _aw_app_cand _aw_published_root _aw_np _aw_np_prefix _aw_r_norm _aw_ppid _aw_sub_pid \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \

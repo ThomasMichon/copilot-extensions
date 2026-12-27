@@ -39,7 +39,6 @@ from . import footprint_migration_state as states
 
 FORWARD = "legacy-to-new"
 BACKWARD = "new-to-legacy"
-_REFUSED, _STOPPED, _FAILED = 2, 3, 1
 _FOREIGN_SHOWN = 20
 # Drain-and-rebuild rounds before a still-changing state map stops the migration.
 _SETTLE_ROUNDS = 3
@@ -87,6 +86,7 @@ class Context:
     forwarded: bool = False
     # Keeps the fence up from just before the selector may move until the migration ends.
     heartbeat: follow.FenceHeartbeat | None = None
+    fence_expiry: int | None = None
     # Held maintenance: its token admits this migration's own lifecycle verbs.
     maintenance: Maintenance | None = field(default=None, repr=False)
     legacy_shims: bool | None = None  # Forward-switch legacy shims (None = default/env).
@@ -514,7 +514,7 @@ def _fence(context: Context) -> None:
     seconds = _fence_window(context)
     # Lifecycle verbs this process runs go through the same resolvers: never fence them.
     os.environ[follow.FENCE_OWNER_ENV] = context.migration_id
-    follow.raise_fence(context.home, context.migration_id, seconds)
+    context.fence_expiry = follow.raise_fence(context.home, context.migration_id, seconds)
     context.emit("fence: raised")
 
 
@@ -522,28 +522,31 @@ def _fence_window(context: Context) -> float:
     return context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
 
 
-def _renew_fence(context: Context) -> None:
-    """Keep the fence up, or stop: once it lapsed, fenced writers may have resumed."""
-    try:
-        held = follow.renew_fence(context.home, context.migration_id, _fence_window(context))
-    except OSError as error:
-        raise RuntimeError(f"write fence could not be renewed: {error}") from error
-    if not held:
-        raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
-
-
-def _fence_ticker(context: Context) -> Callable[[], None]:
-    return follow.renewal_ticker(lambda: _renew_fence(context), _FENCE_RENEW_SECONDS)
-
-
 def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
-    """Renew the fence before the selector moves; a lapsed one fails the copy."""
+    """Keep the fence up or journal the refusal before copying/switching further."""
+    retries: list[str] = []
     try:
-        _renew_fence(context)
-    except RuntimeError:
-        journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
-        states.write_journal(context.home, journal)
-        raise
+        context.fence_expiry = follow.renew_fence(
+            context.home, context.migration_id, _fence_window(context), known_expiry=context.fence_expiry,
+            report_retry=lambda error: retries.append(f"{type(error).__name__}: {error}"),
+        )
+    except OSError as error:
+        retries.append(f"{type(error).__name__}: {error}")
+        journal.update(state="failed", problems=[{"reason": "fence-renewal-unconfirmed"}])
+        raise RuntimeError(f"write fence could not be renewed: {error}") from error
+    else:
+        if context.fence_expiry is None:
+            journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
+            raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
+    finally:
+        if retries:
+            journal.setdefault("fenceRenewalErrors", []).extend(retries)
+        if retries or journal.get("state") == "failed":
+            states.write_journal(context.home, journal)
+
+
+def _fence_ticker(context: Context, journal: dict[str, Any]) -> Callable[[], None]:
+    return follow.renewal_ticker(lambda: _hold_or_fail(context, journal), _FENCE_RENEW_SECONDS)
 
 
 def _drain(context: Context) -> processes.Census:
@@ -827,10 +830,9 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
-        tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_forward(home, context.state, journal, tick)
+        states.copy_forward(home, context.state, journal, _fence_ticker(context, journal))
         context.record("copy", {"files": len(journal["entries"])})
         _switch_and_verify(context, steps, journal, "new", "legacy")
         journal["state"] = "applied"
@@ -860,10 +862,9 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
-        tick = _fence_ticker(context)
         journal = states.new_journal(home, BACKWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_back(home, context.state, applied, journal, tick)
+        states.copy_back(home, context.state, applied, journal, _fence_ticker(context, journal))
         context.record("copy", {
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
@@ -916,17 +917,9 @@ def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[st
             "receipt": str(path)}
 
 
-def _exit_code(result: dict[str, Any]) -> int:
-    outcome = result.get("outcome")
-    if result.get("mode") in ("plan", "status") or outcome in (
-        "applied", "rolled-back", "detached", "launch-settled",
-    ):
-        return 0
-    return {"refused": _REFUSED, "stopped-before-copy": _STOPPED}.get(str(outcome), _FAILED)
-
-
 _parser = _cli.parser
 _runner_arguments = _cli.runner_arguments
+_exit_code = _cli.exit_code
 
 
 def _detach(home: Path, args: argparse.Namespace, steps: Steps,
@@ -954,19 +947,13 @@ def _detach(home: Path, args: argparse.Namespace, steps: Steps,
 def main(argv: list[str] | None = None) -> int:
     from .footprint_migration_receivers import RealFootprints, ReceiverSteps
 
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if not 0 <= args.drain_timeout <= 3600:
-        parser.error("--drain-timeout must be seconds in [0, 3600]")
-    if (args.detach or args.runner_of is not None) and not (args.apply or args.rollback):
-        parser.error("--detach applies to --apply or --rollback")
-    if args.detach and args.runner_of is not None:
-        parser.error("--detach starts a runner; it cannot be one")
-    if args.footprint is not None and (args.source or args.ref):
-        parser.error("--footprint is already prepared; --source and --ref prepare one")
+    args = _cli.parse_arguments(argv)
+    if args.command == "leases":
+        from .footprint_lease_cleanup import main as leases
+
+        return leases(args)
     home = Path.home()
-    if args.status or args.settle_launch:
-        result = detaching.status(home) if args.status else detaching.settle(home)
+    if (result := _cli.inspection(home, args)) is not None:
         print(json.dumps(result, indent=2))
         return _exit_code(result)
     footprint = None if args.footprint is None else args.footprint.absolute()

@@ -46,6 +46,43 @@ import materialize_source_applications
     assert result.returncode == 0, result.stderr[-1500:]
 
 
+@pytest.mark.parametrize(("manifest", "bundle"), [
+    ("plugins/agent-worktrees/packaged-assets.json", "project-manager-release"),
+    ("worktree-manager/packaged-assets.json", "runtime-input-provider"),
+    ("worktree-manager/packaged-assets.json", "runtime-source-tools"),
+])
+def test_packaged_source_installer_imports_without_checkout(
+    manifest: str, bundle: str, tmp_path: Path,
+) -> None:
+    prefix = Path("scripts") / bundle
+    for group in json.loads((ROOT / manifest).read_bytes())["groups"]:
+        payload = Path(group["payloadDir"])
+        if not payload.is_relative_to(prefix):
+            continue
+        for name in map(Path, group["files"]):
+            if name.suffix == ".py":
+                target = tmp_path / payload / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / group["canonicalDir"] / name, target)
+    probe = """
+import sys
+from pathlib import Path
+bundle = Path(sys.argv[1])
+engine = bundle / "libs" / "installer-engine"
+sys.path.insert(0, str(engine))
+import install_source
+import installer_engine_short_slot
+assert Path(install_source.__file__).samefile(engine / "install_source.py")
+assert Path(installer_engine_short_slot.__file__).samefile(engine / "installer_engine_short_slot.py")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe, str(tmp_path / prefix)], cwd=tmp_path,
+        capture_output=True, text=True, timeout=30, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
 def test_packaged_source_tools_ship_the_trusted_runtime_resource_inputs() -> None:
     import plugin_runtime_resources as resources
 
