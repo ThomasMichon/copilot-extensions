@@ -320,6 +320,9 @@ def translate_sdk_event(
     if sdk_type == "assistant.turn_end":
         return [("turn_complete", _out({"stop_reason": None}))]
 
+    if sdk_type in {"assistant.turn_start", "session.autopilot_stopped", "session.error", "permission.completed",
+                    "session.start", "session.resume", "session.shutdown"}:
+        return [("represented_turn_boundary", _out({"kind": sdk_type}))]
     if sdk_type == "permission.requested":
         # READ-ONLY: deliberately omit ``requestId`` so a remote viewer cannot
         # respond -- approval stays with the human at the terminal. This is the

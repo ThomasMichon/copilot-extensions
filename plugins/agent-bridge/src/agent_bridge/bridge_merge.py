@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .bridge_turn_observation import BridgeTurnObservation
+
 
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     """Prefer positive current evidence without turning history into ownership."""
@@ -133,6 +135,11 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             }
         ),
     )
+    exact_live = [
+        row for row in ordered
+        if native and not ambiguous and row.get("live") is True and row.get("session_id") == native
+    ]
+    merged.update(_merge_turn(exact_live, primary))
     if any("active" in row for row in ordered):
         matching = [row for row in ordered if native and row.get("session_id") == native]
         activity = {row["active"] for row in matching if type(row.get("active")) is bool}
@@ -183,3 +190,24 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             retained_managed_session_id=None,
         )
     return merged, conflict
+
+
+def _merge_turn(exact_live: list[dict[str, Any]], primary: dict[str, Any]) -> dict[str, Any]:
+    projected = BridgeTurnObservation().model_dump()
+    if not exact_live:
+        return projected
+    observed = [row for row in exact_live if row.get("turn_state_source") in {"registration", "managed", "mux"}]
+    source = max(
+        observed,
+        key=lambda row: (row.get("turn_state_source") != "mux",
+                         str(row.get("last_activity_at") or "")),
+        default=primary if primary in exact_live else {},
+    )
+    projected.update({key: source.get(key) for key in projected if key != "undelivered_inbox_depth"})
+    depths = [
+        row["undelivered_inbox_depth"] for row in (primary, *exact_live)
+        if row in exact_live and type(row.get("undelivered_inbox_depth")) is int
+    ]
+    if depths:
+        projected["undelivered_inbox_depth"] = depths[0]
+    return projected

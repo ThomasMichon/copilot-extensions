@@ -170,6 +170,30 @@ published native identity is `native_identity_unconfirmed`; its `worktree_id`
 is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
+### Turn state and inbox observation
+
+`list --fleet --json` and `show --json` distinguish process presence from the
+conversation's work. `turn_state` is `busy`, `idle`, `input_required`,
+`autopilot_stopped`, `error`, or `null`. `turn_state_source` names the
+registration, managed controller, or mux observation. `last_activity_at` is
+UTC ISO-8601 or `null`; it is not the time the roster was sampled. A
+heartbeat or an SDK acceptance alone does not prove a new model turn.
+
+For a local candidate without a known turn, Bridge verifies the exact
+session-to-pane binding and reads a bounded tail from that session's own
+event file on the serving host. It checks that the binding has not changed
+and ignores events from older processes or subagents. Mere pane presence is
+not a state. If the owner, current evidence, or scan budget is unavailable,
+the turn stays unknown. Older servers may omit these additive fields.
+
+`undelivered_inbox_depth` counts unresolved ordinary input not yet
+SDK-accepted. It is `0` only for an observed empty registered inbox, and
+`null` when that observation is unavailable. It excludes accepted but
+unconsumed input and control messages. An idle row with nonzero depth is
+attention evidence; the roster does not resend or wake sessions. The
+`live-sessions` list and exact registration views expose the same observation
+under `turn_observation`, keeping the legacy turn and timestamp types.
+
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or
 guessing an SSH alias. Missing, not-ready and unsupported provider routes are

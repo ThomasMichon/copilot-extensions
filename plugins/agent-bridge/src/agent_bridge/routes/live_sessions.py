@@ -35,7 +35,6 @@ from ..models import (
     LiveProgressRequest,
     LiveSessionInfo,
     LiveSessionListResponse,
-    LiveSessionVenue,
     RegisterLiveSessionRequest,
     SendMessageRequest,
     SendMessageResult,
@@ -52,6 +51,15 @@ from ..live_controls import (
 )
 from .. import live_backfill as _backfill
 from ..live_message_receipts import admission_evidence, record_consumption
+from ..live_registration_info import (
+    live_liveness,
+    observed_infos,
+    parse_progress as _parse_progress,
+    parse_venue as _parse_venue,
+    to_info as _to_info,
+    with_local_mux,
+)
+from ..bridge_observations import local_machine
 from ..plugin_readiness import (
     READINESS_CONTROL, PluginReadinessError, PluginReadinessRequest,
     PluginReadinessResult, wait_plugin_readiness,
@@ -78,8 +86,7 @@ from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
 
-#: A running turn with no activity for longer than this reads as "stalled".
-_TURN_STALL_SECONDS = 90.0
+_live_liveness = live_liveness
 
 if TYPE_CHECKING:
     from ..db import Database
@@ -145,85 +152,6 @@ def _result_history(request: Request, session_id: str) -> tuple[EventLog | None,
 
 def _resolve_registration(db: Database, ref: str) -> dict[str, Any] | None:
     return resolve_registration_target(db, ref)[0]
-
-
-def _live_liveness(row: dict[str, Any], *, now: float | None = None) -> str | None:
-    """Compute a friendly liveness label from turn-state + activity recency.
-
-    ``active`` (running, recent), ``stalled`` (running but silent past the
-    threshold -- the mid-turn-stall signal), ``idle`` (last turn ended), or None
-    when the session has pushed no turn signal yet.
-    """
-    turn_state = row.get("turn_state")
-    if not turn_state:
-        return None
-    if turn_state == "idle":
-        return "idle"
-    if turn_state == "running":
-        last = row.get("last_activity_at")
-        ts = time.time() if now is None else now
-        if isinstance(last, (int, float)) and ts - last > _TURN_STALL_SECONDS:
-            return "stalled"
-        return "active"
-    return cast(str, turn_state)
-
-
-def _parse_progress(raw: Any) -> dict[str, Any] | None:
-    """Parse the stored ``latest_progress`` JSON string into an object, or None."""
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _parse_venue(raw: Any) -> LiveSessionVenue | None:
-    """Parse the stored ``venue`` JSON string into a model, or None.
-
-    Malformed/legacy-shaped stored JSON reads back as "no venue" rather than
-    raising -- this is read-side reattach guidance, not an admission gate.
-    """
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return LiveSessionVenue(**data)
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
-    from ..dispatch_cli_origin import inspect
-
-    return LiveSessionInfo(
-        session_id=row["session_id"],
-        machine=row.get("machine"),
-        cwd=row.get("cwd"),
-        worktree_id=row.get("worktree_id"),
-        repo=row.get("repo"),
-        branch=row.get("branch"),
-        pid=row.get("pid"),
-        role=row.get("role"),
-        driven_by=row.get("driven_by"),
-        dispatch_origin=inspect(row),
-        status=row.get("status") or "live",
-        turn_state=row.get("turn_state"),
-        last_activity_at=row.get("last_activity_at"),
-        last_turn_completed_at=row.get("last_turn_completed_at"),
-        liveness=_live_liveness(row),
-        latest_progress=_parse_progress(row.get("latest_progress")),
-        cli_mode=bool(row.get("cli_mode")),
-        venue=_parse_venue(row.get("venue")),
-        registered_at=row["registered_at"],
-        updated_at=row["updated_at"],
-    )
 
 
 def _require_finite_start(started: float | None) -> None:
@@ -381,7 +309,16 @@ async def list_live_sessions(
     """
     db = _db(request)
     rows = db.list_live_sessions(worktree_id=worktree_id, include_dead=include_dead)
-    return LiveSessionListResponse(live_sessions=[_to_info(r) for r in rows])
+    store = getattr(request.app.state, "live_event_store", None)
+    infos = observed_infos(db, rows, store)
+    return LiveSessionListResponse(live_sessions=await with_local_mux(
+        infos, local_machine(getattr(request.app.state, "resolver", None)),
+    ))
+
+
+async def _observed_live_info(request: Request, row: dict[str, Any]) -> LiveSessionInfo:
+    infos = observed_infos(_db(request), [row], getattr(request.app.state, "live_event_store", None))
+    return (await with_local_mux(infos, local_machine(getattr(request.app.state, "resolver", None))))[0]
 
 
 @router.get("/resolve", response_model=LiveSessionInfo)
@@ -406,7 +343,7 @@ async def resolve_live_session(handle: str, request: Request, qualified_peer: bo
         raise HTTPException(
             status_code=404, detail="no live session for handle"
         )
-    return _to_info(row)
+    return await _observed_live_info(request, row)
 
 
 @router.get("/result-target", response_model=LiveResultTarget)
@@ -429,7 +366,7 @@ async def get_live_session(session_id: str, request: Request) -> LiveSessionInfo
     row = db.get_live_session(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    return _to_info(row)
+    return await _observed_live_info(request, row)
 
 
 @router.get(

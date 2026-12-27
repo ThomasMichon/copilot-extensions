@@ -383,7 +383,7 @@ async def inventory(
     from .inventory_freshness import Snapshot
     from .live_delivery_state import OBSERVATION_TTL
     from .routes import worktrees
-    from .routes.live_sessions import _to_info
+    from .live_registration_info import observed_infos
     from .routes.sessions import _session_info
 
     manager = request.app.state.session_manager
@@ -487,6 +487,7 @@ async def inventory(
     observed_process_map: dict[str, Any] = {}
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
+        store = getattr(request.app.state, "live_event_store", None)
         raw_registrations = {row["session_id"]: row for row in registrations}
         delivery_state = getattr(request.app.state, "live_delivery_state", None)
         if delivery_state is not None:
@@ -501,11 +502,11 @@ async def inventory(
                 )
         else:
             observed_processes = set()
-        for row in registrations:
+        for live_info in observed_infos(manager.db, registrations, store):
             targets.append({
-                "kind": "live", "handle": row["session_id"], "sources": ["extension"],
-                "registration": _to_info(row).model_dump(mode="json"),
-                **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
+                "kind": "live", "handle": live_info.session_id, "sources": ["extension"],
+                "registration": live_info.model_dump(mode="json"),
+                **({"native_process_observed": True} if live_info.session_id in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}
     except sqlite3.Error as exc:

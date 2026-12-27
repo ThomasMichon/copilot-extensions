@@ -74,10 +74,13 @@ def command(args: argparse.Namespace) -> None:
         hosting = row.get("hosting", "unknown")
         if hosting_reason := row.get("hosting_reason"):
             hosting = f"{hosting}({hosting_reason})"
+        turn = f" turn={row['turn_state']}" if row.get("turn_state") else ""
+        depth = row.get("undelivered_inbox_depth")
+        inbox = f" inbox={depth}" if type(depth) is int and depth else ""
         print(
             f"{handle}/{row['handle']} [{row['status']}] "
             f"{hosting}/{row.get('transport', 'unknown')} "
-            f"control={row['control']}{project}"
+            f"control={row['control']}{project}{turn}{inbox}"
             f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
         )
     candidates = result.get("unlisted_live", [])
@@ -128,7 +131,8 @@ def show(args: argparse.Namespace) -> None:
     route = row.get("route") or {}
     host = route.get("host") or row.get("machine") or "unknown-host"
     print(f"{host}/{row['handle']} [{row['status']}] control={row['control']}")
-    for key in ("session_id", "hosting", "hosting_reason", "transport", "directory", "title"):
+    for key in ("session_id", "hosting", "hosting_reason", "transport", "directory", "title",
+                "turn_state", "turn_state_source", "last_activity_at", "undelivered_inbox_depth"):
         if row.get(key) is not None:
             print(f"  {key}: {row[key]}")
     if not result["complete"]:

@@ -1,0 +1,9 @@
+{
+  "comment": "Expose exact conversation turn state and undelivered inbox depth in Bridge inventory",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

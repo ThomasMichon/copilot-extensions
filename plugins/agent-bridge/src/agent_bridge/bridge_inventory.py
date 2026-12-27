@@ -479,6 +479,17 @@ def _project(
     hosting, hosting_reason = _resolve_hosting(
         mode_session, host, metadata, registration, mux_obs, is_live=is_live,
     )
+    from .bridge_turn_observation import BridgeTurnObservation, managed_turn, registered_turn
+
+    activity = BridgeTurnObservation()
+    if is_live is True and not ambiguous:
+        if registration:
+            value = registration.get("turn_observation")
+            activity = (
+                BridgeTurnObservation.model_validate(value) if isinstance(value, dict) else registered_turn(registration)
+            )
+        elif native is not None and current.get("acp_session_id") == native:
+            activity = managed_turn(current)
     return {
         "handle": handle,
         "session_id": None if ambiguous else native,
@@ -509,6 +520,7 @@ def _project(
         "live": is_live,
         "active": active,
         "activity_reason": activity_reason,
+        **activity.model_dump(),
         "hosting": hosting,
         "hosting_reason": hosting_reason,
         "transport": transport,
@@ -720,6 +732,7 @@ async def inventory(
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
+    from .bridge_turn_observation import observe_mux_turns
     from .routes.sessions import _session_info
 
     if scope.get("include_archived") is True:
@@ -768,6 +781,7 @@ async def inventory(
     if local_only and host is None:
         sources["local_identity"] = {"availability": "unavailable", "reason": "identity_unknown"}
     report = project_bridges(targets, sources, **scope)
+    await observe_mux_turns(report["bridges"], host)
     report["host"] = host
     if local_only:
         report["source_freshness_version"] = 1

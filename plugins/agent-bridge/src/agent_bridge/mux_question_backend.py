@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from typing import Any
 
 from agent_procutil import no_window_kwargs
@@ -18,12 +19,19 @@ from .session_lifecycle_cli import _agent_worktrees_launch_prefix
 class LocalMux:
     """Resolve each observation from the selected local Worktrees owner."""
 
+    def __init__(self, *, deadline: float | None = None) -> None:
+        self._deadline = deadline
+
     def run(self, argv: list[str]) -> str:
         """Bound each captured subprocess and never invoke a shell."""
+        timeout = min(10.0, self._deadline - time.monotonic()) if self._deadline is not None else 10.0
+        if timeout <= 0:
+            raise MuxQuestionError("mux observation budget exhausted")
+        env = {**os.environ, "AGENT_WORKTREES_NO_SELFPROVISION": "1"} if self._deadline is not None else None
         try:
-            result = subprocess.run(
+            result: subprocess.CompletedProcess[str] = subprocess.run(
                 argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                encoding="utf-8", errors="strict", timeout=10, **no_window_kwargs(),
+                encoding="utf-8", errors="strict", timeout=timeout, env=env, **no_window_kwargs(),
             )
         except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             raise MuxQuestionError("mux command unavailable or outcome unverified") from exc

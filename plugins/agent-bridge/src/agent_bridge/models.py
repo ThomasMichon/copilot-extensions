@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
+from .bridge_turn_observation import BridgeTurnObservation
 from .decision_config import DecisionRouterConfig
 from .federation_config import FederationHubConfig, FederationSpokeConfig
 
@@ -491,6 +492,7 @@ class LiveSessionInfo(BaseModel):
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
     last_activity_at: float | None = None
+    turn_observation: BridgeTurnObservation | None = None
     #: Timestamp of the most recent observed root ``assistant.turn_end``,
     #: tracked separately from inbound-message ``last_activity_at``.
     last_turn_completed_at: float | None = None
