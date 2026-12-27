@@ -671,8 +671,9 @@ def _leases(home: Path) -> list[str]:
 
 
 @pytest.mark.usefixtures("hook_env")
+@pytest.mark.parametrize("include_cwd", [False, True])
 def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
-    home: Path, monkeypatch: pytest.MonkeyPatch,
+    home: Path, monkeypatch: pytest.MonkeyPatch, include_cwd: bool,
 ) -> None:
     from agent_worktrees import __main__ as core
     from agent_worktrees import config, git_ops
@@ -717,7 +718,10 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     monkeypatch.setattr(cache, "activate_hook_project", lambda *_args: None)
 
     def post() -> None:
-        core._resident_hook_decision("postToolUse", {"cwd": str(checkout)}, segment_cache=cache, policy=policy)
+        payload = {"workingDirectory": str(checkout)}
+        if include_cwd:
+            payload["cwd"] = str(home / "other-checkout")
+        core._resident_hook_decision("postToolUse", payload, segment_cache=cache, policy=policy)
 
     post()
     assert _leases(home) == []

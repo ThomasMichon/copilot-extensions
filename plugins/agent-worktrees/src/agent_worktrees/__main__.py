@@ -81,7 +81,7 @@ import socket as _socket
 import subprocess as subprocess
 import threading as threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
@@ -4248,7 +4248,7 @@ class _ResidentHookPolicy:
         try:
             forwarded = getattr(module, "forwarded_env", None)
             text = module.decide(
-                payload, env=forwarded(payload) if callable(forwarded) else None,
+                {**payload, "cwd": _hook_payload_cwd(payload)}, env=forwarded(payload) if callable(forwarded) else None,
                 home=Path.home(), tracking_lookup=find_record, deadline=deadline, resident=True,
             )
         except Exception:
@@ -4256,19 +4256,22 @@ class _ResidentHookPolicy:
         return {"additionalContext": text} if text else {}
 
     def binding_nudge(self, decide: Callable[..., Any], cwd: str, deadline: float | None) -> dict[str, Any]:
+        from contextlib import contextmanager
+
         from .install_root import home_dir
 
-        runtime = self._module("hook_runtime.py")
-        scope = getattr(runtime, "resident_writer_scope", None)
-        if runtime is None or not callable(scope):
-            return {}
-        home = home_dir()
-        with scope(home) as admitted:
-            if admitted:
-                return cast(dict[str, Any], decide(
-                    cwd, deadline=deadline, follow=lambda path: runtime.follow_project_path(home, path),
-                ))
-        return {}
+        @contextmanager
+        def follow_scope() -> Iterator[Callable[[Path], Path | None] | None]:
+            runtime = self._module("hook_runtime.py")
+            scope = getattr(runtime, "resident_writer_scope", None)
+            if runtime is None or not callable(scope):
+                yield None
+                return
+            home = home_dir()
+            with scope(home) as admitted:
+                yield (lambda path: runtime.follow_project_path(home, path)) if admitted else None
+
+        return cast(dict[str, Any], decide(cwd, deadline=deadline, scope=follow_scope()))
 
     def native_batch_targets(self, payload: dict[str, Any], *, include_shell: bool = False) -> list[str] | None:
         from .hook_ipc import HookUnavailable

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import sys
-from typing import Any, Callable, cast
+from typing import Any, Callable, ContextManager, cast
 
 from . import activity, launch_native_observation, native_lifecycle_source, output, profile_assignment, sessions, tracking, worktree_identity, worktree_trust
 from . import config as cfg, hook_ipc, session_liveness, session_registration_context
@@ -793,49 +794,50 @@ def cmd_note_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _bind_nudge_decision(cwd: str, *, deadline: float | None = None, follow: Callable[[Path], Path | None] | None = None) -> dict[str, Any]:
+def _bind_nudge_decision(cwd: str, *, deadline: float | None = None, scope: ContextManager[Callable[[Path], Path | None] | None] | None = None) -> dict[str, Any]:
     """Return the advisory bind reminder without importing a CLI subprocess."""
     import time as _time
 
     try:
-        _activate_project_for_path(cwd)
-        directory = cfg.tracking_dir() if follow is None else follow(cfg.tracking_dir())
-        if directory is None:
-            return {}
-        wt_id = tracking.find_worktree_id_by_cwd(cwd) if follow is None else tracking.find_worktree_id_by_cwd(cwd, directory=directory)
-        if not wt_id:
-            return {}
-        yaml_path = directory / f"{wt_id}.yaml"
-        if not yaml_path.exists():
-            return {}
-        record = tracking.load_record(yaml_path)
-        if not _bind_nudge_should_fire(record):
-            return {}
-
-        stamp = yaml_path.with_suffix(".bind-nudge-at")
-        now = _time.time()
-        try:
-            if stamp.exists() and (now - stamp.stat().st_mtime) < _BIND_NUDGE_COOLDOWN_S:
+        with scope if scope is not None else nullcontext(None) as follow:
+            _activate_project_for_path(cwd)
+            directory = cfg.tracking_dir() if scope is None else follow(cfg.tracking_dir()) if follow else None
+            if directory is None:
                 return {}
-        except Exception:
-            pass
+            wt_id = tracking.find_worktree_id_by_cwd(cwd) if scope is None else tracking.find_worktree_id_by_cwd(cwd, directory=directory)
+            if not wt_id:
+                return {}
+            yaml_path = directory / f"{wt_id}.yaml"
+            if not yaml_path.exists():
+                return {}
+            record = tracking.load_record(yaml_path)
+            if not _bind_nudge_should_fire(record):
+                return {}
 
-        wdir = record.worktree_path or cwd
-        msg = (
-            "[agent-worktrees] This worktree has no session bound on record, but "
-            "you are working in it -- so its live tracking (status bar, picker) is "
-            "inactive. If you started here (or changed directory in) without being "
-            "registered, restore the binding by running:\n"
-            f"    agent-worktrees bind-session --worktree-dir={wdir}\n"
-            "This is a one-time declaration; once bound, this reminder stops."
-        )
-        if deadline is not None and _time.time() >= deadline:
-            return {}
-        try:
-            stamp.write_text(str(now), encoding="utf-8")
-        except Exception:
-            pass
-        return {"additionalContext": msg}
+            stamp = yaml_path.with_suffix(".bind-nudge-at")
+            now = _time.time()
+            try:
+                if stamp.exists() and (now - stamp.stat().st_mtime) < _BIND_NUDGE_COOLDOWN_S:
+                    return {}
+            except Exception:
+                pass
+
+            wdir = record.worktree_path or cwd
+            msg = (
+                "[agent-worktrees] This worktree has no session bound on record, but "
+                "you are working in it -- so its live tracking (status bar, picker) is "
+                "inactive. If you started here (or changed directory in) without being "
+                "registered, restore the binding by running:\n"
+                f"    agent-worktrees bind-session --worktree-dir={wdir}\n"
+                "This is a one-time declaration; once bound, this reminder stops."
+            )
+            if deadline is not None and _time.time() >= deadline:
+                return {}
+            try:
+                stamp.write_text(str(now), encoding="utf-8")
+            except Exception:
+                pass
+            return {"additionalContext": msg}
     except Exception:
         return {}
 
