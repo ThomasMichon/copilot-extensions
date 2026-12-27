@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve explicitly supplied POSIX environments across the caller-owned supervisor.",
-  "changes": [
-    {
-      "plugin": "libs/agent-procutil",
-      "type": "dev"
-    }
-  ]
-}

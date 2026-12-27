@@ -1,9 +1,0 @@
-{
-  "comment": "Bound best-effort session-host-state discovery without changing owning-driver errors.",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Preview and quarantine provably orphaned migration fences, and retry copy-time fence I/O within its safety margin.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

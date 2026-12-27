@@ -1,9 +1,0 @@
-{
-  "comment": "Use the selected Bridge state and Worktrees registry roots for ordinary and separately profiled clients.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

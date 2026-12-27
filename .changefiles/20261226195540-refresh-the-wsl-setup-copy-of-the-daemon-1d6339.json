@@ -1,9 +1,0 @@
-{
-  "comment": "Refresh the WSL setup copy of the daemon lifecycle archive",
-  "changes": [
-    {
-      "plugin": "wsl-setup",
-      "type": "dev"
-    }
-  ]
-}

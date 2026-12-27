@@ -1,9 +1,0 @@
-{
-  "comment": "Restore isolated Agent Machines test collection and portable fixture execution.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

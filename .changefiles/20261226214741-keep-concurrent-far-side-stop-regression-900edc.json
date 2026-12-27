@@ -1,9 +1,0 @@
-{
-  "comment": "Keep concurrent far-side stop regression controls independent of real CodeSpace account credentials.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

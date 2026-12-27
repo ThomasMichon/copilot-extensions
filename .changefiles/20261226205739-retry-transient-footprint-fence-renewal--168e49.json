@@ -1,9 +1,0 @@
-{
-  "comment": "Retry transient footprint fence renewal failures without reviving an expired or replaced fence, and report fence state before migration.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

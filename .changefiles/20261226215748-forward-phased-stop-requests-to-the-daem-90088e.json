@@ -1,9 +1,0 @@
-{
-  "comment": "Forward phased stop requests to the daemon for known sessions",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

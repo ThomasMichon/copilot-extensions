@@ -1,9 +1,0 @@
-{
-  "comment": "Avoid redundant release inventory calls for complete candidate preparation",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

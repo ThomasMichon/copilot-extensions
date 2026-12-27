@@ -1,9 +1,0 @@
-{
-  "comment": "Refresh current Session Host wire and preference authority capture evidence.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

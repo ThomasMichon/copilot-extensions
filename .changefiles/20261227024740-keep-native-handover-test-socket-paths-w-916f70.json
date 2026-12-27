@@ -1,9 +1,0 @@
-{
-  "comment": "Keep native handover test socket paths within the platform limit",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}
