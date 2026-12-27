@@ -320,6 +320,9 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             })
         if context.direction == BACKWARD and applied is None:
             refusals.append({"step": "plan", "reason": "no-applied-migration"})
+    write_fence = follow.describe_fence(home)
+    if write_fence["state"] in {"unreadable", "invalid"}:
+        refusals.append({"step": "drain", "reason": f"fence-{write_fence['state']}"})
     if os.path.lexists(states.suite_root(home) / "maintenance"):
         refusals.append({"step": "maintenance", "reason": "maintenance-active"})
     try:
@@ -348,7 +351,7 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
     if incoming_refusal is not None:
         refusals.append(incoming_refusal)
     report = {
-        "direction": context.direction, "home": str(home), "selector": selector,
+        "direction": context.direction, "home": str(home), "selector": selector, "writeFence": write_fence,
         "staged": states.staged_apps(home), "stateMap": state_summary,
         "processes": found.report() if found is not None else None,
         "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in context.holders],
@@ -478,7 +481,7 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
             else:
-                services.finish_deferred_restore(context, steps, result, _run)
+                services.finish_deferred_restore(context, steps, result, _run, maintenance=maintenance)
         if context.progress_error is not None:
             result["progressError"] = context.progress_error
     return {**base, "migrationId": context.migration_id, "ownerSessionId": owner,
@@ -530,16 +533,7 @@ def _renew_fence(context: Context) -> None:
 
 
 def _fence_ticker(context: Context) -> Callable[[], None]:
-    """Renew the fence now, then at most every ``_FENCE_RENEW_SECONDS`` while copying."""
-    _renew_fence(context)
-    last = [follow.now()]
-
-    def tick() -> None:
-        if follow.now() - last[0] >= _FENCE_RENEW_SECONDS:
-            _renew_fence(context)
-            last[0] = follow.now()
-
-    return tick
+    return follow.renewal_ticker(lambda: _renew_fence(context), _FENCE_RENEW_SECONDS)
 
 
 def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
@@ -559,13 +553,6 @@ def _drain(context: Context) -> processes.Census:
     )
 
 
-def _stopped(found: processes.Census) -> dict[str, Any]:
-    return {
-        "outcome": "stopped-before-copy", "reason": "writers-still-running",
-        "holders": [_process_record(process) for process in found.holders],
-    }
-
-
 def _settle(context: Context) -> dict[str, Any] | None:
     """Drain writers, then rebuild the state map from what they left behind.
 
@@ -583,7 +570,10 @@ def _settle(context: Context) -> dict[str, Any] | None:
                     "detail": str(error)}
         context.record("drain", found.report())
         if found.holders:
-            return _stopped(found)
+            return {
+                "outcome": "stopped-before-copy", "reason": "writers-still-running",
+                "holders": [_process_record(process) for process in found.holders],
+            }
         rebuilt = states.build_map(context.home)
         if rebuilt.refusals:
             return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
@@ -615,6 +605,8 @@ def _observed_selector(home: Path) -> tuple[str | None, str | None]:
 
 def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     """The operator's steps once the selected footprint could not be read back."""
+    if context.uncertain == "lifecycle-cleanup-unconfirmed":
+        return "Verify and settle the outstanding lifecycle command before releasing maintenance or retrying migration."
     starts = []
     for app in _quiesced(context):
         try:
@@ -653,7 +645,8 @@ def _publish(context: Context) -> None:
     )
 
 
-def _record_restart_options(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+def _record_restarts(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+    journal["restart"] = owed
     opts = {app: list(v) for app, v in context.restart_options.items() if app in owed and v}
     if opts:
         journal["restartOptions"] = opts
@@ -674,16 +667,14 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
             field="shimRestoreError", prefix="", restart=owed,
         )
         if held is not None:
-            _record_restart_options(context, journal, owed)
+            _record_restarts(context, journal, owed)
             context.uncertain, context.recover_to = held
             return
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
-        owed = _quiesced(context)
-        journal["restart"] = owed
-        _record_restart_options(context, journal, owed)
+        _record_restarts(context, journal, _quiesced(context))
 
 
 def _switch_and_verify(
@@ -726,9 +717,19 @@ def _switch_and_verify(
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
+        if context.uncertain == "lifecycle-cleanup-unconfirmed":
+            journal.update(state="switched", uncertainty=context.uncertain, error=str(error))
+            _record_restarts(context, journal, _quiesced(context))
+            states.write_journal(home, journal)
+            raise
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:
+            if context.uncertain == "lifecycle-cleanup-unconfirmed":
+                journal.update(state="switched", uncertainty=context.uncertain, compensationError=str(compensation))
+                _record_restarts(context, journal, _quiesced(context))
+                states.write_journal(home, journal)
+                raise
             # The incoming footprint may still be live: keep the selector and stay switched.
             journal.update(state="switched", error=f"{type(error).__name__}: {error}",
                            compensationError=f"{type(compensation).__name__}: {compensation}")

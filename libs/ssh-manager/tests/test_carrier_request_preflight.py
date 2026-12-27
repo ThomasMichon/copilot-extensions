@@ -9,10 +9,27 @@ import pytest
 
 from ssh_manager.carrier import (
     CarrierProtocolError, Envelope, EnvelopeType, PersistentCarrier,
-    decode_envelope, read_envelope,
+    decode_envelope, encode_envelope, read_envelope,
 )
 
 fixtures = importlib.import_module("tests.test_carrier")
+
+
+@pytest.mark.parametrize("body", [
+    b'{"type":"heartbeat","type":"heartbeat"}',
+    b'{"type":"response","payload":{"reading":0,"reading":1}}',
+    b'{"type":"response","payload":{"reading":NaN}}',
+    b'{"type":"response","payload":{"reading":1e500}}',
+])
+def test_carrier_rejects_ambiguous_or_nonfinite_json(body: bytes) -> None:
+    with pytest.raises(CarrierProtocolError, match="not valid UTF-8 JSON") as rejected:
+        decode_envelope(body)
+    assert rejected.value.__context__ is None
+
+
+def test_carrier_does_not_emit_nonfinite_json() -> None:
+    with pytest.raises(CarrierProtocolError, match="not JSON serializable"):
+        encode_envelope(Envelope(EnvelopeType.RESPONSE, payload={"reading": float("inf")}))
 
 
 @pytest.mark.asyncio

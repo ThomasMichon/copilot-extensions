@@ -13,7 +13,7 @@ from test_codespaces_installer_bootstrap import (
     Seed, _quote, prepared_uninstall_python as prepared_uninstall_python,
     seed as seed, support,
 )
-from test_codespaces_installer_construction import _function, _run
+from test_codespaces_installer_construction import _function, _run, measure_candidate_files
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"), pytest.mark.effect("process"),
@@ -69,6 +69,7 @@ def test_bridge_application_construction(
         "Path(os.environ['BOOTSTRAP_PROOF']).write_text(json.dumps(list(sys.version_info[:3])))"
     )
     samples = []
+    footprints = []
     for sample in range(2 if scenario == "build" else 1):
         candidate = seed.root / "versions" / f"candidate-{sample}"
         if action == "legacy":
@@ -138,8 +139,12 @@ def test_bridge_application_construction(
             assert not proof.exists() and not (candidate / "pyvenv.cfg").exists()
         assert all(Path(path).read_bytes() == value for path, value in before.items())
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+        footprint = measure_candidate_files(candidate)
+        assert (footprint["logical_bytes"] > 0) == (scenario == "build")
+        footprints.append(footprint)
     record_property("bridge_application_construction", json.dumps({
         "shell": shell, "materialized": materialized, "action": action, "scenario": scenario,
         "bootstrap_python": "3.10.20", "application_python": "3.12.16",
         "network": "disabled", "samples_seconds": samples, "ambient_calls": 0,
+        "candidate_files": footprints,
     }, sort_keys=True))

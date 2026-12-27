@@ -19,13 +19,14 @@ import argparse
 import json
 import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
-from . import fragment_registry, host_restore, ssh_profile
 from . import explore as explore_mod
+from . import fragment_registry, host_restore, ssh_profile
 from . import mesh as mesh_mod
 from . import mesh_refresh as mesh_refresh_mod
 from . import probe as probe_mod
@@ -111,43 +112,121 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
 
 
 _VERIFY_MAX_WORKERS = 16
+_RECENT_PROFILE_WINDOW_NS = 120 * 1_000_000_000
+
+
+def _recent_profile_note(
+    report: object,
+    alias: str,
+    *,
+    now_ns: int | None = None,
+) -> str:
+    """Note when the alias's managed fragment was generated very recently."""
+    entries = getattr(report, "entries", None)
+    if not isinstance(entries, Mapping):
+        return ""
+    folded = alias.casefold()
+    newest_ns: int | None = None
+    for fragment in entries.values():
+        aliases = getattr(fragment, "aliases", ())
+        if not any(isinstance(item, str) and item.casefold() == folded for item in aliases):
+            continue
+        identity = getattr(fragment, "file_identity", None)
+        modified_ns = getattr(identity, "modified_ns", None)
+        if isinstance(modified_ns, int) and (newest_ns is None or modified_ns > newest_ns):
+            newest_ns = modified_ns
+    if newest_ns is None:
+        return ""
+    current_ns = time.time_ns() if now_ns is None else now_ns
+    age_ns = current_ns - newest_ns
+    if age_ns < 0 or age_ns > _RECENT_PROFILE_WINDOW_NS:
+        return ""
+    age_seconds = age_ns // 1_000_000_000
+    if age_seconds == 0:
+        return "profile generated <1s ago"
+    return f"profile generated {age_seconds}s ago"
+
+
+def _format_unreachable(
+    name: str,
+    result: probe_mod.ProbeResult,
+    *,
+    profile_note: str = "",
+) -> str:
+    details: list[str] = []
+    if result.reason:
+        details.append(result.reason)
+    if result.attempts > 1:
+        details.append(f"after {result.attempts} attempts")
+    if profile_note:
+        details.append(profile_note)
+    if details:
+        return f"[FAIL] {name} unreachable: {'; '.join(details)}"
+    return f"[FAIL] {name} unreachable"
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.names:
         print("agent-ssh verify: at least one host name is required", file=sys.stderr)
         return 2
+    if args.timeout <= 0:
+        print("agent-ssh verify: --timeout must be > 0", file=sys.stderr)
+        return 2
+    retries: int = getattr(args, "retries", probe_mod.DEFAULT_VERIFY_RETRIES)
+    if retries < 0:
+        print("agent-ssh verify: --retries must be >= 0", file=sys.stderr)
+        return 2
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
     names: list[str] = list(args.names)
     permitted: list[bool] = [report.permits_probe(name) for name in names]
     probe_indices = [idx for idx, ok in enumerate(permitted) if ok]
-    probe_results: dict[int, bool] = {}
+    probe_results: dict[int, probe_mod.ProbeResult] = {}
+    custom_probe_alias = probe_alias is not probe_mod.probe_alias
+    custom_probe_aliases = probe_mod.probe_aliases is not probe_mod._ORIG_PROBE_ALIASES
     if len(probe_indices) == 1:
         idx = probe_indices[0]
-        probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
+        if custom_probe_alias:
+            probe_results[idx] = probe_mod.ProbeResult(
+                reachable=bool(probe_alias(names[idx], args.timeout))
+            )
+        else:
+            probe_results[idx] = probe_mod.probe_alias_detail(
+                names[idx], args.timeout, retries=retries
+            )
     elif len(probe_indices) > 1:
         worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
-        use_async_batch = probe_alias is probe_mod.probe_alias and probe_mod.supports_async_batch()
-        if use_async_batch:
-            ordered = probe_mod.probe_aliases(
+        use_async_batch = not custom_probe_alias and probe_mod.supports_async_batch()
+        if use_async_batch and custom_probe_aliases:
+            ordered_bools = probe_mod.probe_aliases(
                 [names[idx] for idx in probe_indices],
                 args.timeout,
                 max_workers=worker_count,
             )
-            for idx, reachable in zip(probe_indices, ordered, strict=True):
-                probe_results[idx] = bool(reachable)
+            for idx, reachable in zip(probe_indices, ordered_bools, strict=True):
+                probe_results[idx] = probe_mod.ProbeResult(reachable=bool(reachable))
+        elif use_async_batch:
+            ordered_details = probe_mod.probe_aliases_detail(
+                [names[idx] for idx in probe_indices],
+                args.timeout,
+                max_workers=worker_count,
+                retries=retries,
+            )
+            for idx, detail in zip(probe_indices, ordered_details, strict=True):
+                probe_results[idx] = detail
         else:
             cancel_event = threading.Event()
 
-            def _run_probe(alias: str) -> bool:
+            def _run_probe(alias: str) -> probe_mod.ProbeResult:
                 if cancel_event.is_set():
-                    return False
-                return bool(probe_alias(alias, args.timeout))
+                    return probe_mod.ProbeResult(reachable=False)
+                if custom_probe_alias:
+                    return probe_mod.ProbeResult(reachable=bool(probe_alias(alias, args.timeout)))
+                return probe_mod.probe_alias_detail(alias, args.timeout, retries=retries)
 
             pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify")
             interrupted = False
             try:
-                futures: list[tuple[int, Future[bool]]] = [
+                futures: list[tuple[int, Future[probe_mod.ProbeResult]]] = [
                     (idx, pool.submit(_run_probe, names[idx]))
                     for idx in probe_indices
                 ]
@@ -170,10 +249,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             )
             rc = 1
             continue
-        if probe_results[idx]:
+        result = probe_results[idx]
+        if result.reachable:
             print(f"[OK]   {name} reachable")
         else:
-            print(f"[FAIL] {name} unreachable")
+            profile_note = _recent_profile_note(report, name)
+            print(_format_unreachable(name, result, profile_note=profile_note))
             rc = 1
     return rc
 
@@ -453,6 +534,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify = sub.add_parser("verify", help="Probe SSH reachability by host alias.")
     verify.add_argument("--timeout", type=int, default=8, help="SSH ConnectTimeout seconds.")
+    verify.add_argument(
+        "--retries",
+        type=int,
+        default=probe_mod.DEFAULT_VERIFY_RETRIES,
+        help=(
+            "Bounded retry attempts after a transient failure "
+            f"(default: {probe_mod.DEFAULT_VERIFY_RETRIES}; 0 disables retries)."
+        ),
+    )
     verify.add_argument(
         "--config-d",
         type=Path,

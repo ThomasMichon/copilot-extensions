@@ -50,6 +50,14 @@ promoted source, observed command frontdoors, registration layers, application
 markers, and process references separate; a successful command means the
 report was produced, not that the profile is converged.
 
+On the new footprint, add `--inspect-late-writes` to compare previously
+journaled worktree tracking and launch-attempt files with the copied versions.
+It reports legacy-only edits, two-sided divergence, and a missing target for a
+changed legacy file. It checks at most 128 pairs and only ordinary files up to
+128 KiB; an unreadable or larger journal makes the evidence unavailable. A
+partial or empty result does not prove that no legacy writer remains. This
+preview does not reconcile anything or report newly created files or databases.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
@@ -125,6 +133,7 @@ Common refusals and how to resolve them before proceeding:
 | `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
+| `fence-unreadable`, `fence-invalid` | Inspect the `writeFence` path and any read error in `--plan` or `--status`. Have the migration owner verify the writer and journal and resolve the I/O or invalid-record problem before re-planning. Do not remove or replace the fence to force progress. |
 | `stage-chat-host-unqualified` | Have the Chat deployment owner qualify a separate migration of the existing installation, including its hosting profile and data. A core-only Chat artifact is not a substitute for an existing host. |
 | `writer-lease-scan-failed` | The writer census is unavailable. Have the installation owner inspect the lease directory and restore readability before re-planning. Do not remove leases to force the migration through. |
 
@@ -137,7 +146,18 @@ lacks them.
 
 `footprint migrate` automatically stops and restarts declared service receivers
 (`agent-worktrees`, `agent-dispatch` coordinator, `agent-index`, `agent-vault`)
-and holds user-modifiable legacy autostart registrations. Three writer classes
+and holds user-modifiable legacy autostart registrations. A timed-out lifecycle
+command settles its owned command tree before reporting a timeout. It does not
+kill a service that deliberately detached from that tree. If cleanup cannot
+be confirmed, do not release maintenance or start compensation until the
+outstanding command has been settled. For a timed-out start,
+the receipt and `services.log` record any observed service PIDs on the selected
+side. Those PIDs are observations, not proof of ancestry or permission to kill
+or retry them. Finite verbs keep a bounded diagnostic excerpt; service start
+and Manager hand-off append to `services.log` directly so inherited output
+remains writable after the command exits. A failed switch or deferred restore
+records cleanup uncertainty without erasing which footprint was selected.
+Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:
 

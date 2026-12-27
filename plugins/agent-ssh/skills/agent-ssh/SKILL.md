@@ -140,9 +140,12 @@ agent-ssh verify --timeout 8 machine-a machine-b
 ```
 
 A failure is fail-safe: the host is not considered reachable until the probe
-succeeds. A confirmed-stale managed alias is rejected before the network probe;
-ordinary connection failure remains reachability status and does not classify
-the fragment as stale.
+succeeds. `verify` retries transient probe failures a bounded number of times
+(`--retries`, default `2`; `0` disables retries) before reporting a sanitized
+failure reason (and noting when the managed profile was just generated). A
+confirmed-stale managed alias is rejected before the network probe; ordinary
+connection failure remains reachability status and does not classify the
+fragment as stale.
 
 ### Windows SSH stalls and diagnostic interference
 

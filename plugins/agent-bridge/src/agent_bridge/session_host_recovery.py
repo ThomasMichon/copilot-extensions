@@ -181,7 +181,7 @@ class _SessionHostRecoveryMixin:
                 recovered,
             )
         self._prune_dead_hosts()
-        self._finish_interrupted_retirements()
+        await self._finish_interrupted_retirements()
         reattached = 0
         now = time.time()
         for rec in self._live_host_records():
@@ -248,7 +248,7 @@ class _SessionHostRecoveryMixin:
                                     HostDisposition.FORCE_REAP):
                 # REAP_STOPPED rests on a child-liveness reading, so a hosted
                 # launch needs exit evidence; FORCE_REAP is the age policy.
-                self._reap_unless_busy(
+                await self._reap_unless_busy(
                     rec, plan.reason,
                     require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
                 )
@@ -280,7 +280,7 @@ class _SessionHostRecoveryMixin:
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
                 # Orphan policy (no session to own it), not a liveness reading.
-                self._reap_unless_busy(
+                await self._reap_unless_busy(
                     rec, "no adoptable session on reattach", require_exit=False,
                 )
                 continue

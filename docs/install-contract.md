@@ -5235,6 +5235,9 @@ previous tree; a mismatch at that linearization point rolls publication back.
 
 ### Inert exact-profile preparation
 
+For operator evidence, feed lag, licensing boundaries, and retention or
+rollback decisions, see [Operating governed Python artifacts](governed-artifact-operations.md).
+
 `tools/runtime_profile.py` provides a repository-only versioned exact-record
 validator and pure selector. It is not shipped in runtime payloads or invoked
 by an installer. Its [reviewed contract](../efforts/active/governed-python-artifact-promotion/exact-profile-contract.md)
@@ -6148,6 +6151,11 @@ Artifact-profile association separately retains its attested manifest,
 whole-profile binding and exact third-party acquisition subset. Artifact mode
 requires live admission custody and travels through the same governance
 handover; it does not weaken the independent managed-publication gate.
+The Worktrees consumer refuses third-party receipts that only list wheel
+names and digests: the governed feed-policy ID and each selected file's feed,
+upload time, delivery origins, size and non-withdrawn admission state must
+survive the handover. This is a consistency check, not a substitute for live
+feed and retained-byte verification.
 
 The lifecycle's optional `input_verifier` keeps a caller's live verification
 callback in that caller while the actual candidate interpreter owns publication.

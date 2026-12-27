@@ -501,7 +501,7 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
         advice.append("nothing changed: resolve the refusals, then retry")
     elif not result.get("uncertain"):
         advice.append(_failed_advice(result, selector))
-    if result.get("restoreError"):
+    if result.get("restoreError") and not result.get("uncertain"):
         advice.append(
             f"deferred service restoration failed ({result['restoreError']}): "
             "start the affected service manually (e.g. 'agent-bridge service start')"
@@ -613,10 +613,12 @@ def status(
     home: Path, enumerator: processes.Enumerator = processes.enumerate_processes,
 ) -> dict[str, Any]:
     """The runner's state, receipt summary and the last progress lines."""
+    from .footprint_follow import describe_fence
+
     folder = runner_dir(home)
     state = read_state(home)
     report: dict[str, Any] = {"action": "footprint-migrate", "mode": "status",
-                              "runnerDir": str(folder), "state": state}
+                              "runnerDir": str(folder), "state": state, "writeFence": describe_fence(home)}
     if state is None:
         report["outcome"] = "no-runner"
         return report

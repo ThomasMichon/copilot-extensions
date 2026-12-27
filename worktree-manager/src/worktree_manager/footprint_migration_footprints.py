@@ -7,6 +7,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,28 +255,66 @@ def refresh_promoted_overlays(
     }
 
 
-def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+def run_logged(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+    may_detach: bool = False,
+) -> int:
     """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
-    import agent_procutil
+    from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
+
+    from . import footprint_migration_command
 
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as stream:
-        stream.write(f"$ {' '.join(argv)}\n".encode())
-        stream.flush()
+    def log_line(line: str) -> None:
+        with log.open("ab") as stream:
+            stream.write((line + "\n").encode("utf-8", errors="replace"))
+
+    log_line(f"$ {' '.join(argv)}")
+    captured = None
+    if not may_detach:
+        descriptor, name = tempfile.mkstemp(prefix=".lifecycle-output-", dir=log.parent)
+        os.close(descriptor)
+        captured = Path(name)
+    settled = True
+    try:
+        completed = run_installation_owned(
+            [sys.executable, "-I", "-S", "-B", footprint_migration_command.__file__,
+             "retain" if captured is not None else "append", str(captured or log), *argv],
+            env=dict(env), timeout=timeout, max_stdout_bytes=65536, max_stderr_bytes=65536,
+        )
+        result = completed.returncode
+        if result == 0 and os.name == "posix":
+            # Child output goes only to the journal; stdout here belongs to the wrapper.
+            prefix, _, frame = (completed.stdout or "").strip().partition(":")
+            if prefix == "lifecycle-signal" and frame.isascii() and frame.isdecimal() and len(frame) <= 3 and 0 < int(frame) < 256:
+                result = -int(frame)
+        notice = f"-> exit {result}"
+    except subprocess.TimeoutExpired:
+        result, notice = _TIMED_OUT, f"-> timeout ({timeout}s); owned command settled, exit {_TIMED_OUT}"
+    except OwnedCleanupError as error:
         try:
-            completed = subprocess.run(
-                list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=stream,
-                stderr=subprocess.STDOUT, timeout=timeout, check=False,
-                **agent_procutil.no_window_kwargs(),
-            )
-        except subprocess.TimeoutExpired:
-            stream.write(f"-> timeout ({timeout}s), exit {_TIMED_OUT}\n".encode())
-            return _TIMED_OUT
-        except OSError as error:
-            stream.write(f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}\n".encode())
-            return _UNLAUNCHABLE
-        stream.write(f"-> exit {completed.returncode}\n".encode())
-    return completed.returncode
+            error.retry_cleanup(deadline=time.monotonic() + 2.0)
+        except Exception as retry:
+            settled = False
+            with contextlib.suppress(OSError):
+                log_line(f"-> owned command settlement unconfirmed; retained output: {(captured or log).name}")
+            raise error from retry
+        result, notice = _UNLAUNCHABLE, "-> owned command settled on cleanup retry; command result unavailable"
+    except OSError as error:
+        result, notice = _UNLAUNCHABLE, f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}"
+    finally:
+        if settled and captured is not None:
+            try:
+                with captured.open("rb") as source, log.open("ab") as target:
+                    data = source.read(footprint_migration_command.OUTPUT_BYTES + 1)
+                    target.write(data[:footprint_migration_command.OUTPUT_BYTES])
+                    if len(data) > footprint_migration_command.OUTPUT_BYTES:
+                        target.write(b"\n-> lifecycle output truncated\n")
+            finally:
+                with contextlib.suppress(OSError):
+                    captured.unlink()
+    log_line(notice)
+    return result
 
 
 def retire_other(root: Path) -> dict[str, Any]:
