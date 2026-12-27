@@ -633,13 +633,33 @@ def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadabl
 
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
-def test_resolver_refuses_a_malformed_fence_with_status_guidance(home: Path, shell: str) -> None:
+@pytest.mark.parametrize("record", [b"damaged fence\n", b"1 1 fixture-owner\ndamaged trailing fields\n"])
+def test_resolver_refuses_a_malformed_fence_with_status_guidance(
+    home: Path, shell: str, record: bytes,
+) -> None:
     _publish(home, "new")
     fence = _fence(home, os.getpid())
-    fence.write_bytes(b"damaged fence\n")
+    fence.write_bytes(record)
     python, fenced, err, _ = _fenced_resolve(shell, home, AGENT_RT_FENCE_WAIT="0")
     assert (python, fenced) == ("", "?"), err
     assert "worktree-manager footprint migrate --status" in err
+
+
+def test_powershell_readers_refuse_a_link_to_an_expired_fence(home: Path) -> None:
+    _publish(home, "new")
+    fence = _fence(home, os.getpid(), expires=1)
+    target = fence.with_name("expired-fixture")
+    fence.rename(target)
+    try:
+        fence.symlink_to(target)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("fixture cannot create a symlink without Developer Mode")
+        raise
+    python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "worktree-manager footprint migrate --status" in err
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
 
 
 def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None:

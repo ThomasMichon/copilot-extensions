@@ -674,6 +674,9 @@ function Get-ActiveMigrationFenceId {
     $parts = $null
     for ($i = 0; $i -lt 50 -and $null -eq $parts; $i++) {
         try {
+            $attrs = [IO.File]::GetAttributes($Path)
+            if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+                [IO.FileInfo]::new($Path).Length -gt 4096) { return '?' }
             $parts = [IO.File]::ReadAllText($Path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
             return ''

@@ -97,7 +97,17 @@ _aw_fence_active() {
   [ -e "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ] || return 0
   if [ ! -f "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ]; then printf '?'; return 0; fi
   _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
-  { read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra; } < "$_aw_fdir/fence" 2>/dev/null || true
+  _aw_record=$(LC_ALL=C head -c 4097 "$_aw_fdir/fence" 2>/dev/null && printf '.') || { printf '?'; return 0; }
+  [ "${#_aw_record}" -le 4097 ] || { printf '?'; return 0; }
+  _aw_record=${_aw_record%.}
+  _aw_record=$(printf '%s\n' "$_aw_record" | LC_ALL=C awk '
+    { gsub(/\r/, " ") }
+    NF { if (seen++ || NF != 3) exit 1; record = $1 " " $2 " " $3 }
+    END { if (seen != 1 || record == "") exit 1; print record }
+  ') || { printf '?'; return 0; }
+  read -r _aw_fpid _aw_fexp _aw_fid _aw_fextra <<EOF
+$_aw_record
+EOF
   case "$_aw_fpid" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
   case "$_aw_fexp" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
   if ! { [ "$_aw_fpid" -gt 0 ] && [ "$_aw_fpid" -le 2147483647 ] &&

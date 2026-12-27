@@ -483,10 +483,18 @@ else
 fi
 
 _fallback_fence_active() {
-    local fdir="$1" fpid="" fexp="" fid="" fextra=""
+    local fdir="$1" fpid="" fexp="" fid="" fextra="" record=""
     [[ -e "$fdir/fence" || -L "$fdir/fence" ]] || return 0
     if [[ ! -f "$fdir/fence" || -L "$fdir/fence" ]]; then printf '?'; return 0; fi
-    { read -r fpid fexp fid fextra; } < "$fdir/fence" 2>/dev/null || true
+    record=$(LC_ALL=C head -c 4097 "$fdir/fence" 2>/dev/null && printf '.') || { printf '?'; return 0; }
+    [ "${#record}" -le 4097 ] || { printf '?'; return 0; }
+    record=${record%.}
+    record=$(printf '%s\n' "$record" | LC_ALL=C awk '
+        { gsub(/\r/, " ") }
+        NF { if (seen++ || NF != 3) exit 1; record = $1 " " $2 " " $3 }
+        END { if (seen != 1 || record == "") exit 1; print record }
+    ') || { printf '?'; return 0; }
+    read -r fpid fexp fid fextra <<< "$record"
     case "$fpid" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
     case "$fexp" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
     if ! { [ "$fpid" -gt 0 ] && [ "$fpid" -le 2147483647 ] &&

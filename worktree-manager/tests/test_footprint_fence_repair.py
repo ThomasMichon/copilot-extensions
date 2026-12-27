@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
 import sys
+from ctypes import wintypes
 from pathlib import Path
+from types import SimpleNamespace
 from typing import IO, Any, cast
+from unittest.mock import Mock
 
 import pytest
 from _footprint_migration_fixtures import isolate_home
 
 from worktree_manager import footprint_fence_owner as owners
 from worktree_manager import footprint_fence_repair as repair
+from worktree_manager import footprint_fence_win32 as win32
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detached
@@ -106,6 +111,48 @@ def test_fence_owner_exit_is_proved_across_processes(home: Path) -> None:
     )
     before = repair.repair(home, None)
     assert before["ready"] and before["owner"]["state"] in {"exited", "reused"}, before
+
+
+@pytest.mark.parametrize(("opened", "query", "expected"), [
+    (True, "live", "live"), (True, "reused", "reused"), (True, "exited", "exited"),
+    (True, "no-times", "unknown"), (True, "no-exit-code", "unknown"),
+    (False, "access-denied", "unknown"), (False, "missing", "exited"),
+])
+def test_windows_native_owner_probe_and_repair_admission(
+    home: Path, fence: Path, monkeypatch: pytest.MonkeyPatch, opened: bool, query: str, expected: str,
+) -> None:
+    def times(_handle: int, created: Any, *_unused: Any) -> bool:
+        cast(Any, ctypes.cast(created, ctypes.POINTER(wintypes.FILETIME))).contents.dwLowDateTime = (
+            124 if query == "reused" else 123
+        )
+        return query != "no-times"
+
+    def exit_code(_handle: int, output: Any) -> bool:
+        cast(Any, ctypes.cast(output, ctypes.POINTER(wintypes.DWORD))).contents.value = (
+            1 if query == "exited" else 259
+        )
+        return query != "no-exit-code"
+
+    kernel = SimpleNamespace(
+        OpenProcess=Mock(return_value=7 if opened else 0), GetProcessTimes=Mock(side_effect=times),
+        GetExitCodeProcess=Mock(side_effect=exit_code), CloseHandle=Mock(),
+    )
+    with monkeypatch.context() as native:
+        native.setattr(win32, "sys", SimpleNamespace(platform="win32"))
+        native.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+        native.setattr(ctypes, "get_last_error", lambda: 87 if query == "missing" else 5, raising=False)
+        result = win32.process_state(os.getpid(), "123")
+
+    assert result == expected
+    if opened:
+        kernel.CloseHandle.assert_called_once_with(7)
+    else:
+        kernel.CloseHandle.assert_not_called()
+    fence.write_bytes(b"damaged fence\n")
+    monkeypatch.setattr(owners, "process_state", lambda *_: result)
+    preview = repair.repair(home, None)
+    assert preview["ready"] is (expected in {"exited", "reused"})
+    assert fence.is_file()
 
 
 def test_repair_refuses_obstruction_and_malformed_legacy_fence(home: Path) -> None:

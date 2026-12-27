@@ -362,9 +362,16 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     if (-not [IO.Directory]::Exists($folder)) { return $Runtime }
     # A fence being replaced can be briefly unreadable; one that stays unreadable holds this reader.
     $fence = $null
+    $fencePath = [IO.Path]::Combine($folder, 'fence')
     for ($attempt = 0; $attempt -lt 50 -and $null -eq $fence; $attempt++) {
         try {
-            $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+            $attrs = [IO.File]::GetAttributes($fencePath)
+            if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+                [IO.FileInfo]::new($fencePath).Length -gt 4096) {
+                $fence = @()
+                break
+            }
+            $fence = [IO.File]::ReadAllText($fencePath).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
             break
         } catch {
