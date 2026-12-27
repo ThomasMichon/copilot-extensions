@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_procutil.owned_process import OwnedCleanupError
+
 from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_preflight as preflight_mod
@@ -86,6 +88,7 @@ class ReceiverSteps:
         self.owed: list[str] = []
         self.started: list[str] = []
         self._incoming_start_blocked: bool = False
+        self._lifecycle_cleanup: OwnedCleanupError | None = None
         self.activated = False
         self.activation_failed = False
         self.incoming_snapshot: Path | None = None
@@ -235,6 +238,8 @@ class ReceiverSteps:
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
         extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
     ) -> int:
+        if self._lifecycle_cleanup is not None:
+            raise self._lifecycle_cleanup
         if side is not None:
             path, pin_root = services.side_launcher(context.home, app, side)
             env = services.side_environment(
@@ -250,11 +255,16 @@ class ReceiverSteps:
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
-        return self.runner(
-            services.launcher_argv(path, verb),
-            lifecycle.admitted_environment(env, token),
-            self.service_timeout, log,
-        )
+        try:
+            return self.runner(
+                services.launcher_argv(path, verb),
+                lifecycle.admitted_environment(env, token),
+                self.service_timeout, log,
+            )
+        except OwnedCleanupError as error:
+            self._lifecycle_cleanup = error
+            context.uncertain = "lifecycle-cleanup-unconfirmed"
+            raise
 
     def _stop(
         self, context: Context, apps: Sequence[str],
@@ -286,6 +296,8 @@ class ReceiverSteps:
             except StepFailed as error:
                 error.partial.update(partial)
                 raise
+            except OwnedCleanupError:
+                raise
             except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
                 raise StepFailed([f"{app} stop failed: {_failure(error)}"], partial) from error
             if code not in (0, _NOT_RUNNING.get(app)):
@@ -312,7 +324,8 @@ class ReceiverSteps:
         found = processes.census(
             context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
         )
-        return [process.pid for process in services.services(found.holders).get(app, ())]
+        matches = services.service(app).matches
+        return [process.pid for process in found.holders if matches(process)]
 
     def _options(
         self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
@@ -367,6 +380,8 @@ class ReceiverSteps:
             offset = log.stat().st_size if log.is_file() else 0
             try:
                 code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
+            except OwnedCleanupError:
+                raise
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue

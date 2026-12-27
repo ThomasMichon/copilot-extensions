@@ -132,7 +132,9 @@ Common refusals and how to resolve them before proceeding:
 (`agent-worktrees`, `agent-dispatch` coordinator, `agent-index`, `agent-vault`)
 and holds user-modifiable legacy autostart registrations. A timed-out lifecycle
 command settles its owned command tree before reporting a timeout. It does not
-kill a service that deliberately detached from that tree. For a timed-out start,
+kill a service that deliberately detached from that tree. If cleanup cannot
+be confirmed, do not release maintenance or start compensation until the
+outstanding command has been settled. For a timed-out start,
 the receipt and `services.log` record any observed service PIDs on the selected
 side. Those PIDs are observations, not proof of ancestry or permission to kill
 or retry them. Three writer classes

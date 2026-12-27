@@ -525,16 +525,7 @@ def _renew_fence(context: Context) -> None:
 
 
 def _fence_ticker(context: Context) -> Callable[[], None]:
-    """Renew the fence now, then at most every ``_FENCE_RENEW_SECONDS`` while copying."""
-    _renew_fence(context)
-    last = [follow.now()]
-
-    def tick() -> None:
-        if follow.now() - last[0] >= _FENCE_RENEW_SECONDS:
-            _renew_fence(context)
-            last[0] = follow.now()
-
-    return tick
+    return follow.renewal_ticker(lambda: _renew_fence(context), _FENCE_RENEW_SECONDS)
 
 
 def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
@@ -613,6 +604,8 @@ def _observed_selector(home: Path) -> tuple[str | None, str | None]:
 
 def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     """The operator's steps once the selected footprint could not be read back."""
+    if context.uncertain == "lifecycle-cleanup-unconfirmed":
+        return "Verify and settle the outstanding lifecycle command before releasing maintenance or retrying migration."
     starts = []
     for app in _quiesced(context):
         try:
@@ -724,9 +717,17 @@ def _switch_and_verify(
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
+        if context.uncertain == "lifecycle-cleanup-unconfirmed":
+            journal.update(state=context.uncertain, error=str(error))
+            states.write_journal(home, journal)
+            raise
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:
+            if context.uncertain == "lifecycle-cleanup-unconfirmed":
+                journal.update(state=context.uncertain, compensationError=str(compensation))
+                states.write_journal(home, journal)
+                raise
             # The incoming footprint may still be live: keep the selector and stay switched.
             journal.update(state="switched", error=f"{type(error).__name__}: {error}",
                            compensationError=f"{type(compensation).__name__}: {compensation}")

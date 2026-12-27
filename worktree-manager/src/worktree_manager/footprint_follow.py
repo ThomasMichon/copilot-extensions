@@ -66,7 +66,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 MARKER = "footprint-follow: 1"
 SCHEMA = "copilot-extensions.footprint-follow"
@@ -298,6 +298,20 @@ def _clear_waiters(home: Path) -> None:
 def now() -> float:
     """Wall-clock seconds; fence expiries are epoch seconds other processes compare."""
     return time.time()
+
+
+def renewal_ticker(renew: Callable[[], None], interval: float) -> Callable[[], None]:
+    """Renew now and then at most once per copy interval."""
+    renew()
+    last = now()
+
+    def tick() -> None:
+        nonlocal last
+        if now() - last >= interval:
+            renew()
+            last = now()
+
+    return tick
 
 
 def raise_fence(home: Path, migration_id: str, seconds: float) -> None:

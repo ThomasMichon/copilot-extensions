@@ -1995,10 +1995,71 @@ def test_lifecycle_timeout_retires_the_owned_helper(tmp_path: Path) -> None:
     assert "owned command settled" in log.read_text(encoding="utf-8")
 
 
+def test_lifecycle_logging_retains_bounded_binary_output_without_failing(tmp_path: Path) -> None:
+    from worktree_manager.footprint_migration_command import OUTPUT_BYTES
+
+    log = tmp_path / "services.log"
+    code = (
+        "import sys; sys.stderr.buffer.write(bytes([255])); sys.stderr.buffer.flush(); "
+        "sys.stdout.buffer.write(bytes([254]) + b'x' * (2 << 20))"
+    )
+    assert receivers.run_logged([sys.executable, "-c", code], dict(os.environ), 60, log) == 0
+    result = log.read_bytes()
+    assert b"\xff\xfe" in result and b"lifecycle output truncated" in result
+    assert result.endswith(b"-> exit 0\n") and len(result) < OUTPUT_BYTES + 512
+
+
+def test_lifecycle_cleanup_retry_never_relaunches_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from agent_procutil import owned_process
+
+    calls: list[str] = []
+
+    def retry(deadline: float) -> None:
+        assert 0 < deadline - time.monotonic() <= 2.0
+        calls.append("settle")
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("launch")
+        raise owned_process.OwnedCleanupError(None, cleanup_retry=retry)
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", refuse)
+    log = tmp_path / "services.log"
+    assert receivers.run_logged(["fixture-launcher"], {}, 60, log) == 127
+    assert calls == ["launch", "settle"]
+    assert "command result unavailable" in log.read_text(encoding="utf-8")
+
+
+def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    failure = OwnedCleanupError(None)
+    calls: list[list[str]] = []
+
+    def unsettled(argv: Sequence[str], _env: Mapping[str, str], _timeout: float, _log: Path) -> int:
+        calls.append(list(argv))
+        raise failure
+
+    steps = receivers.ReceiverSteps(footprints=FakeFootprints(home, DISPATCH), runner=unsettled)
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert result["outcome"] == "failed"
+    assert result["uncertain"] == result["resumeSkipped"] == "lifecycle-cleanup-unconfirmed"
+    assert result["maintenance"]["released"] is False
+    assert len(calls) == 1
+    assert steps._lifecycle_cleanup is failure
+
+
 def test_timed_out_start_reports_a_detached_service_without_replaying(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dispatch_profile(home)
+    install_launcher(home, "agent-bridge", "legacy bridge launcher\n")
     calls: list[list[str]] = []
 
     def timeout(argv: Sequence[str], _env: Mapping[str, str], _timeout: float, log: Path) -> int:
@@ -2006,18 +2067,16 @@ def test_timed_out_start_reports_a_detached_service_without_replaying(
         write(log, "synthetic timeout\n")
         return 124
 
-    def observe(_context: migration.Context, app: str, *, incoming: bool) -> list[int]:
-        assert app == "agent-dispatch" and not incoming
-        return [4242]
-
     steps = receivers.ReceiverSteps(runner=timeout)
-    monkeypatch.setattr(steps, "_observe_service_pids", observe)
+    daemon = ProcessInfo(4242, None, sys.executable, "python -m agent_bridge service start")
+    assert services.service("agent-bridge").matches(daemon)
+    monkeypatch.setattr(processes, "census", lambda *_args, **_kwargs: processes.Census((daemon,), ()))
     context = migration.Context(
         migration_id="timed-out-start", direction=migration.FORWARD, home=home,
         state=states.build_map(home),
     )
-    started, failures, advice = steps._attempt_start(context, ("agent-dispatch",), side="legacy")
+    started, failures, advice = steps._attempt_start(context, ("agent-bridge",), side="legacy")
     assert not started and not advice
-    assert len(calls) == 1 and calls[0][-1] == "_ensure-coordinator"
-    assert failures == ["agent-dispatch start exited 124; selected-side service PIDs: 4242"]
-    assert steps.started == ["agent-dispatch"]
+    assert len(calls) == 1 and calls[0][-2:] == ["service", "start"]
+    assert failures == ["agent-bridge start exited 124; selected-side service PIDs: 4242"]
+    assert steps.started == ["agent-bridge"]
