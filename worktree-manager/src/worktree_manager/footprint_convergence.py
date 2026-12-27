@@ -362,9 +362,9 @@ def _live_references(
     }
 
 
-def _late_record_paths(
+def _late_pair_paths(
     home: Path, entry: dict[str, Any], projects: set[tuple[str, str, str]],
-) -> tuple[Path, Path] | None:
+) -> tuple[Path, Path, Path] | None:
     fields = [entry.get(key) for key in ("source", "target", "sourceRoot", "targetRoot")]
     if not all(isinstance(value, str) for value in fields):
         return None
@@ -387,6 +387,16 @@ def _late_record_paths(
     rel = legacy.relative_to(old_base)
     if ".." in rel.parts or new != new_base / rel:
         return None
+    return legacy, new, rel
+
+
+def _late_record_paths(
+    home: Path, entry: dict[str, Any], projects: set[tuple[str, str, str]],
+) -> tuple[Path, Path] | None:
+    pair = _late_pair_paths(home, entry, projects)
+    if pair is None:
+        return None
+    legacy, new, rel = pair
     tracking = len(rel.parts) == 2 and rel.parts[0] == "worktrees" and rel.suffix == ".yaml"
     attempt = (
         rel.parts[:1] == ("launch-attempts",) or rel.parts[:2] == ("worktrees", "launch-attempts")

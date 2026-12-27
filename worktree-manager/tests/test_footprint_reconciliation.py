@@ -140,6 +140,43 @@ def test_unchanged_reconciled_creation_remains_owned_on_reapply(home: Path) -> N
     assert (selected / relative_attempt).read_text("utf-8") == content
 
 
+def test_disposition_history_is_observed_but_not_authorized_for_reconciliation(home: Path) -> None:
+    legacy, selected, _ = _paths(home)
+    track = Path("worktrees/example.yaml")
+    history = Path("worktrees/example.history.jsonl")
+    unseen = Path("worktrees/new-history.history.jsonl")
+    write(legacy / track, "initial tracking\n")
+    write(legacy / history, '{"summary":"original"}\n')
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / track, "late tracking\n")
+    write(legacy / history, '{"summary":"old side change"}\n')
+    write(legacy / unseen, '{"summary":"not journaled"}\n')
+
+    before = _preview(home)
+    assert before["ready"], before
+    assert before["dispositionHistory"] == {
+        "mode": "report-only", "partial": False,
+        "findings": [{
+            "legacy": str(legacy / history), "selected": str(selected / history),
+            "state": "legacy-only",
+        }],
+    }
+    write(selected / history, '{"summary":"new side change"}\n')
+    after = _preview(home)
+    assert after["dispositionHistory"]["findings"][0]["state"] == "both-changed"
+    assert before["fingerprint"] == after["fingerprint"]
+    assert all(Path(row["legacy"]).suffix != ".jsonl" for row in after["findings"])
+
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "reconciled" and fixed["applied"] == 1, fixed
+    assert (selected / track).read_text("utf-8") == "late tracking\n"
+    assert (legacy / history).read_text("utf-8") == '{"summary":"old side change"}\n'
+    assert (selected / history).read_text("utf-8") == '{"summary":"new side change"}\n'
+    assert not (selected / unseen).exists()
+    assert str(legacy / history) not in journal(applied).get("reconciled", {})
+
+
 def test_confirm_refuses_a_replaced_selection_preimage(home: Path) -> None:
     legacy, selected, _ = _paths(home)
     rel = Path("worktrees/track.yaml")

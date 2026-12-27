@@ -1,0 +1,6 @@
+{
+  "comment": "Report late Worktrees disposition-history drift separately from files eligible for footprint reconciliation, without merging histories or changing approval fingerprints.",
+  "changes": [
+    {"plugin": "worktree-manager", "type": "patch"}
+  ]
+}

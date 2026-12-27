@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import footprint_convergence as convergence
+from . import footprint_disposition_history_report as history
 from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detached
@@ -81,6 +82,8 @@ def _plan(
         pairs, unsupported = records.pairs(home, journal, roots, interrupted=interrupted)
         findings = [_entry(pair)[0] for pair in pairs]
         result.update(migrationId=mid, findings=findings, unsupported=unsupported)
+        if fence is None and not settle and (observed := history.inspect(home, journal, roots)):
+            result["dispositionHistory"] = observed
         if refusal := _refusal(home, journal, fence=fence):
             return {**result, **refusal}, []
         targets = {home / ".agent-worktrees", states.suite_root(home) / "apps" / "agent-worktrees"}
