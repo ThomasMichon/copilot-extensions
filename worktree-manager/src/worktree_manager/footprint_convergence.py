@@ -14,6 +14,7 @@ import runpy
 import shutil
 import stat
 import subprocess
+import sys
 from typing import Any, cast
 
 from plugin_resolve import resolve_promoted_marketplace_override
@@ -476,6 +477,7 @@ def plan(
     enumerate_processes: processes.Enumerator = processes.enumerate_processes,
     plan_retirement: bool = False,
     inspect_late_writes: bool = False,
+    inspect_posix_autostart: bool = False,
 ) -> dict[str, Any]:
     root = suite_root(home)
     cache = copilot / "installed-plugins" / MARKETPLACE
@@ -504,6 +506,14 @@ def plan(
             applications, process_observations, new_footprint=selector.get("value") == "new",
             inventory_complete=apps_complete, read_references=reference_reader(),
         )
+    autostart = {}
+    if inspect_posix_autostart:
+        from . import footprint_posix_autostart
+
+        if sys.platform != "linux" or selector.get("value") != "new":
+            autostart = {"state": "unavailable", "reason": "requires-linux-new-footprint"}
+        else:
+            autostart = footprint_posix_autostart.inspect(home, read_unit=_read_file)
     return {
         "schema": SCHEMA,
         "version": 1,
@@ -520,6 +530,7 @@ def plan(
         "legacy_directories_complete": legacy_complete,
         "process_observations": process_observations,
         "retirement": retirement,
+        **({"posix_autostart": autostart} if inspect_posix_autostart else {}),
         **({"late_legacy_writes": _late_legacy_writes(home) if selector.get("value") == "new" else
             {"state": "unavailable", "reason": "not-selected-new"}} if inspect_late_writes else {}),
     }
@@ -530,6 +541,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="emit the versioned report")
     parser.add_argument("--plan-retirement", action="store_true", help="list exact runtime slots for owner review")
     parser.add_argument("--inspect-late-writes", action="store_true", help="compare bounded, previously journaled worktree files")
+    parser.add_argument("--inspect-posix-autostart", action="store_true", help="verify selected primary user-systemd registrations")
 
 
 def render(args: argparse.Namespace) -> int:
@@ -537,7 +549,7 @@ def render(args: argparse.Namespace) -> int:
     if checkout is not None:
         checkout = checkout.absolute()
     report = plan(Path.home(), copilot_home(), checkout, plan_retirement=args.plan_retirement,
-                  inspect_late_writes=args.inspect_late_writes)
+                  inspect_late_writes=args.inspect_late_writes, inspect_posix_autostart=args.inspect_posix_autostart)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -563,6 +575,12 @@ def render(args: argparse.Namespace) -> int:
             print(f"  Journaled late legacy writes: {late['state']} ({detail})")
             for item in late.get("findings", ()):
                 print(f"    {item['state']}: {item['legacy']}")
+        if args.inspect_posix_autostart:
+            autostart = report["posix_autostart"]
+            print(f"  POSIX primary autostart: {autostart.get('reason', autostart['state'])}")
+            for unit in autostart.get("units", ()):
+                print(f"    {unit['unit']}: {unit['state']}; enablement {unit['unit_file_state']}; "
+                      f"legacy {unit['legacy_unit_state']}")
         for item in live.get("legacy_references", ()):
             print(f"    PID {item['pid']}: {item['root']}")
         for item in live.get("application_slot_references", ()):

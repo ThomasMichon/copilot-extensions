@@ -58,6 +58,18 @@ changed legacy file. It checks at most 128 pairs and only ordinary files up to
 partial or empty result does not prove that no legacy writer remains. This
 preview does not reconcile anything or report newly created files or databases.
 
+On Linux or WSL with the new footprint selected, add `--inspect-posix-autostart`
+to compare the primary Vault, Bridge, Dispatch coordinator and Dispatch
+supervisor user-systemd registrations with their selected application launchers.
+The report distinguishes persistent enablement, missing or masked units, stale or
+foreign launcher targets, and incomplete manager evidence such as a pending
+reload or a drop-in. It also shows the corresponding legacy unit's enablement.
+Declared startup overrides or an existing environment file make the result
+unverified; the preview does not read potentially credential-bearing files.
+It checks the default scoped unit names, not named profiles, and does not infer
+that a missing or disabled unit should be enabled. It never writes a unit,
+reloads the manager, or checks whether the daemon is serving.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
