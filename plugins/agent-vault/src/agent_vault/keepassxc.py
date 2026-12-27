@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Iterator
 
 from agent_procutil import no_window_kwargs
-from .credential_fields import attribute_name
+from .credential_fields import attribute_name, password_write_error
 
 
 def _staging_title() -> str:
@@ -345,6 +345,8 @@ class KeePassXCBackend:
         generate: bool = False,
     ) -> tuple[bool, str]:
         """Create a new KeePass entry. Returns (success, message)."""
+        if not generate and (error := password_write_error(password)):
+            return False, error
         master = self.get_password(kpdb)
         if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
@@ -388,6 +390,8 @@ class KeePassXCBackend:
         Returns ``(success, message)`` for a definitive result and raises
         :class:`PasswordMutationAmbiguous` when subprocess completion is unknown.
         """
+        if error := password_write_error(password):
+            return False, error
         master = self.get_password(kpdb)
         if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"

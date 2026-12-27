@@ -62,6 +62,26 @@ def test_keepass_children_preserve_captured_io(monkeypatch, windows, operation):
     assert "test-master" not in argv and "test-value" not in argv
 
 
+@pytest.mark.parametrize("separator", ["\n", "\r"])
+@pytest.mark.parametrize("operation", ["add", "edit"])
+def test_keepass_rejects_multiline_password_before_subprocess(monkeypatch, operation, separator):
+    monkeypatch.setattr(
+        keepassxc.KeePassXCBackend, "_find_cli", staticmethod(lambda: "keepassxc-cli"),
+    )
+    backend = keepassxc.KeePassXCBackend()
+    backend.set_password("test.kdbx", "test-master")
+    monkeypatch.setattr(
+        keepassxc.subprocess, "run", lambda *_a, **_kw: pytest.fail("database write attempted"),
+    )
+    password = f"first{separator}second"
+    if operation == "add":
+        ok, message = backend.add_entry("test.kdbx", "parent/entry", password=password)
+    else:
+        ok, message = backend.edit_password("test.kdbx", "parent/entry", password)
+    assert not ok and "single-line" in message
+    assert "first" not in message and "second" not in message
+
+
 @pytest.mark.parametrize("windows", [False, True])
 def test_password_dialog_keeps_gui_but_not_console(monkeypatch, windows):
     monkeypatch.setattr(agent_procutil, "_is_windows", lambda: windows)

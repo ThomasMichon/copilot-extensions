@@ -1,4 +1,4 @@
-"""Canonical cache/journal names for the backend's standard field aliases."""
+"""Canonical credential fields and their shared write constraints."""
 
 from __future__ import annotations
 
@@ -18,3 +18,9 @@ def canonical_field(field: str) -> str:
 
 def attribute_name(field: str) -> str:
     return ATTRIBUTES.get(field, field)
+
+
+def password_write_error(password: str | None) -> str | None:
+    if isinstance(password, str) and ("\n" in password or "\r" in password):
+        return "Passwords must be single-line; encode multi-line values or use an attachment."
+    return None

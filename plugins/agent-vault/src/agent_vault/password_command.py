@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .cache_warm_selection import PASSWORD_ACTIONS
 from .command_transport import Reply, use_password_sender
+from .credential_fields import password_write_error
 from .mutation_client import MutationOutcomeUnknown, MutationSession, run_scoped_mutation
 
 if TYPE_CHECKING:
@@ -68,6 +69,9 @@ class PasswordSession(MutationSession):
 
 def command(args: Any) -> int:
     """Retain one recipient without moving the caller's replacement transaction."""
+    if error := password_write_error(args.password):
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     session = PasswordSession()
 
     def execute(args: Any) -> int:
@@ -100,6 +104,9 @@ def _transaction(args: Any, context: ResolvedVault) -> int:
         password = getpass.getpass("New password: ")
         if not password:
             print("Error: no password provided", file=sys.stderr)
+            return 1
+        if error := password_write_error(password):
+            print(f"Error: {error}", file=sys.stderr)
             return 1
     persistent = get_cache()
     cache_entry = config.normalize_entry(args.entry, context.group or "")
