@@ -409,3 +409,221 @@ def test_reconciliation_preserves_authoritative_head_with_stale_cache_and_reject
     assert not any(
         c.is_live for c in session_self_claims.self_claims(reloaded, "sess-foreign")
     )
+
+
+def test_reconciliation_rejects_unauthorized_execution_space_without_writes(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import execution_spaces
+
+    _write_workspace(workspace_env["session_state"], "sess-foreign", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-foreign")
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    before_bytes = wt_b_yaml.read_bytes()
+
+    def _deny(_record: Any) -> None:
+        raise execution_spaces.ExecutionSpaceError("foreign execution space")
+
+    monkeypatch.setattr(execution_spaces, "require_project_record_mutation", _deny)
+    with pytest.raises(execution_spaces.ExecutionSpaceError, match="foreign execution space"):
+        session_cwd_guard.reconcile_foreign_session_registration(
+            wt_b_yaml, "sess-foreign", session_state_dir=workspace_env["session_state"],
+        )
+    assert wt_b_yaml.read_bytes() == before_bytes
+
+
+def test_reconciliation_retries_and_aborts_if_workspace_and_activation_become_valid_before_lock(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import tracking_write
+
+    ws_path = _write_workspace(workspace_env["session_state"], "sess-race", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-race")
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+
+    real_dispatch = tracking_write.dispatch
+    injected = {"done": False}
+
+    def _interleave(verb: str, args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if verb == "session_reconcile_foreign" and not injected["done"]:
+            injected["done"] = True
+            ws_path.write_text(f"cwd: {workspace_env['wt_b']}\n", encoding="utf-8")
+            tracking_session_registry.register_session(
+                "wt-b", "sess-race", source="hook:resume", source_identity="native:fresh-activation",
+            )
+        return real_dispatch(verb, args, **kwargs)
+
+    monkeypatch.setattr(tracking_write, "dispatch", _interleave)
+    with pytest.raises(ValueError, match="does not have a proven foreign workspace cwd"):
+        session_cwd_guard.reconcile_foreign_session_registration(
+            wt_b_yaml, "sess-race", session_state_dir=workspace_env["session_state"],
+        )
+    reloaded = load_record(wt_b_yaml)
+    entry = reloaded.session_entry("sess-race")
+    assert entry is not None and entry.state == "active"
+    assert len(entry.activations) == 2
+    assert reloaded.resolved_head_session == "sess-race"
+
+
+def test_ownership_snapshot_reused_once_per_admission_and_audit(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-neutral", workspace_env["home"])
+    _write_workspace(workspace_env["session_state"], "sess-foreign-1", workspace_env["wt_a"])
+    _write_workspace(workspace_env["session_state"], "sess-foreign-2", workspace_env["anchor"])
+    tracking_session_registry.register_session("wt-b", "sess-foreign-1")
+    tracking_session_registry.register_session("wt-b", "sess-foreign-2")
+
+    calls = 0
+    real_iter = session_cwd_guard._iter_project_scopes
+
+    def _counting_iter(project: str | None) -> list[tuple[str | None, Path, list[tuple[str, str]]]]:
+        nonlocal calls
+        calls += 1
+        return real_iter(project)
+
+    monkeypatch.setattr(session_cwd_guard, "_iter_project_scopes", _counting_iter)
+
+    assert session_cwd_guard.check_registration_admission(
+        session_id="sess-neutral",
+        worktree_id="wt-a",
+        cwd=str(workspace_env["home"]),
+        selector_kind="env-binding",
+        session_state_dir=workspace_env["session_state"],
+    ) is None
+    assert calls == 1
+
+    calls = 0
+    findings = session_cwd_guard.audit_foreign_session_registrations(
+        tracking.list_records(workspace_env["tracking"]),
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert len(findings) == 2
+    assert calls == 1
+
+
+def test_nested_checkout_owned_by_different_worktree_is_rejected_everywhere(
+    workspace_env: dict[str, Path],
+) -> None:
+    nested_dir = workspace_env["wt_a"] / "nested-child"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+    _save_record(workspace_env["tracking"], "wt-nested", nested_dir, repo="other-project")
+    _write_workspace(workspace_env["session_state"], "sess-nested", nested_dir)
+
+    refusal = session_cwd_guard.check_registration_admission(
+        session_id="sess-nested",
+        worktree_id="wt-a",
+        cwd=str(nested_dir),
+        selector_kind="env-binding",
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert refusal is not None and "wt-nested" in refusal
+
+    tracking_session_registry.register_session("wt-a", "sess-nested")
+    findings = session_cwd_guard.audit_foreign_session_registrations(
+        [load_record(workspace_env["tracking"] / "wt-a.yaml")],
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert len(findings) == 1 and findings[0]["worktree_id"] == "wt-a"
+
+    res = session_cwd_guard.reconcile_foreign_session_registration(
+        workspace_env["tracking"] / "wt-a.yaml",
+        "sess-nested",
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert res["reconciled"] is True
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").resolved_head_session is None
+
+
+def test_reconciling_foreign_handoff_candidate_restores_predecessor_and_preserves_newer_head(
+    workspace_env: dict[str, Path],
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-pred", workspace_env["wt_b"])
+    _write_workspace(workspace_env["session_state"], "sess-foreign-cand", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-pred")
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    rec = load_record(wt_b_yaml)
+    tracking_lifecycle.open_handoff(rec, "sess-pred", "tok-1", save=False)
+    save_record(rec, wt_b_yaml)
+    tracking_session_registry.register_session("wt-b", "sess-foreign-cand", candidate_token="tok-1")
+    rec = load_record(wt_b_yaml)
+    tracking_lifecycle.associate_handoff_candidate(rec, "tok-1", "sess-foreign-cand", save=False)
+    save_record(rec, wt_b_yaml)
+
+    res = session_cwd_guard.reconcile_foreign_session_registration(
+        wt_b_yaml, "sess-foreign-cand", session_state_dir=workspace_env["session_state"],
+    )
+    assert res["reconciled"] is True
+    assert res["restored_predecessor"] == "sess-pred"
+    reloaded = load_record(wt_b_yaml)
+    assert reloaded.resolved_head_session == "sess-pred"
+    pred_entry = reloaded.session_entry("sess-pred")
+    assert pred_entry is not None and pred_entry.state == "active"
+
+    # When a newer head has already superseded the predecessor, preserve newer lineage.
+    _write_workspace(workspace_env["session_state"], "sess-newer", workspace_env["wt_b"])
+    _write_workspace(workspace_env["session_state"], "sess-foreign-cand-2", workspace_env["wt_a"])
+    rec2 = load_record(wt_b_yaml)
+    tracking_lifecycle.open_handoff(rec2, "sess-pred", "tok-2", save=False)
+    save_record(rec2, wt_b_yaml)
+    tracking_session_registry.register_session("wt-b", "sess-foreign-cand-2", candidate_token="tok-2")
+    rec2 = load_record(wt_b_yaml)
+    tracking_lifecycle.associate_handoff_candidate(rec2, "tok-2", "sess-foreign-cand-2", save=False)
+    save_record(rec2, wt_b_yaml)
+    tracking_session_registry.register_session("wt-b", "sess-newer")
+    assert load_record(wt_b_yaml).resolved_head_session == "sess-newer"
+
+    res2 = session_cwd_guard.reconcile_foreign_session_registration(
+        wt_b_yaml, "sess-foreign-cand-2", session_state_dir=workspace_env["session_state"],
+    )
+    assert res2["restored_predecessor"] is None
+    assert load_record(wt_b_yaml).resolved_head_session == "sess-newer"
+
+
+def test_reserved_self_session_claim_aborts_reconciliation_without_saving(
+    workspace_env: dict[str, Path],
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-reserved", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-reserved")
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    rec = load_record(wt_b_yaml)
+    rec.resources[0].handoff_bundle = "bundle-active"
+    save_record(rec, wt_b_yaml, preserve_handoff_reservations=False)
+    before_bytes = wt_b_yaml.read_bytes()
+
+    with pytest.raises(RuntimeError, match="cannot release live session claim"):
+        session_cwd_guard.reconcile_foreign_session_registration(
+            wt_b_yaml, "sess-reserved", session_state_dir=workspace_env["session_state"],
+        )
+    assert wt_b_yaml.read_bytes() == before_bytes
+
+
+def test_doctor_repair_foreign_session_cli_audits_and_reconciles_via_tracking_write(
+    workspace_env: dict[str, Path],
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-cli-foreign", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-cli-foreign")
+
+    with output.capture_json_output() as capture_audit:
+        rc_audit = m.main(["doctor", "--repair-foreign-session", "wt-b", "--json"])
+    assert rc_audit == 0
+    audit_out = json.loads(capture_audit.getvalue())
+    assert audit_out["ok"] is True
+    assert audit_out["applied"] is False
+    assert audit_out["count"] == 1
+    assert audit_out["findings"][0]["session_id"] == "sess-cli-foreign"
+
+    with output.capture_json_output() as capture_fix:
+        rc_fix = m.main([
+            "doctor", "--repair-foreign-session", "wt-b",
+            "--session-id", "sess-cli-foreign", "--fix", "--json",
+        ])
+    assert rc_fix == 0
+    fix_out = json.loads(capture_fix.getvalue())
+    assert fix_out["ok"] is True
+    assert fix_out["reconciled"] is True
+    assert fix_out["new_head"] is None
+    assert load_record(workspace_env["tracking"] / "wt-b.yaml").resolved_head_session is None
