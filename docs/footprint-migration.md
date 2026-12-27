@@ -169,6 +169,12 @@ or retry them. Finite verbs keep a bounded diagnostic excerpt; service start
 and Manager hand-off append to `services.log` directly so inherited output
 remains writable after the command exits. A failed switch or deferred restore
 records cleanup uncertainty without erasing which footprint was selected.
+
+The resident Worktrees nudge hook holds its writer lease only while evaluating
+a callback. It yields without writing if the migration fence is already up.
+An in-flight writer remains visible until it finishes; finishing the nudge
+does not release a separate lifetime lease used by another writer.
+
 Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:
