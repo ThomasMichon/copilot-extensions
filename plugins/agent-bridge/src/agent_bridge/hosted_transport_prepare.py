@@ -315,7 +315,8 @@ async def _settle_unsettled(
 
 async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> None:
     """Require positive evidence rather than retrying a stop against an unusable index."""
-    from .session_host.index_writer import LedgerJob, run_index_job
+    from .hosted_relaunch import LocalRetirement
+    from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
     from .session_host.pinned_host import PinnedSpawnedHost
     from .session_host_launch_fence import LaunchFencePendingError
 
@@ -335,7 +336,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
         ):
             try:
                 record = await manager._admitted_record_off_loop(session_id)
-            except LaunchFencePendingError:
+            except (LaunchFencePendingError, IndexWriterStoppedError):
                 record = None
             verify_holder()
             if not exact_hosted_index_record(record, spawned):
@@ -367,6 +368,11 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     verify_holder()
     if custody is not None:
         if not observed_exit:
+            if isinstance(custody, LocalRetirement):
+                raise hosted_cleanup_pending.HostedCleanupPendingError(
+                    "A retained LocalRetirement holder blocks admission; "
+                    "the existing session owner must settle it through explicit retirement"
+                )
             raise hosted_cleanup_pending.HostedCleanupPendingError()
         del _UNSETTLED[session_id]
 

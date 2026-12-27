@@ -60,9 +60,9 @@ _LEASE_POLL_S = 0.02
 class HostedCleanupPendingError(RemoteSpawnCleanupPendingError):
     """A previous launch's processes have not been confirmed to exit."""
 
-    def __init__(self) -> None:
+    def __init__(self, detail: str | None = None) -> None:
         super().__init__(
-            "A previous launch of this session has not finished exiting; retry once it has"
+            detail or "A previous launch of this session has not finished exiting; retry once it has"
         )
 
 

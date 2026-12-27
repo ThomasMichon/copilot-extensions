@@ -1422,7 +1422,12 @@ are unchanged.
   Admission observes but never reaps a retained holder. After asynchronous
   evidence reads or writes, it releases only the exact observed holder
   with positive exit proof. Otherwise the existing retirement owner must
-  settle it before admission can proceed.
+  settle it before admission can proceed. Background retirement can
+  remove the index and ledger rows without settling a retained
+  `LocalRetirement` holder. Admission still refuses and names the holder;
+  explicit retirement by the existing session owner remains necessary.
+  A stopped index writer is incomplete evidence, not an admission failure
+  that authorizes another launch or cleanup.
   A fresh frontend checks the receipt before launch, and
   a failed write still refuses admission without discarding custody. A bridge
   exit before the receipt can be persisted in that double-failure window drops the

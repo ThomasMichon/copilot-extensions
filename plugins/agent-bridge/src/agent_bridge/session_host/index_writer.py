@@ -87,6 +87,11 @@ __all__ = [
 log = logging.getLogger("agent-bridge")
 _T = TypeVar("_T")
 
+
+class IndexWriterStoppedError(RuntimeError):
+    """A job was not run because its index writer shut down."""
+
+
 _INDEX_OPS = frozenset({
     "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register",
     "reserve_launch", "set_resume_flag", "v2_launches",
@@ -357,7 +362,7 @@ async def run_index_job(job: IndexJob | LedgerJob, what: str) -> Any:
             log.warning("%s failed after cancellation: %s", what, work.exception())
         raise asyncio.CancelledError
     if work.cancelled():
-        raise RuntimeError(f"{what} was not run: the index writer shut down")
+        raise IndexWriterStoppedError(f"{what} was not run: the index writer shut down")
     return work.result()
 
 

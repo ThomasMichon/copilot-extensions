@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 from agent_bridge import hosted_cleanup_pending as ledger
 from agent_bridge.db import Database
+from agent_bridge.hosted_relaunch import LocalRetirement
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
 from agent_bridge.session_host.host_index import HostRecord
@@ -136,6 +138,58 @@ async def test_receipt_write_failure_does_not_admit_or_discard_custody(
         await settle_local_launch_for_admission(manager_at(tmp_path), SID)
     assert _UNSETTLED[SID] is retained
     reap.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_available", [False, True])
+async def test_stopped_index_writer_keeps_admission_pending(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ledger_available: bool,
+) -> None:
+    real = index_writer.index_job_outcome
+
+    async def stopped(job: index_writer.IndexJob | index_writer.LedgerJob) -> tuple[asyncio.Future[Any], bool]:
+        if job.op == "admit" or not ledger_available:
+            work = asyncio.get_running_loop().create_future()
+            work.cancel()
+            return work, False
+        return await real(job)
+
+    monkeypatch.setattr(index_writer, "index_job_outcome", stopped)
+    monkeypatch.setattr(ledger, "exited", lambda *_args: False)
+    reap = AsyncMock(side_effect=AssertionError("admission cannot reap"))
+    monkeypatch.setattr(retained, "reap", reap)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager_at(tmp_path), SID)
+    assert _UNSETTLED[SID] is retained
+    reap.assert_not_awaited()
+    receipt = ledger._read(ledger._path(SID, NONCE))
+    assert (receipt is not None) is ledger_available
+    if receipt is not None:
+        assert receipt["evidence"] == "incomplete-index"
+
+
+@pytest.mark.asyncio
+async def test_absent_index_and_ledger_do_not_clear_retained_local_retirement(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    manager = manager_at(tmp_path)
+    index = manager._host_index
+    assert index is not None
+    record = HostRecord(SID, 1234, 123, 124, nonce=NONCE)
+    index.register(record)
+    owner = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, owner)
+    assert index.remove(SID)
+    reap = AsyncMock(side_effect=AssertionError("admission cannot reap"))
+    monkeypatch.setattr(owner, "reap", reap)
+    with pytest.raises(
+        ledger.HostedCleanupPendingError, match="LocalRetirement.*existing session owner.*explicit retirement",
+    ):
+        await settle_local_launch_for_admission(manager, SID)
+    assert _UNSETTLED[SID] is owner
+    reap.assert_not_awaited()
+    assert not ledger._path(SID, NONCE).exists()
 
 
 @pytest.mark.asyncio
