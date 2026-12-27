@@ -8,12 +8,11 @@ the Host records its child's, each only while the process is provably still
 the one just created (an unreaped POSIX child, or one whose Windows handle is
 still held).
 
-The Host owns its child tree. :func:`install_owner_stop` makes a SIGTERM to the
-Host stop that tree through the Host itself -- its process group (it is a
-session leader outside contained test mode) and its direct child through the
-retained process object -- so nothing on that path enumerates descendants or
-signals a numeric pid it cannot pin, the Host included. On Windows the Host's
-kill-on-close job ends the tree when the Host exits.
+The Host owns its child tree. Dedicated Linux local legacy Hosts drain
+their subreaper-owned children, using the retained direct child and pinned
+adopted descendants. Other POSIX legacy Hosts retain the original
+process-group and direct-child stop. On Windows the Host's kill-on-close job
+ends the tree when the Host exits.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -257,6 +257,42 @@ def _kill_retained_child(child: Any) -> None:
             kill()
 
 
+async def drain_local_child_tree(child: Any) -> None:
+    """Stop the dedicated Linux Host's own children, including adopted orphans."""
+    from .host_shutdown import SHUTDOWN_DEADLINE_S, drain
+
+    waiter = asyncio.ensure_future(child.wait())
+    try:
+        _kill_retained_child(child)
+        remaining = await drain(
+            [(waiter, child.pid)], time.monotonic() + SHUTDOWN_DEADLINE_S,
+            require_pin=True,
+        )
+        if remaining:
+            raise RuntimeError("Local Session Host descendant drain is incomplete")
+        waiter.result()
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+
+
+async def watch_local_orphans(child_pid: int) -> None:
+    """Keep adopted exits reaped without taking the direct child's wait status."""
+    from .host_shutdown import (
+        ORPHAN_REAP_FALLBACK_INTERVAL_S, ORPHAN_REAP_INTERVAL_S, has_exited_child, reap_orphans,
+    )
+
+    loop = asyncio.get_running_loop()
+    next_scan = 0.0
+    while True:
+        await asyncio.sleep(ORPHAN_REAP_INTERVAL_S)
+        exited = has_exited_child()
+        now = loop.time()
+        if exited is not False and now >= next_scan:
+            if not reap_orphans(child_pid, _probed=True) or exited is None:
+                next_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
+
+
 async def _owner_stop(host: Any, child: Any) -> None:
     # The bound runs until the Host exits, not only through close(): the
     # teardown after it waits on a child that its descendants may outlive.
@@ -272,6 +308,10 @@ async def _owner_stop(host: Any, child: Any) -> None:
             await asyncio.shield(host.close())
         except Exception:
             log.warning("Session Host owner stop failed", exc_info=True)
+        return
+    if getattr(host, "local_child_drain", None) is not None:
+        # The launcher awaits the same drain after close, including its result.
+        await asyncio.shield(host.close())
         return
     # Never the Host's census-based child reap (its descendant walk signals
     # numeric pids that may have been reused): the group and the retained
