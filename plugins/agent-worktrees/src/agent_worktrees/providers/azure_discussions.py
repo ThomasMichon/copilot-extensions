@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict
+from typing import Any
 
-from .azure_observation import identity, thread_evidence, validate_target
+from .azure_observation import discussion_rows, identity, validate_target
 from .azure_observation_reads import AdoReader
 from .azure_resolution_evidence import report_candidate, report_evidence
 
 
-def get_report(provider, repo, number, *, api_base, token, reader_factory=AdoReader):
+def get_report(
+    provider: Any,
+    repo: str,
+    number: int,
+    *,
+    api_base: str,
+    token: str | None,
+    reader_factory: Callable[..., Any] = AdoReader,
+) -> dict[str, Any]:
     from .azure_remediation import thread_fingerprint
 
     reader = reader_factory(provider, repo, number, api_base, token)
@@ -18,10 +28,11 @@ def get_report(provider, repo, number, *, api_base, token, reader_factory=AdoRea
     initial, candidate_error = report_candidate(reader, before, provider, repo, number)
     collection = reader.threads()
     error = collection.error
-    report = {
+    threads: list[dict[str, Any]] = []
+    report: dict[str, Any] = {
         "schema": "agent-worktrees.pr-threads", "version": 1,
         "provider": "azure-devops", "repo": repo, "pr": number,
-        "supported": True, "complete": False, "threads": [], "error": error,
+        "supported": True, "complete": False, "threads": threads, "error": error,
         "resolution_candidate": report_evidence(
             initial, None, complete_report=False, rows=(), error=candidate_error or error,
         ),
@@ -29,11 +40,10 @@ def get_report(provider, repo, number, *, api_base, token, reader_factory=AdoRea
     if error:
         return report
     try:
-        discussions, _ = thread_evidence(collection.records, (before.get("createdBy") or {}).get("id"))
-        by_id = {str(row["id"]): row for row in collection.records}
-        for discussion in discussions:
-            row = by_id[discussion.id]
-            comments = []
+        for discussion, row in discussion_rows(
+            collection.records, (before.get("createdBy") or {}).get("id"),
+        ):
+            comments: list[dict[str, Any]] = []
             for comment in row.get("comments") or []:
                 if comment.get("isDeleted") or comment.get("commentType") not in ("text", 1):
                     continue
@@ -53,7 +63,7 @@ def get_report(provider, repo, number, *, api_base, token, reader_factory=AdoRea
                 fingerprint, reply_error = thread_fingerprint(row), ""
             except ValueError as exc:
                 fingerprint, reply_error = "", str(exc)
-            report["threads"].append({
+            threads.append({
                 **asdict(discussion), "comments": comments,
                 "fingerprint": fingerprint, "reply_error": reply_error,
                 "iteration_context": (row.get("pullRequestThreadContext") or {}).get("iterationContext"),

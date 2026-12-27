@@ -579,6 +579,63 @@ def test_reply_uncertain_partial_reconciles_no_post(setup: tuple[Remediator, Fak
     assert len(fake.writes) == count
 
 
+def test_reply_succeeds_with_unrelated_incomplete_vote_update_and_rejects_vote_target(
+    setup: tuple[Remediator, Fake, Path],
+) -> None:
+    op, fake, _ = setup
+    args = reply_args(fake)
+    incomplete_vote_no_id: dict[str, Any] = {
+        "comments": [{"commentType": "system"}],
+        "properties": {"CodeReviewThreadType": {"$value": "VoteUpdate"}},
+    }
+    incomplete_vote_with_id: dict[str, Any] = {
+        "id": 50,
+        "comments": [{"commentType": "system"}],
+        "properties": {
+            "CodeReviewThreadType": {"$value": "VoteUpdate"},
+            "CodeReviewVoteResult": {"$value": "10"},
+        },
+    }
+    fake.discussions.extend([incomplete_vote_no_id, incomplete_vote_with_id])
+    result = op.reply(7, **args)
+    assert result["state"] == "verified"
+    assert [w[0] for w in fake.writes] == ["reply", "status"]
+
+    with pytest.raises(RemediationError, match="Vote threads are not discussion remediation targets"):
+        op.reply(50, **{**args, "idempotency_key": "fix:vote-target"})
+    assert len(fake.writes) == 2
+
+
+def test_flaky_requeue_succeeds_with_preceding_idless_vote_update(
+    setup: tuple[Remediator, Fake, Path],
+) -> None:
+    op, fake, _ = setup
+    fake.policies[0]["context"]["isExpired"] = False
+    fake.policies[0]["status"] = "rejected"
+    fake.discussions.insert(0, {
+        "comments": [{"commentType": "system"}],
+        "properties": {"CodeReviewThreadType": {"$value": "VoteUpdate"}},
+    })
+    evidence = "Build failed due to transient runner disconnect with verified retry log."
+    result = op.requeue("12", expected_head=HEAD, reason="flaky", evidence=evidence)
+    assert result["state"] == "verified"
+    assert [w[0] for w in fake.writes] == ["evidence", "evaluation"]
+
+
+@pytest.mark.parametrize("malformed_comments", [{"content": "not-a-list"}, ["not-a-dict"]])
+def test_malformed_comments_on_non_vote_row_still_refuse_reply_and_requeue(
+    setup: tuple[Remediator, Fake, Path], malformed_comments: Any,
+) -> None:
+    op, fake, _ = setup
+    args = reply_args(fake)
+    fake.discussions.append({"id": 99, "status": "active", "comments": malformed_comments})
+    with pytest.raises(RemediationError, match="comment evidence is invalid"):
+        op.reply(7, **args)
+    with pytest.raises(RemediationError, match="comment evidence is invalid"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert not fake.writes
+
+
 def test_reply_unknown_absent_readback_no_retry(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
