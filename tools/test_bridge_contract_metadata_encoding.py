@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+from importlib.machinery import ModuleSpec
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,22 @@ import pytest
 import agent_bridge_contract_git as evidence
 import agent_bridge_contract_registry as codec
 import prepare_bridge_contract_evidence as preparation
+
+
+def test_capture_refuses_import_not_owned_by_attributed_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    capture = importlib.import_module("capture_bridge_current_authority")
+    name = "agent_remote_driver.session_host.protocol"
+    monkeypatch.setattr(
+        importlib.util, "find_spec",
+        lambda module: ModuleSpec(module, loader=None, origin=str(tmp_path / "different.py")),
+    )
+    monkeypatch.setattr(
+        importlib, "import_module", lambda _: pytest.fail("unattributed module reached import"),
+    )
+    with pytest.raises(ValueError, match="does not resolve to attributed source"):
+        capture.import_committed_module("unused", name, capture.SOURCES[3])
 
 
 @pytest.mark.parametrize("reference", ["wire", "settings"])

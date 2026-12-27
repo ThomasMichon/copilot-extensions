@@ -16,7 +16,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -135,6 +135,19 @@ def unchanged(commit: str, path: str) -> None:
         raise ValueError(f"dirty capture source refused: {path}")
 
 
+def import_committed_module(commit: str, name: str, relative: str) -> ModuleType:
+    source = REPO / relative
+    spec = importlib.util.find_spec(name)
+    if spec is None or spec.origin is None or Path(spec.origin).resolve() != source.resolve():
+        raise ValueError(f"capture import does not resolve to attributed source: {name}")
+    unchanged(commit, relative)
+    module = importlib.import_module(name)
+    origin = getattr(module, "__file__", None)
+    if not isinstance(origin, str) or Path(origin).resolve() != source.resolve():
+        raise ValueError(f"capture imported a different source: {name}")
+    return module
+
+
 def producer_probe(
     a: Any, terminal: Any, seed: dict[str, Any], consent: bytes,
 ) -> tuple[dict[str, Any], int, bool]:
@@ -243,7 +256,7 @@ def capture(commit: str) -> dict[str, str]:
         str(REPO / "libs/copilot-driver-core/src"),
         str(REPO / "libs/agent-procutil/src"),
     ]
-    a = importlib.import_module("agent_bridge.preference_attestation")
+    a = import_committed_module(commit, "agent_remote_driver.preference_attestation", SOURCES[0])
     input_paths = list(SOURCES)
     for name in a.AUTHORITY_MODULES:
         spec = importlib.util.find_spec(name)
@@ -252,16 +265,22 @@ def capture(commit: str) -> dict[str, str]:
         path = Path(spec.origin).resolve().relative_to(REPO.resolve()).as_posix()
         unchanged(commit, path)
         input_paths.append(path)
-    terminal = importlib.import_module("agent_bridge.preference_exec")
-    host = importlib.import_module("agent_bridge.session_host.preference_spawn")
+    terminal = import_committed_module(commit, "agent_remote_driver.preference_exec", SOURCES[1])
+    host = import_committed_module(
+        commit, "agent_remote_driver.session_host.preference_spawn", SOURCES[2],
+    )
     snapshot = registry_codec.load(
         REPO, read=lambda path: committed(commit, path).encode("utf-8"),
     )
     registry = copy.deepcopy(snapshot.materialized)
     vectors = [json.loads(committed(commit, CURRENT + name)) for name in FILES]
     authority, execution, consent = vectors[:3]
-    protocol = importlib.import_module("agent_bridge.session_host.protocol")
-    preferences = importlib.import_module("agent_remote_driver.session_preferences")
+    protocol = import_committed_module(
+        commit, "agent_remote_driver.session_host.protocol", SOURCES[3],
+    )
+    preferences = import_committed_module(
+        commit, "agent_remote_driver.session_preferences", SOURCES[4],
+    )
     replayed = set()
     for index in (3, 4):
         vector, source = vectors[index], SOURCES[index]
