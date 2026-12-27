@@ -294,3 +294,26 @@ def print_status_health(
     if warning:
         print(warning)
 
+
+def unreattached_legacy_restart_sessions(
+    sessions: dict[str, Any], reattached_ids: set[str],
+) -> list[str]:
+    """Return previously active/recoverable legacy sessions still stopped after restart."""
+    from .session_status import SessionStatus
+
+    pre_restart_recoverable = {
+        SessionStatus.IDLE.value,
+        SessionStatus.RUNNING.value,
+        SessionStatus.STARTING.value,
+        SessionStatus.STOPPED.value,
+    }
+    return sorted(
+        sid
+        for sid, session in sessions.items()
+        if sid not in reattached_ids
+        and getattr(session, "restart_status", None) in pre_restart_recoverable
+        and getattr(session, "status", None) == SessionStatus.STOPPED
+        and bool(getattr(session, "background_recovery_enabled", True))
+    )
+
+

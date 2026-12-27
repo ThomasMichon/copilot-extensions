@@ -544,7 +544,7 @@ async def test_reattach_clears_restart_status_and_excludes_intentional_stop(
 
         monkeypatch.setattr(mgr, "_reattach_one", _fake_reattach_one)
         assert await mgr.reattach_session_hosts() == 1
-        assert reattached_sess.restart_status is None
+        assert reattached_sess.restart_status == SessionStatus.IDLE.value
 
         monkeypatch.setattr(mgr, "_reap_launch", AsyncMock())
         await mgr.stop_session("sess-reattached", reap_host=True, allow_background_recovery=False)
