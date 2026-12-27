@@ -579,7 +579,8 @@ def render(args: argparse.Namespace) -> int:
             autostart = report["posix_autostart"]
             print(f"  POSIX primary autostart: {autostart.get('reason', autostart['state'])}")
             for unit in autostart.get("units", ()):
-                print(f"    {unit['unit']}: {unit['state']}; legacy {unit['legacy_unit_state']}")
+                print(f"    {unit['unit']}: {unit['state']}; enablement {unit['unit_file_state']}; "
+                      f"legacy {unit['legacy_unit_state']}")
         for item in live.get("legacy_references", ()):
             print(f"    PID {item['pid']}: {item['root']}")
         for item in live.get("application_slot_references", ()):

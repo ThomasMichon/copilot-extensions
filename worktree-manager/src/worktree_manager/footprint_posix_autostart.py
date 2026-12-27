@@ -50,10 +50,12 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
     fields = _service_fields(text)
     workdirs = fields.get("WorkingDirectory", [])
     entries = fields.get("ExecStart", [])
-    if len(workdirs) != 1 or len(entries) != 1:
+    if len(workdirs) != 1 or len(entries) != 1 or any(
+        fields.get(key) for key in ("ExecCondition", "ExecStartPre", "ExecStartPost")
+    ):
         return False
-    directory = workdirs[0]
-    if directory.replace("%%", "%") != str(root) + ("/." if role == "agent-bridge" else ""):
+    owner_root = str(root).replace("%", "%%") if role == "agent-bridge" else str(root)
+    if workdirs[0] != owner_root + ("/." if role == "agent-bridge" else ""):
         return False
     owner_key = {
         "agent-vault": "AGENT_VAULT_HOME",
@@ -63,7 +65,7 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
         value.partition("=")[2] for line in fields.get("Environment", []) for value in shlex.split(line)
         if value.partition("=")[0] == owner_key
     ]
-    if owner_values != [str(root)] or fields.get("UnsetEnvironment"):
+    if owner_values != [owner_root] or fields.get("UnsetEnvironment"):
         return False
     # Only the canonical simple launch forms qualify; don't interpret a shell
     # program or expand variables from a unit.
@@ -155,10 +157,13 @@ def inspect(
     for role, name, legacy in queries:
         selected_row, legacy_row = rows.get(name, {}), rows.get(legacy, {})
         state = _target_status(role, name, roots / _app(role), unit_dir / name, selected_row, read_unit)
-        legacy_state = legacy_row.get("UnitFileState") or (
-            "not-found" if legacy_row.get("LoadState") == "not-found" else "unobserved"
-        )
         report.append({"role": role, "unit": name, "state": state, "legacy_unit": legacy,
-                       "legacy_unit_state": legacy_state})
+                       "unit_file_state": _enablement(selected_row), "legacy_unit_state": _enablement(legacy_row)})
     return {"state": "observed" if len(rows) == len(names) else "partial",
             "scope": "primary-systemd-user-units", "units": report}
+
+
+def _enablement(fields: dict[str, str]) -> str:
+    return fields.get("UnitFileState") or (
+        "not-found" if fields.get("LoadState") == "not-found" else "unobserved"
+    )

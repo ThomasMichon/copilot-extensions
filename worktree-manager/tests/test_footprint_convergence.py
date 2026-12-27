@@ -250,6 +250,7 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
         f'/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash "{tmp_path}/.agent-dispatch/bin/runtime-gate.sh" serve',
     )
     requested: list[tuple[str, ...]] = []
+    dispatch_enabled = True
 
     def fake_systemctl(argv: Sequence[str]) -> tuple[int, str]:
         requested.append(tuple(argv))
@@ -257,7 +258,9 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
         rows = []
         for name in argv[argv.index("--") + 1:]:
             file = units / name
-            enabled = name in {names["agent-vault"], names["agent-dispatch"], "agent-vault.service"}
+            enabled = name in {names["agent-vault"], "agent-vault.service"} or (
+                name == names["agent-dispatch"] and dispatch_enabled
+            )
             fields = {
                 "Id": name, "LoadState": "loaded" if file.is_file() else "not-found",
                 "UnitFileState": "enabled" if enabled else "disabled", "FragmentPath": str(file),
@@ -283,6 +286,26 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
         "agent-dispatch": "target-mismatch", "agent-dispatch-supervisor": "missing",
     }
     assert report["units"][0]["legacy_unit_state"] == "enabled"
+    assert report["units"][2]["unit_file_state"] == "enabled"
+    dispatch_enabled = False
+    status = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+    )["posix_autostart"]["units"][2]
+    assert status["state"] == "target-mismatch" and status["unit_file_state"] == "disabled"
+
+
+@pytest.mark.parametrize("extra", ["", "ExecStartPre=/bin/bash /legacy/start\n",
+                                   "ExecCondition=/legacy/check\n", "ExecStartPost=/legacy/after\n"])
+def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
+    tmp_path: Path, extra: str,
+) -> None:
+    root = tmp_path / "home%name" / "agent-bridge"
+    escaped = str(root).replace("%", "%%")
+    text = (
+        f"[Service]\nExecStart=/bin/bash bin/start-agent-bridge\nWorkingDirectory={escaped}/.\n"
+        f'Environment="AGENT_BRIDGE_INSTALL_DIR={escaped}"\n{extra}'
+    )
+    assert autostart._target_matches(text, "agent-bridge", "agent-bridge.service", root) is (not extra)
 
 
 @pytest.mark.parametrize("mirror", [False, True])
