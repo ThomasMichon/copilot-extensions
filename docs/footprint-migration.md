@@ -137,7 +137,11 @@ be confirmed, do not release maintenance or start compensation until the
 outstanding command has been settled. For a timed-out start,
 the receipt and `services.log` record any observed service PIDs on the selected
 side. Those PIDs are observations, not proof of ancestry or permission to kill
-or retry them. Three writer classes
+or retry them. Finite verbs keep a bounded diagnostic excerpt; service start
+and Manager hand-off append to `services.log` directly so inherited output
+remains writable after the command exits. A failed switch or deferred restore
+records cleanup uncertainty without erasing which footprint was selected.
+Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:
 

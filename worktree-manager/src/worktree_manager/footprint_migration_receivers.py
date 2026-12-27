@@ -237,6 +237,7 @@ class ReceiverSteps:
     def _verb(
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
         extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
+        may_detach: bool = False,
     ) -> int:
         if self._lifecycle_cleanup is not None:
             raise self._lifecycle_cleanup
@@ -255,12 +256,12 @@ class ReceiverSteps:
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
+        argv = services.launcher_argv(path, verb)
+        admitted_env = lifecycle.admitted_environment(env, token)
         try:
-            return self.runner(
-                services.launcher_argv(path, verb),
-                lifecycle.admitted_environment(env, token),
-                self.service_timeout, log,
-            )
+            if may_detach and self.runner is run_logged:
+                return run_logged(argv, admitted_env, self.service_timeout, log, may_detach=True)
+            return self.runner(argv, admitted_env, self.service_timeout, log)
         except OwnedCleanupError as error:
             self._lifecycle_cleanup = error
             context.uncertain = "lifecycle-cleanup-unconfirmed"
@@ -379,7 +380,9 @@ class ReceiverSteps:
             verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
+                code = self._verb(
+                    context, app, verb, side=side, admit_maintenance=admit_maintenance, may_detach=True,
+                )
             except OwnedCleanupError:
                 raise
             except Exception as error:  # noqa: BLE001 - every later service still starts
@@ -618,7 +621,7 @@ class ReceiverSteps:
         activated = any(app.name == "worktree-manager" for app in self.apps)
         if not context.manager_daemons and not activated:
             return {"status": "no-manager-daemon"}
-        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"), side=side)
+        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"), side=side, may_detach=True)
         if code != 0:
             raise RuntimeError(f"worktree-manager mux-daemon ensure exited {code}")
         retired = self.retire(manager)

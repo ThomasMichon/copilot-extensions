@@ -718,14 +718,14 @@ def _switch_and_verify(
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
         if context.uncertain == "lifecycle-cleanup-unconfirmed":
-            journal.update(state=context.uncertain, error=str(error))
+            journal.update(state="switched", uncertainty=context.uncertain, error=str(error))
             states.write_journal(home, journal)
             raise
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:
             if context.uncertain == "lifecycle-cleanup-unconfirmed":
-                journal.update(state=context.uncertain, compensationError=str(compensation))
+                journal.update(state="switched", uncertainty=context.uncertain, compensationError=str(compensation))
                 states.write_journal(home, journal)
                 raise
             # The incoming footprint may still be live: keep the selector and stay switched.

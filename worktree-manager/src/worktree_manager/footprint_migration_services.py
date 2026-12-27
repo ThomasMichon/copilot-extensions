@@ -36,7 +36,7 @@ from .footprint_migration_hosted import (
 )
 from .footprint_migration_lifecycle import configuration_prefix
 from .footprint_migration_processes import ProcessInfo, _launch, _stem
-from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
+from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, migration_dir, suite_root
 from .footprint_migration_writers import (
     dispatch_env_matches as _dispatch_env_matches,
     matches_routing_record as _matches_routing_record,
@@ -400,6 +400,16 @@ def finish_deferred_restore(
                     result["maintenance"] = maintenance.hold(context.uncertain, recovery)
                 except Exception as hold:  # noqa: BLE001 - never overwrite an intervening maintenance owner
                     result["recoveryHoldError"] = f"{type(hold).__name__}: {hold}"
+                    if maintenance.token is not None:
+                        result["maintenance"] = maintenance.hold(context.uncertain, recovery)
+            if result.get("receipt"):
+                path = migration_dir(context.home, context.migration_id) / "receipt.json"
+                try:
+                    receipt = json.loads(path.read_text(encoding="utf-8"))
+                    receipt.update(uncertainty=context.uncertain, restoreError=detail, recovery=recovery)
+                    write_json_private(path, receipt)
+                except (OSError, ValueError, TypeError, AttributeError) as persist:
+                    result["recoveryReceiptError"] = f"{type(persist).__name__}: {persist}"
         return
     failures = restored.get("failures") if isinstance(restored, dict) else None
     if isinstance(failures, list) and failures:

@@ -255,7 +255,10 @@ def refresh_promoted_overlays(
     }
 
 
-def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+def run_logged(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+    may_detach: bool = False,
+) -> int:
     """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
     from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
 
@@ -267,14 +270,16 @@ def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log:
             stream.write((line + "\n").encode("utf-8", errors="replace"))
 
     log_line(f"$ {' '.join(argv)}")
-    descriptor, name = tempfile.mkstemp(prefix=".lifecycle-output-", dir=log.parent)
-    os.close(descriptor)
-    captured = Path(name)
+    captured = None
+    if not may_detach:
+        descriptor, name = tempfile.mkstemp(prefix=".lifecycle-output-", dir=log.parent)
+        os.close(descriptor)
+        captured = Path(name)
     settled = True
     try:
         completed = run_installation_owned(
             [sys.executable, "-I", "-B", "-m", "worktree_manager.footprint_migration_command",
-             str(captured), *argv],
+             "retain" if captured is not None else "append", str(captured or log), *argv],
             env=dict(env), timeout=timeout, max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
         result = completed.returncode
@@ -287,13 +292,13 @@ def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log:
         except Exception as retry:
             settled = False
             with contextlib.suppress(OSError):
-                log_line(f"-> owned command settlement unconfirmed; retained output: {captured.name}")
+                log_line(f"-> owned command settlement unconfirmed; retained output: {(captured or log).name}")
             raise error from retry
         result, notice = _UNLAUNCHABLE, "-> owned command settled on cleanup retry; command result unavailable"
     except OSError as error:
         result, notice = _UNLAUNCHABLE, f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}"
     finally:
-        if settled:
+        if settled and captured is not None:
             try:
                 with captured.open("rb") as source, log.open("ab") as target:
                     data = source.read(OUTPUT_BYTES + 1)

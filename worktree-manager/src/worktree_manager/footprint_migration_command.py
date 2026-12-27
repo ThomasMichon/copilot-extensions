@@ -1,4 +1,4 @@
-"""Drain a finite lifecycle command's bytes inside the migration owner's tree."""
+"""Route lifecycle command output inside the migration owner's tree."""
 
 from __future__ import annotations
 
@@ -14,16 +14,20 @@ OUTPUT_BYTES = 1 << 20
 
 
 def main(argv: list[str]) -> int:
-    output_path, *command = argv
-    with Path(output_path).open("wb", buffering=0) as output:
+    output_mode, output_path, *command = argv
+    durable_output = output_mode == "append"
+    with Path(output_path).open("ab" if durable_output else "wb", buffering=0) as output:
         try:
             process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                command, stdin=subprocess.DEVNULL,
+                stdout=output if durable_output else subprocess.PIPE, stderr=subprocess.STDOUT,
                 bufsize=0, **no_window_kwargs(),
             )
         except OSError as error:
             output.write(f"{type(error).__name__}: {error}\n".encode("utf-8", errors="replace"))
             return 127
+        if durable_output:
+            return process.wait()
         assert process.stdout is not None
         fd = process.stdout.fileno()
 
@@ -43,7 +47,7 @@ def main(argv: list[str]) -> int:
                     except (OSError, ValueError):
                         remaining = 0
 
-        # A detached service may retain the pipe even after its launcher exits.
+        # An inherited pipe must not keep the finite command's wrapper alive.
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         result = process.wait()

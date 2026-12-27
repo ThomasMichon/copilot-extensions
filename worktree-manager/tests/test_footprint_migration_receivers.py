@@ -2010,6 +2010,45 @@ def test_lifecycle_logging_retains_bounded_binary_output_without_failing(tmp_pat
     assert result.endswith(b"-> exit 0\n") and len(result) < OUTPUT_BYTES + 512
 
 
+@pytest.mark.skipif(os.name != "posix", reason="fixture uses a separate POSIX session")
+@pytest.mark.parametrize("timeout", [False, True])
+def test_detached_lifecycle_output_remains_writable_after_wrapper_exit(tmp_path: Path, timeout: bool) -> None:
+    import time
+
+    log, ready, release, finished = (tmp_path / name for name in ("services.log", "ready", "release", "finished"))
+    child = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "ready, release, finished = map(Path, sys.argv[1:])\n"
+        "ready.touch()\n"
+        "for _ in range(500):\n"
+        "    if release.exists():\n"
+        "        print('detached stdout', flush=True)\n"
+        "        print('detached stderr', file=sys.stderr, flush=True)\n"
+        "        finished.touch()\n"
+        "        break\n"
+        "    time.sleep(0.01)\n"
+    )
+    parent = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', *sys.argv[1:5]], start_new_session=True); "
+        "time.sleep(float(sys.argv[5]))"
+    )
+    result = receivers.run_logged(
+        [sys.executable, "-c", parent, child, str(ready), str(release), str(finished), "8" if timeout else "0"],
+        dict(os.environ), 2 if timeout else 5, log, may_detach=True,
+    )
+    assert result == (124 if timeout else 0)
+    release.touch()
+    deadline = time.monotonic() + 3
+    while not finished.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ready.exists() and finished.exists()
+    observed = log.read_text(encoding="utf-8")
+    assert {"detached stdout", "detached stderr"} <= set(observed.splitlines())
+    assert not list(tmp_path.glob(".lifecycle-output-*"))
+
+
 def test_lifecycle_cleanup_retry_never_relaunches_the_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2081,6 +2120,38 @@ def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch
     assert steps._lifecycle_cleanup is failure
 
 
+@pytest.mark.parametrize("phase", ["switch", "unswitch"])
+def test_uncertain_post_switch_cleanup_leaves_rollback_discoverable(
+    home: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    dispatch_profile(home)
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, DISPATCH))
+
+    def unsettled(context: migration.Context) -> Any:
+        context.uncertain = "lifecycle-cleanup-unconfirmed"
+        raise OwnedCleanupError(None)
+
+    monkeypatch.setattr(steps, phase, unsettled)
+    if phase == "unswitch":
+        monkeypatch.setattr(steps, "verify", lambda _context: [{"reason": "fixture"}])
+    else:
+        monkeypatch.setattr(steps, "unswitch", lambda _context: pytest.fail("unsettled command compensated"))
+
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "new\n"
+    assert result["maintenance"]["held"] == "lifecycle-cleanup-unconfirmed"
+    recorded = states.latest_applied(home)
+    assert recorded is not None
+    assert recorded["migrationId"] == result["migrationId"]
+    assert recorded["state"] == "switched" and recorded["uncertainty"] == result["uncertain"]
+
+
 def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil.owned_process import OwnedCleanupError
 
@@ -2091,7 +2162,8 @@ def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypat
     )
     maintenance = migration.Maintenance(home, "fixture-owner", "test fixture")
     maintenance.enter(60)
-    result: dict[str, Any] = {"outcome": "applied", "maintenance": maintenance.release()}
+    receipt = write(states.migration_dir(home, context.migration_id) / "receipt.json", '{"selector":"new"}')
+    result: dict[str, Any] = {"outcome": "applied", "maintenance": maintenance.release(), "receipt": str(receipt)}
 
     def restore(_context: migration.Context, *, outgoing: bool) -> None:
         assert maintenance.token is None
@@ -2106,6 +2178,10 @@ def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypat
     assert result["uncertain"] == result["maintenance"]["held"] == "lifecycle-cleanup-unconfirmed"
     assert result["maintenance"]["released"] is False
     assert maintenance.marker.is_file()
+    assert json.loads(receipt.read_text("utf-8")) == {
+        "selector": "new", "uncertainty": result["uncertain"],
+        "restoreError": result["restoreError"], "recovery": result["recovery"],
+    }
     assert maintenance.release()["released"] is True
 
 
