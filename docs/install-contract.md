@@ -5235,6 +5235,9 @@ previous tree; a mismatch at that linearization point rolls publication back.
 
 ### Inert exact-profile preparation
 
+For operator evidence, feed lag, licensing boundaries, and retention or
+rollback decisions, see [Operating governed Python artifacts](governed-artifact-operations.md).
+
 `tools/runtime_profile.py` provides a repository-only versioned exact-record
 validator and pure selector. It is not shipped in runtime payloads or invoked
 by an installer. Its [reviewed contract](../efforts/active/governed-python-artifact-promotion/exact-profile-contract.md)
