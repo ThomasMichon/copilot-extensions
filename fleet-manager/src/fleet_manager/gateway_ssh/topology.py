@@ -19,10 +19,13 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+from .member_entrypoint import MemberOwner, run_member
+from .protocol import Refused
 
 SCHEMA = "agent-ssh.driver-result"
 VERSION = 1
@@ -89,6 +92,7 @@ class Domain:
     apply: tuple[str, ...] | None = None
     plan: tuple[str, ...] | None = None
     status: tuple[str, ...] | None = None
+    gateway_role: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,7 +180,7 @@ def _domains(doc: dict[str, Any], machines: dict[str, Any]) -> dict[str, Domain]
                 plan_argv = _argv(setup_spec["plan"], f"{where}.setup.plan")
         if "status" in spec:
             status_argv = _argv(spec["status"], f"{where}.status")
-        domains[name] = Domain(name, tuple(members), apply_argv, plan_argv, status_argv)
+        domains[name] = Domain(name, tuple(members), apply_argv, plan_argv, status_argv, "gateway" in spec)
     return domains
 
 
@@ -447,6 +451,8 @@ def execute(
     machines: Path,
     backend: Backend,
     clock: Callable[[], float] = time.monotonic,
+    member_doc: dict[str, Any] | None = None,
+    member_owners: Mapping[str, MemberOwner] | None = None,
 ) -> dict[str, Any]:
     deadline = clock() + BUDGET[verb]
     states: list[str] = []
@@ -480,16 +486,19 @@ def execute(
                 requests += relabel(child, item, module_dir, plan.machine, owner_label=plan.driver_label)
         else:
             try:
-                state, note = run_domain(
-                    item,
-                    verb=verb,
-                    apply=apply,
-                    machine=plan.machine,
-                    root=machines.parent,
-                    backend=backend,
-                    timeout=remaining,
-                )
-            except TopologyError as exc:
+                legacy = item.status if verb == "status" else item.apply
+                if member_doc is not None and item.gateway_role and legacy is None:
+                    state, note = run_member(
+                        member_doc, item.name, plan.machine, verb=verb, apply=apply,
+                        owner=member_owners.get(item.name) if member_owners is not None else None,
+                        timeout=remaining,
+                    )
+                else:
+                    state, note = run_domain(
+                        item, verb=verb, apply=apply, machine=plan.machine,
+                        root=machines.parent, backend=backend, timeout=remaining,
+                    )
+            except (TopologyError, Refused) as exc:
                 state, note = "failed", str(exc)
         notes.append(f"[{name}] {state}: {note}")
         if state != "skip":
@@ -513,6 +522,8 @@ def run(
     *,
     backend: Backend | None = None,
     module_dir: Path | None = None,
+    packaged_members: bool = False,
+    member_owners: Mapping[str, MemberOwner] | None = None,
 ) -> dict[str, Any]:
     parser = argparse.ArgumentParser(prog=f"fleet-manager gateway-ssh {verb}", add_help=False)
     parser.add_argument("--machine", required=True)
@@ -528,7 +539,8 @@ def run(
     try:
         if backend is None:
             backend = AgentSshBackend(module_dir or Path.cwd())
-        plan = build_plan(backend.load(machines), opts.machine)
+        doc = backend.load(machines)
+        plan = build_plan(doc, opts.machine)
     except TopologyError as exc:
         return make_result("failed", str(exc))
     return execute(
@@ -537,6 +549,8 @@ def run(
         apply=opts.apply and verb == "setup",
         machines=machines,
         backend=backend,
+        member_doc=doc if packaged_members else None,
+        member_owners=member_owners,
     )
 
 
@@ -545,11 +559,16 @@ def main(
     argv: list[str] | None = None,
     *,
     module_dir: Path | None = None,
+    packaged_members: bool = False,
+    member_owners: Mapping[str, MemberOwner] | None = None,
 ) -> int:
     if verb not in BUDGET:
         raise SystemExit(f"unknown verb {verb!r}")
     try:
-        result = run(verb, list(sys.argv[1:] if argv is None else argv), module_dir=module_dir)
+        result = run(
+            verb, list(sys.argv[1:] if argv is None else argv), module_dir=module_dir,
+            packaged_members=packaged_members, member_owners=member_owners,
+        )
     except Exception as exc:  # noqa: BLE001 -- the contract requires a result document
         result = make_result("failed", f"gateway-ssh driver error: {type(exc).__name__}: {exc}")
     sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
