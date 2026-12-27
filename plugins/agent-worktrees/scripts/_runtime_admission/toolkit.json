@@ -322,7 +322,6 @@
     "tools/runtime_wheel_inspection.py",
     "tools/seasoned_public_feed.py",
     "tools/seasoned_uv.py",
-    "tools/source_application_embedding.py",
     "tools/source_preparation_process.py",
     "tools/standalone_consumers.py",
     "tools/standalone_python_artifacts.py",

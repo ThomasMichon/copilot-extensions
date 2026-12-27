@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -394,10 +395,13 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     dependencies = {requirement.name: requirement for item in manifest["project"]["dependencies"]
                     if (requirement := Requirement(item))}
     assert set(dependencies) == {"packaging", "httpx"}
-    assert dependencies["packaging"].marker.evaluate({"sys_platform": "linux"})
-    assert not dependencies["packaging"].marker.evaluate({"sys_platform": "win32"})
-    assert dependencies["httpx"].marker.evaluate({"sys_platform": "linux", "python_version": "3.11"})
-    assert not dependencies["httpx"].marker.evaluate({"sys_platform": "linux", "python_version": "3.10"})
+    platform = dependencies["packaging"].marker
+    httpx = dependencies["httpx"].marker
+    assert platform is not None and httpx is not None
+    assert platform.evaluate({"sys_platform": "linux"})
+    assert not platform.evaluate({"sys_platform": "win32"})
+    assert httpx.evaluate({"sys_platform": "linux", "python_version": "3.11"})
+    assert not httpx.evaluate({"sys_platform": "linux", "python_version": "3.10"})
     assert (emitted / "src/alpha_lib/LICENSE").read_text(encoding="utf-8") == "alpha license"
     assert (emitted / "src/beta_lib/__init__.py").is_file()
     assert (emitted / "src/alpha_lib/py.typed").is_file()
@@ -420,9 +424,8 @@ def test_opted_in_application_rejects_unsupported_library_inputs(
     assert not (candidate / "apps/agent-chat-service").exists()
 
 
-def test_chat_service_builds_with_embedded_libraries_after_relocation(
-    candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def emitted_chat(candidate: Path) -> Path:
     from materialize_main import materialize_uv_editable_ref_into
 
     app = candidate / "services/chat"
@@ -440,8 +443,14 @@ def test_chat_service_builds_with_embedded_libraries_after_relocation(
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert _seal(app) == legacy
+    return candidate / "apps/agent-chat-service"
+
+
+def test_chat_service_builds_with_embedded_libraries_after_relocation(
+    candidate: Path, emitted_chat: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     relocated = tmp_path / "relocated-chat"
-    (candidate / "apps/agent-chat-service").rename(relocated)
+    emitted_chat.rename(relocated)
     candidate.rename(tmp_path / "concealed")
     assert not (relocated / "libs").exists()
     wheels = tmp_path / "wheels"
@@ -458,6 +467,74 @@ def test_chat_service_builds_with_embedded_libraries_after_relocation(
         } <= set(archive.namelist())
         metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
         assert not any(row.startswith("Requires-Dist: agent-") for row in archive.read(metadata).decode().splitlines())
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.environ.get("QUALIFY_CHAT_SOURCE_STAGE") != "1",
+    reason="opt-in POSIX source-stage qualification with a managed UV interpreter and package feed",
+)
+def test_emitted_chat_stages_and_hosts_without_changing_selection(
+    candidate: Path, emitted_chat: Path, tmp_path: Path,
+) -> None:
+    uv = shutil.which("uv")
+    shell = shutil.which("sh")
+    assert uv is not None and shell is not None
+    assert all(line.startswith("OK") for line in applications.bind_source(
+        candidate, source_commit="a" * 40, source_tree="b" * 40,
+    ))
+    identity = json.loads((emitted_chat / "runtime-source.json").read_text(encoding="utf-8"))
+    home = tmp_path / "h"
+    app_root = home / ".copilot-extensions/apps/agent-chat-service"
+    slot = app_root / "versions" / identity["runtime_version"]
+    slot.parent.mkdir(parents=True)
+    emitted_chat.rename(slot)
+    candidate.rename(tmp_path / "concealed")
+    selector = app_root / "current-version"
+    selector.write_bytes(b"0.9\n")
+    environment = {
+        **os.environ, "HOME": str(home), "USERPROFILE": str(home),
+        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
+        "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
+    }
+    staged = _run_entry(
+        slot / "bin/setup", "--stage", executable=shell, shell="sh",
+        cwd=home, environment=environment, timeout=120,
+    )
+    assert staged.returncode == 0, staged.stderr
+    assert json.loads(staged.stdout)["state"] == "staged"
+    sync = processes.run(
+        [uv, "sync", "--locked", "--no-editable", "--extra", "service", "--project", str(slot)],
+        cwd=home, env=environment, text=True, deadline=time.monotonic() + 120,
+    )
+    assert sync.returncode == 0, sync.stderr
+    smoke = """
+import pathlib, secrets, sys
+from agent_chat_service.hosting import HostedChat
+from endpoint_rendezvous import read_endpoint
+root = pathlib.Path(sys.argv[1])
+key = root / "test-key"
+key.write_text(secrets.token_urlsafe(32), encoding="ascii")
+key.chmod(0o600)
+config = {
+    "schema": "agent-chat.host", "version": 1, "data_dir": str(root / "db"),
+    "installation_id": "staged-chat-test", "token_file": str(key),
+}
+run = pathlib.Path(sys.argv[2])
+with HostedChat(config, run_dir=str(run)) as host:
+    endpoint = read_endpoint(run)
+    assert endpoint.address == host.endpoint and host.transport == "unix"
+    socket = pathlib.Path(host.endpoint)
+    assert socket.is_socket()
+assert not socket.exists()
+"""
+    with tempfile.TemporaryDirectory(prefix="ce-chat-") as run:
+        hosted = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", smoke, str(home), run],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+    assert hosted.returncode == 0, hosted.stderr
+    assert selector.read_bytes() == b"0.9\n"
 
 
 def test_opted_in_application_rejects_ambiguous_library_identity(

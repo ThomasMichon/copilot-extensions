@@ -58,6 +58,66 @@ def test_legacy_promotion_does_not_query_source_identity(
     assert promotion_outputs(Path("candidate")) == ()
 
 
+@pytest.mark.parametrize("fault", [
+    "", "duplicate-source", "remote-source", "absolute-source", "extra-marker", "namespace-root", "module-collision",
+    "setup-config", "sdist-manifest", "backend-path",
+])
+def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fault: str) -> None:
+    from source_application_embedding import embed_libraries
+
+    source = tmp_path / "app"
+    (source / "src").mkdir(parents=True)
+    library = source / "libs/alpha"
+    package = library / "src/alpha_package"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (library / "LICENSE").write_text("license", encoding="utf-8")
+    (library / "NOTICE").write_text("notice", encoding="utf-8")
+    data = (
+        '[build-system]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "alpha-lib"\nversion = "1"\nlicense-files = ["LICENSE", "NOTICE"]\n'
+        'dependencies = ["network>=1"]\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+    )
+    manifest: dict[str, Any] = {
+        "project": {"name": "app", "requires-python": ">=3.11", "dependencies": ["alpha-lib"]},
+        "tool": {
+            "setuptools": {"packages": {"find": {"where": ["src"]}}},
+            "uv": {"sources": {"alpha-lib": {"path": "libs/alpha"}}},
+        },
+    }
+    if fault == "duplicate-source":
+        data += '\n[tool.uv.sources]\nalpha-lib = {path = "../other-copy"}\n'
+    elif fault == "remote-source":
+        data += '\n[tool.uv.sources]\nalpha-lib = {index = "other"}\n'
+    elif fault == "absolute-source":
+        data += f'\n[tool.uv.sources]\nalpha-lib = {{path = {json.dumps(library.as_posix())}}}\n'
+    elif fault == "extra-marker":
+        data = data.replace('"network>=1"', '"network>=1; extra == \'feature\'"')
+    elif fault == "namespace-root":
+        (library / "src/namespace_root").mkdir()
+        (library / "src/namespace_root/parser.py").write_text("", encoding="utf-8")
+    elif fault == "module-collision":
+        manifest["tool"]["setuptools"]["py-modules"] = ["alpha_package"]
+        (source / "src/alpha_package.py").write_text("", encoding="utf-8")
+    elif fault == "setup-config":
+        (library / "setup.cfg").write_text("[options]", encoding="utf-8")
+    elif fault == "sdist-manifest":
+        (library / "MANIFEST.in").write_text("graft native\n", encoding="utf-8")
+    elif fault == "backend-path":
+        data = data.replace("[project]", 'backend-path = ["backend"]\n[project]')
+    (library / "pyproject.toml").write_text(data, encoding="utf-8")
+    if fault:
+        with pytest.raises(ValueError, match="embedded library|library-local extra marker"):
+            embed_libraries(source, manifest, {"alpha-lib": library})
+        return
+    result = embed_libraries(source, manifest, {"alpha-lib": library})
+    assert result.project["dependencies"] == ["network>=1"]
+    assert not result.sources
+    assert result.members["src/alpha_package/NOTICE"].read_text(encoding="utf-8") == "notice"
+    assert result.package_data == {"alpha_package": ["LICENSE", "NOTICE"]}
+
+
 @pytest.mark.parametrize("packages", [(), ("example_core",), ("example_core", "example_context")],
                          ids=["missing", "single", "multiple"])
 def test_source_manifest_retains_notices_for_each_embedded_import_root(
