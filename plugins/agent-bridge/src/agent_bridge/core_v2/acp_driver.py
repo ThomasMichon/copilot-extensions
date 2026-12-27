@@ -72,6 +72,10 @@ class AcpDriverConfig:
     suppress_replay: bool = True
     initial_last_acked: int = 0
     default_adopt: bool = False
+    controller_cwd: str | None = None
+    remote_venue: bool = False
+    acp_defaults_target: Any = None
+    caller_session_id: str | None = None
 
 
 class _TrackingHostClient:
@@ -291,7 +295,7 @@ class AcpSessionDriver:
                 from agent_bridge.acp_defaults import prepare_driver_acp_options
 
                 acp_options = await prepare_driver_acp_options(
-                    self._config.cwd, self._acp_client_factory,
+                    self._config, self._acp_client_factory,
                 )
                 client = self._acp_client_factory(
                     on_event=self._config.on_acp_event,

@@ -148,6 +148,8 @@ class AcpPreferencesMixin:
         elif caller_preserving:
             desired = dict(self.confirmed_preferences)
         else:
+            from .acp_defaults import AcpDefaultsConfigError
+
             try:
                 if caller_preferences is not None:
                     desired = dict(caller_preferences)
@@ -155,6 +157,8 @@ class AcpPreferencesMixin:
                     desired = self._resolve_caller_preferences()
                 else:
                     desired = await asyncio.to_thread(self._resolve_caller_preferences)
+            except AcpDefaultsConfigError:
+                raise
             except Exception as exc:
                 log.debug("ACP model-config resolution failed: %s", exc)
                 desired = {}

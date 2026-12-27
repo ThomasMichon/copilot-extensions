@@ -1240,9 +1240,9 @@ def test_core_v2_acp_driver_passes_repo_root_and_caller_preferences(
     captured: list[AcpClient] = []
 
     def tracking_factory(**kwargs: Any) -> AcpClient:
-        created = _default_acp_client_factory(**kwargs)
-        created.start_streams = AsyncMock()
-        created.new_session = AsyncMock(return_value="acp-v2-1")
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+        created.new_session = AsyncMock(return_value="acp-v2-1")  # type: ignore[method-assign]
         captured.append(created)
         return created
 
@@ -1266,6 +1266,165 @@ def test_core_v2_acp_driver_passes_repo_root_and_caller_preferences(
     assert captured[0]._resolve_caller_preferences() == {
         "model": "v2-repo-model", "reasoning_effort": "high",
     }
+
+
+def test_core_v2_remote_venue_driver_resolves_controller_checkout_and_retains_remote_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+    from agent_bridge.transport import SpawnTarget
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    unrelated_local = tmp_path / "same-path-as-remote"
+    (unrelated_local / ".git").mkdir(parents=True)
+    bad_cfg = unrelated_local / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    bad_cfg.parent.mkdir(parents=True)
+    bad_cfg.write_text("acp_defaults:\n  model: wrong-local-model\n", encoding="utf-8")
+
+    controller = tmp_path / "controller-checkout"
+    (controller / ".git").mkdir(parents=True)
+    ctrl_cfg = controller / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    ctrl_cfg.parent.mkdir(parents=True)
+    ctrl_cfg.write_text(
+        "acp_defaults:\n  model: remote-ctrl-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    seen_caller_sids: list[str | None] = []
+
+    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+        seen_caller_sids.append(caller_session_id)
+        if caller_session_id != "caller-sess-qualified":
+            raise ValueError("missing caller_session_id for session-qualified owner")
+        return str(controller)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    captured: list[AcpClient] = []
+    seen_rpc_cwds: list[str] = []
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+
+        async def _new_session(*, cwd: str, mcp_servers: Any = None) -> str:
+            seen_rpc_cwds.append(cwd)
+            return "acp-v2-remote"
+
+        created.new_session = _new_session  # type: ignore[method-assign]
+        captured.append(created)
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=99)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    ssh_target = SpawnTarget(type="ssh", host="remote-box", cwd=str(unrelated_local))
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(
+            cwd=str(unrelated_local),
+            remote_venue=True,
+            acp_defaults_target=ssh_target,
+            caller_session_id="caller-sess-qualified",
+        ),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+
+    assert _run(driver.connect()) == "acp-v2-remote"
+    assert seen_caller_sids == ["caller-sess-qualified"]
+    assert seen_rpc_cwds == [str(unrelated_local)]
+    assert len(captured) == 1
+    assert captured[0]._repo_root == controller
+    assert captured[0]._resolve_caller_preferences() == {
+        "model": "remote-ctrl-model", "reasoning_effort": "high",
+    }
+
+
+def test_invalid_acp_defaults_fail_closed_in_preparation_and_application(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import AcpDefaultsConfigError, prepare_caller_acp_options
+
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bad-bridge-cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    (cfg_dir / "config.yaml").write_text("acp_defaults:\n  model: '   '\n", encoding="utf-8")
+
+    with pytest.raises(AcpDefaultsConfigError):
+        _run(prepare_caller_acp_options({"preference_source": "caller-settings"}, None))
+
+    client = AcpClient()
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
+    client._acp_session_id = "sess-bad-cfg"
+    with pytest.raises(AcpDefaultsConfigError):
+        _run(client._apply_model_config(_model_config_options()))
+
+
+def test_hosted_local_command_uses_local_session_cwd_and_remote_recovery_forwards_caller_session_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    local_repo = tmp_path / "hosted-cmd-repo"
+    (local_repo / ".git").mkdir(parents=True)
+    controller_repo = tmp_path / "recovery-controller"
+    (controller_repo / ".git").mkdir(parents=True)
+
+    seen_calls: list[str | None] = []
+
+    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+        seen_calls.append(caller_session_id)
+        if caller_session_id != "recorded-caller-sid":
+            raise ValueError("session-qualified owner requires recorded caller_session_id")
+        return str(controller_repo)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    async def scenario() -> None:
+        # Same-machine hosted command agent (remote=False) keeps local session cwd
+        # without requiring controller context.
+        cmd_target = SpawnTarget(type="command", cwd=str(local_repo))
+        hosted_hint = await resolve_local_repo_hint(
+            cmd_target, local_cwd=str(local_repo), controller_cwd=None, remote=False,
+        )
+        assert hosted_hint == str(local_repo)
+        assert seen_calls == []
+
+        # Remote recovery without controller_cwd forwards caller_session_id so
+        # session-qualified caller_owner_ref resolves cleanly.
+        remote_target = SpawnTarget(type="command", cwd="/workspaces/remote")
+        recovery_hint = await resolve_local_repo_hint(
+            remote_target,
+            local_cwd="/workspaces/remote",
+            controller_cwd=None,
+            caller_session_id="recorded-caller-sid",
+            remote=True,
+        )
+        assert recovery_hint == str(controller_repo)
+        assert seen_calls == ["recorded-caller-sid"]
+
+    _run(scenario())
 
 
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:

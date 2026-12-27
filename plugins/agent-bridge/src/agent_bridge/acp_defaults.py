@@ -7,7 +7,7 @@ import inspect
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +22,18 @@ ACP_DEFAULTS_FILENAME = "acp-defaults.json"
 _CONFIG_FILENAME = "config.yaml"
 
 
+class AcpDefaultsConfigError(ValueError):
+    """Raised when a present ACP defaults configuration file is malformed or invalid."""
+
+
 def load_acp_defaults_file(path: Path) -> AcpDefaults:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("acp-defaults.json must be a JSON object")
-    return AcpDefaults.model_validate(data)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("acp-defaults.json must be a JSON object")
+        return AcpDefaults.model_validate(data)
+    except Exception as exc:
+        raise AcpDefaultsConfigError(f"Invalid {path}: {exc}") from exc
 
 
 def _load_acp_defaults_dir(root: Path) -> dict[str, str]:
@@ -38,10 +45,15 @@ def _load_acp_defaults_dir(root: Path) -> dict[str, str]:
         resolved.update(load_acp_defaults_file(drop_in).as_config_map())
     cfg_path = root / _CONFIG_FILENAME
     if cfg_path.is_file():
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("acp_defaults") is not None:
-            parsed = AcpDefaults.model_validate(data["acp_defaults"])
-            resolved.update(parsed.as_config_map())
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if data is not None and not isinstance(data, dict):
+                raise ValueError("agent-bridge configuration must be a mapping")
+            if isinstance(data, dict) and data.get("acp_defaults") is not None:
+                parsed = AcpDefaults.model_validate(data["acp_defaults"])
+                resolved.update(parsed.as_config_map())
+        except Exception as exc:
+            raise AcpDefaultsConfigError(f"Invalid acp_defaults in {cfg_path}: {exc}") from exc
     return resolved
 
 
@@ -92,20 +104,51 @@ async def prepare_caller_acp_options(
         return dict(options)
     from .acp_client import resolve_acp_model_config
 
-    def _resolve() -> tuple[Path | None, dict[str, str]]:
+    def _resolve() -> tuple[Path | None, dict[str, str] | None]:
         repo_root = find_repo_root(path)
-        if repo_root is None:
-            return None, {}
-        return repo_root, resolve_acp_model_config(repo_root=repo_root)
+        if repo_root is not None:
+            return repo_root, resolve_acp_model_config(repo_root=repo_root)
+        # Still validate/load machine-local defaults off-loop so malformed
+        # config.yaml#acp_defaults or acp-defaults.json fails closed before startup.
+        machine_defaults = load_acp_defaults()
+        if not machine_defaults:
+            return None, None
+        return None, resolve_acp_model_config()
 
     repo_root, resolved = await asyncio.to_thread(_resolve)
-    if repo_root is None:
-        return dict(options)
-    return {**options, "repo_root": repo_root, "caller_preferences": resolved}
+    out = dict(options)
+    if repo_root is not None:
+        out["repo_root"] = repo_root
+    if resolved is not None:
+        out["caller_preferences"] = resolved
+    return out
+
+
+def driver_acp_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract target/caller metadata from a Core v2 session record for ACP defaults."""
+    from .core_v2.session_view import deserialize_spawn_target
+
+    raw_target = meta.get("target")
+    target = deserialize_spawn_target(raw_target) if isinstance(raw_target, Mapping) else None
+    is_remote = bool(
+        target is not None
+        and (
+            target.type != "local"
+            or isinstance(target.container, dict)
+            or isinstance(target.codespace, dict)
+        )
+    )
+    raw_caller = meta.get("caller_session_id")
+    caller_sid = raw_caller if isinstance(raw_caller, str) and raw_caller else None
+    return {
+        "remote_venue": is_remote,
+        "acp_defaults_target": target,
+        "caller_session_id": caller_sid,
+    }
 
 
 async def prepare_driver_acp_options(
-    cwd: str | os.PathLike[str] | None,
+    config: Any,
     factory: Callable[..., Any],
 ) -> dict[str, Any]:
     """Prepare off-loop ``repo_root`` / ``caller_preferences`` kwargs accepted by ``factory``."""
@@ -118,7 +161,16 @@ async def prepare_driver_acp_options(
     wants_prefs = has_var_kw or "caller_preferences" in params
     if not wants_repo and not wants_prefs:
         return {}
-    prepared = await prepare_caller_acp_options({"preference_source": "caller-settings"}, cwd)
+    if getattr(config, "remote_venue", False):
+        hint = await resolve_local_repo_hint(
+            getattr(config, "acp_defaults_target", None),
+            controller_cwd=getattr(config, "controller_cwd", None),
+            caller_session_id=getattr(config, "caller_session_id", None),
+            remote=True,
+        )
+    else:
+        hint = getattr(config, "controller_cwd", None) or getattr(config, "cwd", None)
+    prepared = await prepare_caller_acp_options({"preference_source": "caller-settings"}, hint)
     out: dict[str, Any] = {}
     if wants_repo and "repo_root" in prepared:
         out["repo_root"] = prepared["repo_root"]
@@ -151,7 +203,10 @@ def load_acp_defaults(*, repo_root: str | os.PathLike[str] | None = None) -> dic
     for root in roots:
         resolved.update(_load_acp_defaults_dir(root))
     if repo_root is not None:
-        repo_cfg = load_repo_bridge_config(Path(repo_root))
+        try:
+            repo_cfg = load_repo_bridge_config(Path(repo_root))
+        except Exception as exc:
+            raise AcpDefaultsConfigError(f"Invalid repository bridge config at {repo_root}: {exc}") from exc
         if repo_cfg is not None:
             resolved.update(repo_cfg.acp_defaults.as_config_map())
     return resolved
@@ -160,9 +215,11 @@ def load_acp_defaults(*, repo_root: str | os.PathLike[str] | None = None) -> dic
 def config_acp_model_defaults(
     *, repo_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
-    """Degrade-safe wrapper for caller-settings ACP default loading."""
+    """Load configured ACP defaults, preserving validation errors while degrading on I/O errors."""
     try:
         return load_acp_defaults(repo_root=repo_root)
+    except AcpDefaultsConfigError:
+        raise
     except Exception as exc:
         log.warning("Failed to load configured ACP defaults: %s", exc)
         return {}
