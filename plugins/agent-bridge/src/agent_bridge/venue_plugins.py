@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 import json
 import logging
 import os
 import shlex
-import asyncio
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from plugin_resolve.reflection import (
     build_plan, build_prepare_script, parse_prepared, selection_cli_args, selection_spec,
 )
 from plugin_resolve.target import requires_repository_binding
 from worktree_identity import execution_machine_from_fields
+
+_T = TypeVar("_T")
 
 
 async def local_plugin_request(
@@ -70,7 +74,7 @@ def _prune_local_projected_plugins(
     workspace: str,
     environment: Mapping[str, str],
     *,
-    check_cancelled: Any = lambda: None,
+    check_cancelled: Callable[[], None] = lambda: None,
 ) -> None:
     """Prune stale projection-owned entries from a reused checkout without touching authored settings."""
     import subprocess
@@ -182,6 +186,30 @@ def _prune_local_projected_plugins(
         atomic_json(receipt_path, receipt)
 
 
+async def _run_checkout_worker(operation: Callable[[], _T], cancelled: threading.Event) -> _T:
+    # A Task wrapping to_thread can be cancelled by asyncio shutdown even
+    # while its thread is still mutating the checkout.
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, contextvars.copy_context().run, operation,
+    )
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancelled.set()
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except InterruptedError:
+                break
+        try:
+            worker.result()
+        except InterruptedError:
+            pass
+        raise
+
+
 async def prepare_local_plugins(
     target: Any, workspace: str, environment: dict[str, str], *,
     prepared_context: dict[str, Any] | None = None,
@@ -194,26 +222,10 @@ async def prepare_local_plugins(
             if cancelled.is_set():
                 raise InterruptedError("Isolated plugin cleanup cancelled")
 
-        prune_worker = asyncio.create_task(asyncio.to_thread(
+        await _run_checkout_worker(functools.partial(
             _prune_local_projected_plugins, workspace, environment,
             check_cancelled=check_isolated_cancelled,
-        ))
-        try:
-            await asyncio.shield(prune_worker)
-        except asyncio.CancelledError:
-            cancelled.set()
-            while not prune_worker.done():
-                try:
-                    await asyncio.shield(prune_worker)
-                except asyncio.CancelledError:
-                    continue
-                except InterruptedError:
-                    break
-            try:
-                prune_worker.result()
-            except InterruptedError:
-                pass
-            raise
+        ), cancelled)
         if prepared_context is not None:
             prepared_context.clear()
             prepared_context.update({
@@ -257,24 +269,7 @@ async def prepare_local_plugins(
         )
         return [arg for directory in prepared.values() for arg in ("--plugin-dir", directory)]
 
-    worker = asyncio.create_task(asyncio.to_thread(prepare_checkout))
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        cancelled.set()
-        # Cancellation cannot leave a mutating thread behind a failed launch.
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                continue
-            except InterruptedError:
-                break
-        try:
-            worker.result()
-        except InterruptedError:
-            pass
-        raise
+    return await _run_checkout_worker(prepare_checkout, cancelled)
 
 
 def with_controller_origin(
