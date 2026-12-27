@@ -670,6 +670,66 @@ def _leases(home: Path) -> list[str]:
     return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
 
 
+@pytest.mark.usefixtures("hook_env")
+def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import __main__ as core
+    from agent_worktrees import config, tracking as worktree_tracking
+
+    nudge = _load("nudge_status")
+    tracking = home / "fixture.yaml"
+    tracking.write_text("state: active\n", encoding="utf-8")
+    _publish(home, "legacy")
+    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    fence = home / ".copilot-extensions" / "footprint-migration" / "fence"
+    original = nudge._update_counter
+    expected_root = _legacy(home)
+
+    def update(root: Path, *args: object) -> object:
+        assert root == expected_root
+        assert _leases(home) == [lease]
+        _fence(home, os.getpid())
+        assert _leases(home) == [lease]
+        return original(root, *args)
+
+    monkeypatch.setattr(nudge, "_update_counter", update)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_WORKTREES_AGENDA_NUDGE", "0")
+    monkeypatch.setattr(worktree_tracking, "find_worktree_id_by_cwd", lambda _cwd: "fixture")
+    monkeypatch.setattr(config, "tracking_dir", lambda: home)
+    policy = core._ResidentHookPolicy(None)
+    monkeypatch.setattr(policy, "_module", lambda _name: nudge)
+    policy.post({"cwd": str(home)})
+    assert _leases(home) == []
+    assert (_legacy(home) / "nudge-state/fixture.json").is_file()
+    policy.post({"cwd": str(home)})
+    assert _leases(home) == []
+    assert not (fence.parent / "fence-waiters" / str(os.getpid())).exists()
+
+    _publish(home, "new")
+    fence.unlink()
+    expected_root = _app(home)
+    policy.post({"cwd": str(home)})
+    assert (_app(home) / "nudge-state/fixture.json").is_file()
+    assert _leases(home) == []
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_lifetime_lease_from_another_runtime_alias_is_not_released_by_resident(home: Path) -> None:
+    resident = _load("nudge_status")._hook_runtime()
+    standalone = _load("hook_runtime")
+    with resident.resident_writer_scope(home) as admitted:
+        assert admitted and _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+        assert standalone.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    held = _leases(home)
+    assert len(held) == 1
+    with resident.resident_writer_scope(home) as admitted:
+        assert not admitted
+    assert _leases(home) == held
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX first-creation mode")
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.usefixtures("hook_env")

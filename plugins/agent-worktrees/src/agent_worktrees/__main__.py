@@ -4249,7 +4249,7 @@ class _ResidentHookPolicy:
             forwarded = getattr(module, "forwarded_env", None)
             text = module.decide(
                 payload, env=forwarded(payload) if callable(forwarded) else None,
-                home=Path.home(), tracking_record=found, deadline=deadline
+                home=Path.home(), tracking_record=found, deadline=deadline, resident=True,
             )
         except Exception:
             return {}
