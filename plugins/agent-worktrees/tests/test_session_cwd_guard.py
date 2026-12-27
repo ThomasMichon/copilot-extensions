@@ -327,3 +327,85 @@ def test_audit_and_exact_reconciliation_preserve_conversation_and_lineage(
             "sess-owned-by-a",
             session_state_dir=workspace_env["session_state"],
         )
+
+
+def test_bind_session_by_worktree_id_without_dir_refuses_foreign_process_cwd(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors: list[tuple[str, int]] = []
+
+    def _capture_err(message: str, exit_code: int = 1) -> int:
+        errors.append((message, exit_code))
+        return exit_code
+
+    monkeypatch.setattr(output, "_json_error", _capture_err)
+    # No workspace.yaml exists for sess-no-ws, and process cwd is inside wt-b.
+    monkeypatch.chdir(workspace_env["wt_b"])
+    rc = m.cmd_bind_session(_bind_args(worktree_id="wt-a", session_id="sess-no-ws"))
+    assert rc == 3
+    assert errors and "cwd belongs to tracked worktree 'wt-b'" in errors[-1][0]
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").sessions == []
+
+
+def test_reconciliation_preserves_authoritative_head_with_stale_cache_and_rejects_yielded_replacement(
+    workspace_env: dict[str, Path],
+) -> None:
+    from agent_worktrees import obligations, session_self_claims, tracking_claims
+
+    _write_workspace(workspace_env["session_state"], "sess-foreign", workspace_env["wt_a"])
+    _write_workspace(workspace_env["session_state"], "sess-legit", workspace_env["wt_b"])
+    _write_workspace(workspace_env["session_state"], "sess-yielded", workspace_env["wt_b"])
+    tracking_session_registry.register_session("wt-b", "sess-foreign")
+    tracking_session_registry.register_session("wt-b", "sess-legit")
+    tracking_session_registry.register_session("wt-b", "sess-yielded")
+
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    rec = load_record(wt_b_yaml)
+    # Make sess-legit the authoritative ledger head, mark sess-yielded as yielded,
+    # poison head_session cache with sess-foreign, and attach an unrelated foreign claim.
+    tracking_lifecycle._append_head_transition(rec, "sess-legit", reason="test-legit")
+    yielded_entry = rec.session_entry("sess-yielded")
+    assert yielded_entry is not None
+    yielded_entry.state = "yielded"
+    rec.head_session = "sess-foreign"
+    other_claim = tracking_claims.ResourceClaim(
+        kind="session",
+        ref="other-machine/other-project/wt-other#sess-foreign",
+        created_at="2026-06-01T10:00:00",
+        state=obligations.ACTIVE,
+        note="foreign worktree claim",
+    )
+    rec.resources.append(other_claim)
+    save_record(rec, wt_b_yaml)
+
+    # Yielded replacement must be rejected.
+    with pytest.raises(ValueError, match="not head-eligible"):
+        session_cwd_guard.reconcile_foreign_session_registration(
+            wt_b_yaml,
+            "sess-foreign",
+            new_head="sess-yielded",
+            session_state_dir=workspace_env["session_state"],
+        )
+
+    # Reconciling non-head sess-foreign preserves authoritative head sess-legit,
+    # repairs stale head_session cache, and leaves unrelated foreign claim untouched.
+    result = session_cwd_guard.reconcile_foreign_session_registration(
+        wt_b_yaml,
+        "sess-foreign",
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert result["reconciled"] is True
+    assert result["prior_head"] == "sess-legit"
+    assert result["new_head"] == "sess-legit"
+
+    reloaded = load_record(wt_b_yaml)
+    assert reloaded.resolved_head_session == "sess-legit"
+    assert reloaded.head_session == "sess-legit"
+    foreign_entry = reloaded.session_entry("sess-foreign")
+    assert foreign_entry is not None and foreign_entry.state == "concluded"
+    kept = next(c for c in reloaded.resources if c.ref == other_claim.ref)
+    assert kept.state == obligations.ACTIVE
+    assert not any(
+        c.is_live for c in session_self_claims.self_claims(reloaded, "sess-foreign")
+    )

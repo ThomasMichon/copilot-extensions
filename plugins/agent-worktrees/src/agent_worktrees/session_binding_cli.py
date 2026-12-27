@@ -613,7 +613,7 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
         )
     refusal = session_cwd_guard.check_registration_admission(
         session_id=session_id, worktree_id=wt_id,
-        cwd=explicit_wdir if explicit_wt_id else None, selector_kind="env-binding",
+        cwd=wdir, selector_kind="env-binding",
     )
     if refusal is not None:
         return output._json_error(refusal, exit_code=3)

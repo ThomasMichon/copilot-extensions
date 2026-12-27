@@ -11,9 +11,10 @@ import yaml
 
 from . import config as cfg
 from . import installer as inst
-from . import obligations, sessions, tracking, tracking_lifecycle
+from . import session_self_claims, sessions, tracking, tracking_lifecycle
 
 SelectorKind = Literal["explicit", "env-binding", "mux", "cwd"]
+ProjectScopes = list[tuple[str | None, Path, list[tuple[str, str]]]]
 
 
 def _normalize_path(raw: str) -> str:
@@ -111,6 +112,7 @@ def cwd_matches_foreign_checkout(
     target_project: str | None,
     target_worktree_id: str,
     target_worktree_path: str | None,
+    scopes: ProjectScopes | None = None,
 ) -> tuple[bool, str]:
     """Return ``(True, reason)`` if *cwd* belongs to a different worktree or a repo anchor."""
     if not cwd or not target_worktree_path:
@@ -118,9 +120,9 @@ def cwd_matches_foreign_checkout(
     if cwd_within(cwd, target_worktree_path):
         return False, ""
 
-    scopes = _iter_project_scopes(target_project)
+    resolved_scopes = scopes if scopes is not None else _iter_project_scopes(target_project)
     best_match: tuple[int, str, str] | None = None
-    for project_name, tdir, _anchors in scopes:
+    for project_name, tdir, _anchors in resolved_scopes:
         if not tdir.is_dir():
             continue
         try:
@@ -142,7 +144,7 @@ def cwd_matches_foreign_checkout(
     if best_match is not None:
         return True, f"cwd belongs to tracked worktree '{best_match[1]}'"
 
-    for _project_name, _tdir, anchors in scopes:
+    for _project_name, _tdir, anchors in resolved_scopes:
         for repo_name, anchor in anchors:
             if cwd_within(cwd, anchor):
                 return True, f"cwd belongs to repository anchor for '{repo_name}'"
@@ -261,37 +263,67 @@ def reconcile_foreign_session_registration(
 ) -> dict[str, Any]:
     """Reconcile one proven foreign-CWD registration via the authoritative head ledger.
 
-    Does not delete any conversation directory or transcript, and writes a
-    durable ``HeadTransition`` rather than mutating only the repairable
-    ``head_session`` cache so projection and cache repair cannot reassert the
-    foreign session as head.
+    Does not delete any conversation directory or transcript, classifies
+    workspace ownership outside the target record lock, acquires an exclusive
+    sidecar-backed ``_RecordLock`` for the read-modify-write transaction, and
+    writes a durable ``HeadTransition`` rather than mutating only the
+    repairable ``head_session`` cache so projection and cache repair cannot
+    reassert the foreign session as head.
     """
-    with tracking._RecordLock(yaml_path):
+    # Phase 1: snapshot and perform fleet-wide classification outside the record lock.
+    snapshot = tracking.load_record(yaml_path)
+    if snapshot.session_entry(session_id) is None:
+        raise ValueError(
+            f"session '{session_id}' is not registered on worktree '{snapshot.worktree_id}'"
+        )
+    recorded_cwd = _read_workspace_cwd(
+        session_id, session_state_dir=session_state_dir,
+    )
+    if not recorded_cwd or cwd_within(recorded_cwd, snapshot.worktree_path):
+        raise ValueError(
+            f"session '{session_id}' does not have a proven foreign workspace cwd "
+            f"for worktree '{snapshot.worktree_id}'"
+        )
+    target_project = snapshot.repo or cfg.active_project() or None
+    scopes = _iter_project_scopes(target_project)
+    is_foreign, detail = cwd_matches_foreign_checkout(
+        recorded_cwd,
+        target_project=target_project,
+        target_worktree_id=snapshot.worktree_id,
+        target_worktree_path=snapshot.worktree_path,
+        scopes=scopes,
+    )
+    if not is_foreign:
+        raise ValueError(
+            f"session '{session_id}' workspace cwd '{recorded_cwd}' is not proven "
+            f"to belong to another worktree or repository anchor"
+        )
+    if new_head is not None:
+        rep_cwd = _read_workspace_cwd(new_head, session_state_dir=session_state_dir)
+        if rep_cwd and not cwd_within(rep_cwd, snapshot.worktree_path):
+            rep_foreign, rep_detail = cwd_matches_foreign_checkout(
+                rep_cwd,
+                target_project=target_project,
+                target_worktree_id=snapshot.worktree_id,
+                target_worktree_path=snapshot.worktree_path,
+                scopes=scopes,
+            )
+            if rep_foreign:
+                raise ValueError(
+                    f"replacement head '{new_head}' is also foreign ({rep_detail})"
+                )
+
+    # Phase 2: exclusive cross-process lock for fresh re-validation and durable write.
+    with tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
+        if record.worktree_path != snapshot.worktree_path or record.repo != snapshot.repo:
+            raise RuntimeError(
+                f"worktree '{record.worktree_id}' metadata changed during reconciliation; retry"
+            )
         entry = record.session_entry(session_id)
         if entry is None:
             raise ValueError(
                 f"session '{session_id}' is not registered on worktree '{record.worktree_id}'"
-            )
-        recorded_cwd = _read_workspace_cwd(
-            session_id, session_state_dir=session_state_dir,
-        )
-        if not recorded_cwd or cwd_within(recorded_cwd, record.worktree_path):
-            raise ValueError(
-                f"session '{session_id}' does not have a proven foreign workspace cwd "
-                f"for worktree '{record.worktree_id}'"
-            )
-        target_project = record.repo or cfg.active_project() or None
-        is_foreign, detail = cwd_matches_foreign_checkout(
-            recorded_cwd,
-            target_project=target_project,
-            target_worktree_id=record.worktree_id,
-            target_worktree_path=record.worktree_path,
-        )
-        if not is_foreign:
-            raise ValueError(
-                f"session '{session_id}' workspace cwd '{recorded_cwd}' is not proven "
-                f"to belong to another worktree or repository anchor"
             )
         if new_head is not None:
             replacement = record.session_entry(new_head)
@@ -300,26 +332,17 @@ def reconcile_foreign_session_registration(
                     f"replacement head '{new_head}' must be another tracked session on "
                     f"worktree '{record.worktree_id}'"
                 )
-            if replacement.state in tracking._CONCLUDED_SESSION_STATES:
+            if replacement.state in tracking._HEAD_INELIGIBLE_STATES:
                 raise ValueError(
-                    f"replacement head '{new_head}' is already '{replacement.state}'"
+                    f"replacement head '{new_head}' is not head-eligible (state='{replacement.state}')"
                 )
-            rep_cwd = _read_workspace_cwd(new_head, session_state_dir=session_state_dir)
-            if rep_cwd and not cwd_within(rep_cwd, record.worktree_path):
-                rep_foreign, rep_detail = cwd_matches_foreign_checkout(
-                    rep_cwd,
-                    target_project=target_project,
-                    target_worktree_id=record.worktree_id,
-                    target_worktree_path=record.worktree_path,
-                )
-                if rep_foreign:
-                    raise ValueError(
-                        f"replacement head '{new_head}' is also foreign ({rep_detail})"
-                    )
 
         tracking_lifecycle._ensure_head_ledger(record)
         now = tracking._now_iso()
-        prior_head = record.resolved_head_session
+        authoritative_head = (
+            record.resolved_head_session or tracking_lifecycle.yielded_head_session(record)
+        )
+        prior_head = authoritative_head
         entry.state = "concluded"
         if entry.ended_at is None:
             entry.ended_at = now
@@ -333,14 +356,11 @@ def reconcile_foreign_session_registration(
                 handoff.predecessor == session_id or handoff.candidate == session_id
             ):
                 handoff.state = "cancelled"
-        for claim in record.resources:
-            if claim.kind != "session" or not claim.is_live:
-                continue
-            parsed = tracking.parse_claim_ref(claim.ref)
-            if parsed is not None and parsed.session == session_id:
-                tracking.settle_resource_claim(record, claim.ref, obligations.RELEASED, save=False)
+        for claim in session_self_claims.self_claims(record, session_id):
+            if claim.is_live:
+                tracking.release_resource_claim(record, claim.ref, save=False)
 
-        if prior_head == session_id or record.head_session == session_id or new_head is not None:
+        if authoritative_head == session_id or new_head is not None:
             tracking_lifecycle._append_head_transition(
                 record,
                 new_head,
@@ -350,6 +370,7 @@ def reconcile_foreign_session_registration(
             )
         else:
             tracking_lifecycle._next_lifecycle_revision(record, session_id)
+            tracking_lifecycle.repair_head_cache(record)
         tracking.save_record(record, yaml_path)
         return {
             "reconciled": True,
