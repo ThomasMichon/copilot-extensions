@@ -131,7 +131,7 @@ def _dependency(payload: Path, filename: str) -> Path:
 def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile:
     """Read only the declared ordinary profile in this exact trusted payload."""
     declared = payload / "scripts" / "uninstall-profile.json"
-    if path is None and plugin == "agent-mcp":
+    if path is None and (plugin == "agent-mcp" or (plugin == "agent-logger" and os.path.lexists(declared))):
         path = declared
     if path is not None:
         expected = payload / "scripts" / "uninstall-profile.json"
@@ -141,7 +141,7 @@ def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile
         footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
         record = footprint.decode(footprint._manifest_text(path))
         if (isinstance(record, dict) and type(record.get("version")) is int
-                and record["version"] in {2, 3}):
+                and record["version"] in {2, 3, 4}):
             record = footprint.parse(record, plugin).profile
         required = {"version", "root_entries", "bin_entries", "script_entries",
                     "local_bin_entries", "module"}
@@ -165,44 +165,12 @@ def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile
             nested_engine=record.get("nested_engine", False),
         )
     else:
-        extras = {
-            "agent-bridge": ("start-agent-bridge.ps1",),
-            "agent-dispatch": ("serve-service.ps1", "supervise-service.ps1", "supervise-service.sh"),
-            "agent-vault": ("service.ps1",),
-            "budget-guidance": (), "agent-logger": (),
-            "agent-index": ("service.ps1", "service.sh"),
-        }
-        if plugin not in extras:
-            raise UninstallRefused("This plugin requires an explicit trusted uninstall profile")
-        helpers: tuple[str, ...] = RESOLVERS
-        if plugin == "agent-bridge":
-            helpers += (
-                "bootstrap-uv.sh", "start-agent-bridge",
-                "native_owned.sh", "daemon_instance_runtime.pyz",
-                "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
-            )
-        if plugin == "agent-vault":
-            helpers += ("vault-service.sh", "vault-cache-service.sh", "vault-service-uv",
-                        "bootstrap-uv.sh", "native_owned.sh", "daemon_instance_runtime.pyz",
-                        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe")
-        if plugin == "agent-dispatch":
-            helpers += ("runtime-gate.ps1", "runtime-gate.sh",
-                        "delegated-waiter-callback.ps1", "delegated-waiter-callback.sh")
-        if plugin == "budget-guidance":
-            helpers += ("killswitch_mutation.py", "bootstrap-check.ps1", "bootstrap-check.sh",
-                        "bootstrap-killswitch-guard.ps1", "bootstrap-killswitch-guard.sh",
-                        "emit-mesh-pointer.ps1", "emit-mesh-pointer.sh")
-        commands: tuple[str, ...] = (plugin, plugin + ".ps1", plugin + ".cmd")
-        if plugin == "agent-dispatch":
-            commands += ("agent-dispatch-board", "agent-dispatch-board.ps1", "agent-dispatch-board.cmd")
-        if plugin == "agent-vault":
-            commands += ("vault-askpass",)
-        if plugin == "agent-logger":
-            commands += tuple(name + suffix for name in (
-                "session-sync", "collate-session", "read-session-digest",
-                "prepare-session-log", "ramp-up-session",
-            ) for suffix in ("", ".ps1", ".cmd"))
-        profile = Profile(BASE + extras[plugin], helpers,
+        footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
+        try:
+            roots, helpers, commands = footprint.legacy_uninstall_entries(plugin)
+        except ValueError as exc:
+            raise UninstallRefused(str(exc)) from exc
+        profile = Profile(BASE + roots, RESOLVERS + helpers,
                           RUNTIME_MODULES + ("versioned_runtime_identity.py",) if plugin == "agent-bridge" else (),
                           commands, plugin.replace("-", "_"), nested_engine=plugin == "agent-index")
     if (not isinstance(profile.module, str)
@@ -267,7 +235,9 @@ def _authority_payload(payload: Path) -> Path:
     return authority
 
 
-def _ownership(payload: Path, plugin: str, root: Path) -> tuple[Any, Any, Any, dict[str, Any]]:
+def _ownership(
+    payload: Path, plugin: str, root: Path, *, loaded: tuple[Any, Any] | None = None,
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     manifest = root / "deploy-manifest.json"
     _plain(manifest, file=True)
     record: dict[str, Any] = {}
@@ -290,8 +260,9 @@ def _ownership(payload: Path, plugin: str, root: Path) -> tuple[Any, Any, Any, d
         _project_name(snapshot, plugin)
         record = {"schema_version": 3, "service": plugin,
                   "source": {"plugin": plugin, "kind": "local", "path": str(payload)}}
-    binding = _load(payload / "scripts" / "command_binding.py")
-    primitive = binding._load_primitive(payload)  # noqa: SLF001 - payload-owned binding API
+    binding, primitive = loaded if loaded is not None else (
+        (mod := _load(payload / "scripts" / "command_binding.py")), mod._load_primitive(payload),  # noqa: SLF001
+    )
     authority = _authority_payload(payload)
     arguments = dict(payload_root=authority, plugin_id=plugin, legacy_root=root,
                      project_root=Path(os.environ.get("COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT") or Path.cwd()),
@@ -467,6 +438,10 @@ def _local_bindings(payload: Path, root: Path, profile: Profile, *, home: Path |
 
 def _plan(payload: Path, root: Path, profile: Profile, targets: tuple[Target, ...]) -> list[tuple[Path, tuple[str, ...]]]:
     operations: list[tuple[Path, tuple[str, ...]]] = []
+    engine_helpers = RESOLVERS
+    if profile.nested_engine:
+        footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
+        engine_helpers += footprint.legacy_uninstall_entries("agent-index")[1]
     for target in targets:
         current = target.root
         operations.extend(((current / "versions", target.versions),
@@ -494,7 +469,7 @@ def _plan(payload: Path, root: Path, profile: Profile, targets: tuple[Target, ..
         operations.append((current, tuple(leaves)))
         root_helpers = tuple(name for name in names if name.endswith(".py"))
         for directory, helpers in (("", root_helpers),
-                                   ("bin", profile.bin_entries if current == root else RESOLVERS),
+                                   ("bin", profile.bin_entries if current == root else engine_helpers),
                                    ("scripts", profile.script_entries if current == root else RUNTIME_MODULES),
                                    ("tool", ("uv", "uvx", "uv.exe", "uvx.exe"))):
             groups: dict[Path, list[str]] = {}
@@ -817,12 +792,10 @@ def refuse_consumers(payload: Path, plugin: str, root: Path, shell: str, profile
             controllers.update(_controller_proofs(payload).worktrees_controllers(
                 rows, payload, root, shell, controller_custody, lifecycle_lease,
             ))
-        elif plugin == "agent-vault":
-            controllers.update(_controller_proofs(payload).native_plugin_controllers(
-                rows, payload, root, shell, controller_custody,
-            ))
         else:
-            raise UninstallRefused("Driver controller qualification is unavailable for this plugin")
+            controllers.update(_controller_proofs(payload).native_plugin_controllers(
+                rows, payload, root, shell, controller_custody, plugin,
+            ))
     gates: set[int] = set()
     for _ in range(2):
         gates.update(row["pid"] for row in rows
@@ -844,29 +817,47 @@ def refuse_consumers(payload: Path, plugin: str, root: Path, shell: str, profile
 
 
 def _native_remove(payload: Path, shell: str, root: Path, names: tuple[str, ...]) -> None:
+    _native_remove_batch(payload, shell, ((root, names),))
+
+
+def _native_remove_batch(
+    payload: Path, shell: str, operations: Sequence[tuple[Path, tuple[str, ...]]],
+) -> None:
+    pending = [(directory, names) for directory, names in operations if names]
+    if not pending:
+        return
     engine = _dependency(payload, "installer-engine.ps1" if os.name == "nt" else "installer-engine.sh")
     if os.name == "nt":
-        def quote(value: object) -> str:
-            return "'" + str(value).replace("'", "''") + "'"
-        script = (
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
+        preamble = (
             f"$ErrorActionPreference='Stop'; . {quote(engine)}; "
             "$cleanup=Get-Command Remove-InstallRuntimeContent -CommandType Function;"
             "if (-not $cleanup.Parameters.ContainsKey('EntryNames')) {"
             "throw 'Selective cleanup EntryNames API is unavailable'};"
-            f"Remove-InstallRuntimeContent -InstallRoot {quote(root)} "
-            f"-EntryNames @({','.join(quote(name) for name in names)})"
         )
-        command = [shell, "-NoProfile", "-NonInteractive", "-Command", script]
+        chunks, current = [], preamble
+        for directory, names in pending:
+            step = (f"Remove-InstallRuntimeContent -InstallRoot {quote(directory)} "
+                    f"-EntryNames @({','.join(quote(name) for name in names)});")
+            if current != preamble and len(current) + len(step) > 16000:
+                chunks.append(current)
+                current = preamble + step
+            else:
+                current += step
+        for script in (*chunks, current):
+            _run(payload, [shell, "-NoProfile", "-NonInteractive", "-Command", script], timeout=90)
     else:
         script = (
             '. "$1"; shift; impl="$(declare -f remove_install_runtime_content)" || exit 1; '
-            '[[ "$impl" == *\'${@:2}\'* || '
-            '( "$impl" == *\'shift\'* && "$impl" == *\'$@\'* ) ]] || '
+            '[[ "$impl" == *\'${@:2}\'* || ( "$impl" == *\'shift\'* && "$impl" == *\'$@\'* ) ]] || '
             '{ echo "Selective cleanup API unavailable" >&2; exit 1; }; '
-            'remove_install_runtime_content "$@"'
+            'while (( $# > 0 )); do count="$1"; dir="$2"; shift 2; '
+            'remove_install_runtime_content "$dir" "${@:1:$count}" || exit 1; shift "$count"; done'
         )
-        command = [shell, "-c", script, "finite-runtime-uninstall", str(engine), str(root), *names]
-    _run(payload, command, timeout=90)
+        argv = [shell, "-c", script, "finite-runtime-uninstall", str(engine)]
+        for directory, names in pending:
+            argv.extend((str(len(names)), str(directory), *names))
+        _run(payload, argv, timeout=90)
 
 
 def _proof(path: Path, content: bytes) -> None:
@@ -959,7 +950,7 @@ def cleanup(payload_root: Path, plugin_id: str, root: Path, shell: str, *,
         _root(payload, root)
         if _targets(payload, plugin_id, root, selected, runtime) != targets:
             raise UninstallRefused("Runtime inventory changed during custody admission")
-        _ownership(payload, plugin_id, root)
+        _ownership(payload, plugin_id, root, loaded=(owner[0], owner[1]))
         if (manifest.read_bytes() if manifest.exists() else None) != existing:
             raise UninstallRefused("Deployment ownership changed during custody admission")
         operations = _plan(payload, root, selected, targets)
@@ -970,7 +961,7 @@ def cleanup(payload_root: Path, plugin_id: str, root: Path, shell: str, *,
         else:
             refuse_consumers(payload, plugin_id, root, host, selected,
                              controller_custody=controller_custody, lifecycle_lease=lifecycle_lease)
-        if selected.nested_engine and len(targets) > 1:
+        if selected.nested_engine and len(targets) > 1 and not targets[1].root.is_relative_to(root):
             refuse_consumers(payload, plugin_id, targets[1].root, host, selected)
         if not remove_runtime:
             return {"status": "ready", "root": str(root)}
@@ -981,8 +972,11 @@ def cleanup(payload_root: Path, plugin_id: str, root: Path, shell: str, *,
         _proof(manifest, proof)
         try:
             _guard(payload, plugin_id, root, selected)
-            for directory, names in operations:
-                (remover or _native_remove)(payload, host, directory, names)
+            if remover is None:
+                _native_remove_batch(payload, host, operations)
+            else:
+                for directory, names in operations:
+                    remover(payload, host, directory, names)
         except BaseException:
             _proof(manifest, proof)
             raise
