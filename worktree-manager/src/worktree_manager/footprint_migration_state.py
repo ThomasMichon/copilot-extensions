@@ -201,6 +201,12 @@ class StateMap:
     def new_roots(self) -> list[Path]:
         return _unique(root.new for root in self.roots)
 
+    def root_keys(self) -> set[tuple[str, str, str]]:
+        return {
+            (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
+            for root in self.roots
+        }
+
 
 def _unique(paths: Any) -> list[Path]:
     seen: dict[str, Path] = {}

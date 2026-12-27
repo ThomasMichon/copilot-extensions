@@ -566,13 +566,6 @@ def _stopped(found: processes.Census) -> dict[str, Any]:
     }
 
 
-def _root_keys(state: states.StateMap) -> set[tuple[str, str, str]]:
-    return {
-        (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
-        for root in state.roots
-    }
-
-
 def _settle(context: Context) -> dict[str, Any] | None:
     """Drain writers, then rebuild the state map from what they left behind.
 
@@ -595,7 +588,7 @@ def _settle(context: Context) -> dict[str, Any] | None:
         if rebuilt.refusals:
             return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
                     "refusals": rebuilt.refusals}
-        stable = _root_keys(rebuilt) == _root_keys(context.state)
+        stable = rebuilt.root_keys() == context.state.root_keys()
         context.state = rebuilt
         if stable:
             return None
