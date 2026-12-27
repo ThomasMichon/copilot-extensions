@@ -41,6 +41,7 @@ class _FakeProcess:
     def __init__(self, path: Path, raw: socket.socket, server: asyncio.AbstractServer | None) -> None:
         self.path, self.raw, self.server = path, raw, server
         self.returncode: int | None = None
+        self.helper_alive = False
 
     async def stop(self) -> None:
         if self.server is not None:
@@ -101,12 +102,19 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> _Runner:
     result = _Runner()
     monkeypatch.setattr(private_forward, "create_ssh_subprocess", result.spawn)
     monkeypatch.setattr(private_forward, "terminate_ssh_process_tree", result.terminate)
+    monkeypatch.setattr(
+        private_forward, "_process_scope_settled",
+        lambda process: process.returncode is not None and not process.helper_alive,
+    )
     return result
 
 
 def _owner() -> PrivateUnixForward:
     return PrivateUnixForward(
-        SSHConfig(_ALIAS, extra_options={"StreamLocalBindUnlink": "yes", "StreamLocalBindMask": "0000"}),
+        SSHConfig(_ALIAS, extra_options={
+            "StreamLocalBindUnlink": "yes", "StreamLocalBindMask": "0000",
+            "ForkAfterAuthentication": "yes",
+        }),
         43126, ready_timeout=.20, probe_interval=.01,
     )
 
@@ -122,6 +130,8 @@ async def test_refresh_has_a_new_path_and_stale_cancel_cannot_touch_it(runner: _
         assert "StreamLocalBindUnlink=no" in runner.calls[-1]
         assert "StreamLocalBindUnlink=yes" not in runner.calls[-1]
         assert "StreamLocalBindMask=0000" not in runner.calls[-1]
+        assert "ForkAfterAuthentication=no" in runner.calls[-1]
+        assert "ForkAfterAuthentication=yes" not in runner.calls[-1]
         second = await owner.refresh(first)
         new = runner.processes[-1]
         assert old.returncode == 0 and not old.path.parent.exists()
@@ -135,6 +145,28 @@ async def test_refresh_has_a_new_path_and_stale_cancel_cannot_touch_it(runner: _
     finally:
         await owner.cancel()
     assert not new.path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_exited_leader_with_unsettled_process_scope_does_not_dispose_or_refresh(
+    runner: _Runner,
+) -> None:
+    owner = _owner()
+    endpoint = await owner.establish()
+    proc = runner.processes[-1]
+    proc.helper_alive = True
+    await proc.stop()
+    try:
+        with pytest.raises(RedactedSSHConnectionError):
+            await owner.refresh(endpoint)
+        assert proc.path.is_socket() and len(runner.calls) == 1 and owner.cleanup_pending
+        with pytest.raises(RedactedSSHConnectionError):
+            await owner.cancel(endpoint)
+        assert proc.path.is_socket() and owner.cleanup_pending
+    finally:
+        proc.helper_alive = False
+        await owner.cancel(endpoint)
+    assert not proc.path.parent.exists()
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from typing import TypeVar, cast
 
 from .config_sources import SSHConfig
@@ -24,6 +25,21 @@ async def _join_owned(task: asyncio.Future[_T]) -> bool:
         except asyncio.CancelledError:
             interrupted = True
     return interrupted
+
+
+def _process_scope_settled(process: asyncio.subprocess.Process) -> bool:
+    # The SSH launch made the retained child its own group leader. After
+    # its exit, only a read-only existence check is safe for that number.
+    probe = getattr(os, "killpg", None)
+    if process.returncode is None or not callable(probe) or process.pid <= 0:
+        return False
+    try:
+        probe(process.pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 class PrivateUnixForward:
@@ -147,7 +163,7 @@ class PrivateUnixForward:
         process = lease.process
         if process is not None and process.returncode is None:
             await terminate_ssh_process_tree(process)
-            if process.returncode is None:
-                raise ConnectionError("Private SSH forward exit is unconfirmed")
+        if process is not None and not _process_scope_settled(process):
+            raise ConnectionError("Private SSH forward process scope is unsettled")
         lease.dispose()
         self._lease = None

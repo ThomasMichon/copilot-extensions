@@ -142,8 +142,11 @@ def build_forward_ssh_args(
     decided = _FORWARD_DECIDED_OPTIONS
     if _unix_lease is not None:
         _unix_lease.check_directory()
-        decided |= {"streamlocalbindmask", "streamlocalbindunlink"}
-        args += ["-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no"]
+        decided |= {"streamlocalbindmask", "streamlocalbindunlink", "forkafterauthentication"}
+        args += [
+            "-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no",
+            "-o", "ForkAfterAuthentication=no",
+        ]
     for key, val in [*config.extra_options.items(), *(extra_options or {}).items()]:
         # Control and per-shape forward options are decided above.
         if key.lower() in decided:
