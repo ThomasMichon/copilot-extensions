@@ -65,9 +65,26 @@ async def verify_wire_vector(protocol: Any, vector: dict[str, Any]) -> None:
         if actual != expected or await protocol.read_message(reader) is not None:
             raise ValueError(f"current wire reader differs for {name}")
 
-    for name, record in vector["messages"].items():
+    bodies = {
+        "attach": protocol.pack_attach(7, b"nonce"),
+        "ack": protocol.pack_u64(7),
+        "write": b'{"jsonrpc":"2.0"}\n',
+        "terminate": b"",
+        "status": protocol.pack_flag(True),
+        "detach": protocol.pack_flag(False),
+        "hello": protocol.pack_u64(11) + protocol.pack_u64(4242),
+        "frame": protocol.pack_frame(12, b'{"type":"result"}\n'),
+        "liveness": protocol.pack_liveness(False, 7),
+        "unknown": b"future",
+        "attach_private": b"synthetic-native-ticket",
+    }
+    if set(vector["messages"]) != set(bodies):
+        raise ValueError("current wire reference cases differ")
+    for name, payload in bodies.items():
+        record = vector["messages"][name]
         kind = base64.b64decode(record["type_base64"], validate=True)
-        payload = base64.b64decode(record["payload_base64"], validate=True)
+        if base64.b64decode(record["payload_base64"], validate=True) != payload:
+            raise ValueError(f"current wire payload producer differs for {name}")
         frame = base64.b64decode(record["frame_base64"], validate=True)
         if name == "unknown":
             message_type = None

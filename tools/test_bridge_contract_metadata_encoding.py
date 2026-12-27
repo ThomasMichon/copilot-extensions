@@ -45,6 +45,10 @@ def test_current_authority_capture_refuses_changed_reference_behavior(
         protocol = importlib.import_module("agent_remote_driver.session_host.protocol")
         vector = json.loads((current / "messages.json").read_text(encoding="utf-8"))
         asyncio.run(capture.verify_wire_vector(protocol, vector))
+        with monkeypatch.context() as producer:
+            producer.setattr(protocol, "pack_attach", lambda seq, _: protocol.pack_u64(seq))
+            with pytest.raises(ValueError, match="wire payload producer differs for attach"):
+                asyncio.run(capture.verify_wire_vector(protocol, vector))
         vector["messages"]["attach"]["frame_base64"] = vector["messages"]["ack"]["frame_base64"]
         with pytest.raises(ValueError, match="wire producer differs for attach"):
             asyncio.run(capture.verify_wire_vector(protocol, vector))
