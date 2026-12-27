@@ -60,7 +60,7 @@ def test_legacy_promotion_does_not_query_source_identity(
 
 @pytest.mark.parametrize("fault", [
     "", "duplicate-source", "remote-source", "absolute-source", "extra-marker", "namespace-root", "module-collision",
-    "setup-config", "sdist-manifest", "backend-path",
+    "setup-config", "sdist-manifest", "backend-path", "setuptools-extension", "setuptools-floor", "legacy-dev",
 ])
 def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fault: str) -> None:
     from source_application_embedding import embed_libraries
@@ -71,15 +71,16 @@ def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fau
     package = library / "src/alpha_package"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
-    (library / "LICENSE").write_text("license", encoding="utf-8")
+    (library / "COPYING").write_text("license", encoding="utf-8")
     (library / "NOTICE").write_text("notice", encoding="utf-8")
     data = (
-        '[build-system]\nbuild-backend = "setuptools.build_meta"\n'
-        '[project]\nname = "alpha-lib"\nversion = "1"\nlicense-files = ["LICENSE", "NOTICE"]\n'
+        '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "alpha-lib"\nversion = "1"\nlicense-files = ["COPYING", "NOTICE"]\n'
         'dependencies = ["network>=1"]\n'
         '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
     )
     manifest: dict[str, Any] = {
+        "build-system": {"requires": ["setuptools>=83"], "build-backend": "setuptools.build_meta"},
         "project": {"name": "app", "requires-python": ">=3.11", "dependencies": ["alpha-lib"]},
         "tool": {
             "setuptools": {"packages": {"find": {"where": ["src"]}}},
@@ -106,6 +107,12 @@ def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fau
         (library / "MANIFEST.in").write_text("graft native\n", encoding="utf-8")
     elif fault == "backend-path":
         data = data.replace("[project]", 'backend-path = ["backend"]\n[project]')
+    elif fault == "setuptools-extension":
+        data = data.replace('["setuptools>=68"]', '["setuptools>=68", "wheel-hook"]')
+    elif fault == "setuptools-floor":
+        data = data.replace("setuptools>=68", "setuptools>=90")
+    elif fault == "legacy-dev":
+        manifest["tool"]["uv"]["dev-dependencies"] = ["alpha-lib"]
     (library / "pyproject.toml").write_text(data, encoding="utf-8")
     if fault:
         with pytest.raises(ValueError, match="embedded library|library-local extra marker"):
@@ -115,7 +122,7 @@ def test_release_embedder_preserves_library_proof_or_refuses(tmp_path: Path, fau
     assert result.project["dependencies"] == ["network>=1"]
     assert not result.sources
     assert result.members["src/alpha_package/NOTICE"].read_text(encoding="utf-8") == "notice"
-    assert result.package_data == {"alpha_package": ["LICENSE", "NOTICE"]}
+    assert result.package_data == {"alpha_package": ["COPYING", "NOTICE"]}
 
 
 @pytest.mark.parametrize("packages", [(), ("example_core",), ("example_core", "example_context")],

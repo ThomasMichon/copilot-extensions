@@ -357,9 +357,11 @@ def _tree(root: Path) -> dict[str, bytes]:
 @pytest.fixture
 def embedding_app(candidate: Path) -> Path:
     app = _add_plugin_application(candidate, "agent-chat-service")
-    (app / "pyproject.toml").write_text(_plugin_manifest("agent-chat-service", [
-        "alpha-lib[client]>=1; sys_platform == 'linux'",
-    ]), encoding="utf-8")
+    build = '[build-system]\nrequires = ["setuptools>=83"]\nbuild-backend = "setuptools.build_meta"\n'
+    (app / "pyproject.toml").write_text(
+        build + _plugin_manifest("agent-chat-service", ["alpha-lib[client]>=1; sys_platform == 'linux'"]),
+        encoding="utf-8",
+    )
     for directory, settings in {
         "alpha": (
             'dependencies = ["beta-lib"]\n[project.optional-dependencies]\n'
@@ -370,7 +372,7 @@ def embedding_app(candidate: Path) -> Path:
     }.items():
         library = app / "libs" / directory
         _write(library, "pyproject.toml", (
-            '[build-system]\nbuild-backend = "setuptools.build_meta"\n'
+            build +
             f'[project]\nname = "{directory}-lib"\nversion = "1.0"\n' + settings
             + '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
         ))
@@ -474,7 +476,7 @@ def test_chat_service_builds_with_embedded_libraries_after_relocation(
     reason="opt-in POSIX source-stage qualification with a managed UV interpreter and package feed",
 )
 def test_emitted_chat_stages_and_hosts_without_changing_selection(
-    candidate: Path, emitted_chat: Path, tmp_path: Path,
+    candidate: Path, emitted_chat: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     uv = shutil.which("uv")
     shell = shutil.which("sh")
@@ -491,11 +493,15 @@ def test_emitted_chat_stages_and_hosts_without_changing_selection(
     candidate.rename(tmp_path / "concealed")
     selector = app_root / "current-version"
     selector.write_bytes(b"0.9\n")
+    foreign = tmp_path / "foreign-venv"
+    _write(foreign, "untouched", "unrelated environment")
+    before = _seal(foreign)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(foreign))
     environment = {
         **os.environ, "HOME": str(home), "USERPROFILE": str(home),
         "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
         "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
-        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
+        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never", "UV_PROJECT_ENVIRONMENT": str(slot / ".venv"),
     }
     staged = _run_entry(
         slot / "bin/setup", "--stage", executable=shell, shell="sh",
@@ -535,6 +541,7 @@ assert not socket.exists()
         )
     assert hosted.returncode == 0, hosted.stderr
     assert selector.read_bytes() == b"0.9\n"
+    assert _seal(foreign) == before
 
 
 def test_opted_in_application_rejects_ambiguous_library_identity(
@@ -543,6 +550,20 @@ def test_opted_in_application_rejects_ambiguous_library_identity(
     shutil.copytree(candidate / "libs/alpha", candidate / "libs/another-alpha")
     report = applications.materialize(candidate)
     assert any(line.startswith("SKIP") and "known first-party libraries" in line for line in report), report
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
+def test_opted_in_application_rejects_different_paths_for_one_distribution(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    shutil.copytree(embedding_app / "libs/beta", embedding_app / "libs/other-beta")
+    manifest = embedding_app / "pyproject.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        'alpha-lib = {path = "libs/alpha"}',
+        'alpha-lib = {path = "libs/alpha"}\nbeta-lib = {path = "libs/other-beta"}',
+    ), encoding="utf-8")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "multiple local paths" in line for line in report), report
     assert not (candidate / "apps" / embedding_app.name).exists()
 
 

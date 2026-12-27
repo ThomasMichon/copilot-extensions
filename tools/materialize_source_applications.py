@@ -563,7 +563,7 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
 
 
 def _close_manifest(
-    text: str, source: Path, root: Path, first_party: dict[str, Path | None],
+    text: str, source: Path, root: Path, first_party: dict[str, Path | None], *, embed: bool = False,
 ) -> tuple[str, list[str], _Closure]:
     """Keep first-party requirements inside the project's own source closure.
 
@@ -593,7 +593,8 @@ def _close_manifest(
         copied.add(key)
         closure.names.add(key)
         closure.where.setdefault(key, local.relative_to(source).as_posix())
-        closure.origin.setdefault(key, local)
+        if closure.origin.setdefault(key, local) != local and embed:
+            raise ValueError(f"multiple local paths for embedded distribution: {key}")
         closure.directories[local] = local.relative_to(source).as_posix()
         if (manifest := local / "pyproject.toml").is_file():
             libraries += _register(closure, key, tomllib.loads(manifest.read_text(encoding="utf-8")))
@@ -813,10 +814,11 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
     omitted: list[str] = []
     closure = _Closure(names=set())
     embedded = bool(_embedded(source))
+    embed = name in _EMBEDDED_SOURCE_APPS
     if not embedded:
-        manifest, omitted, closure = _close_manifest(manifest, source, root, first_party())
+        manifest, omitted, closure = _close_manifest(manifest, source, root, first_party(), embed=embed)
     library_members: dict[str, Path] = {}
-    if name in _EMBEDDED_SOURCE_APPS:
+    if embed:
         from source_application_embedding import rewrite_embedded_source
         if embedded or closure.placed or closure.conditional & closure.origin.keys():
             raise ValueError("source application embedding requires an ordinary local library closure")

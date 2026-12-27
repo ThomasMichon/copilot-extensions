@@ -12,6 +12,7 @@ from typing import Any
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -85,11 +86,13 @@ def _notices(library: Path, project: dict[str, Any]) -> dict[str, Path]:
     license_data = project.get("license")
     if isinstance(license_data, dict) and "file" in license_data:
         patterns = [*patterns, license_data["file"]]
-    files = {"LICENSE": library / "LICENSE"}
+    files = {"LICENSE": library / "LICENSE"} if (library / "LICENSE").is_file() else {}
     for pattern in patterns:
         for path in library.glob(_pattern(pattern, "license-files")):
             if path.is_file():
                 files[path.relative_to(library).as_posix()] = path
+    if not files:
+        raise ValueError("embedded library has no license notices")
     return files
 
 
@@ -166,11 +169,32 @@ def _same_sources(
             raise ValueError(f"embedded library source does not identify the same ordinary local copy: {key}")
 
 
+def _setuptools_floor(backend: dict[str, Any]) -> Version:
+    requirements = backend.get("requires")
+    if backend.get("build-backend") != "setuptools.build_meta" or "backend-path" in backend:
+        raise ValueError("unsupported embedded library build backend")
+    if isinstance(requirements, list) and len(requirements) == 1:
+        requirement = Requirement(requirements[0])
+        specs = list(requirement.specifier)
+        if (
+            canonicalize_name(requirement.name) == "setuptools" and not (
+                requirement.extras or requirement.marker or requirement.url
+            ) and len(specs) == 1 and specs[0].operator == ">="
+        ):
+            return Version(specs[0].version)
+    raise ValueError("embedded library build requires a plain setuptools minimum")
+
+
 def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str, Path]) -> EmbeddedLibraries:
     uv = manifest.get("tool", {}).get("uv", {})
     setuptools = manifest.get("tool", {}).get("setuptools", {})
     if setuptools.get("packages") != _SRC_FINDER:
         raise ValueError("embedding requires the ordinary application src package finder")
+    minimum = _setuptools_floor(manifest.get("build-system", {}))
+    if any(
+        canonicalize_name(Requirement(item).name) in libraries for item in uv.get("dev-dependencies", [])
+    ):
+        raise ValueError("embedded library in legacy dev-dependencies; use dependency-groups")
     _same_sources(source, uv.get("sources", {}), libraries, application=True)
     package_data = dict(setuptools.get("package-data", {}))
     projects: dict[str, Any] = {}
@@ -184,7 +208,6 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
         metadata = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
         project = metadata["project"]
         settings = metadata.get("tool", {}).get("setuptools", {})
-        backend = metadata.get("build-system", {})
         if canonicalize_name(project["name"]) != name or settings.get("packages") != _SRC_FINDER:
             raise ValueError(f"embedded library identity or package finder differs: {name}")
         if (
@@ -192,11 +215,12 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
             or set(settings) - {"packages", "package-data"}
             or _custom_setup(directory)
             or any((directory / filename).exists() for filename in ("setup.cfg", "MANIFEST.in"))
-            or backend.get("build-backend") != "setuptools.build_meta" or "backend-path" in backend
             or project.get("requires-python", manifest["project"]["requires-python"])
             != manifest["project"]["requires-python"]
         ):
             raise ValueError(f"unsupported build, entry points or data-file metadata for embedded library: {name}")
+        if _setuptools_floor(metadata.get("build-system", {})) > minimum:
+            raise ValueError(f"application setuptools minimum is too low for embedded library: {name}")
         _same_sources(directory, metadata.get("tool", {}).get("uv", {}).get("sources", {}), libraries)
         projects[name] = project
         _add_members(directory, project, settings, taken, members, package_data)
