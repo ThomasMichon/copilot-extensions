@@ -21,6 +21,49 @@ class InstallationRefused(RuntimeError):
     """Installation authority or a completed transition could not be proved."""
 
 
+def _installation_context() -> Any:
+    path = SCRIPTS / "installation-context" / "installation_context.py"
+    spec = importlib.util.spec_from_file_location("_worktrees_installation_context", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Installation-context helper unavailable: {path}")
+    helper = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = helper
+    spec.loader.exec_module(helper)
+    return helper
+
+
+def ordinary_profile_route(root: Path, payload: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Select existing standalone policy, never a new publication authority."""
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return None
+    root = root.resolve()
+    if not os.path.lexists(root / "runtime-deployment.json"):
+        return None
+    helper = _installation_context()
+    project = os.environ.get("COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT")
+    installation = {
+        "legacy_root": root, "payload_root": payload.resolve(strict=True),
+        "plugin_id": "agent-worktrees",
+        "durable_home": Path(os.environ.get("USERPROFILE") or Path.home()) / ".copilot-extensions",
+        "project_root": Path(project).resolve()
+        if project and os.environ.get("COPILOT_EXTENSIONS_COMMAND_LIFECYCLE") else None,
+    }
+    deployment = helper.resolve_runtime_deployment(**installation)["deployment"]
+    if deployment["reason"] != "runtime-profile-consumer-required":
+        # The existing lifecycle owns all other deployment decisions.
+        return None
+    resolution = helper.resolve_runtime_profile_policy(**installation)
+    policy = resolution["runtimeProfiles"]
+    if (
+        resolution["deployment"] != deployment or resolution["actualMode"] != "legacy"
+        or policy["status"] != "ready" or policy["owner"] != deployment["owner"]
+        or Path(policy["owner"]["runtimeRoot"]).resolve() != root
+        or policy["selection"]["backend"] != "cpu"
+    ):
+        raise InstallationRefused("Standalone Worktrees profile policy changed or does not authorize this CPU runtime")
+    return installation, policy
+
+
 class PublicationLock(Protocol):
     def assert_owned(self) -> None: ...
     def _owner(self) -> dict[str, Any]: ...
@@ -59,13 +102,7 @@ class Governance:
     ) -> None:
         self.root = root.resolve()
         self.payload = payload.resolve(strict=True)
-        helper = SCRIPTS / "installation-context" / "installation_context.py"
-        spec = importlib.util.spec_from_file_location("_worktrees_installation_context", helper)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Installation-context helper unavailable: {helper}")
-        self.helper = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = self.helper
-        spec.loader.exec_module(self.helper)
+        self.helper = _installation_context()
         if source_descriptor is not None:
             normalized = self.helper.normalize_source(source_descriptor)
             source_descriptor = {

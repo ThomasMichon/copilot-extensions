@@ -6181,11 +6181,20 @@ the retained origin and seed with an admitted semantic child. The original
 process retains their actual live verifier; the child borrows the acquisition,
 plans from its real source checkout and producer, and passes source-built or
 selected artifact inputs plus a second verifier to the existing native lifecycle. Its parent
-waits for settlement before releasing either context. This API remains
-unwired from ordinary installation. Artifact mode does not request source
-fallback or require that fallback be enabled.
-Full semantic construction, final-interpreter independence and artifact-mode
-publication qualification remain required before enablement.
+waits for settlement before releasing either context. Artifact mode does not
+request source fallback or require that fallback be enabled.
+
+The ordinary Worktrees Python install/update entrypoint routes a standalone
+legacy CPU installation into this API only when its existing, owner-matched
+deployment policy requires profile-aware publication and the frontend supplies
+an exact attributed source. It retains the policy through source acquisition
+and keeps the existing source selection, input deadlines, health and rollback
+owners. A refusal does not retry through the plain installer. Unprofiled
+installs, managed or namespaced publication, explicit prepared inputs and
+repair retain their existing paths and gates. This does not enroll a host or
+authorize feed changes or activation. Complete native installer and
+artifact-mode qualification, feed-lag handling and production rollout remain
+separate.
 
 ### Worktrees source-profile lifecycle boundary
 
@@ -6233,13 +6242,8 @@ but cannot acquire publication custody or publish a manifest. Actual helper
 copy publication remains in the candidate and rechecks its live verifier.
 Cancellation retains the existing wait-for-actual-outcome behavior. Omitting
 this optional verifier preserves the prior explicitly prepared-input path;
-shipping this boundary does not connect or enable an ordinary consumer.
-
-These are native input/publication-boundary controls, not ordinary-path
-enablement. The release-discovery/bootstrap caller, complete source/acquisition
-and revocation checks through the real consumer, installed-state qualification
-and rollout remain separate gates. The supported installation route and
-default-off toolkit selection are unchanged.
+the ordinary profiled route uses the verifier without changing unprofiled
+selection. Installed-state qualification and rollout remain separate gates.
 
 ### Explicit Manager source-install integration
 

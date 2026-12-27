@@ -972,14 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             print(str(error), file=sys.stderr)
             return 2
     else:
-        result = install(
-            arguments.root, arguments.plugin, payload=arguments.payload,
-            uv=arguments.uv, base_python=arguments.base_python,
-            wait_timeout=arguments.wait_timeout, child_timeout=arguments.child_timeout,
-            expected_source_identity=arguments.expected_source_identity,
-            frontend=arguments.frontend,
-            recover_adopted_manager=arguments.recover_adopted_manager,
-        )
+        result = install_driver.ordinary_install(arguments, install)
     temporary = arguments.result.with_name(f"{arguments.result.name}.tmp-{os.getpid()}")
     temporary.write_text(json.dumps(result) + "\n", encoding="utf-8")
     os.replace(temporary, arguments.result)
