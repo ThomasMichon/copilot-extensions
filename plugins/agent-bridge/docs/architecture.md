@@ -1353,6 +1353,15 @@ bridge-owned processes, so they do not yet survive a bridge restart. Their
 far-side and elevated Host launches are pending slices in the
 [Tier 1 local hosting plan](../../../efforts/active/installation-independent-sessions/tier-1-local-hosting.md).
 
+The registration-based remote Driver route uses SSH Manager's private Unix
+socket LocalForward on POSIX; Windows keeps its existing TCP loopback forward.
+Each generation gets a fresh short address under a verified owner-only
+directory. Probe and dial verify the held process and the same socket, but
+neither replaces the v2 Host challenge-response for attach, inspection or stop.
+Refresh and cancellation retire only the held generation; unknown exit or a
+changed path leaves cleanup pending and does not select a TCP fallback.
+Legacy index-based transport and reverse credential relays are unchanged.
+
 - **One identity source.** The launcher pins the Host's and the direct child's
   start tokens at the process-creation boundary and carries them through
   `PinnedSpawnedHost`, the index record and the cleanup ledger. A later `/proc` read
