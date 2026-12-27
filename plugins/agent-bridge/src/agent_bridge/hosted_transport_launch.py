@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from agent_remote_driver.session_host.child_io import (
     CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, env_key, stderr_tail as _read_stderr_tail,
 )
+from agent_remote_driver.session_host.startup_admission import StartupHandoff
 
 from . import hosted_cleanup_pending
 from .session_host.local_spawner import LocalSpawner
@@ -595,6 +596,7 @@ class HostedLaunchCustody(LocalSpawner):
         super().__init__(**kwargs)
         # The Host index whose live records name the stderr logs pruning keeps.
         self.index_path = index_path
+        self._startup_handoff: StartupHandoff | None = None
         self.spawned: SpawnedHost | None = None
         # Only a completed reap is final; an unfinished one is retried.
         self.reaped: dict[str, Any] | None = None
@@ -622,6 +624,8 @@ class HostedLaunchCustody(LocalSpawner):
             )
 
     async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
+        if self._startup_handoff is not None:
+            raise RuntimeError("Previous local Host startup handoff is unsettled")
         env = settle_unset(dict(kwargs.get("env") or {}))
         await self.prepare_stderr(str(kwargs.get("session_id") or "session"))
         if self.stderr_log is not None:
@@ -631,14 +635,38 @@ class HostedLaunchCustody(LocalSpawner):
             # from its own working directory, not this frontend's.
             kwargs["cwd"] = os.path.abspath(kwargs["cwd"])
         kwargs["env"] = env
+        handoff = StartupHandoff()
+        self._startup_handoff = handoff
         try:
             # Held through any cancellation, a direct one of this task too.
-            spawned = await super().spawn(child_argv, **kwargs)
+            spawned = await super().spawn(child_argv, startup_handoff=handoff, **kwargs)
         except LaunchInterrupted as interrupted:
             self.spawned = interrupted.spawned
+            if self.spawned is None:
+                self._close_startup_handoff()
+            raise
+        except BaseException:
+            self._close_startup_handoff()
             raise
         self.spawned = spawned
         return spawned
+
+    def confirm_registration(self, record: Any) -> None:
+        handoff, spawned = self._startup_handoff, self.spawned
+        if handoff is None:
+            return
+        if (
+            spawned is None or record is None or record.child_pid != spawned.child_pid
+            or not same_launch(record, spawned.nonce, spawned.host_pid, pinned_identities(spawned)[0])
+        ):
+            raise RuntimeError("Startup commitment requires the original durably indexed Host")
+        handoff.commit()
+        self._startup_handoff = None
+
+    def _close_startup_handoff(self) -> None:
+        if self._startup_handoff is not None:
+            handoff, self._startup_handoff = self._startup_handoff, None
+            handoff.close()
 
     def launch_identity(self, spawned: Any) -> dict[str, Any]:
         """The identities pinned when ``spawned`` was created, if ours."""
@@ -744,6 +772,7 @@ class HostedLaunchCustody(LocalSpawner):
             }
             if retired.gone and settled is not False:
                 self.reaped, self._pending_reap = result, None
+                self._close_startup_handoff()
             else:
                 self._pending_reap = result
         # Only after the intent is recorded are the connector's streams and

@@ -1441,6 +1441,14 @@ are unchanged.
   the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
   sweep finds a Host that has no index record. That Host and its child keep
   running until they are stopped manually.
+- **Startup handoff.** The original launcher owns a private, one-way pipe to
+  the new local Host until its exact index record is committed. Losing that
+  launcher before commitment closes the writer and the Host runs its own
+  bounded teardown, even if neither the index record nor cleanup hold could
+  be written. The child never inherits the pipe. An indexed Host accepts the
+  commitment and keeps ordinary `acp` survival across frontend loss. This
+  is not a process census, a frontend stop signal, or proof that teardown
+  has finished; existing retirement and native identity rules still apply.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.

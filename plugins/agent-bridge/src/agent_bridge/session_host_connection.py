@@ -596,7 +596,9 @@ class _SessionHostConnectionMixin(
                 self._register_host_launch_off_loop(spawned, session_id, extra)
                 if custody is None else custody.register(extra)
             )
-            if on_registered is not None and hosted_launch is None:
+            if hosted_launch is not None:
+                cast("HostedLaunchCustody", spawner).confirm_registration(record)
+            elif on_registered is not None:
                 on_registered(record)
         if record is not None:
             from .session_activity import host_record_launch_key

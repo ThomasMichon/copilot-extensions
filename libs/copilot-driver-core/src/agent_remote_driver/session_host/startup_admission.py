@@ -2,22 +2,96 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, BinaryIO
 
 from .osutil import process_start_time
 
 CONTEXT_ENV = "AGENT_DRIVER_STARTUP_ADMISSION"
 _LIMIT = 1024 * 1024
 _REASON_LIMIT = 512
+_STARTUP_COMMITTED = b"\x01"
+
+
+def detach_stdio_from_frontend() -> None:
+    """Release startup output after readiness so the original frontend can exit."""
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull_fd, sys.stdout.fileno())
+        os.dup2(devnull_fd, sys.stderr.fileno())
+    except (OSError, ValueError):
+        pass
+    finally:
+        os.close(devnull_fd)
+
+
+class StartupHandoff:
+    """An original launcher owns the only writer until its Host is indexed."""
+
+    def __init__(self) -> None:
+        self.reader: int | None
+        self._writer: int | None
+        self.reader, self._writer = os.pipe()
+
+    def close_reader(self) -> None:
+        if self.reader is not None:
+            reader, self.reader = self.reader, None
+            os.close(reader)
+
+    def close(self) -> None:
+        try:
+            self.close_reader()
+        finally:
+            if self._writer is not None:
+                writer, self._writer = self._writer, None
+                os.close(writer)
+
+    def commit(self) -> None:
+        if self._writer is None:
+            raise RuntimeError("The Host startup handoff is already closed")
+        try:
+            if os.write(self._writer, _STARTUP_COMMITTED) != 1:
+                raise OSError("The Host did not receive its startup commitment")
+        finally:
+            self.close()
+
+
+async def wait_for_startup_abandonment(reader: BinaryIO) -> None:
+    """Return on pre-commit EOF, or stay pending once indexed custody is confirmed."""
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[bool] = loop.create_future()
+
+    def publish(committed: bool) -> None:
+        if not result.done():
+            result.set_result(committed)
+
+    def receive() -> None:
+        try:
+            committed = reader.read(1) == _STARTUP_COMMITTED
+        except OSError:
+            committed = False
+        try:
+            loop.call_soon_threadsafe(publish, committed)
+        except RuntimeError:
+            pass  # A normal Host shutdown may have closed the loop.
+
+    # A blocked pipe must not hold up the loop's default executor shutdown.
+    threading.Thread(target=receive, daemon=True).start()
+    if await result:
+        await loop.create_future()
 
 
 def _bounded(text: str) -> str:

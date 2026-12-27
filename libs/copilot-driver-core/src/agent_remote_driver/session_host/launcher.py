@@ -57,7 +57,11 @@ from .host_custody import reap_child
 from .host_custody import pinned_identity, process_start_ticks
 from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
-from .startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer
+from .startup_admission import (
+    CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer,
+    StartupHandoff, detach_stdio_from_frontend as _detach_stdio_from_frontend,
+    wait_for_startup_abandonment,
+)
 
 class LaunchOwner(Protocol):
     """Caller-owned startup custody; the core does not allocate or journal it."""
@@ -253,6 +257,7 @@ def launch_session_host(
     host_entrypoint: str = "agent_remote_driver.session_host",
     policy_context: str | None = None,
     lifetime_policy: str = "acp",
+    startup_handoff: StartupHandoff | None = None,
 ) -> HostHandle:
     """Spawn a **survivable** Session Host process that owns ``child_argv``.
 
@@ -274,15 +279,10 @@ def launch_session_host(
     Its custody cannot expire into an ordinary resumable replacement; STATUS/
     DETACH retain their custody predicate and explicit retirement is separate.
 
-    The host process's own combined stdout/stderr is drained into a small,
-    bounded in-memory tail (:class:`_CrashTailCapture`) during bootstrap: if
-    it exits early (before reporting ready), the raised ``RuntimeError``
-    includes that tail so the real crash reason (a traceback, a missing
-    dependency, a bad argv, ...) is diagnosable after the fact instead of
-    only ever surfacing a generic exit code (#5384). The host redirects its
-    own stdout/stderr to ``os.devnull`` once ready
-    (``_detach_stdio_from_frontend``), so output after that point is never
-    coupled to this frontend process's lifetime.
+    Early exit includes a bounded stdout/stderr tail. After readiness the Host
+    redirects that output to ``os.devnull`` and no longer needs the frontend.
+    With ``startup_handoff``, the Host retains its original launcher lifetime
+    until the caller commits durable registration over the private pipe.
 
     Without ``state_dir`` the host's records live in a labeled scratch
     directory (``scratch-owner.json`` breadcrumb). A launch that fails before
@@ -293,17 +293,27 @@ def launch_session_host(
     # Frontend-only helper; the compact host archive does not carry it.
     from .launcher_scratch import launch_state
 
-    with launch_state(
-        os.fspath(state_dir) if state_dir is not None else None, session_id, acquisition_launch,
-    ) as (sd, phase):
-        return _launch_in(
-            sd, child_argv, cwd=cwd, env=env, ready_timeout=ready_timeout, nonce=nonce,
-            session_id=session_id, host_version=host_version,
-            unexpected_reap_seconds=unexpected_reap_seconds,
-            active_reap_seconds=active_reap_seconds, acquisition_launch=acquisition_launch,
-            host_entrypoint=host_entrypoint, policy_context=policy_context,
-            lifetime_policy=lifetime_policy, phase=phase,
-        )
+    if startup_handoff is not None and (
+        acquisition_launch is not None or lifetime_policy != "acp"
+        or host_entrypoint != "agent_remote_driver.session_host" or startup_handoff.reader is None
+    ):
+        raise ValueError("Startup handoff requires the canonical local ACP Host without another owner")
+    try:
+        with launch_state(
+            os.fspath(state_dir) if state_dir is not None else None, session_id, acquisition_launch,
+        ) as (sd, phase):
+            return _launch_in(
+                sd, child_argv, cwd=cwd, env=env, ready_timeout=ready_timeout, nonce=nonce,
+                session_id=session_id, host_version=host_version,
+                unexpected_reap_seconds=unexpected_reap_seconds,
+                active_reap_seconds=active_reap_seconds, acquisition_launch=acquisition_launch,
+                host_entrypoint=host_entrypoint, policy_context=policy_context,
+                lifetime_policy=lifetime_policy, phase=phase,
+                startup_reader=startup_handoff.reader if startup_handoff is not None else None,
+            )
+    finally:
+        if startup_handoff is not None:
+            startup_handoff.close_reader()
 
 
 def _launch_in(
@@ -323,6 +333,7 @@ def _launch_in(
     policy_context: str | None,
     lifetime_policy: str,
     phase: dict[str, bool],
+    startup_reader: int | None,
 ) -> HostHandle:
     from agent_procutil._daemon_instance_store import _root
     from .launcher_scratch import observe_exit
@@ -384,6 +395,8 @@ def _launch_in(
     if policy_context is not None:
         host_argv += ["--repository-policy-context", policy_context]
     host_argv += ["--lifetime-policy", lifetime_policy]
+    if startup_reader is not None:
+        host_argv.append("--startup-commit-pipe")
     retained_host = acquisition_launch is not None
     host_argv += ["--unexpected-reap-seconds", str(0.0 if retained_host else unexpected_reap_seconds)]
     host_argv += ["--active-reap-seconds", str(0.0 if retained_host else active_reap_seconds)]
@@ -416,6 +429,7 @@ def _launch_in(
             acquisition_launch.begin_host()
         proc, startup_output = spawn_host(
             host_argv, cwd=cwd, environment=windows_env.windows_spawn_env(child_env), state_dir=sd, phase=phase,
+            **({"startup_reader": startup_reader} if startup_reader is not None else {}),
         )
         crash_tail = _CrashTailCapture(startup_output)
         if acquisition_launch is not None:
@@ -607,6 +621,7 @@ async def run_host(
     ws_port: int | None = None,
     backend: str = "native-acp",
     terminate_on_sigterm: bool = False,
+    startup_commit_pipe: bool = False,
 ) -> None:
     """Spawn the child, serve the reattachable endpoint, run until closed.
 
@@ -623,6 +638,8 @@ async def run_host(
         raise ValueError("Unsupported Session Host lifetime policy")
     if backend not in {"native-acp", "sdk"} or backend == "sdk" and lifetime_policy != "acp":
         raise ValueError("Unsupported Session Host backend or lifetime policy")
+    if startup_commit_pipe and (lifetime_policy != "acp" or backend != "native-acp"):
+        raise ValueError("Startup commit pipe requires a native ACP Host")
     _require_receiving_policy(cwd, policy_context)
     sdk_token = ""
     if backend == "sdk":
@@ -817,8 +834,13 @@ async def run_host(
             if not server_task.cancelled() or not host.closing:
                 await server_task
         else:
+            watched: list[asyncio.Task[Any]] = [server_task, child_task]
+            if startup_commit_pipe:
+                startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.buffer))
+                tasks.append(startup_task)
+                watched.append(startup_task)
             done, _pending = await asyncio.wait(
-                (server_task, child_task), return_when=asyncio.FIRST_COMPLETED,
+                watched, return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
                 await task
@@ -917,6 +939,7 @@ def main(
     ap.add_argument("--backend", choices=("native-acp",) if legacy else ("native-acp", "sdk"),
                     default="native-acp")
     ap.add_argument("--attempt-directory", default=None)
+    ap.add_argument("--startup-commit-pipe", action="store_true")
     ap.add_argument(
         "--lifetime-policy", choices=lifetime_policies,
         default=None,
@@ -926,6 +949,8 @@ def main(
     args = ap.parse_args(argv)
     if legacy and args.ws_port is not None:
         ap.error("WebSocket is unsupported by the legacy entrypoint")
+    if legacy and args.startup_commit_pipe:
+        ap.error("Startup commit pipes are unsupported by the legacy entrypoint")
 
     child_argv = args.child
     if child_argv and child_argv[0] == "--":
@@ -944,7 +969,7 @@ def main(
         ):
             ap.error("headed execution requires cli lifetime, attempt directory, state file and session id")
         if (
-            args.host_version or args.reverse_forward or args.local_birth_evidence
+            args.host_version or args.reverse_forward or args.local_birth_evidence or args.startup_commit_pipe
             or args.active_reap_seconds != 0.0 or args.unexpected_reap_seconds != 60.0
         ):
             ap.error("headless-only options are unsupported for headed execution")
@@ -990,6 +1015,7 @@ def main(
             ws_port=args.ws_port,
             terminate_on_sigterm=True,
             **({"backend": args.backend} if args.backend != "native-acp" else {}),
+            **({"startup_commit_pipe": True} if args.startup_commit_pipe else {}),
         ))
     except KeyboardInterrupt:
         return 0
