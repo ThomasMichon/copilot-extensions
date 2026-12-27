@@ -369,6 +369,12 @@ qualification authority. The separately attested code/index inventory remains
 exact; foreign, malformed, duplicate or arbitrary extra assets are refused.
 Actions artifacts remain the original producing-job evidence, while the
 release copy retains the verified packet after Actions retention expires.
+An ambiguous supplementary upload timeout or explicit provider rate limit
+triggers a fresh release/tag and immutable asset inventory check. A timeout
+allows a bounded backoff and one retry for assets still absent; a rate limit
+allows that retry only when its advertised delay fits the short retry budget.
+Already uploaded assets are never replayed, and raw-byte readback is still
+required before the publication can qualify.
 
 Source support does not itself activate Main. Its independently reviewed
 controller selects the active qualification contract.
