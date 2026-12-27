@@ -31,7 +31,7 @@ _SAFE_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
 class PeerDeclaration:
     machine: str
     alias: str
-    user: str
+    user: str | None
     inbound: bool
     outbound: bool
     reverse_port: int | None = None
@@ -172,7 +172,8 @@ def parse_member_topology(
 
         inbound = bool(gw_cfg.get("inbound", rev_port is not None or via_alias is not None))
         outbound = bool(gw_cfg.get("outbound", True))
-        user = _valid_user(gw_cfg.get("user") or ssh_cfg.get("user"), "root")
+        declared_user = gw_cfg.get("user") or ssh_cfg.get("user")
+        user = _valid_user(declared_user, "root") if declared_user else None
         target_host = _valid_host(
             gw_cfg.get("target_host") or (entry.get("hostname") if via_alias else None),
             "127.0.0.1",
@@ -295,7 +296,7 @@ def reconcile_enrollment(
             {
                 "machine": peer.machine,
                 "alias": peer.alias,
-                "user": peer.user,
+                "user": peer.user or _valid_user((dir_row or {}).get("user"), "root"),
                 "reverse_port": resolved_port,
                 "via": peer.via,
                 "via_machine": peer.via_machine,

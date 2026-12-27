@@ -124,6 +124,8 @@ def run_member(
                 for hop in path
             ):
                 return "planned", "declared mediation hop has no managed inbound profile"
+            elif peer.user is None and peer.machine not in rows:
+                return "planned", "directory unavailable: mediation target has no admitted or declared login"
     except Exception:
         return "planned", "directory unavailable: member admission or revision validation failed"
 

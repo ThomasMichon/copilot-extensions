@@ -54,6 +54,7 @@ def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner
             "driver": {"plugin": "fleet-manager", "module": "gateway-ssh"},
             "gateway": {"inbound": True},
         }}
+    machines["node-2"]["ssh"]["gateway"]["user"] = "explicit-user"
     machines["node-7"]["ssh"]["gateway"]["via"] = "node-1"
     members = names[:8]
     registry = {"machines": machines, "ssh_domains": {"mesh": {
@@ -73,14 +74,15 @@ def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner
     }
     policy_digest = digest(policy)
 
-    def update(revision: int, count: int) -> DirectoryUpdate:
+    def update(revision: int, count: int, *, peer_login: str = "example") -> DirectoryUpdate:
         return DirectoryUpdate.parse(canonical({
             "schema": "agent-ssh.service-directory", "version": 1, "policy": policy,
             "directory": {
                 "schema": "fleet-manager.gateway-ssh-directory", "version": 1,
                 "controller": "controller", "revision": revision, "policy_digest": policy_digest,
                 "machines": [{
-                    "machine": name, "environment": "linux", "alias": name, "user": "example",
+                    "machine": name, "environment": "linux", "alias": name,
+                    "user": peer_login if name == "node-1" else "example",
                     "public_key": _ed25519(index + 1), "host_key": _ed25519(index + 21),
                     "reverse_port": 24100 + index,
                 } for index, name in enumerate(names[:count])],
@@ -156,8 +158,14 @@ def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner
     assert "profiles are not active" in entrypoint("status")["detail"]
     ssh_config.write_text("Include config.d/*\n", encoding="utf-8")
     fragment = config_d / "50-fleet-gateway-mesh.conf"
+    def login_line(contents: str, host: str, user: str) -> bool:
+        block = contents.split(f"Host {host}\n", 1)[1].split("\nHost ", 1)[0]
+        return f"    User {user}" in block.splitlines()
+
     original = fragment.read_text(encoding="utf-8")
     assert "Host node-7\n" in original and "ProxyJump node-1\n" in original
+    assert login_line(original, "node-1", "example")
+    assert login_line(original, "node-2", "explicit-user")
     modified = original + "# fixture drift\n"
     fragment.write_text(modified, encoding="utf-8")
     assert "fragment is stale" in entrypoint("status")["detail"]
@@ -195,6 +203,15 @@ def test_packaged_member_entrypoints_observe_and_converge_only_through_the_owner
     reader.current = update(1, 8)
     assert "directory unavailable" in entrypoint("setup", "--apply")["detail"]
     assert revisions == [1, 2]
+
+    reader.current = update(3, 9, peer_login="changed-user")
+    assert "fragment is stale" in entrypoint("status")["detail"]
+    assert fragment.read_bytes() == latest and revisions == [1, 2]
+    assert entrypoint("setup", "--apply")["state"] == "applied"
+    refreshed = fragment.read_text(encoding="utf-8")
+    assert login_line(refreshed, "node-1", "changed-user")
+    assert login_line(refreshed, "node-2", "explicit-user")
+    assert entrypoint("status")["state"] == "ready" and revisions == [1, 2, 3]
 
 
 def _peer(name: str, port: int, seed_base: int) -> dict[str, Any]:

@@ -107,7 +107,8 @@ The trusted member lifetime owner composes the packaged entrypoint with a
 read-only `SSHDirectoryClient.wait` contract. The member path revalidates the
 typed snapshot, binds its controller, policy and local public identity, and
 intersects declared routes with admitted policy and mediator evidence. A
-remote hop must also have a managed inbound profile in that domain. The
+remote hop must also have a managed inbound profile in that domain. A peer
+without a registry login override uses its admitted directory login. The
 owner verifies the retained directory floor, effective Include and independent
 reverse-connector health. Neither the registry nor a snapshot selects or
 configures a credential source.
