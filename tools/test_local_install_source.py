@@ -4095,6 +4095,102 @@ def test_application_adapter_refuses_incomplete_or_changed_inputs_before_constru
     assert not (tmp_path / "runtime").exists()
 
 
+@pytest.mark.parametrize("native_source", [{"entry": True}], indirect=True)
+def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
+    native_source: tuple[ModuleType, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, snapshot = native_source
+    with source.project_inputs(snapshot, "demo-app") as (selected, inputs):
+        selection = source.native_selection(selected, inputs)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    root = tmp_path / "app"
+    legacy = root / "versions" / "0.9"
+    old_python = legacy / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    old_python.parent.mkdir(parents=True)
+    old_python.write_bytes(b"incumbent")
+    (legacy / ".install-complete.json").write_text(json.dumps({
+        "version": "0.9", "completed_at": "2026-01-01T00:00:00Z", "pid": 42,
+    }))
+    selectors = (root / "current-version", root / "last-known-good")
+    for path in selectors:
+        path.write_bytes(b"0.9\n")
+    version = selection["runtime_version"]
+    options = dict(
+        uv=Path(_required_executable("uv")), base_python=Path(sys.executable),
+        health_module="demo_app", expected_version=version, expected_hash=selection["payload_hash"],
+    )
+    collision = tmp_path / "collision"
+    existing = collision / "versions" / version
+    existing.mkdir(parents=True)
+    (existing / "preserved").write_bytes(b"existing generation")
+    with pytest.raises(ValueError, match="full-name application slot"):
+        source.install_application(snapshot, "demo-app", selected.payload, collision, short_stage=True, **options)
+    assert (existing / "preserved").read_bytes() == b"existing generation"
+    assert list(existing.parent.iterdir()) == [existing]
+    assert source.main([
+        "--install-source", str(snapshot), "--component", "demo-app", "--payload", str(selected.payload),
+        "--stage-short-application", "--root", str(root), "--uv", str(options["uv"]),
+        "--base-python", sys.executable, "--health-module", "demo_app",
+        "--expected-runtime-version", version, "--expected-payload-hash", str(options["expected_hash"]),
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    slot = Path(result["slot"])
+    assert result == {"state": "staged", "slot": str(slot), "version": version}
+    assert slot.parent == legacy.parent and re.fullmatch(r"~s-[0-9a-f]{24}", slot.name)
+    assert not (legacy.parent / version).exists()
+    runtime = source.engine.runtime
+    assert runtime._read_version_dir(root, version) == slot
+    receipt = slot / ".install-complete.json"
+    before = receipt.read_bytes()
+    assert json.loads(before)["version"] == version
+    assert source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options) == result
+    assert receipt.read_bytes() == before
+    with pytest.raises(ValueError, match="short application candidate already owns"):
+        source.install_application(snapshot, "demo-app", selected.payload, root, **options)
+    assert all(path.read_bytes() == b"0.9\n" for path in selectors)
+    assert old_python.read_bytes() == b"incumbent" and runtime.resolve_python(root) == old_python
+    assert not any((root / name).exists() for name in ("setup.json", "started.json", ".startup-attempt"))
+    assert not (slot / "install-success.json").exists()
+    assert not (home / ".local" / "bin").exists()
+
+    failed_root = tmp_path / "failed-app"
+
+    def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
+        (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
+        raise RuntimeError("fixture construction stopped")
+
+    monkeypatch.setattr(source.engine, "_construct", fail_build)
+    with pytest.raises(RuntimeError, match="fixture construction stopped"):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    partial = failed_root / "versions" / slot.name
+    with pytest.raises(source.engine.HealthRepairRequired):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    assert (partial / "partial-build").read_bytes() == b"retain this incomplete candidate"
+    assert not (partial / ".install-complete.json").exists()
+    assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
+
+
+def test_short_application_budget_counts_windows_working_directory_and_payload_paths(
+    application_adapter: SimpleNamespace,
+) -> None:
+    from pathlib import PureWindowsPath
+    from installer_engine_short_slot import check_windows_paths
+
+    check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 190))
+    with pytest.raises(ValueError, match="limit 259"):
+        check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 230))
+    with pytest.raises(ValueError, match="limit 258"):
+        check_windows_paths(PureWindowsPath("C:/applications") / ("\U0001f600" * 128))
+
+
 @pytest.mark.parametrize(
     "native_source", [
         {"entry": True}, {"entry": True, "standalone": True},

@@ -900,6 +900,18 @@ reader support. For an installation that needs a shorter root now, choose
 an explicit, absolute `COPILOT_EXTENSIONS_DURABLE_HOME` at install time;
 changing it does not move an existing installation.
 
+The prepared Source application's `--stage-short-application` mode is an
+explicit construction opt-in. It builds and health-checks an unpublished
+candidate, retains the full logical generation in ownership and completion,
+and does not run setup/start callbacks or change launchers, current, or
+last-known-good. Full-name and short candidates for the same generation
+cannot coexist through this constructor; it refuses collisions and never
+rewrites or cleans up an existing short candidate. Ordinary installations
+continue to allocate full-name slots. The opt-in checks the Windows working
+directory and interpreter/installer path limits before constructing, and
+refuses an application root that is still too long. Short-slot activation
+and retirement are not enabled by staging.
+
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
 `installation-activation.json`, launchers, services, state, or tombstones. It

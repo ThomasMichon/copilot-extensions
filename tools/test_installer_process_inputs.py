@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+import ast
 import hashlib
 import importlib
+import base64
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -173,6 +176,53 @@ def test_closed_wheel_failed_import_retires_partial_namespace(
         for name in set(sys.modules) - before
         if name.startswith("_installer_procutil_")
     }
+
+
+def test_short_candidate_child_packets_retain_only_the_bound_logical_slot(
+    engine: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import installer_engine_process as processes
+
+    version = "1.2.3.profile." + "a" * 16
+    root = tmp_path / "candidate-runtime"
+    short = root / "versions" / ("~s-" + hashlib.sha256(version.encode("ascii")).hexdigest()[:24])
+    short.mkdir(parents=True)
+    receipt = short / ".runtime-slot-ownership.json"
+    receipt.write_text(json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+        "runtime": {"version": version, "root": str(short)},
+    }))
+
+    def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        assert options["runtime_root"] == root
+        assert options["runtime_version"] == version
+        assert options["short_slot"] == short
+        packet = processes._guardian_packet(options["procutil"], options["runtime_path"], None, short=True)
+        sources = {name: base64.b64decode(value) for name, value in json.loads(packet).items()}
+        with processes._load_guardian_resources(sources) as (runtime, _):
+            with runtime.retention_lease(root, version, short_slot=short) as physical:
+                assert physical == short
+            with pytest.raises(ValueError, match="exact short slot binding"):
+                with runtime.retention_lease(root, version, short_slot=short.with_name("wrong")):
+                    pytest.fail("unbound directory was admitted")
+        return subprocess.CompletedProcess(argv, 0, "staged", "")
+
+    monkeypatch.setattr(engine, "run_owned", run)
+    with process_inputs(engine, tmp_path) as inputs:
+        result = engine._child(["fixture-child"], inputs=inputs, descriptor=19, timeout=1, candidate=short)
+    assert result.stdout == "staged"
+
+
+def test_release_guard_refuses_a_changed_optional_short_reader_member() -> None:
+    from promotion_unit_contract import UnitEvidenceError
+    from release_helper_loaders import _ACTOR_SOURCE, dynamic_loads
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / _ACTOR_SOURCE).read_text(encoding="utf-8")
+    before = '_SHORT_MEMBER = "_short_runtime_slot.py"'
+    assert before in source
+    with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
+        dynamic_loads(ast.parse(source.replace(before, '_SHORT_MEMBER = "other.py"')), _ACTOR_SOURCE)
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
