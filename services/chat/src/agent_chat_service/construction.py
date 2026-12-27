@@ -23,7 +23,13 @@ from .catalog import _path_key, _resource, installed_catalog
 from .client import ClientError
 
 _ENGINE: ModuleType | None = None
-_IMPORT_LOCK = threading.Lock()
+_IMPORT_LOCK = threading.RLock()
+_INSTALLER_MODULES = (
+    "installer_engine_process", "installer_dependency_policy",
+    "installer_wheel_inputs", "installer_wheel_snapshot", "installer_provider_roots",
+    "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
+    "installer_engine_short_slot",
+)
 _CLIENT_PACKAGES = ("agent-endpoint-rendezvous", "agent-procutil")
 _SERVICE_PACKAGES = (*_CLIENT_PACKAGES, "agent-single-instance-lease")
 _BOOTSTRAP = {
@@ -51,13 +57,7 @@ def _engine() -> ModuleType:
         root = Path(__file__).parent
         aliases = {}
         loaded = []
-        names = (
-            "versioned_runtime", "versioned_runtime_source",
-            "installer_engine_process", "installer_dependency_policy",
-            "installer_wheel_inputs", "installer_wheel_snapshot",
-            "installer_provider_roots",
-            "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
-        )
+        names = ("versioned_runtime", "versioned_runtime_source", *_INSTALLER_MODULES)
         if any(name in sys.modules for name in names):
             raise ClientError(
                 "construction_import_conflict",
@@ -95,6 +95,34 @@ def _engine() -> ModuleType:
             for name in names:
                 sys.modules.pop(name, None)
         return _ENGINE
+
+
+@contextmanager
+def _construction_imports(engine: ModuleType) -> Iterator[None]:
+    # Deferred imports in canonical construction use its ordinary module names.
+    # Keep only verified wheel-local bindings for the construction lease.
+    with _IMPORT_LOCK:
+        aliases = {
+            name: sys.modules["agent_chat_service." + name]
+            for name in ("versioned_runtime_source", *_INSTALLER_MODULES)
+        }
+        aliases.update(
+            versioned_runtime=engine.runtime,
+            installer_engine=engine,
+            installer_dependency_config=aliases["installer_dependency_policy"]._configuration,
+        )
+        if any(name in sys.modules for name in aliases):
+            raise ClientError(
+                "construction_import_conflict",
+                "Chat setup requires a process without another canonical installer loaded.",
+            )
+        sys.modules.update(aliases)
+        try:
+            yield
+        finally:
+            for name, module in aliases.items():
+                if sys.modules.get(name) is module:
+                    del sys.modules[name]
 
 
 def _client_slot() -> Path:
@@ -202,7 +230,7 @@ def client_candidate(
         from installer_engine import numbered_candidate
     else:
         numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
+    with _construction_imports(engine), numbered_candidate(
         root, version, plugin=project, uv=uv, base_python=python,
         extras=("client",), local_packages=_CLIENT_PACKAGES,
         health_module="agent_chat_service.construction", health_callable="validate_client",
@@ -228,7 +256,7 @@ def service_candidate(
         from installer_engine import numbered_candidate
     else:
         numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
+    with _construction_imports(engine), numbered_candidate(
         root, version, plugin=project, uv=uv, base_python=python,
         extras=("service",), local_packages=_SERVICE_PACKAGES,
         health_module="agent_chat_service.construction", health_callable="validate_service",

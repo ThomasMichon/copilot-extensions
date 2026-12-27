@@ -218,6 +218,10 @@ with client_candidate(root,"0.1.0+client",**arguments) as candidate:
     assert (candidate.frozen_plugin/"_standalone_runtime_build.py").is_file()
     frozen=candidate.frozen_plugin
 assert not frozen.exists()
+assert not any(name in sys.modules for name in (
+    "installer_engine", "installer_dependency_policy", "installer_dependency_config",
+    "installer_engine_health", "installer_engine_short_slot", "versioned_runtime",
+))
 assert runtime.current_version(root) is None
 with client_candidate(root,"0.1.0+client",**{
     **arguments,"uv":root/"absent-uv","python":root/"absent-python",
