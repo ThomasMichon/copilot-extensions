@@ -20,6 +20,7 @@ from _footprint_migration_fixtures import (
     run,
     selector,
     tree,
+    write,
 )
 
 from worktree_manager import application_footprints as footprints
@@ -487,6 +488,44 @@ def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> N
     assert not any(r["reason"] == "incoming-writers-running" for r in result["refusals"])
     # A plan only reads.
     assert sorted(os.listdir(leases)) == names
+
+
+def test_plan_refuses_an_unreadable_writer_lease_directory(home: Path) -> None:
+    legacy_profile(home)
+    directory = follow.writers_folder(home)
+    write(directory, "not a directory\n")
+
+    report = run(migration.plan, home, FakeSteps(home), enumerator=_fake())
+
+    assert not report["ready"]
+    assert report["processes"] is None
+    assert any(r["reason"] == "writer-lease-scan-failed" for r in report["refusals"])
+    assert directory.read_text(encoding="utf-8") == "not a directory\n"
+
+
+def test_a_writer_lease_scan_failure_during_drain_stops_before_copy(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    directory = follow.writers_folder(home)
+    directory.mkdir(parents=True)
+    original = os.listdir
+
+    def listdir(path: Any = ".") -> list[str]:
+        if path == directory and follow.fence_active(home):
+            raise PermissionError("fixture cannot read leases")
+        return original(path)
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    monkeypatch.setattr(os, "listdir", listdir)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps, enumerator=_fake())
+
+    assert result["outcome"] == "stopped-before-copy"
+    assert result["reason"] == "writer-lease-scan-failed"
+    assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
+    assert migration.read_selector(home) == "legacy"
+    assert not follow.fence_active(home)
 
 
 def test_a_migration_drains_leased_writers_and_prunes_only_exited_leases(

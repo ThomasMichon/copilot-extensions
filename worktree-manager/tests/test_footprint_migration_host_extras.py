@@ -14,6 +14,7 @@ from worktree_manager import (
     footprint_migration as migration,
     footprint_migration_lifecycle as lifecycle,
     footprint_migration_receivers as receivers,
+    footprint_migration_state as states,
     runtime_source_prepare as prepare,
 )
 from worktree_manager.runtime_source import ResolvedSource
@@ -31,6 +32,59 @@ INDEX_APPS = {
     "worktree-manager": ("0.16.0", ("worktree-manager",)),
     "agent-index": ("0.12.18", ("agent-index",)),
 }
+
+
+def test_plan_refuses_legacy_chat_without_a_supported_host_migration(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed_legacy_index(home)
+    write(home / ".agent-chat-service" / "current-version", "0.12.0\n")
+    install_launcher(home, "agent-chat-service", "legacy chat\n")
+    footprint = tmp_path / "footprint"
+    footprint.mkdir()
+    world = World(home)
+    apps = {**INDEX_APPS, "agent-chat-service": ("0.12.0", ("agent-chat-service",))}
+
+    report = migration.plan(
+        home, world.steps(FakeFootprints(home, apps), footprint), enumerator=world.enumerate,
+    )
+
+    assert not report["ready"]
+    refusal = next(item for item in report["refusals"] if item["reason"] == "stage-chat-host-unqualified")
+    assert refusal["apps"] == ["agent-chat-service"]
+    assert world.verbs == []
+
+
+def test_stage_rechecks_chat_before_preparing_applications(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed_legacy_index(home)
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, INDEX_APPS))
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home, state=states.build_map(home),
+    )
+    write(home / ".agent-chat-service" / "current-version", "0.12.0\n")
+
+    with pytest.raises(receivers.StepFailed, match="separately qualified"):
+        steps.stage(context)
+
+    assert steps.footprint is None
+    assert world.verbs == []
+
+
+def test_plan_reports_required_index_extras_without_staging(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    slot = _seed_legacy_index(home)
+    world = World(home)
+    footprint = tmp_path / "footprint"
+    footprint.mkdir()
+    steps = world.steps(FakeFootprints(home, INDEX_APPS), footprint)
+    assert migration.plan(home, steps, enumerator=world.enumerate)["requiredApplicationExtras"] == {}
+
+    write(slot / "server" / "bin" / "python", "")
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    assert report["requiredApplicationExtras"] == {"agent-index": ["server", "store"]}
+    assert world.verbs == []
 
 
 def _seed_legacy_index(home: Path, version: str = "0.12.18") -> Path:

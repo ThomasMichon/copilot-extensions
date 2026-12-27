@@ -322,12 +322,17 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             refusals.append({"step": "plan", "reason": "no-applied-migration"})
     if os.path.lexists(states.suite_root(home) / "maintenance"):
         refusals.append({"step": "maintenance", "reason": "maintenance-active"})
-    found = processes.census(context.census_roots(), **context.census_options())
-    context.holders = found.holders
-    context.manager_daemons = tuple(
-        process for reason, process in found.excluded if reason == "manager-daemon"
-    )
-    if found.hosting:
+    try:
+        found = processes.census(context.census_roots(), **context.census_options())
+    except follow.WriterLeaseScanError as error:
+        found = None
+        refusals.append({"step": "drain", "reason": "writer-lease-scan-failed", "detail": str(error)})
+    if found is not None:
+        context.holders = found.holders
+        context.manager_daemons = tuple(
+            process for reason, process in found.excluded if reason == "manager-daemon"
+        )
+    if found is not None and found.hosting:
         refusals.append({
             "step": "drain", "reason": "hosted-by-state-writer",
             "detail": "an ancestor of this process writes migrated state and cannot exit "
@@ -345,8 +350,8 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
     report = {
         "direction": context.direction, "home": str(home), "selector": selector,
         "staged": states.staged_apps(home), "stateMap": state_summary,
-        "processes": found.report(),
-        "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders],
+        "processes": found.report() if found is not None else None,
+        "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in context.holders],
         **({"incomingReceivers": incoming_blockers} if incoming_blockers else {}),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
@@ -561,13 +566,6 @@ def _stopped(found: processes.Census) -> dict[str, Any]:
     }
 
 
-def _root_keys(state: states.StateMap) -> set[tuple[str, str, str]]:
-    return {
-        (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
-        for root in state.roots
-    }
-
-
 def _settle(context: Context) -> dict[str, Any] | None:
     """Drain writers, then rebuild the state map from what they left behind.
 
@@ -578,7 +576,11 @@ def _settle(context: Context) -> dict[str, Any] | None:
     """
     for _round in range(_SETTLE_ROUNDS):
         context.emit("drain: started")
-        found = _drain(context)
+        try:
+            found = _drain(context)
+        except follow.WriterLeaseScanError as error:
+            return {"outcome": "stopped-before-copy", "reason": "writer-lease-scan-failed",
+                    "detail": str(error)}
         context.record("drain", found.report())
         if found.holders:
             return _stopped(found)
@@ -586,7 +588,7 @@ def _settle(context: Context) -> dict[str, Any] | None:
         if rebuilt.refusals:
             return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
                     "refusals": rebuilt.refusals}
-        stable = _root_keys(rebuilt) == _root_keys(context.state)
+        stable = rebuilt.root_keys() == context.state.root_keys()
         context.state = rebuilt
         if stable:
             return None

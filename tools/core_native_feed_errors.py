@@ -13,6 +13,14 @@ class GuardedSelectionError(ValueError):
     """A guarded native selection could not establish its input boundaries."""
 
 
+class GuardedWitnessError(GuardedSelectionError):
+    """Keep witness refusals distinguishable without reporting input data."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {reason}")
+
+
 _GENERIC = "guarded feed input was refused"
 _REQUEST_FAILURE = "wheel feed request failed or timed out"
 _REQUEST_CAUSES = (
@@ -52,6 +60,8 @@ _SAFE_REASONS = {
     "guarded index exceeds its byte budget": "guarded index exceeds its byte budget",
     "guarded index contains invalid admission evidence": "guarded index contains invalid admission evidence",
     "guarded candidate changed after acquisition": "guarded candidate changed after acquisition",
+    "selected wheel index digest differs from the exact lock": "WITNESS_HASH_MISMATCH: feed and selected digests differ",
+    "held wheel changed before resolution": "WITNESS_HASH_MISMATCH: held wheel changed before resolution",
     "guarded candidate has invalid dependencies": "guarded candidate has invalid dependencies",
     "guarded candidate has a direct dependency": "guarded candidate has a direct dependency",
 }
