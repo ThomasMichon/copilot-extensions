@@ -797,17 +797,9 @@ class _SessionLifecycleMixin:
         """
         self = cast("SessionManager", self)
         session_id = session.session_id
-        from .hosted_cleanup_pending import HostedCleanupPendingError
-        from .hosted_transport_prepare import _settle_unsettled
+        from .hosted_transport_prepare import settle_local_launch_for_session_end
 
-        # A cancelled start can retain an unindexed local launch. An empty
-        # Host index is not permission to commit end or release its owners.
-        try:
-            await _settle_unsettled(self, session_id, allow_reap=not exact)
-        except HostedCleanupPendingError as exc:
-            raise RemoteHostRecoveryPendingError(
-                "Session Host cleanup is unconfirmed; retained session and ownership"
-            ) from exc
+        await settle_local_launch_for_session_end(self, session_id, exact=exact)
         container = (
             session.target.container
             if isinstance(session.target.container, dict)

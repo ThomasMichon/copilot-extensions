@@ -310,6 +310,20 @@ async def _settle_unsettled(
         del _UNSETTLED[session_id]
 
 
+async def settle_local_launch_for_session_end(
+    manager: SessionManager, session_id: str, *, exact: bool,
+) -> None:
+    """Do not treat an empty Host index as settlement of a cancelled launch."""
+    from .session_manager import RemoteHostRecoveryPendingError
+
+    try:
+        await _settle_unsettled(manager, session_id, allow_reap=not exact)
+    except hosted_cleanup_pending.HostedCleanupPendingError as exc:
+        raise RemoteHostRecoveryPendingError(
+            "Session Host cleanup is unconfirmed; retained session and ownership"
+        ) from exc
+
+
 class _HostedTransportMixin:
     """Connect a command target's ACP session through a local Session Host."""
 
