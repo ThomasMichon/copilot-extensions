@@ -168,6 +168,7 @@ jobs:
     name: resolve-pull-requests
     if: >-
       (github.event_name == 'workflow_run' &&
+       !(github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha != '') &&
        !(github.event.workflow_run.event == 'pull_request_review' &&
          github.event.workflow_run.display_title == 'Pull request signal edited')) ||
       (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
@@ -177,38 +178,45 @@ jobs:
       pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
+    outputs: &resolver-outputs
       pulls: ${{ steps.resolve.outputs.pulls }}
       heads: ${{ steps.resolve.outputs.heads }}
       head_groups: ${{ steps.resolve.outputs.head_groups }}
       review_pulls: ${{ steps.resolve.outputs.review_pulls }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &resolver-checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/actions
-      - name: Resolve open dev pull requests from the API
+      - &resolver-step
+        name: Resolve open dev pull requests from the API
         id: resolve
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const signal = require("./.github/actions/pr-signal.cjs");
-            const { pulls } = await signal.resolvePulls({ github, context, base: "dev" });
+            const { headSha, pulls } = await signal.resolvePulls({ github, context, base: "dev" });
+            const inlineHead = process.env.INLINE_HEAD === headSha ? headSha : "";
+            const { inline, fallback } = signal.routeGuardGroups(pulls, inlineHead);
             const reviewPulls = await signal.selectReviewPulls({ github, context, core, pulls });
             core.setOutput("pulls", JSON.stringify(pulls));
             core.setOutput("heads", JSON.stringify(signal.groupByHead(pulls)));
-            core.setOutput("head_groups", JSON.stringify(signal.groupPullsByHead(pulls)));
+            core.setOutput("head_groups", JSON.stringify(fallback));
+            core.setOutput("guard_group", inline ? JSON.stringify(inline) : "");
             core.setOutput("review_pulls", JSON.stringify(reviewPulls));
 
   request-review:
     name: request-review-if-collaborator (#${{ matrix.pr.number }})
-    needs: resolve
-    if: github.event_name == 'workflow_run' && needs.resolve.outputs.review_pulls != '[]'
+    needs: [resolve, resolve-guards]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_run' &&
+      (needs.resolve-guards.outputs.review_pulls || needs.resolve.outputs.review_pulls || '[]') != '[]'
     strategy:
       fail-fast: false
       matrix:
-        pr: ${{ fromJSON(needs.resolve.outputs.review_pulls) }}
+        pr: ${{ fromJSON(needs.resolve-guards.outputs.review_pulls || needs.resolve.outputs.review_pulls || '[]') }}
     permissions:
       contents: read
       issues: read
@@ -351,11 +359,14 @@ jobs:
     # legacy check runs of the same name. Runs are serialized per head so an
     # older evaluation can never overwrite a newer status.
     name: "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
-    needs: resolve
-    if: needs.resolve.outputs.head_groups != '[]' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')
+    needs: [resolve, resolve-guards]
+    if: >-
+      !cancelled() && (needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') != '[]' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')
     concurrency:
       group: workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
@@ -364,34 +375,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(needs.resolve.outputs.head_groups) }}
+        group: ${{ fromJSON(needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Bind the already resolved guard group
+        id: resolve
+        shell: bash
+        env:
+          GUARD_GROUP: ${{ toJSON(matrix.group) }}
+        run: |
+          group=$(jq -ce . <<< "$GUARD_GROUP")
+          printf 'guard_group=%s\n' "$group" >> "$GITHUB_OUTPUT"
       # Only trusted workflow tooling is checked out; PR commits are inert data.
-      - id: checkout
+      - &guard-checkout
+        id: checkout
+        if: steps.resolve.outputs.guard_group != ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Start workflow-lockdown-guard status
+      - &guard-start
+        name: Start workflow-lockdown-guard status
+        if: steps.resolve.outputs.guard_group != ''
         id: check
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          PR_HEAD: ${{ matrix.group.head }}
+          PR_HEAD: ${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}
         with:
           script: |
             const id = await require("./.github/actions/pr-signal.cjs").startStatus({
               github, context, name: "workflow-lockdown-guard", headSha: process.env.PR_HEAD,
             });
             core.setOutput("id", String(id));
-      - id: setup_python
+      - &guard-python
+        id: setup_python
         if: always() && steps.checkout.outcome == 'success'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version-file: .python-version
-      - name: Check protected-path changes are submitted by the repo owner
+      - &guard-protected
+        name: Check protected-path changes are submitted by the repo owner
+        if: steps.resolve.outputs.guard_group != ''
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           # `github.repository_owner` -- immutable, platform-controlled,
@@ -404,7 +430,7 @@ jobs:
           # path PR there -- this policy is scoped to user-owned repos
           # only; see the file header and ci.yml's matching note.
           ALLOWED_LOGIN: ${{ github.repository_owner }}
-          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
+          PR_PULLS: ${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').pulls) }}
         with:
           script: |
             const protectedPrefixes = [
@@ -476,30 +502,35 @@ jobs:
 
       # These replace repository-owned pre-push validators. Keep them inside
       # this already-required job, not an informational success-shaped sibling.
-      - name: Fetch publication candidates as inert Git objects
+      - &guard-fetch
+        name: Fetch publication candidates as inert Git objects
+        if: steps.resolve.outputs.guard_group != ''
         shell: bash
         env:
-          HEAD: ${{ matrix.group.head }}
-          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
+          HEAD: ${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}
+          PR_PULLS: ${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').pulls) }}
         run: |
-          mapfile -t bases < <(python -c '
+          base_lines=$(python -c '
           import json, os, re, sys
           sha = re.compile(r"^[0-9a-f]{40}$")
           head = os.environ["HEAD"]
-          if not sha.match(head):
+          if not sha.fullmatch(head):
               sys.exit("Invalid head SHA")
           bases = sorted({p["base_sha"] for p in json.loads(os.environ["PR_PULLS"])})
-          if not bases or not all(sha.match(b) for b in bases):
+          if not bases or not all(sha.fullmatch(b) for b in bases):
               sys.exit("Invalid base SHA")
           print("\n".join(bases))
           ')
+          mapfile -t bases <<< "$base_lines"
           git -c core.hooksPath= -c core.fsmonitor=false fetch \
             --no-tags --no-recurse-submodules origin "$HEAD" "${bases[@]}"
-      - name: Required identifier and final-diff size publication checks
+      - &guard-diffs
+        name: Required identifier and final-diff size publication checks
+        if: steps.resolve.outputs.guard_group != ''
         shell: bash
         env:
-          HEAD: ${{ matrix.group.head }}
-          PR_PULLS: ${{ toJSON(matrix.group.pulls) }}
+          HEAD: ${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}
+          PR_PULLS: ${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').pulls) }}
           COPILOT_EXTENSIONS_DISABLE_LIVE_SWEEP: "1"
           COPILOT_EXTENSIONS_FORBIDDEN_IDS_CI: |
             ${{ secrets.FORBIDDEN_IDS_FACILITY }}
@@ -514,12 +545,13 @@ jobs:
             python tools/check-large-files.py --base "$base" --head "$HEAD"
           done
 
-      - name: Publish workflow-lockdown-guard result
+      - &guard-result
+        name: Publish workflow-lockdown-guard result
         if: always() && steps.check.outputs.id != ''
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          PR_NUMBERS: ${{ toJSON(matrix.group.numbers) }}
-          PR_HEAD: ${{ matrix.group.head }}
+          PR_NUMBERS: ${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').numbers) }}
+          PR_HEAD: ${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}
           OUTCOME: ${{ job.status }}
         with:
           script: |
@@ -532,16 +564,18 @@ jobs:
       # Publishes the required `source-attribution` commit status independently
       # on the same per-head VM so a lockdown failure never withholds source
       # attribution reporting (and vice versa).
-      - id: install_parser
+      - &guard-parser
+        id: install_parser
         name: Install locked metadata parser without lifecycle scripts
         if: always() && github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request_review' && steps.checkout.outcome == 'success' && steps.setup_python.outcome == 'success'
         run: python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions --health-module commonmark --health-module parse5
-      - name: Require public-safe source metadata
+      - &guard-attribution
+        name: Require public-safe source metadata
         if: always() && github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request_review' && steps.install_parser.outcome == 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          PR_NUMBERS: ${{ toJSON(matrix.group.numbers) }}
-          BOUND_HEAD: ${{ matrix.group.head }}
+          PR_NUMBERS: ${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').numbers) }}
+          BOUND_HEAD: ${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}
         with:
           retries: 0
           script: |
@@ -558,6 +592,40 @@ jobs:
               }
             }
             if (failed.length) core.setFailed(`Source metadata reconciliation failed for PR(s) ${failed.join(", ")}; retry.`);
+
+  resolve-guards:
+    name: Resolve and evaluate singleton PR guards
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha != ''
+    # Shares the fallback writer's exact-head lock. Distinct unresolved
+    # signals may select different departed peers; do not replace one pending
+    # signal with another merely because their current head is the same.
+    concurrency:
+      group: workflow-lockdown-guard-${{ github.repository }}-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: write
+      statuses: write
+    env:
+      INLINE_HEAD: ${{ github.event.workflow_run.head_sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs: *resolver-outputs
+    steps:
+      - *resolver-checkout
+      - *resolver-step
+      - *guard-checkout
+      - *guard-start
+      - *guard-python
+      - *guard-protected
+      - *guard-fetch
+      - *guard-diffs
+      - *guard-result
+      - *guard-parser
+      - *guard-attribution
 
   refresh-source-attribution:
     if: >-

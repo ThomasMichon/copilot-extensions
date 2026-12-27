@@ -2,6 +2,8 @@
 # Executed into installation_context.py's shared module globals.
 from __future__ import annotations
 
+from functools import lru_cache
+
 from typing import Protocol
 
 
@@ -87,11 +89,24 @@ def _mkdir_private_slot(path: Path) -> None:
         kernel.CloseHandle(token)
 
 
+@lru_cache(maxsize=1)
+def _short_slot_reader() -> Callable[[Path, str], Path | None] | None:
+    import runpy
+
+    source = _native_fragment(_fragment_directory(Path(__file__)) / "_installation_slot_binding.py")
+    if _is_link_or_junction(source):
+        _fail("Short runtime slot reader must not be a link.")
+    if not source.is_file():
+        return None
+    return cast(Callable[[Path, str], Path | None], runpy.run_path(str(source))["find_short_runtime_slot"])
+
+
 def _runtime_slot_paths(
     validated: Mapping[str, Any],
     runtime_version: str,
     *,
     require_existing: bool,
+    allow_short: bool = False,
 ) -> tuple[Path, Path, Path]:
     _assert_runtime_version(runtime_version)
     plugin_root = canonical_path(_string_property(validated, "pluginRoot"))
@@ -122,6 +137,14 @@ def _runtime_slot_paths(
     ):
         _fail("Versions root must remain beneath the canonical plugin root.")
     lexical_slot_root = resolved_versions_root / runtime_version
+    if allow_short:
+        try:
+            reader = _short_slot_reader()
+            short_slot = reader(resolved_versions_root, runtime_version) if reader is not None else None
+        except (OSError, ValueError) as error:
+            _fail(f"Cannot validate short runtime slot ownership: {error}")
+        if short_slot is not None:
+            lexical_slot_root = short_slot
     if _is_link_or_junction(lexical_slot_root):
         _fail("Runtime slot may not be a symbolic link or reparse point.")
     if require_existing and not lexical_slot_root.is_dir():
@@ -129,7 +152,7 @@ def _runtime_slot_paths(
     slot_root = canonical_path(lexical_slot_root)
     if not paths_equal(slot_root.parent, resolved_versions_root):
         _fail("Runtime slot must be one direct child of versionsRoot.")
-    if os.path.normcase(slot_root.name) != os.path.normcase(runtime_version):
+    if os.path.normcase(slot_root.name) != os.path.normcase(lexical_slot_root.name):
         _fail("Runtime slot does not retain the requested runtime version.")
     ownership_path = slot_root / RUNTIME_SLOT_OWNERSHIP_FILE
     if _is_link_or_junction(ownership_path):
@@ -182,11 +205,13 @@ def _validated_runtime_slot_ownership(
     *,
     reservation_root: Path | None = None,
     reservation_generation: int | None = None,
+    allow_short: bool = False,
 ) -> dict[str, Any]:
     _, slot_root, ownership_path = _runtime_slot_paths(
         validated,
         runtime_version,
         require_existing=reservation_root is None,
+        allow_short=allow_short,
     )
     if reservation_root is not None:
         ownership_path = reservation_root / RUNTIME_SLOT_RESERVATION_FILE
@@ -379,6 +404,7 @@ def validate_runtime_slot_ownership(
         validated,
         snapshot,
         runtime_version,
+        allow_short=True,
     )
 
 

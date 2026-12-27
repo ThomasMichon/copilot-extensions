@@ -1,0 +1,169 @@
+"""Own a POSIX SSH LocalForward and its private Unix socket generation."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+from typing import TypeVar, cast
+
+from .config_sources import SSHConfig
+from .forward import build_forward_ssh_args
+from .local_endpoint import UnixEndpoint, _SocketLease
+from .process import terminate_ssh_process_tree
+from .proxy import create_ssh_subprocess, ssh_process_env
+from .redaction import redacted_body, redacted_exit
+
+_T = TypeVar("_T")
+
+
+async def _join_owned(task: asyncio.Future[_T]) -> bool:
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            interrupted = True
+    return interrupted
+
+
+def _process_scope_settled(process: asyncio.subprocess.Process) -> bool:
+    # The SSH launch made the retained child its own group leader. After
+    # its exit, only a read-only existence check is safe for that number.
+    probe = getattr(os, "killpg", None)
+    if process.returncode is None or not callable(probe) or process.pid <= 0:
+        return False
+    try:
+        probe(process.pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+class PrivateUnixForward:
+    """The only establish, refresh and retirement owner of each socket lease."""
+
+    _redact = True
+
+    def __init__(
+        self, config: SSHConfig, remote_port: int, *,
+        ready_timeout: float = 40.0, probe_interval: float = .25,
+    ) -> None:
+        if type(remote_port) is not int or not 0 < remote_port <= 65535:
+            raise ValueError("Invalid far-side port")
+        self._config = config
+        self._remote_port = remote_port
+        self._ready_timeout = ready_timeout
+        self._probe_interval = probe_interval
+        self._lock = asyncio.Lock()
+        self._lease: _SocketLease | None = None
+
+    @property
+    def cleanup_pending(self) -> bool:
+        return self._lease is not None
+
+    @redacted_exit("private local forward establish")
+    async def establish(self) -> UnixEndpoint:
+        async with self._lock:
+            return await self._establish()
+
+    async def _establish(self) -> UnixEndpoint:
+        if self._lease is not None:
+            raise ConnectionError("Previous private SSH forward generation still held")
+        lease = _SocketLease.allocate()
+        self._lease = lease
+        try:
+            args = build_forward_ssh_args(
+                self._config, None, self._remote_port, _unix_lease=lease,
+            )
+            spawning = asyncio.ensure_future(redacted_body(True, "private forward spawn", lambda:
+                create_ssh_subprocess(
+                    *args, config=self._config, env=ssh_process_env(self._config),
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, redact_diagnostics=True,
+                ),
+            ))
+            try:
+                lease.process = await asyncio.shield(spawning)
+            except asyncio.CancelledError:
+                await _join_owned(spawning)
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    lease.process = spawning.result()
+                    lease.stamp = lease.probe_identity()
+                raise
+            await self._wait_ready(lease, lease.process)
+            lease.admitted = True
+            return UnixEndpoint(lease)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._retire_owned(lease)
+            raise
+
+    async def _wait_ready(self, lease: _SocketLease, process: asyncio.subprocess.Process) -> None:
+        loop = asyncio.get_running_loop()
+        open_unix_connection = getattr(asyncio, "open_unix_connection", None)
+        if not callable(open_unix_connection):
+            raise ConnectionError("Private Unix sockets are unsupported")
+        deadline = loop.time() + self._ready_timeout
+        while process.returncode is None and (remaining := deadline - loop.time()) > 0:
+            try:
+                stamp = lease.probe_identity()
+            except FileNotFoundError:
+                pass
+            else:
+                lease.stamp = stamp
+                try:
+                    _, writer = cast(
+                        tuple[asyncio.StreamReader, asyncio.StreamWriter],
+                        await asyncio.wait_for(open_unix_connection(lease.path), min(1.0, remaining)),
+                    )
+                except (OSError, TimeoutError, asyncio.TimeoutError):
+                    pass
+                else:
+                    writer.close()
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), min(1.0, remaining))
+                    except (OSError, TimeoutError, asyncio.TimeoutError):
+                        writer.transport.abort()
+                    lease.probe_identity()
+                    if process.returncode is None:
+                        return
+            await asyncio.sleep(min(self._probe_interval, max(0, deadline - loop.time())))
+        raise ConnectionError("Private SSH forward did not become ready")
+
+    @redacted_exit("private local forward refresh")
+    async def refresh(self, endpoint: UnixEndpoint) -> UnixEndpoint:
+        async with self._lock:
+            if self._lease is not endpoint._lease:
+                raise ConnectionError("Private SSH forward generation has changed")
+            await self._retire_owned(endpoint._lease)
+            return await self._establish()
+
+    @redacted_exit("private local forward cancel")
+    async def cancel(self, endpoint: UnixEndpoint | None = None) -> None:
+        expected = endpoint._lease if endpoint is not None else self._lease
+        async with self._lock:
+            if expected is not None and self._lease is expected:
+                await self._retire_owned(expected)
+
+    async def _retire_owned(self, lease: _SocketLease) -> None:
+        task = asyncio.ensure_future(redacted_body(
+            True, "private forward teardown", lambda: self._retire(lease),
+        ))
+        if await _join_owned(task):
+            if not task.cancelled():
+                task.exception()
+            raise asyncio.CancelledError
+        task.result()
+
+    async def _retire(self, lease: _SocketLease) -> None:
+        lease.admitted = False
+        process = lease.process
+        if process is not None and process.returncode is None:
+            await terminate_ssh_process_tree(process)
+        if process is not None and not _process_scope_settled(process):
+            raise ConnectionError("Private SSH forward process scope is unsettled")
+        lease.dispose(settled_process=process is not None)
+        self._lease = None

@@ -9,9 +9,12 @@ raise ``TransportUnavailableError`` so reconciliation keeps the session
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from ssh_manager import LocalForward, PrivateUnixForward, SSHConfig, UnixEndpoint
 
 
 class TransportUnavailableError(RuntimeError):
@@ -42,7 +45,7 @@ class HostRegistration:
 
 
 @runtime_checkable
-class TunnelHandle(Protocol):
+class TcpTunnelHandle(Protocol):
     """Active local endpoint forwarding to a target SessionHost port."""
 
     @property
@@ -52,6 +55,53 @@ class TunnelHandle(Protocol):
     def local_port(self) -> int: ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class UnixTunnelHandle(Protocol):
+    @property
+    def unix_endpoint(self) -> UnixEndpoint: ...
+
+    async def close(self) -> None: ...
+
+
+TunnelHandle = TcpTunnelHandle | UnixTunnelHandle
+
+
+def create_tcp_forward(config: SSHConfig, remote_port: int, redact: bool) -> LocalForward:
+    from ssh_manager import LocalForward
+
+    return LocalForward(config, remote_port, redact_diagnostics=redact)
+
+
+def tunnel_dial(tunnel: TunnelHandle) -> tuple[str | UnixEndpoint, int | None]:
+    if isinstance(tunnel, UnixTunnelHandle):
+        return tunnel.unix_endpoint, None
+    return tunnel.local_host, tunnel.local_port
+
+
+@dataclass
+class UnixForwardTunnel:
+    """Keep the SSH Manager owner even if no endpoint has been admitted yet."""
+
+    forward: PrivateUnixForward = field(repr=False)
+    on_close: Callable[[], None] | None = field(default=None, repr=False)
+    _endpoint: UnixEndpoint | None = field(default=None, init=False, repr=False)
+
+    @property
+    def unix_endpoint(self) -> UnixEndpoint:
+        if self._endpoint is None:
+            raise TransportUnavailableError("private-tunnel-unavailable")
+        return self._endpoint
+
+    async def establish(self) -> None:
+        self._endpoint = await self.forward.establish()
+
+    async def close(self) -> None:
+        await self.forward.cancel(self._endpoint)
+        callback, self.on_close = self.on_close, None
+        if callback is not None:
+            callback()
 
 
 @dataclass

@@ -27,6 +27,7 @@ PREPARATION_MIN_AGE_SECONDS = 7200.0  # exceeds runtime_source_update.SUITE_PREP
 _ACQUIRE_PREFIXES = (".acquire-", ".a-")
 _PRUNE_LOCK_NAME = ".prune.lock"
 _PRUNING_DIR = ".pruning"
+_TOOLCHAIN_CACHE_DIR = ".toolchain-cache"
 
 
 def _is_lease_infrastructure(name: str) -> bool:
@@ -58,7 +59,7 @@ def _prune_aged_children(
     dated: list[tuple[float, Path]] = []
     try:
         for entry in _iter_scandir_bounded(directory, state):
-            if entry.name in (_PRUNING_DIR, _PRUNE_LOCK_NAME) or _is_lease_infrastructure(
+            if entry.name in (_PRUNING_DIR, _PRUNE_LOCK_NAME, _TOOLCHAIN_CACHE_DIR) or _is_lease_infrastructure(
                 entry.name
             ):
                 continue

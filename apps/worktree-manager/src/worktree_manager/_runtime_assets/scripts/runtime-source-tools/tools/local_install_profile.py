@@ -628,6 +628,9 @@ def _prepare_profile(
                 return prepared
 
 
+_BATCH_MARKER_ENVIRONMENT: dict[str, str] | None = None
+
+
 def prepare_registry_lock(
     snapshot: Path, output: Path, *, uv: str, deadline: float,
     prepare_profile: bool = False, download_origins: tuple[str, ...] = (),
@@ -636,7 +639,7 @@ def prepare_registry_lock(
     """Use the existing native compiler; never modify source or wheel metadata."""
     selected, wheels = first_party(snapshot, deadline=deadline, component=component)
     extras = engine._selected_extras(selected.payload, extras)
-    environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
+    environment = _BATCH_MARKER_ENVIRONMENT if _BATCH_MARKER_ENVIRONMENT is not None else _query_marker_environment(Path(sys.executable), deadline=deadline)
     from packaging.tags import sys_tags
 
     target: dict[str, Any] = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
@@ -943,7 +946,8 @@ def main(argv: list[str] | None = None) -> int:
             or args.target_environment is None or args.source_record_sha256 is None
         ):
             parser.error("application batch requires an explicit target and no single-profile options")
-        if _query_marker_environment(Path(sys.executable), deadline=deadline) != args.target_environment:
+        observed_environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
+        if observed_environment != args.target_environment:
             if args.reuse_applications is not None:
                 print("prior toolchain differs from the selected native target", file=sys.stderr)
                 return 3
@@ -967,30 +971,26 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if args.toolchain_record is not None:
                     parser.error("a retained toolchain record requires application reuse")
-                snapshots = prepare_applications(
-                    args.install_source, args.output.absolute(), args.application_components,
-                    extras={} if args.application_extras is None else args.application_extras,
-                    uv=args.uv, deadline=deadline, source_record_sha256=args.source_record_sha256,
-                )
+                global _BATCH_MARKER_ENVIRONMENT
+                _BATCH_MARKER_ENVIRONMENT = observed_environment
+                try:
+                    snapshots = prepare_applications(
+                        args.install_source, args.output.absolute(), args.application_components,
+                        extras={} if args.application_extras is None else args.application_extras,
+                        uv=args.uv, deadline=deadline, source_record_sha256=args.source_record_sha256,
+                    )
+                finally:
+                    _BATCH_MARKER_ENVIRONMENT = None
         print(json.dumps(snapshots, sort_keys=True))
         return 0
-    if (
-        args.application_extras is not None or args.target_environment is not None
-        or args.source_record_sha256 is not None or args.reuse_applications is not None
-        or args.toolchain_record is not None
-    ):
+    if any(x is not None for x in (args.application_extras, args.target_environment, args.source_record_sha256, args.reuse_applications, args.toolchain_record)):
         parser.error("application extras and target require --application-components")
     record = prepare_registry_lock(
-        args.install_source, args.output.absolute(), uv=args.uv,
-        deadline=deadline,
+        args.install_source, args.output.absolute(), uv=args.uv, deadline=deadline,
         prepare_profile=args.prepare_profile, download_origins=tuple(args.download_origin),
-        component=args.component,
-        extras=tuple(args.extra),
+        component=args.component, extras=tuple(args.extra),
     )
-    print(json.dumps({
-        "phase": record["phase"], "install_ready": record["install_ready"],
-        "registry_wheels": len(record["files"]), "snapshot": record.get("snapshot"),
-    }))
+    print(json.dumps({"phase": record["phase"], "install_ready": record["install_ready"], "registry_wheels": len(record["files"]), "snapshot": record.get("snapshot")}))
     return 0
 
 

@@ -462,6 +462,53 @@ def test_unselected_source_app_preserves_the_ordinary_path_dependency(
     assert not (output / "src/alpha_lib").exists()
 
 
+@pytest.fixture
+def emitted_index(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = candidate / "plugins/agent-index"
+    shutil.copytree(ROOT / "plugins/agent-index", app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copyfile(ROOT / "fleet-manager/pyproject.toml", candidate / "fleet-manager/pyproject.toml")
+    shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    for name in ("agent-procutil", "configuration-layers", "dropin-registry", "single-instance-lease",
+                 "update-driver", "zdd"):
+        shutil.copytree(ROOT / "libs" / name, candidate / "libs" / name,
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=app, dest_consumer_dir=app, canonical_root=candidate,
+    )
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    before = _seal(app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _seal(app) == before
+    return candidate / "apps/agent-index"
+
+
+def test_index_source_app_embeds_libraries_without_promoting_host_dependencies(
+    candidate: Path, emitted_index: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-index"
+    emitted_index.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert not (relocated / "libs").exists()
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert set(project["dependencies"]) == {"httpx>=0.27", "pyyaml>=6.0"}
+    assert "lancedb" in project["optional-dependencies"]["store"]
+    assert "uvicorn>=0.52.3" in project["optional-dependencies"]["server"]
+    assert project["optional-dependencies"]["fleet"] == []
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = archive.namelist()
+        assert {"agent_index/__main__.py", "configuration_layers/__init__.py",
+                "agent_procutil/daemon_instance_runtime.pyz", "zdd/LICENSE"} <= set(names)
+        assert any(name.endswith("/share/copilot-extensions/agent_index/readiness-isolation.json") for name in names)
+
+
 def test_logger_builds_with_embedded_libraries_after_relocation(
     candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -485,25 +532,29 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
         assert not any(row.startswith("Requires-Dist: agent-") for row in archive.read(metadata).decode().splitlines())
 
 
-@pytest.mark.skipif(
-    os.name != "posix" or os.environ.get("QUALIFY_LOGGER_SOURCE_STAGE") != "1",
-    reason="opt-in POSIX source-stage qualification with a managed UV interpreter and package feed",
-)
-def test_emitted_logger_stages_and_runs_without_changing_selection(
-    candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("name", "emitter", "selector_var"), [
+    ("agent-logger", "emitted_logger", "QUALIFY_LOGGER_SOURCE_STAGE"),
+    ("agent-index", "emitted_index", "QUALIFY_INDEX_SOURCE_STAGE"),
+])
+def test_emitted_client_stages_and_runs_without_changing_selection(
+    candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest, name: str, emitter: str, selector_var: str,
 ) -> None:
+    if os.name != "posix" or os.environ.get(selector_var) != "1":
+        pytest.skip("opt-in POSIX source-stage qualification with a managed UV interpreter and package feed")
+    emitted: Path = request.getfixturevalue(emitter)
     uv = shutil.which("uv")
     shell = shutil.which("sh")
     assert uv is not None and shell is not None
     assert all(line.startswith("OK") for line in applications.bind_source(
         candidate, source_commit="a" * 40, source_tree="b" * 40,
     ))
-    identity = json.loads((emitted_logger / "runtime-source.json").read_text(encoding="utf-8"))
+    identity = json.loads((emitted / "runtime-source.json").read_text(encoding="utf-8"))
     home = tmp_path / "h"
-    app_root = home / ".copilot-extensions/apps/agent-logger"
+    app_root = home / ".copilot-extensions/apps" / name
     slot = app_root / "versions" / identity["runtime_version"]
     slot.parent.mkdir(parents=True)
-    emitted_logger.rename(slot)
+    emitted.rename(slot)
     candidate.rename(tmp_path / "concealed")
     selector = app_root / "current-version"
     selector.write_bytes(b"0.9\n")
@@ -524,11 +575,24 @@ def test_emitted_logger_stages_and_runs_without_changing_selection(
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
     launched = _run_entry(
-        slot / "agent-logger", "--version", executable=shell, shell="sh",
+        slot / name, "--version", executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
     )
     assert launched.returncode == 0, launched.stderr
-    assert "agent-logger" in launched.stdout
+    if name == "agent-index":
+        from packaging.version import Version
+
+        project = tomllib.loads((slot / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        assert Version(launched.stdout.strip()) == Version(project["version"])
+        client_only = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c",
+             "import importlib.util; assert all(importlib.util.find_spec(p) is None "
+             "for p in ('lancedb', 'numpy', 'uvicorn'))"],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert client_only.returncode == 0, client_only.stderr
+    else:
+        assert name in launched.stdout
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

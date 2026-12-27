@@ -154,11 +154,19 @@ def version_dir(root: Path, version: str) -> Path:
     return versions_root(root) / version
 
 
+def _read_version_dir(root: Path, version: str) -> Path:
+    if re.fullmatch(r"~s-[0-9a-f]{24}", version.casefold()):
+        raise ValueError("A physical short slot name is not a logical runtime selector")
+    return cast(Path, _runtime_component("versioned_runtime_construction").read_version_dir(
+        root, version, component=_runtime_component, versions_root=versions_root, version_dir=version_dir,
+    ))
+
+
 def current_link(root: Path, link_name: str = CURRENT_LINK) -> Path:
     return root / link_name
 
 
-def list_versions(root: Path, *, check: Callable[[], None] | None = None) -> list[str]:
+def list_versions(root: Path, *, check: Callable[[], None] | None = None, _read_short: bool = False) -> list[str]:
     """Installed version directory names, sorted (newest-looking last)."""
     vroot = _leases._native_path(versions_root(root))
     if not _leases.checked(check, vroot.is_dir):
@@ -168,7 +176,11 @@ def list_versions(root: Path, *, check: Callable[[], None] | None = None) -> lis
         check()
     with os.scandir(vroot) as entries:
         while (entry := _leases.checked(check, next, entries, None)) is not None:
-            if _leases.checked(check, entry.is_dir):
+            if re.fullmatch(r"~s-[0-9a-f]{24}", entry.name.casefold()):
+                if _read_short:
+                    reader = _runtime_component("_short_runtime_slot")
+                    names.append(reader.short_runtime_version_for_selection(versions_root(root).absolute() / entry.name))
+            elif _leases.checked(check, entry.is_dir):
                 names.append(entry.name)
     return sorted(names, key=_version_key)
 
@@ -236,23 +248,17 @@ def _link_target(link: Path) -> Path | None:
     return target
 
 
-def current_version(root: Path, link_name: str = CURRENT_LINK, *, _tolerate_slot_error: bool = False) -> str | None:
-    """The active version name.
-
-    Reads the ``current-version`` marker file -- a plain text file, so it is
-    never blocked by RedirectionGuard/WinError 448 the way *traversing* a
-    junction is. During migration off the legacy ``current``/``venv`` junction
-    model, falls back to reading a still-present junction's target so a
-    half-upgraded root still resolves its live version. Only trusts a name whose
-    ``versions/<name>`` slot exists.
-    """
+def current_version(root: Path, link_name: str = CURRENT_LINK, *, _tolerate_slot_error: bool = False,
+                    _read_short: bool = False) -> str | None:
+    """Read the active marker or legacy junction target without traversing it."""
     name = _read_current_marker(root)
     if name is None:
         # Legacy fallback: a pre-marker root still carrying the old junction.
         target = _link_target(current_link(root, link_name))
         name = target.name if target is not None else None
     try:
-        return name if name and version_dir(root, name).exists() else None
+        locate = _read_version_dir if _read_short else version_dir
+        return name if name and locate(root, name).exists() else None
     except OSError:
         if _tolerate_slot_error:
             return None
@@ -299,7 +305,10 @@ def slot_python(root: Path, version: str) -> Path | None:
     """
     if not version:
         return None
-    vdir = version_dir(root, version)
+    return _slot_python_at(version_dir(root, version))
+
+
+def _slot_python_at(vdir: Path) -> Path | None:
     nested = vdir / ".venv"
     native = _runtime_component("versioned_runtime_construction").native_path
     if _is_link(native(nested)):
@@ -313,27 +322,12 @@ def slot_python(root: Path, version: str) -> Path | None:
 
 
 def resolve_python(root: Path) -> Path | None:
-    """The single canonical way to resolve a versioned runtime's interpreter.
-
-    Junction-free and uniform across every OS and every caller (this module, the
-    shell resolvers, the binstubs, service launchers). Resolves in three tiers:
-
-    1. the ``current-version`` marker (the source of truth, written atomically);
-    2. ``last-known-good`` -- the last version ``activate()`` published -- when
-       the marker is missing/malformed, unreadable on POSIX, or names an unresolvable slot;
-    3. the newest complete package slot, only when no source generation needs recovery.
-
-    Never resolves through a ``venv``/``.venv`` link (a reparse point on Windows
-    that RedirectionGuard blocks) and **never** falls back to a PATH python -- an
-    unresolved runtime returns ``None`` so the caller degrades deliberately
-    (e.g. self-provisions) rather than silently binding the system interpreter.
-    Every tier requires a valid completion marker, so a partially built slot is
-    never selected merely because it contains an interpreter-shaped file.
-    """
+    """Resolve a complete runtime without traversing a legacy junction."""
     return cast(Path | None, _runtime_component("versioned_runtime_construction").resolve_completed_python(
-        root, current_version=lambda path: current_version(path, _tolerate_slot_error=True),
-        read_last_known_good=read_last_known_good,
-        is_complete=is_complete, slot_python=slot_python, list_versions=list_versions,
+        root, current_version=lambda path: current_version(path, _tolerate_slot_error=True, _read_short=True),
+        read_last_known_good=read_last_known_good, list_versions=lambda path: list_versions(path, _read_short=True),
+        is_complete=lambda path, v: bool(v) and _complete_at(_read_version_dir(path, v), v),
+        slot_python=lambda path, v: _slot_python_at(_read_version_dir(path, v)),
         requires_exact_selection=lambda versions: _runtime_component(
             "versioned_runtime_source"
         ).requires_exact_selection(versions),
@@ -909,7 +903,7 @@ def _junction_slot_names(root: Path) -> list[str]:
         entries = list(vroot.iterdir())
     except OSError:
         return []
-    return [p.name for p in entries if _is_link(p)]
+    return [p.name for p in entries if not re.fullmatch(r"~s-[0-9a-f]{24}", p.name.casefold()) and _is_link(p)]
 
 
 def _gc_candidate_versions(root: Path) -> list[str]:
@@ -1276,9 +1270,13 @@ def validate_marker(data: object, version: str) -> dict[str, Any] | None:
 
 def read_marker(root: Path, version: str) -> dict[str, Any] | None:
     """Parse completion evidence; absent/malformed is None, storage errors raise."""
+    return _read_marker_at(marker_path(root, version), version)
+
+
+def _read_marker_at(marker: Path, version: str) -> dict[str, Any] | None:
     try:
         data = _runtime_component("versioned_runtime_construction").read_completion(
-            marker_path(root, version), object_pairs_hook=_unique_object_pairs_hook,
+            marker, object_pairs_hook=_unique_object_pairs_hook,
         )
     except (FileNotFoundError, ValueError):
         return None
@@ -1292,11 +1290,13 @@ def is_complete(root: Path, version: str, *, expect_hash: str | None = None) -> 
     to rebuild: use admission to distinguish unpublished construction from
     content conflict or distinct-generation health repair.
     """
-    if not _runtime_component("versioned_runtime_construction").native_path(
-        version_dir(root, version),
-    ).is_dir():
+    return _complete_at(version_dir(root, version), version, expect_hash=expect_hash)
+
+
+def _complete_at(slot: Path, version: str, *, expect_hash: str | None = None) -> bool:
+    if not _runtime_component("versioned_runtime_construction").native_path(slot).is_dir():
         return False
-    m = read_marker(root, version)
+    m = _read_marker_at(slot / COMPLETE_MARKER, version)
     if m is None:
         return False
     if expect_hash is not None and m.get("payload_hash") != expect_hash:
@@ -1892,11 +1892,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "publish-redirects" or args.cmd.startswith("publication-"):
             _runtime_component("versioned_runtime_source").run_runtime_cli_command(args)
         elif args.cmd == "resolve":
-            cur = current_version(root, link_name)
+            cur = current_version(root, link_name, _read_short=True)
             if cur is None:
                 print("no active version", file=sys.stderr)
                 return 1
-            base = version_dir(root, cur)
+            base = _read_version_dir(root, cur)
             out = base / args.subpath if args.subpath else base
             _emit(str(out), args.json)
         elif args.cmd == "resolve-python":

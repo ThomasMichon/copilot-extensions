@@ -614,6 +614,33 @@ def test_footprint_preparation_uses_packaged_producer_and_one_budget(
             )
 
 
+def test_footprint_preparation_forwards_existing_reuse_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = tmp_path / "trusted" / "application_footprint.py"
+    provider.parent.mkdir()
+    provider.write_text("# fixture")
+    output = tmp_path / "prepared"
+    reuse_dir = tmp_path / "runtime-sources" / "applications"
+    reuse_dir.mkdir(parents=True)
+    resolved = ResolvedSource(RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+    seen: list[list[str]] = []
+
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        seen.append(command)
+        return SimpleNamespace(stdout=json.dumps({"footprint": str(output / "footprint")}))
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        run_owned=run, _native_retained_path=lambda path: str(path),
+    )))
+    assert preparation.prepare_footprint(
+        provider.parent / "prepare_runtime_source.py", resolved, output,
+        deadline=time.monotonic() + 30, reuse_root=reuse_dir,
+    ) == output / "footprint"
+    assert len(seen) == 1
+    assert seen[0][seen[0].index("--reuse-root") + 1] == str(reuse_dir)
+
+
 @pytest.mark.parametrize("selector", [None, "legacy", "legacy\n", "new", "new\r\n", "unknown", "new extra", ""])
 def test_footprint_preparation_takes_published_applications_only_when_opted_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_home: Path, selector: str | None,

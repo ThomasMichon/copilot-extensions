@@ -887,6 +887,19 @@ foreign, and replaced targets fail closed. Generation drift returns
 `revalidation-required`; absent replay returns `ready` with `released: false`,
 without claiming that the absent target was previously owned.
 
+The Python ownership, completion, interpreter and daemon identity readers
+also recognize a short physical slot when its existing ownership receipt
+binds the full logical runtime version to the exact ordinary directory.
+The short name is derived from the logical version; a digest by itself is
+not authority. An unreadable or conflicting short receipt refuses. On-disk
+publication and activation still use the full version basename; `slot-cutover`
+refuses a short-only slot without writing selectors. Legacy
+shell readers are unchanged and must be qualified before any short-slot
+writer is enabled. No existing slot is renamed, migrated or retired by this
+reader support. For an installation that needs a shorter root now, choose
+an explicit, absolute `COPILOT_EXTENSIONS_DURABLE_HOME` at install time;
+changing it does not move an existing installation.
+
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
 `installation-activation.json`, launchers, services, state, or tombstones. It

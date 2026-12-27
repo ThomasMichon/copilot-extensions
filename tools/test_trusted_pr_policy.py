@@ -199,14 +199,14 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     assert "Pull request signal submitted" not in resolve["if"]
     guard = jobs["workflow-lockdown-guard"]
     assert guard["name"] == "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
-    assert guard["needs"] == "resolve"
+    assert guard["needs"] == ["resolve", "resolve-guards"]
     assert guard["if"] == (
-        "needs.resolve.outputs.head_groups != '[]' && "
+        "!cancelled() && (needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') != '[]' && "
         "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
     )
     assert guard["concurrency"] == {
         "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
-        "cancel-in-progress": False,
+        "cancel-in-progress": False, "queue": "max",
     }
     step_ids = [item.get("id") for item in guard["steps"]]
     assert step_ids.index("check") < step_ids.index("setup_python")
@@ -215,11 +215,14 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     assert "source-attribution" not in jobs
     review = jobs["request-review"]
     assert review["name"] == "request-review-if-collaborator (#${{ matrix.pr.number }})"
-    assert review["needs"] == "resolve"
+    assert review["needs"] == ["resolve", "resolve-guards"]
     assert review["if"] == (
-        "github.event_name == 'workflow_run' && needs.resolve.outputs.review_pulls != '[]'"
+        "!cancelled() && github.event_name == 'workflow_run' && "
+        "(needs.resolve-guards.outputs.review_pulls || needs.resolve.outputs.review_pulls || '[]') != '[]'"
     )
-    assert review["strategy"]["matrix"]["pr"] == "${{ fromJSON(needs.resolve.outputs.review_pulls) }}"
+    assert review["strategy"]["matrix"]["pr"] == (
+        "${{ fromJSON(needs.resolve-guards.outputs.review_pulls || needs.resolve.outputs.review_pulls || '[]') }}"
+    )
     assert review["concurrency"]["cancel-in-progress"] is False
     assert "matrix.pr.number" in review["concurrency"]["group"]
     assert review["permissions"] == {
@@ -312,43 +315,46 @@ def test_lockdown_skips_review_status_publishers_while_preserving_review_request
     lockdown_runs: bool,
     attribution_runs: bool,
 ) -> None:
+    singleton_signal = event_name == "workflow_run" and signal_event == "pull_request"
+
     def eval_if(raw: str) -> bool:
         condition = " ".join(raw.split())
         expr = (
             condition.replace("github.event_name", repr(event_name))
             .replace("github.event.workflow_run.event", repr(signal_event))
             .replace("github.event.workflow_run.display_title", repr(title))
+            .replace("github.event.workflow_run.head_sha", repr("a" * 40 if signal_event else ""))
             .replace("inputs.pull_request_number", repr(pr_number))
             .replace("needs.resolve.outputs.pulls", repr("[1]"))
-            .replace("needs.resolve.outputs.head_groups", repr("[1]"))
-            .replace("needs.resolve.outputs.review_pulls", repr("[1]"))
+            .replace("needs.resolve.outputs.head_groups", repr("" if singleton_signal else "[1]"))
+            .replace("needs.resolve.outputs.review_pulls", repr("" if singleton_signal else "[1]"))
+            .replace("needs.resolve-guards.outputs.head_groups", repr("[]" if singleton_signal else ""))
+            .replace("needs.resolve-guards.outputs.review_pulls", repr("[1]" if singleton_signal else ""))
             .replace("steps.checkout.outcome", repr("success"))
             .replace("steps.setup_python.outcome", repr("success"))
             .replace("steps.install_parser.outcome", repr("success"))
             .replace("always()", "True")
+            .replace("!cancelled()", "True")
             .replace("!(", "not (")
             .replace("&&", "and")
             .replace("||", "or")
         )
         return bool(eval(expr, {"__builtins__": {}}))
 
-    actual_resolve = eval_if(workflow["jobs"]["resolve"]["if"])
+    jobs = workflow["jobs"]
+    actual_split = eval_if(jobs["resolve"]["if"])
+    actual_inline = eval_if(jobs["resolve-guards"]["if"])
+    assert not (actual_split and actual_inline)
+    assert actual_inline is singleton_signal
+    actual_resolve = actual_split or actual_inline
     assert actual_resolve is resolve_runs
-    for job_name, expected in (
-        ("request-review", review_runs),
-        ("workflow-lockdown-guard", lockdown_runs),
-    ):
-        assert workflow["jobs"][job_name]["needs"] == "resolve"
-        assert "always()" not in workflow["jobs"][job_name]["if"]
-        actual = actual_resolve and eval_if(workflow["jobs"][job_name]["if"])
-        assert actual is expected, (job_name, event_name, signal_event, title)
-    guard_job = workflow["jobs"]["workflow-lockdown-guard"]
+    assert (actual_resolve and eval_if(jobs["request-review"]["if"])) is review_runs
+    fallback = actual_resolve and eval_if(jobs["workflow-lockdown-guard"]["if"])
+    assert not (fallback and actual_inline)
+    assert (fallback or actual_inline) is lockdown_runs
+    guard_job = jobs["resolve-guards"] if actual_inline else jobs["workflow-lockdown-guard"]
     attr_step = step(guard_job, "Require public-safe source metadata")
-    actual_attr = (
-        actual_resolve
-        and eval_if(guard_job["if"])
-        and eval_if(attr_step["if"])
-    )
+    actual_attr = (fallback or actual_inline) and eval_if(attr_step["if"])
     assert actual_attr is attribution_runs, ("source-attribution", event_name, signal_event, title)
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")

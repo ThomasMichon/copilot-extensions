@@ -69,7 +69,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -667,6 +667,7 @@ def decide(
     home: Path | str | None = None, now: float | None = None,
     tracking_record: object = _UNSET, deadline: float | None = None,
     tracking_lookup: Callable[[str, Path], tuple[str, Path] | None] | None = None,
+    resident: bool = False,
 ) -> str | None:
     """Return the ``additionalContext`` reminder string, or None for a no-op.
 
@@ -689,37 +690,46 @@ def decide(
     # AGENT_HOME when set, matching the publisher; session-state stays on home.
     agent_home = str(env.get("AGENT_HOME") or "").strip()
     state_home = Path(agent_home) if agent_home else home
-    initial_aw = (
-        state_home / ".copilot-extensions" / "apps" / "agent-worktrees"
-        if _is_new_footprint(state_home, env)
-        else state_home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
-    )
-    followed = _follow(state_home, initial_aw)
-    if followed is None:
-        return None
-    aw = followed
-    found = (
-        tracking_lookup(cwd, state_home)
-        if tracking_lookup is not None
-        else (
-            _session_bound_tracking_yaml(payload, cwd, home, state_home=state_home)
-            or _find_tracking_yaml(cwd, state_home)
-        )
-    ) if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
-    if not found:
-        return None
-    worktree_id, yaml_path = found
-
-    with _counter_lock(aw, worktree_id, deadline) as acquired:
-        if not acquired:
+    if resident:
+        scope = getattr(_hook_runtime(), "resident_writer_scope", None)
+        if not callable(scope):
             return None
-        text = _update_counter(aw, worktree_id, yaml_path, env, now, deadline)
-        agenda_due = _agenda_tick(aw, worktree_id, env, now, deadline)
-    if agenda_due and not (deadline is not None and time.time() >= deadline):
-        agenda_text = _agenda_nudge(aw, yaml_path, worktree_id)
-        if agenda_text:
-            text = f"{text}\n\n{agenda_text}" if text else agenda_text
-    return text
+        admission = scope(state_home)
+    else:
+        admission = nullcontext(True)
+    with admission as admitted:
+        if not admitted:
+            return None
+        initial_aw = (
+            state_home / ".copilot-extensions" / "apps" / "agent-worktrees"
+            if _is_new_footprint(state_home, env)
+            else state_home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
+        )
+        aw = _follow(state_home, initial_aw)
+        if aw is None:
+            return None
+        found = (
+            tracking_lookup(cwd, state_home)
+            if tracking_lookup is not None
+            else (
+                _session_bound_tracking_yaml(payload, cwd, home, state_home=state_home)
+                or _find_tracking_yaml(cwd, state_home)
+            )
+        ) if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
+        if not found:
+            return None
+        worktree_id, yaml_path = found
+
+        with _counter_lock(aw, worktree_id, deadline) as acquired:
+            if not acquired:
+                return None
+            text = _update_counter(aw, worktree_id, yaml_path, env, now, deadline)
+            agenda_due = _agenda_tick(aw, worktree_id, env, now, deadline)
+        if agenda_due and not (deadline is not None and time.time() >= deadline):
+            agenda_text = _agenda_nudge(aw, yaml_path, worktree_id)
+            if agenda_text:
+                text = f"{text}\n\n{agenda_text}" if text else agenda_text
+        return text
 
 
 def _agenda_tick(

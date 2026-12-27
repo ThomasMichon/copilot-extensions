@@ -55,6 +55,21 @@ _LIVE_LOCK = threading.Lock()
 _EXIT_HOOK: list[bool] = []
 
 
+def detach_stdio_from_frontend() -> None:
+    """Close the frontend's crash-tail pipe once the Host publishes readiness."""
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull_fd, sys.stdout.fileno())
+        os.dup2(devnull_fd, sys.stderr.fileno())
+    except (OSError, ValueError):
+        pass
+    finally:
+        os.close(devnull_fd)
+
+
 def env_key(name: str) -> str:
     """The identity of environment variable ``name`` on this platform.
 

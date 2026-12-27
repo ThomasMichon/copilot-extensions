@@ -37,7 +37,7 @@ _ALLOWED_RUNTIMES = frozenset({"native", "podman"})
 
 
 class GatewayProviderAdapter(Protocol):
-    """Seam for provider-owned machine identity, tunnel, and session state."""
+    """Observation must be read-only; ensure_session belongs to explicit apply."""
 
     def machine_identity(self) -> dict[str, Any]: ...
 
@@ -388,11 +388,13 @@ def plan_gateway_role(
 
     provider_info: dict[str, Any] = {}
     if provider is not None:
-        provider_info = {
-            "identity": provider.machine_identity(),
-            "tunnel": provider.tunnel_status(),
-            "session": provider.ensure_session(),
-        }
+        try:
+            provider_info = {
+                "identity": provider.machine_identity(),
+                "tunnel": provider.tunnel_status(),
+            }
+        except Exception:
+            raise Refused("gateway-provider-observation-failed") from None
 
     directory_doc = {
         "schema": "fleet-manager.gateway-ssh-role-directory",
@@ -449,6 +451,16 @@ def apply_gateway_role(
         sshd_dropin=sshd_dropin,
         provider=provider,
     )
+    if (
+        plan["sshd_change_needed"] and approve_sshd_digest is not None
+        and approve_sshd_digest != plan["sshd_plan_digest"]
+    ):
+        raise Refused("sshd-approval-digest-mismatch")
+    if provider is not None:
+        try:
+            plan["provider"]["session"] = provider.ensure_session()
+        except Exception:
+            raise Refused("gateway-provider-session-failed") from None
     resolved_state = Path(plan["state_dir"])
     resolved_state.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
@@ -491,8 +503,6 @@ def apply_gateway_role(
         if approve_sshd_digest is None:
             sshd_pending = True
         else:
-            if approve_sshd_digest != plan["sshd_plan_digest"]:
-                raise Refused("sshd-approval-digest-mismatch")
             prior_bytes: bytes | None = (
                 dropin_path.read_bytes() if dropin_path.is_file() else None
             )
@@ -528,6 +538,7 @@ def apply_gateway_role(
         "sshd_change_pending": sshd_pending,
         "sshd_plan_digest": plan["sshd_plan_digest"],
         "member_count": len(decl.members),
+        **({"provider": plan["provider"]} if provider is not None else {}),
     }
 
 

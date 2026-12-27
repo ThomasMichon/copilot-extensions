@@ -11,7 +11,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-installation-context"
-version = "0.1.31-dev1"
+version = "0.1.31-dev2"
 description = "Marketplace-qualified installation identity and receipt validation"
 readme = "README.md"
 license = "MIT"
@@ -24,6 +24,7 @@ dependencies = []
 [tool.setuptools]
 py-modules = [
     "installation_context",
+    "_installation_slot_binding",
     "_installation_context_base",
     "_installation_context_files",
     "_installation_context_source",

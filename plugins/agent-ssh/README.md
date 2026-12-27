@@ -215,6 +215,13 @@ qualification obligations separately.
 
 ### Session topology and profile evidence
 
+On POSIX, `agent-ssh export-generated-profile <alias> --json` returns one
+source-attributed direct Host block verbatim, its SHA-256, the owning
+fragment's revision, and the bound peer. It does not evaluate OpenSSH or
+probe the network. Unattributed, stale, ambiguous, or unsupported profiles
+return no profile. The JSON carries private connection configuration; pass
+it directly to the requesting owner rather than logging it.
+
 `session-snapshot` captures fresh declared aliases and this client's managed
 fragment coverage without running OpenSSH, evaluating `Match exec`, probing a
 host, emitting profiles, persisting warnings, or provisioning a runtime.

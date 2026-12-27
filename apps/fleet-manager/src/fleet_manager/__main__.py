@@ -15,6 +15,7 @@ from .release import ROLES, inspect_release
 
 if TYPE_CHECKING:
     from .artifact_staging import StagedArtifacts
+    from .gateway_ssh.role_cli import GatewayProviderFactory
 
 
 class _ClientIdentity(TypedDict):
@@ -115,7 +116,10 @@ def read(path: Path, label: str) -> object:
         raise PlanError(f"{label} file could not be read") from None
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, *,
+    gateway_provider_factories: Mapping[str, GatewayProviderFactory] | None = None,
+) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] in ("__source-setup", "__source-start"):
         if len(arguments) != 1:
@@ -483,7 +487,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "gateway-ssh-role":
         from .gateway_ssh import role_cli as gateway_role_cli
 
-        return gateway_role_cli.run_cli(args)
+        return gateway_role_cli.run_cli(args, provider_factories=gateway_provider_factories)
     if args.command == "vault-token-fetch":
         from .vault_token_fetch import run_vault_token_fetch_cli
 

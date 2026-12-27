@@ -81,7 +81,7 @@ import socket as _socket
 import subprocess as subprocess
 import threading as threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
@@ -4236,24 +4236,42 @@ class _ResidentHookPolicy:
         module = self._module("nudge_status.py")
         if module is None:
             return {}
-        cwd = _hook_payload_cwd(payload)
-        found = None
-        try:
-            wt_id = tracking.find_worktree_id_by_cwd(cwd)
-            path = cfg.tracking_dir() / f"{wt_id}.yaml" if wt_id else None
-            if wt_id and path and path.is_file():
-                found = (wt_id, path)
-        except Exception:
-            pass
+
+        def find_record(cwd: str, home: Path) -> tuple[str, Path] | None:
+            directory = module._follow(home, cfg.tracking_dir(), project=True)
+            if directory is None:
+                return None
+            wt_id = tracking.find_worktree_id_by_cwd(cwd, directory=directory)
+            path = directory / f"{wt_id}.yaml"
+            return (wt_id, path) if wt_id and path.is_file() else None
+
         try:
             forwarded = getattr(module, "forwarded_env", None)
             text = module.decide(
-                payload, env=forwarded(payload) if callable(forwarded) else None,
-                home=Path.home(), tracking_record=found, deadline=deadline
+                {**payload, "cwd": _hook_payload_cwd(payload)}, env=forwarded(payload) if callable(forwarded) else None,
+                home=Path.home(), tracking_lookup=find_record, deadline=deadline, resident=True,
             )
         except Exception:
             return {}
         return {"additionalContext": text} if text else {}
+
+    def binding_nudge(self, decide: Callable[..., Any], cwd: str, deadline: float | None) -> dict[str, Any]:
+        from contextlib import contextmanager
+
+        from .install_root import home_dir
+
+        @contextmanager
+        def follow_scope() -> Iterator[Callable[[Path], Path | None] | None]:
+            runtime = self._module("hook_runtime.py")
+            scope = getattr(runtime, "resident_writer_scope", None)
+            if runtime is None or not callable(scope):
+                yield None
+                return
+            home = home_dir()
+            with scope(home) as admitted:
+                yield (lambda path: runtime.follow_project_path(home, path)) if admitted else None
+
+        return cast(dict[str, Any], decide(cwd, deadline=deadline, scope=follow_scope()))
 
     def native_batch_targets(self, payload: dict[str, Any], *, include_shell: bool = False) -> list[str] | None:
         from .hook_ipc import HookUnavailable
@@ -4355,7 +4373,7 @@ def _resident_hook_decision(
                 for target in targets:
                     segment_cache.invalidate(target)
             advisory = policy.post(payload, deadline)
-            binding = _bind_nudge_decision(cwd, deadline=deadline) if (
+            binding = policy.binding_nudge(_bind_nudge_decision, cwd, deadline) if (
                 cfg.active_project() or not git_ops._windows_observation()
             ) else {}
             if advisory and binding:

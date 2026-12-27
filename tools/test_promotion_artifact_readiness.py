@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,100 @@ from test_promote_release import no_ambient_git_identity as _identity_fixture, r
 
 repo = _repo_fixture
 no_ambient_git_identity = _identity_fixture
+
+
+@pytest.mark.parametrize(("mode", "writes", "error"), [
+    ("primary", 2, None), ("secondary", 2, None), ("already-created", 1, None),
+    ("foreign-tag", 1, "owner changed"), ("beyond-budget", 1, "beyond the retry budget"),
+    ("forbidden", 1, "Resource not accessible"), ("no-delay", 1, "without a bounded reset"),
+    ("forbidden-quota-zero", 1, "Resource not accessible"),
+    ("second-throttle", 2, "after .* backoff"), ("timeout", 1, None),
+])
+def test_release_create_only_retries_an_explicit_bounded_throttle_on_same_owner(
+    monkeypatch: pytest.MonkeyPatch, mode: str, writes: int, error: str | None,
+) -> None:
+    calls: list[list[str]] = []
+    waits: list[float] = []
+    source = "a" * 40
+    tag = f"python-artifacts-{source}"
+    now = 1_800_000_000
+
+    def gh(args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        assert 0 < options["timeout"] <= 120
+        if "POST" in args:
+            assert options["verification"] is False
+            assert "repos/example/plugins/releases" in args and "--include" in args
+            assert f"tag_name={tag}" in args and f"target_commitish={source}" in args
+            assert "prerelease=true" in args and "make_latest=false" in args
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(args, options["timeout"])
+            if sum("POST" in call for call in calls) == 2 and mode != "second-throttle":
+                return subprocess.CompletedProcess(args, 0, "HTTP/2 201\n\n", "")
+            if mode in {"forbidden", "forbidden-quota-zero"}:
+                headers = (f"X-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: {now + 5}\n"
+                           if mode == "forbidden-quota-zero" else "")
+                return subprocess.CompletedProcess(args, 1, f"HTTP/2 403\n{headers}\n", "Resource not accessible")
+            if mode in {"secondary", "no-delay"}:
+                headers = "Retry-After: 7\n" if mode == "secondary" else ""
+                return subprocess.CompletedProcess(args, 1, f"HTTP/2 429\n{headers}\n", "secondary rate limit")
+            reset = now + (7200 if mode == "beyond-budget" else 5)
+            return subprocess.CompletedProcess(
+                args, 1, f"HTTP/2 403\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: {reset}\n\n",
+                "API rate limit exceeded",
+            )
+        assert options["verification"] is True and waits
+        if "/releases/tags/" in args[-1] and mode == "already-created":
+            raw = {"id": 23, "tag_name": tag, "draft": False, "prerelease": True, "assets": []}
+        elif "/git/ref/tags/" in args[-1] and mode in {"already-created", "foreign-tag"}:
+            raw = {"object": {"type": "commit", "sha": source if mode == "already-created" else "b" * 40}}
+        else:
+            return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
+        return subprocess.CompletedProcess(args, 0, json.dumps(raw), "")
+
+    monkeypatch.setattr(publisher, "_gh", gh)
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    monkeypatch.setattr(random, "uniform", lambda *_: 0.5)
+    if mode == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired):
+            readiness._create_candidate_release("example/plugins", tag, source)
+    elif error:
+        with pytest.raises(artifacts.PromotionArtifactError, match=error):
+            readiness._create_candidate_release("example/plugins", tag, source)
+    else:
+        readiness._create_candidate_release("example/plugins", tag, source)
+    posts = [call for call in calls if "POST" in call]
+    assert len(posts) == writes
+    if writes == 2:
+        assert posts[0] == posts[1]
+    if mode in {"beyond-budget", "forbidden", "forbidden-quota-zero", "no-delay", "timeout"}:
+        assert not waits and len(calls) == 1
+    else:
+        assert waits == [7.5 if mode == "secondary" else 5.5]
+
+
+def test_release_creation_and_readiness_share_the_public_github_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory, _ = _publish_fixture(tmp_path, monkeypatch)
+    endpoint_calls: list[list[str]] = []
+    service = HostedRelease(directory)
+
+    def run(argv: list[str], *, env: dict[str, str], **options: Any) -> subprocess.CompletedProcess[Any]:
+        assert argv[0] == "gh" and env["GH_HOST"] == "github.com"
+        endpoint_calls.append(argv)
+        return service.gh(argv[1:], verification="--include" not in argv and argv[1] == "api",
+                          binary=not options["text"])
+
+    monkeypatch.setenv("GH_HOST", "unrelated.example.invalid")
+    monkeypatch.setattr(subprocess, "run", run)
+    readiness.prepare_artifacts(
+        directory, repository="example/plugins", candidate_commit=TREE, dev_head=DEV, repo=tmp_path,
+    )
+    assert any("POST" in call for call in endpoint_calls)
+    assert any("/git/ref/tags/" in " ".join(call) for call in endpoint_calls)
+    assert any("/releases/assets/" in " ".join(call) for call in endpoint_calls)
 
 
 def _pr_profile(jobs: dict[str, Any]) -> str:
@@ -264,20 +360,36 @@ class HostedRelease:
                 payload = json.dumps(payload)
             return subprocess.CompletedProcess(argv, code, payload, error)
 
-        if argv[:2] == ["release", "create"]:
+        release_path = next(
+            (value for value in argv if value.startswith("repos/") and value.endswith("/releases")), None,
+        )
+        if argv[0] == "api" and "POST" in argv and release_path is not None:
             if self.failure == "create":
                 return result(code=1, error="publication unavailable")
-            self.tag = argv[2]
-            self.target = argv[argv.index("--target") + 1]
+            self.tag = next(value.removeprefix("tag_name=") for value in argv if value.startswith("tag_name="))
+            self.target = next(value.removeprefix("target_commitish=")
+                               for value in argv if value.startswith("target_commitish="))
             self.release = {
                 "id": 1, "draft": False, "prerelease": True,
                 "tag_name": self.tag, "assets": [],
+                "upload_url": (
+                    f"https://uploads.github.com/{release_path}/1/assets"
+                    "{?name,label}"
+                ),
             }
             if self.failure == "tag-race":
                 self.target = "f" * 40
             return result()
-        if argv[:2] == ["release", "upload"]:
-            for path in argv[argv.index("--repo") + 2:]:
+        if argv[:2] == ["release", "upload"] or argv[0] == "api" and "POST" in argv:
+            if argv[0] == "api":
+                assert self.release is not None
+                path = argv[argv.index("--input") + 1]
+                endpoint = self.release["upload_url"].removesuffix("{?name,label}")
+                assert argv[-1] == f"{endpoint}?name={Path(path).name}"
+                incoming = [path]
+            else:
+                incoming = argv[argv.index("--repo") + 2:]
+            for path in incoming:
                 name = Path(path).name
                 assert name not in self.assets
                 if self.failure == "upload" and name != artifacts.INDEX_NAME:
@@ -319,7 +431,7 @@ class HostedRelease:
 
     @property
     def writes(self) -> list[list[str]]:
-        return [argv for argv, _ in self.calls if argv[0] == "release"]
+        return [argv for argv, _ in self.calls if argv[0] == "release" or "POST" in argv]
 
 
 Hosted = tuple[Path, HostedRelease, dict[str, Any]]
@@ -343,17 +455,45 @@ def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_rea
     assert server.target == TREE
     assert set(server.assets) == {path.name for path in directory.iterdir()}
     create = server.writes[0]
-    assert "--prerelease" in create and "--latest=false" in create
+    assert "prerelease=true" in create and "make_latest=false" in create
     assert all("--clobber" not in argv for argv in server.writes)
     uploads = [argv for argv in server.writes if argv[:2] == ["release", "upload"]]
     assert len(uploads) == 1
     assert set(uploads[0][5:]) == {str(path) for path in directory.iterdir()}
     reads = [argv for argv, options in server.calls if options.get("binary")]
     assert len(reads) == len(server.assets)
-    writes = list(server.writes)
+    server.calls.clear()
     assert readiness.prepare_artifacts(directory, **kwargs) == tag
-    assert server.writes == writes
+    assert not server.writes
+    endpoints = [arg for argv, _ in server.calls for arg in argv if arg.startswith("repos/")]
+    assert sum("/releases/tags/" in endpoint for endpoint in endpoints) == 2
+    assert sum(endpoint.endswith("/assets?per_page=100") for endpoint in endpoints) == 1
+    assert sum("/git/ref/tags/" in endpoint for endpoint in endpoints) == 2
+    assert sum(options.get("binary", False) for _, options in server.calls) == len(reads)
     assert all(options["timeout"] == 120 for _, options in server.calls if "timeout" in options)
+
+
+@pytest.mark.parametrize("changed", ["tag", "release"])
+def test_prepare_reused_release_refuses_owner_change_after_readback(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    directory, server, kwargs = hosted
+    readiness.prepare_artifacts(directory, **kwargs)
+    downloads = publisher.verify_asset_downloads
+
+    def readback(repository: str, assets: list[tuple[str, int, str]]) -> None:
+        downloads(repository, assets)
+        if changed == "tag":
+            server.target = "f" * 40
+        else:
+            assert server.release is not None
+            server.release = {**server.release, "id": 2}
+
+    monkeypatch.setattr(publisher, "verify_asset_downloads", readback)
+    writes = list(server.writes)
+    with pytest.raises(artifacts.PromotionArtifactError, match=f"{changed} changed during raw readback"):
+        readiness.prepare_artifacts(directory, **kwargs)
+    assert server.writes == writes
 
 
 def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted: Hosted) -> None:

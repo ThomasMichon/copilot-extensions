@@ -47,8 +47,12 @@ from .. import windows_env, winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
+from .child_io import detach_stdio_from_frontend as _detach_stdio_from_frontend
 from .host import SessionHost
-from .host_custody import boot_id, created_start_token, install_owner_stop, is_group_leader
+from .host_custody import (
+    boot_id, created_start_token, drain_local_child_tree, install_owner_stop, is_group_leader,
+    watch_local_orphans,
+)
 from .host_custody import reap_child
 from .host_custody import pinned_identity, process_start_ticks
 from .host_state import write_host_state as _write_host_state
@@ -511,33 +515,6 @@ def apply_host_survival() -> None:
             pass
 
 
-def _detach_stdio_from_frontend() -> None:
-    """Redirect this (host) process's own stdout/stderr to ``os.devnull``.
-
-    The frontend's :func:`launch_session_host` pipes the host's stdout/stderr
-    only to capture a crash-tail for its own ready-wait loop
-    (:class:`_CrashTailCapture`); that pipe's sole reader is a daemon thread
-    in the frontend process. The host is explicitly required to outlive the
-    frontend (module docstring), so once it has published readiness it must
-    stop depending on that pipe -- otherwise a later frontend exit/restart
-    closes the read end and any subsequent host stdout/stderr write raises
-    ``BrokenPipeError``. ``os.dup2`` over the inherited fds closes the pipe's
-    write end too, which cleanly ends the frontend's drain thread (read()
-    returns EOF) instead of leaving it blocked. Idempotent and best-effort.
-    """
-    try:
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull_fd, sys.stdout.fileno())
-        os.dup2(devnull_fd, sys.stderr.fileno())
-    except (OSError, ValueError):
-        pass
-    finally:
-        os.close(devnull_fd)
-
-
 def _resolve_child_exe(argv: list[str], path: str | None) -> list[str]:
     """Resolve ``argv[0]`` against ``path`` (the *child's* PATH).
 
@@ -670,6 +647,10 @@ async def run_host(
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None
     effective_env = {**os.environ, **(env or {})}
     receiving_check = before_exec
+    drain_local = (
+        sys.platform.startswith("linux") and local_birth_evidence
+        and terminate_on_sigterm and lifetime_policy == "legacy"
+    )
     def admit_execution() -> None:
         _require_receiving_policy(cwd, policy_context)
         if startup is not None:
@@ -681,6 +662,11 @@ async def run_host(
             receiving_check()
 
     try:
+        if drain_local:
+            from .host_shutdown import set_child_subreaper
+
+            if not set_child_subreaper():
+                raise RuntimeError("Local Session Host descendant custody is unavailable")
         if admission is not None or startup is not None:
             admit_execution()
         from ..preference_attestation import SHELL_MARKER
@@ -704,6 +690,16 @@ async def run_host(
         if startup is not None:
             startup.close()
     native_child = child
+    drain_task: asyncio.Task[None] | None = None
+
+    async def drain_owned_child() -> None:
+        nonlocal drain_task
+        if drain_task is None or (
+            drain_task.done() and (drain_task.cancelled() or drain_task.exception() is not None)
+        ):
+            drain_task = asyncio.create_task(drain_local_child_tree(native_child))
+        await asyncio.shield(drain_task)
+
     child_start = created_start_token(native_child)
     sdk_child = None
     if backend == "sdk":
@@ -732,7 +728,8 @@ async def run_host(
                        active_reap_seconds=active_reap_seconds,
                        on_child_exit=_publish_child_exit,
                        preference_receipt=preference_receipt,
-                       lifetime_policy=lifetime_policy)
+                       lifetime_policy=lifetime_policy,
+                       local_child_drain=drain_owned_child if drain_local else None)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
     uninstall_stop = install_owner_stop(host, native_child) if terminate_on_sigterm else None
@@ -809,6 +806,8 @@ async def run_host(
             ready.set()
         server_task = asyncio.create_task(host.serve_forever())
         tasks.append(server_task)
+        if drain_local:
+            tasks.append(asyncio.create_task(watch_local_orphans(native_child.pid)))
         child_task = asyncio.create_task(host.wait_child()) if lifetime_policy != "legacy" else None
         if child_task is not None:
             tasks.append(child_task)
@@ -845,7 +844,10 @@ async def run_host(
                             await sdk_child.close()
                     finally:
                         try:
-                            await reap_child(native_child)
+                            if drain_local:
+                                await drain_owned_child()
+                            else:
+                                await reap_child(native_child)
                         finally:
                             await finish_stderr_capture(native_child)
 
