@@ -9,7 +9,7 @@ import pytest
 import yaml
 from configuration_layers import ConfigurationError
 
-from agent_machines import __main__ as cli, _layout, configuration, discover, reconcile
+from agent_machines import __main__ as cli, configuration, discover, layout, reconcile
 from agent_machines.manifest import ManifestError, RequirementPackage
 from agent_machines.surfaces import apply_surfaces
 from agent_machines.surfaces._common import SurfaceResult
@@ -43,7 +43,7 @@ def setup(
     for root in (base, knowledge, local, home):
         root.mkdir()
     monkeypatch.setattr(discover, "home", lambda: home)
-    monkeypatch.setattr(_layout, "resolve_cwd_repo", lambda: ("base-native", base, base))
+    monkeypatch.setattr(layout, "resolve_cwd_repo", lambda: ("base-native", base, base))
     candidates = [discover.RepoCandidate(name="base-native", path=base)]
     if binding == "bound":
         candidates.append(discover.RepoCandidate(name="knowledge-native", path=knowledge, required_by=("base-native",)))
@@ -178,6 +178,7 @@ def portable(
     base, knowledge, local, home, report = setup(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
     write(base, "native", {"logLevel": "native-only"}, extra={
         "resources": [{"type": "file", "path": "$HOME/not-applied", "content": "protected"}],
     })
