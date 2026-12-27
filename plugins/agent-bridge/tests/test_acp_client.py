@@ -1319,7 +1319,7 @@ def test_core_v2_remote_venue_driver_resolves_controller_checkout_and_retains_re
             seen_rpc_cwds.append(cwd)
             return "acp-v2-remote"
 
-        created.new_session = _new_session  # type: ignore[method-assign]
+        setattr(created, "new_session", _new_session)
         captured.append(created)
         return created
 
@@ -1436,7 +1436,7 @@ def test_driver_acp_meta_classifies_boundaries_binds_caller_and_facade_builds_co
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.transport import SpawnTarget
 
-    local_cmd = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command="echo hi")
+    local_cmd = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command=["echo", "hi"])
     local_meta = driver_acp_meta({"target": serialize_spawn_target(local_cmd)}, str(tmp_path))
     assert local_meta["remote_venue"] is False
     assert local_meta["acp_defaults_target"].cwd == str(tmp_path)
@@ -1469,9 +1469,9 @@ def test_driver_acp_meta_classifies_boundaries_binds_caller_and_facade_builds_co
     )
     facade = CoreV2SessionFacade(
         legacy_manager=SimpleNamespace(_db=None),
-        engine=SimpleNamespace(get_actor=lambda _sid: None),  # type: ignore[arg-type]
+        engine=cast(Any, SimpleNamespace(get_actor=lambda _sid: None)),
         registry=registry,
-        transport_factory=lambda _sid, _m: SimpleNamespace(),  # type: ignore[arg-type,return-value]
+        transport_factory=cast(Any, lambda _sid, _m: SimpleNamespace()),
         enabled=True,
     )
     cfg = facade._acp_driver_config_for("v2-meta-1")
