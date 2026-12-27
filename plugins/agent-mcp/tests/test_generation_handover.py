@@ -1,16 +1,18 @@
 """Explicit native process proof; not an installed-consumer or durability claim."""
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
+from typing import Any
 
 import pytest
 from agent_procutil._daemon_instance_identity import birth_identity, identity_state
-from agent_procutil.daemon_instances import daemon_test_lifecycle, inspect_instances
+from agent_procutil.daemon_instances import InstanceCleanupResult, daemon_test_lifecycle, inspect_instances
 
 from agent_mcp.ipc import request_via_socket
 from agent_mcp.serve import flip_data_handle
@@ -18,12 +20,14 @@ from agent_mcp.serve import flip_data_handle
 _spec = importlib.util.spec_from_file_location(
     "generation_native_fixture", Path(__file__).with_name("generation_native_fixture.py"),
 )
+if _spec is None or _spec.loader is None:
+    raise RuntimeError("The native generation fixture is unavailable")
 fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fixture)
 
 
 @pytest.fixture
-def tmp_path(tmp_path_factory):
+def tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("h")
 
 
@@ -37,8 +41,9 @@ def tmp_path(tmp_path_factory):
     ),
 ])
 async def test_native_slots_reattach_original_conduit_without_reinitializing(
-    tmp_path, monkeypatch, record_testsuite_property, keeper_start,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    record_testsuite_property: Callable[[str, object], None], keeper_start: str,
+) -> None:
     monkeypatch.setenv("UV_OFFLINE", "1")
     cache = Path(os.environ["COPILOT_EXTENSIONS_TEST_VENV_ROOT"]) / ".uv-cache"
     monkeypatch.setenv("UV_CACHE_DIR", str(cache))
@@ -53,12 +58,18 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
         "server": {"type": "stdio", "command": [sys.executable, str(upstream)]},
         "auth": {"kind": "none"},
     }), encoding="utf-8")
-    fixed = home / "current" / "serve.sock"
+    # The keeper adds a custody-v1 directory inside the runner's temp path.
+    fixed = home / "mcp.sock"
     keeper = fixed.parent / "custody-v1" / fixed.name
-    processes, clients, handles, upstreams = [], [], [], []
-    caller_identities = []
-    launch_traces, backend_traces = {}, {}
-    cleanup = []
+    processes: list[asyncio.subprocess.Process] = []
+    clients: list[asyncio.subprocess.Process] = []
+    handles: list[Path] = []
+    upstreams: list[tuple[int, str]] = []
+    caller_identities: list[tuple[int, str]] = []
+    launch_traces: dict[asyncio.subprocess.Process, str] = {}
+    owner_receipts: dict[asyncio.subprocess.Process, Path] = {}
+    backend_traces: dict[int, str] = {}
+    cleanup: list[InstanceCleanupResult] = []
     with contextlib.ExitStack() as retained:
         root, slots = fixture.build_runtimes(tmp_path, retained)
         with daemon_test_lifecycle(
@@ -73,7 +84,7 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
             for key in ("PYTHONPATH", "AGENT_MCP_CONTROL_TOKEN", "VIRTUAL_ENV"):
                 environment.pop(key, None)
 
-            async def start(label, role, handle):
+            async def start(label: str, role: str, handle: Path) -> asyncio.subprocess.Process:
                 trace = f"{label}:{role}:{len(processes)}"
                 receipt = home / f"{label}-{role}-{len(processes)}.owner.json"
                 traced = {
@@ -81,23 +92,27 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                     "COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN": "agent-mcp",
                     "COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS": trace,
                 }
-                process = await fixture.spawn(
+                process: asyncio.subprocess.Process = await fixture.spawn(
                     slots[label][1], actor, role, root, handle, fixed, config, traced, home,
-                    **({"owner_receipt": receipt} if role in {
+                    owner_receipt=receipt if role in {
                         "conduit-optional", "conduit-receiver",
-                    } else {}),
+                    } else None,
                 )
                 processes.append(process)
                 launch_traces[process] = trace
-                process.owner_receipt = receipt
+                owner_receipts[process] = receipt
                 return process
 
-            async def backend(label, suffix=""):
+            async def backend(
+                label: str, suffix: str = "",
+            ) -> tuple[asyncio.subprocess.Process, Path, int]:
                 (root / "current-version").write_text(slots[label][0], encoding="utf-8")
                 handle = fixed.parent / f"{label}{suffix}.sock"
                 process = await start(label, "backend", handle)
                 handles.append(handle)
-                reply = await fixture.eventually(lambda: request_via_socket(handle, {"op": "ping"}))
+                reply: dict[str, Any] = await fixture.eventually(
+                    lambda: request_via_socket(handle, {"op": "ping"}),
+                )
                 assert reply["version"] == slots[label][0]
                 assert reply["runtime_root"] == str(root)
                 assert reply["custody_backend"]
@@ -105,7 +120,7 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 flip_data_handle(handle, legacy_path=fixed)
                 return process, handle, reply["pid"]
 
-            async def client(label):
+            async def client(label: str) -> tuple[asyncio.subprocess.Process, dict[str, Any]]:
                 role = {
                     "explicit": "conduit", "launcher": "conduit-launcher",
                     "optional": "conduit-optional", "receiver": "conduit-receiver",
@@ -113,10 +128,11 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 process = await start(label, role, fixed)
                 clients.append(process)
                 if keeper_start in {"optional", "receiver"}:
-                    async def owner_record():
-                        return json.loads(
-                            process.owner_receipt.read_text(encoding="utf-8"),
+                    async def owner_record() -> dict[str, Any]:
+                        record: dict[str, Any] = json.loads(
+                            owner_receipts[process].read_text(encoding="utf-8"),
                         )
+                        return record
                     owner = await fixture.eventually(owner_record)
                     # Windows venv Python may interpose a forwarding process.
                     if os.name != "nt":
@@ -136,7 +152,7 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 upstreams.append((result["pid"], birth_identity(result["pid"])))
                 return process, result
 
-            def physical(result, label, pid):
+            def physical(result: dict[str, Any], label: str, pid: int) -> None:
                 assert result["pipeline_code"] == label
                 assert result["backend_pid"] == pid
                 assert Path(result["backend_prefix"]).resolve() == slots[label][1].resolve()
@@ -146,7 +162,7 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 assert result["backend_trace"] == backend_traces[pid]
                 assert result["upstream_trace"] != result["backend_trace"]
 
-            def instances():
+            def instances() -> set[str]:
                 return {
                     row["pid"] for row in inspect_instances(tmp_path / "instances")
                     if row["state"] == "running"
@@ -193,7 +209,8 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 physical(fresh_initialization, "new", new_pid)
                 assert fresh_initialization["pid"] != initialization["pid"]
                 assert len(instances()) == 3
-                assert (await request_via_socket(keeper, {"op": "ping"}))["attached"] == 2
+                keeper_status = await request_via_socket(keeper, {"op": "ping"})
+                assert keeper_status is not None and keeper_status["attached"] == 2
                 await fixture.send(held, {
                     "jsonrpc": "2.0", "method": "notifications/cancelled",
                     "params": {"requestId": 2},
@@ -206,14 +223,15 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 assert (await fixture.receive(held))["method"] == "notifications/tools/list_changed"
                 sequence = 10
 
-                async def inspect(process=held):
+                async def inspect(process: asyncio.subprocess.Process = held) -> dict[str, Any]:
                     nonlocal sequence
                     sequence += 1
                     await fixture.send(process, {
                         "jsonrpc": "2.0", "id": sequence, "method": "tools/call",
                         "params": {"name": "inspect", "arguments": {}},
                     })
-                    return (await fixture.receive(process))["result"]
+                    result: dict[str, Any] = (await fixture.receive(process))["result"]
+                    return result
 
                 adopted = await fixture.eventually(
                     inspect, lambda value: value["pipeline_code"] == "new",
@@ -282,15 +300,18 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                 record_testsuite_property("shared_instances_peak", 3)
                 record_testsuite_property("launch_traces_varied", True)
                 for process in clients:
+                    assert process.stdin is not None
                     process.stdin.close()
                 for process, initial in ((held, initialization), (fresh, fresh_initialization)):
                     final = await fixture.receive(process)
                     assert final["method"] == "notifications/upstream-eof"
                     assert final["params"]["pid"] == initial["pid"]
                     assert final["params"]["initialized"] == 1
+                    assert process.stdout is not None
                     assert await asyncio.wait_for(process.stdout.read(), 10) == b""
             finally:
                 for process in clients:
+                    assert process.stdin is not None
                     process.stdin.close()
                 for process in clients:
                     await asyncio.wait_for(process.wait(), 10)
