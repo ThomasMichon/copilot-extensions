@@ -43,9 +43,20 @@ class _LockedLedger(Protocol):
     def update(self, key: str, **fields: Any) -> None: ...
 
 
-def _row_comments(row: JsonRow) -> list[Any]:
+def _is_vote_update(row: JsonRow) -> bool:
+    props = row.get("properties")
+    return isinstance(props, dict) and _property_value(props, "CodeReviewThreadType") == "VoteUpdate"
+
+
+def _row_comments(row: JsonRow) -> list[JsonRow]:
     comments = row.get("comments")
-    return comments if isinstance(comments, list) else []
+    if _is_vote_update(row):
+        return [c for c in comments if isinstance(c, dict)] if isinstance(comments, list) else []
+    if comments is None:
+        return []
+    if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
+        raise RemediationError("Native discussion comment evidence is invalid")
+    return comments
 
 
 def _property_value(properties: object, key: str) -> Any:
@@ -224,8 +235,7 @@ class Remediator:
         rows = complete(self.reader.threads())
         ids: list[int] = []
         for row in rows:
-            if (_property_value(row.get("properties") or {}, "CodeReviewThreadType") == "VoteUpdate"
-                    and row.get("id") is None):
+            if _is_vote_update(row) and row.get("id") is None:
                 continue
             ids.append(positive(row.get("id"), "Thread identity"))
         if len(set(ids)) != len(ids):
@@ -353,7 +363,7 @@ class Remediator:
                                          + self.marker_threads(rows, legacy)))
                     if not winners or winners[0] != own:
                         raise RemediationError("Earlier cross-venue reservation won; no requeue")
-                    note = next(row for row in rows if row["id"] == own)
+                    note = next(row for row in rows if row.get("id") == own)
                     if note.get("status") not in ("closed", 4):
                         raise RemediationError("Evidence thread must be closed before requeue")
                 if self.policy(selector, expected_head, reason) != selected:

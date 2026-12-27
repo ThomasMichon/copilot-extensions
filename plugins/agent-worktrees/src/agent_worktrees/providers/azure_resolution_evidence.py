@@ -43,8 +43,8 @@ def _ref(value: Any) -> str:
     return value
 
 
-def candidate(reader: AdoReader, pr: dict, provider: Any, repo: str,
-              number: int) -> tuple[dict, set[int]]:
+def candidate(reader: AdoReader, pr: dict[str, Any], provider: Any, repo: str,
+              number: int) -> tuple[dict[str, Any], set[int]]:
     """Version 1 hashes the full endpoint/target/source/refs/commits/iteration tuple."""
     validate_target(pr, provider, repo)
     if type(pr.get("pullRequestId")) is not int or pr["pullRequestId"] != number:
@@ -80,7 +80,7 @@ def candidate(reader: AdoReader, pr: dict, provider: Any, repo: str,
     return {**value, "fingerprint": "sha256:" + digest(value)}, set(ids)
 
 
-def discussions(reader: AdoReader, iteration_ids: set[int]) -> tuple[dict, ...]:
+def discussions(reader: AdoReader, iteration_ids: set[int]) -> tuple[dict[str, Any], ...]:
     """Require the endpoint's complete inline comments and unique native identities."""
     rows = complete(reader.threads(require_count=True))
     validate_discussions(rows, iteration_ids)
@@ -92,7 +92,7 @@ def _is_vote_update(row: dict[str, Any]) -> bool:
     return isinstance(props, dict) and property_value(props, "CodeReviewThreadType") == "VoteUpdate"
 
 
-def validate_discussions(rows: tuple[dict, ...], iteration_ids: set[int]) -> None:
+def validate_discussions(rows: tuple[dict[str, Any], ...], iteration_ids: set[int]) -> None:
     ids: list[int] = []
     for row in rows:
         if _is_vote_update(row) and row.get("id") is None:
@@ -126,8 +126,8 @@ def validate_discussions(rows: tuple[dict, ...], iteration_ids: set[int]) -> Non
             raise RemediationError("Native discussion iteration is unavailable")
 
 
-def report_candidate(reader: AdoReader, pr: dict, provider: Any, repo: str,
-                     number: int) -> tuple[tuple[dict, set[int]] | None, str]:
+def report_candidate(reader: AdoReader, pr: dict[str, Any], provider: Any, repo: str,
+                     number: int) -> tuple[tuple[dict[str, Any], set[int]] | None, str]:
     """Missing additive evidence must not strengthen or invalidate a legacy report."""
     try:
         return candidate(reader, pr, provider, repo, number), ""
@@ -135,8 +135,8 @@ def report_candidate(reader: AdoReader, pr: dict, provider: Any, repo: str,
         return None, str(exc)
 
 
-def report_evidence(before: tuple[dict, set[int]] | None, after: tuple[dict, set[int]] | None, *,
-                    complete_report: bool, rows: tuple[dict, ...], error: str = "") -> dict:
+def report_evidence(before: tuple[dict[str, Any], set[int]] | None, after: tuple[dict[str, Any], set[int]] | None, *,
+                    complete_report: bool, rows: tuple[dict[str, Any], ...], error: str = "") -> dict[str, Any]:
     """Expose a usable expectation only for one complete, stable candidate."""
     changed = before[0] != after[0] if before is not None and after is not None else None
     if before is not None and after is not None and complete_report and not changed:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from ..pr_checks import CheckFailure
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 Row = Mapping[str, Any]
+RowT = TypeVar("RowT", bound=Mapping[str, Any])
 
 
 # Built-in type IDs from the public Policy Configurations REST examples.
@@ -165,10 +166,10 @@ def _parse_discussion_body(row: Row, comments: Sequence[Row], author_id: object)
 
 
 def discussion_rows(
-    rows: Iterable[Row], author_id: object,
-) -> tuple[tuple[Discussion, Row], ...]:
+    rows: Iterable[RowT], author_id: object,
+) -> tuple[tuple[Discussion, RowT], ...]:
     """Extract discussion threads independently of unrelated VoteUpdate event parsing."""
-    pairs: list[tuple[Discussion, Row]] = []
+    pairs: list[tuple[Discussion, RowT]] = []
     seen_ids: set[int] = set()
     for row in rows:
         if "isDeleted" in row and type(row["isDeleted"]) is not bool:
