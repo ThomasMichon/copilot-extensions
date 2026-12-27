@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 import time
@@ -43,6 +44,8 @@ def write_host_state(path: Path, payload: dict[str, Any]) -> bool:
 
 
 def _publish(path: Path, payload: dict[str, Any], directory: int | None) -> bool:
+    if directory is not None:
+        return _publish_at(path, payload, directory)
     fd, temp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         if hasattr(os, "fchmod"):
@@ -54,10 +57,7 @@ def _publish(path: Path, payload: dict[str, Any], directory: int | None) -> bool
             json.dump(payload, handle)
         for attempt in range(20):
             try:
-                if directory is None:
-                    os.replace(temp, path)
-                else:
-                    os.replace(Path(temp).name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.replace(temp, path)
                 break
             except OSError as error:
                 if (
@@ -70,3 +70,24 @@ def _publish(path: Path, payload: dict[str, Any], directory: int | None) -> bool
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+
+
+def _publish_at(path: Path, payload: dict[str, Any], directory: int) -> bool:
+    def verify_directory() -> None:
+        held, named = os.fstat(directory), path.parent.lstat()
+        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
+            raise OSError("Session Host authority directory changed during publication")
+
+    verify_directory()
+    entry = f".host-state-{secrets.token_hex(16)}.tmp"
+    fd = os.open(entry, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        verify_directory()
+        os.replace(entry, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        verify_directory()
+        return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(entry, dir_fd=directory)

@@ -429,6 +429,7 @@ try:
                 if (
                     keeper.read(keeper.leaf)[1] != "authority absent"
                     or keeper.read(keeper.journal)[1] != "authority absent"
+                    or keeper.read(keeper.completed)[1] != "authority absent"
                 ):
                     finish("pending", "authority retirement failed", "failed")
                 finish(state, reason, "absent")

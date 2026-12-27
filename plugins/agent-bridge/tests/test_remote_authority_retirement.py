@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shlex
+from typing import Any
 
 import pytest
 
@@ -137,6 +138,59 @@ def test_resume_reestablishes_receipt_durability_before_capture(authority_launch
         assert len(list(launch.state.parent.glob(".retire-*.json"))) == 1
     assert launch.stop(retire=True, pids=()) == StopVerdict(True, "host exited", "retired")
     assert launch.noted() == ["attach", "terminate"]
+
+
+def test_retry_after_completion_published_without_a_reply(authority_launch: _Host) -> None:
+    launch = authority_launch
+    script = _stop_script(launch)
+    checkpoint = "return outcome\n"
+    assert script.count(checkpoint) == 1
+    assert _run_script(script.replace(checkpoint, "os._exit(71)\n")) == StopVerdict(
+        False, "stop command failed",
+    )
+    assert not launch.state.exists() and not list(launch.state.parent.glob(".capture-*"))
+    [receipt] = launch.state.parent.glob(".retire-*.done")
+    assert launch.stop(retire=True, pids=()) == StopVerdict(True, "host exited", "absent")
+    assert receipt.is_file()
+    args = shlex.split(clear_authority_command(str(launch.state)))
+    assert subprocess.run([sys.executable, *args[1:]], capture_output=True, timeout=5).returncode == 0
+    assert not receipt.exists() and launch.noted() == ["attach", "terminate"]
+
+
+def test_retirement_reloads_receipt_created_during_exit_verification(authority_launch: _Host) -> None:
+    launch = authority_launch
+    script = _stop_script(launch)
+    concurrent_capture = script.replace(_RENAME, _RENAME + "\n            os._exit(71)")
+    call = "authority = keeper.retire(identity)"
+    assert script.count(call) == 1
+    intervention = (
+        f"__import__('subprocess').run([sys.executable, '-I', '-S', '-c', {concurrent_capture!r}], timeout=5)"
+        "\n        " + call
+    )
+    assert _run_script(script.replace(call, intervention)) == StopVerdict(True, "host exited", "retired")
+    assert not launch.state.exists() and not list(launch.state.parent.glob(".capture-*"))
+    assert len(list(launch.state.parent.glob(".retire-*.done"))) == 1
+
+
+def test_publication_does_not_follow_a_replaced_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = tmp_path / "catalogue"
+    moved = tmp_path / "held"
+    state = original / "authority.json"
+    real_dump = json.dump
+
+    def swap(*args: Any, **kwargs: Any) -> None:
+        real_dump(*args, **kwargs)
+        original.rename(moved)
+        original.mkdir()
+        state.write_text("successor-owned", encoding="utf-8")
+
+    monkeypatch.setattr(json, "dump", swap)
+    with pytest.raises(OSError, match="directory changed"):
+        write_host_state(state, {"state": "fixture"})
+    assert state.read_text(encoding="utf-8") == "successor-owned"
+    assert list(moved.iterdir()) == []
 
 
 def test_launch_reset_publication_and_retirement_share_directory_exclusion(

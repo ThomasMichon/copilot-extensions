@@ -32,6 +32,11 @@ def open_authority_directory(path):
 def lock_authority_directory(fd):
     import fcntl
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def authority_prefix(leaf):
+    import hashlib
+    return ".retire-" + hashlib.sha256(leaf.encode()).hexdigest() + "-"
 """
 
 RETIREMENT_SOURCE = DIRECTORY_SOURCE + """
@@ -72,7 +77,9 @@ class AuthorityRetirement:
         self.fd, self.leaf, self.identity = open_authority_directory(path)
         self.receipt_fd = None
         tag = hashlib.sha256((self.leaf + "\\\\0" + session_id + "\\\\0" + nonce_sha).encode()).hexdigest()
-        self.journal = ".retire-" + tag + ".json"
+        self.journal = authority_prefix(self.leaf) + tag + ".json"
+        self.completed = self.journal.removesuffix(".json") + ".done"
+        self.receipt_name = self.journal
         self.intent = None
 
     def verify_directory(self):
@@ -85,12 +92,12 @@ class AuthorityRetirement:
         self.verify_directory()
         return load_at(self.fd, name)
 
-    def _open_receipt(self, flags):
+    def _open_receipt(self, flags, name):
         import fcntl
         import stat
         self.verify_directory()
         fd = os.open(
-            self.journal, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.fd,
+            name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.fd,
         )
         try:
             info = os.fstat(fd)
@@ -101,20 +108,24 @@ class AuthorityRetirement:
                 raise OSError("unsafe retirement receipt")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.receipt_fd = fd
+            self.receipt_name = name
         except BaseException:
             os.close(fd)
             raise
 
     def _same_receipt(self):
-        info = os.stat(self.journal, dir_fd=self.fd, follow_symlinks=False)
+        info = os.stat(self.receipt_name, dir_fd=self.fd, follow_symlinks=False)
         if stamp(info) != stamp(os.fstat(self.receipt_fd)):
             raise OSError("retirement receipt changed")
 
     def resume(self):
         try:
-            self._open_receipt(os.O_RDWR)
+            self._open_receipt(os.O_RDWR, self.journal)
         except FileNotFoundError:
-            return None
+            try:
+                self._open_receipt(os.O_RDWR, self.completed)
+            except FileNotFoundError:
+                return None
         self._same_receipt()
         raw = os.read(self.receipt_fd, 4097)
         try:
@@ -146,7 +157,7 @@ class AuthorityRetirement:
             "session": session_id, "nonce_digest": nonce_sha,
             "capture": ".capture-" + os.urandom(16).hex(), "process": identity,
         }
-        self._open_receipt(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        self._open_receipt(os.O_WRONLY | os.O_CREAT | os.O_EXCL, self.journal)
         raw = json.dumps(self.intent, separators=(",", ":")).encode()
         if len(raw) > 4096 or os.write(self.receipt_fd, raw) != len(raw):
             raise OSError("retirement receipt incomplete")
@@ -167,8 +178,11 @@ class AuthorityRetirement:
             if self.read(self.intent["capture"])[1] != "authority absent":
                 raise OSError("capture cleanup not confirmed")
             self._same_receipt()
-            os.unlink(self.journal, dir_fd=self.fd)
-            os.fsync(self.fd)
+            if self.receipt_name == self.journal:
+                if self.read(self.completed)[1] != "authority absent":
+                    raise OSError("retirement completion conflicts with its journal")
+                os.rename(self.journal, self.completed, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                os.fsync(self.fd)
         return outcome
 
     def retire(self, identity):
@@ -183,6 +197,10 @@ class AuthorityRetirement:
 
         lock_authority_directory(self.fd)
         self.verify_directory()
+        if self.intent is None:
+            observed = self.resume()
+            if observed is not None and observed != identity:
+                return "failed"
         capture = self.intent["capture"] if self.intent is not None else None
         if capture is not None:
             captured, problem, saved = self.read(capture)
@@ -239,14 +257,30 @@ class AuthorityRetirement:
 
 def clear_authority_command(path: str) -> str:
     """The legacy launch's existing reset, under the same directory exclusion."""
-    source = "import os, sys\n" + DIRECTORY_SOURCE + """
+    source = "import os, stat, sys\n" + DIRECTORY_SOURCE + """
 try:
     fd, leaf, _identity = open_authority_directory(sys.argv[1])
     lock_authority_directory(fd)
+    prefix = authority_prefix(leaf)
+    receipts = [name for name in os.listdir(fd) if name.startswith(prefix)]
+    if any(name.endswith(".json") for name in receipts):
+        raise OSError("legacy authority retirement is not settled")
     try:
         os.unlink(leaf, dir_fd=fd)
     except FileNotFoundError:
         pass
+    for name in receipts:
+        suffix = name[len(prefix):]
+        if (
+            len(suffix) != 69 or not suffix.endswith(".done")
+            or any(ch not in "0123456789abcdef" for ch in suffix[:64])
+        ):
+            continue
+        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid() and entry.st_nlink == 1:
+            os.unlink(name, dir_fd=fd)
+    if receipts:
+        os.fsync(fd)
 except OSError:
     raise SystemExit(1)
 """
