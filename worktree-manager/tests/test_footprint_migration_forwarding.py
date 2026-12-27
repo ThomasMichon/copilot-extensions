@@ -34,6 +34,7 @@ NEW = {"resolve-runtime.ps1": b"# footprint-follow: 1\r\n# new resolver\r\n",
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
     return isolate_home(tmp_path, monkeypatch)
 
 
@@ -232,8 +233,10 @@ class ActivatingSteps(StagingSteps):
 
 def _fence_aware_doors(home: Path) -> dict[str, bytes]:
     shipped = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "bin"
-    doors = {name: (shipped / name).read_bytes() for name in ("agent-worktrees", "agent-worktrees.ps1")}
-    doors["agent-worktrees.cmd"] = b'@powershell -File "%~dp0agent-worktrees.ps1" %*\r\n'
+    doors = {
+        name: (shipped / name).read_bytes()
+        for name in ("agent-worktrees", "agent-worktrees.ps1", "agent-worktrees.cmd")
+    }
     services.bin_dir(home).mkdir(parents=True, exist_ok=True)
     for name, data in doors.items():
         (services.bin_dir(home) / name).write_bytes(data)
@@ -246,7 +249,7 @@ def test_an_applied_footprint_stays_rollbackable_through_its_front_doors(home: P
     _staged_slot(home)
     legacy = _fence_aware_doors(home)
     applied = run(migration.apply, home, ActivatingSteps(home))
-    assert applied["outcome"] == "applied", applied
+    assert applied["outcome"] == "applied", applied.get("refusals", applied)
     installed = {name: (services.bin_dir(home) / name).read_bytes() for name in legacy}
     assert set(installed.values()) == {GENERIC}
     activated = services.bin_dir(home) / "agent-worktrees.sh"
@@ -289,7 +292,7 @@ def test_a_symlinked_front_door_rolls_back_through_its_recorded_target(home: Pat
     except OSError:
         pytest.skip("symlinks are unavailable here")
     applied = run(migration.apply, home, ActivatingSteps(home))
-    assert applied["outcome"] == "applied", applied
+    assert applied["outcome"] == "applied", applied.get("refusals", applied)
     assert (bin_dir / "agent-worktrees.sh").read_bytes() == GENERIC
 
     plan = migration.plan(home, ActivatingSteps(home))
@@ -514,7 +517,7 @@ def test_a_kept_failed_switch_stays_rollbackable_through_its_front_doors(home: P
 
     kept = run(migration.apply, home, steps)
 
-    assert kept["outcome"] == "failed", kept
+    assert kept["outcome"] == "failed", kept.get("refusals", kept)
     assert selector(home) == "new\n"
     assert (services.bin_dir(home) / "agent-worktrees.ps1").read_bytes() == GENERIC
     plan = migration.plan(home, ActivatingSteps(home))

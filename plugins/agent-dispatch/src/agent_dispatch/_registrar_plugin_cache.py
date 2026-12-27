@@ -70,6 +70,30 @@ def _stat_token(path: Path) -> tuple[str, bool, int, int]:
     return (str(path), True, info.st_mtime_ns, info.st_size)
 
 
+def selected_worktrees_registry_dir() -> Path:
+    from agent_procutil.footprint import registry_root
+
+    from .install_paths import install_dir, normalized_path, uses_application_install_dir, worktrees_registry_dir
+
+    explicit = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    home = Path.home()
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if agent_home and normalized_path(Path(agent_home).expanduser()) != normalized_path(home):
+        return registry_root(home=Path(agent_home).expanduser(), respect_env=False)
+    selected = install_dir()
+    if uses_application_install_dir(selected):
+        return worktrees_registry_dir(selected)
+    return registry_root(home=home, respect_env=False)
+
+
+def resolve_selected_active_plugins() -> ActivationReport:
+    from plugin_activation import resolve_active_plugins
+
+    return resolve_active_plugins(worktrees_home=selected_worktrees_registry_dir())
+
+
 def _base_watch_paths(registry_dir: Path) -> list[Path]:
     paths: list[Path] = [registry_dir]
     try:
@@ -84,15 +108,7 @@ def _base_watch_paths(registry_dir: Path) -> list[Path]:
     ).expanduser()
     paths.append(copilot_home / "settings.json")
     paths.append(copilot_home / "installed-plugins")
-    wt_home = os.environ.get("AGENT_WORKTREES_HOME")
-    if wt_home:
-        reg_dir = Path(wt_home).expanduser()
-    elif os.environ.get("AGENT_HOME"):
-        reg_dir = Path(os.environ["AGENT_HOME"]).expanduser() / ".agent-worktrees"
-    else:
-        from .install_paths import worktrees_registry_dir
-
-        reg_dir = worktrees_registry_dir()
+    reg_dir = selected_worktrees_registry_dir()
     paths.append(reg_dir / "repos.yaml")
     paths.append(reg_dir / "projects.yaml")
     suite_root = Path.home() / ".copilot-extensions"
@@ -792,8 +808,6 @@ def reconcile_stale_dropins_with_activation(
     before_commit: Callable[[Path], None] | None = None,
 ) -> tuple[list[dict[str, str]], ActivationReport | None]:
     """Reconcile stale drop-ins and return any resolved activation report for reuse."""
-    from plugin_activation import resolve_active_plugins
-
     from .install_paths import install_dir, normalized_path
     from .registrar_registry import (
         clear_registrar_discovery_cache,
@@ -805,7 +819,7 @@ def reconcile_stale_dropins_with_activation(
     return reconcile_stale_registrar_dropins(
         root,
         activation=activation_report,
-        activation_source=activation_source or resolve_active_plugins,
+        activation_source=activation_source or resolve_selected_active_plugins,
         parse_manifest=parse_manifest,
         current_install_dir=install_dir(),
         normalize_path=normalized_path,

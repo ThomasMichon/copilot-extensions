@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import struct
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, NoReturn, Protocol
 
 PROTOCOL_VERSION = 1
 MIN_PROTOCOL_VERSION = 1
@@ -144,6 +145,7 @@ def encode_envelope(
     try:
         body = json.dumps(
             envelope.to_dict(),
+            allow_nan=False,
             ensure_ascii=True,
             separators=(",", ":"),
             sort_keys=True,
@@ -157,6 +159,26 @@ def encode_envelope(
     return _HEADER.pack(len(body)) + body
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value: str) -> NoReturn:
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
 def decode_envelope(
     body: bytes,
     *,
@@ -168,10 +190,17 @@ def decode_envelope(
             f"carrier frame size {len(body)} exceeds limit {max_frame_size}"
         )
     try:
-        data = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CarrierProtocolError("carrier frame is not valid UTF-8 JSON") from exc
-    return Envelope.from_dict(data)
+        data = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except (ValueError, RecursionError):
+        pass
+    else:
+        return Envelope.from_dict(data)
+    raise CarrierProtocolError("carrier frame is not valid UTF-8 JSON")
 
 
 async def read_envelope(

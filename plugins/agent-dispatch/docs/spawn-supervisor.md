@@ -874,6 +874,12 @@ contributes nothing even if its old `registrar.d` file remains. There is no TTL
 and no uninstall cleanup requirement: the live eligibility/root check makes
 stale entries inert.
 
+Registrar activation and cache invalidation read the same Worktrees registry.
+An explicit `AGENT_WORKTREES_HOME` selects that registry directly. Otherwise,
+a separate `AGENT_HOME` follows its own footprint selector, and the default
+profile follows the selected installation rather than watching legacy files
+after a migration.
+
 Plugin candidates are isolated from trusted discovery. The existing fail-loud
 duplicate-name rule remains within the trusted `pointers.json` tier. Trusted
 declarations win over plugin candidates with the same profile name. If two
