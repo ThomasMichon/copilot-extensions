@@ -623,6 +623,31 @@ def _start_ticks(pid: int) -> int | None:
             return int(times[0].dwHighDateTime) << 32 | int(times[0].dwLowDateTime)
         finally:
             kernel.CloseHandle(handle)
+    if sys.platform == "darwin":
+        import ctypes
+
+        class BSDInfo(ctypes.Structure):
+            _fields_ = [
+                ("prefix", ctypes.c_uint32 * 3), ("pid", ctypes.c_uint32),
+                ("rest", ctypes.c_uint32 * 8), ("names", ctypes.c_char * 48),
+                ("trailer", ctypes.c_uint32 * 6),
+                ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
+            ]
+
+        try:
+            query = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+            query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            query.restype = ctypes.c_int
+            info = BSDInfo()
+            size = ctypes.sizeof(info)
+            if (
+                query(pid, 3, 0, ctypes.byref(info), size) == size and info.pid == pid
+                and info.start_seconds and info.start_microseconds < 1_000_000
+            ):
+                return int(info.start_seconds) * 1_000_000 + int(info.start_microseconds)
+        except (OSError, AttributeError):
+            pass
+        return None
     if not sys.platform.startswith("linux"):
         return None
     try:

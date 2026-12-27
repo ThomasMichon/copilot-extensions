@@ -623,30 +623,23 @@ def _follow_alive(pid: int) -> bool:
     return True
 
 
-def _follow_started() -> str:
-    """This process's start time in the migration census's units, or ``-``.
-
-    Windows: creation FILETIME ticks; Linux: ``/proc`` start time (stat field 22).
-    """
+@cache
+def _writer_identity() -> ModuleType | None:
     try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
+        return _load_runtime_file(Path(__file__).with_name("hook_process_identity.py"), "_aw_writer_identity")
+    except (ImportError, OSError):
+        return None
 
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-            kernel.GetProcessTimes.restype = wintypes.BOOL
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(t) for t in times)):
-                return "-"
-            return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-        if sys.platform.startswith("linux"):
-            text = Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
-            return str(int(text[text.rindex(")") + 2:].split()[19]))
-    except (OSError, ValueError, IndexError, AttributeError):
-        pass
-    return "-"
+
+def _follow_started() -> str:
+    """This process's start time in the migration census's units, or ``-``."""
+    helper = _writer_identity()
+    if helper is None:
+        return "-"
+    try:
+        return str(helper.writer_lease_start(os.getpid()))
+    except (OSError, ValueError, AttributeError):
+        return "-"
 
 
 def _lease_key(suite: Path) -> _LeaseKey:
@@ -654,7 +647,8 @@ def _lease_key(suite: Path) -> _LeaseKey:
 
 
 def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
-    path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
+    start = _follow_started()
+    path = suite / "footprint-writers" / f"{os.getpid()}.{start}"
     try:
         if os.name == "posix":
             try:
@@ -678,6 +672,13 @@ def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
         os.close(fd)
         raise
     owner = os.getpid()
+    if os.name == "posix" and start != "-" and (helper := _writer_identity()) is not None:
+        try:
+            domain = helper.writer_lease_domain()
+            if domain:
+                os.write(fd, f"v1 {domain}\n".encode("ascii"))
+        except (OSError, AttributeError):
+            pass  # The filename still fences writers; absent evidence cannot authorize cleanup.
 
     def release() -> None:
         if os.getpid() != owner:
