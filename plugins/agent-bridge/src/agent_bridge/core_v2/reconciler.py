@@ -17,12 +17,15 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from ssh_manager import UnixEndpoint
+
 from agent_bridge.session_host import far_side_client, far_side_v2
 
 from .transports import (
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
+    UnixTunnelHandle,
     VenueTransport,
     select_registration,
 )
@@ -100,8 +103,8 @@ AttachFn = Callable[
 
 
 async def attach_driver_v2(
-    connect_host: str,
-    connect_port: int,
+    connect_host: str | UnixEndpoint,
+    connect_port: int | None,
     reg: HostRegistration,
     target: SessionHostTarget,
     *,
@@ -274,7 +277,10 @@ class RegistrationReconciler:
             )
 
         try:
-            attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
+            if isinstance(tunnel, UnixTunnelHandle):
+                attachment = await attach_driver_v2(tunnel.unix_endpoint, None, reg, target)
+            else:
+                attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
         except far_side_v2.FarSideError as exc:
             await self._close_or_retain(target.session_id, tunnel)
             if exc.code in {"unavailable", "timed_out"}:

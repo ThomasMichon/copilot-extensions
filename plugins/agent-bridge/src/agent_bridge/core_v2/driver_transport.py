@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from remote_login_shell import is_posix_login_shell, wrap_login_shell
+from ssh_manager import PrivateUnixForward, UnixEndpoint
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
@@ -31,9 +32,11 @@ from .transports import (
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
+    UnixForwardTunnel,
     VenueCapabilities,
     registration_from_driver_hint,
     select_registration,
+    tunnel_dial,
 )
 
 log = logging.getLogger("agent-bridge.core-v2.driver-transport")
@@ -304,8 +307,8 @@ def _prefix_posix_env(command: str, env: Mapping[str, str] | None) -> str:
 
 
 async def _terminate_via_protocol(
-    connect_host: str,
-    connect_port: int,
+    connect_host: str | UnixEndpoint,
+    connect_port: int | None,
     reg: HostRegistration,
     secret_hex: str,
     *,
@@ -808,8 +811,10 @@ class DriverRemoteVenueTransport:
         regs = _registrations_from_listing(listing, session_id=session_id)
         return await self._filter_live_remote_registrations(regs)
 
-    async def _open_forward(self, remote_port: int) -> TunnelHandle:
+    async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
         """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
+        remote_port = reg.remote_port
+        use_private_forward = self._forward_factory is None and os.name == "posix"
         try:
             ensure_env = getattr(self._transport, "ensure_gh_env", None)
             if callable(ensure_env):
@@ -817,6 +822,16 @@ class DriverRemoteVenueTransport:
             config = self._transport.ssh_config()
             if self._forward_factory is not None:
                 forward = self._forward_factory(config, remote_port)
+            elif use_private_forward:
+                private = PrivateUnixForward(config, remote_port)
+                tunnel = UnixForwardTunnel(private)
+                try:
+                    await tunnel.establish()
+                except BaseException:
+                    if private.cleanup_pending:
+                        self._retain_tunnel(reg.session_id, tunnel)
+                    raise
+                return tunnel
             else:
                 from ssh_manager import LocalForward
 
@@ -827,14 +842,20 @@ class DriverRemoteVenueTransport:
                 )
             local_port = await forward.establish()
         except Exception as exc:
+            description = (
+                "private tunnel establish failed" if use_private_forward
+                else f"tunnel establish failed for remote port {remote_port}"
+            )
             raise TransportUnavailableError(
-                f"tunnel establish failed for remote port {remote_port} ({type(exc).__name__})"
+                f"{description} ({type(exc).__name__})"
             ) from None
         return ForwardTunnel(_forward=forward, local_host="127.0.0.1", local_port=int(local_port))
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+        if not await self._settle_unclosed_tunnels(reg.session_id):
+            raise TransportUnavailableError("pending-tunnel-cleanup")
         await self.ensure_relays()
-        return await self._open_forward(reg.remote_port)
+        return await self._open_forward(reg)
 
     async def launch(
         self,
@@ -926,13 +947,14 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
-            tunnel = await self._open_forward(reg.remote_port)
+            tunnel = await self._open_forward(reg)
             unavailable = False
             complete = False
             try:
+                connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
-                    tunnel.local_host,
-                    tunnel.local_port,
+                    connect_host,
+                    connect_port,
                     reg,
                     secret_hex,
                     timeout=self._terminate_timeout_s,

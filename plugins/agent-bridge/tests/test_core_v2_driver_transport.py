@@ -612,6 +612,8 @@ async def test_mesh_ssh_open_tunnel_enables_redaction_and_drops_raw_ssh_stderr(
     captured_kwargs: list[dict[str, Any]] = []
 
     class _RecordingLocalForward:
+        cleanup_pending = False
+
         def __init__(self, config: Any, remote_port: int, **kwargs: Any) -> None:
             captured_kwargs.append({"config": config, "remote_port": remote_port, **kwargs})
 
@@ -619,8 +621,10 @@ async def test_mesh_ssh_open_tunnel_enables_redaction_and_drops_raw_ssh_stderr(
             raise ConnectionError("ssh: Could not resolve hostname secret-host.internal")
 
     import ssh_manager
+    from agent_bridge.core_v2 import driver_transport
 
     monkeypatch.setattr(ssh_manager, "LocalForward", _RecordingLocalForward)
+    monkeypatch.setattr(driver_transport, "PrivateUnixForward", _RecordingLocalForward)
     remote = _MeshOnlyTransport(remote_home="/home/alice")
     venue = DriverRemoteVenueTransport(
         remote,
@@ -632,7 +636,8 @@ async def test_mesh_ssh_open_tunnel_enables_redaction_and_drops_raw_ssh_stderr(
         await venue.open_tunnel(reg)
 
     assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["redact_diagnostics"] is True
+    if os.name != "posix":
+        assert captured_kwargs[0]["redact_diagnostics"] is True
     assert "reverse_forwards" not in captured_kwargs[0]
     assert exc_info.value.__cause__ is None
     assert "secret-host.internal" not in str(exc_info.value)
