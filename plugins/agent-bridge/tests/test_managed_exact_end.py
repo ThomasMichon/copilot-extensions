@@ -7,6 +7,7 @@ from email.message import Message
 import io
 import json
 import time
+from types import SimpleNamespace
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as cli
 from agent_bridge import managed_exact_end as exact
+from agent_bridge import hosted_transport_prepare
 from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
@@ -106,6 +108,30 @@ def test_health_advertises_managed_exact_end_capability(
         response = api.get("/health")
     assert response.status_code == 200
     assert response.json()["capabilities"]["managed_exact_end"] == 1
+
+
+def test_exact_end_refuses_unsettled_local_launch_before_quiescing(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, session, client, _marker = _make_local_session(tmp_path, tmp_db)
+    pending = tmp_db.enqueue_prompt(session.session_id, "keep admitted prompt", time.time())
+    assert pending is not None
+    custody = SimpleNamespace(reaped=None, reap=AsyncMock())
+    monkeypatch.setitem(hosted_transport_prepare._UNSETTLED, session.session_id, custody)
+    with TestClient(_api(manager)) as api:
+        response = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": session.acp_session_id},
+        )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "native_end_custody_held"
+    assert manager._sessions[session.session_id] is session
+    assert tmp_db.count_pending_prompts(session.session_id) == 1
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == session.session_id
+    client.shutdown.assert_not_awaited()
+    client.cancel_prompt.assert_not_awaited()
+    custody.reap.assert_not_awaited()
 
 
 def test_exact_end_releases_assignment_preserves_history_and_unrelated_owners(

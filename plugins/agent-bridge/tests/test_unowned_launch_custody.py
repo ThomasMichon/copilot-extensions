@@ -385,8 +385,9 @@ async def test_a_cancelled_local_spawn_whose_reap_is_unconfirmed_is_retained(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_after_settlement", [False, True])
 async def test_end_keeps_the_worktree_owner_of_an_unsettled_cancelled_launch(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch,
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, cancelled_after_settlement: bool,
 ) -> None:
     now = time.time()
     worktree = "fixture-worktree"
@@ -417,8 +418,20 @@ async def test_end_keeps_the_worktree_owner_of_an_unsettled_cancelled_launch(
     assert harness.db.get_worktree_ownership(worktree) is not None
     assert _SID in hosted_transport_prepare._UNSETTLED
 
-    harness.reap.return_value = (True, False)
-    await harness.manager.end_session(_SID)
+    harness.reap.return_value = (True, cancelled_after_settlement)
+    if cancelled_after_settlement:
+        from agent_bridge.managed_exact_end import end_exact
+
+        session.acp_session_id = "fixture-native"
+        harness.db.update_session_acp_id(_SID, session.acp_session_id)
+        with pytest.raises(asyncio.CancelledError):
+            await harness.manager.end_session(_SID)
+        assert harness.db.get_worktree_ownership(worktree) is not None
+        before = harness.reap.await_count
+        await end_exact(harness.manager, _SID, session.acp_session_id)
+        assert harness.reap.await_count == before
+    else:
+        await harness.manager.end_session(_SID)
     assert _SID not in harness.manager._sessions
     assert harness.db.get_worktree_ownership(worktree) is None
     assert _SID not in hosted_transport_prepare._UNSETTLED

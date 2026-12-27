@@ -300,14 +300,17 @@ async def _settle_unsettled(
     custody = _UNSETTLED.get(session_id)
     if custody is None:
         return
-    if not allow_reap:
+    if not allow_reap and custody.reaped is None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
-    with contextlib.suppress(Exception):
-        await custody.reap(manager, session_id, "settling an earlier failed launch")
+    try:
+        if custody.reaped is None:
+            with contextlib.suppress(Exception):
+                await custody.reap(manager, session_id, "settling an earlier failed launch")
+    finally:
+        if custody.reaped is not None and _UNSETTLED.get(session_id) is custody:
+            del _UNSETTLED[session_id]
     if custody.reaped is None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
-    if _UNSETTLED.get(session_id) is custody:
-        del _UNSETTLED[session_id]
 
 
 async def settle_local_launch_for_session_end(
@@ -319,9 +322,12 @@ async def settle_local_launch_for_session_end(
     try:
         await _settle_unsettled(manager, session_id, allow_reap=not exact)
     except hosted_cleanup_pending.HostedCleanupPendingError as exc:
-        raise RemoteHostRecoveryPendingError(
-            "Session Host cleanup is unconfirmed; retained session and ownership"
-        ) from exc
+        message = "Session Host cleanup is unconfirmed; retained session and ownership"
+        if exact:
+            from .runtime_custody import RuntimeCustodyError
+
+            raise RuntimeCustodyError(message) from exc
+        raise RemoteHostRecoveryPendingError(message) from exc
 
 
 class _HostedTransportMixin:
