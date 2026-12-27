@@ -10,7 +10,7 @@ import pytest
 from agent_dispatch import _registrar_plugin_cache as cache
 
 
-@pytest.mark.parametrize("selection", ["legacy", "new", "custom", "explicit"])
+@pytest.mark.parametrize("selection", ["legacy", "new", "custom", "explicit", "app-install"])
 def test_activation_and_invalidation_share_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
 ) -> None:
@@ -22,7 +22,7 @@ def test_activation_and_invalidation_share_registry(
         monkeypatch.delenv(name, raising=False)
     suite = home / ".copilot-extensions"
     suite.mkdir()
-    (suite / "install-footprint").write_text("new\n" if selection != "legacy" else "legacy\n")
+    (suite / "install-footprint").write_text("legacy\n" if selection in {"legacy", "app-install"} else "new\n")
     legacy = home / ".agent-worktrees"
     active = suite / "registry"
     if selection == "legacy":
@@ -37,7 +37,17 @@ def test_activation_and_invalidation_share_registry(
     elif selection == "explicit":
         active = tmp_path / "explicit"
         monkeypatch.setenv("AGENT_WORKTREES_HOME", str(active))
-    assert active / "projects.yaml" in cache._base_watch_paths(tmp_path / "dropins")
+    elif selection == "app-install":
+        separate_suite = tmp_path / "separate-suite"
+        app = separate_suite / "apps" / "agent-dispatch"
+        app.mkdir(parents=True)
+        monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(app))
+        active = separate_suite / "registry"
+
+    watched = cache._base_watch_paths(tmp_path / "dropins")
+    assert active / "projects.yaml" in watched
+    if selection == "app-install":
+        assert legacy / "projects.yaml" not in watched
 
     calls: list[Path] = []
     def observe(*, worktrees_home: Path) -> None:
