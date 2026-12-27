@@ -1,0 +1,9 @@
+{
+  "comment": "Honor the resident freshness bound for overdue Worktrees roster point reads.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
