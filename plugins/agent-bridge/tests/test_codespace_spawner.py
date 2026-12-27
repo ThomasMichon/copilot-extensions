@@ -555,6 +555,7 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="far-side authority script requires Linux")
 @pytest.mark.parametrize(("state_kind", "reason"), [
     ("missing", "authority absent"),
     ("wrong-nonce", "authority names a different launch"),
@@ -570,6 +571,7 @@ async def test_submitted_launch_cleanup_refuses_absent_or_different_identity(
     authority = tmp_path / "authority.json"
     if state_kind == "wrong-nonce":
         authority.write_text(json.dumps({"session_id": "expected", "nonce": "different"}))
+        authority.chmod(0o600)
     reasons = []
 
     async def run(command: Any, **kwargs: Any) -> Any:
