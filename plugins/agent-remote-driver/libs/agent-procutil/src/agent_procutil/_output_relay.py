@@ -50,6 +50,14 @@ class OutputRelayCleanupError(RuntimeError):
         self.relay = relay
 
 
+class OutputRelayExitError(OSError):
+    """A relay exited without a structured receipt or another recorded error."""
+
+    def __init__(self, returncode: int) -> None:
+        super().__init__(f"native output relay exited {returncode} without an error receipt")
+        self.returncode = returncode
+
+
 class ByteRelay:
     def __init__(self, descriptor: int, *, deadline: float | None = None) -> None:
         from . import no_window_kwargs, spawn_sync_in_kill_on_close_job
@@ -181,7 +189,7 @@ class ByteRelay:
         if self._errors:
             raise self._errors[0]
         if code is not None and code != 0:
-            raise OSError(f"native output relay exited {code} without an error receipt")
+            raise OutputRelayExitError(code)
 
     def offer(self, chunk: bytes) -> bool:
         self.check()

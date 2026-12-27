@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any, ParamSpec, TypeVar, TypedDict, cast
+from typing import Any, ParamSpec, TypeVar, cast
 
 from . import bare_anchor_files, bare_anchor_sync, git_ops, output, update_events
 from . import update_runtime_plan
@@ -35,7 +35,6 @@ from .update_installer_process import (
 
 P = ParamSpec("P")
 R = TypeVar("R")
-_DiagnosticOptions = TypedDict("_DiagnosticOptions", {"diagnostics": bool}, total=False)
 
 
 def _core() -> ModuleType:
@@ -748,9 +747,9 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             result = run(command)
             if step.source is None and step.fallback_argv and result.status.startswith("installer exited"):
                 published_target = result.receipt_complete
-            if step.name == "agent-worktrees":
+            if (reference := getattr(result, "diagnostics", None)) is not None:
                 update_events.installer_diagnostics(
-                    "agent-worktrees@copilot-extensions", result.diagnostics,
+                    f"{step.name}@copilot-extensions", reference, phase=step.phase,
                 )
             if (
                 result.status == "OK" and step.source is not None and step.source.application is None
@@ -768,7 +767,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
         cwd=step.artifact, env=step.environment, deadline_s=step.deadline_s,
         target_version=step.target_version,
         receipt=receipt,
-        **cast(_DiagnosticOptions, {"diagnostics": True} if step.name == "agent-worktrees" else {}),
+        diagnostics=True, diagnostic_plugin=step.name,
     )
     status = execute(step.argv)
     if step.source is None and step.fallback_argv and status.startswith("installer exited") and not published_target:

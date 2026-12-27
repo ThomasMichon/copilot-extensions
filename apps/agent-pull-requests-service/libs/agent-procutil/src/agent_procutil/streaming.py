@@ -61,6 +61,8 @@ class SyncProcessOutput:
     or process results; pipes and other potentially blocking sinks are refused.
     Archival or explicit ``presentation_best_effort`` mode never holds capture
     behind presentation; incomplete delivery sets ``presentation_incomplete``.
+    ``diagnostic_prefix`` retains at most 4096 bytes per channel in memory
+    before forwarding, even when presentation fails. The caller owns redaction.
     """
 
     def __init__(
@@ -71,6 +73,7 @@ class SyncProcessOutput:
         cleanup_deadline: float | None = None,
         archive_fds: Mapping[str, int] | None = None,
         presentation_best_effort: bool = False,
+        diagnostic_prefix: bool = False,
     ) -> None:
         from . import SyncProcessLaunchError
         from ._output_relay import ByteRelay, _OutputRelayStartupError
@@ -125,6 +128,9 @@ class SyncProcessOutput:
         self._pending: tuple[str, bytes | BaseException | None] | None = None
         self._events: queue.Queue[tuple[str, bytes | BaseException | None]] = queue.Queue(maxsize=64)
         self._output = {"stdout": bytearray(), "stderr": bytearray()}
+        self._diagnostic_prefix = (
+            {"stdout": bytearray(), "stderr": bytearray()} if diagnostic_prefix else {}
+        )
         self._last_output = time.monotonic()
         self._has_output = False
         self._lock = threading.Lock()
@@ -219,6 +225,9 @@ class SyncProcessOutput:
                     with self._lock:
                         self._last_output = time.monotonic()
                         self._has_output = True
+                        prefix = self._diagnostic_prefix.get(name)
+                        if prefix is not None and len(prefix) < 4096:
+                            prefix.extend(chunk[:4096 - len(prefix)])
                         if self._best_effort and (self._capture or self.on_output is not None):
                             self._output[name].extend(chunk)
                     if self._best_effort:
@@ -234,6 +243,14 @@ class SyncProcessOutput:
             self._events.put((name, error))
         finally:
             self._events.put((name, None))
+
+    def diagnostic_prefix(self) -> dict[str, bytes]:
+        """Snapshot complete lines only; never export a sliced terminal record."""
+        with self._lock:
+            return {
+                name: bytes(prefix[:prefix.rfind(b"\n") + 1])
+                for name, prefix in self._diagnostic_prefix.items()
+            }
 
     def _archive(self, name: str, chunk: bytes) -> None:
         descriptor = self._archive_fds.get(name)

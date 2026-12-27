@@ -15,7 +15,7 @@ import re
 import sys
 import time
 from types import TracebackType
-from typing import Any, TypedDict, cast
+from typing import Any, Protocol, TypedDict, cast
 
 _ut: Any
 
@@ -25,13 +25,22 @@ except ImportError:  # pragma: no cover - a runtime built before the library exi
     _ut = None
 
 _run = None
-_human_phase = None
+_human_phase: _PhaseScope | None = None
 _human_phase_failed = False
 _required_failures: set[str] = set()
 
 
 class _TargetOptions(TypedDict, total=False):
     action: str
+
+
+class _PhaseScope(Protocol):
+    def __enter__(self) -> object: ...
+    def complete(self, state: str) -> None: ...
+    def __exit__(
+        self, typ: type[BaseException] | None, error: BaseException | None,
+        trace: TracebackType | None,
+    ) -> object: ...
 
 
 def start(proc: str = "engine") -> None:
@@ -64,7 +73,7 @@ def enter(phase: str) -> None:
     if _run is not None:
         _run.enter(phase)
     if getattr(output, "current_operation")() is not None:
-        _human_phase = output.human_operation(phase)
+        _human_phase = cast(_PhaseScope, output.human_operation(phase))
         _human_phase.__enter__()
         _human_phase_failed = False
 
@@ -242,11 +251,13 @@ def auth_result(summary: dict[str, Any], *, applied: bool, available: bool = Fal
                            "fallback_available": available or applied})
 
 
-def installer_diagnostics(component: str, reference: dict[str, Any] | None) -> None:
+def installer_diagnostics(
+    component: str, reference: dict[str, Any] | None, *, phase: str = "engine_runtime",
+) -> None:
     """Publish exact discovery evidence separately from installation authority."""
     try:
         if _run is not None and reference is not None:
-            _run.emit("engine_runtime", component, "info",
+            _run.emit(phase, component, "info",
                       details={"installer_diagnostics": reference})
     except Exception:
         pass
