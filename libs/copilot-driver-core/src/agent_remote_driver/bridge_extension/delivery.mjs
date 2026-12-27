@@ -57,6 +57,17 @@ export const PROMPT_REPLY_GUIDANCE = "To reply, use the exact argv[0] from " +
 // docs/delegation-contract.md flags as "experimental until single-stream
 // admission is proven".
 export const DELIVERY_SOURCE = "agent-bridge";
+const DISPLAY_BODY_LIMIT = 4000;
+const DISPLAY_SENDER_LIMIT = 120;
+
+function displayText(value, limit) {
+  const text = String(value ?? "");
+  let preview = text.slice(0, limit);
+  if (text.length > limit && /[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0, -1);
+  return preview.replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, "") +
+    (text.length > limit ? "\n[Message preview truncated]" : "");
+}
 
 export function renderDeliveredPrompt(msg) {
   const kind = msg.kind && msg.kind !== "prompt" ? String(msg.kind) : null;
@@ -78,9 +89,12 @@ export function renderDeliveredPrompt(msg) {
 // delivered message. Centralized so every delivery path (today: the inbox
 // poller) is guaranteed to carry an explicit, non-"user" source.
 export function buildDeliveredSendOptions(msg) {
+  const sender = displayText(msg.sender || "peer", DISPLAY_SENDER_LIMIT)
+    .split("\n", 1)[0].replace(/\t/g, " ").trim() || "peer";
+  const body = displayText(msg.body, DISPLAY_BODY_LIMIT);
   return {
     prompt: renderDeliveredPrompt(msg),
-    displayPrompt: `Message from ${msg.sender || "peer"} (via agent-bridge)`,
+    displayPrompt: `Message from ${sender} (via agent-bridge)${body ? `\n\n${body}` : ""}`,
     source: DELIVERY_SOURCE,
   };
 }

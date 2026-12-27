@@ -528,6 +528,22 @@ test("buildDeliveredSendOptions carries source even with minimal message fields"
   assert.equal(typeof options.displayPrompt, "string");
 });
 
+test("native visible prompt includes attributed peer text without changing the agent envelope", () => {
+  const msg = { id: 20, sender: "peer\nother", reply_to: "route", body: "First\r\nsecond\tline\u001b" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt, "Message from peer (via agent-bridge)\n\nFirst\nsecond\tline");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
+  assert.equal(options.source, DELIVERY_SOURCE);
+});
+
+test("visible peer text has a bounded preview without splitting a surrogate pair", () => {
+  const msg = { id: 21, body: "a".repeat(3999) + "🙂private-tail" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt,
+    "Message from peer (via agent-bridge)\n\n" + "a".repeat(3999) + "\n[Message preview truncated]");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
+});
+
 test("buildDeliveredSendOptions never omits source regardless of message shape", () => {
   const shapes = [
     { id: 3, sender: "a", body: "x" },
