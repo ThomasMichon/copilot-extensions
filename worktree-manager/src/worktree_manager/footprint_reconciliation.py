@@ -68,7 +68,15 @@ def _plan(
         mid, journal, roots = convergence._late_origin(home)
         if journal.get("state") != "applied":
             return {**result, "reason": "forward-migration-not-applied"}, []
-        pairs, unsupported = records.pairs(home, journal, roots)
+        interrupted = None
+        if "pendingReconciliation" in journal:
+            try:
+                _, _, receipt = pending.read_receipt(home, journal)
+                interrupted = pending.exchanges(receipt)
+            except (OSError, ValueError) as error:
+                return {**result, "reason": "reconciliation-unsettled",
+                        "receipt": journal["pendingReconciliation"], "settlementError": str(error)}, []
+        pairs, unsupported = records.pairs(home, journal, roots, interrupted=interrupted)
         findings = [_entry(pair)[0] for pair in pairs]
         result.update(migrationId=mid, findings=findings, unsupported=unsupported)
         if refusal := _refusal(home, journal, fence=fence):
@@ -140,9 +148,11 @@ def _apply(
         "findings": actual["findings"], "applied": [],
     }
     copying.write_json_private(path, receipt)
+    journal.update(schema=states.RECONCILED_JOURNAL_SCHEMA, version=2)
     journal["pendingReconciliation"] = str(path)
     states.write_journal(home, journal)
     observations = {item["legacy"]: item for item in actual["findings"]}
+    attempted = False
     try:
         for index, pair in enumerate(pairs):
             expected = observations[str(pair.legacy)]
@@ -161,6 +171,7 @@ def _apply(
                 raise ValueError("reconciliation write fence could not be renewed")
             if _entry(pair)[0] != expected:
                 raise ValueError(f"reconciliation evidence changed: {pair.legacy}")
+            attempted = True
             _publish(pair, source, old)
             selected = records.read(pair.selected)
             if selected is None or selected.digest != source.digest:
@@ -171,12 +182,15 @@ def _apply(
                 "selected": str(pair.selected), "sha256": selected.digest, "receipt": str(path),
             }
             states.write_journal(home, journal)
+            attempted = False
     except (OSError, ValueError) as error:
+        if not attempted:
+            receipt.pop("pending", None)
         receipt.update(state="interrupted", error=str(error))
     else:
         receipt.update(state="completed", completedAt=states.utc_now())
     copying.write_json_private(path, receipt)
-    if receipt["state"] == "completed":
+    if not attempted:
         journal.pop("pendingReconciliation")
         states.write_journal(home, journal)
     return {

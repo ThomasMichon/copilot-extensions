@@ -25,7 +25,9 @@ from . import footprint_follow as follow
 from . import footprint_migration_processes as processes
 from . import main_marketplace
 from . import promoted_footprint as promoted
-from .footprint_migration_state import APPLICATIONS, JOURNAL_SCHEMA, SHARED_ROOTS, migration_dir, reconciled_digest, suite_root
+from .footprint_migration_state import (
+    APPLICATIONS, SHARED_ROOTS, migration_dir, reconciled_digest, suite_root, supported_journal,
+)
 from .harness_state import copilot_home
 from .self_install import _runtime_scripts
 
@@ -421,7 +423,7 @@ def _late_origin(home: Path) -> tuple[str, dict[str, Any], list[Any]]:
             raise LateWriteEvidenceError("journal-incompatible")
         entries = journal.get("entries")
         if (
-            journal.get("schema") != JOURNAL_SCHEMA or journal.get("version") != 1
+            not supported_journal(journal)
             or journal.get("migrationId") != migration_id or journal.get("direction") != "legacy-to-new"
             or journal.get("state") not in ("switched", "applied")
             or not isinstance(entries, list)

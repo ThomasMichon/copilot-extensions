@@ -109,7 +109,21 @@ def _discover(home: Path, root: Path) -> list[Path]:
     return found
 
 
-def pairs(home: Path, journal: dict[str, Any], roots: list[Any]) -> tuple[list[Pair], list[str]]:
+def _admitted_new_path(relative: Path) -> bool:
+    parts = relative.parts
+    if len(parts) == 2 and parts[0] == "worktrees":
+        return _TRACKING.fullmatch(parts[1]) is not None
+    if len(parts) == 4 and parts[0] == "worktrees":
+        parts = parts[1:]
+    return (
+        len(parts) == 3 and parts[0] == "launch-attempts"
+        and _ATTEMPT.fullmatch(parts[1]) is not None and _OPERATION.fullmatch(parts[2]) is not None
+    )
+
+
+def pairs(
+    home: Path, journal: dict[str, Any], roots: list[Any], *, interrupted: list[Any] | None = None,
+) -> tuple[list[Pair], list[str]]:
     projects = convergence._late_projects(roots)
     suite = states.suite_root(home)
     app_pair = (str(home / ".agent-worktrees"), str(suite / "apps" / "agent-worktrees"))
@@ -147,6 +161,24 @@ def pairs(home: Path, journal: dict[str, Any], roots: list[Any]) -> tuple[list[P
         known[legacy] = Pair(legacy, selected, reconciled or before, reconciled or after)
     supported = [("agent-worktrees", Path(app_pair[0]), Path(app_pair[1]), "app")] if has_app else []
     supported.extend((name, Path(old), Path(new), "project") for name, old, new in sorted(projects))
+    additions: list[tuple[Path, Path]] = []
+    baseline = journal.get("reconciled", {})
+    if not isinstance(baseline, dict):
+        raise ValueError("invalid reconciliation index")
+    for legacy_name, item in [*baseline.items(), *(
+        (row.get("legacy"), row) if isinstance(row, dict) else (None, None)
+        for row in interrupted or []
+    )]:
+        if not isinstance(legacy_name, str) or not isinstance(item, dict) or not isinstance(item.get("selected"), str):
+            raise ValueError("invalid durable reconciliation path")
+        legacy_path, selected_path = Path(legacy_name), Path(item["selected"])
+        if legacy_path in known:
+            original_pair = known[legacy_path]
+            if original_pair is None or original_pair.selected != selected_path:
+                raise ValueError("durable reconciliation path does not match the journal")
+        else:
+            additions.append((legacy_path, selected_path))
+    accounted: set[Path] = set()
     for name, old_root, new_root, kind in supported:
         # Validate root ownership before listing anything.
         relative = Path("worktrees", "probe.yaml")
@@ -163,6 +195,17 @@ def pairs(home: Path, journal: dict[str, Any], roots: list[Any]) -> tuple[list[P
                     raise ValueError("selected roots overlap a new reconciliation record")
                 reconciled = states.reconciled_digest(journal, legacy, selected)
                 created[legacy] = Pair(legacy, selected, reconciled, reconciled)
+        for legacy, selected in additions:
+            if (not legacy.is_relative_to(old_root) or selected != new_root / legacy.relative_to(old_root)
+                    or not _admitted_new_path(legacy.relative_to(old_root))):
+                continue
+            reconciled = states.reconciled_digest(journal, legacy, selected)
+            existing = created.setdefault(legacy, Pair(legacy, selected, reconciled, reconciled))
+            if existing.selected != selected:
+                raise ValueError("durable reconciliation roots overlap")
+            accounted.add(legacy)
+    if any(legacy not in accounted for legacy, _ in additions):
+        raise ValueError("durable reconciliation path is outside the selected map")
     candidates = [pair for pair in known.values() if pair is not None] + list(created.values())
     if len(candidates) > convergence._LATE_PAIR_LIMIT:
         raise ValueError("late write inventory exceeds its pair budget")

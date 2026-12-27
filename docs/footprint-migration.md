@@ -119,6 +119,11 @@ receipt, including preserved preimages, and stores the last verified hashes.
 Rollback uses those hashes to distinguish reconciled data from subsequent
 legacy edits and preserves displaced conflicts.
 
+Before its first confirmed exchange, reconciliation upgrades the applied
+journal to the reconciled schema. Managers without support for that schema
+refuse rollback rather than overlook an unsettled write or a newer baseline.
+Use a reconciliation-aware Manager for subsequent rollback.
+
 If publication was interrupted, `reconciliation-unsettled` points to the
 receipt. The same preview provides a `settlementFingerprint` only when
 readback matches the recorded before/after states. With installation-owner

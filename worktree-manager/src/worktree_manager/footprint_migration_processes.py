@@ -591,6 +591,10 @@ class Census:
         }
 
 
+def is_native_session_host(executable: str, roots: Iterable[Path]) -> bool:
+    return _at((executable,), (_root_pattern(root) for root in roots))
+
+
 def census(
     roots: Iterable[Path], *, protected: Iterable[Path] = (), session_hosts: Iterable[Path] = (),
     manager_daemon_roots: Iterable[Path] = (), enumerator: Enumerator = enumerate_processes,

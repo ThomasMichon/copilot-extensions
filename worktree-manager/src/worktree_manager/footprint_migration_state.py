@@ -35,6 +35,7 @@ from .footprint_migration_receipt import (
 
 SUITE_NAME = ".copilot-extensions"
 JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal"
+RECONCILED_JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal.reconciled"
 
 APPLICATIONS = (
     "fleet-manager", "agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
@@ -451,6 +452,13 @@ def staged_apps(home: Path) -> list[dict[str, Any]]:
     return result
 
 
+def supported_journal(journal: dict[str, Any]) -> bool:
+    schema, version = journal.get("schema"), journal.get("version", 1)
+    return type(version) is int and (schema, version) in (
+        (JOURNAL_SCHEMA, 1), (RECONCILED_JOURNAL_SCHEMA, 2),
+    )
+
+
 def read_journals(home: Path) -> list[dict[str, Any]]:
     """Every journal, oldest first; an unreadable journal raises rather than vanishing.
 
@@ -472,7 +480,7 @@ def read_journals(home: Path) -> list[dict[str, Any]]:
         value = json.loads(text)
         if (
             not isinstance(value, dict)
-            or value.get("schema") != JOURNAL_SCHEMA
+            or not supported_journal(value)
             or value.get("migrationId") != directory.name
         ):
             raise ValueError(f"unrecognized footprint migration journal: {path}")
@@ -826,10 +834,10 @@ def copy_back(
         present.append(entry)
         reconciled = reconciled_digest(applied, legacy, target) if entry.get("kind") == "file" else None
         changed, mine = _changed(entry, reconciled), earlier.get(_key(legacy), set())
-        current = sha256(legacy) if (changed or mine) and legacy.is_file() else None
+        current = sha256(legacy) if (reconciled or changed or mine) and legacy.is_file() else None
         # Legacy still holding a failed rollback's write is refreshed even when the
         # new side has since returned to its applied content.
-        if changed or (current is not None and current in mine):
+        if changed or (reconciled is not None and current != reconciled) or (current is not None and current in mine):
             if (reconciled is not None and current == reconciled and sha256(target) == reconciled
                     and first_indirect(_root_of(entry, "source").parent, legacy) is None):
                 continue

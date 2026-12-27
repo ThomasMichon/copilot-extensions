@@ -15,7 +15,7 @@ from . import footprint_reconciliation_records as records
 _RECEIPT_SCHEMA = "copilot-extensions.footprint-reconciliation"
 
 
-def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> dict[str, Any]:
+def read_receipt(home: Path, journal: dict[str, Any]) -> tuple[Path, bytes, dict[str, Any]]:
     migration_id = journal["migrationId"]
     value = journal.get("pendingReconciliation")
     if not isinstance(value, str):
@@ -36,10 +36,20 @@ def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> d
         or not isinstance(receipt.get("applied"), list)
     ):
         raise ValueError("invalid pending reconciliation receipt")
+    return path, raw, receipt
+
+
+def exchanges(receipt: dict[str, Any]) -> list[Any]:
+    pending = receipt.get("pending")
+    return [*receipt["applied"], *([pending] if pending is not None else [])]
+
+
+def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> dict[str, Any]:
+    path, raw, receipt = read_receipt(home, journal)
     index = {str(pair.legacy): pair for pair in pairs}
     confirmed: dict[str, Any] = {}
     pending = receipt.get("pending")
-    for row in [*receipt["applied"], *([pending] if pending is not None else [])]:
+    for row in exchanges(receipt):
         if not isinstance(row, dict) or not isinstance(row.get("legacy"), str):
             raise ValueError("invalid reconciliation exchange")
         pair = index.get(row["legacy"])
@@ -62,7 +72,7 @@ def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> d
             "observation": observation,
         }
     fingerprint = hashlib.sha256(copying.json_bytes([hashlib.sha256(raw).hexdigest(), confirmed])).hexdigest()
-    return {"fingerprint": fingerprint, "receipt": value, "confirmed": confirmed, "record": receipt}
+    return {"fingerprint": fingerprint, "receipt": str(path), "confirmed": confirmed, "record": receipt}
 
 
 def commit(home: Path, journal: dict[str, Any], evidence: dict[str, Any]) -> None:

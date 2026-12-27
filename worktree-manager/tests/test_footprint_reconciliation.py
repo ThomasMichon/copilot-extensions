@@ -11,9 +11,11 @@ from typing import Any
 import pytest
 from _footprint_migration_fixtures import FakeSteps, isolate_home, journal, legacy_profile, run, write
 
+from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_hosted as hosted
 from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_state as states
 from worktree_manager import footprint_reconciliation as reconciliation
 from worktree_manager import footprint_reconciliation_custody as custody
 from worktree_manager.atomic_no_replace import move_no_replace
@@ -62,14 +64,17 @@ def test_pre_switch_writer_reconciles_then_rolls_back_without_losing_conflicts(
         stdin=subprocess.PIPE, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ) as writer:
         # A synthetic hosted launcher classification, with a real process crossing apply.
-        monkeypatch.setattr(hosted.HostedSessionCache, "matcher", lambda *_: lambda p: p.pid == writer.pid)
+        mux_path = str(home / ".agent-worktrees" / "psmux" / "psmux.exe")
+        mux = processes.ProcessInfo(35037, None, mux_path, mux_path, started=1002)
+        monkeypatch.setattr(hosted.HostedSessionCache, "matcher", lambda *_: lambda p: p.pid in (writer.pid, mux.pid))
         observed = processes.ProcessInfo(
             writer.pid, None, sys.executable, f'python "{legacy / "worktrees" / "launcher.py"}"',
             started=processes.start_ticks(writer.pid),
         )
         try:
-            forward = run(migration.apply, home, FakeSteps(home), enumerator=lambda: [observed])
+            forward = run(migration.apply, home, FakeSteps(home), enumerator=lambda: [observed, mux])
             assert forward["outcome"] == "applied", forward
+            assert [owner["pid"] for owner in journal(forward)["reconciliationCustody"]["writers"]] == [writer.pid]
             write(legacy / track, "edit while writer is still running\n")
             assert _preview(home)["reason"] == "legacy-writers-may-still-run"
             writer.communicate(input="", timeout=15)
@@ -95,6 +100,8 @@ def test_pre_switch_writer_reconciles_then_rolls_back_without_losing_conflicts(
     assert (legacy / conflict).read_text("utf-8") == "legacy conflict\n"
     receipt = json.loads(Path(fixed["receipt"]).read_text("utf-8"))
     assert receipt["state"] == "completed" and len(receipt["applied"]) == 2
+    upgraded = journal(forward)
+    assert upgraded["schema"] == states.RECONCILED_JOURNAL_SCHEMA and upgraded["version"] == 2
     preimages = list(Path(fixed["receipt"]).parent.glob("preimage-*"))
     assert len(preimages) == 1 and preimages[0].read_text("utf-8") == "initial tracking\n"
     assert _preview(home)["reason"] == "no-uncontested-late-writes"
@@ -144,6 +151,36 @@ def test_rollback_restores_an_apply_digest_restored_after_reconciliation(home: P
     assert (legacy / relative).read_text("utf-8") == "original\n"
 
 
+@pytest.mark.parametrize("legacy_change", ("edited", "deleted"))
+def test_rollback_restores_unchanged_selected_pair_and_preserves_late_legacy_conflict(
+    home: Path, legacy_change: str,
+) -> None:
+    legacy, selected, _ = _paths(home)
+    relative = Path("worktrees/track.yaml")
+    write(legacy / relative, "original\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / relative, "reconciled\n")
+    before = _preview(home)
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "reconciled", fixed
+    if legacy_change == "deleted":
+        (legacy / relative).unlink()
+    else:
+        write(legacy / relative, "later legacy edit\n")
+    assert (selected / relative).read_text("utf-8") == "reconciled\n"
+    rollback = run(migration.rollback, home, FakeSteps(home))
+    assert rollback["outcome"] == "rolled-back", rollback
+    assert (legacy / relative).read_text("utf-8") == "reconciled\n"
+    disposition = journal(rollback)
+    if legacy_change == "edited":
+        assert disposition["lateWriteConflicts"] == [str(legacy / relative)]
+        row = next(item for item in disposition["entries"] if item["target"] == str(legacy / relative))
+        assert Path(row["displaced"][0]["movedTo"]).read_text("utf-8") == "later legacy edit\n"
+    else:
+        assert "lateWriteConflicts" not in disposition
+
+
 def test_census_checks_routing_identified_writers_but_not_native_mux_hosts(home: Path) -> None:
     legacy, _, _ = _paths(home)
     relative = Path("worktrees/track.yaml")
@@ -175,6 +212,31 @@ def test_new_record_publication_does_not_replace_an_incumbent(tmp_path: Path) ->
     assert staged.read_text("utf-8") == "prepared bytes\n"
 
 
+def test_known_prepublication_change_does_not_leave_a_pending_hold(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, selected, _ = _paths(home)
+    relative = Path("worktrees/track.yaml")
+    write(legacy / relative, "original\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / relative, "late update\n")
+    before = _preview(home)
+    renew = follow.renew_fence
+
+    def intervene(*args: Any, **kwargs: Any) -> Any:
+        write(selected / relative, "independent edit\n")
+        return renew(*args, **kwargs)
+
+    monkeypatch.setattr(follow, "renew_fence", intervene)
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "failed"
+    assert (selected / relative).read_text("utf-8") == "independent edit\n"
+    assert "pendingReconciliation" not in journal(applied)
+    assert "pending" not in json.loads(Path(fixed["receipt"]).read_text("utf-8"))
+    assert _preview(home)["reason"] == "no-uncontested-late-writes"
+
+
 @pytest.mark.parametrize("new_record", (False, True), ids=("existing-record", "new-record"))
 def test_unconfirmed_write_blocks_reconciliation_and_rollback(
     home: Path, monkeypatch: pytest.MonkeyPatch, new_record: bool,
@@ -204,6 +266,8 @@ def test_unconfirmed_write_blocks_reconciliation_and_rollback(
     assert rollback["outcome"] == "refused"
     assert any(item["reason"] == "reconciliation-unsettled" for item in rollback["refusals"])
     assert "quiesce" not in steps.calls
+    if new_record:
+        (legacy / rel).unlink()
     write(selected / rel, "unrelated replacement\n")
     ambiguous = _preview(home)
     assert "settlementFingerprint" not in ambiguous and "settlementError" in ambiguous

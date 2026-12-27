@@ -39,13 +39,18 @@ def _capture_birth(pid: int, start: int) -> str | None:
     return birth if birth.rsplit(":", 1)[-1] == str(start) else None
 
 
-def capture(steps: list[dict[str, Any]], *, forwarding_enabled: bool) -> dict[str, Any]:
+def capture(
+    steps: list[dict[str, Any]], *, forwarding_enabled: bool, session_hosts: list[Path],
+) -> dict[str, Any]:
     drains = [step["result"] for step in steps if step.get("step") == "drain"]
     owners: set[tuple[int, str]] = set()
     complete = forwarding_enabled and bool(drains)
     for drain in drains:
         for item in drain["excluded"]:
             if item["reason"] != "hosted-session":
+                continue
+            executable = item.get("exe")
+            if isinstance(executable, str) and processes.is_native_session_host(executable, session_hosts):
                 continue
             pid, start = item.get("pid"), item.get("started")
             if (type(pid) is not int or not 0 < pid < 2**31 or type(start) is not int or start < 0
