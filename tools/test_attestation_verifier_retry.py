@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 import publish_python_artifacts as publisher
+from artifact_source_build import PromotionArtifactError
 
 
 INIT_ERROR = (
@@ -17,6 +19,11 @@ INIT_ERROR = (
 NO_VERIFIERS_ERROR = (
     "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized"
 )
+TRUST_COMMAND = ["attestation", "trusted-root", "--hostname", "github.com", "--verify-only"]
+TRUST_ERROR = "Failed to verify the TUF repository: failed to create TUF client: tuf refresh failed: "
+TRUST_URL = "https://tuf-repo-cdn.sigstore.dev/timestamp.json"
+UNAVAILABLE = TRUST_ERROR + f"failed to download {TRUST_URL}, http status code: 503"
+CONNECTION_RESET = TRUST_ERROR + f'Get "{TRUST_URL}": read tcp: connection reset by peer'
 IDENTITY = {
     "repository": "example/plugins",
     "signer_digest": "a" * 40,
@@ -44,16 +51,18 @@ def test_init_failure_retries_identical_policy_with_remaining_deadline(
     subject: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     stderr: str,
 ) -> None:
-    gh = Mock(side_effect=[_result(stderr), _result(returncode=0)])
+    gh = Mock(side_effect=[_result(stderr), _result(returncode=0), _result(returncode=0)])
     monkeypatch.setattr(publisher, "_gh", gh)
-    monkeypatch.setattr(publisher.time, "monotonic", Mock(side_effect=[10.0, 27.5]))
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[10.0, 27.5, 27.5, 27.5, 27.5]))
 
     publisher.verify_attestation_subject(subject, **IDENTITY)
 
-    assert gh.call_count == 2
-    first, retry = gh.call_args_list
+    assert gh.call_count == 3
+    first, preflight, retry = gh.call_args_list
     assert first.args == retry.args
     assert first.kwargs == {"verification": True}
+    assert preflight.args == (TRUST_COMMAND,)
+    assert preflight.kwargs == {"verification": True, "timeout": 20.0}
     assert retry.kwargs == {"verification": True, "timeout": 102.5}
     argv = first.args[0]
     assert argv[:3] == ["attestation", "verify", str(subject)]
@@ -66,7 +75,70 @@ def test_init_failure_retries_identical_policy_with_remaining_deadline(
     ):
         assert argv[argv.index(flag) + 1] == expected
     assert "--deny-self-hosted-runners" in argv
-    assert "retrying once" in capsys.readouterr().err
+    assert "resuming pinned verification" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("transient", [
+    _result(UNAVAILABLE), _result(CONNECTION_RESET), subprocess.TimeoutExpired(TRUST_COMMAND, 20),
+])
+def test_only_transient_trust_fetch_is_retried(
+    subject: Path, monkeypatch: pytest.MonkeyPatch,
+    transient: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired,
+) -> None:
+    gh = Mock(side_effect=[_result(INIT_ERROR), transient, _result(returncode=0), _result(returncode=0)])
+    delay = Mock()
+    monkeypatch.setattr(publisher, "_gh", gh)
+    monkeypatch.setattr(time, "sleep", delay)
+
+    publisher.verify_attestation_subject(subject, **IDENTITY)
+
+    first, fetch, retry_fetch, last = gh.call_args_list
+    assert first.args == last.args
+    assert fetch.args == retry_fetch.args == (TRUST_COMMAND,)
+    delay.assert_called_once_with(1.0)
+
+
+@pytest.mark.parametrize("error", [
+    TRUST_ERROR + f"failed to download {TRUST_URL}, http status code: 403",
+    TRUST_ERROR + f'Get "{TRUST_URL}": tls: certificate has expired',
+    TRUST_ERROR + "metadata signature threshold not met",
+    TRUST_ERROR + "failed to download https://untrusted.example/tuf, http status code: 503",
+])
+def test_unvalidated_or_nontransient_trust_material_blocks_witness_verification(
+    subject: Path, monkeypatch: pytest.MonkeyPatch, error: str,
+) -> None:
+    gh = Mock(side_effect=[_result(NO_VERIFIERS_ERROR), _result(error)])
+    monkeypatch.setattr(publisher, "_gh", gh)
+    with pytest.raises(PromotionArtifactError, match="Failed to verify the TUF repository"):
+        publisher.verify_attestation_subject(subject, **IDENTITY)
+    assert gh.call_count == 2 and gh.call_args.args == (TRUST_COMMAND,)
+
+
+def test_repeated_transient_trust_failures_exhaust_only_the_fetch_budget(
+    subject: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = Mock(side_effect=[_result(NO_VERIFIERS_ERROR), *([_result(UNAVAILABLE)] * 3)])
+    delays: list[float] = []
+    monkeypatch.setattr(publisher, "_gh", gh)
+    monkeypatch.setattr(time, "sleep", delays.append)
+    with pytest.raises(PromotionArtifactError, match="exhausted its transport retry budget"):
+        publisher.verify_attestation_subject(subject, **IDENTITY)
+    assert [call.args for call in gh.call_args_list[1:]] == [(TRUST_COMMAND,)] * 3
+    assert delays == [1.0, 2.0]
+
+
+def test_backoff_cannot_start_a_fetch_past_original_verification_deadline(
+    subject: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = Mock(side_effect=[_result(INIT_ERROR), _result(UNAVAILABLE)])
+    delay = Mock()
+    monkeypatch.setattr(publisher, "_gh", gh)
+    monkeypatch.setattr(time, "sleep", delay)
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0.0, 100.0, 100.0, 119.0, 119.0]))
+    with pytest.raises(PromotionArtifactError, match="public good verifier is not available"):
+        publisher.verify_attestation_subject(subject, **IDENTITY)
+    assert gh.call_count == 2 and gh.call_args.kwargs["timeout"] == 1.0
+    delay.assert_not_called()
 
 
 @pytest.mark.parametrize("stderr,returncode", [
@@ -90,7 +162,7 @@ def test_other_failures_never_retry(
 ) -> None:
     gh = Mock(return_value=_result(stderr, returncode))
     monkeypatch.setattr(publisher, "_gh", gh)
-    with pytest.raises(publisher.PromotionArtifactError):
+    with pytest.raises(PromotionArtifactError):
         publisher.verify_attestation_subject(subject, **IDENTITY)
     assert gh.call_count == 1
     assert "retrying" not in capsys.readouterr().err
@@ -102,11 +174,11 @@ def test_other_failures_never_retry(
 def test_second_failure_is_fatal_without_third_attempt(
     subject: Path, monkeypatch: pytest.MonkeyPatch, stderr: str,
 ) -> None:
-    gh = Mock(side_effect=[_result(INIT_ERROR), _result(stderr)])
+    gh = Mock(side_effect=[_result(INIT_ERROR), _result(returncode=0), _result(stderr)])
     monkeypatch.setattr(publisher, "_gh", gh)
-    with pytest.raises(publisher.PromotionArtifactError, match="gh failed"):
+    with pytest.raises(PromotionArtifactError, match="gh failed"):
         publisher.verify_attestation_subject(subject, **IDENTITY)
-    assert gh.call_count == 2
+    assert gh.call_count == 3
 
 
 @pytest.mark.parametrize("elapsed", [120.0, 121.0])
@@ -117,8 +189,8 @@ def test_exhausted_original_deadline_never_starts_retry(
 ) -> None:
     gh = Mock(return_value=_result(initial_error))
     monkeypatch.setattr(publisher, "_gh", gh)
-    monkeypatch.setattr(publisher.time, "monotonic", Mock(side_effect=[0.0, elapsed]))
-    with pytest.raises(publisher.PromotionArtifactError, match="gh failed"):
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0.0, elapsed]))
+    with pytest.raises(PromotionArtifactError, match="gh failed"):
         publisher.verify_attestation_subject(subject, **IDENTITY)
     assert gh.call_count == 1
     assert "retrying" not in capsys.readouterr().err
@@ -140,8 +212,8 @@ def test_subprocess_timeout_is_not_retried_or_converted_to_success(
     subject: Path, monkeypatch: pytest.MonkeyPatch, initializes_first: bool,
 ) -> None:
     timeout = subprocess.TimeoutExpired(["gh", "attestation", "verify"], 120)
-    gh = Mock(side_effect=[_result(INIT_ERROR), timeout] if initializes_first else [timeout])
+    gh = Mock(side_effect=[_result(INIT_ERROR), _result(returncode=0), timeout] if initializes_first else [timeout])
     monkeypatch.setattr(publisher, "_gh", gh)
     with pytest.raises(subprocess.TimeoutExpired):
         publisher.verify_attestation_subject(subject, **IDENTITY)
-    assert gh.call_count == (2 if initializes_first else 1)
+    assert gh.call_count == (3 if initializes_first else 1)
