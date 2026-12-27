@@ -22,6 +22,7 @@ from ssh_manager.manager import (
     get_default_manager,
 )
 from ssh_manager.platform import MultiplexMode, PlatformInfo
+from ssh_manager.process import terminate_ssh_process_tree
 
 
 @pytest.fixture
@@ -78,6 +79,35 @@ async def test_forward_confirmation_requires_an_explicit_listener_address(
             confirm_session_remote_forwards=True,
         )
     start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Foreground ControlMaster is POSIX-only")
+async def test_foreground_master_output_cannot_block_its_process(
+    unix_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = ConnectionManager(unix_platform)
+    monkeypatch.setattr(manager, "_wait_for_socket", AsyncMock())
+
+    async def verbose_client(
+        *_args: str, stdin: int, stdout: int, stderr: int, **_kwargs: object,
+    ) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys; sys.stdout.buffer.write(b'o' * 1048576); "
+            "sys.stderr.buffer.write(b'e' * 1048576)",
+            stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True,
+        )
+
+    monkeypatch.setattr("ssh_manager.manager.create_ssh_subprocess", verbose_client)
+    process = await manager._start_control_master(
+        SSHConfig("test-host"), unix_platform.socket_dir / "socket", [], foreground=True,
+    )
+    try:
+        assert await asyncio.wait_for(process.wait(), timeout=5) == 0
+    finally:
+        if process.returncode is None:
+            await terminate_ssh_process_tree(process)
 
 
 @pytest.mark.asyncio

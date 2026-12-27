@@ -387,8 +387,8 @@ class ConnectionManager:
             *args,
             config=config,
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
             env=env,
             **redaction_kwargs(redact),
         )

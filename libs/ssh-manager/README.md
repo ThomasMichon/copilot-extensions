@@ -144,6 +144,7 @@ listener. Use `open_stdio_channel(..., required_session_forwards=forwards)` to
 refuse a replaced or unconfirmed connection at launch. A confirmed connection
 uses only its own master socket; a lost socket does not trigger a direct dial.
 Conflicting profile listeners are refused rather than treated as owned.
+The foreground master discards its output so logging cannot block forwarding.
 This option does not allocate new ports, probe application readiness, or
 support forward confirmation on native Windows. Default direct calls are
 unchanged.
