@@ -1,9 +1,0 @@
-{
-  "comment": "Keep resident nudge writes visible to a footprint migration only while the request owns its writer lease.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

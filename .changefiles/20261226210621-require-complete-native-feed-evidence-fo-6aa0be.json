@@ -1,9 +1,0 @@
-{
-  "comment": "Require complete native feed evidence for artifact profile installation",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

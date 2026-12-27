@@ -1,9 +1,0 @@
-{
-  "comment": "Keep non-interactive Copilot prompt sessions from registering or claiming worktree head while still providing read-only worktree context.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

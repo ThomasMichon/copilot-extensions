@@ -1,9 +1,0 @@
-{
-  "comment": "Reject non-executable Windows shims (such as extensionless npm POSIX shell scripts) in default-setup.ps1 Resolve-CopilotApplication while preserving standalone executable preference, command-wrapper fallback, and VS Code forwarder handling.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

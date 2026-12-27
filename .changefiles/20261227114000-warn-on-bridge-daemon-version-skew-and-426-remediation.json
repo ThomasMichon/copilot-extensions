@@ -1,9 +1,0 @@
-{
-  "comment": "Warn on stale-daemon version/protocol skew in status output, add restart remediation to HTTP 426 errors, and report unreattached stopped sessions after service restart.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

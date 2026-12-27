@@ -1,9 +1,0 @@
-{
-  "comment": "Keep private IPC refusals free of original exception context",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

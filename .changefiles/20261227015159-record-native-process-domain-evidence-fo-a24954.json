@@ -1,9 +1,0 @@
-{
-  "comment": "Record native process-domain evidence for Python POSIX writer leases and use Darwin birth tokens.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

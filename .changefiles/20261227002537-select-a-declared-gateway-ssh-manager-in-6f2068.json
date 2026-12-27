@@ -1,9 +1,0 @@
-{
-  "comment": "Select a declared Gateway SSH manager instance through a registered provider without establishing a session during preview.",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

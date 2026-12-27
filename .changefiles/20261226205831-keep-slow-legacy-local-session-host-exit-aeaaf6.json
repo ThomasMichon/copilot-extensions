@@ -1,9 +1,0 @@
-{
-  "comment": "Keep slow legacy local Session Host exit waits off the Bridge loop without releasing launch custody.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

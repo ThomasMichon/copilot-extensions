@@ -1,9 +1,0 @@
-{
-  "comment": "Route packaged Gateway SSH member setup and status through explicit directory and profile owners.",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

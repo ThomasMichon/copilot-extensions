@@ -1,9 +1,0 @@
-{
-  "comment": "Refuse footprint migration when writer leases cannot be read",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

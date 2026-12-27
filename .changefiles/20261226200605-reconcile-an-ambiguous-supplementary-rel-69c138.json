@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile an ambiguous supplementary release upload before a bounded retry",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Keep eligible startup queue recovery owed while a Session Host or resume temporarily owns it",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}
