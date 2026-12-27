@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import time
 from typing import Any, TYPE_CHECKING, cast
@@ -170,34 +171,108 @@ def find_reusable_toolchain_dir(
     return None
 
 
+def resolve_toolchain_with_fallback(
+    default_dir: Path,
+    shared_dir: Path | None,
+    *,
+    resolver: Callable[[Path], ToolchainLock],
+    deadline: float | None = None,
+) -> ToolchainLock:
+    """Resolve a shared private toolchain, falling back to *default_dir* if damaged."""
+    import prepare_runtime_source as preparation
+    from build_toolchain_lock import ArtifactBuildError
+
+    if shared_dir is not None and verify_existing_toolchain_dir(shared_dir, deadline=deadline):
+        try:
+            return resolver(shared_dir)
+        except ArtifactBuildError:
+            if deadline is not None:
+                preparation._remaining(deadline)
+    return resolver(default_dir)
+
+
+def _declared_metadata_files(directory: Path) -> set[Path]:
+    """Return resolved declared README/license paths inside *directory*, refusing external ones."""
+    pyproject_path = directory / "pyproject.toml"
+    if not _is_ordinary_nonlink(pyproject_path) or not pyproject_path.is_file():
+        return set()
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return set()
+    raw_paths: list[str] = []
+    readme = project.get("readme")
+    if isinstance(readme, str):
+        raw_paths.append(readme)
+    elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
+        raw_paths.append(readme["file"])
+    lic = project.get("license")
+    if isinstance(lic, dict) and isinstance(lic.get("file"), str):
+        raw_paths.append(lic["file"])
+    license_files = project.get("license-files")
+    if isinstance(license_files, list):
+        for item in license_files:
+            if not isinstance(item, str):
+                continue
+            if any(ch in item for ch in ("*", "?", "[")):
+                for matched in directory.glob(item):
+                    if matched.is_file():
+                        raw_paths.append(matched.relative_to(directory).as_posix())
+            else:
+                raw_paths.append(item)
+    root_resolved = directory.resolve()
+    declared: set[Path] = set()
+    for rel in raw_paths:
+        if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise ValueError(f"declared metadata file escapes project root: {rel!r}")
+        candidate = (directory / rel).resolve()
+        if not candidate.is_relative_to(root_resolved):
+            raise ValueError(f"declared metadata file escapes project root: {rel!r}")
+        if not _is_ordinary_nonlink(directory / rel) or not candidate.is_file():
+            raise ValueError(f"declared metadata file is missing or linked: {rel!r}")
+        declared.add(candidate)
+    return declared
+
+
 def _build_tree_hash(directory: Path) -> str:
-    """Hash every build-input file under *directory*, excluding only deployment sidecars."""
+    """Hash every build-input file's relative path, mode, and bytes, excluding only deployment sidecars."""
     from build_python_artifacts import _PAYLOAD_IGNORE_DIR_NAMES, _PAYLOAD_IGNORE_SUFFIXES
     from build_toolchain_lock import _hash_fields
     from versioned_runtime_source import SOURCE_FILE
 
     if not _is_ordinary_nonlink(directory) or not directory.is_dir():
         raise ValueError(f"build input directory is not an ordinary directory: {directory}")
+    declared_meta = _declared_metadata_files(directory)
     sidecars = frozenset({SOURCE_FILE, "snapshot-provenance.json"})
-    entries: list[tuple[str, str]] = []
+    entries: dict[str, tuple[str, str]] = {}
     for path in sorted(directory.rglob("*")):
         rel_parts = path.relative_to(directory).parts
-        if ".test-runs" in rel_parts:
-            continue
-        if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
-            continue
-        if any(part.endswith(".egg-info") for part in rel_parts):
-            continue
+        resolved_path = path.resolve()
+        is_declared_meta = resolved_path in declared_meta
+        if not is_declared_meta:
+            if ".test-runs" in rel_parts:
+                continue
+            if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
+                continue
+            if any(part.endswith(".egg-info") for part in rel_parts):
+                continue
         if not _is_ordinary_nonlink(path):
             raise ValueError(f"build input contains a symlink or reparse point: {path}")
         if not path.is_file():
             continue
-        if len(rel_parts) == 1 and rel_parts[0] in sidecars:
+        if not is_declared_meta and len(rel_parts) == 1 and rel_parts[0] in sidecars:
             continue
-        if path.suffix in _PAYLOAD_IGNORE_SUFFIXES:
+        if not is_declared_meta and path.suffix in _PAYLOAD_IGNORE_SUFFIXES:
             continue
-        entries.append((path.relative_to(directory).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
-    return _hash_fields(*(field for pair in sorted(entries) for field in pair))
+        mode_str = f"{stat.S_IMODE(path.lstat().st_mode):04o}"
+        entries[path.relative_to(directory).as_posix()] = (mode_str, hashlib.sha256(path.read_bytes()).hexdigest())
+    for meta_path in sorted(declared_meta):
+        rel = meta_path.relative_to(directory.resolve()).as_posix()
+        if rel not in entries:
+            mode_str = f"{stat.S_IMODE(meta_path.lstat().st_mode):04o}"
+            entries[rel] = (mode_str, hashlib.sha256(meta_path.read_bytes()).hexdigest())
+    flattened = [field for rel in sorted(entries) for field in (rel, entries[rel][0], entries[rel][1])]
+    return _hash_fields(*flattened)
 
 
 def _sha256_file(path: Path) -> str:
@@ -269,6 +344,7 @@ class WheelBuildCache:
         self._deadline = deadline
         self._raw_directory_hash = directory_hash
         self._dir_hashes: dict[Path, str] = {}
+        self._build_hashes: dict[Path, str] = {}
         self._intra_run: dict[tuple[str, tuple[str, ...], str, bool], tuple[Path, str]] = {}
         self._sibling_index: dict[tuple[str, str], list[_SiblingWheelCandidate]] | None = None
         self._compatible_tags: frozenset[Any] | None = None
@@ -281,6 +357,15 @@ class WheelBuildCache:
             return cached
         value = self._raw_directory_hash(directory)
         self._dir_hashes[resolved] = value
+        return value
+
+    def build_tree_hash(self, directory: Path) -> str:
+        resolved = directory.resolve()
+        cached = self._build_hashes.get(resolved)
+        if cached is not None:
+            return cached
+        value = _build_tree_hash(directory)
+        self._build_hashes[resolved] = value
         return value
 
     def _standalone_component(self, source_dir: Path) -> str | None:
@@ -331,12 +416,11 @@ class WheelBuildCache:
         if not self._search_roots:
             return index
 
-        import prepare_runtime_source as preparation
-        import source_preparation_process as preparation_process
-        from install_source import MANIFEST, _member, _read
-        from promotion_python_artifacts import validate_manifest
-
         try:
+            import prepare_runtime_source as preparation
+            import source_preparation_process as preparation_process
+            from install_source import MANIFEST, _member, _read
+            from promotion_python_artifacts import validate_manifest
             permissions = preparation_process.procutil_module("python_cache_permissions")
         except ImportError:
             return index
@@ -468,15 +552,18 @@ class WheelBuildCache:
         from build_toolchain_lock import ArtifactBuildError, _assert_toolchain_satisfies_build_requires
         from install_source import _member
         from installer_wheel_snapshot import retain_wheel_inputs
-        from packaging.tags import parse_tag, sys_tags
-        from promotion_python_artifacts import PromotionArtifactError, validate_wheel
+        try:
+            from packaging.tags import parse_tag, sys_tags
+            from promotion_python_artifacts import PromotionArtifactError, validate_wheel
+        except ImportError:
+            return None
 
         try:
-            current_tree_hash = _build_tree_hash(source_dir)
+            current_tree_hash = self.build_tree_hash(source_dir)
             current_resource_hashes = self._resource_hashes(
-                source_dir, component, candidate_root=self._candidate_root, hash_fn=_build_tree_hash,
+                source_dir, component, candidate_root=self._candidate_root, hash_fn=self.build_tree_hash,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             return None
 
         if self._compatible_tags is None:
@@ -540,8 +627,8 @@ class WheelBuildCache:
             except TimeoutError:
                 raise
             except (
-                OSError, ValueError, KeyError, TypeError,
-                PromotionArtifactError, ArtifactBuildError,
+                OSError, ValueError, KeyError, TypeError, RuntimeError,
+                ImportError, PromotionArtifactError, ArtifactBuildError,
             ):
                 continue
         return None
@@ -557,8 +644,13 @@ class WheelBuildCache:
     ) -> Path:
         """Return a content-verified cached wheel or invoke *build_fn* on cache miss."""
         component = self._standalone_component(source_dir)
-        source_hash = self.directory_hash(source_dir)
-        resource_hashes = self._resource_hashes(source_dir, component)
+        try:
+            source_hash = self.build_tree_hash(source_dir)
+            resource_hashes = self._resource_hashes(source_dir, component, hash_fn=self.build_tree_hash)
+        except (OSError, ValueError, RuntimeError):
+            built = build_fn()
+            self.stats.fresh_builds += 1
+            return built
         cache_key = (source_hash, resource_hashes, self._toolchain_lock_id, normalize_timestamps)
 
         existing = self._intra_run.get(cache_key)

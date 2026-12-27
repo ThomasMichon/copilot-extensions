@@ -531,3 +531,200 @@ def test_packaged_assets_registers_wheel_cache_beside_local_install_source() -> 
                     f"{manifest_path} ({group['payloadDir']}) omits local_install_wheel_cache.py"
                 )
     assert checked_groups >= 3
+
+
+def test_resolve_toolchain_with_fallback_recovers_from_damaged_shared_cache(tmp_path: Path) -> None:
+    apps_root = _make_private_dir(tmp_path / "applications")
+    shared = wheel_cache.resolve_shared_toolchain_dir(apps_root)
+    assert shared is not None
+    _make_private_dir(shared)
+    marker = shared / "damaged-marker"
+    marker.write_text("leave untouched", encoding="utf-8")
+    default_dir = tmp_path / "attempt" / "build-tools"
+    seen: list[Path] = []
+    fallback_lock = _local_toolchain(tmp_path)
+
+    def resolver(target: Path) -> locks.ToolchainLock:
+        seen.append(target)
+        if target == shared:
+            raise locks.ArtifactBuildError("missing setuptools in damaged shared cache")
+        return fallback_lock
+
+    resolved = wheel_cache.resolve_toolchain_with_fallback(
+        default_dir, shared, resolver=resolver, deadline=time.monotonic() + 30.0,
+    )
+    assert resolved is fallback_lock
+    assert seen == [shared, default_dir]
+    # Damaged shared slot is never modified or deleted by the fallback.
+    assert marker.read_text(encoding="utf-8") == "leave untouched"
+
+
+def test_build_tree_hash_includes_declared_readme_under_ignored_dir(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    (pkg / "src" / "demo").mkdir(parents=True)
+    (pkg / "src" / "demo" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "dist").mkdir()
+    readme = pkg / "dist" / "README.md"
+    readme.write_text("First description\n", encoding="utf-8")
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=68", "wheel"]\nbuild-backend = "setuptools.build_meta"\n\n'
+        '[project]\nname = "demo"\nversion = "1.0.0"\nreadme = "dist/README.md"\n',
+        encoding="utf-8",
+    )
+    hash_before = wheel_cache._build_tree_hash(pkg)
+    readme.write_text("Updated description\n", encoding="utf-8")
+    hash_after = wheel_cache._build_tree_hash(pkg)
+    assert hash_after != hash_before
+
+
+def test_build_tree_hash_and_intra_run_key_are_mode_sensitive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+
+    pkg_a = tmp_path / "source" / "libs" / "lib-a"
+    pkg_b = tmp_path / "source" / "libs" / "lib-b"
+    _write_package(pkg_a, name="same-lib", module_name="same_lib", body="V = 1\n")
+    _write_package(pkg_b, name="same-lib", module_name="same_lib", body="V = 1\n")
+    script_a = pkg_a / "src" / "same_lib" / "__init__.py"
+    script_b = pkg_b / "src" / "same_lib" / "__init__.py"
+
+    orig_lstat = Path.lstat
+
+    def fake_lstat(self: Path) -> Any:
+        real = orig_lstat(self)
+        if self.resolve() == script_b.resolve():
+            # Simulate an executable mode bit difference (0o755 vs 0o644) portably on all OSes.
+            new_mode = (real.st_mode & ~0o777) | 0o755
+            return type("_Stat", (), {
+                "st_mode": new_mode,
+                "st_file_attributes": getattr(real, "st_file_attributes", 0),
+            })()
+        if self.resolve() == script_a.resolve():
+            new_mode = (real.st_mode & ~0o777) | 0o644
+            return type("_Stat", (), {
+                "st_mode": new_mode,
+                "st_file_attributes": getattr(real, "st_file_attributes", 0),
+            })()
+        return real
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    assert stat.S_IMODE(script_a.lstat().st_mode) != stat.S_IMODE(script_b.lstat().st_mode)
+    assert wheel_cache._build_tree_hash(pkg_a) != wheel_cache._build_tree_hash(pkg_b)
+
+    toolchain = _local_toolchain(tmp_path)
+    cache = wheel_cache.WheelBuildCache(
+        toolchain=toolchain,
+        candidate_root=tmp_path / "source",
+        adopter=False,
+        search_roots=(),
+        deadline=time.monotonic() + 30.0,
+        directory_hash=bpa.directory_content_hash,
+    )
+    built_dirs: list[Path] = []
+
+    def fake_build(src: Path, out: Path) -> Path:
+        built_dirs.append(src)
+        out.mkdir(parents=True, exist_ok=True)
+        whl = out / "same_lib-1.0.0-py3-none-any.whl"
+        whl.write_bytes(f"wheel-{src.name}".encode("utf-8"))
+        return whl
+
+    cache.try_reuse_or_build(
+        pkg_a, tmp_path / "out-a", build_fn=lambda: fake_build(pkg_a, tmp_path / "out-a"),
+        reserved_names=set(), normalize_timestamps=True,
+    )
+    cache.try_reuse_or_build(
+        pkg_b, tmp_path / "out-b", build_fn=lambda: fake_build(pkg_b, tmp_path / "out-b"),
+        reserved_names=set(), normalize_timestamps=True,
+    )
+    assert built_dirs == [pkg_a, pkg_b]
+    assert cache.stats.intra_run_hits == 0
+    assert cache.stats.fresh_builds == 2
+
+
+def test_cross_run_reuse_falls_back_when_packaging_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    apps_root = _make_private_dir(tmp_path / "applications")
+    source = tmp_path / "source"
+    _build_repo_tree(source)
+    toolchain = _local_toolchain(tmp_path)
+    cache = wheel_cache.WheelBuildCache(
+        toolchain=toolchain,
+        candidate_root=source,
+        adopter=False,
+        search_roots=(apps_root,),
+        deadline=time.monotonic() + 30.0,
+        directory_hash=bpa.directory_content_hash,
+    )
+    # Seed a candidate index entry directly so _try_cross_run_reuse reaches the packaging import.
+    pkg = source / "plugins" / "alpha-app"
+    cache._sibling_index = {
+        ("alpha_app", "1.0.0"): [
+            wheel_cache._SiblingWheelCandidate(
+                row={"filename": "alpha_app-1.0.0-py3-none-any.whl", "python_tag": "py3", "abi_tag": "none", "platform_tag": "any"},
+                wheel_path=tmp_path / "unused.whl",
+                sha256="sha256:" + "0" * 64,
+                inputs_dir=tmp_path,
+                source_rel="plugins/alpha-app",
+            )
+        ]
+    }
+    real_import = builtins.__import__
+
+    def block_packaging(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "packaging" or name.startswith("packaging."):
+            raise ModuleNotFoundError("No module named 'packaging'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_packaging)
+    assert cache._try_cross_run_reuse(pkg, tmp_path / "out", component=None, reserved_names=set()) is None
+
+
+def test_damaged_manager_embedded_metadata_in_sibling_treated_as_cache_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    wm = source / "worktree-manager"
+    _write_package(wm, name="copilot-extensions-worktree-manager", module_name="worktree_manager", version="1.0.0")
+    _make_private_dir(tmp_path / "sibling")
+    sibling_inputs = _make_private_dir(tmp_path / "sibling" / "inputs")
+    sibling_wm = sibling_inputs / "source" / "worktree-manager"
+    _write_package(sibling_wm, name="copilot-extensions-worktree-manager", module_name="worktree_manager", version="1.0.0")
+    toolchain = _local_toolchain(tmp_path)
+    cache = wheel_cache.WheelBuildCache(
+        toolchain=toolchain,
+        candidate_root=source,
+        adopter=False,
+        search_roots=(),
+        deadline=time.monotonic() + 30.0,
+        directory_hash=bpa.directory_content_hash,
+    )
+    cache._sibling_index = {
+        ("copilot_extensions_worktree_manager", "1.0.0"): [
+            wheel_cache._SiblingWheelCandidate(
+                row={"filename": "copilot_extensions_worktree_manager-1.0.0-py3-none-any.whl", "python_tag": "py3", "abi_tag": "none", "platform_tag": "any"},
+                wheel_path=sibling_inputs / "wheels" / "worktree-manager" / "copilot_extensions_worktree_manager-1.0.0-py3-none-any.whl",
+                sha256="sha256:" + "0" * 64,
+                inputs_dir=sibling_inputs,
+                source_rel="worktree-manager",
+            )
+        ]
+    }
+    import standalone_python_artifacts as spa
+    import standalone_consumers as sc
+
+    monkeypatch.setattr(sc, "standalone_build_resources", lambda *a, **kw: ())
+
+    def fail_on_sibling(path: Path) -> dict[str, Any]:
+        if path.resolve() == sibling_wm.resolve():
+            raise RuntimeError("invalid embedded-library metadata in sibling")
+        return {}
+
+    monkeypatch.setattr(spa, "embedded_projects", fail_on_sibling)
+    assert cache._try_cross_run_reuse(
+        wm, tmp_path / "out", component="worktree-manager", reserved_names=set(),
+    ) is None

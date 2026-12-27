@@ -508,7 +508,7 @@ def _built_projects(
     import build_python_artifacts as builder_module
     from build_toolchain_lock import resolve_toolchain_lock
     from local_install_wheel_cache import (
-        active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, verify_existing_toolchain_dir,
+        active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, resolve_toolchain_with_fallback,
     )
     from promotion_python_artifacts import project_key
     from standalone_python_artifacts import build_standalone_artifacts
@@ -553,14 +553,14 @@ def _built_projects(
             cast("_Builder", builder).PLUGINS_DIR, cast("_Builder", builder).LIBS_DIR = build_source / "plugins", build_source / "libs"
             wheel_cache_roots = active_reuse_roots()
             shared_toolchain_dir = next((d for r in wheel_cache_roots if (d := resolve_shared_toolchain_dir(r)) is not None), None)
-            selected_toolchain_dir = (
-                shared_toolchain_dir
-                if shared_toolchain_dir is not None and verify_existing_toolchain_dir(shared_toolchain_dir, deadline=deadline)
-                else default_toolchain_dir
-            )
-            toolchain = resolve_toolchain_lock(
-                selected_toolchain_dir, python=getattr(sys, "_base_executable", sys.executable),
-                source_policy=source_policy, min_age_days=min_age_days, **execution,
+            toolchain = resolve_toolchain_with_fallback(
+                default_toolchain_dir,
+                shared_toolchain_dir,
+                resolver=lambda target: resolve_toolchain_lock(
+                    target, python=getattr(sys, "_base_executable", sys.executable),
+                    source_policy=source_policy, min_age_days=min_age_days, **execution,
+                ),
+                deadline=deadline,
             )
             install_builder_wheel_cache(
                 builder, toolchain=toolchain, candidate_root=build_source,
