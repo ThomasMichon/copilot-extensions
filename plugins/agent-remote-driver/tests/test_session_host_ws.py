@@ -201,6 +201,57 @@ async def test_direct_child_exit_cannot_wait_forever_for_ack_of_a_full_window(
 
 
 @pytest.mark.asyncio
+async def test_exactly_full_replay_can_report_confirmed_clean_eof_without_ack(direct: Direct) -> None:
+    child, host, _, support, facts = direct
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        child.stdout.feed_data(b"one\ntwo\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (1, b"one\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (2, b"two\n")
+        child.kill()
+        assert await asyncio.wait_for(anext(client.frames(), None), 2) is None
+        assert not client.child_alive and host.ack_cursor == 0
+        assert host.buffered_seqs == [1, 2]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_full_replay_ack_and_stop_are_read_while_child_stdin_is_stalled(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, _, support, facts = direct
+    stalled, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def drain() -> None:
+        stalled.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(child, "drain", drain)
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        child.stdout.feed_data(b"one\ntwo\nthree\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (1, b"one\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (2, b"two\n")
+        await client.write(b"fixture input\n")
+        await asyncio.wait_for(stalled.wait(), 2)
+        await client.ack(2)
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (3, b"three\n")
+        await client.terminate()
+        await asyncio.wait_for(child.done.wait(), 2)
+        assert await asyncio.wait_for(anext(client.frames(), None), 2) is None
+        await asyncio.wait_for(cancelled.wait(), 2)
+        assert host.ack_cursor == 2 and child.writes == [b"fixture input\n"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_expiry_settlement_during_hello_cannot_overtake_replay(
     direct: Direct, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

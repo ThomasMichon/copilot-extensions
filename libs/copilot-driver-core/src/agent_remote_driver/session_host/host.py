@@ -191,7 +191,6 @@ class SessionHost:
         ) if v2_auth is not None else None
         self._shutdown_watch: asyncio.Task[None] | None = None
 
-    # -- introspection (tests / diagnostics) -------------------------------
     @property
     def v2(self) -> bool:
         return self._shutdown is not None
@@ -267,7 +266,7 @@ class SessionHost:
         assert stdout is not None
         while True:
             if self._replay_window is not None:
-                await self._replay_window.wait_for_space(lambda: self.child_alive)
+                await self._replay_window.wait_for_space(lambda: self.child_alive, stdout.at_eof)
             line = await stdout.readline()
             if not line:
                 break
@@ -544,6 +543,7 @@ class SessionHost:
         await self._serve_front(front)
 
     async def _serve_front(self, front: Front) -> None:
+        writes = proto.ChildWritePump(self._on_write) if self._replay_window is not None else None
         try:
             await self._safe_send(
                 front, proto.MsgType.HELLO,
@@ -568,7 +568,10 @@ class SessionHost:
                 if mtype == proto.MsgType.ACK:
                     self._on_ack(proto.unpack_u64(payload))
                 elif mtype == proto.MsgType.WRITE:
-                    await self._on_write(payload)
+                    if writes is None:
+                        await self._on_write(payload)
+                    else:
+                        writes.submit(payload)
                 elif mtype == proto.MsgType.STATUS:
                     self._last_reapable = proto.unpack_flag(payload)
                 elif mtype == proto.MsgType.DETACH:
@@ -591,6 +594,8 @@ class SessionHost:
         except proto.ProtocolError:
             log.warning("protocol error from frontend; dropping connection")
         finally:
+            if writes is not None:
+                await writes.close()
             front.closed = True
             if self._front is front:
                 self._front = None

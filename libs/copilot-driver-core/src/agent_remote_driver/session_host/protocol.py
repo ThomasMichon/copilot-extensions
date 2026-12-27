@@ -17,7 +17,7 @@ import asyncio
 import contextlib
 import enum
 import struct
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -264,15 +264,15 @@ class ReplayWindow:
         if self._frames < self._max_frames and self._bytes < self._high_water_bytes:
             self.available.set()
 
-    async def wait_for_space(self, child_alive: Callable[[], bool]) -> None:
-        while not self.available.is_set() and self._drain_timer is None:
+    async def wait_for_space(
+        self, child_alive: Callable[[], bool], output_at_eof: Callable[[], bool],
+    ) -> None:
+        while not self.available.is_set() and not output_at_eof():
             # Process.wait() can itself be blocked by a paused child pipe.
             if not child_alive():
                 self.begin_stop(asyncio.current_task())
-                break
             with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                await asyncio.wait_for(self.available.wait(), .10)
-        await self.available.wait()
+                await asyncio.wait_for(self.available.wait(), .05)
 
     def begin_stop(self, reader: asyncio.Task[None] | None) -> None:
         if self._drain_timer is None and reader is not None and not reader.done():
@@ -287,6 +287,35 @@ class ReplayWindow:
     def finish(self) -> None:
         if self._drain_timer is not None:
             self._drain_timer.cancel()
+
+
+class ChildWritePump:
+    """Keep ACK and TERMINATE readable while the child input pipe is paused."""
+
+    def __init__(self, write: Callable[[bytes], Awaitable[None]]) -> None:
+        self._write = write
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
+        self._bytes = 0
+        self._task: asyncio.Task[None] | None = None
+
+    def submit(self, payload: bytes) -> None:
+        if self._queue.full() or self._bytes + len(payload) > MAX_MESSAGE_BYTES:
+            raise ConnectionError("Session Host child input queue is full")
+        self._queue.put_nowait(payload)
+        self._bytes += len(payload)
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            await self._write(payload)
+            self._bytes -= len(payload)
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
 
 
 async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
