@@ -121,28 +121,45 @@ def resolve_shared_toolchain_dir(search_root: Path, *, create: bool = True) -> P
     return cache_dir / "build-tools"
 
 
+def _verify_single_toolchain_slot(
+    slot: Path, permissions: Any, *, seconds: float,
+) -> bool:
+    if not _is_ordinary_nonlink(slot) or not slot.is_dir():
+        return False
+    permissions.check(slot, private=True)
+    permissions.check_bytecode(slot, max_entries=100_000, seconds=seconds)
+    return True
+
+
 def verify_existing_toolchain_dir(
     toolchain_dir: Path, *, deadline: float | None = None,
 ) -> bool:
-    """Verify an existing toolchain directory and its parent are private and bytecode-clean."""
+    """Verify a toolchain slot, its parent, and any ``.<name>.alt-*`` siblings are private and bytecode-clean."""
     import prepare_runtime_source as preparation
     import source_preparation_process as preparation_process
 
-    if not os.path.lexists(toolchain_dir):
-        return True
     try:
-        if (
-            not _is_ordinary_nonlink(toolchain_dir.parent)
-            or not toolchain_dir.parent.is_dir()
-            or not _is_ordinary_nonlink(toolchain_dir)
-            or not toolchain_dir.is_dir()
-        ):
-            return False
+        parent = toolchain_dir.parent
+        alt_prefix = f".{toolchain_dir.name}.alt-"
+        alt_slots: list[Path] = []
+        if os.path.lexists(parent):
+            if not _is_ordinary_nonlink(parent) or not parent.is_dir():
+                return False
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    if entry.name.startswith(alt_prefix):
+                        alt_slots.append(Path(entry.path))
+        has_primary = os.path.lexists(toolchain_dir)
+        if not has_primary and not alt_slots:
+            return True
         permissions = preparation_process.procutil_module("python_cache_permissions")
-        permissions.check(toolchain_dir.parent, private=True)
-        permissions.check(toolchain_dir, private=True)
+        permissions.check(parent, private=True)
         seconds = preparation._remaining(deadline) if deadline is not None else 60.0
-        permissions.check_bytecode(toolchain_dir, max_entries=100_000, seconds=seconds)
+        if has_primary and not _verify_single_toolchain_slot(toolchain_dir, permissions, seconds=seconds):
+            return False
+        for alt in alt_slots:
+            if not _verify_single_toolchain_slot(alt, permissions, seconds=seconds):
+                return False
     except (ImportError, OSError, PermissionError, ValueError):
         return False
     return True
@@ -163,7 +180,13 @@ def find_reusable_toolchain_dir(
         pass
     if search_root is not None:
         shared = resolve_shared_toolchain_dir(search_root, create=False)
-        if shared is not None and shared.is_dir():
+        if shared is not None and (
+            shared.is_dir()
+            or any(
+                entry.name.startswith(f".{shared.name}.alt-")
+                for entry in os.scandir(shared.parent)
+            )
+        ):
             candidates.append(shared)
     for candidate in candidates:
         if verify_existing_toolchain_dir(candidate, deadline=deadline):
@@ -191,47 +214,87 @@ def resolve_toolchain_with_fallback(
     return resolver(default_dir)
 
 
-def _declared_metadata_files(directory: Path) -> set[Path]:
-    """Return resolved declared README/license paths inside *directory*, refusing external ones."""
+def _declared_explicit_inputs(directory: Path) -> set[Path]:
+    """Return resolved declared metadata, package-data, and data-file paths inside *directory*."""
     pyproject_path = directory / "pyproject.toml"
     if not _is_ordinary_nonlink(pyproject_path) or not pyproject_path.is_file():
         return set()
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project = data.get("project")
-    if not isinstance(project, dict):
-        return set()
     raw_paths: list[str] = []
-    readme = project.get("readme")
-    if isinstance(readme, str):
-        raw_paths.append(readme)
-    elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
-        raw_paths.append(readme["file"])
-    lic = project.get("license")
-    if isinstance(lic, dict) and isinstance(lic.get("file"), str):
-        raw_paths.append(lic["file"])
-    license_files = project.get("license-files")
-    if isinstance(license_files, list):
-        for item in license_files:
-            if not isinstance(item, str):
-                continue
-            if any(ch in item for ch in ("*", "?", "[")):
-                for matched in directory.glob(item):
-                    if matched.is_file():
-                        raw_paths.append(matched.relative_to(directory).as_posix())
-            else:
-                raw_paths.append(item)
+    if isinstance(project, dict):
+        readme = project.get("readme")
+        if isinstance(readme, str):
+            raw_paths.append(readme)
+        elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
+            raw_paths.append(readme["file"])
+        lic = project.get("license")
+        if isinstance(lic, dict) and isinstance(lic.get("file"), str):
+            raw_paths.append(lic["file"])
+        license_files = project.get("license-files")
+        if isinstance(license_files, list):
+            for item in license_files:
+                if not isinstance(item, str):
+                    continue
+                if any(ch in item for ch in ("*", "?", "[")):
+                    for matched in directory.glob(item):
+                        if matched.is_file():
+                            raw_paths.append(matched.relative_to(directory).as_posix())
+                else:
+                    raw_paths.append(item)
+    tool = data.get("tool")
+    setuptools_cfg = tool.get("setuptools") if isinstance(tool, dict) else None
+    if isinstance(setuptools_cfg, dict):
+        packages_cfg = setuptools_cfg.get("packages")
+        find_cfg = packages_cfg.get("find") if isinstance(packages_cfg, dict) else None
+        where_raw = find_cfg.get("where") if isinstance(find_cfg, dict) else None
+        bases = [directory / w for w in where_raw if isinstance(w, str)] if isinstance(where_raw, list) else [directory / "src", directory]
+        package_data = setuptools_cfg.get("package-data")
+        if isinstance(package_data, dict):
+            for pkg_name, patterns in package_data.items():
+                if not isinstance(pkg_name, str) or not isinstance(patterns, list):
+                    continue
+                for base in bases:
+                    if not base.is_dir():
+                        continue
+                    pkg_roots = (
+                        [p for p in base.iterdir() if p.is_dir()]
+                        if pkg_name == "*"
+                        else [base.joinpath(*pkg_name.split("."))]
+                    )
+                    for pkg_root in pkg_roots:
+                        if not pkg_root.is_dir():
+                            continue
+                        for pattern in patterns:
+                            if not isinstance(pattern, str):
+                                continue
+                            if "\\" in pattern or pattern.startswith("/") or ".." in pattern.split("/"):
+                                raise ValueError(f"declared package-data pattern escapes project root: {pattern!r}")
+                            for matched in pkg_root.glob(pattern):
+                                if matched.is_file():
+                                    raw_paths.append(matched.relative_to(directory).as_posix())
+        data_files = setuptools_cfg.get("data-files")
+        if isinstance(data_files, dict):
+            for entries in data_files.values():
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, str):
+                            raw_paths.append(item)
     root_resolved = directory.resolve()
     declared: set[Path] = set()
     for rel in raw_paths:
         if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
-            raise ValueError(f"declared metadata file escapes project root: {rel!r}")
+            raise ValueError(f"declared build input escapes project root: {rel!r}")
         candidate = (directory / rel).resolve()
         if not candidate.is_relative_to(root_resolved):
-            raise ValueError(f"declared metadata file escapes project root: {rel!r}")
+            raise ValueError(f"declared build input escapes project root: {rel!r}")
         if not _is_ordinary_nonlink(directory / rel) or not candidate.is_file():
-            raise ValueError(f"declared metadata file is missing or linked: {rel!r}")
+            raise ValueError(f"declared build input is missing or linked: {rel!r}")
         declared.add(candidate)
     return declared
+
+
+_TOP_LEVEL_BUILD_DIRS = frozenset({"build", "dist"})
 
 
 def _build_tree_hash(directory: Path) -> str:
@@ -242,17 +305,20 @@ def _build_tree_hash(directory: Path) -> str:
 
     if not _is_ordinary_nonlink(directory) or not directory.is_dir():
         raise ValueError(f"build input directory is not an ordinary directory: {directory}")
-    declared_meta = _declared_metadata_files(directory)
+    declared_inputs = _declared_explicit_inputs(directory)
     sidecars = frozenset({SOURCE_FILE, "snapshot-provenance.json"})
+    nested_ignored = _PAYLOAD_IGNORE_DIR_NAMES - _TOP_LEVEL_BUILD_DIRS
     entries: dict[str, tuple[str, str]] = {}
     for path in sorted(directory.rglob("*")):
         rel_parts = path.relative_to(directory).parts
         resolved_path = path.resolve()
-        is_declared_meta = resolved_path in declared_meta
-        if not is_declared_meta:
+        is_declared = resolved_path in declared_inputs
+        if not is_declared:
             if ".test-runs" in rel_parts:
                 continue
-            if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
+            if len(rel_parts) >= 2 and rel_parts[0] in _TOP_LEVEL_BUILD_DIRS:
+                continue
+            if any(part in nested_ignored for part in rel_parts[:-1]):
                 continue
             if any(part.endswith(".egg-info") for part in rel_parts):
                 continue
@@ -260,17 +326,17 @@ def _build_tree_hash(directory: Path) -> str:
             raise ValueError(f"build input contains a symlink or reparse point: {path}")
         if not path.is_file():
             continue
-        if not is_declared_meta and len(rel_parts) == 1 and rel_parts[0] in sidecars:
+        if not is_declared and len(rel_parts) == 1 and rel_parts[0] in sidecars:
             continue
-        if not is_declared_meta and path.suffix in _PAYLOAD_IGNORE_SUFFIXES:
+        if not is_declared and path.suffix in _PAYLOAD_IGNORE_SUFFIXES:
             continue
         mode_str = f"{stat.S_IMODE(path.lstat().st_mode):04o}"
         entries[path.relative_to(directory).as_posix()] = (mode_str, hashlib.sha256(path.read_bytes()).hexdigest())
-    for meta_path in sorted(declared_meta):
-        rel = meta_path.relative_to(directory.resolve()).as_posix()
+    for extra_path in sorted(declared_inputs):
+        rel = extra_path.relative_to(directory.resolve()).as_posix()
         if rel not in entries:
-            mode_str = f"{stat.S_IMODE(meta_path.lstat().st_mode):04o}"
-            entries[rel] = (mode_str, hashlib.sha256(meta_path.read_bytes()).hexdigest())
+            mode_str = f"{stat.S_IMODE(extra_path.lstat().st_mode):04o}"
+            entries[rel] = (mode_str, hashlib.sha256(extra_path.read_bytes()).hexdigest())
     flattened = [field for rel in sorted(entries) for field in (rel, entries[rel][0], entries[rel][1])]
     return _hash_fields(*flattened)
 

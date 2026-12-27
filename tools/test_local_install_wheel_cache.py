@@ -728,3 +728,90 @@ def test_damaged_manager_embedded_metadata_in_sibling_treated_as_cache_miss(
     assert cache._try_cross_run_reuse(
         wm, tmp_path / "out", component="worktree-manager", reserved_names=set(),
     ) is None
+
+
+def test_verify_existing_toolchain_dir_rejects_unadmitted_alternate_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apps_root = _make_private_dir(tmp_path / "applications")
+    previous = _make_private_dir(apps_root / "prev-run")
+    _make_private_dir(previous / "inputs")
+    shared = wheel_cache.resolve_shared_toolchain_dir(apps_root)
+    assert shared is not None
+    _make_private_dir(shared)
+    alt = shared.parent / f".{shared.name}.alt-0123456789abcdef"
+    _make_private_dir(alt)
+
+    permissions = prep_proc.procutil_module("python_cache_permissions")
+    real_check = permissions.check
+
+    def reject_alt(path: Path, **kwargs: Any) -> Any:
+        if Path(path).resolve() == alt.resolve():
+            raise PermissionError("writable alternate slot")
+        return real_check(path, **kwargs)
+
+    monkeypatch.setattr(permissions, "check", reject_alt)
+    assert wheel_cache.verify_existing_toolchain_dir(shared) is False
+    assert wheel_cache.find_reusable_toolchain_dir(previous, search_root=apps_root) is None
+
+    # resolve_toolchain_with_fallback falls back to default_dir without executing shared/alt.
+    default_dir = tmp_path / "attempt" / "build-tools"
+    seen: list[Path] = []
+    fallback_lock = _local_toolchain(tmp_path)
+
+    def resolver(target: Path) -> locks.ToolchainLock:
+        seen.append(target)
+        return fallback_lock
+
+    assert wheel_cache.resolve_toolchain_with_fallback(default_dir, shared, resolver=resolver) is fallback_lock
+    assert seen == [default_dir]
+
+
+def test_intra_run_cache_key_distinguishes_declared_package_data_under_dist_dir(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    for folder, payload in (("copy-a", '{"mode": "a"}\n'), ("copy-b", '{"mode": "b"}\n')):
+        pkg = source / "plugins" / folder / "libs" / "shared-lib"
+        data_dir = pkg / "src" / "shared_lib" / "dist"
+        data_dir.mkdir(parents=True)
+        (pkg / "src" / "shared_lib" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (data_dir / "config.json").write_text(payload, encoding="utf-8")
+        (pkg / "pyproject.toml").write_text(
+            '[build-system]\nrequires = ["setuptools>=68", "wheel"]\nbuild-backend = "setuptools.build_meta"\n\n'
+            '[project]\nname = "shared-lib"\nversion = "1.0.0"\nrequires-python = ">=3.10"\n\n'
+            '[tool.setuptools.packages.find]\nwhere = ["src"]\n\n'
+            '[tool.setuptools.package-data]\nshared_lib = ["dist/*.json"]\n',
+            encoding="utf-8",
+        )
+    pkg_a = source / "plugins" / "copy-a" / "libs" / "shared-lib"
+    pkg_b = source / "plugins" / "copy-b" / "libs" / "shared-lib"
+    assert wheel_cache._build_tree_hash(pkg_a) != wheel_cache._build_tree_hash(pkg_b)
+
+    toolchain = _local_toolchain(tmp_path)
+    cache = wheel_cache.WheelBuildCache(
+        toolchain=toolchain,
+        candidate_root=source,
+        adopter=False,
+        search_roots=(),
+        deadline=time.monotonic() + 30.0,
+        directory_hash=bpa.directory_content_hash,
+    )
+    built: list[Path] = []
+
+    def fake_build(src: Path, out: Path) -> Path:
+        built.append(src)
+        out.mkdir(parents=True, exist_ok=True)
+        whl = out / "shared_lib-1.0.0-py3-none-any.whl"
+        whl.write_bytes(src.as_posix().encode("utf-8"))
+        return whl
+
+    cache.try_reuse_or_build(
+        pkg_a, tmp_path / "out-a", build_fn=lambda: fake_build(pkg_a, tmp_path / "out-a"),
+        reserved_names=set(), normalize_timestamps=True,
+    )
+    cache.try_reuse_or_build(
+        pkg_b, tmp_path / "out-b", build_fn=lambda: fake_build(pkg_b, tmp_path / "out-b"),
+        reserved_names=set(), normalize_timestamps=True,
+    )
+    assert built == [pkg_a, pkg_b]
+    assert cache.stats.intra_run_hits == 0
+    assert cache.stats.fresh_builds == 2
