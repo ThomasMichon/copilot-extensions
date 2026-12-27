@@ -185,13 +185,13 @@ def test_session_view_uses_each_native_id_and_refuses_conflicting_ownership(
     monkeypatch.setattr(profile_assignment, "assignment_for_session", lambda *_a: None)
     calls = _fake_peer(monkeypatch, {"version": 1, "sources": {}, "bridges": [
         _bridge_row("lab-wsl", "head", turn_state="autopilot_stopped", undelivered_inbox_depth=2),
-        _bridge_row("lab-wsl", "prior", turn_state="input_required"),
+        _bridge_row("lab-wsl", "prior", turn_state="input_required", turn_state_source="managed"),
         _bridge_row("lab-wsl", "collision", turn_state="busy"),
     ]})
     assert session_tracking_cli.cmd_list_sessions(Namespace()) == 0
     by_id = {row["id"]: row for row in json.loads(capfd.readouterr().out)["sessions"]}
     assert _fields(by_id["head"]) == ("autopilot_stopped", _STAMP, 2, "registration")
-    assert _fields(by_id["prior"]) == ("input_required", _STAMP, 0, "registration")
+    assert _fields(by_id["prior"]) == ("input_required", _STAMP, 0, "managed")
     assert _fields(by_id["collision"]) == (None, None, None, None)
     assert len(calls) == 1
 

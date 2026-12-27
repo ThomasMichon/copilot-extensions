@@ -187,7 +187,8 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
 - Turn evidence is separate from worktree lifecycle and liveness. JSON rows
   add `turn_state` (`busy`, `idle`, `input_required`, `autopilot_stopped`,
   `error`), `last_activity_at` (UTC ISO 8601), `undelivered_inbox_depth`
-  (nonnegative integer), and `turn_state_source` (`registration` or `mux`).
+  (nonnegative integer), and `turn_state_source` (`registration`, `managed`,
+  or `mux`).
   `null` means unknown; `0` is an observed empty inbox. The fleet makes one
   bounded, best-effort Bridge read, matches the exact Worktrees head by
   project, execution machine, worktree, and native session, and does not

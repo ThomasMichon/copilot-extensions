@@ -18,7 +18,7 @@ from worktree_identity import WorktreeMachineIdentityError, execution_machine_fr
 
 Identity = tuple[str, str, str, str]
 _STATES = frozenset({"busy", "idle", "input_required", "autopilot_stopped", "error"})
-_SOURCES = frozenset({"registration", "mux"})
+_SOURCES = frozenset({"registration", "managed", "mux"})
 _UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)")
 _UNKNOWN = dict.fromkeys(
     ("turn_state", "last_activity_at", "undelivered_inbox_depth", "turn_state_source"),
