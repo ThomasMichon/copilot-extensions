@@ -73,6 +73,14 @@ def prepare_runtime_candidate(provenance: dict[str, str] | None = None) -> None:
         }
     if Version(provenance["version"]) != Version(version):
         raise RuntimeError("Frozen package version differs from the requested runtime")
+    runtime_version = slot.name
+    if application and slot.name.casefold().startswith("~s-"):
+        from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+        binding = runtime_slot_paths(environment)
+        if binding is None:
+            raise RuntimeError("Candidate preparation could not resolve its runtime slot identity")
+        runtime_version = binding[0]
 
     source = json.loads(provenance["deployment_source"])
     if "frozen_plugin" in provenance and not (
@@ -103,7 +111,7 @@ def prepare_runtime_candidate(provenance: dict[str, str] | None = None) -> None:
         **provenance,
         "deployment_source": json.dumps(source),
         "version": provenance["version"],
-        "runtime_version": slot.name,
+        "runtime_version": runtime_version,
         "build_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "runtime_generation": uuid.uuid4().hex,
     }

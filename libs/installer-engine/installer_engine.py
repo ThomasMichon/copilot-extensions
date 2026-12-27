@@ -66,6 +66,7 @@ from installer_engine_health import (
     verify_installed_inputs as verify_installed_inputs,
     verify_application_wheels as verify_application_wheels,
 )
+from installer_engine_short_slot import CandidatePaths, ShortApplicationSlot
 
 _ProgressOptions = TypedDict("_ProgressOptions", {"on_progress": Callable[[], None]}, total=False)
 _SourceFileOptions = TypedDict(
@@ -640,6 +641,7 @@ def numbered_candidate(
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None,
     application: Path | None = None, closed_wheel_source: bool = False,
     nested_environment: bool = False, source_wheel_cache_root: Path | None = None,
+    short_application_slot: bool = False,
     expected_payload_hash: str | None = None,
     wait_timeout: float = 180, child_timeout: float = 180,
     progress: Callable[[str], None] | None = None, diagnostics: bool = False,
@@ -660,6 +662,7 @@ def numbered_candidate(
         extras=extras, local_packages=local_packages, wheel_inputs=wheel_inputs,
         application=application, closed_wheel_source=closed_wheel_source,
         nested_environment=nested_environment, source_wheel_cache_root=source_wheel_cache_root,
+        short_application_slot=short_application_slot,
         expected_payload_hash=expected_payload_hash, diagnostics=diagnostics,
         wait_timeout=wait_timeout, child_timeout=child_timeout, progress=progress,
     )
@@ -693,6 +696,7 @@ def _candidate(
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None,
     application: Path | None = None, closed_wheel_source: bool = False,
     nested_environment: bool = False, source_wheel_cache_root: Path | None = None,
+    short_application_slot: bool = False,
     expected_payload_hash: str | None = None,
     wait_timeout: float = 180, child_timeout: float = 180,
     progress: Callable[[str], None] | None = None, diagnostics: bool = False,
@@ -705,6 +709,8 @@ def _candidate(
             progress(phase)
 
     report("source-admission")
+    if short_application_slot and root.absolute() != root.resolve():
+        raise ValueError("Short staging requires a canonical application root.")
     root = root.resolve()
     if type(closed_wheel_source) is not bool or closed_wheel_source and (
         dev_owner is not None or not isinstance(wheel_inputs, (WheelInstallInputs, WheelReuseInputs))
@@ -718,10 +724,13 @@ def _candidate(
         dev_owner is not None or not isinstance(wheel_inputs, (WheelInstallInputs, WheelReuseInputs))
     ):
         raise ValueError("Application construction requires immutable inspected wheel inputs")
+    if short_application_slot and (application is None or reuse_generations):
+        raise ValueError("Short staging requires an exact immutable application generation.")
+    short = ShortApplicationSlot(root, version) if short_application_slot else None
     _assert_source_pin(plugin, expected_source_identity)
     extras = _selected_extras(plugin, extras)
     def installed_python(slot: Path) -> Path | None:
-        python = runtime.slot_python(root, slot.name)
+        python = runtime._slot_python_at(slot) if short is not None else runtime.slot_python(root, slot.name)
         if nested_environment and (
             python is None or python.parent.parent != slot / ".venv"
         ):
@@ -795,16 +804,14 @@ def _candidate(
                 ):
                     version = generation
                     break
-        decision = runtime.check_admission(root, version, payload_hash=inputs.payload_hash)
+        paths = CandidatePaths(runtime, root, version, application, short)
+        decision = paths.admission(inputs.payload_hash)
         _refuse(decision, version)
         if isinstance(wheel_inputs, WheelReuseInputs) and decision != runtime.ADMIT_REUSE:
             raise HealthRepairRequired("Existing wheel evidence cannot construct a missing runtime")
         if decision == runtime.ADMIT_REUSE:
             report("reuse-retention")
-            with runtime.retention_custody(
-                root, version, payload_hash=inputs.payload_hash,
-                timeout=_lease_timeout(inputs, wait_timeout),
-            ) as (slot, descriptor):
+            with paths.retain(inputs.payload_hash, _lease_timeout(inputs, wait_timeout)) as (slot, descriptor):
                 if expected_payload_hash is not None:
                     _revalidate_input_content(inputs)
                 _assert_source_pin(plugin, expected_source_identity)
@@ -837,14 +844,13 @@ def _candidate(
                 _assert_source_pin(plugin, expected_source_identity)
                 if dev_owner is not None:
                     _check_dev_owner(root, dev_owner)
-                decision = runtime.check_admission(root, version, payload_hash=inputs.payload_hash)
+                decision = paths.admission(inputs.payload_hash)
                 _refuse(decision, version)
                 reused = decision == runtime.ADMIT_REUSE
                 if not reused:
                     # Clean only a pre-existing unready partial slot so fresh installs avoid
                     # zero-timeout publication-lock contention while keeping protected slots safe.
-                    slot_exists = os.path.lexists(_native_retained_path(runtime.version_dir(root, version)))
-                    slot = runtime.slot(root, version, clean_incomplete=slot_exists)
+                    slot = paths.create()
                     completed = False
                     try:
                         environment = slot / ".venv" if application is not None or nested_environment else slot
@@ -951,13 +957,11 @@ def _candidate(
                         _assert_source_pin(plugin, expected_source_identity)
                         if dev_owner is not None:
                             _check_dev_owner(root, dev_owner)
-                        runtime.mark_complete(
-                            root, version, payload_hash=inputs.payload_hash, dev_owner=dev_owner,
-                        )
+                        paths.complete(inputs.payload_hash, dev_owner)
                         completed = True
                         report("runtime-complete")
                     except BaseException:
-                        if not completed:
+                        if not completed and short is None:
                             try:
                                 runtime.discard_failed_candidate(root, version)
                             except Exception as cleanup_error:
@@ -966,10 +970,7 @@ def _candidate(
                 # Transfer to retention while construction is still owned. The
                 # caller never joins cutover coordination holding construction.
                 slot, retention_descriptor = construction.enter_context(
-                    runtime.retention_custody(
-                        root, version, payload_hash=inputs.payload_hash,
-                        timeout=_lease_timeout(inputs, wait_timeout),
-                    )
+                    paths.retain(inputs.payload_hash, _lease_timeout(inputs, wait_timeout)),
                 )
             if reused:
                 if expected_payload_hash is not None:
