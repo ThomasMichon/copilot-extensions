@@ -47,7 +47,10 @@ length prefix). It preserves child-frame sequence numbers, application ACKs,
 detach/reattach, a separate read-only inspection exchange, and explicit stop
 with terminal liveness after final output. On opt-in headless Hosts, a full
 replay window applies child-output backpressure rather than discarding unacked
-frames. ACKs release that window. Clients may select `tcp-frame` explicitly
+frames. ACKs release that window. Explicit termination gives final output a
+bounded drain; if it cannot complete, the client receives an incomplete-drain
+error rather than a successful terminal marker. No output is implicitly ACKed.
+Clients may select `tcp-frame` explicitly
 for older receivers; a refused or malformed upgrade never triggers fallback.
 
 The default compact zipapp remains a dependency-free TCP receiving export.

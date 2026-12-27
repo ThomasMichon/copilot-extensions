@@ -175,7 +175,7 @@ def _websocket_sources() -> tuple[tuple[str, bytes], ...]:
     )
 
 
-def _sources(legacy: bool, websocket: bool) -> tuple[tuple[str, bytes], ...]:
+def _sources(legacy: bool, websocket: bool = False) -> tuple[tuple[str, bytes], ...]:
     from agent_remote_driver.bridge_extension import extension_sources
 
     if legacy and websocket:

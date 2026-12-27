@@ -95,18 +95,21 @@ class _WebSocketFront(Front):
         self._messages = channel
         self.done = asyncio.Event()
         self.replied = False
+        self.incomplete = False
 
     async def receive(self) -> proto.Message | None:
         return await self._messages.receive()
 
     async def send(self, mtype: proto.MsgType, payload: bytes = b"") -> None:
+        if mtype == proto.MsgType.DRAIN_INCOMPLETE:
+            self.incomplete = True
         try:
             await self._messages.send(mtype, payload)
         except ConnectionError:
             self.close()
             raise
         self.replied = True
-        if mtype == proto.MsgType.LIVENESS:
+        if mtype in (proto.MsgType.LIVENESS, proto.MsgType.DRAIN_INCOMPLETE):
             self.close()
 
     def close(self) -> None:
@@ -159,7 +162,9 @@ class DirectWebSocket(LoopbackWebSocket):
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            if not front.replied:
+            if front.incomplete:
+                code, reason = 1011, "Host output drain incomplete"
+            elif not front.replied:
                 code, reason = 1013, "Host controller unavailable"
         except WebSocketMessageError as error:
             code, reason = error.code, str(error)

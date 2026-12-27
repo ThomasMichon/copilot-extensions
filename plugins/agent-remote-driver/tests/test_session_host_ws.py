@@ -100,7 +100,7 @@ async def direct(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Direct]:
     child = _Child()
     host = SessionHost(
         cast(ChildProcess, child), nonce="fixture-direct", lifetime_policy="acp",
-        replay_window=ReplayWindow(max_frames=2),
+        replay_window=ReplayWindow(max_frames=2, drain_timeout=.10),
     )
     tcp = await host.serve()
     websocket = DirectWebSocket(host, "fixture-direct")
@@ -155,6 +155,33 @@ async def test_direct_host_replays_only_unacked_frames_and_drains_after_explicit
         assert not second.child_alive
     finally:
         await second.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_direct_terminate_cannot_wait_forever_for_ack_of_a_full_window(
+    direct: Direct, disconnect: bool,
+) -> None:
+    child, host, _, support, facts = direct
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        child.stdout.feed_data(b"one\ntwo\nthree\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (1, b"one\n")
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (2, b"two\n")
+        await client.terminate()
+        await asyncio.wait_for(child.done.wait(), 2)
+        if disconnect:
+            await client.close()
+        else:
+            with pytest.raises(ConnectionError, match="output drain incomplete"):
+                await asyncio.wait_for(anext(client.frames(), None), 2)
+            assert not client.child_alive
+        await asyncio.wait_for(host.wait_child(), 2)
+        assert host.child_exit_code == 0 and host.ack_cursor == 0
+        assert host.buffered_seqs == [1, 2]
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

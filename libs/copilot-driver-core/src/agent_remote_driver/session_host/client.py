@@ -101,6 +101,10 @@ class HostConnection(ABC):
                 self._child_alive, self._child_exit = proto.unpack_liveness(payload)
                 if not self._child_alive:
                     return
+            elif mtype == proto.MsgType.DRAIN_INCOMPLETE:
+                if len(payload) == 5 and payload[0] == 0:
+                    self._child_alive, self._child_exit = proto.unpack_liveness(payload)
+                raise ConnectionError("Session Host output drain incomplete")
 
     async def ack(self, seq: int) -> None:
         await self._channel.send(proto.MsgType.ACK, proto.pack_u64(seq))

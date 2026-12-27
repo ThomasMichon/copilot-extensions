@@ -34,7 +34,7 @@ from . import host_auth
 from . import host_shutdown
 from . import osutil
 from . import protocol as proto
-from .front import Front, ReplayWindow, StreamFront as _Front
+from .front import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front, close_child_pipes
 from .host_custody import boot_id, process_start_ticks
 from .host_peer import _peer_uid
 
@@ -65,13 +65,6 @@ class ChildProcess(Protocol):
     def returncode(self) -> int | None: ...
 
     async def wait(self) -> int: ...
-
-
-class _AcpFrontProtocol(asyncio.StreamReaderProtocol):
-    def eof_received(self) -> bool:
-        super().eof_received()
-        # A detached controller must also release a backpressured child write.
-        return False
 
 
 class SessionHost:
@@ -251,7 +244,15 @@ class SessionHost:
     # -- child reader ------------------------------------------------------
     async def _reader_loop(self) -> None:
         if self._shutdown is None:
-            await self._forward_child()
+            try:
+                await self._forward_child()
+            except asyncio.CancelledError:
+                if self._replay_window is None or not self._replay_window.expired:
+                    raise
+                await self._report_incomplete_drain()
+            finally:
+                if self._replay_window is not None:
+                    self._replay_window.finish()
             return
         # Shutdown is finished only once the final frames are relayed.
         with self._shutdown.forwarding():
@@ -292,7 +293,9 @@ class SessionHost:
             code = -1
         await self._relay_exit(code)
 
-    async def _relay_exit(self, code: int) -> None:
+    def _record_exit(self, code: int) -> None:
+        if self._child_done.is_set():
+            return
         self._child_exit = code
         self._child_done.set()
         if self._on_child_exit is not None:
@@ -300,6 +303,28 @@ class SessionHost:
                 self._on_child_exit(self._child_exit)
             except Exception:
                 log.warning("failed to publish child exit state", exc_info=True)
+
+    async def _report_incomplete_drain(self) -> None:
+        close_child_pipes(self._child)
+        code = self._child.returncode
+        if code is None:
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                code = await asyncio.wait_for(self._child.wait(), 1)
+        if code is not None:
+            self._record_exit(code)
+        if (front := self._front) is not None:
+            payload = b"" if code is None else proto.pack_liveness(False, code)
+            try:
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(self._safe_send(front, proto.MsgType.DRAIN_INCOMPLETE, payload), 1)
+            finally:
+                front.close()
+        log.warning("Session Host output drain incomplete")
+        if code is None:
+            raise RuntimeError("Session Host child exit unconfirmed")
+
+    async def _relay_exit(self, code: int) -> None:
+        self._record_exit(code)
         front = self._front
         if front is not None and not front.closed:
             await self._flush_front(front)
@@ -563,6 +588,8 @@ class SessionHost:
                         # A v2 front stays for copilot's final frames.
                         self._shutdown.start()
                         continue
+                    if self._replay_window is not None:
+                        self._replay_window.begin_stop(self._reader_task)
                     await self._terminate_child()
                     if self._lifetime_policy == "legacy":
                         break
@@ -886,7 +913,7 @@ class SessionHost:
                 if self._lifetime_policy != "legacy":
                     loop = asyncio.get_running_loop()
                     self._server = await loop.create_server(
-                        lambda: _AcpFrontProtocol(
+                        lambda: AcpFrontProtocol(
                             asyncio.StreamReader(limit=proto.MAX_MESSAGE_BYTES),
                             self._accept_front,
                         ),

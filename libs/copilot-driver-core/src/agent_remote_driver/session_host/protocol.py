@@ -56,6 +56,7 @@ class MsgType(bytes, enum.Enum):
                        # execution-preference JSON (legacy clients ignore tail)
     FRAME = b"F"       # payload: u64 seq + raw ACP frame bytes (verbatim)
     LIVENESS = b"L"    # payload: u8 alive(1/0) + u32 exit_code
+    DRAIN_INCOMPLETE = b"I"  # empty if exit unconfirmed, otherwise dead LIVENESS payload
     PONG = b"!"        # bounded versioned snapshot + echoed inspection nonce
     RESPONSE = b"R"    # v2 second message: c2, launch id, generation, mac_h
     TERMINATED = b"X"  # v2 terminal ack: launch id, drain status, remaining, mac_t
