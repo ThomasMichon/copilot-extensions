@@ -4,14 +4,73 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+import importlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+
+class FixtureUnsettled(RuntimeError):
+    """The container owner must settle the installer before fixture removal."""
+
+
+def require_isolated_guest() -> None:
+    if not any(Path(marker).is_file() for marker in ("/.dockerenv", "/run/.containerenv")):
+        raise ValueError("a disposable Linux container is required before running the installer")
+    init = Path("/proc/1/comm").read_text(encoding="utf-8").strip()
+    if init not in {"docker-init", "tini", "dumb-init"} or {
+        name for _, name in socket.if_nameindex()
+    } != {"lo"}:
+        raise ValueError("the container requires its own reaping init and loopback-only networking")
+
+
+@contextmanager
+def fixture_directory(prepared: Path) -> Iterator[Path]:
+    directory = Path(tempfile.mkdtemp(prefix="mcp-legacy-", dir=prepared))
+    unsettled = False
+    try:
+        yield directory
+    except FixtureUnsettled:
+        unsettled = True
+        raise
+    finally:
+        if not unsettled:
+            shutil.rmtree(directory)
+
+
+def run_installer(
+    run_owned: Callable[..., subprocess.CompletedProcess[str]],
+    command: list[str], env: dict[str, str], home: Path, action: str,
+) -> None:
+    settled = False
+
+    def confirm_settlement() -> None:
+        nonlocal settled
+        settled = True
+
+    try:
+        result = run_owned(
+            command, cwd=home, env=env, timeout=120,
+            max_stdout_bytes=131_072, max_stderr_bytes=131_072,
+            on_settled=confirm_settlement,
+        )
+    except Exception as exc:
+        if not settled:
+            raise FixtureUnsettled(f"legacy {action} settlement unconfirmed; fixture retained") from exc
+        raise
+    if not settled:
+        raise FixtureUnsettled(f"legacy {action} settlement unconfirmed; fixture retained")
+    if result.returncode:
+        raise ValueError(f"legacy {action} failed:\n{result.stdout}\n{result.stderr}")
 
 
 def names(path: Path) -> set[str]:
@@ -70,6 +129,30 @@ def observe(
     }
 
 
+def preserved_controls(
+    root: Path, entries: set[str],
+) -> dict[str, tuple[int, int, int, bytes | None]]:
+    result: dict[str, tuple[int, int, int, bytes | None]] = {}
+    for name in names(root) & entries:
+        path = root / name
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_size <= 65_536:
+            contents = path.read_bytes()
+        elif stat.S_ISDIR(info.st_mode):
+            contents = None
+        else:
+            raise ValueError(f"unsupported preserved fixture entry: {name}")
+        result[name] = (info.st_dev, info.st_ino, info.st_mode, contents)
+    return result
+
+
+def verify_preserved_controls(
+    root: Path, controls: dict[str, tuple[int, int, int, bytes | None]],
+) -> None:
+    if preserved_controls(root, set(controls)) != controls:
+        raise ValueError("uninstall removed or changed an observed coordination entry")
+
+
 def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
     manifest = json.loads((payload / "plugin.json").read_text(encoding="utf-8"))
     profile = json.loads((payload / "scripts/uninstall-profile.json").read_text(encoding="utf-8"))
@@ -83,15 +166,15 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
     root = home / ".agent-mcp"
     env = install_environment(home, scratch, prepared)
     command = ["bash", str(marketplace / "scripts" / "init.sh")]
+    sys.path.insert(0, str(payload / "libs/agent-procutil/src"))
+    owner = importlib.import_module("agent_procutil.owned_process")
 
     def run(action: str) -> None:
-        result = subprocess.run(
+        run_installer(
+            owner.run_caller_owned,
             [*command, action, "--install-dir", str(root)],
-            cwd=home, env=env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=120,
+            env, home, action,
         )
-        if result.returncode:
-            raise ValueError(f"legacy {action} failed:\n{result.stdout}\n{result.stderr}")
 
     run("install")
     contract = profile["contract"]
@@ -106,16 +189,20 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(content)
 
-    run("uninstall")
-    retained = names(root) - {"bin", "bridges"}
     preserved = {
         name
         for effect in contract["effects"].values()
         if effect["scope"] == "runtime-root" and effect["disposition"] == "preserve"
         for name in effect["entries"]
     }
+    controls = preserved_controls(root, preserved)
+    if not controls:
+        raise ValueError("the fresh install exposed no declared preservation controls")
+    run("uninstall")
+    retained = names(root) - {"bin", "bridges"}
     if retained - preserved:
         raise ValueError(f"unexpected runtime entries after uninstall: {sorted(retained - preserved)}")
+    verify_preserved_controls(root, controls)
     if (
         names(root / "bin") != {"operator-control"} or names(root / "bridges") != {"fixture.txt"}
         or names(home / ".local" / "bin")
@@ -126,24 +213,27 @@ def qualify(payload: Path, scratch: Path, prepared: Path) -> dict[str, object]:
     return {
         "version": manifest["version"], "profile_revision": profile["revision"],
         **report, "retained_root_entries": sorted(retained | {"bin", "bridges"}),
+        "verified_preserved_entries": sorted(controls),
+        "declared_preserved_not_observed": sorted(preserved - controls.keys()),
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("payload", type=Path, help="unmodified packaged Agent MCP release directory")
     parser.add_argument("--scratch", type=Path, required=True, help="existing private fixture directory")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if sys.platform != "linux":
         parser.error("this portfolio qualifies native POSIX install and uninstall on Linux")
     try:
+        require_isolated_guest()
         prepared = args.scratch.resolve(strict=True)
         owner = prepared.stat()
         if owner.st_uid != os.getuid() or owner.st_mode & 0o077:
             raise ValueError("scratch must be a private directory owned by the caller")
-        with tempfile.TemporaryDirectory(prefix="mcp-legacy-", dir=prepared) as scratch:
-            report = qualify(args.payload.resolve(strict=True), Path(scratch), prepared)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        with fixture_directory(prepared) as scratch:
+            report = qualify(args.payload.resolve(strict=True), scratch, prepared)
+    except (FixtureUnsettled, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"check-mcp-legacy-footprint: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, sort_keys=True))

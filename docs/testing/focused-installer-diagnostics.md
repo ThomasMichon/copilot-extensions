@@ -32,10 +32,10 @@ adding caller coverage does not extend any item, group or aggregate deadline.
 
 ## Agent MCP legacy footprint
 
-In a disposable Linux guest with a private process namespace and an init that
-reaps child processes, with prepared
-`uv`, and private writable `python` and `uv-cache` stores under the scratch
-directory, qualify an unmodified packaged Agent MCP payload from Main:
+In a disposable Linux container with its own reaping init and loopback-only
+networking (for example, Docker `--init --network none`), use prepared `uv` and
+private writable `python` and `uv-cache` stores under the scratch directory.
+Qualify an unmodified packaged Agent MCP payload from Main with:
 
 ```bash
 python tools/check-mcp-legacy-footprint.py <packaged-agent-mcp> --scratch <private-test-directory>
@@ -45,7 +45,9 @@ The probe runs the actual legacy installer and uninstall in a fresh private
 home with serving disabled. It compares the observed runtime root, resolver
 directory and user command directory with `uninstall-profile.json`, lists
 declared paths not emitted by this install choice, and verifies that generated
-commands disappear while coordination and fixture user data remain. A live
+commands disappear while the observed coordination entries retain their
+identities and fixture user data retains its bytes. Unconfirmed descendant
+cleanup retains the fixture directory until the container owner settles it. A live
 unattributed process is still a refusal; do not stop it to make this test
 pass. This optional check does not qualify Windows or the Manager-owned
 footprint, and is not a contributor PR prerequisite.
