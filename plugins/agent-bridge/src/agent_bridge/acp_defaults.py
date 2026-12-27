@@ -130,8 +130,9 @@ async def prepare_caller_acp_options(
 def driver_acp_meta(meta: Mapping[str, Any], fallback_cwd: str) -> dict[str, Any]:
     """Extract target/caller metadata from a Core v2 session record for ACP defaults."""
     from .core_v2.session_view import deserialize_spawn_target
+    from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
     from .transport import _is_agent_containers_target
-    from .venue_plugins import bind_controller_context
+    from .venue_plugins import bind_controller_context, with_controller_origin
 
     raw_target = meta.get("target")
     target = (
@@ -146,12 +147,28 @@ def driver_acp_meta(meta: Mapping[str, Any], fallback_cwd: str) -> dict[str, Any
     raw_caller_sid = meta.get("caller_session_id")
     caller_sid = raw_caller_sid if isinstance(raw_caller_sid, str) and raw_caller_sid else None
     if target is not None and (caller_id or caller_owner_ref or caller_sid):
-        target = bind_controller_context(
-            target,
-            caller_id=caller_id,
-            caller_owner_ref=caller_owner_ref,
-            caller_session_id=caller_sid,
+        existing_venue = target.venue if isinstance(target.venue, Mapping) else {}
+        existing_overrides = existing_venue.get(_REQUEST_OVERRIDES_KEY)
+        has_origin = (
+            isinstance(existing_overrides, Mapping)
+            and "controller_worktree_origin" in existing_overrides
         )
+        legacy_affinity = (
+            not has_origin
+            and target.caller_owner_ref is None
+            and caller_owner_ref is None
+            and target.caller_worktree is not None
+            and target.caller_worktree == caller_id
+        )
+        if legacy_affinity:
+            target = with_controller_origin(target, "affinity", caller_session_id=caller_sid)
+        else:
+            target = bind_controller_context(
+                target,
+                caller_id=caller_id,
+                caller_owner_ref=caller_owner_ref,
+                caller_session_id=caller_sid,
+            )
     venue = target.venue if target is not None and isinstance(target.venue, Mapping) else {}
     is_remote = bool(
         target is not None

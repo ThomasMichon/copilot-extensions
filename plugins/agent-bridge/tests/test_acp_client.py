@@ -1546,6 +1546,38 @@ def test_plain_ssh_launch_with_raw_caller_worktree_affinity_id_does_not_fail() -
     assert hint is None
 
 
+def test_driver_acp_meta_preserves_legacy_affinity_and_retains_explicit_validation() -> None:
+    from agent_bridge.acp_defaults import driver_acp_meta, prepare_driver_acp_options
+    from agent_bridge.core_v2.acp_driver import AcpDriverConfig, _default_acp_client_factory
+    from agent_bridge.core_v2.session_view import serialize_spawn_target
+    from agent_bridge.transport import SpawnTarget
+
+    # 1. Legacy affinity shape: persisted plain-SSH target where caller_worktree
+    # equals opaque caller_id with no owner or controller-origin metadata.
+    legacy_ssh = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="opaque-caller-wt",
+    )
+    legacy_meta = driver_acp_meta(
+        {"target": serialize_spawn_target(legacy_ssh), "caller_id": "opaque-caller-wt"},
+        "/remote/ws",
+    )
+    legacy_cfg = AcpDriverConfig(cwd="/remote/ws", **legacy_meta)
+    opts = _run(prepare_driver_acp_options(legacy_cfg, _default_acp_client_factory))
+    assert "repo_root" not in opts
+
+    # 2. Explicit invalid caller_worktree (distinct from caller_id) still fails validation.
+    explicit_bad = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="not-a-valid-dir",
+    )
+    bad_meta = driver_acp_meta(
+        {"target": serialize_spawn_target(explicit_bad), "caller_id": "other-caller"},
+        "/remote/ws",
+    )
+    bad_cfg = AcpDriverConfig(cwd="/remote/ws", **bad_meta)
+    with pytest.raises(RuntimeError, match="Venue controller context could not be verified"):
+        _run(prepare_driver_acp_options(bad_cfg, _default_acp_client_factory))
+
+
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
