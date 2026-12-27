@@ -86,6 +86,10 @@ class _NoteReceiver(Protocol):
     def add_note(self, note: str) -> None: ...
 
 
+class _TerminalCleanupAttachment(Protocol):
+    terminal_cleanup_error: BaseException
+
+
 class _DriverLog(TypedDict):
     name: str
     bytes: int
@@ -687,8 +691,6 @@ def _witness(
     shell: str, stub: Path, env: dict[str, str], project: Path, diagnostics: Path,
     manager_python: Path, engine_python: Path, *, control: bool = False,
 ) -> dict[str, Any]:
-    from plugin_test_containment import UnreapedProcessError
-
     label = shell + ("-negative" if control else "")
     fault_directory = diagnostics / (label + "-faults")
     fault_directory.mkdir()
@@ -702,7 +704,7 @@ def _witness(
         descendants: dict[int, tuple[str, object]] = {}
         observations: dict[str, Any] = {}
         next_probe = 0.0
-        query_unreaped = None
+        terminal_evidence_missing = False
 
         def wait(predicate: Callable[[], bool], label: str) -> None:
             deadline = min(time.monotonic() + 30, _WORK_DEADLINE or float("inf"))
@@ -777,38 +779,54 @@ def _witness(
             except (OSError, RuntimeError, ValueError):
                 pass
             else:
-                try:
-                    _retain_consumer_fault(
-                        diagnostics, label, receipt, observations, earliest=wall_started, env=env, project=project,
-                    )
-                except UnreapedProcessError as cleanup:
-                    query_unreaped = cleanup
-                    raise
+                _retain_consumer_fault(
+                    diagnostics, label, receipt, observations, earliest=wall_started, env=env, project=project,
+                )
             raise
         finally:
-            try:
+            from plugin_test_containment import UnreapedProcessError
+
+            pending = sys.exc_info()[1]
+
+            def retain_terminal_evidence(write: Callable[[], object]) -> None:
+                nonlocal terminal_evidence_missing
                 try:
-                    (diagnostics / (label + ".terminal.txt")).write_bytes(bytes(console.output))
-                    (diagnostics / (label + ".processes.json")).write_text(json.dumps({
+                    write()
+                except UnreapedProcessError:
+                    raise
+                except (OSError, RuntimeError, ValueError):
+                    if pending is None:
+                        raise
+                    terminal_evidence_missing = True
+
+            try:
+                retain_terminal_evidence(lambda: (diagnostics / (label + ".terminal.txt")).write_bytes(
+                    bytes(console.output),
+                ))
+                retain_terminal_evidence(lambda: (diagnostics / (label + ".processes.json")).write_text(
+                    json.dumps({
                         "expected_manager": str(manager_python), "expected_engine": str(engine_python),
                         "observed": observations,
-                    }), encoding="utf-8")
-                finally:
-                    if console.job is not None:
+                    }), encoding="utf-8",
+                ))
+            finally:
+                if console.job is not None:
+                    try:
                         _confirm_job_empty(console.job, 5, label)
+                    except UnreapedProcessError as cleanup:
+                        if not isinstance(pending, UnreapedProcessError):
+                            raise
+                        cast(_TerminalCleanupAttachment, pending).terminal_cleanup_error = cleanup
+                        cast(_NoteReceiver, pending).add_note("Independent terminal Job cleanup was also unconfirmed")
+                    else:
                         console.job = None
-                (diagnostics / (label + ".custody.json")).write_text(json.dumps({
+            if console.job is None:
+                retain_terminal_evidence(lambda: (diagnostics / (label + ".custody.json")).write_text(json.dumps({
                     "pid": console.process.pid, "birth": console.birth(console.process.process),
                     "native_job_empty": True,
-                }), encoding="utf-8")
-            except UnreapedProcessError as cleanup:
-                if query_unreaped is None:
-                    raise
-                raise query_unreaped from cleanup
-            except (OSError, RuntimeError, ValueError):
-                if query_unreaped is None:
-                    raise
-                cast(_NoteReceiver, query_unreaped).add_note("Terminal diagnostics could not be retained")
+                }), encoding="utf-8"))
+            if terminal_evidence_missing and pending is not None:
+                cast(_NoteReceiver, pending).add_note("Terminal diagnostics could not be retained")
 
 
 def _environment(root: Path) -> dict[str, str]:
@@ -1308,8 +1326,13 @@ def test_unreaped_fault_query_and_terminal_diagnostics_io_failure_keep_cleanup_i
         with monkeypatch.context() as variant:
             variant.setattr(Path, "write_bytes", record_bytes)
             variant.setattr(Path, "write_text", record_text)
-            _consumer_exit_case(root, variant, pending=False, confirmed=True, diagnostic_unreaped=True)
-        assert writes == [filename]
+            for diagnostic_unreaped in (False, True):
+                case = root / str(diagnostic_unreaped)
+                case.mkdir()
+                _consumer_exit_case(
+                    case, variant, pending=False, confirmed=True, diagnostic_unreaped=diagnostic_unreaped,
+                )
+        assert writes == [filename, filename]
 
 
 def test_unreaped_fault_query_preserves_an_independent_failed_terminal_job(
@@ -1344,6 +1367,7 @@ def _consumer_exit_case(
     import _terminal_console_fixture
     import pytest
     from agent_procutil import _terminal_offer
+    from agent_procutil.owned_process import OwnedCleanupError
     from plugin_test_containment import UnreapedProcessError
 
     if shell == "cmd" and "COMSPEC" not in os.environ:
@@ -1359,6 +1383,11 @@ def _consumer_exit_case(
     cleaned: list[bool] = []
     closed: list[bool] = []
     query_job = object()
+    query_resource = object()
+    query_retries: list[float] = []
+    query_cleanup = OwnedCleanupError(
+        None, query_job, cleanup_resources=(("query-output", query_resource),), cleanup_retry=query_retries.append,
+    )
     query_failure = UnreapedProcessError("owned query cleanup unconfirmed", job=cast("JobHandle", query_job))
     terminal_failures: list[UnreapedProcessError] = []
 
@@ -1443,7 +1472,7 @@ def _consumer_exit_case(
             assert owners == {101: {"birth": 1020, "image": r"C:\fixture\python.exe"}}
             assert not cleaned
             if diagnostic_unreaped:
-                raise query_failure
+                raise query_failure from query_cleanup
             if diagnostic_fails:
                 raise OSError("controlled diagnostic output failure")
             return {"status": "matched", "events": [{"pid": 101, "module": "sample.dll"}]}
@@ -1463,8 +1492,14 @@ def _consumer_exit_case(
     assert cleaned == [True] and closed == ([] if terminal_unreaped else [True])
     if diagnostic_unreaped:
         assert caught.value is query_failure and query_failure.job is query_job
+        assert caught.value.__cause__ is query_cleanup
     if terminal_unreaped:
-        assert len(terminal_failures) == 1 and caught.value.__cause__ is terminal_failures[0]
+        assert len(terminal_failures) == 1
+        assert cast(_TerminalCleanupAttachment, caught.value).terminal_cleanup_error is terminal_failures[0]
+        assert query_cleanup.cleanup_resources == (("query-output", query_resource),)
+        deadline = time.monotonic() + 5
+        query_cleanup.retry_cleanup(deadline=deadline)
+        assert query_retries == [deadline]
     if admitted:
         assert _failure_evidence(tmp_path)[shell + ".exit.json"]["truncated"] is False
 
