@@ -1,0 +1,9 @@
+{
+  "comment": "Recover legacy far-side authority capture after interrupted retirement",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}

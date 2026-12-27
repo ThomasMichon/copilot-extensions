@@ -33,11 +33,10 @@ result read-only:
   beside it; a later stop recomputes the same evidence from scratch, so a
   retry can never forget a survivor.
 * **Exact authority retirement.** Only a launch-abort asks for the authority
-  file to be retired. The file is first renamed to a private name, which
-  captures exactly the inode that was published at that instant; it is removed
-  only if it still names this session and launch nonce, and is otherwise linked
-  back without replacing anything published since. No other path removes the
-  file.
+  file to be retired. After positive exit proof it durably records the attempt
+  and capture name in the held authority directory before renaming. A retry
+  recovers the same capture instead of treating its original name as absent.
+  A raced-in record is only linked back without replacing a successor.
 
 A process that leaves the Host's session (``setsid`` or a daemonizing double
 fork) is outside this custody; the Host's own tree-kill is the only owner that
@@ -51,6 +50,7 @@ import json
 import shlex
 from dataclasses import dataclass
 
+from .authority_retirement import RETIREMENT_SOURCE
 from .ssh_destination import checked_remote_path
 
 STOP_MARKER = "__AGENT_BRIDGE_SESSION_HOST_STOP__"
@@ -332,15 +332,19 @@ def load(name):
     return record, ""
 
 
-def names_launch(record):
+def launch_digest(record):
     nonce = record.get("nonce")
-    if (
-        not nonce_sha or record.get("session_id") != session_id
-        or not isinstance(nonce, str) or not nonce
-    ):
-        return False
-    digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
-    return hmac.compare_digest(digest, nonce_sha)
+    if record.get("session_id") != session_id or not isinstance(nonce, str) or not nonce:
+        return None
+    try:
+        return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        return None
+
+
+def names_launch(record):
+    digest = launch_digest(record)
+    return bool(nonce_sha and digest and hmac.compare_digest(digest, nonce_sha))
 
 
 def pid_field(record, key):
@@ -359,6 +363,25 @@ def ticks_field(record, key):
     return ""
 
 
+def authority_identity(record):
+    host = pid_field(record, "host_pid") if "host_pid" in record else pid_field(record, "pid")
+    child = pid_field(record, "child_pid")
+    host_start = ticks_field(record, "host_start_ticks")
+    child_start = ticks_field(record, "child_start_ticks")
+    port = record.get("port")
+    boot = record.get("boot_id")
+    if (
+        type(record.get("version")) is not int or record["version"] != 2
+        or not host or not child or not host_start or not child_start
+        or type(port) is not int or not 0 < port < 65536 or not isinstance(boot, str) or not boot
+    ):
+        return None
+    return {
+        "version": 2, "host_pid": host, "child_pid": child, "port": port, "boot_id": boot,
+        "host_start_ticks": host_start, "child_start_ticks": child_start,
+    }
+
+
 """ + _OBSERVE + """
 
 def current_boot():
@@ -369,7 +392,7 @@ def current_boot():
         return ""
 
 
-""" + _CENSUS + _VERDICT + """
+""" + _CENSUS + _VERDICT + RETIREMENT_SOURCE + """
 
 
 def without_authority():
@@ -390,30 +413,45 @@ def without_authority():
     return settled(census(recorded_pids[0]))
 
 
-record, problem = load(path) if path else (None, "authority absent")
-if record is None:
-    if problem == "authority absent":
-        state, reason = without_authority()
-        finish(state, reason, "absent" if retire else "kept")
-    finish("pending", problem)
-if not names_launch(record):
-    finish("pending", "authority names a different launch")
-if record.get("version") != 2:
-    finish("pending", "authority version unsupported")
-stoppable = record.get("lifetime_policy") == "acp"
-host_pid = pid_field(record, "host_pid") if "host_pid" in record else pid_field(record, "pid")
-child_pid = pid_field(record, "child_pid")
-port = record.get("port")
-host_ticks = ticks_field(record, "host_start_ticks")
-child_ticks = ticks_field(record, "child_start_ticks")
-boot_id = record.get("boot_id")
-if (
-    not host_pid or not child_pid or not host_ticks or not child_ticks
-    or type(port) is not int or not 0 < port < 65536
-    or not isinstance(boot_id, str) or not boot_id
-):
-    finish("pending", "authority lacks process identity")
-nonce_bytes = record["nonce"].encode("utf-8")
+keeper = None
+identity = None
+try:
+    if retire:
+        keeper = AuthorityRetirement()
+        identity = keeper.resume()
+        record, problem, _ = keeper.read(keeper.leaf) if identity is None else (None, "", None)
+    else:
+        record, problem = load(path) if path else (None, "authority absent")
+    if identity is None and record is None:
+        if problem == "authority absent":
+            state, reason = without_authority()
+            if keeper is not None and state == "gone":
+                if (
+                    keeper.read(keeper.leaf)[1] != "authority absent"
+                    or keeper.read(keeper.journal)[1] != "authority absent"
+                ):
+                    finish("pending", "authority retirement failed", "failed")
+                finish(state, reason, "absent")
+            finish(state, reason)
+        finish("pending", problem)
+except OSError:
+    finish("pending", "authority retirement failed", "failed")
+
+recovering = identity is not None
+if not recovering:
+    if not names_launch(record):
+        finish("pending", "authority names a different launch")
+    if record.get("version") != 2:
+        finish("pending", "authority version unsupported")
+    identity = authority_identity(record)
+    if identity is None:
+        finish("pending", "authority lacks process identity")
+stoppable = not recovering and record.get("lifetime_policy") == "acp"
+host_pid, child_pid, port = identity["host_pid"], identity["child_pid"], identity["port"]
+host_ticks, child_ticks, boot_id = (
+    identity["host_start_ticks"], identity["child_start_ticks"], identity["boot_id"],
+)
+nonce_bytes = b"" if recovering else record["nonce"].encode("utf-8")
 
 
 def assess():
@@ -485,40 +523,14 @@ def request_stop(deadline):
     return "" if sent else "host refused the stop request"
 
 
-def retire_authority():
-    tomb = "%s.retired-%s" % (path, os.urandom(8).hex())
-    try:
-        os.rename(path, tomb)
-    except FileNotFoundError:
-        return "absent"
-    except OSError:
-        return "failed"
-    captured, _problem = load(tomb)
-    if captured is not None and names_launch(captured):
-        try:
-            os.unlink(tomb)
-        except OSError:
-            return "failed"
-        return "retired"
-    # Not provably ours: put it back without replacing anything newer.
-    try:
-        os.link(tomb, path)
-    except FileExistsError:
-        pass
-    except OSError:
-        return "failed"
-    try:
-        os.unlink(tomb)
-    except OSError:
-        return "failed"
-    return "superseded" if captured is not None else "failed"
-
-
 deadline = time.monotonic() + wait
 state, reason = assess()
 sent = False
 failure = "host did not exit"
 while state == "live":
+    if recovering:
+        state, reason = "pending", "authority retirement failed"
+        break
     if not stoppable:
         state, reason = "pending", "host lifetime is not acp"
         break
@@ -534,8 +546,11 @@ while state == "live":
     time.sleep(0.1 if sent else 0.25)
     state, reason = assess()
 authority = "kept"
-if state == "gone" and retire:
-    authority = retire_authority()
+if state == "gone" and keeper is not None:
+    try:
+        authority = keeper.retire(identity)
+    except OSError:
+        authority = "failed"
     if authority == "failed":
         state, reason = "pending", "authority retirement failed"
 finish(state, reason, authority)
