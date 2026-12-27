@@ -19,7 +19,7 @@ import sys
 
 import pytest
 
-from ssh_manager.config_sources import SSHConfig
+from ssh_manager.config_sources import SSHConfig, SSHProfileSource
 from ssh_manager.forward_failure import failed_requested_forwards, remote_forward_failures
 from ssh_manager.manager import ConnectionManager
 from ssh_manager.platform import MultiplexMode, PlatformInfo
@@ -136,6 +136,48 @@ async def _start_server(
 
     await _until(listening)
     return port
+
+
+@pytest.mark.asyncio
+async def test_confirmed_forward_serves_before_the_stdio_channel_opens(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    sshd, keygen, _ = _tools()
+    root = tmp_path_factory.getbasetemp() / "confirm"
+    root.mkdir()
+    async with contextlib.AsyncExitStack() as cleanup:
+        port = await _start_server(root, sshd, keygen, cleanup)
+        listener, local_port = await _serve(b"owned forward\n")
+        cleanup.push_async_callback(_close_listener, listener)
+        profile = root / "ssh_config"
+        profile.write_text(_profile(root, "target", port), encoding="ascii")
+        manager = ConnectionManager(PlatformInfo(MultiplexMode.CONTROL_MASTER, root / "s", 108))
+        cleanup.push_async_callback(manager.disconnect_all)
+        source = SSHProfileSource(host_alias="target", config_file=str(profile))
+        remote_port = _free_port()
+        forwards = [f"-R 127.0.0.1:{remote_port}:127.0.0.1:{local_port}"]
+        info = await manager.ensure_connected(
+            "target", source, forwards, confirm_session_remote_forwards=True,
+        )
+        assert await _banner(remote_port) == b"owned forward\n"
+        proc = await manager.open_stdio_channel(
+            "target", "cat", required_session_forwards=forwards,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(b"channel\n"), timeout=5)
+        assert proc.returncode == 0 and stdout == b"channel\n"
+
+        moved_socket = info.socket_path.with_name("temporarily-hidden")
+        info.socket_path.rename(moved_socket)
+        try:
+            assert await _banner(remote_port) == b"owned forward\n"
+            refused = await manager.open_stdio_channel(
+                "target", "cat", required_session_forwards=forwards,
+            )
+            stdout, _ = await asyncio.wait_for(refused.communicate(b"must not echo\n"), timeout=5)
+            assert refused.returncode != 0 and stdout == b""
+            assert info.master_process is not None and info.master_process.returncode is None
+        finally:
+            moved_socket.rename(info.socket_path)
 
 
 @pytest.mark.asyncio

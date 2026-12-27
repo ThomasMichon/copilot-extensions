@@ -1649,7 +1649,10 @@ when the read is served, so a stalled sweep loop ages out rather than vouching
 for an old roster, and it counts from when the resident began collecting that
 publication's facts, so a stalled collection cannot publish an old roster at
 age zero; an unpublished-since-election or overdue roster is labeled
-`availability.status: "stale"`. Worktree state-change notifications (every
+`availability.status: "stale"`. The point-read client also honors an explicit
+overdue age and bound if a compatible resident omits the label. Passive reads
+keep those rows as stale evidence; a waiting current read uses its existing
+deadline rather than returning the overdue publication. Worktree state-change notifications (every
 tracking-record save, such as create, resume, status and finalize, and every
 retirement removal) and mux lifecycle changes (a managed-mux session's live or
 attached-client change, or a registered session vanishing from the mux listing)
