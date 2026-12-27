@@ -1190,7 +1190,9 @@ def test_remote_repo_hint_uses_controller_checkout_not_remote_cwd_or_affinity_id
         type="ssh", cwd=str(unrelated), caller_worktree="affinity-worktree-id",
     )
 
-    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
         return str(controller)
 
     monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
@@ -1300,7 +1302,9 @@ def test_core_v2_remote_venue_driver_resolves_controller_checkout_and_retains_re
 
     seen_caller_sids: list[str | None] = []
 
-    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
         seen_caller_sids.append(caller_session_id)
         if caller_session_id != "caller-sess-qualified":
             raise ValueError("missing caller_session_id for session-qualified owner")
@@ -1393,7 +1397,9 @@ def test_hosted_local_command_uses_local_session_cwd_and_remote_recovery_forward
 
     seen_calls: list[str | None] = []
 
-    async def fake_resolve_controller(_target: Any, *, caller_session_id: str | None = None) -> str:
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
         seen_calls.append(caller_session_id)
         if caller_session_id != "recorded-caller-sid":
             raise ValueError("session-qualified owner requires recorded caller_session_id")
