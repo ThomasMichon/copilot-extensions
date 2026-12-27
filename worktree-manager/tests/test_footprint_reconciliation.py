@@ -258,6 +258,63 @@ def test_known_prepublication_change_does_not_leave_a_pending_hold(
     assert _preview(home)["reason"] == "no-uncontested-late-writes"
 
 
+def test_new_destination_collision_does_not_leave_a_pending_hold(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, selected, relative = _paths(home)
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / relative, "late update\n")
+    before = _preview(home)
+
+    def collide(staged: Path, destination: Path) -> None:
+        write(destination, "independent creation\n")
+        move_no_replace(staged, destination)
+
+    monkeypatch.setattr(reconciliation, "move_no_replace", collide)
+    result = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert result["outcome"] == "failed"
+    assert (selected / relative).read_text("utf-8") == "independent creation\n"
+    assert "pendingReconciliation" not in journal(applied)
+    assert "pending" not in json.loads(Path(result["receipt"]).read_text("utf-8"))
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
+
+
+def test_settlement_ignores_new_edits_to_already_indexed_exchanges(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, selected, _ = _paths(home)
+    first, second = Path("worktrees/a.yaml"), Path("worktrees/b.yaml")
+    for relative in (first, second):
+        write(legacy / relative, "original\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    for relative in (first, second):
+        write(legacy / relative, "reconciled\n")
+    before = _preview(home)
+    publish = reconciliation._publish
+
+    def partial(*args: Any) -> None:
+        publish(*args)
+        if args[0].selected == selected / second:
+            raise OSError("fixture: second publication could not be verified")
+
+    monkeypatch.setattr(reconciliation, "_publish", partial)
+    result = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert result["outcome"] == "failed" and result["applied"] == 1
+    first_baseline = journal(applied)["reconciled"][str(legacy / first)]
+    write(selected / first, "newer selected edit\n")
+    unsettled = _preview(home)
+    settled = reconciliation.reconcile(
+        home, unsettled["settlementFingerprint"], "fixture", enumerator=list, settle=True,
+    )
+    assert settled["outcome"] == "settled" and settled["confirmed"] == 1
+    assert journal(applied)["reconciled"][str(legacy / first)] == first_baseline
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
+    assert (legacy / first).read_text("utf-8") == "newer selected edit\n"
+    assert (legacy / second).read_text("utf-8") == "reconciled\n"
+
+
 @pytest.mark.parametrize("new_record", (False, True), ids=("existing-record", "new-record"))
 def test_unconfirmed_write_blocks_reconciliation_and_rollback(
     home: Path, monkeypatch: pytest.MonkeyPatch, new_record: bool,

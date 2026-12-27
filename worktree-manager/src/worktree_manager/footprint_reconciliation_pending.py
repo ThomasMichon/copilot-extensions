@@ -49,6 +49,9 @@ def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> d
     index = {str(pair.legacy): pair for pair in pairs}
     confirmed: dict[str, Any] = {}
     pending = receipt.get("pending")
+    baseline = journal.get("reconciled", {})
+    if not isinstance(baseline, dict):
+        raise ValueError("invalid reconciliation index")
     for row in exchanges(receipt):
         if not isinstance(row, dict) or not isinstance(row.get("legacy"), str):
             raise ValueError("invalid reconciliation exchange")
@@ -58,6 +61,11 @@ def observe(home: Path, journal: dict[str, Any], pairs: list[records.Pair]) -> d
         after = row.get("sha256After")
         if not isinstance(after, str) or not convergence._DIGEST.fullmatch(after):
             raise ValueError("invalid reconciliation write fingerprint")
+        if row is not pending and baseline.get(str(pair.legacy)) == {
+            "selected": str(pair.selected), "sha256": after, "receipt": str(path),
+        }:
+            # This exchange was already indexed durably. A newer edit is independent.
+            continue
         old = row.get("before")
         if not isinstance(old, dict) or "selected" not in old:
             raise ValueError("invalid reconciliation preimage")

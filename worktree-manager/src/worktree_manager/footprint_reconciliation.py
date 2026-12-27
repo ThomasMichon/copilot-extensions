@@ -106,6 +106,10 @@ def _plan(
     return {**result, "ready": True, "fingerprint": fingerprint}, eligible
 
 
+class DestinationAppeared(ValueError):
+    """Exclusive publication refused without replacing or creating the destination."""
+
+
 def _publish(pair: records.Pair, source: records.File, old: dict[str, Any] | None) -> None:
     # Do not change permissions of existing destination directories.
     directories = []
@@ -120,7 +124,10 @@ def _publish(pair: records.Pair, source: records.File, old: dict[str, Any] | Non
         if os.name == "posix":
             os.chmod(staged, source.mode & (int(old["mode"]) if old else 0o777))
         if old is None:
-            move_no_replace(staged, pair.selected)
+            try:
+                move_no_replace(staged, pair.selected)
+            except FileExistsError as error:
+                raise DestinationAppeared(f"selected destination appeared: {pair.selected}") from error
         else:
             copying.replace_with_retry(staged, pair.selected)
         copying._sync_directory(pair.selected.parent)
@@ -172,7 +179,11 @@ def _apply(
             if _entry(pair)[0] != expected:
                 raise ValueError(f"reconciliation evidence changed: {pair.legacy}")
             attempted = True
-            _publish(pair, source, old)
+            try:
+                _publish(pair, source, old)
+            except DestinationAppeared:
+                attempted = False
+                raise
             selected = records.read(pair.selected)
             if selected is None or selected.digest != source.digest:
                 raise ValueError(f"selected write not verified: {pair.selected}")
