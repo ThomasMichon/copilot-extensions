@@ -135,11 +135,12 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
     assert "example.com" not in json.dumps(document)
 
 
+@pytest.mark.parametrize("legacy_name", [".sample", "sample-state"])
 def test_opt_in_late_write_preview_distinguishes_legacy_edits_from_conflicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_name: str,
 ) -> None:
     suite = states.suite_root(tmp_path)
-    legacy, new = tmp_path / ".sample", suite / "repos" / "sample"
+    legacy, new = tmp_path / legacy_name, suite / "repos" / "sample"
     root = states.StateRoot("sample", "project", legacy, new)
     track = Path("worktrees") / "session.yaml"
     attempt = Path("worktrees") / "launch-attempts" / "attempt" / "observation.json"
@@ -183,6 +184,19 @@ def test_late_write_preview_refuses_untrusted_selection_id(tmp_path: Path) -> No
         tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
     )
     assert report["late_legacy_writes"]["reason"] == "selection-record-incompatible"
+
+
+@pytest.mark.parametrize("invalid", [[], {}])
+def test_late_write_preview_reports_malformed_journal_states(tmp_path: Path, invalid: object) -> None:
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    follow.write_selected(tmp_path, migration_id="migration-1", direction="legacy-to-new", selector="new", roots=[])
+    journal = states.new_journal(tmp_path, "legacy-to-new", "migration-1")
+    journal["state"] = invalid
+    states.write_journal(tmp_path, journal)
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+    assert report["late_legacy_writes"]["reason"] == "journal-incompatible"
 
 
 @pytest.mark.parametrize("mirror", [False, True])

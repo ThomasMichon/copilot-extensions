@@ -359,7 +359,9 @@ def _live_references(
     }
 
 
-def _late_record_pair(home: Path, entry: dict[str, Any]) -> tuple[Path, Path, str, str] | None:
+def _late_record_pair(
+    home: Path, entry: dict[str, Any], projects: set[tuple[str, str, str]],
+) -> tuple[Path, Path, str, str] | None:
     fields = [
         entry.get(key) for key in ("source", "target", "sourceRoot", "targetRoot", "sha256Before", "sha256After")
     ]
@@ -372,7 +374,10 @@ def _late_record_pair(home: Path, entry: dict[str, Any]) -> tuple[Path, Path, st
         name = entry.get("app")
         if not isinstance(name, str) or not _PROJECT_NAME.fullmatch(name) or name.endswith("."):
             return None
-        if old_base.parent != home or not old_base.name.startswith(".") or new_base != suite / "repos" / name:
+        if (
+            old_base.parent != home or new_base != suite / "repos" / name
+            or (name, old_root, new_root) not in projects
+        ):
             return None
     elif old_base != home / ".agent-worktrees" or new_base != suite / "apps" / "agent-worktrees":
         return None
@@ -399,9 +404,12 @@ def _late_legacy_writes(home: Path) -> dict[str, Any]:
         if raw is None:
             return {**result, "reason": "selection-record-missing"}
         selected = json.loads(raw)
-        migration_id = selected.get("migrationId")
+        if not isinstance(selected, dict):
+            return {**result, "reason": "selection-record-incompatible"}
+        migration_id, roots = selected.get("migrationId"), selected.get("roots")
         if (
-            selected.get("schema") != follow.SCHEMA or selected.get("direction") != "legacy-to-new"
+            selected.get("schema") != follow.SCHEMA or selected.get("version") != 1
+            or selected.get("direction") != "legacy-to-new" or not isinstance(roots, list)
             or not isinstance(migration_id, str) or not _MIGRATION_ID.fullmatch(migration_id)
         ):
             return {**result, "reason": "selection-record-incompatible"}
@@ -409,19 +417,29 @@ def _late_legacy_writes(home: Path) -> dict[str, Any]:
         if raw is None:
             return {**result, "reason": "journal-missing"}
         journal = json.loads(raw)
+        if not isinstance(journal, dict):
+            return {**result, "reason": "journal-incompatible"}
         entries = journal.get("entries")
         if (
-            journal.get("schema") != JOURNAL_SCHEMA or journal.get("migrationId") != migration_id
-            or journal.get("direction") != "legacy-to-new" or journal.get("state") not in {"switched", "applied"}
+            journal.get("schema") != JOURNAL_SCHEMA or journal.get("version") != 1
+            or journal.get("migrationId") != migration_id or journal.get("direction") != "legacy-to-new"
+            or journal.get("state") not in ("switched", "applied")
             or not isinstance(entries, list)
         ):
             return {**result, "reason": "journal-incompatible"}
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError):
         return {**result, "reason": "journal-evidence-unreadable"}
+    projects: set[tuple[str, str, str]] = set()
+    for root in roots:
+        if not isinstance(root, dict) or root.get("kind") != "project":
+            continue
+        name, legacy_root, new_root = (root.get(key) for key in ("app", "legacy", "new"))
+        if isinstance(name, str) and isinstance(legacy_root, str) and isinstance(new_root, str):
+            projects.add((name, legacy_root, new_root))
     inspected, unobserved, truncated = 0, 0, False
     findings: list[dict[str, str]] = []
     for row in entries:
-        pair = _late_record_pair(home, row) if isinstance(row, dict) else None
+        pair = _late_record_pair(home, row, projects) if isinstance(row, dict) else None
         if pair is None:
             continue
         if inspected + unobserved >= _LATE_PAIR_LIMIT:
