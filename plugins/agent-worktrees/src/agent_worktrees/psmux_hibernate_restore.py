@@ -45,6 +45,7 @@ from . import (
     embody_resume,
     launch_seed_exec,
     launch_seed_state,
+    profile_assignment,
     project_context,
     reclaim,
     session_driver,
@@ -310,20 +311,28 @@ def _launch_same_head_restore(
     if preflight.error:
         return {"ok": False, "created": False, "error": preflight.error}
     persisted_model = session_model_state.record_selection(record, head_session_id)
+    selection = profile_assignment.replay(
+        profile_assignment.assignment_for_session(record, head_session_id),
+        getattr(config, "copilot_profiles", []),
+        fallback_profile=None,
+    )
     command = cli._build_launch_cmd(
         config,
         args,
         record.worktree_path,
-        profile=None,
+        profile=selection.profile,
         preflight=preflight,
         resume_session=head_session_id,
         **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
     command = embody_resume.with_resume(command, head_session_id)
-    env = cli._build_env(
-        None,
-        cli._repo_session_env(config, record.worktree_path),
-        work_dir=record.worktree_path,
+    env = cli._apply_assignment_env(
+        cli._build_env(
+            selection.profile,
+            cli._repo_session_env(config, record.worktree_path),
+            work_dir=record.worktree_path,
+        ),
+        selection,
     )
     session_driver.apply_saved(env, record)
     yaml_path = cfg.tracking_dir(record.repo) / f"{record.worktree_id}.yaml"
@@ -666,6 +675,7 @@ class ResidentPsmuxResumeRestorer:
         self._pending_epoch: int | None = None
         self._pending_settle_until: float = 0.0
         self._pending_queue: list[LiveMuxSnapshot] = []
+        self._post_resume_unresolved: set[str] = set()
 
     def observe_live_mux(
         self,
@@ -696,12 +706,14 @@ class ResidentPsmuxResumeRestorer:
         if self._pending_epoch is None and not resumed:
             # Prune sessions that disappeared on a normal pre-resume sweep so
             # intentionally stopped worktrees cannot be queued on a later wake.
+            # Preserve durable last-live evidence for unresolved post-resume
+            # losses (e.g. after a transient pre-launch probe failure).
             for wt_key in [
                 key for key, snap in self._tracked_live.items()
                 if snap.mux_session not in wt_live
             ]:
                 pruned = self._tracked_live.pop(wt_key, None)
-                if pruned is not None:
+                if pruned is not None and wt_key not in self._post_resume_unresolved:
                     clear_last_live(pruned.worktree_id, project=pruned.project)
         if not wt_live:
             return
@@ -804,7 +816,21 @@ class ResidentPsmuxResumeRestorer:
                     yaml_size=size,
                 )
                 self._tracked_live[resolved_wt] = snap
-                save_last_live(asdict(snap))
+                self._post_resume_unresolved.discard(resolved_wt)
+                same_identity = (
+                    existing is not None
+                    and (
+                        existing.worktree_id, existing.project, existing.worktree_path,
+                        existing.mux_session, existing.session_incarnation,
+                        existing.head_session_id, existing.head_revision, existing.creation_nonce,
+                    ) == (
+                        snap.worktree_id, snap.project, snap.worktree_path,
+                        snap.mux_session, snap.session_incarnation,
+                        snap.head_session_id, snap.head_revision, snap.creation_nonce,
+                    )
+                )
+                if not same_identity:
+                    save_last_live(asdict(snap))
             except Exception:
                 continue
 
@@ -828,6 +854,9 @@ class ResidentPsmuxResumeRestorer:
                     snap for snap in self._tracked_live.values()
                     if max(0.0, (now - snap.observed_at) - sleep_delta_s) <= _MAX_SNAPSHOT_AGE_S
                 ]
+                self._post_resume_unresolved.update(
+                    snap.worktree_id for snap in self._pending_queue
+                )
         if self._pending_epoch is None or not self._pending_queue:
             self._pending_epoch = None
             return None
@@ -859,7 +888,7 @@ class ResidentPsmuxResumeRestorer:
     def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
         """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
         try:
-            return self._restore_fn(
+            outcome = self._restore_fn(
                 due.snapshot.worktree_id,
                 resume_epoch=due.resume_epoch,
                 project=due.snapshot.project,
@@ -868,6 +897,9 @@ class ResidentPsmuxResumeRestorer:
                 managed_mux_live=due.managed_mux_live,
                 receipts=self._receipts,
             )
+            if isinstance(outcome, dict) and outcome.get("restored") is True:
+                self._post_resume_unresolved.discard(due.snapshot.worktree_id)
+            return outcome
         except Exception:
             return None
 

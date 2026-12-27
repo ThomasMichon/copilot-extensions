@@ -1535,10 +1535,12 @@ def restart_worktree_copilot(
         return driver_err
     if not had_session:
         _stamp_mux_live_quiet(worktree_id, False)
-        return {
-            "worktree_id": worktree_id, "had_session": False,
-            "method": "none", "ok": True, **driver_fields,
-        }
+        return {"worktree_id": worktree_id, "had_session": False, "method": "none", "ok": True, **driver_fields}
+    try:
+        from . import psmux_restore_store
+        psmux_restore_store.persist_explicit_stop_for_worktree(worktree_id)
+    except Exception as exc:
+        return {"worktree_id": worktree_id, "had_session": True, "method": "failed", "ok": False, "error": f"could not persist Stop intent: {exc}", **driver_fields}
     if graceful:
         from . import pane_lifecycle
 
@@ -1584,19 +1586,12 @@ def restart_worktree_copilot(
 def _stamp_mux_live_quiet(worktree_id: str, live: bool) -> None:
     """Best-effort #4057 cached-liveness stamp; never disturbs the caller."""
     try:
-        from . import psmux_hibernate_restore, tracking
+        from . import psmux_restore_store, tracking
         # sync: this is a lifecycle transition (post-kill), not the render path,
         # and durability before the next populate is preferred over off-loading.
         tracking.stamp_mux_live(worktree_id, live, sync=True)
         if not live:
-            owning_dir = tracking._owning_tracking_dir(worktree_id)
-            yaml_path = owning_dir / f"{worktree_id}.yaml"
-            owning_project: str | None = None
-            if yaml_path.is_file():
-                owning_project = tracking.load_record(yaml_path).repo or owning_dir.parent.name
-            elif owning_dir.name == "worktrees":
-                owning_project = owning_dir.parent.name
-            psmux_hibernate_restore.record_explicit_stop(worktree_id, project=owning_project)
+            psmux_restore_store.persist_explicit_stop_for_worktree(worktree_id)
     except Exception:
         pass
 

@@ -236,7 +236,11 @@ def _stop_marker_path(project: str | None, worktree_id: str) -> Path:
 
 
 def record_explicit_stop(
-    worktree_id: str, *, project: str | None = None, head_session_id: str | None = None,
+    worktree_id: str,
+    *,
+    project: str | None = None,
+    head_session_id: str | None = None,
+    strict: bool = False,
 ) -> None:
     """Record durable operator Stop intent separate from observed mux absence."""
     try:
@@ -262,7 +266,20 @@ def record_explicit_stop(
                     pass
         clear_last_live(worktree_id, project=effective_project)
     except Exception:
-        pass
+        if strict:
+            raise
+
+
+def persist_explicit_stop_for_worktree(worktree_id: str) -> None:
+    """Persist durable Stop intent under ``worktree_id``'s owning project before kill."""
+    owning_dir = tracking._owning_tracking_dir(worktree_id)
+    yaml_path = owning_dir / f"{worktree_id}.yaml"
+    owning_project: str | None = None
+    if yaml_path.is_file():
+        owning_project = tracking.load_record(yaml_path).repo or owning_dir.parent.name
+    elif owning_dir.name == "worktrees":
+        owning_project = owning_dir.parent.name
+    record_explicit_stop(worktree_id, project=owning_project, strict=True)
 
 
 def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None:
@@ -365,7 +382,11 @@ def automatic_restore_refused(
     record: tracking.WorktreeRecord, native_resume_session: str,
 ) -> bool:
     """Final-admission refusal check scoped exclusively to automatic restoration."""
-    if record.paused or has_explicit_stop(record.worktree_id, project=record.repo):
+    if (
+        record.paused
+        or has_explicit_stop(record.worktree_id, project=record.repo)
+        or tracking.derive_execution_leg(record) is not None
+    ):
         return True
     entry = record.session_entry(native_resume_session)
     if entry is None or entry.state != "active" or entry.ended_at is not None:

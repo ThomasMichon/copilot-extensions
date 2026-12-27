@@ -1345,6 +1345,160 @@ def test_long_hibernation_excludes_sleep_time_and_reconciled_manual_restore_succ
         restore.clear_last_live(rec.worktree_id, project="demo")
 
 
+def test_pass15_profile_replay_probe_failure_stop_strict_exec_leg_and_timestamp_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import (
+        agent_policy,
+        handoff_cli,
+        launch_seed_exec,
+        profile_assignment,
+        retained_native_resume,
+        session_driver,
+        session_liveness,
+        session_model_state,
+    )
+
+    tracking_dir = tmp_path / "tracking-p15"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
+
+    rec = _make_record(tmp_path, worktree_id="p15-wt-1", mux_live=True)
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    # 1) Assigned-profile replay: _launch_same_head_restore replays existing assignment
+    # without allocating a new one and passes profile to _build_launch_cmd + _build_env + _apply_assignment_env.
+    fake_profile = SimpleNamespace(name="fast-profile")
+    fake_selection = profile_assignment.LaunchProfileSelection(profile=fake_profile)  # type: ignore[arg-type]
+    seen_build_profile: list[Any] = []
+    seen_env_profile: list[Any] = []
+    seen_assign_env: list[Any] = []
+
+    monkeypatch.setattr(profile_assignment, "assignment_for_session", lambda _r, _sid: object())
+    monkeypatch.setattr(profile_assignment, "replay", lambda *_a, **_kw: fake_selection)
+    monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_kw: SimpleNamespace(error=None))
+    monkeypatch.setattr(session_model_state, "record_selection", lambda *_a, **_kw: None)
+    def fake_build_cmd(_c: Any, _a: Any, _wd: str, *, profile: Any = None, **_kw: Any) -> list[str]:
+        seen_build_profile.append(profile)
+        return ["copilot"]
+
+    def fake_build_env(profile: Any, _re: Any, **_kw: Any) -> dict[str, str]:
+        seen_env_profile.append(profile)
+        return {"PROFILE": "1"}
+
+    def fake_apply_env(env: dict[str, str], sel: Any) -> dict[str, str]:
+        seen_assign_env.append(sel)
+        return env
+
+    monkeypatch.setattr(handoff_cli, "_build_launch_cmd", fake_build_cmd)
+    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(handoff_cli, "_build_env", fake_build_env)
+    monkeypatch.setattr(handoff_cli, "_apply_assignment_env", fake_apply_env)
+    monkeypatch.setattr(session_driver, "apply_saved", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launch_seed_exec, "deferred_command", lambda cmd, _p, **_kw: cmd)
+    monkeypatch.setattr(sessions, "mux_new_session", lambda *_a, **_kw: {"ok": True, "created": True})
+
+    res_prof = restore._launch_same_head_restore(SimpleNamespace(copilot_profiles=[]), rec, HEAD_UUID)  # type: ignore[arg-type]
+    assert res_prof["ok"] is True
+    assert seen_build_profile == [fake_profile]
+    assert seen_env_profile == [fake_profile]
+    assert seen_assign_env == [fake_selection]
+
+    # 2) Execution-leg recheck at final admission: valid provider leg set during setup refuses automatic restore.
+    monkeypatch.setattr(agent_policy, "require", lambda _p: None)
+    monkeypatch.setattr(retained_native_resume, "require_record", lambda _r, _s: None)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _s: "dead")
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: True)
+    monkeypatch.setattr(sessions, "mux_active_pane", lambda _wt: "%1")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda _r: SimpleNamespace(probes_ok=True, mux_probe_ok=True, live_session_ids=[], bare=False, mux_live=True),
+    )
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-p15-wt-1")
+    monkeypatch.setattr(tracking, "derive_execution_leg", lambda _r: SimpleNamespace(leg="provider"))
+    refused_leg = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
+    )
+    assert isinstance(refused_leg, int) and refused_leg != 0
+    monkeypatch.setattr(tracking, "derive_execution_leg", lambda _r: None)
+
+    # 3) Timestamp-only YAML refresh skips durable save_last_live; 4) Temporary post-resume probe failure
+    # preserves durable last-live across subsequent absent catalog sweeps.
+    saved_snapshots: list[dict[str, Any]] = []
+    real_save = restore.save_last_live
+
+    def spy_save(data: dict[str, Any]) -> None:
+        saved_snapshots.append(data)
+        real_save(data)
+
+    monkeypatch.setattr(restore, "save_last_live", spy_save)
+    now = [100.0]
+    bias = [0]
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: bias[0],
+        clock=lambda: now[0],
+        settle_delay_s=5.0,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+        restore_fn=lambda wid, **_kw: {"ok": False, "restored": False, "reason": "bridge_owner_unverified", "worktree_id": wid},
+    )
+    managed = {
+        "k1": {
+            "project": "demo", "worktree_id": "p15-wt-1",
+            "mux_session": "wt-p15-wt-1", "session_incarnation": "$1:100", "live": True,
+        }
+    }
+    try:
+        assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+        restorer.observe_live_mux({"wt-p15-wt-1"}, managed_mux_cache=managed)
+        assert len(saved_snapshots) == 1
+
+        # Rewrite tracking YAML with only a refreshed mux_live_at timestamp (identical recovery identity).
+        rec.mux_live_at = "2026-12-26T00:30:00Z"
+        tracking.save_record(rec, yaml_path)
+        now[0] = 120.0
+        restorer.observe_live_mux({"wt-p15-wt-1"}, managed_mux_cache=managed)
+        # Zero additional durable fsync writes on timestamp-only YAML refresh!
+        assert len(saved_snapshots) == 1
+
+        # Resume -> temporary bridge_owner_unverified failure -> next absent sweep MUST preserve last-live.
+        now[0] = 200.0
+        bias[0] = 600 * 10_000_000
+        assert restorer.take_due_candidate("psmux.exe", managed_mux_cache={}) is None
+        now[0] = 210.0
+        due = restorer.take_due_candidate("psmux.exe", managed_mux_cache={})
+        assert due is not None
+        out = restorer.execute_candidate(due)
+        assert out is not None and out["reason"] == "bridge_owner_unverified"
+        now[0] = 240.0
+        restorer.observe_live_mux(set(), managed_mux_cache={})
+        assert restore.load_last_live("p15-wt-1", project="demo") is not None
+
+        # 5) Stop persistence failure aborts restart_worktree_copilot BEFORE stopping the owner.
+        from agent_worktrees import psmux_restore_store
+
+        kill_called = [False]
+        monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: True)
+        monkeypatch.setattr(sessions, "mux_session_env_var", lambda *_a, **_kw: None)
+        monkeypatch.setattr(session_driver, "prepare_restart_driver", lambda *_a, **_kw: ({}, None))
+        monkeypatch.setattr(
+            psmux_restore_store, "persist_explicit_stop_for_worktree",
+            lambda _wt: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        monkeypatch.setattr(sessions, "kill_tmux_session", lambda _wt: kill_called.__setitem__(0, True) or True)
+        stop_fail = sessions.restart_worktree_copilot("p15-wt-1", graceful=False)
+        assert stop_fail["ok"] is False and "Stop intent" in str(stop_fail.get("error"))
+        assert kill_called[0] is False
+    finally:
+        restore.clear_explicit_stop("p15-wt-1", project="demo")
+        restore.clear_last_live("p15-wt-1", project="demo")
+
+
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
