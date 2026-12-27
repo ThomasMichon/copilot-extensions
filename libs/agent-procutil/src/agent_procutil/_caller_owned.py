@@ -62,6 +62,7 @@ class _Request(_RequiredRequest, total=False):
     binary: bool
     input_bytes: str
     budget: _BudgetFrame
+    target_env: dict[str, str]
     stdin_fd: int
     stdout_stream_fd: int
     stdout_fd: int
@@ -322,7 +323,7 @@ def _finish_posix_process(
 
 def _validate(request: object) -> _Request:
     if not isinstance(request, dict) or set(request) - {
-        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd",
+        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "target_env",
     } != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
@@ -345,6 +346,13 @@ def _validate(request: object) -> _Request:
         raise ValueError("native child capture must be a boolean")
     if type(request.get("binary", False)) is not bool:
         raise ValueError("native child binary capture must be a boolean")
+    if "target_env" in request:
+        target_env = request["target_env"]
+        if not isinstance(target_env, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in target_env.items()
+        ):
+            raise ValueError("native child environment must map strings to strings")
     if "input_bytes" in request:
         if request["input_text"] is not None or request.get("binary") is not True:
             raise ValueError("byte stdin requires binary capture and no text stdin")
@@ -518,6 +526,10 @@ def run(
             **({"binary": binary} if binary is not False else {}),
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
+            **(
+                {"target_env": dict(env)}
+                if env is not None and os.name != "nt" and not borrow_parent_scope else {}
+            ),
             **({"stdout_fd": stdout_fd} if stdout_fd is not None else {}),
         })
         if budget is not None and os.name != "nt" and not borrow_parent_scope:
@@ -603,7 +615,7 @@ def run(
                 capture_limits=(frame_limit, 65536),
                 confirm_posix_group=True,
                 on_settled=lambda: native_settled.append(True),
-                budget=execution_budget, cwd=cwd, env=env,
+                budget=execution_budget, cwd=cwd, env=request.get("target_env", env),
             )
         except _PreparationTimeout as error:
             preparation_refused = True
@@ -722,7 +734,7 @@ def _main() -> None:
                 capture_limits=(request["limits"][0], request["limits"][1]),
                 binary=request.get("binary", False),
                 stdin_stream=stdin_stream, stdout_stream=stdout_stream,
-                budget=budget,
+                budget=budget, env=request.get("target_env"),
                 stdout_fd=request.get("stdout_fd"),
             )
             if request.get("binary", False) and request["capture"]:
