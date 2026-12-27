@@ -665,6 +665,37 @@ def test_powershell_readers_refuse_a_link_to_an_expired_fence(home: Path) -> Non
     assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")
+def test_unchanged_posix_fence_samples_are_not_reparsed(tmp_path: Path) -> None:
+    resolver = (_SCRIPTS / "resolve-runtime.sh").read_text("utf-8")
+    function = resolver[resolver.index("_aw_fence_active() {"):resolver.index("_aw_follow_selector() {")]
+    script = function + r"""
+_aw_fdir=$1
+_aw_fence_cached_bytes=
+_aw_fence_record=
+awk() {
+    printf 'parse\n' >> "$_aw_fdir/parses"
+    command awk "$@"
+}
+printf '1 1 fixture-owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ -z "$_aw_fence_id" ] || exit 1
+done
+printf '1 1 fixture\000owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ "$_aw_fence_id" = '?' ] || exit 1
+done
+"""
+    result = subprocess.run(
+        [_executable("bash"), "-e", "-c", script, "--", str(tmp_path)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "parses").read_text("ascii").splitlines() == ["parse", "parse"]
+
+
 def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None:
     if os.name != "nt":
         pytest.skip("a fence being replaced is unreadable only on Windows")
