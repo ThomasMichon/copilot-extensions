@@ -100,6 +100,23 @@ def test_packaged_source_tools_ship_the_trusted_runtime_resource_inputs() -> Non
         assert wanted <= shipped, sorted(wanted - shipped)
 
 
+def test_installer_materialization_does_not_repeat_application_artifact_owner() -> None:
+    from materialize_installer_engine import derived_file_pairs
+
+    artifact = "runtime_application_artifacts.py"
+    targets = {destination for _, destination in derived_file_pairs(ROOT, ROOT)}
+    assert not any(target.name == artifact for target in targets)
+    for manifest, prefix in (
+        ("plugins/agent-worktrees/packaged-assets.json", "project-manager-release"),
+        ("worktree-manager/packaged-assets.json", "runtime-input-provider"),
+        ("worktree-manager/packaged-assets.json", "runtime-source-tools"),
+    ):
+        groups = json.loads((ROOT / manifest).read_bytes())["groups"]
+        copies = [f"{group['payloadDir']}/{name}" for group in groups for name in group["files"]
+                  if Path(name).name == artifact and prefix in Path(group["payloadDir"]).parts]
+        assert copies == [f"scripts/{prefix}/libs/installer-engine/{artifact}"]
+
+
 @pytest.mark.parametrize("provider", ["runtime-input-provider", "runtime-source-tools"])
 def test_packaged_artifact_loader(provider: str, tmp_path: Path) -> None:
     groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]

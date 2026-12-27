@@ -959,7 +959,7 @@ def _candidate(
                         _assert_source_pin(plugin, expected_source_identity)
                         if dev_owner is not None:
                             _check_dev_owner(root, dev_owner)
-                        paths.complete(inputs.payload_hash, dev_owner)
+                        paths.complete(inputs.payload_hash, dev_owner, inputs.wheel_inputs)
                         completed = True
                         report("runtime-complete")
                     except BaseException:

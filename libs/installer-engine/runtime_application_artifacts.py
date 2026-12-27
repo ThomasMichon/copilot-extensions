@@ -21,6 +21,7 @@ from installer_dependency_config import native_retained_path
 from installer_wheel_inputs import _inspect_row_list
 
 INVENTORY = ".application-artifacts.json"
+SHORT_ARTIFACTS_VERSION = 1
 _CONTROLS = (INVENTORY, ".install-complete.json", "install-success.json")
 _MAX_ENTRIES = 65536
 _MAX_RECORD_BYTES = 32 << 20
@@ -49,10 +50,11 @@ def _plain(path: Path) -> None:
             raise ValueError("application artifact ancestry is indirect or not a directory")
 
 
-def _slot(slot: Path) -> None:
+def _slot(slot: Path, logical_version: str | None) -> None:
+    match = r"~s-[0-9a-f]{24}" if logical_version is not None else r"[0-9][A-Za-z0-9._+-]*"
     if (
         slot.parent.name != "versions"
-        or re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", slot.name) is None
+        or re.fullmatch(match, slot.name) is None
         or slot.name.endswith(".")
     ):
         raise ValueError("application artifacts require a numbered version slot")
@@ -216,20 +218,25 @@ def _record(path: Path, deadline: float) -> dict[str, Any]:
     return result
 
 
-def _base(slot: Path, binding: dict[str, str], deadline: float) -> dict[str, Any]:
-    _slot(slot)
+def _base(
+    slot: Path, binding: dict[str, str], deadline: float, logical_version: str | None,
+) -> dict[str, Any]:
+    _slot(slot, logical_version)
     _binding(binding)
     return {
         "version": 1, "slot": str(slot), "binding": binding,
+        **({"logical_version": logical_version} if logical_version is not None else {}),
         "parents": [
             _state(slot.parent.parent, deadline), _state(slot.parent, deadline),
         ],
     }
 
 
-def seal_inventory(slot: Path, binding: dict[str, str], *, deadline: float) -> None:
+def seal_inventory(
+    slot: Path, binding: dict[str, str], *, deadline: float, logical_version: str | None = None,
+) -> None:
     """Seal only unfinished construction, while its installer holds construction custody."""
-    record = _base(slot, binding, deadline)
+    record = _base(slot, binding, deadline, logical_version)
     _plain(slot)
     if any(os.path.lexists(_native(slot / name)) for name in _CONTROLS):
         raise RuntimeError("application inventory requires unfinished, unsealed construction")
@@ -262,14 +269,14 @@ def _pending(slot: Path, paths: tuple[Path, ...], deadline: float) -> dict[str, 
 
 def prepare_cleanup(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
-    pending_artifacts: tuple[Path, ...] = (),
+    pending_artifacts: tuple[Path, ...] = (), logical_version: str | None = None,
 ) -> None:
     """Persist original physical objects before deletion, never adopting pending artifacts.
 
     The application owner must independently settle its explicitly named transient
     files. They are excluded from this receipt, so cleanup refuses while any remain.
     """
-    expected = _base(slot, binding, deadline)
+    expected = _base(slot, binding, deadline, logical_version)
     _plain(slot)
     inventory = _record(slot / INVENTORY, deadline)
     pending = _pending(slot, pending_artifacts, deadline)
@@ -287,6 +294,8 @@ def prepare_cleanup(
     for name in _CONTROLS:
         path = slot / name
         if os.path.lexists(_native(path)):
+            if name == "install-success.json" and logical_version is not None:
+                raise RuntimeError("Published short application requires its publication owner")
             if name == "install-success.json" and _record(path, deadline) != {
                 "state": "installed", "version": slot.name,
             }:
@@ -304,13 +313,14 @@ def prepare_cleanup(
 
 def remove_from_receipt(
     slot: Path, binding: dict[str, str], receipt: Path, *, deadline: float,
+    logical_version: str | None = None,
 ) -> None:
     """Finite cleanup callback under canonical custody; missing originals permit partial retry."""
     if any(Path(value).resolve().is_relative_to(slot.resolve()) for value in (
         __file__, sys.executable, sys.prefix, receipt,
     )):
         raise ValueError("application cleanup owner and receipt must be outside its candidate")
-    expected = _base(slot, binding, deadline)
+    expected = _base(slot, binding, deadline, logical_version)
     record = _record(receipt, deadline)
     if (
         set(record) != {*expected, "schema", "directory", "entries"}

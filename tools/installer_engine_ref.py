@@ -43,7 +43,7 @@ _NATIVE_END = "# native-executable:end"
 PYTHON_FILES = (
     "installer_engine.py", "installer_engine_health.py", "installer_engine_short_slot.py",
     "runtime_launcher.py", "installer_driver.py",
-    "install_source.py", "runtime_application_install.py", "runtime_application_artifacts.py",
+    "install_source.py", "runtime_application_install.py",
     "runtime_application_qualification.py",
     "installer_wheel_inputs.py",
     "installer_wheel_snapshot.py",

@@ -196,6 +196,19 @@ packet, but they are never adopted into construction cleanup authority. The
 callback refuses until their actual owner has settled them; unknown additions,
 original construction objects and unsafe paths cannot use this exception.
 
+Explicit short application staging seals the original inventory before
+completion too. The Installer Engine owner can call
+`ShortApplicationSlot.retire_unpublished(owner, binding, receipt, deadline=...)`
+from outside the installation using an admitted prepared application, the
+original Source/profile binding and an external cleanup receipt. The artifact
+helper comes from the prepared application, not generic installer payloads or
+the slot being retired. Short staging checks for seal support before allocating
+a slot. Retirement checks logical selection, live processes and the physical
+slot under the existing construction, retention and publication
+leases. It does not inspect or change public launchers, or require the original
+publisher's interpreter. Existing unsealed, selected, live or published slots
+remain ineligible. The publication owner handles launcher withdrawal separately.
+
 The optional [protected installation-owner entry](protected-installation.md)
 composes the existing prepared-application constructor through an independently
 installed Linux root-owned bootstrap and policy. It adds no elevation,
