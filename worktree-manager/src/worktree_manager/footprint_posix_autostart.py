@@ -1,0 +1,164 @@
+"""Read-only evidence for the primary systemd units after a footprint switch."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+from typing import Any
+
+from .footprint_migration_registration_backends import Systemctl, run_systemctl
+from .footprint_migration_state import suite_root
+
+_UNITS = ("agent-vault", "agent-bridge", "agent-dispatch", "agent-dispatch-supervisor")
+_PROPERTIES = ("Id", "LoadState", "UnitFileState", "FragmentPath", "NeedDaemonReload", "DropInPaths")
+_UNIT_BYTES = 64 * 1024
+UnitReader = Callable[[Path, int], bytes | None]
+
+
+def _app(role: str) -> str:
+    return "agent-dispatch" if role == "agent-dispatch-supervisor" else role
+
+
+def _selected_unit(role: str, root: Path) -> str:
+    identity = str(root)
+    if role != "agent-bridge":
+        identity = identity.replace("\\", "/").translate(str.maketrans(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz",
+        ))
+    return f"{role}-{hashlib.sha256(os.fsencode(identity)).hexdigest()[:12]}.service"
+
+
+def _service_fields(unit: str) -> dict[str, list[str]]:
+    entries: dict[str, list[str]] = {}
+    section = ""
+    for raw in unit.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+        elif section == "Service" and not line.startswith(("#", ";")):
+            key, separator, value = line.partition("=")
+            if separator:
+                entries.setdefault(key.strip(), []).append(value.strip())
+    return entries
+
+
+def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
+    fields = _service_fields(text)
+    workdirs = fields.get("WorkingDirectory", [])
+    entries = fields.get("ExecStart", [])
+    if len(workdirs) != 1 or len(entries) != 1:
+        return False
+    directory = workdirs[0]
+    if directory.replace("%%", "%") != str(root) + ("/." if role == "agent-bridge" else ""):
+        return False
+    owner_key = {
+        "agent-vault": "AGENT_VAULT_HOME",
+        "agent-bridge": "AGENT_BRIDGE_INSTALL_DIR",
+    }.get(role, "AGENT_DISPATCH_INSTALL_DIR")
+    owner_values = [
+        value.partition("=")[2] for line in fields.get("Environment", []) for value in shlex.split(line)
+        if value.partition("=")[0] == owner_key
+    ]
+    if owner_values != [str(root)] or fields.get("UnsetEnvironment"):
+        return False
+    # Only the canonical simple launch forms qualify; don't interpret a shell
+    # program or expand variables from a unit.
+    command = entries[0]
+    if any(character in command for character in ("\n", "\\", "$", "%")):
+        return False
+    argv = shlex.split(command)
+    if role == "agent-vault":
+        return (
+            len(argv) >= 5 and argv[:2] == ["/bin/sh", str(root / "bin/vault-service.sh")]
+            and Path(argv[2]).is_relative_to(root / "versions") and ".." not in Path(argv[2]).parts
+            and argv[3:5] == [str(root), "--foreground"]
+        )
+    if role == "agent-bridge":
+        return argv == ["/bin/bash", "bin/start-agent-bridge"]
+    if role == "agent-dispatch":
+        return argv == [
+            "/usr/bin/env", "AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch", "/bin/bash",
+            str(root / "bin/runtime-gate.sh"), "serve",
+        ]
+    return argv == [str(root / "supervise-service.sh"), "--systemd-unit", name]
+
+
+def _manager_rows(out: str) -> dict[str, dict[str, str]]:
+    if len(out) > _UNIT_BYTES:
+        raise ValueError("systemd evidence exceeds budget")
+    result: dict[str, dict[str, str]] = {}
+    for block in out.strip("\n").split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            key, separator, value = line.partition("=")
+            if not separator or key not in _PROPERTIES or key in fields:
+                raise ValueError("ambiguous systemd properties")
+            fields[key] = value
+        if not fields:
+            continue
+        name = fields.get("Id")
+        if not name or name in result:
+            raise ValueError("ambiguous systemd unit identity")
+        result[name] = fields
+    return result
+
+
+def _target_status(
+    role: str, name: str, root: Path, fragment: Path, fields: dict[str, str], read_unit: UnitReader,
+) -> str:
+    if not fields:
+        return "unobserved"
+    if fields.get("LoadState") == "not-found":
+        return "missing"
+    if fields.get("LoadState") == "masked":
+        return "masked"
+    if fields.get("LoadState") != "loaded" or fields.get("FragmentPath") != str(fragment):
+        return "foreign-or-unloaded"
+    if fields.get("NeedDaemonReload") != "no" or fields.get("DropInPaths") != "":
+        return "manager-evidence-incomplete"
+    if not fields.get("UnitFileState"):
+        return "unobserved"
+    try:
+        getuid = getattr(os, "getuid", None)
+        if getuid is None or fragment.lstat().st_uid != getuid():
+            return "foreign-owner"
+        raw = read_unit(fragment, _UNIT_BYTES)
+        if raw is None:
+            return "unobserved"
+        if not _target_matches(raw.decode("utf-8"), role, name, root):
+            return "target-mismatch"
+    except (OSError, ValueError):
+        return "unobserved"
+    return "verified" if fields["UnitFileState"] == "enabled" else "not-persistently-enabled"
+
+
+def inspect(
+    home: Path, *, systemctl: Systemctl = run_systemctl, read_unit: UnitReader,
+) -> dict[str, Any]:
+    """Verify default primary registrations, not named profiles or service readiness."""
+    roots = suite_root(home) / "apps"
+    unit_dir = home / ".config" / "systemd" / "user"
+    queries = [(role, _selected_unit(role, roots / _app(role)), f"{role}.service") for role in _UNITS]
+    names = [name for _role, current, previous in queries for name in (current, previous)]
+    try:
+        code, out = systemctl(["show", "--all", *(f"--property={key}" for key in _PROPERTIES), "--", *names])
+        rows = _manager_rows(out)
+        if (code != 0 and not rows) or rows.keys() - set(names):
+            raise ValueError("systemd did not return admitted unit evidence")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {"state": "unavailable", "reason": "systemd-user-manager-unavailable"}
+    report = []
+    for role, name, legacy in queries:
+        selected_row, legacy_row = rows.get(name, {}), rows.get(legacy, {})
+        state = _target_status(role, name, roots / _app(role), unit_dir / name, selected_row, read_unit)
+        legacy_state = legacy_row.get("UnitFileState") or (
+            "not-found" if legacy_row.get("LoadState") == "not-found" else "unobserved"
+        )
+        report.append({"role": role, "unit": name, "state": state, "legacy_unit": legacy,
+                       "legacy_unit_state": legacy_state})
+    return {"state": "observed" if len(rows) == len(names) else "partial",
+            "scope": "primary-systemd-user-units", "units": report}

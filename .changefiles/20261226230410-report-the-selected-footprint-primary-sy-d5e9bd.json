@@ -1,0 +1,9 @@
+{
+  "comment": "Report the selected footprint primary systemd user boot registration and launcher evidence without changing units.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -13,6 +16,7 @@ import pytest
 from worktree_manager import footprint_convergence as convergence
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration_state as states
+from worktree_manager import footprint_posix_autostart as autostart
 from worktree_manager import promoted_footprint
 from worktree_manager.footprint_migration_processes import ProcessInfo
 
@@ -212,6 +216,75 @@ def test_late_write_preview_reports_malformed_journal_states(tmp_path: Path, inv
     assert report["late_legacy_writes"]["reason"] == "journal-incompatible"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
+@pytest.mark.parametrize(("override", "expected"), [
+    ({}, "verified"),
+    ({"NeedDaemonReload": "yes"}, "manager-evidence-incomplete"),
+    ({"DropInPaths": "/example/override.conf"}, "manager-evidence-incomplete"),
+    ({"FragmentPath": "/example/foreign.service"}, "foreign-or-unloaded"),
+])
+def test_posix_autostart_reports_selected_targets_without_mutating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, str], expected: str,
+) -> None:
+    suite = states.suite_root(tmp_path)
+    units = tmp_path / ".config/systemd/user"
+    vault, bridge, dispatch = (suite / "apps" / f"agent-{name}" for name in ("vault", "bridge", "dispatch"))
+    _write(suite / "install-footprint", "new\n")
+    monkeypatch.setattr(sys, "platform", "linux")
+    names = {
+        role: f"{role}-{hashlib.sha256(os.fsencode(root if role == 'agent-bridge' else str(root).lower())).hexdigest()[:12]}.service"
+        for role, root in (("agent-vault", vault), ("agent-bridge", bridge), ("agent-dispatch", dispatch),
+                           ("agent-dispatch-supervisor", dispatch))
+    }
+
+    def write_unit(role: str, directory: str, owner: str, command: str) -> None:
+        _write(units / names[role], f"[Service]\nWorkingDirectory={directory}\nEnvironment={owner}\nExecStart={command}\n")
+
+    write_unit(
+        "agent-vault", str(vault), f"AGENT_VAULT_HOME={vault}",
+        f'/bin/sh "{vault}/bin/vault-service.sh" "{vault}/versions/1.0/bin/python" "{vault}" --foreground',
+    )
+    write_unit("agent-bridge", f"{bridge}/.", f"AGENT_BRIDGE_INSTALL_DIR={bridge}", "/bin/bash bin/start-agent-bridge")
+    write_unit(
+        "agent-dispatch", str(dispatch), f"AGENT_DISPATCH_INSTALL_DIR={dispatch}",
+        f'/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash "{tmp_path}/.agent-dispatch/bin/runtime-gate.sh" serve',
+    )
+    requested: list[tuple[str, ...]] = []
+
+    def fake_systemctl(argv: Sequence[str]) -> tuple[int, str]:
+        requested.append(tuple(argv))
+        assert argv[0] == "show"
+        rows = []
+        for name in argv[argv.index("--") + 1:]:
+            file = units / name
+            enabled = name in {names["agent-vault"], names["agent-dispatch"], "agent-vault.service"}
+            fields = {
+                "Id": name, "LoadState": "loaded" if file.is_file() else "not-found",
+                "UnitFileState": "enabled" if enabled else "disabled", "FragmentPath": str(file),
+                "NeedDaemonReload": "no", "DropInPaths": "",
+            }
+            if name == names["agent-vault"]:
+                fields.update(override)
+            rows.append("".join(f"{key}={value}\n" for key, value in fields.items()))
+        return 0, "\n".join(rows)
+
+    inspect = autostart.inspect
+    monkeypatch.setattr(autostart, "inspect", lambda home, **kw: inspect(home, systemctl=fake_systemctl, **kw))
+    before = _file_inventory(tmp_path)
+    plain = convergence.plan(tmp_path, tmp_path / ".copilot", None, enumerate_processes=list)
+    assert "posix_autostart" not in plain and not requested
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+    )["posix_autostart"]
+    assert len(requested) == 1 and before == _file_inventory(tmp_path)
+    assert report["state"] == "observed"
+    assert {unit["role"]: unit["state"] for unit in report["units"]} == {
+        "agent-vault": expected, "agent-bridge": "not-persistently-enabled",
+        "agent-dispatch": "target-mismatch", "agent-dispatch-supervisor": "missing",
+    }
+    assert report["units"][0]["legacy_unit_state"] == "enabled"
+
+
 @pytest.mark.parametrize("mirror", [False, True])
 def test_source_provenance_preview_never_calls_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mirror: bool,
@@ -345,11 +418,18 @@ def test_doctor_routes_preview_without_admitting_apply(
     from worktree_manager import doctor_cli
 
     def report(*_args: object, **options: object) -> dict[str, object]:
-        return {"schema": convergence.SCHEMA, "version": 1, "late": options["inspect_late_writes"]}
+        return {
+            "schema": convergence.SCHEMA, "version": 1, "late": options["inspect_late_writes"],
+            "autostart": options["inspect_posix_autostart"],
+        }
 
     monkeypatch.setattr(convergence, "plan", report)
-    assert doctor_cli.cmd_doctor(["--footprint-convergence", "--inspect-late-writes", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"schema": convergence.SCHEMA, "version": 1, "late": True}
+    assert doctor_cli.cmd_doctor([
+        "--footprint-convergence", "--inspect-late-writes", "--inspect-posix-autostart", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": convergence.SCHEMA, "version": 1, "late": True, "autostart": True,
+    }
     with pytest.raises(SystemExit) as exc:
         doctor_cli.cmd_doctor(["--footprint-convergence", "--apply-daemon-health"])
     assert exc.value.code == 2
