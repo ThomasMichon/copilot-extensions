@@ -114,13 +114,20 @@ def _selected_bridge(budget: OwnedExecutionBudget) -> tuple[list[str], dict[str,
     from . import _peer_launch, peer_launch_adapter, reconcile
 
     if "COPILOT_EXTENSIONS_CONTEXT" in os.environ:
-        own = peer_launch_adapter.validate_context()
-        if own is None:
+        reference = peer_launch_adapter.context_reference()
+        if reference is None:
             raise ValueError("Bridge observation requires a valid installation context")
-        prefix, _python = _peer_launch.pinned_launch_prefix(
-            "agent-worktrees", Path(own["pluginRoot"]), own["installReceipt"], "agent-bridge",
+        owner_root, context = reference
+        peer, environment, python = _peer_launch._resolve_peer(
+            "agent-worktrees", owner_root, context, "agent-bridge", allow_native=False,
         )
-        environment = dict(os.environ)
+        if python is None:
+            raise ValueError("Bridge has no completed runtime")
+        root = Path(peer["pluginRoot"])
+        runtime_id = _peer_launch.retained_runtime_identity(root, python, "agent_bridge")
+        prefix = _peer_launch.retained_runtime_prefix(
+            root, python, "agent_bridge", runtime_identity=runtime_id,
+        )
     else:
         payload = reconcile.core_installed_payload_dir("agent-bridge")
         if payload is None:

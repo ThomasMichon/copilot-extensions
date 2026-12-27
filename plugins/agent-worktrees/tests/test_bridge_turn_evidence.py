@@ -6,14 +6,17 @@ import json
 import subprocess
 import time
 from argparse import Namespace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 from agent_worktrees import (
     _peer_launch, bridge_turn_evidence as turns, config, list_views_cli as fleet,
-    list_cache, session_tracking_cli, tracking, worktrees_client, worktrees_projection,
+    list_cache, peer_launch_adapter, session_tracking_cli, tracking, worktrees_client,
+    worktrees_projection,
 )
 from worktree_identity import WorktreeMachineIdentity
 
@@ -212,15 +215,29 @@ def test_session_view_uses_each_native_id_and_refuses_conflicting_ownership(
     assert len(calls) == 1
 
 
-def test_same_cell_keeps_no_ensure_fence_but_discards_caller_bridge_routing() -> None:
-    context = {
-        "pluginId": "agent-bridge", "installReceipt": "receipt", "payloadRoot": "payload",
-        "pluginRoot": "peer", "logsRoot": "logs", "marketplaceId": "market",
-    }
-    environment = _peer_launch.peer_environment(
-        context, {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_INSTALL_DIR": "caller"},
-        owner="agent-worktrees",
+def test_same_cell_adds_no_ensure_only_to_the_validated_peer_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "owner-receipt")
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", "caller")
+    monkeypatch.setattr(peer_launch_adapter, "context_reference", lambda: (Path("owner"), "receipt"))
+
+    def resolve(
+        owner: str, root: Path, context: str, plugin: str, *, allow_native: bool,
+    ) -> tuple[dict[str, str], dict[str, str], Path]:
+        assert (owner, root, context, plugin, allow_native) == (
+            "agent-worktrees", Path("owner"), "receipt", "agent-bridge", False,
+        )
+        return {"pluginRoot": "peer"}, {"AGENT_BRIDGE_INSTALL_DIR": "peer"}, Path("python")
+
+    monkeypatch.setattr(_peer_launch, "_resolve_peer", resolve)
+    monkeypatch.setattr(_peer_launch, "retained_runtime_identity", lambda *_a: "installed-slot")
+    monkeypatch.setattr(
+        _peer_launch, "retained_runtime_prefix",
+        lambda root, python, module, *, runtime_identity: [str(root), str(python), module, runtime_identity],
     )
+    prefix, environment = turns._selected_bridge(OwnedExecutionBudget.from_timeout(1, cleanup_reserve=0.1))
+    assert prefix == ["peer", "python", "agent_bridge", "installed-slot"]
     assert environment["AGENT_BRIDGE_NO_ENSURE"] == "1"
     assert environment["AGENT_BRIDGE_INSTALL_DIR"] == "peer"
 
