@@ -430,6 +430,10 @@ def recovery_hold(home: Path) -> str | None:
     return held if _selector(home) is None else None
 
 
+class InvalidFenceRecord(OSError):
+    """A numeric fence field that cannot be used for a safe owner probe."""
+
+
 def read_fence(home: Path) -> dict[str, Any] | None:
     """The fence, or ``None`` when there is none (or it is malformed).
 
@@ -449,7 +453,12 @@ def read_fence(home: Path) -> dict[str, Any] | None:
             time.sleep(_FENCE_READ_PAUSE)
     if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
         return None
-    return {"pid": int(parts[0]), "expiresAt": int(parts[1]), "migrationId": parts[2]}
+    max_pid = (1 << (32 if sys.platform == "win32" else 31)) - 1
+    if len(parts[0]) > 10 or not 0 < (pid := int(parts[0])) <= max_pid:
+        raise InvalidFenceRecord("unsupported fence owner PID")
+    if len(parts[1]) > 19:
+        raise InvalidFenceRecord("unsupported fence expiry")
+    return {"pid": pid, "expiresAt": int(parts[1]), "migrationId": parts[2]}
 
 
 def describe_fence(home: Path) -> dict[str, Any]:
@@ -457,13 +466,16 @@ def describe_fence(home: Path) -> dict[str, Any]:
     path = folder(home) / "fence"
     try:
         fence = read_fence(home)
+    except InvalidFenceRecord as error:
+        return {"state": "invalid", "path": str(path), "error": str(error)}
     except OSError as error:
         return {"state": "unreadable", "path": str(path),
                 "error": f"{type(error).__name__}: {error.strerror or error}"}
     if fence is None:
         return {"state": "invalid", "path": str(path)} if os.path.lexists(path) else {"state": "absent"}
-    active = now() < fence["expiresAt"] and _alive(fence["pid"])
-    return {"state": "active" if active else "inactive", **fence}
+    owner_alive = _alive(fence["pid"])
+    active = now() < fence["expiresAt"] and owner_alive
+    return {"state": "active" if active else "inactive", "ownerAlive": owner_alive, **fence}
 
 
 def _alive(pid: int) -> bool:
@@ -471,13 +483,18 @@ def _alive(pid: int) -> bool:
         return False
     if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
             return bool(ctypes.get_last_error() == 5)  # access denied: it exists
         try:
-            code = ctypes.c_ulong()
+            code = wintypes.DWORD()
             return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
         finally:
             kernel.CloseHandle(handle)

@@ -456,28 +456,33 @@ def test_without_a_raised_fence_no_registered_waiter_is_excused(home: Path) -> N
     assert [entry["pid"] for entry in result["processes"]["holders"]] == [4300]
 
 
-@pytest.mark.parametrize("kind", ["unreadable", "invalid"])
+@pytest.mark.parametrize("kind", ["unreadable", "invalid-text", "invalid-pid"])
 def test_plan_and_status_report_fence_failure_without_changing_it(home: Path, kind: str) -> None:
     legacy_profile(home)
     path = follow.folder(home) / "fence"
+    payload = "invalid fence" if kind == "invalid-text" else "9999999999 9999999999 m-1"
     if kind == "unreadable":
         path.mkdir(parents=True)
     else:
         path.parent.mkdir(parents=True)
-        path.write_text("invalid fence", encoding="ascii")
+        path.write_text(payload, encoding="ascii")
 
     report = run(migration.plan, home, FakeSteps(home), enumerator=_fake())
     status = detaching.status(home, enumerator=_fake())
 
     assert not report["ready"]
     assert report["writeFence"] == status["writeFence"]
-    assert report["writeFence"]["state"] == kind
+    state = kind.split("-")[0]
+    assert report["writeFence"]["state"] == state
     assert report["writeFence"]["path"] == str(path)
-    assert any(r["reason"] == f"fence-{kind}" for r in report["refusals"])
+    assert any(r["reason"] == f"fence-{state}" for r in report["refusals"])
     if kind == "unreadable":
         assert report["writeFence"]["error"] and path.is_dir()
     else:
-        assert "error" not in report["writeFence"] and path.read_text("ascii") == "invalid fence"
+        assert path.read_text("ascii") == payload
+        if kind == "invalid-pid":
+            assert report["writeFence"]["error"] == "unsupported fence owner PID"
+            assert follow.fence_active(home)
 
 
 def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> None:
