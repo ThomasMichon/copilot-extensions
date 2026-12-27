@@ -178,6 +178,33 @@ def _parse_birth_ticks(value: str | None) -> int | None:
     return None
 
 
+def verify_session_copilot_pid(
+    session_id: str,
+    pid: int,
+    *,
+    min_birth_filetime: int | None = None,
+    session_state_root: Path | None = None,
+    inspect_process: Callable[[int], tuple[bool, int | None, str | None]] | None = None,
+) -> int | None:
+    """Confirm one exact PID holds ``session_id``'s lock and is a live Copilot CLI."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    target_dir = _session_dir(session_id, session_state_root=session_state_root)
+    if target_dir is None or pid not in _lock_pids(target_dir):
+        return None
+    inspector = _inspect_windows_process if inspect_process is None else inspect_process
+    alive, creation_ft, image_path = inspector(pid)
+    if not alive or creation_ft is None or not image_path:
+        return None
+    if not _is_copilot_cli_image(image_path):
+        return None
+    if min_birth_filetime is not None:
+        floor = max(0, min_birth_filetime - _BIRTH_TOLERANCE_100NS)
+        if creation_ft < floor:
+            return None
+    return creation_ft
+
+
 def find_live_session_copilot(
     session_id: str,
     *,
@@ -218,6 +245,7 @@ async def wait_for_session_survivors(
     poll_interval: float = 0.25,
     session_state_root: Path | None = None,
     inspect_process: Callable[[int], tuple[bool, int | None, str | None]] = _inspect_windows_process,
+    on_survivor: Callable[[int, int], None] | None = None,
 ) -> bool:
     """Keep the headed coordinator alive while a verified inner Copilot CLI runs.
 
@@ -246,6 +274,8 @@ async def wait_for_session_survivors(
             return waited
         waited = True
         pid, expected_birth = survivor
+        if on_survivor is not None:
+            on_survivor(pid, expected_birth)
         while not stop_requested():
             alive, current_birth, image_path = inspect_process(pid)
             if (

@@ -18,6 +18,7 @@ from agent_worktrees import (
     config as cfg,
     launch_seed_state,
     mux_session_options,
+    project_context,
     psmux_hibernate_restore as restore,
     sessions,
     status_monitor_runtime,
@@ -412,6 +413,105 @@ def test_resident_psmux_resume_restorer_wires_native_sweep_caches_and_runs_off_l
     sleep_bias[0] = 3600 * 10_000_000
     assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed_cache) is None
     assert len(restored_calls) == 1
+
+
+def test_unmanaged_path_lookup_handoff_invalidation_and_project_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracking_dir = tmp_path / "tracking-other"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_kw: object())
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda _c, _r: object())
+    monkeypatch.setattr(
+        bridge_acquisition_launch, "launch_fence", lambda _repo, _p: nullcontext(),
+    )
+    monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
+
+    rec = _make_record(tmp_path, worktree_id="unmanaged-wt-42", mux_live=True)
+    rec.repo = "other-proj"
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    now = [100.0]
+    sleep_bias = [0]
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: sleep_bias[0],
+        clock=lambda: now[0],
+        settle_delay_s=5.0,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+    )
+    norm_path = sessions._normalize_path(rec.worktree_path)
+
+    # Finding 2 (Pass 2): unmanaged session (no Manager cache) resolves via session_paths + path-keyed session_projects.
+    restorer.observe_live_mux(
+        {"wt-unmanaged-wt-42"},
+        managed_mux_cache={},
+        session_paths={"wt-unmanaged-wt-42": rec.worktree_path},
+        session_projects={norm_path: "other-proj"},
+    )
+    assert "unmanaged-wt-42" in restorer._tracked_live
+    assert restorer._tracked_live["unmanaged-wt-42"].head_session_id == HEAD_UUID
+    assert restorer._tracked_live["unmanaged-wt-42"].project == "other-proj"
+
+    # Finding 3 (Pass 2): handoff advances head_session/head_revision while keeping same mux incarnation.
+    successor_uuid = "22222222-3333-4444-8555-666666666666"
+    rec.head_session = successor_uuid
+    rec.head_revision = 4
+    assert rec.sessions is not None
+    rec.sessions.append(
+        tracking.SessionEntry(
+            session_id=successor_uuid,
+            started_at="2026-12-26T00:10:00Z",
+            state="active",
+            activations=[
+                tracking.SessionActivation(
+                    ordinal=1,
+                    started_at="2026-12-26T00:10:00Z",
+                    start_recorded_at="2026-12-26T00:10:00Z",
+                )
+            ],
+        )
+    )
+    tracking.save_record(rec, yaml_path)
+
+    # Same live mux name & incarnation, but tracking YAML stat changed -> snapshot refreshes to successor head.
+    now[0] = 120.0
+    restorer.observe_live_mux(
+        {"wt-unmanaged-wt-42"},
+        managed_mux_cache={},
+        session_paths={"wt-unmanaged-wt-42": rec.worktree_path},
+        session_projects={norm_path: "other-proj"},
+    )
+    snap = restorer._tracked_live["unmanaged-wt-42"]
+    assert snap.head_session_id == successor_uuid
+    assert snap.head_revision == 4
+
+    # Finding 4 (Pass 2): restore_worktree_mux runs inside project_context.project_scope(snapshot.project).
+    observed_projects: list[str | None] = []
+
+    def scoped_launcher(_cfg: Any, _rec: tracking.WorktreeRecord, head_id: str) -> dict[str, Any]:
+        observed_projects.append(project_context.active_project(None))
+        return {"ok": True, "created": True, "session": f"wt-{_rec.worktree_id}", "head": head_id}
+
+    with project_context.project_scope("ambient-proj"):
+        res = restore.restore_worktree_mux(
+            rec.worktree_id,
+            resume_epoch=9000,
+            project=snap.project,
+            snapshot=snap,
+            receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+            observe_mux=lambda _s: Observation("absent"),
+            check_liveness=lambda _sid: "dead",
+            has_conversation=lambda _sid: True,
+            find_bound_copilots=lambda _w, _p: [],
+            find_bridge_worktrees=lambda: set(),
+            launcher=scoped_launcher,
+        )
+        assert project_context.active_project(None) == "ambient-proj"
+    assert res["ok"] is True and res["restored"] is True
+    assert res["head_session_id"] == successor_uuid
+    assert observed_projects == ["other-proj"]
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(

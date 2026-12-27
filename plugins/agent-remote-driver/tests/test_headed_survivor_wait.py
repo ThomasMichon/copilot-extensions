@@ -251,6 +251,77 @@ async def test_pane_child_uses_child_env_copilot_home_and_reports_alive_for_host
     assert host.child_alive is False
 
 
+@pytest.mark.asyncio
+async def test_headed_backend_admits_verified_inner_survivor_pid_and_rejects_foreign_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from agent_remote_driver.headed import backend as headed_backend
+    from agent_remote_driver.headed.backend import HeadedBackend
+
+    monkeypatch.setattr(
+        headed_backend, "admit_daemon_instance",
+        lambda *_a, **_kw: SimpleNamespace(close=lambda: None),
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    outer_birth = 134_400_000_000_000_000
+    monkeypatch.setattr(launcher, "process_start_time", lambda _pid: str(outer_birth))
+
+    child_home = tmp_path / "child-home"
+    session_id = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+    session_dir = child_home / "session-state" / session_id
+    session_dir.mkdir(parents=True)
+    (session_dir / "inuse.2000.lock").write_text("2000", encoding="utf-8")
+
+    def fake_inspect(pid: int) -> tuple[bool, int | None, str | None]:
+        if pid == 2000:
+            return True, outer_birth + 5_000_000, r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\copilot.exe"
+        return False, None, None
+
+    monkeypatch.setattr(survivor_wait, "_inspect_windows_process", fake_inspect)
+
+    child = launcher._PaneChild(session_id=session_id)
+    fake_proc = SimpleNamespace(pid=1000, poll=lambda: None, kill=lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+    child.launch(["copilot", "--resume", session_id], env={"COPILOT_HOME": str(child_home)})
+
+    nonce = "c" * 64
+    backend = HeadedBackend(child, session_id=session_id, nonce=nonce)
+    await backend.serve()
+    try:
+        port = int(backend.declaration()["port"])
+
+        # Foreign PID 9999 must be rejected fail-closed.
+        r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+        w1.write((json.dumps({
+            "contract": "copilot-driver.headed-sdk", "version": 1,
+            "sessionId": session_id, "nonce": nonce,
+            "extensionPid": 5555, "nativePid": 9999,
+        }) + "\n").encode("utf-8"))
+        await w1.drain()
+        assert await asyncio.wait_for(r1.read(), timeout=1.0) == b""
+        w1.close()
+        assert not backend.bound.is_set()
+        assert child.pid == 1000
+
+        # Verified inner Copilot CLI survivor PID 2000 must be admitted and update logical PID.
+        r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+        w2.write((json.dumps({
+            "contract": "copilot-driver.headed-sdk", "version": 1,
+            "sessionId": session_id, "nonce": nonce,
+            "extensionPid": 5556, "nativePid": 2000,
+        }) + "\n").encode("utf-8"))
+        await w2.drain()
+        await asyncio.wait_for(backend.bound.wait(), timeout=1.0)
+        assert backend.native_pid == 2000
+        assert child.pid == 2000
+        w2.close()
+        await w2.wait_closed()
+        _ = r2
+    finally:
+        await backend.close()
+
+
 def test_session_host_bundle_includes_survivor_wait_module(tmp_path: Path) -> None:
     archive, _digest = bundle.build_session_host_bundle(tmp_path)
     with zipfile.ZipFile(archive) as zf:

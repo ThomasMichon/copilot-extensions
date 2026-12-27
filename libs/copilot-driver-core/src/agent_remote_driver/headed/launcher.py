@@ -142,9 +142,39 @@ class _PaneChild:
         self._cleanup_task: asyncio.Task[None] | None = None
         self._session_id = session_id
         self._launched_birth: str | None = None
+        self._active_pid: int | None = None
+        self._active_birth: str | None = None
         self._session_state_root: Path | None = None
         self._survivor_waiting = False
         self._terminating = False
+
+    def _record_survivor(self, pid: int, creation_ft: int) -> None:
+        self._active_pid = pid
+        self._active_birth = str(creation_ft)
+
+    def admits_native_pid(self, native_pid: int) -> bool:
+        """Accept the outer PID or a verified inner Copilot CLI survivor for this session."""
+        if self.pid is not None and native_pid == self.pid:
+            return True
+        if self.proc is not None and native_pid == self.proc.pid:
+            return True
+        if sys.platform != "win32" or not self._session_id or not self._launched_birth:
+            return False
+        from . import survivor_wait
+
+        min_birth = survivor_wait._parse_birth_ticks(self._launched_birth)
+        if min_birth is None:
+            return False
+        creation_ft = survivor_wait.verify_session_copilot_pid(
+            self._session_id,
+            native_pid,
+            min_birth_filetime=min_birth,
+            session_state_root=self._session_state_root,
+        )
+        if creation_ft is None:
+            return False
+        self._record_survivor(native_pid, creation_ft)
+        return True
 
     def launch(
         self, argv: list[str], *, native_handoff: WindowsNativeHandoff | None = None,
@@ -164,6 +194,8 @@ class _PaneChild:
         else:
             self.proc, self.job = native_handoff.launch(argv, **kwargs)
         self._launched_birth = process_start_time(self.proc.pid)
+        self._active_pid = self.proc.pid
+        self._active_birth = self._launched_birth
         self.started.set()
 
     def _settle_handoff(self) -> None:
@@ -179,6 +211,8 @@ class _PaneChild:
 
     @property
     def pid(self) -> int | None:
+        if self._active_pid is not None:
+            return self._active_pid
         return self.proc.pid if self.proc is not None else None
 
     @property
@@ -199,10 +233,11 @@ class _PaneChild:
             try:
                 await survivor_wait.wait_for_session_survivors(
                     self._session_id,
-                    exited_pid=self.pid,
+                    exited_pid=self.proc.pid,
                     launched_birth=self._launched_birth,
                     stop_requested=lambda: self._terminating,
                     session_state_root=self._session_state_root,
+                    on_survivor=self._record_survivor,
                 )
             finally:
                 self._survivor_waiting = False
@@ -500,6 +535,11 @@ async def _run_headed_once(
         state["port"] = await host.serve(port=port)
         state["host_instance_id"] = host.instance_id
         state["extension_pid"] = backend.extension_pid
+        if isinstance(backend.native_pid, int) and backend.native_pid > 0 and backend.native_pid != state.get("child_pid"):
+            state["child_pid"] = backend.native_pid
+            state["child_process_start_time"] = (
+                getattr(owner, "_active_birth", None) or process_start_time(backend.native_pid)
+            )
         if ws_port is not None:
             websocket = WebSocketTransport(state["port"], nonce)
             await websocket.serve(ws_port)

@@ -884,8 +884,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         interval=interval,
                     ),
                     catalog_observer=psmux_hibernate_restore.monitor_catalog_observer(
-                        reconciler.observe_mux, resume_restorer,
-                        managed_mux_cache=managed_mux_runtime.cache, session_projects=session_projects,
+                        reconciler.observe_mux, resume_restorer, managed_mux_cache=managed_mux_runtime.cache,
+                        session_projects=session_projects, project_resolver=fast_project_resolver,
                     ),
                     pane_observer=pane_reconciler.observe,
                     segment_cache=segment_cache, published=published, incarnations=incarnations,
@@ -909,15 +909,13 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 wait_for_lifecycle_priority(lifecycle_priority)
                 with state_lock:
                     due_restore = psmux_hibernate_restore.run_resident_reconcile_steps(
-                        reconciler=reconciler, pane_reconciler=pane_reconciler,
-                        resume_restorer=resume_restorer, mux_bin=mux_bin,
-                        governance=governance, managed_mux_cache=managed_mux_runtime.cache,
+                        reconciler=reconciler, pane_reconciler=pane_reconciler, resume_restorer=resume_restorer,
+                        mux_bin=mux_bin, governance=governance, managed_mux_cache=managed_mux_runtime.cache,
                         deferred_exc=status_monitor_governance_deferred,
                     )
                 if due_restore is not None and resume_restorer is not None:
                     psmux_hibernate_restore.run_due_restore_step(
-                        resume_restorer=resume_restorer, due=due_restore,
-                        governance=governance, deferred_exc=status_monitor_governance_deferred,
+                        resume_restorer=resume_restorer, due=due_restore, governance=governance, deferred_exc=status_monitor_governance_deferred,
                     )
                 sweep_active = False
             except status_monitor_governance_deferred as exc:

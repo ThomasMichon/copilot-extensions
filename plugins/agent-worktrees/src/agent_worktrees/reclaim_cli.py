@@ -100,8 +100,45 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--sudo", dest="force_sudo", action=argparse.BooleanOptionalAction, default=None, help="Force (--sudo) or forbid (--no-sudo) running reptyr under sudo -A. Needed when the yama ptrace_scope forbids attaching a non-descendant; auto-detected by default.")
     p.add_argument("--yes", action="store_true", help="Windows only: reclaim the confirmed unreachable owner (without it, report the recovery plan)")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
-    from . import psmux_hibernate_restore
-    psmux_hibernate_restore.add_restore_mux_parser(sub)
+    rp = sub.add_parser(
+        "restore-mux",
+        help="Safely restore a lost Windows PSMux session onto the exact same native head "
+        "(fail-closed; never kills live orphaned CLI heads or opens terminal tabs)",
+    )
+    rg = rp.add_mutually_exclusive_group(required=True)
+    rg.add_argument("--worktree-id", default=None, help="Restore one tracked worktree")
+    rg.add_argument("--all", action="store_true", help="Check all active tracked worktrees")
+    rp.add_argument("--dry-run", action="store_true", help="Evaluate eligibility without launching")
+    rp.add_argument("--resume-epoch", type=int, default=None, help="Explicit sleep/resume epoch integer")
+    rp.add_argument("--json", action="store_true", help="Emit JSON output")
+
+
+def cmd_restore_mux(args: argparse.Namespace) -> int:
+    """CLI surface for bounded same-head Windows PSMux restoration."""
+    from . import psmux_hibernate_restore as restore
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+    explicit_epoch = getattr(args, "resume_epoch", None)
+    epoch = int(explicit_epoch) if isinstance(explicit_epoch, int) else (restore.read_windows_sleep_bias() or 0)
+    raw_wt = getattr(args, "worktree_id", None)
+    if raw_wt:
+        wt_id = worktree_identity._resolve_worktree_id(raw_wt)
+        result = restore.restore_worktree_mux(wt_id, resume_epoch=epoch, dry_run=dry_run)
+        output._json_output(result) if as_json else output.info(f"{wt_id}: {result.get('reason')}")
+        return 0 if result.get("ok") else 1
+    results = [
+        restore.restore_worktree_mux(rec.worktree_id, resume_epoch=epoch, dry_run=dry_run)
+        for rec in tracking.list_records(cfg.tracking_dir())
+        if rec.status == "active"
+    ]
+    payload = {"contract": restore.CONTRACT, "ok": True, "dry_run": dry_run, "resume_epoch": epoch, "results": results}
+    if as_json:
+        output._json_output(payload)
+    else:
+        for item in results:
+            output.info(f"{item.get('worktree_id')}: {item.get('reason')}")
+    return 0
 
 def cmd_reclaim(args: argparse.Namespace) -> int:
     """``reclaim`` -- free the exact Copilot process(es) bound to a session.
