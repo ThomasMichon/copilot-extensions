@@ -34,7 +34,7 @@ from . import host_auth
 from . import host_shutdown
 from . import osutil
 from . import protocol as proto
-from .front import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front, close_child_pipes
+from .protocol import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front, close_child_pipes
 from .host_custody import boot_id, process_start_ticks
 from .host_peer import _peer_uid
 

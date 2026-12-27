@@ -10,7 +10,7 @@ from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
 from . import protocol as proto
-from .front import Front, MessageChannel
+from .protocol import Front, MessageChannel
 from .inspection import MAX_BYTES
 from .ws_transport import LoopbackWebSocket, WebSocketMessageError, acp_line
 

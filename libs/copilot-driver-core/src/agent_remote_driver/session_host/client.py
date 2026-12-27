@@ -22,7 +22,7 @@ from typing import Any
 from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
 
 from . import protocol as proto
-from .front import MessageChannel
+from .protocol import MessageChannel
 
 
 @dataclass

@@ -20,7 +20,7 @@ from websockets.typing import Subprotocol
 
 from agent_remote_driver.session_host.bundle import build_session_host_bundle
 from agent_remote_driver.session_host.client import HostConnection, SessionHostClient, connect_receiving_host
-from agent_remote_driver.session_host.front import ReplayWindow
+from agent_remote_driver.session_host.protocol import ReplayWindow
 from agent_remote_driver.session_host.host import ChildProcess, SessionHost
 from agent_remote_driver.session_host.support import support_info
 from agent_remote_driver.session_host.ws_front import DirectWebSocket

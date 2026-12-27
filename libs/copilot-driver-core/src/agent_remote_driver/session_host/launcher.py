@@ -621,7 +621,7 @@ async def run_host(
     if ws_port is not None and (lifetime_policy != "acp" or not 0 <= ws_port <= 65535):
         raise ValueError("WebSocket requires ACP lifetime and a valid loopback port")
     if ws_port is not None:
-        from .front import ReplayWindow
+        from .protocol import ReplayWindow
         from .ws_front import DirectWebSocket
     if startup_commit_pipe:
         prepare_private_startup_platform()

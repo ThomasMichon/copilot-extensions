@@ -45,7 +45,6 @@ _DRIVER_MODULES = (
     "session_host/entry.py",
     "session_host/boot_identity.py",
     "session_host/protocol.py",
-    "session_host/front.py",
     "session_host/client.py",
     "session_host/inspection.py",
     "session_host/host_auth.py",
