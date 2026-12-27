@@ -676,7 +676,7 @@ def _query_fleets(
     while pending:
         try:
             fleet_name, listed, error = results.get(
-                timeout=max(0.0, deadline - time.monotonic()) + 1.0,
+                timeout=max(0.0, deadline + 1.0 - time.monotonic()),
             )
         except queue.Empty:
             break
@@ -869,20 +869,24 @@ def _docker_id_for_name(name: str) -> str | None:
 
 def discover(
     config: ContainersConfig, *, fleet: str | None = None, member: str | None = None,
-    timeout: float = DISCOVERY_TIMEOUT,
+    timeout: float = DISCOVERY_TIMEOUT, fallback_timeout: float | None = None,
 ) -> None:
     """Bind driver members for entry points that address one directly.
 
     Fresh CLI processes that receive a member name or instance id without
     first enumerating call this so the handle routes to its driver. Only the
-    named ``fleet`` -- or, for a member name, the fleets whose deterministic
-    names can own it -- is queried, so an unrelated hung driver cannot
-    consume the caller's deadline or answer for another fleet's handle.
+    named ``fleet`` or the fleets whose namespace matches a member take the
+    regular deadline. A member outside all namespaces tries every driver
+    best-effort, optionally capped by ``fallback_timeout``.
     """
     reconcile(config)
     selected = _driver_fleets(config, fleet=fleet, member=member)
     if not selected:
         return
+    if fallback_timeout is not None and fleet is None and member and not any(
+        _owns(name, candidate, member) for name, candidate in selected.items()
+    ):
+        timeout = min(timeout, fallback_timeout)
     failures: dict[str, str] = {}
     _query_fleets(config, selected, timeout=timeout, failures=failures)
     # An unavailable owning driver is not evidence of absence: fail explicitly.
