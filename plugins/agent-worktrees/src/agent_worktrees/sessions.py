@@ -1524,9 +1524,12 @@ def restart_worktree_copilot(
     driver: str | None = None,
 ) -> dict[str, Any]:
     """Stop a worktree's interactive Copilot without removing the git worktree."""
-    from . import session_driver
+    from . import psmux_restore_store, session_driver
 
-    had_session = has_mux_session(worktree_id)
+    try:
+        had_session = psmux_restore_store.persist_stop_and_check_mux(worktree_id)
+    except Exception as exc:
+        return {"worktree_id": worktree_id, "had_session": has_mux_session(worktree_id), "method": "failed", "ok": False, "error": f"could not persist Stop intent: {exc}"}
     captured = mux_session_env_var(worktree_id, session_driver.ENV_VAR) if had_session and driver is None else None
     driver_fields, driver_err = session_driver.prepare_restart_driver(
         worktree_id, had_session=had_session, driver=driver, captured=captured,
@@ -1535,10 +1538,7 @@ def restart_worktree_copilot(
         return driver_err
     if not had_session:
         _stamp_mux_live_quiet(worktree_id, False)
-        return {
-            "worktree_id": worktree_id, "had_session": False,
-            "method": "none", "ok": True, **driver_fields,
-        }
+        return {"worktree_id": worktree_id, "had_session": False, "method": "none", "ok": True, **driver_fields}
     if graceful:
         from . import pane_lifecycle
 
@@ -1584,10 +1584,12 @@ def restart_worktree_copilot(
 def _stamp_mux_live_quiet(worktree_id: str, live: bool) -> None:
     """Best-effort #4057 cached-liveness stamp; never disturbs the caller."""
     try:
-        from . import tracking
+        from . import psmux_restore_store, tracking
         # sync: this is a lifecycle transition (post-kill), not the render path,
         # and durability before the next populate is preferred over off-loading.
         tracking.stamp_mux_live(worktree_id, live, sync=True)
+        if not live:
+            psmux_restore_store.persist_explicit_stop_for_worktree(worktree_id)
     except Exception:
         pass
 

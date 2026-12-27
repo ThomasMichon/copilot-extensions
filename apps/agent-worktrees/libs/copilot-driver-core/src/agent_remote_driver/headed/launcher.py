@@ -135,11 +135,50 @@ def _extension_command(argv: list[str], plugin: Path | None) -> list[str]:
 
 
 class _PaneChild:
-    def __init__(self) -> None:
+    def __init__(self, *, session_id: str = "") -> None:
         self.proc: subprocess.Popen[Any] | None = None
         self.started = asyncio.Event()
         self.job: JobHandle | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._session_id = session_id
+        self._launched_birth: str | None = None
+        self._active_pid: int | None = None
+        self._active_birth: str | None = None
+        self._session_state_root: Path | None = None
+        self._survivor_waiting = False
+        self._survivor_alive = False
+        self._logical_returncode: int | None = None
+        self._survivor_task: asyncio.Task[int | None] | None = None
+        self._terminating = False
+
+    def _record_survivor(self, pid: int, creation_ft: int) -> None:
+        self._active_pid = pid
+        self._active_birth = str(creation_ft)
+        self._survivor_alive = True
+
+    def admits_native_pid(self, native_pid: int) -> bool:
+        """Accept the outer PID or a verified inner Copilot CLI survivor for this session."""
+        if self.pid is not None and native_pid == self.pid:
+            return True
+        if self.proc is not None and native_pid == self.proc.pid:
+            return True
+        if sys.platform != "win32" or not self._session_id or not self._launched_birth:
+            return False
+        from . import survivor_wait
+
+        min_birth = survivor_wait._parse_birth_ticks(self._launched_birth)
+        if min_birth is None:
+            return False
+        creation_ft = survivor_wait.verify_session_copilot_pid(
+            self._session_id,
+            native_pid,
+            min_birth_filetime=min_birth,
+            session_state_root=self._session_state_root,
+        )
+        if creation_ft is None:
+            return False
+        self._record_survivor(native_pid, creation_ft)
+        return True
 
     def launch(
         self, argv: list[str], *, native_handoff: WindowsNativeHandoff | None = None,
@@ -147,11 +186,20 @@ class _PaneChild:
     ) -> None:
         if self.proc is not None:
             raise RuntimeError("A native incarnation cannot be launched twice")
+        from . import survivor_wait
+
+        raw_env = kwargs.get("env")
+        self._session_state_root = survivor_wait.session_state_root_from_env(
+            raw_env if isinstance(raw_env, dict) else None,
+        )
         if native_handoff is None:
             # headless-guard: allow: the interactive child inherits the caller's existing pane console
             self.proc = subprocess.Popen(argv, **kwargs)
         else:
             self.proc, self.job = native_handoff.launch(argv, **kwargs)
+        self._launched_birth = process_start_time(self.proc.pid)
+        self._active_pid = self.proc.pid
+        self._active_birth = self._launched_birth
         self.started.set()
 
     def _settle_handoff(self) -> None:
@@ -167,19 +215,61 @@ class _PaneChild:
 
     @property
     def pid(self) -> int | None:
+        if self._active_pid is not None:
+            return self._active_pid
         return self.proc.pid if self.proc is not None else None
 
     @property
     def returncode(self) -> int | None:
-        return self.proc.poll() if self.proc is not None else None
+        if self.proc is None or self._survivor_waiting or self._survivor_alive:
+            return None
+        if self._logical_returncode is not None:
+            return self._logical_returncode
+        if sys.platform == "win32" and self._session_id and not self._terminating:
+            return None
+        return self.proc.poll()
 
     async def wait(self) -> int:
+        if self._logical_returncode is not None:
+            return self._logical_returncode
         await self.started.wait()
-        while (result := self.returncode) is None:
-            await asyncio.sleep(0.05)
-        if self.job is not None or self._cleanup_task is not None:
-            await self._finish_handoff()
-        return result
+        assert self.proc is not None
+        try:
+            while (result := self.proc.poll()) is None:
+                await asyncio.sleep(0.05)
+            if self._logical_returncode is not None:
+                return self._logical_returncode
+            if not self._terminating and self._session_id and sys.platform == "win32":
+                from . import survivor_wait
+
+                self._survivor_waiting = True
+                try:
+                    if self._survivor_task is None:
+                        self._survivor_task = asyncio.create_task(
+                            survivor_wait.wait_for_session_survivors(
+                                self._session_id,
+                                exited_pid=self.proc.pid,
+                                launched_birth=self._launched_birth,
+                                stop_requested=lambda: self._terminating,
+                                session_state_root=self._session_state_root,
+                                on_survivor=self._record_survivor,
+                            )
+                        )
+                    survivor_rc = await asyncio.shield(self._survivor_task)
+                    if survivor_rc is not None:
+                        result = survivor_rc
+                finally:
+                    if self._survivor_task is None or self._survivor_task.done():
+                        self._survivor_waiting = False
+                        self._survivor_alive = False
+            if self.job is not None or self._cleanup_task is not None:
+                await self._finish_handoff()
+            self._logical_returncode = result
+            return result
+        finally:
+            if self._survivor_task is None or self._survivor_task.done():
+                self._survivor_waiting = False
+                self._survivor_alive = False
 
     async def _finish_handoff(self) -> None:
         from agent_procutil.owned_process import OwnedCleanupError
@@ -214,9 +304,11 @@ class _PaneChild:
             raise failure from error
 
     async def terminate(self) -> None:
+        self._terminating = True
+        self._survivor_alive = False
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
-        elif self.proc is not None and self.returncode is None:
+        elif self.proc is not None and self.proc.poll() is None:
             # The retained Popen owns this exact child; never re-resolve a PID or mux name.
             self.proc.kill()
         await self.wait()
@@ -331,6 +423,7 @@ async def _run_headed_once(
     owner: _PaneChild | AuthPaneChild
     if auth_receiver is None:
         owner = _PaneChild()
+        owner._session_id = session_id
     else:
         from .auth_child import AuthPaneChild
 
@@ -469,6 +562,12 @@ async def _run_headed_once(
         state["port"] = await host.serve(port=port)
         state["host_instance_id"] = host.instance_id
         state["extension_pid"] = backend.extension_pid
+        bound_pid = getattr(backend, "native_pid", None)
+        if isinstance(bound_pid, int) and bound_pid > 0 and bound_pid != state.get("child_pid"):
+            state["child_pid"] = bound_pid
+            state["child_process_start_time"] = (
+                getattr(owner, "_active_birth", None) or process_start_time(bound_pid)
+            )
         if ws_port is not None:
             websocket = WebSocketTransport(state["port"], nonce)
             await websocket.serve(ws_port)

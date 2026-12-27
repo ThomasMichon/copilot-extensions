@@ -466,6 +466,7 @@ function Invoke-AwNativeSeedBackend {
         [switch]$AdmissionOnly,
         [string]$PreserveSeedId,
         [string]$NativeResumeSession,
+        [switch]$AutomaticRestore,
         [scriptblock]$BeforeResume,
         [IntPtr[]]$InheritedHandles = @(),
         [switch]$RequireDirectClient
@@ -480,6 +481,7 @@ function Invoke-AwNativeSeedBackend {
     $prepareArgs = @('--phase', 'prepare', '--record', $Record)
     $admissionArgs = @()
     if ($AdmissionOnly) { $admissionArgs += '--admission-only' }
+    if ($AutomaticRestore) { $admissionArgs += '--automatic-restore' }
     foreach ($pair in @(
         @('--preserve-seed-id', $PreserveSeedId),
         @('--native-resume-session', $NativeResumeSession)

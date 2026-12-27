@@ -224,6 +224,12 @@ class HeadedBackend:
         self._connections[task] = writer
         task.add_done_callback(lambda done: self._connections.pop(done, None))
 
+    def _admits_native_pid(self, native_pid: int) -> bool:
+        if self.pid is None or native_pid == self.pid:
+            return True
+        admit = getattr(self._owner, "admits_native_pid", None)
+        return bool(admit(native_pid)) if callable(admit) else False
+
     async def _receive(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         clean_eof = False
         try:
@@ -240,7 +246,7 @@ class HeadedBackend:
                 or not secrets.compare_digest(hello["nonce"].encode(), self._nonce.encode())
                 or type(hello["extensionPid"]) is not int or hello["extensionPid"] <= 0
                 or type(hello["nativePid"]) is not int or hello["nativePid"] <= 0
-                or self.pid is not None and hello["nativePid"] != self.pid
+                or not self._admits_native_pid(hello["nativePid"])
                 or self._admitted or self.returncode is not None
             ):
                 return

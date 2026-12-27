@@ -63,6 +63,9 @@ function Set-AwPsmuxSessionOptions {
     foreach ($opt in $opts) {
         try { & $muxBin set-option -t $Session $opt[0] $opt[1] 2>&1 | Out-Null } catch {}
     }
+    # Pane-scoped remain-on-exit failed so unattended crashes retain failed panes
+    # instead of collapsing the psmux server via EXIT_EMPTY.
+    try { & $muxBin set-option -p -t $Session remain-on-exit failed 2>&1 | Out-Null } catch {}
 }
 
 # Invoke-AwPsmuxPassthrough <session-name>

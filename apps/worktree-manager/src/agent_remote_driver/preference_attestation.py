@@ -40,6 +40,7 @@ AUTHORITY_MODULES = (
     "agent_remote_driver.headed.backend",
     "agent_remote_driver.headed.staging",
     "agent_remote_driver.headed.launcher",
+    "agent_remote_driver.headed.survivor_wait",
     "agent_remote_driver.headed.native_handoff",
     "agent_remote_driver.headed.receipt",
     "agent_remote_driver.headed.recovery",
