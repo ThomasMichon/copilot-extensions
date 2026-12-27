@@ -16,4 +16,4 @@ def default_home_dir() -> Path:
         return Path(os.path.abspath(raw))
     from agent_procutil.footprint import peer_root
 
-    return peer_root("agent-mcp", respect_env=False, strict=True)
+    return Path(os.path.abspath(peer_root("agent-mcp", respect_env=False, strict=True)))

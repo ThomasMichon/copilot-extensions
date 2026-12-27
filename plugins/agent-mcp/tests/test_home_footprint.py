@@ -10,14 +10,16 @@ from agent_mcp.materialize import default_dest
 
 
 @pytest.mark.parametrize("selection", ("legacy", "new"))
+@pytest.mark.parametrize("relative_profile", (False, True), ids=("absolute-home", "relative-home"))
 def test_selector_routes_mcp_socket_and_materialization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str, relative_profile: bool,
 ) -> None:
     home = tmp_path / "home"
     suite = home / ".copilot-extensions"
     suite.mkdir(parents=True)
     (suite / "install-footprint").write_text(selection + "\n", encoding="ascii")
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("home") if relative_profile else home))
     monkeypatch.delenv("AGENT_MCP_HOME", raising=False)
     monkeypatch.delenv("AGENT_MCP_SERVE_SOCKET", raising=False)
     monkeypatch.setenv("AGENT_MCP_INSTALL_DIR", str(tmp_path / "separate-code-install"))
