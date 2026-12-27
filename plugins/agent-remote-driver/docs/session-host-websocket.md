@@ -51,6 +51,9 @@ frames. ACKs release that window. Observed child exit or explicit termination
 gives final output a bounded drain. If it cannot complete, the client receives
 an incomplete-drain error rather than a successful terminal marker. No output
 is implicitly ACKed.
+The resumable client waits for a graceful detach result: queued input reaches
+the child pipe in order, or the connection reports that input drain was
+incomplete. A disconnect does not confirm queued input or replay it.
 Clients may select `tcp-frame` explicitly
 for older receivers; a refused or malformed upgrade never triggers fallback.
 

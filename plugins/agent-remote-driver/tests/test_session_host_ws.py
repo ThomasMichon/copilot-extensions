@@ -252,6 +252,44 @@ async def test_full_replay_ack_and_stop_are_read_while_child_stdin_is_stalled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_pipelined_writes_settle_before_graceful_detach(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch, stalled: bool,
+) -> None:
+    child, host, _, support, facts = direct
+    held, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(protocol.ChildWritePump, "drain_timeout", .50 if not stalled else .10)
+
+    async def drain() -> None:
+        if len(child.writes) == 1:
+            held.set()
+            await release.wait()
+
+    monkeypatch.setattr(child, "drain", drain)
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        await client.write(b"one\n")
+        await client.write(b"two\n")
+        detached = asyncio.create_task(client.detach(reapable=False))
+        await asyncio.wait_for(held.wait(), 2)
+        if stalled:
+            with pytest.raises(ConnectionError, match="did not confirm input drain"):
+                await asyncio.wait_for(detached, 2)
+            assert child.writes == [b"one\n"]
+        else:
+            assert not detached.done()
+            release.set()
+            await asyncio.wait_for(detached, 2)
+            assert child.writes == [b"one\n", b"two\n"]
+        await _released(host)
+        assert child.returncode is None
+    finally:
+        release.set()
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_expiry_settlement_during_hello_cannot_overtake_replay(
     direct: Direct, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

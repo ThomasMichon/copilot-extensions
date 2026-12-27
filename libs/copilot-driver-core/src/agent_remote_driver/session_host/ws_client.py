@@ -103,3 +103,11 @@ class WebSocketHostClient(HostConnection):
         if not self._closed:
             self._closed = True
             await self._socket.close()
+
+    async def detach(self, reapable: bool) -> None:
+        if self._closed:
+            return
+        await self._channel.send(proto.MsgType.DETACH, proto.pack_flag(reapable))
+        await asyncio.wait_for(self._socket.wait_closed(), IO_TIMEOUT)
+        if self._socket.close_code != 1000:
+            raise ConnectionError("Session Host did not confirm input drain before detach")

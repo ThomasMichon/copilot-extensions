@@ -248,7 +248,8 @@ class SessionHost:
             except asyncio.CancelledError:
                 if self._replay_window is None or not self._replay_window.expired:
                     raise
-                await self._report_incomplete_drain()
+                log.warning("Session Host output drain incomplete")
+                await proto.finish_expired_read(self._child, self._record_exit, lambda: self._front)
             finally:
                 if self._replay_window is not None:
                     self._replay_window.finish()
@@ -302,16 +303,6 @@ class SessionHost:
                 self._on_child_exit(self._child_exit)
             except Exception:
                 log.warning("failed to publish child exit state", exc_info=True)
-
-    async def _report_incomplete_drain(self) -> None:
-        code = await proto.settle_child_after_expired_drain(self._child)
-        if code is not None:
-            self._record_exit(code)
-        if (front := self._front) is not None:
-            await proto.report_expired_drain(front, code)
-        log.warning("Session Host output drain incomplete")
-        if code is None:
-            raise RuntimeError("Session Host child exit unconfirmed")
 
     async def _relay_exit(self, code: int) -> None:
         self._record_exit(code)
@@ -575,6 +566,8 @@ class SessionHost:
                 elif mtype == proto.MsgType.STATUS:
                     self._last_reapable = proto.unpack_flag(payload)
                 elif mtype == proto.MsgType.DETACH:
+                    if writes is not None:
+                        await writes.drain()
                     # Graceful disconnect: latch it (+ the reapable state it
                     # carries) and drop the connection. The finally below runs
                     # the front-lost decision, which reaps promptly if reapable.

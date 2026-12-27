@@ -168,6 +168,8 @@ class DirectWebSocket(LoopbackWebSocket):
                 code, reason = 1013, "Host controller unavailable"
         except WebSocketMessageError as error:
             code, reason = error.code, str(error)
+        except proto.WriteDrainIncomplete:
+            code, reason = 1011, "Host input drain incomplete"
         except (ConnectionClosed, ConnectionError):
             code, reason = 1011, "ACP connection ended"
         finally:

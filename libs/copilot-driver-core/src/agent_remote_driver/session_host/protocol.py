@@ -292,6 +292,8 @@ class ReplayWindow:
 class ChildWritePump:
     """Keep ACK and TERMINATE readable while the child input pipe is paused."""
 
+    drain_timeout = 1.0
+
     def __init__(self, write: Callable[[bytes], Awaitable[None]]) -> None:
         self._write = write
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
@@ -311,11 +313,22 @@ class ChildWritePump:
             payload = await self._queue.get()
             await self._write(payload)
             self._bytes -= len(payload)
+            self._queue.task_done()
+
+    async def drain(self) -> None:
+        try:
+            await asyncio.wait_for(self._queue.join(), self.drain_timeout)
+        except (TimeoutError, asyncio.TimeoutError):
+            raise WriteDrainIncomplete("Session Host child input drain incomplete") from None
 
     async def close(self) -> None:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+
+
+class WriteDrainIncomplete(ConnectionError):
+    """Graceful detach did not finish handing its queued writes to the child."""
 
 
 async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
@@ -331,6 +344,18 @@ async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
     with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
         return await asyncio.wait_for(child.wait(), 1)
     return None
+
+
+async def finish_expired_read(
+    child: ChildProcess, record_exit: Callable[[int], None], current_front: Callable[[], Front | None],
+) -> None:
+    code = await settle_child_after_expired_drain(child)
+    if code is not None:
+        record_exit(code)
+    if (front := current_front()) is not None:
+        await report_expired_drain(front, code)
+    if code is None:
+        raise RuntimeError("Session Host child exit unconfirmed")
 
 
 async def report_expired_drain(front: Front, code: int | None) -> None:
