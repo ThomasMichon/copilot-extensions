@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from typing import Any
 
 from artifact_source_build import PromotionArtifactError
 
@@ -24,18 +26,20 @@ _VERIFIER_INIT_ERRORS = {
 def _gh(
     argv: list[str], *, verification: bool = False, binary: bool = False,
     timeout: float = _ATTESTATION_TIMEOUT,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[Any]:
     env = os.environ.copy()
+    env["GH_HOST"] = "github.com"
     if verification and "ARTIFACT_VERIFY_TOKEN" in env:
         env["GH_TOKEN"] = env["ARTIFACT_VERIFY_TOKEN"]
     env.pop("ARTIFACT_VERIFY_TOKEN", None)
-    return subprocess.run(
+    result: subprocess.CompletedProcess[Any] = subprocess.run(
         ["gh", *argv], capture_output=True, text=not binary, env=env, timeout=timeout,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
+    return result
 
 
-def _check(result: subprocess.CompletedProcess) -> str:
+def _check(result: subprocess.CompletedProcess[Any]) -> Any:
     if result.returncode:
         raise PromotionArtifactError(
             f"gh failed ({result.returncode}):\n{result.stdout}\n{result.stderr}"
@@ -45,7 +49,7 @@ def _check(result: subprocess.CompletedProcess) -> str:
 
 def verify_attestation_subject(
     path: Path, *, repository: str, signer_digest: str, source_digest: str,
-    source_ref: str, runner=None,
+    source_ref: str, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
     """Authenticate one immutable subject against the pinned hosted producer."""
     if (

@@ -57,6 +57,9 @@ creation-time Job and finite cleanup owner.
 The POSIX guardian keeps these descriptors separate from its private framing
 and lifetime pipe; neither is application input. Ordinary captured calls and
 their stream limits are unchanged.
+On POSIX, the private request carries either the supplied environment (which
+may be empty) or a snapshot of the caller's environment. The native child
+receives it instead of inheriting changes made by the guardian's Python startup.
 
 On Linux, `spawn_daemon` also separates a durable resident from its launching
 systemd unit's cleanup cgroup. It uses an independently named transient user

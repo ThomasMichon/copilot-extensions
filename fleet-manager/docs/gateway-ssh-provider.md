@@ -94,6 +94,34 @@ No automatic file sweep, network dial, enrollment, listener allocation, service
 restart or private-key distribution occurs. Native authorization/revocation and
 already-open sessions remain their existing owners' separate operations.
 
+### Packaged member setup and status
+
+The installed `fleet-manager:gateway-ssh` setup and status entrypoints use
+the member path for registry domains declaring `gateway` when the action has
+no explicitly configured legacy command. Other topology actions are unchanged.
+An unbound owner or unavailable, mismatched, or rejected directory produces
+non-ready `planned` status rather than a successful skip.
+
+The trusted member lifetime owner composes the packaged entrypoint with a
+`MemberOwner` for each selected domain. Its directory interface is the
+read-only `SSHDirectoryClient.wait` contract. The member path revalidates the
+typed snapshot, binds its controller, policy and local public identity, and
+intersects declared routes with admitted policy and mediator evidence. A
+remote hop must also have a managed inbound profile in that domain. A peer
+without a registry login override uses its admitted directory login. The
+owner verifies the retained directory floor, effective Include and independent
+reverse-connector health. Neither the registry nor a snapshot selects or
+configures a credential source.
+
+Preview and status do not publish. Explicit setup apply passes the selected
+directory and complete fragment/pin proposal to the owner's deployment
+callback. It must use the existing agent-ssh publication and Include owners,
+verify the directory floor again at publication, and refuse unsupported
+mediation rather than using the standalone helper's file-writing fallback.
+No live owner is selected by default. The fixture-backed contract proves
+the packaged routing, not that an adopter's directory, mediation, credentials
+or profile owner have been admitted. No path here invokes enrollment.
+
 ## Qualification and architecture
 
 `fleet-manager/tests/test_gateway_ssh_provider.py` exercises the real policy

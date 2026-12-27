@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import locale
 import os
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Iterator, Mapping, Protocol, Sequence, runtime_checkable
+
+from agent_procutil.owned_process import run_caller_owned
 
 from .process import redirected_ssh_env
 
@@ -126,12 +129,6 @@ class SSHProfileResolutionError(RuntimeError):
     """OpenSSH could not resolve the selected profile's effective configuration."""
 
 
-def _no_window_flags() -> int:
-    if sys.platform == "win32":
-        return subprocess.CREATE_NO_WINDOW
-    return 0
-
-
 # ssh(1) options that take a value, either attached or as the next word.
 _SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 
@@ -194,33 +191,23 @@ def resolve_effective_config(
         raise SSHProfileResolutionError(
             "The SSH client command line to resolve already requests -G"
         )
-    proc = subprocess.run(
-        [argv[0], "-G", *argv[1:]],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-        env=env,
-        timeout=timeout,
-        cwd=cwd,
-        creationflags=_no_window_flags(),
+    command = [argv[0], "-G", *argv[1:]]
+    if timeout is not None and timeout <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    # Match exec can leave a helper holding the capture pipes. Keep the old
+    # text-mode decoding and full output while owning the whole probe.
+    proc = run_caller_owned(
+        command, timeout=timeout, cwd=cwd, env=None if env is None else dict(env),
+        binary=True, max_stdout_bytes=sys.maxsize, max_stderr_bytes=sys.maxsize,
     )
-    if proc.returncode != 0:
-        detail = (proc.stderr or "").strip()
-        raise SSHProfileResolutionError(
-            detail or f"ssh -G exited {proc.returncode}"
-        )
+    encoding = locale.getpreferredencoding(False)
 
-    resolved: list[tuple[str, str]] = []
-    for line in proc.stdout.splitlines():
-        key, separator, value = line.partition(" ")
-        if not separator or key.casefold() == "host":
-            continue
-        resolved.append((key.casefold(), value.strip()))
-    if not resolved:
-        raise SSHProfileResolutionError("ssh -G returned no effective configuration")
-    return tuple(resolved)
+    def text(data: bytes) -> str:
+        return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+
+    return SSHProfileSource._parse_effective_config(subprocess.CompletedProcess(
+        command, proc.returncode, text(proc.stdout), text(proc.stderr),
+    ))
 
 
 class SSHProfileSource:

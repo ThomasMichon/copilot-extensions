@@ -3034,7 +3034,7 @@ def list_records(
     return records
 
 
-def find_worktree_id_by_cwd(cwd: str, *, project: str | None = None) -> str | None:
+def find_worktree_id_by_cwd(cwd: str, *, project: str | None = None, directory: Path | None = None) -> str | None:
     """Resolve a worktree_id from a session cwd.
     Matches *cwd* (or any worktree root that is an ancestor of it) against
     the tracked ``worktree_path`` values.  Used by the sessionStart hook to
@@ -3047,7 +3047,7 @@ def find_worktree_id_by_cwd(cwd: str, *, project: str | None = None) -> str | No
     ``copy_records=False`` skips the deep copy (read-only; safe here)."""
     if not cwd:
         return None
-    tracking_path = cfg.project_dir(project) / "worktrees" if project else cfg.tracking_dir()
+    tracking_path = directory if directory is not None else (cfg.project_dir(project) / "worktrees" if project else cfg.tracking_dir())
     if not tracking_path.exists():
         return None
 

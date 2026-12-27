@@ -45,7 +45,7 @@ def _cmd_config_session_mode(args: argparse.Namespace) -> None:
 
 
 def _cmd_config_show(args: argparse.Namespace) -> None:
-    from .config import config_dir, load_config
+    from .config import config_dir, load_acp_defaults, load_config
 
     cfg = load_config()
     cfg_path = config_dir() / "config.yaml"
@@ -59,6 +59,9 @@ def _cmd_config_show(args: argparse.Namespace) -> None:
     print(f"  bind: {cfg.bind}")
     print(f"  db_path: {cfg.db_path}")
     print(f"  log_level: {cfg.log_level}")
+    acp_defaults = load_acp_defaults()
+    if acp_defaults:
+        print(f"  acp_defaults: {acp_defaults}")
     print()
     if cfg.topologies:
         print("Topologies:")

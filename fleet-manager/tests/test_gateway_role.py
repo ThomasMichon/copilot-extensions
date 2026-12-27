@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fleet_manager.__main__ import main
 from fleet_manager.gateway_ssh import (
     Enrollment,
     MemoryState,
@@ -21,6 +24,7 @@ from fleet_manager.gateway_ssh import (
     plan_gateway_role,
     role_cli,
 )
+from fleet_manager.role_bindings import ProviderInstance
 
 
 def _ed25519(seed_byte: int) -> str:
@@ -320,6 +324,151 @@ def test_apply_dry_run_makes_no_filesystem_changes_and_topology_accepts_gateway_
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True
     assert not state_dir.exists()
+
+
+@pytest.fixture
+def selected_gateway(tmp_path: Path) -> tuple[list[str], Path]:
+    registry = tmp_path / "machines.json"
+    registry.write_text(json.dumps(_sample_registry()), encoding="utf-8")
+    host_key = tmp_path / "host.pub"
+    host_key.write_text(_ed25519(99) + "\n", encoding="utf-8")
+    config = tmp_path / "fleet.json"
+    configured = {
+        "implementation": "example-cde", "instance_ref": "manager-a", "target": "manager-host",
+        "configuration_ref": "provider-config", "bootstrap_ref": "provider-bootstrap",
+    }
+    config.write_text(json.dumps({
+        "schema": "fleet-manager.config", "version": 1, "fleet_id": "example", "revision": "test",
+        "roles": {}, "capacity": {"machine_limit": 4, "execution_hosts": 1},
+        "extensions": {"role_bindings": {
+            "schema": "fleet-manager.role-bindings", "version": 1, "bindings": {},
+            "providers": {"first": configured, "second": {**configured, "instance_ref": "manager-b"}},
+        }},
+    }), encoding="utf-8")
+    state = tmp_path / "state"
+    return [
+        "--machines", str(registry), "--domain", "fleet-mesh", "--state-dir", str(state),
+        "--host-key-file", str(host_key), "--sshd-dropin", str(tmp_path / "sshd.conf"),
+        "--fleet-config", str(config), "--provider-implementation", "example-cde",
+        "--provider-instance", "manager-b", "--json",
+    ], state
+
+
+@pytest.mark.parametrize(("verb", "options"), [
+    ("plan", []),
+    ("apply", ["--dry-run"]),
+    ("apply", []),
+    ("apply", ["--approve-sshd-digest", "not-current"]),
+])
+def test_gateway_cli_routes_configured_instance_to_the_right_provider_phase(
+    selected_gateway: tuple[list[str], Path], capsys: pytest.CaptureFixture[str],
+    verb: str, options: list[str],
+) -> None:
+    selection: list[tuple[str, str, str]] = []
+    effects: list[str] = []
+
+    class ObservedAdapter(_FakeProviderAdapter):
+        def ensure_session(self) -> dict[str, Any]:
+            effects.append("ensure")
+            return super().ensure_session()
+
+    def factory(instance: ProviderInstance, controller: str) -> ObservedAdapter:
+        selection.append((instance.name, instance.instance_ref, controller))
+        return ObservedAdapter()
+
+    args, state = selected_gateway
+    status = main(["gateway-ssh-role", verb, *args, *options],
+                  gateway_provider_factories={"example-cde": factory})
+    assert selection == [("second", "manager-b", "gw-host")]
+    output = capsys.readouterr()
+    if "--approve-sshd-digest" in options:
+        assert status == 2 and "sshd-approval-digest-mismatch" in output.err
+        assert effects == [] and not state.exists()
+        return
+    assert status == 0
+    result = json.loads(output.out)
+    if verb == "apply" and not options:
+        assert effects == ["ensure"] and result["provider"]["session"] == {"authenticated": True}
+        directory = json.loads((state / "directory.json").read_text(encoding="utf-8"))
+        assert [row["machine"] for row in directory["members"]] == ["node-a", "node-b"]
+        assert result["sshd_change_pending"] and not (state.parent / "sshd.conf").exists()
+    else:
+        assert effects == [] and not state.exists() and "session" not in result["provider"]
+    assert result["provider"]["identity"]["machine"] == "gw-host"
+    assert result["provider"]["tunnel"]["connected"] is True
+
+
+@pytest.mark.parametrize(("flag", "replacement", "error"), [
+    ("--provider-instance", None, "gateway-provider-selection-incomplete"),
+    ("--provider-instance", "first", "gateway-provider-instance-not-configured"),
+    ("--provider-implementation", "other", "gateway-provider-instance-not-configured"),
+    ("--provider-implementation", "/path/to/script", "must be a bounded identifier"),
+    (None, None, "gateway-provider-implementation-unavailable"),
+])
+def test_gateway_cli_refuses_unbound_instances_without_side_effects(
+    selected_gateway: tuple[list[str], Path], capsys: pytest.CaptureFixture[str],
+    flag: str | None, replacement: str | None, error: str,
+) -> None:
+    args, state = selected_gateway
+    if flag is not None:
+        index = args.index(flag)
+        if replacement is None:
+            del args[index:index + 2]
+        else:
+            args[index + 1] = replacement
+    assert main(["gateway-ssh-role", "apply", *args]) == 2
+    assert error in capsys.readouterr().err and not state.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="disposable Linux Gateway role qualification")
+def test_installed_gateway_cli_applies_through_a_provider_owned_launcher(
+    wheel: tuple[Path, Path], selected_gateway: tuple[list[str], Path], tmp_path: Path,
+) -> None:
+    from test_client_distribution import run
+
+    uv = shutil.which("uv")
+    assert uv, "installed Gateway proof requires the runner's uv"
+    installed = tmp_path / "installed"
+    install = run([
+        uv, "pip", "install", "--python", sys.executable, "--target", str(installed),
+        "--no-index", "--no-deps", "--link-mode", "copy", str(wheel[0]),
+    ])
+    assert install.returncode == 0, install.stderr
+    fixture_launcher = """
+from pathlib import Path
+import sys
+installed = Path(sys.argv.pop(1))
+sys.path.insert(0, str(installed))
+import fleet_manager
+from fleet_manager.__main__ import main
+assert Path(fleet_manager.__file__).is_relative_to(installed)
+
+class Adapter:
+    def machine_identity(self):
+        return {"machine": "gw-host"}
+    def tunnel_status(self):
+        return {"connected": True}
+    def ensure_session(self):
+        return {"authenticated": True}
+
+def factory(instance, controller):
+    assert (instance.instance_ref, instance.configuration_ref, controller) == (
+        "manager-b", "provider-config", "gw-host",
+    )
+    return Adapter()
+
+raise SystemExit(main(sys.argv[1:], gateway_provider_factories={"example-cde": factory}))
+"""
+    args, state = selected_gateway
+    result = run([
+        sys.executable, "-I", "-B", "-c", fixture_launcher, str(installed),
+        "gateway-ssh-role", "apply", *args,
+    ], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["provider"]["session"] == {"authenticated": True}
+    directory = json.loads((state / "directory.json").read_text(encoding="utf-8"))
+    assert directory["controller"] == "gw-host"
+    assert not (tmp_path / "sshd.conf").exists()
 
 
 def test_client_only_domain_renders_permitopen_none_and_restricts_keys(tmp_path: Path) -> None:

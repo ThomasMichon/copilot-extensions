@@ -369,10 +369,19 @@ qualification authority. The separately attested code/index inventory remains
 exact; foreign, malformed, duplicate or arbitrary extra assets are refused.
 Actions artifacts remain the original producing-job evidence, while the
 release copy retains the verified packet after Actions retention expires.
+Candidate release creation backs off once for an explicit GitHub rate limit
+with a usable provider delay or exhausted-quota reset, inside an eight-minute
+create budget. It rechecks the exact tag and source before retrying; a
+matching release found during the wait is reused and still requires raw
+readback. A longer or unclassified denial does not authorize another write.
 An ambiguous supplementary upload timeout or explicit provider rate limit
 triggers a fresh release/tag and immutable asset inventory check. A timeout
 allows a bounded backoff and one retry for assets still absent; a rate limit
 allows that retry only when its advertised delay fits the short retry budget.
+Supplementary uploads target the verified release ID's GitHub upload URL
+directly, without resolving the tag again on the writer path. A 404 on a
+recently published release receives the same bounded retry only after
+rechecking the exact ID, URL, tag and admitted immutable inventory.
 Already uploaded assets are never replayed, and raw-byte readback is still
 required before the publication can qualify.
 
@@ -751,11 +760,13 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
-The source emitter also embeds ordinary local libraries for `agent-logger`:
+The source emitter also embeds ordinary local libraries for `agent-index` and `agent-logger`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
 This does not change how the application or its libraries build standalone.
+Index's emitted base keeps the client dependencies; the third-party indexing
+and server requirements remain in their existing optional roles.
 Chat is not part of this conversion: its standalone host role relies on an
 explicit service profile installing dependencies absent from the core.
 For Manager, after the existing reference and
@@ -1493,6 +1504,15 @@ native gh-aw origin forms and concrete manual repair steps. Encryption remains
 optional, and syntax validation is not proof of actual source ownership.
 
 #### Required contexts are commit statuses
+
+For an ordinary PR signal whose trusted resolver finds exactly one open Dev PR
+still on the signalled head, the resolver and both source guards share one
+Ubuntu runner instead of reserving a second one. They run the same steps under
+the same per-head serialization as the fallback. Signals that select departed
+or shared heads, manual rechecks and review-only routing retain their existing
+paths. Unresolved signals sharing a head queue without replacing each other;
+the separate licensed review-request job stays isolated. No PR checkout or
+new trigger is involved.
 
 `workflow-lockdown-guard`, `source-attribution` and `maintainer-approval` are
 published as commit statuses (`statuses: write`), not check runs. A check run

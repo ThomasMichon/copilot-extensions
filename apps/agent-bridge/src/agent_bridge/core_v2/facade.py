@@ -282,19 +282,14 @@ class CoreV2SessionFacade(
             lid = actor.snapshot().launch_id if actor is not None else (record.launch_id if record is not None else None)
             restore_client_activity_from_event_log(client, self._event_log_for(session_id), launch_id=lid)
 
+        from agent_bridge.acp_defaults import driver_acp_meta
         return AcpDriverConfig(
-            cwd=cwd,
-            acp_session_id=acp_sid,
-            mcp_servers=mcp_servers,
-            on_acp_event=_on_acp_event,
-            on_acp_session_id=_on_acp_session_id,
-            on_before_adopt_streams=_on_before_adopt_streams,
-            permission_callback=perm_cb,
-            auto_approve=auto_approve,
-            model_override=model_override,
-            effort_override=effort_override,
-            initial_last_acked=last_acked,
-            default_adopt=bool(default_adopt and acp_sid),
+            cwd=cwd, acp_session_id=acp_sid, mcp_servers=mcp_servers,
+            on_acp_event=_on_acp_event, on_acp_session_id=_on_acp_session_id,
+            on_before_adopt_streams=_on_before_adopt_streams, permission_callback=perm_cb,
+            auto_approve=auto_approve, model_override=model_override, effort_override=effort_override,
+            initial_last_acked=last_acked, default_adopt=bool(default_adopt and acp_sid),
+            **driver_acp_meta(meta, cwd),
         )
 
     def _view_from_record(

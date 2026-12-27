@@ -30,7 +30,7 @@ from .live_message_models import (  # noqa: F401 -- re-exported public models
     SendMessageResult as SendMessageResult,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
-from .preference_models import PreferencePolicyFields, SessionModes
+from .preference_models import AcpDefaults, PreferencePolicyFields, SessionModes
 from .session_start_models import StartSessionRequest  # noqa: F401 -- public model re-export
 from .execution_identity_models import ExecutionSpaceConfigFields
 from .session_status import SessionStatus
@@ -755,6 +755,7 @@ class RepoBridgeConfig(BaseModel):
     default_env: dict[str, str] = Field(default_factory=dict)
     remote_acp_bindings: dict[str, RemoteAcpBinding] = Field(default_factory=dict)
     session_modes: SessionModes = Field(default_factory=SessionModes)
+    acp_defaults: AcpDefaults = Field(default_factory=AcpDefaults)
 
 
 class ServiceConfig(ExecutionSpaceConfigFields):
@@ -771,6 +772,7 @@ class ServiceConfig(ExecutionSpaceConfigFields):
     schema_version: int = 2
     windows_scheduled_task: Literal["preserve", "enabled", "absent"] = "preserve"
     session_modes: SessionModes = Field(default_factory=SessionModes)
+    acp_defaults: AcpDefaults = Field(default_factory=AcpDefaults)
     remote_acp: dict[str, RemoteAcpTarget] = Field(default_factory=dict)
     remote_acp_bindings: dict[str, RemoteAcpBinding] = Field(default_factory=dict)
     remote_acp_auth_sources: dict[str, RemoteAuthApproval] = Field(default_factory=dict)

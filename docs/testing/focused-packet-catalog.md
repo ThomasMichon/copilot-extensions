@@ -511,6 +511,14 @@ source provenance kept distinct from transformed candidate bytes. Missing,
 skipped, failed, timed-out, incomplete or stale results refuse promotion.
 Fixture diagnostics and cleanup remain privately owned and bounded; no operator
 installation, credentials, sessions or service registrations are borrowed.
+Windows extraction and retained-payload copies use the native fixture
+filesystem spelling without changing Git operands or runtime selection.
+On a failed terminal exit before or after quit confirmation, a retained
+access-violating Python process can trigger one bounded Application Error
+query. It requires the exact owned PID, process creation time and executable
+image. Only module basename/version, fault offset and exception metadata
+are retained; raw event output is never attached. Unavailable diagnostics
+do not change the original failure, and unconfirmed cleanup still fails.
 Source workflow wiring alone is not activation: the preserved Main controller
 requires its own reviewed adoption and exact-candidate native run.
 
