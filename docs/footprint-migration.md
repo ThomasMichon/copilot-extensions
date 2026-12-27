@@ -64,6 +64,8 @@ supervisor user-systemd registrations with their selected application launchers.
 The report distinguishes persistent enablement, missing or masked units, stale or
 foreign launcher targets, and incomplete manager evidence such as a pending
 reload or a drop-in. It also shows the corresponding legacy unit's enablement.
+Declared startup overrides or an existing environment file make the result
+unverified; the preview does not read potentially credential-bearing files.
 It checks the default scoped unit names, not named profiles, and does not infer
 that a missing or disabled unit should be enabled. It never writes a unit,
 reloads the manager, or checks whether the daemon is serving.

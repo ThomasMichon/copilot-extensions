@@ -17,6 +17,9 @@ _UNITS = ("agent-vault", "agent-bridge", "agent-dispatch", "agent-dispatch-super
 _PROPERTIES = ("Id", "LoadState", "UnitFileState", "FragmentPath", "NeedDaemonReload", "DropInPaths")
 _UNIT_BYTES = 64 * 1024
 UnitReader = Callable[[Path, int], bytes | None]
+_STARTUP_OVERRIDES = frozenset({
+    "BASH_ENV", "ENV", "PYTHONHOME", "PYTHONPATH", "AGENT_RT_ROOT", "AGENT_RT_PY",
+})
 
 
 def _app(role: str) -> str:
@@ -69,16 +72,21 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
         return False
     # Only the canonical simple launch forms qualify; don't interpret a shell
     # program or expand variables from a unit.
-    command = entries[0]
-    if any(character in command for character in ("\n", "\\", "$", "%")):
-        return False
-    argv = shlex.split(command)
+    argv = shlex.split(entries[0])
     if role == "agent-vault":
+        configuration = argv.index("--configuration-root") + 1 if "--configuration-root" in argv else None
+        for index, value in enumerate(argv):
+            if index == configuration:
+                value = value.replace("%%", "").replace("$$", "")
+            if "$" in value or "%" in value or "\n" in value or "\\" in value:
+                return False
         return (
             len(argv) >= 5 and argv[:2] == ["/bin/sh", str(root / "bin/vault-service.sh")]
             and Path(argv[2]).is_relative_to(root / "versions") and ".." not in Path(argv[2]).parts
             and argv[3:5] == [str(root), "--foreground"]
         )
+    if any(any(character in value for character in ("\n", "\\", "$", "%")) for value in argv):
+        return False
     if role == "agent-bridge":
         return argv == ["/bin/bash", "bin/start-agent-bridge"]
     if role == "agent-dispatch":
@@ -87,6 +95,28 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
             str(root / "bin/runtime-gate.sh"), "serve",
         ]
     return argv == [str(root / "supervise-service.sh"), "--systemd-unit", name]
+
+
+def _startup_environment_observed(text: str, role: str, root: Path) -> bool:
+    fields = _service_fields(text)
+    keys = {
+        item.partition("=")[0] for line in fields.get("Environment", []) for item in shlex.split(line)
+    }
+    if keys & _STARTUP_OVERRIDES or any(key.startswith("LD_") for key in keys) or fields.get("PassEnvironment"):
+        return False
+    files = fields.get("EnvironmentFile", [])
+    if not files:
+        return True
+    canonical = {"agent-dispatch": "service.env", "agent-dispatch-supervisor": "supervisor.env"}.get(role)
+    if canonical is None or files != [f"-{root / canonical}"]:
+        return False
+    # Do not open potentially credential-bearing overrides. Only an absent
+    # canonical optional file rules out file-based startup overrides.
+    try:
+        (root / canonical).lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _manager_rows(out: str) -> dict[str, dict[str, str]]:
@@ -131,8 +161,11 @@ def _target_status(
         raw = read_unit(fragment, _UNIT_BYTES)
         if raw is None:
             return "unobserved"
-        if not _target_matches(raw.decode("utf-8"), role, name, root):
+        text = raw.decode("utf-8")
+        if not _target_matches(text, role, name, root):
             return "target-mismatch"
+        if not _startup_environment_observed(text, role, root):
+            return "environment-unverified"
     except (OSError, ValueError):
         return "unobserved"
     return "verified" if fields["UnitFileState"] == "enabled" else "not-persistently-enabled"

@@ -217,14 +217,15 @@ def test_late_write_preview_reports_malformed_journal_states(tmp_path: Path, inv
 
 
 @pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
-@pytest.mark.parametrize(("override", "expected"), [
-    ({}, "verified"),
-    ({"NeedDaemonReload": "yes"}, "manager-evidence-incomplete"),
-    ({"DropInPaths": "/example/override.conf"}, "manager-evidence-incomplete"),
-    ({"FragmentPath": "/example/foreign.service"}, "foreign-or-unloaded"),
+@pytest.mark.parametrize(("override", "environment", "expected"), [
+    ({}, "", "verified"),
+    ({}, "EnvironmentFile=/example/foreign.env\n", "environment-unverified"),
+    ({"NeedDaemonReload": "yes"}, "", "manager-evidence-incomplete"),
+    ({"DropInPaths": "/example/override.conf"}, "", "manager-evidence-incomplete"),
+    ({"FragmentPath": "/example/foreign.service"}, "", "foreign-or-unloaded"),
 ])
 def test_posix_autostart_reports_selected_targets_without_mutating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, str], expected: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, str], environment: str, expected: str,
 ) -> None:
     suite = states.suite_root(tmp_path)
     units = tmp_path / ".config/systemd/user"
@@ -238,7 +239,8 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
     }
 
     def write_unit(role: str, directory: str, owner: str, command: str) -> None:
-        _write(units / names[role], f"[Service]\nWorkingDirectory={directory}\nEnvironment={owner}\nExecStart={command}\n")
+        extra = environment if role == "agent-vault" else ""
+        _write(units / names[role], f"[Service]\nWorkingDirectory={directory}\nEnvironment={owner}\nExecStart={command}\n{extra}")
 
     write_unit(
         "agent-vault", str(vault), f"AGENT_VAULT_HOME={vault}",
@@ -306,6 +308,36 @@ def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
         f'Environment="AGENT_BRIDGE_INSTALL_DIR={escaped}"\n{extra}'
     )
     assert autostart._target_matches(text, "agent-bridge", "agent-bridge.service", root) is (not extra)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher configuration escapes")
+def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    text = (
+        f"[Service]\nWorkingDirectory={root}\nEnvironment=AGENT_VAULT_HOME={root}\n"
+        f'ExecStart=/bin/sh "{root}/bin/vault-service.sh" "{root}/versions/1.0/bin/python" '
+        f'"{root}" --foreground --persistent --handoff-stdin --configuration-root "/example/%%literal$$name"\n'
+    )
+    assert autostart._target_matches(text, "agent-vault", "agent-vault.service", root)
+    assert not autostart._target_matches(
+        text.replace("%%literal$$name", "%h/$name"), "agent-vault", "agent-vault.service", root,
+    )
+
+
+@pytest.mark.parametrize(("role", "filename"), [
+    ("agent-dispatch", "service.env"), ("agent-dispatch-supervisor", "supervisor.env"),
+])
+def test_canonical_optional_environment_file_is_unverified_when_present(
+    tmp_path: Path, role: str, filename: str,
+) -> None:
+    path = tmp_path / filename
+    optional_file = f"[Service]\nEnvironmentFile=-{path}\n"
+    assert autostart._startup_environment_observed(optional_file, role, tmp_path)
+    _write(path, "AGENT_DISPATCH_INSTALL_DIR=/example/legacy\n")
+    assert not autostart._startup_environment_observed(optional_file, role, tmp_path)
+    assert not autostart._startup_environment_observed(
+        '[Service]\nEnvironment="BASH_ENV=/example/legacy.sh"\n', "agent-bridge", tmp_path,
+    )
 
 
 @pytest.mark.parametrize("mirror", [False, True])
