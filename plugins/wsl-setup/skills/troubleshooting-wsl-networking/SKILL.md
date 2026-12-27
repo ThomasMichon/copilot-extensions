@@ -1,24 +1,6 @@
 ---
 name: troubleshooting-wsl-networking
-description: >
-  Diagnose and fix WSL2 networking failures on locked-down Windows - no internet
-  egress from WSL (apt "No route to host") behind a corporate host-vNIC filter,
-  host<->WSL localhost failures under mirrored networking, and services that
-  vanish when the distro idles. Provides the diagnosis order, the NAT vs mirrored
-  fix, offline package sideloading, port-shadowing checks, and the windowless
-  keepalive helper. Use when WSL can't reach the internet, apt fails, a WSL
-  service is unreachable from Windows, or a WSL listener disappears. Trigger
-  phrases include:
-  - 'WSL no internet'
-  - 'WSL apt No route to host'
-  - 'WSL egress blocked'
-  - 'cant reach WSL from Windows'
-  - 'WSL localhost timed out'
-  - 'WSL service unreachable'
-  - 'WSL loopback broken'
-  - 'WSL distro keeps stopping'
-  - 'WSL port shadowed by Windows'
-  - 'WSL sshd unreachable on 22'
+description: 'Diagnose and fix WSL2 networking failures on locked-down Windows (no internet egress, mirrored localhost issues, idle listener drops).'
 ---
 
 # Troubleshooting WSL2 networking

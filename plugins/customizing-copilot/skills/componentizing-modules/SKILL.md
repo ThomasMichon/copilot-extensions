@@ -1,18 +1,6 @@
 ---
 name: componentizing-modules
-description: >
-  Split a growing source or test module by responsibility, preserve caller
-  and test contracts, or prioritize files against a shrink-only size baseline.
-  Trigger phrases include:
-  - 'split this module'
-  - 'break this file up'
-  - 'this file is too big'
-  - 'componentize this'
-  - 'refresh the module size baseline'
-  - 'what should we split next'
-  - 'module size pecking order'
-  - 'split a compatibility root'
-  - 'monkeypatch still works after a split'
+description: 'Split a single growing source or test module by responsibility while preserving caller/test contracts and shrink-only size baselines.'
 ---
 
 # Componentizing Modules

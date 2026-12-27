@@ -1,15 +1,6 @@
 ---
 name: pick-and-claim
-description: >
-  Dedup-safe self-dispatch through an explicitly adopted agent-dispatch queue.
-  Atomically claim a freely chosen subject so concurrent queue workers do not
-  land the same item. Use when explicitly requesting queue self-dispatch or
-  continuing that adopted workflow, not for arbitrary work selection, research,
-  a named task, ordinary delegation, or deciding whether to use agents.
-  Trigger phrases include:
-  - 'self-dispatch through agent-dispatch'
-  - 'pick and claim a queue task'
-  - 'resume queue self-dispatch'
+description: 'Dedup-safe self-dispatch through an explicitly adopted agent-dispatch queue to atomically claim an open item. Not for named tasks or ordinary delegation.'
 ---
 
 # Pick-and-Claim — dedup-safe open-ended self-dispatch

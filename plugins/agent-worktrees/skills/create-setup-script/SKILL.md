@@ -1,17 +1,6 @@
 ---
 name: create-setup-script
-description: >
-  Create a session setup script for a repo that doesn't have one yet.
-  Generates a setup.ps1 and/or setup.sh in the repo's tools/setup/
-  directory (or a local machine-global override) that runs at
-  the start of each worktree session. Trigger phrases include:
-  - 'create setup script'
-  - 'add setup script'
-  - 'repo setup script'
-  - 'session setup'
-  - 'customize session launch'
-  - 'setup.ps1'
-  - 'setup.sh'
+description: 'Generate a tools/setup/setup.ps1 or setup.sh worktree initialization script (or machine-global override) for a repository.'
 ---
 
 # Create Setup Script

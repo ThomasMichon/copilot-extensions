@@ -1,23 +1,6 @@
 ---
 name: agent-ssh
-description: >-
-  Create, verify, and use machine-name SSH profiles for the agent fabric, and
-  use the transport-provider contract for direct or tunnel transports. Use when
-  deriving ~/.ssh/config from a registry, validating reachability, adopting a
-  machine into an SSH mesh, exploring or connecting to a reachable SSH target,
-  running remote commands, launching agents on remote nodes, or authoring a
-  transport module.yaml. Trigger phrases include:
-  - "ssh"
-  - "remote command"
-  - "run on"
-  - "connect to"
-  - "other machine"
-  - "remote machine"
-  - "launch on"
-  - "derive SSH config"
-  - "audit agent-ssh fragments"
-  - "verify SSH reachability"
-  - "author an SSH transport module"
+description: 'Derive ~/.ssh/config machine-name SSH profiles from a registry, verify reachability, run remote commands, or author SSH transport module.yaml files.'
 ---
 
 # agent-ssh (core + transport-provider contract)

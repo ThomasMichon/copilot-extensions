@@ -1,26 +1,6 @@
 ---
 name: working-cross-repo
-description: >
-  How to work on ANOTHER repo from the current (control-plane) repo as a good
-  citizen: orient at the target repo's root `AGENTS.md` waypoint before crawling
-  it, resolve where and how to work via the related-repos index, honor the
-  target repo's management class and adoption status, honor its locus (local /
-  another machine / a CodeSpace), and prefer delegating to the agent that owns
-  the repo over reaching across machines yourself. Use whenever you are asked to
-  make a change in, build, test, investigate, or find your way around a repo
-  that is not the one you are currently in. Trigger phrases include:
-  - 'work on another repo'
-  - 'make a change in <repo>'
-  - 'cross-repo'
-  - 'work in <repo> from here'
-  - 'how do I work on <repo>'
-  - 'edit <repo> from this repo'
-  - 'change <repo>'
-  - 'go work on <repo>'
-  - 'dispatch to <repo>'
-  - 'where do I start in <repo>'
-  - 'this repo is huge'
-  - 'how do I navigate <repo>'
+description: 'Work cleanly in another repository from a control-plane repo: read its AGENTS.md, resolve related-repo class/locus, and delegate when agent-guarded.'
 ---
 
 # Working Cross-Repo (good-citizen guide)

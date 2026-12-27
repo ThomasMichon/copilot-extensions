@@ -1,11 +1,6 @@
 ---
 name: containers-fleet
-description: >-
-  Manage a local Docker dev-container fleet and dispatch Copilot agents into
-  containers via agent-bridge. Use when asked to "set up containers", "borrow a
-  container", "release a container", "container fleet", "dispatch to a
-  container", "troubleshoot agent-containers", or to run work inside a local
-  Docker dev container instead of a CodeSpace.
+description: 'Manage a local Docker/Podman dev-container fleet via agent-containers and dispatch Copilot agents into containers over agent-bridge.'
 ---
 
 # Containers Fleet

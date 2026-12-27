@@ -74,6 +74,14 @@ def test_audit_ratchet_blocks_growth_and_refresh_only_tightens(tmp_path: Path) -
     assert budget.check_budget(shrunk, refreshed_shrunk, strict_target=True) == []
 
 
+def test_fallback_yaml_decodes_quoted_scalars() -> None:
+    parsed = budget._fallback_yaml(
+        "name: review\ndescription: 'Run Maintainer''s review'\ndouble: \"say \\\"hi\\\" \\\\ ok\"\n"
+    )
+    assert parsed["description"] == "Run Maintainer's review"
+    assert parsed["double"] == 'say "hi" \\ ok'
+
+
 def test_total_bytes_uses_utf8_byte_length_for_multibyte_metadata(tmp_path: Path) -> None:
     _make_plugin(tmp_path, "uni", skill_desc="\u2014" * 10, agent_desc="\u2014" * 5)
     row = budget.audit_repo(tmp_path)["plugins"]["uni"]

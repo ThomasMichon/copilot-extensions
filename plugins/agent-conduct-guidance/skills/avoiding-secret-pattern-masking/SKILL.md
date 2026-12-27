@@ -1,18 +1,6 @@
 ---
 name: avoiding-secret-pattern-masking
-description: >
-  Avoids a silent Copilot content-pipeline rewrite that masks a credential-
-  shaped string expression (an auth scheme word immediately concatenated or
-  interpolated with a token/secret variable, e.g. an Authorization header
-  built from the scheme word plus a secret variable in one literal or
-  f-string) into a fixed-width asterisk placeholder at write time, with no
-  error and no diff marker. Use before writing, editing, or reviewing any
-  Authorization header or similar scheme-plus-secret string construction,
-  and when a previously-"fixed" auth header still fails in production
-  despite a reviewed, seemingly-correct diff. Not a general secret-handling
-  or vault-fetch skill (see the `secrets` skill for that) -- this is
-  narrowly about the string-construction shape that trips the masking
-  rewrite.
+description: 'Avoid silent Copilot masking of scheme-plus-secret string expressions (e.g. Authorization headers) by separating scheme and secret. Not general vault lookup.'
 ---
 
 # Avoiding Secret-Pattern Masking

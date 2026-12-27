@@ -1,19 +1,6 @@
 ---
 name: setting-up-agent-index
-description: >
-  Configure agent-index for a repository and operator: checked-in repo defaults,
-  repo-local machine overlay, bound-knowledge-repo corpus overlay, indexer
-  designation, and verification/troubleshooting. Use for first-time setup,
-  repairing configuration, or explaining the layered config model. Trigger
-  phrases include:
-  - 'set up agent-index'
-  - 'configure agent-index'
-  - 'agent-index setup'
-  - 'enable agent-index for this repo'
-  - 'add corpus sources'
-  - 'designate an indexer'
-  - 'why is agent-index not enabled'
-  - 'configure the knowledge repo overlay'
+description: 'Configure or repair layered agent-index settings (repo defaults, machine overlay, bound knowledge corpus overlay, indexer role) and verify health.'
 ---
 
 # Setting up agent-index

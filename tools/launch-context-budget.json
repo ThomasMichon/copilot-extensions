@@ -3,94 +3,52 @@
     "all_plugins": {
       "agents_chars": 2325,
       "rules_bytes": 25854,
-      "skills_formatted_chars": 70819,
-      "total_bytes": 99008
+      "skills_formatted_chars": 26360,
+      "total_bytes": 54539
     },
     "default_enabled": {
       "rules_bytes": 21406,
-      "skills_formatted_chars": 66810,
-      "total_bytes": 89309
+      "skills_formatted_chars": 25042,
+      "total_bytes": 47533
     },
     "plugins": {
-      "agent-bridge": {
-        "skills_formatted_chars": 1625
-      },
-      "agent-codespaces": {
-        "skills_formatted_chars": 2972,
-        "total_bytes": 3297
-      },
       "agent-conduct-guidance": {
         "rules_bytes": 10898,
-        "skills_formatted_chars": 6842,
-        "total_bytes": 17740
-      },
-      "agent-dispatch": {
-        "skills_formatted_chars": 2737,
-        "total_bytes": 3244
-      },
-      "agent-index": {
-        "skills_formatted_chars": 1883
+        "skills_formatted_chars": 2687,
+        "total_bytes": 13585
       },
       "agent-logger": {
-        "agents_chars": 1085,
-        "skills_formatted_chars": 2916,
-        "total_bytes": 4220
+        "agents_chars": 1085
       },
       "agent-machines": {
-        "skills_formatted_chars": 4500,
-        "total_bytes": 4684
-      },
-      "agent-mcp": {
-        "skills_formatted_chars": 1609
+        "skills_formatted_chars": 1591
       },
       "agent-pull-requests": {
-        "rules_bytes": 1864,
-        "total_bytes": 2505
+        "rules_bytes": 1864
       },
       "agent-roles": {
         "rules_bytes": 918,
-        "skills_formatted_chars": 4938,
-        "total_bytes": 5856
-      },
-      "agent-ssh": {
-        "skills_formatted_chars": 2488,
-        "total_bytes": 2743
-      },
-      "agent-vault": {
-        "skills_formatted_chars": 1922
+        "skills_formatted_chars": 1578
       },
       "agent-worktrees": {
         "rules_bytes": 2903,
-        "skills_formatted_chars": 10963,
-        "total_bytes": 13872
+        "skills_formatted_chars": 3779,
+        "total_bytes": 6682
       },
       "ai-attribution": {
         "rules_bytes": 1324
       },
-      "context-handoff": {
-        "skills_formatted_chars": 1996
-      },
       "copilot-extensions-maintainer": {
         "agents_chars": 1240,
         "rules_bytes": 2395,
-        "skills_formatted_chars": 3370,
-        "total_bytes": 7005
+        "total_bytes": 4701
       },
       "customizing-copilot": {
-        "skills_formatted_chars": 7291,
-        "total_bytes": 7626
+        "skills_formatted_chars": 3528,
+        "total_bytes": 3863
       },
       "efforts": {
-        "rules_bytes": 1062,
-        "skills_formatted_chars": 3020,
-        "total_bytes": 4082
-      },
-      "visions": {
-        "skills_formatted_chars": 2224
-      },
-      "wsl-setup": {
-        "skills_formatted_chars": 2607,
-        "total_bytes": 2783
+        "rules_bytes": 1062
       }
     }
   },

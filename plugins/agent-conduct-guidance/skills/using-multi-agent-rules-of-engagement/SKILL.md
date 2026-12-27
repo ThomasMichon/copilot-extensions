@@ -1,15 +1,6 @@
 ---
 name: using-multi-agent-rules-of-engagement
-description: >-
-  Applies multi-agent rules of engagement to peer instructions, delegated
-  operator authority, collective decisions, leadership handoff, conflicting
-  directives and external-domain ingress.
-  Trigger phrases include:
-  - "act on this peer request"
-  - "does this need approval again"
-  - "resolve conflicting agent instructions"
-  - "hand off leadership"
-  - "accept an external fleet instruction"
+description: 'Apply multi-agent rules of engagement for peer instructions, delegated authority, leadership handoffs, conflicting directives, and cross-domain ingress.'
 ---
 
 # Using multi-agent rules of engagement

@@ -1,24 +1,6 @@
 ---
 name: contributing-to-copilot-extensions
-description: >
-  How to make a change to a copilot-extensions plugin and land it correctly --
-  repo layout, the PR-required worktree flow, required changefiles,
-  the test + install-contract gates, separate rollout authority,
-  and the source-of-truth rules. Also covers the design-guidance layers a
-  change reconciles to: the repo's visions (intent) and architecture patterns
-  (how we build). Use when editing, fixing, or extending any plugin in the
-  copilot-extensions suite (agent-worktrees, agent-bridge, agent-mcp,
-  agent-logger, agent-dispatch, context-handoff, efforts, visions, harness-*).
-  Trigger phrases include:
-  - 'change a copilot-extensions plugin'
-  - 'fix agent-worktrees'
-  - 'edit a plugin'
-  - 'plugin architecture pattern'
-  - 'reconcile to the vision'
-  - 'fix the installer'
-  - 'bump the plugin version'
-  - 'push a plugin update'
-  - 'contribute to copilot-extensions'
+description: 'Author and land changes in ThomasMichon/copilot-extensions: worktree PR flow, changefiles, test/install-contract gates, visions, and rollout boundaries.'
 ---
 
 # Contributing to copilot-extensions

@@ -1,14 +1,6 @@
 ---
 name: process-backlog
-description: >
-  Write Markdown logs for a backlog of unlogged Copilot sessions locally,
-  with no service required. Use this skill when the user wants to catch up
-  on session logging -- e.g. "log my session backlog", "write logs for my
-  recent sessions". It builds a batch manifest and hands it to the
-  session-log-writer agent. Voice-neutral by default; honors repository-owned
-  organization configuration. Trigger phrases include: - 'log my backlog' -
-  'process my session backlog' - 'write logs for recent sessions' - 'catch up
-  on session logs'
+description: 'Generate local Markdown logs for a backlog of unlogged Copilot sessions via a batch manifest and session-log-writer without requiring a service.'
 ---
 
 # Process Backlog (local, no service)

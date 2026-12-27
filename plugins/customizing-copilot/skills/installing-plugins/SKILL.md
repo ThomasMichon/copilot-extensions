@@ -1,21 +1,6 @@
 ---
 name: installing-plugins
-description: >
-  Choose a Copilot plugin format, register a marketplace, or verify repository
-  versus user activation without changing unrelated sessions.
-  Trigger phrases include:
-  - 'install a plugin'
-  - 'enable a plugin'
-  - 'enabledPlugins'
-  - 'copilot plugin install'
-  - 'plugin marketplace'
-  - 'extraKnownMarketplaces'
-  - 'repo plugins'
-  - 'settings.json plugins'
-  - 'local marketplace'
-  - '.ai plugins'
-  - 'directory source'
-  - 'in-repo plugins'
+description: 'Choose a Copilot plugin format, register a marketplace, or verify repo vs user plugin activation without affecting unrelated sessions.'
 ---
 
 # Install or enable a Copilot CLI plugin

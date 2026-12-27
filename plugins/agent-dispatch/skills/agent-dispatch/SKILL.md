@@ -1,27 +1,6 @@
 ---
 name: agent-dispatch
-description: >
-  Coordinate agent work through the agent-dispatch task queue -- a portable,
-  single-writer queue with a per-host coordinator. Use it to enqueue,
-  browse/dedup, atomically claim, and drive tasks through their lifecycle so
-  multiple worktree/session agents cooperate without racing through
-  origin/master or needing an account per agent. Covers the CLI verbs, the
-  nine-state model, worker identity (machine/worktree), capability + affinity
-  routing, include/exclude selector matching, targeting, dedup-before-create,
-  atomic create-and-claim, spawning workers via agent-bridge,
-  and loopback-vs-remote coordinator config.
-  Trigger phrases include:
-  - 'agent-dispatch'
-  - 'agent-dispatch task queue'
-  - 'dispatch a task'
-  - 'queue an agent-dispatch task'
-  - 'claim an agent-dispatch task'
-  - 'pick up an agent-dispatch task'
-  - 'agent-dispatch inbox'
-  - 'worktree-status'
-  - 'agent-dispatch coordinator'
-  - 'graduate a handoff'
-  - 'dispatch work to an agent'
+description: 'Coordinate multi-agent work via the agent-dispatch task queue: enqueue, dedup, atomically claim, target, spawn workers, and drive task states.'
 ---
 
 # agent-dispatch -- Agent Task Queue + Coordinator

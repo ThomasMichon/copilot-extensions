@@ -1,23 +1,6 @@
 ---
 name: agent-vault-setup
-description: >
-  Install, stamp, self-provision, update, inspect, troubleshoot, or uninstall
-  the standalone agent-vault runtime -- the Python venv under `~/.agent-vault`,
-  self-provisioning `~/.local/bin/agent-vault` binstub(s), optional background
-  vault service, and Linux/WSL `vault-askpass` SUDO_ASKPASS helper. Use this
-  skill for first-time setup, runtime refresh after a payload update, checking
-  status in lieu of a doctor command, client-only installs, or cleanup. For
-  day-to-day secret reads/writes, use the `agent-vault` skill.
-  Trigger phrases include:
-  - 'install agent-vault'
-  - 'set up agent-vault'
-  - 'update the vault runtime'
-  - 'deploy agent-vault'
-  - 'agent-vault setup'
-  - 'check agent-vault runtime status'
-  - 'diagnose agent-vault'
-  - 'troubleshoot agent-vault'
-  - 'uninstall agent-vault'
+description: 'Install, stamp, self-provision, update, inspect, troubleshoot, or uninstall the standalone agent-vault runtime, binstub, service, and vault-askpass.'
 ---
 
 # agent-vault Setup

@@ -1,9 +1,6 @@
 ---
 name: managing-artifacts
-description: >
-  Choose storage, stage and deliver a report or mockup, publish knowledge,
-  or reconcile artifact custody and cleanup.
-  Trigger phrases include: - 'OneDrive artifact' - 'save this report' - 'stage a deliverable' - 'artifact cleanup'
+description: 'Choose durable storage, stage and deliver reports or mockups, publish knowledge, and reconcile artifact custody and cleanup.'
 ---
 
 # Managing artifacts

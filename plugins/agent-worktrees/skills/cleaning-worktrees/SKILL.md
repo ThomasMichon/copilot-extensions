@@ -1,11 +1,6 @@
 ---
 name: cleaning-worktrees
-description: >
-  Plans and executes an explicitly scoped cleanup pass through the owning
-  repository's supported lifecycle. Use for clean stale worktrees, reclaim disk
-  space, inspect finalized-retained checkouts, clean claimed child worktrees,
-  or investigate a checkout whose retained data blocks removal. Preserves live
-  owners, unlanded work and retained history.
+description: 'Plan and run scoped cleanup of stale or finalized-retained worktrees through their managed owner while preserving live owners and unlanded work.'
 ---
 
 # Cleaning worktrees

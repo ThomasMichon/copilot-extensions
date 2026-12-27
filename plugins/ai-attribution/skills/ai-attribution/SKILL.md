@@ -1,11 +1,6 @@
 ---
 name: ai-attribution
-description: >
-  Apply the detailed publication, AI-attribution, ownership, and sanitization
-  workflow before and after publishing code, issues, pull requests, comments,
-  releases, documentation, or other artifacts. Use when preparing a public
-  contribution, deciding whether AI disclosure is required, checking repository
-  ownership, sanitizing private context, or auditing a live published surface.
+description: 'Classify audience, sanitize private context, apply required AI-assistance disclosure, and audit live published code, PRs, issues, comments, or docs.'
 ---
 
 # AI Attribution and Publication Safety

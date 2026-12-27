@@ -1,6 +1,6 @@
 ---
 name: troubleshooting-devtunnel-ssh
-description: Diagnose dtssh SSH over Microsoft Dev Tunnels (real-user interactive reach). Use when asked to "troubleshoot Dev Tunnel SSH", "dtssh discover fails", "ssh dt-<host> fails", "SSH tunnel expired", "device-code login blocked", "WAM login failed", "host not listening", or "ga_init unable to resolve user".
+description: 'Diagnose dtssh SSH failures over Microsoft Dev Tunnels (discover, expired tunnels, device-code/WAM login, host listener, ga_init user resolution).'
 ---
 
 # Troubleshooting dtssh (Dev Tunnel SSH)

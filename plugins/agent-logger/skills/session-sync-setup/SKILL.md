@@ -1,16 +1,6 @@
 ---
 name: session-sync-setup
-description: >
-  Configure agent-logger's session-sync target -- where raw Copilot session
-  data is pushed (local dotfolder, OneDrive subfolder, SSH, or an rsync/HTTP
-  ingest sink), plus validated provider rescues through a single-writer
-  compare-and-set local target. Use this skill when
-  the user wants to set up, change, or troubleshoot session syncing.
-  Trigger phrases include: - 'set up session sync' - 'sync my sessions' - 'ingest
-  rescued sessions' - 'rescue-push' - 'change the sync target' - 'sync to
-  OneDrive' - 'sync sessions over SSH' - 'session-sync config' - 'where do my
-  sessions go' - 'compact-logs' - 'process-log ZIP snapshots' - 'chunk-events'
-  - 'chunk oversized events.jsonl' - 'slow Copilot startup from large events.jsonl'
+description: 'Configure or troubleshoot agent-logger session-sync targets (dotfolder, OneDrive, SSH, rsync/HTTP), CAS rescues, chunk-events for oversized events.jsonl, and compact-logs ZIP snapshots.'
 ---
 
 # Session Sync Setup

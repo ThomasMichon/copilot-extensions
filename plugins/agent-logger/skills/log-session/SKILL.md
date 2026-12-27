@@ -1,13 +1,6 @@
 ---
 name: log-session
-description: >
-  Write a Markdown session log for the current Copilot session on demand.
-  Use this skill when the user explicitly asks to "write the session log" or
-  "log this session" as a file. It prepares a one-session manifest and hands
-  it to the session-log-writer agent. Voice-neutral by default; honors
-  repository-owned organization configuration.
-  Trigger phrases include: - 'write the session log' - 'generate a log file'
-  - 'log this session to a file' - 'save a session log'
+description: 'Write a voice-neutral Markdown session log for the current Copilot session on demand via a one-session manifest and session-log-writer.'
 ---
 
 # Log Session (interactive)

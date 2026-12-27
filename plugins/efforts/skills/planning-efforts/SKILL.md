@@ -1,22 +1,6 @@
 ---
 name: planning-efforts
-description: >
-  Create, plan, resume, and archive efforts -- comprehensive planning folders
-  under efforts/ that represent a stretch of work (premise + plan + validation
-  plan + journal + participant coordination). Use when starting or organizing
-  multi-step work, turning an issue/plan/roadmap/idea into a tracked effort, or
-  resuming/closing one. NOT for filing issues or writing persistent docs.
-  Trigger phrases include:
-  - 'start an effort'
-  - 'new effort'
-  - 'plan this as an effort'
-  - 'resume the effort'
-  - 'continue the effort'
-  - 'archive the effort'
-  - 'efforts'
-  - 'plan a stretch of work'
-  - 'turn this into an effort'
-  - 'kick off an effort for'
+description: 'Create, plan, resume, journal, and archive tracked multi-step efforts under efforts/. Not for filing issues or writing standalone docs.'
 ---
 
 # Planning Efforts

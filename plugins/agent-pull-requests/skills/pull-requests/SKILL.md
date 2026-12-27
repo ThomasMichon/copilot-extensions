@@ -1,24 +1,6 @@
 ---
 name: pull-requests
-description: >
-  Author-side and cross-repo pull-request workflow using `agent-pull-requests`
-  (and `<repo> pull-requests <verb>`). Use whenever creating, updating, pushing,
-  checking, waiting on, reviewing, or merging pull requests across GitHub,
-  Gitea, and Azure DevOps — replaces the deprecated `agent-worktrees` PR verbs.
-  Trigger phrases include:
-  - 'create PR'
-  - 'open a pull request'
-  - 'update PR'
-  - 'push PR'
-  - 'pr status'
-  - 'pr checks'
-  - 'wait for PR'
-  - 'merge PR'
-  - 'pr ready'
-  - 'pr nudge'
-  - 'pr complete'
-  - 'agent-pull-requests'
-  - 'pull-requests'
+description: 'Author-side and cross-repo PR lifecycle via agent-pull-requests across GitHub, Gitea, and Azure DevOps: create, push, check, wait, review, and merge.'
 ---
 
 # Pull Requests (`agent-pull-requests`)

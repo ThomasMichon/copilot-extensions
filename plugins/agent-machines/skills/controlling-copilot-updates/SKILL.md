@@ -1,10 +1,6 @@
 ---
 name: controlling-copilot-updates
-description: >-
-  Controls Copilot CLI live auto-update preferences, inspects inherited version
-  pins, delegates native updates and selects cached versions. Use when enabling
-  or disabling Copilot auto-update, sweeping stale CLI pins, propagating update
-  preferences across machines, rolling Copilot back or pulling a version forward.
+description: 'Control Copilot CLI auto-update preferences, inspect version pins, sweep stale pins across machines, or roll Copilot CLI versions forward/back.'
 ---
 
 # Controlling Copilot updates

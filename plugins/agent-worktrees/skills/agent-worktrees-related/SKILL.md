@@ -1,25 +1,6 @@
 ---
 name: agent-worktrees-related
-description: >
-  Manage a repo's per-project "related repos" index -- the directional,
-  committed list of OTHER repos relevant to the current one, with their role,
-  locus (where work happens), delegation target, and a narrative doc. Use when
-  asked to link/unlink a related repo, list or show related repos, set the
-  primary repo, scaffold or open a related repo's narrative, or when you are
-  asked to work on another repo from here and it is not yet linked. Trigger
-  phrases include:
-  - 'link repo'
-  - 'link a related repo'
-  - 'add a reference to <repo>'
-  - 'related repo'
-  - 'related repos'
-  - 'list related'
-  - 'which repos are related'
-  - 'cross-repo index'
-  - 'set the primary repo'
-  - 'default project repo'
-  - 'related narrative'
-  - 'unlink repo'
+description: 'Manage a repo''s committed related-repos index (link/unlink, list, primary repo, locus, delegation target, and narrative docs).'
 ---
 
 # Agent Worktrees -- Related Repos

@@ -1,18 +1,6 @@
 ---
 name: registering-mcp-servers
-description: >
-  Register or diagnose an MCP server in Copilot CLI. Choose the right
-  agent, project, plugin or user scope and verify tool availability.
-  Trigger phrases include:
-  - 'MCP server'
-  - 'register an MCP'
-  - 'add an MCP server'
-  - '.mcp.json'
-  - '.github/mcp.json'
-  - 'mcp-servers'
-  - 'mcpServers'
-  - 'write an MCP server'
-  - 'wire up an MCP'
+description: 'Register or diagnose an MCP server in Copilot CLI at agent, project, plugin, or user scope and verify tool availability.'
 ---
 
 # Registering MCP Servers
