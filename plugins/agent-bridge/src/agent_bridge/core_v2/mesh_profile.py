@@ -21,18 +21,32 @@ if TYPE_CHECKING:
 
 async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
     transport = owner._transport
-    generated = getattr(transport, "requires_forward_identity", False)
-    if generated:
-        owner._closing = True
+    generated = bool(getattr(transport, "requires_forward_identity", False))
+
+    async def close() -> None:
+        try:
+            await owner.close_pending_tunnels()
+        finally:
+            await owner.close_relays()
+
+    if not generated:
+        await close()
+        return
+
+    async def settle() -> None:
         for lock, _references in tuple(owner._cleanup_locks.values()):
             async with lock:
                 pass
-    try:
-        await owner.close_pending_tunnels()
-    finally:
-        await owner.close_relays()
-    if generated:
+        await close()
         await transport.aclose()
+
+    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
+
+    owner._closing = True
+    task = owner._close_task
+    if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+        task = owner._close_task = retain_cleanup(asyncio.create_task(settle()))
+    await asyncio.shield(task)
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):

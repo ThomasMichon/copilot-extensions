@@ -38,6 +38,12 @@ def _retrieve(task: asyncio.Future[Any]) -> None:
         log.debug("Deferred Session Host cleanup ended with %s", type(exc).__name__)
 
 
+def retain_cleanup(task: asyncio.Task[_T]) -> asyncio.Task[_T]:
+    _RUNNING.add(task)
+    task.add_done_callback(_retrieve)
+    return task
+
+
 class DeferredCleanup:
     """Owns the cleanup of operations that :meth:`within` abandoned at a deadline."""
 
@@ -117,9 +123,7 @@ class DeferredCleanup:
                     await asyncio.wait(tasks)
                 await cleanup()
 
-            self._retirement = asyncio.create_task(finish())
-            _RUNNING.add(self._retirement)
-            self._retirement.add_done_callback(_retrieve)
+            self._retirement = retain_cleanup(asyncio.create_task(finish()))
         done, _ = await asyncio.wait({self._retirement}, timeout=max(timeout, 0.0))
         if done:
             self._retirement.result()

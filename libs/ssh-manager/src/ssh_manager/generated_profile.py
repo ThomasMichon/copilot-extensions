@@ -143,7 +143,7 @@ class RetainedGeneratedProfile:
                     raise ValueError("not the retained bytes")
         except (OSError, ValueError):
             raise ConnectionError("Retained generated SSH profile is unavailable") from None
-        options = {"StrictHostKeyChecking": "yes", "ForwardAgent": "no", "ForkAfterAuthentication": "no"}
+        options = {"ForwardAgent": "no", "ForkAfterAuthentication": "no"}
         if not forwarding:
             options["ClearAllForwardings"] = "yes"
         return SSHConfig(

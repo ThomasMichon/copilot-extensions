@@ -64,7 +64,9 @@ async def test_profile_swap_after_admission_cannot_change_commands_forward_or_re
         argv = build_remote_exec_args(config, command)
         copy = Path(argv[argv.index("-F") + 1])
         assert copy != source and copy.read_bytes() == _ORIGINAL
-        assert "StrictHostKeyChecking=yes" in argv and "ForwardAgent=no" in argv
+        assert not any(option.startswith("StrictHostKeyChecking=") for option in argv)
+        assert b"StrictHostKeyChecking accept-new" in copy.read_bytes()
+        assert "ForwardAgent=no" in argv
         assert "ForkAfterAuthentication=no" in argv
         seen.append((command, argv))
         output = f"/home/fixture\n{peer}\n{HOME_END_MARKER}" if command == HOME_COMMAND else "fixture-ok"
@@ -300,5 +302,58 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
     finally:
         release.set()
         await close_remote()
+    assert not copy.parent.exists()
+    forward.cancel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_venue_close_still_settles_forward_and_private_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
+    owner = build_venue_transport("fixture-session", {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: profile.payload(),
+        mesh_profile.IDENTITY_KEY: ["/home/fixture", _MACHINE],
+    })
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    remote = owner._transport
+    assert isinstance(remote, ssh_transport.MeshSshTransport)
+    config = remote.ssh_config()
+    assert config.config_file is not None
+    copy = Path(config.config_file)
+    reg = HostRegistration(
+        "fixture-session", "a" * 32, 40402, 4242, 50,
+        "00000000-0000-4000-8000-000000000001",
+    )
+    owner.register_secret(reg.session_id, reg.launch_id, "b" * 64)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def establish() -> int:
+        entered.set()
+        await release.wait()
+        return 40500
+
+    forward = SimpleNamespace(establish=establish, cancel=AsyncMock())
+    monkeypatch.setattr(remote, "ensure_route", AsyncMock())
+    monkeypatch.setattr(owner, "_forward_factory", Mock(return_value=forward))
+    monkeypatch.setattr(far_side_client, "inspect", AsyncMock(return_value={"state": "responsive"}))
+    opened = asyncio.create_task(owner.open_tunnel(reg))
+    await asyncio.wait_for(entered.wait(), 1)
+    closing = asyncio.create_task(owner.aclose())
+    try:
+        while owner._close_task is None:
+            await asyncio.sleep(0)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert copy.is_file()
+        forward.cancel.assert_not_awaited()
+    finally:
+        release.set()
+        with pytest.raises(TransportUnavailableError, match="forward-owner-closing"):
+            await opened
+        if owner._close_task is not None:
+            await asyncio.wait_for(asyncio.shield(owner._close_task), 2)
     assert not copy.parent.exists()
     forward.cancel.assert_awaited_once()

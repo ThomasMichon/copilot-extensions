@@ -424,6 +424,7 @@ class DriverRemoteVenueTransport:
         self._secrets: dict[tuple[str, str], str] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._cleanup_locks: dict[str, list[Any]] = {}
         self._relay_lock = asyncio.Lock()
         self._relays: dict[str, Any] = {}
@@ -628,9 +629,7 @@ class DriverRemoteVenueTransport:
                 raise first_error
 
     async def aclose(self) -> None:
-        """Settle retained tunnels and stop shared venue credential relays."""
         from .mesh_profile import close_venue_transport
-
         await close_venue_transport(self)
 
     async def _resolve_remote_dir(self) -> str:
@@ -865,6 +864,8 @@ class DriverRemoteVenueTransport:
             tunnel.on_close = self._transport.hold_forward(tunnel.close)
             try:
                 await verify_forward_peer(tunnel, reg, self._lookup_secret(reg.session_id, reg.launch_id))
+                if self._closing:
+                    raise TransportUnavailableError("forward-owner-closing")
             except BaseException:
                 await self._close_or_retain(reg.session_id, tunnel)
                 raise
