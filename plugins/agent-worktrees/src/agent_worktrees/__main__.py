@@ -4236,20 +4236,20 @@ class _ResidentHookPolicy:
         module = self._module("nudge_status.py")
         if module is None:
             return {}
-        cwd = _hook_payload_cwd(payload)
-        found = None
-        try:
-            wt_id = tracking.find_worktree_id_by_cwd(cwd)
-            path = cfg.tracking_dir() / f"{wt_id}.yaml" if wt_id else None
-            if wt_id and path and path.is_file():
-                found = (wt_id, path)
-        except Exception:
-            pass
+
+        def find_record(cwd: str, home: Path) -> tuple[str, Path] | None:
+            directory = module._follow(home, cfg.tracking_dir(), project=True)
+            if directory is None:
+                return None
+            wt_id = tracking.find_worktree_id_by_cwd(cwd, directory=directory)
+            path = directory / f"{wt_id}.yaml"
+            return (wt_id, path) if wt_id and path.is_file() else None
+
         try:
             forwarded = getattr(module, "forwarded_env", None)
             text = module.decide(
                 payload, env=forwarded(payload) if callable(forwarded) else None,
-                home=Path.home(), tracking_record=found, deadline=deadline, resident=True,
+                home=Path.home(), tracking_lookup=find_record, deadline=deadline, resident=True,
             )
         except Exception:
             return {}

@@ -17,7 +17,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -676,14 +675,21 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_worktrees import __main__ as core
-    from agent_worktrees import config, git_ops, tracking as worktree_tracking
+    from agent_worktrees import config, git_ops
     from agent_worktrees import session_binding_cli as bindings
     from agent_worktrees.status_segment_cache import _StatusSegmentCache
 
     nudge = _load("nudge_status")
-    tracking = home / "fixture.yaml"
-    tracking.write_text("state: active\n", encoding="utf-8")
-    _publish(home, "legacy")
+    checkout = home / "checkout"
+    checkout.mkdir()
+    legacy_tracking = _project(home, home / ".demo", "fixture")
+    selected_tracking = home / ".copilot-extensions/repos/demo/worktrees/fixture.yaml"
+    record = (
+        f"worktree_id: fixture\nbranch: worktree/fixture\nworktree_path: {json.dumps(str(checkout))}\n"
+        "repo: demo\nstatus: active\n"
+    )
+    legacy_tracking.write_text(record, encoding="utf-8")
+    _with_project(home, "legacy")
     lease = f"{os.getpid()}.{_started(os.getpid())}"
     fence = home / ".copilot-extensions" / "footprint-migration" / "fence"
     original = nudge._update_counter
@@ -700,11 +706,9 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setenv("AGENT_HOME", str(home))
     monkeypatch.setenv("AGENT_WORKTREES_AGENDA_NUDGE", "0")
-    monkeypatch.setattr(worktree_tracking, "find_worktree_id_by_cwd", lambda _cwd: "fixture")
-    monkeypatch.setattr(config, "tracking_dir", lambda: home)
+    monkeypatch.setattr(config, "tracking_dir", lambda: legacy_tracking.parent)
     monkeypatch.setattr(bindings, "_activate_project_for_path", lambda _cwd: None)
     monkeypatch.setattr(bindings, "_bind_nudge_should_fire", lambda _record: True)
-    monkeypatch.setattr(worktree_tracking, "load_record", lambda _path: SimpleNamespace(worktree_path=str(home)))
     monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
     policy = core._ResidentHookPolicy(None)
     monkeypatch.setattr(policy, "_module", lambda name: nudge._hook_runtime() if name == "hook_runtime.py" else nudge)
@@ -713,7 +717,7 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     monkeypatch.setattr(cache, "activate_hook_project", lambda *_args: None)
 
     def post() -> None:
-        core._resident_hook_decision("postToolUse", {"cwd": str(home)}, segment_cache=cache, policy=policy)
+        core._resident_hook_decision("postToolUse", {"cwd": str(checkout)}, segment_cache=cache, policy=policy)
 
     post()
     assert _leases(home) == []
@@ -721,15 +725,21 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     post()
     assert _leases(home) == []
     assert not (fence.parent / "fence-waiters" / str(os.getpid())).exists()
-    assert not (home / "fixture.bind-nudge-at").exists()
+    assert not legacy_tracking.with_suffix(".bind-nudge-at").exists()
 
-    _publish(home, "new")
+    _with_project(home, "new")
     fence.unlink()
+    legacy_tracking.unlink()
+    legacy_tracking.parent.rmdir()
+    selected_tracking.parent.mkdir(parents=True)
+    selected_tracking.write_text(record + "status_note_at: '2026-12-27T00:00:00+00:00'\n", encoding="utf-8")
     expected_root = _app(home)
     monkeypatch.setattr(nudge, "_update_counter", original)
     post()
-    assert (_app(home) / "nudge-state/fixture.json").is_file()
-    assert (home / "fixture.bind-nudge-at").is_file()
+    sidecar = _app(home) / "nudge-state/fixture.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["seen_note_at"] is not None
+    assert selected_tracking.with_suffix(".bind-nudge-at").is_file()
+    assert not legacy_tracking.parent.exists()
     assert _leases(home) == []
 
 

@@ -793,20 +793,20 @@ def cmd_note_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _bind_nudge_decision(cwd: str, *, deadline: float | None = None, follow: Callable[[Path], Path | None] = lambda path: path) -> dict[str, Any]:
+def _bind_nudge_decision(cwd: str, *, deadline: float | None = None, follow: Callable[[Path], Path | None] | None = None) -> dict[str, Any]:
     """Return the advisory bind reminder without importing a CLI subprocess."""
     import time as _time
 
     try:
         _activate_project_for_path(cwd)
-        try:
-            wt_id = tracking.find_worktree_id_by_cwd(cwd)
-        except Exception:
+        directory = cfg.tracking_dir() if follow is None else follow(cfg.tracking_dir())
+        if directory is None:
             return {}
+        wt_id = tracking.find_worktree_id_by_cwd(cwd) if follow is None else tracking.find_worktree_id_by_cwd(cwd, directory=directory)
         if not wt_id:
             return {}
-        yaml_path = follow(cfg.tracking_dir() / f"{wt_id}.yaml")
-        if yaml_path is None or not yaml_path.exists():
+        yaml_path = directory / f"{wt_id}.yaml"
+        if not yaml_path.exists():
             return {}
         record = tracking.load_record(yaml_path)
         if not _bind_nudge_should_fire(record):
