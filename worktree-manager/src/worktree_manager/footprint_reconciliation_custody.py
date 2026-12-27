@@ -16,6 +16,7 @@ from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detached
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
+from . import footprint_migration_state as states
 
 
 def _scope() -> str | None:
@@ -105,6 +106,16 @@ def rollback_refusals(applied: dict[str, Any] | None) -> list[dict[str, Any]]:
         return [{"step": "plan", "reason": "reconciliation-unsettled",
                  "receipt": applied["pendingReconciliation"]}]
     return []
+
+
+def applied_for_rollback(home: Path) -> dict[str, Any]:
+    """Recheck the reconciliation hold under maintenance before quiescing."""
+    applied = states.latest_applied(home)
+    if applied is None:
+        raise RuntimeError("no applied migration to roll back")
+    if "pendingReconciliation" in applied:
+        raise RuntimeError("settle the reconciliation receipt before rollback")
+    return applied
 
 
 def current_writers(

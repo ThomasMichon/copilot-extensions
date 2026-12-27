@@ -850,11 +850,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
     context = _context(home, BACKWARD, **options)
 
     def body(_maintenance: Maintenance) -> dict[str, Any]:
-        applied = states.latest_applied(home)
-        if applied is None:
-            raise RuntimeError("no applied migration to roll back")
-        if "pendingReconciliation" in applied:
-            raise RuntimeError("settle the reconciliation receipt before rollback")
+        applied = reconciliation.applied_for_rollback(home)
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
         # A legacy resolver an installer rewrote since the apply would write the
