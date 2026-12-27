@@ -33,6 +33,9 @@ sys.path.insert(0, str(REPO / "tools"))
 sys.path.insert(0, str(REPO / "libs" / "agent-procutil" / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _installed_tty_windows_events import FaultOwner, capture_fault_events, filetime_now  # noqa: E402
+from native_test_paths import native_test_path  # noqa: E402
+
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
@@ -133,6 +136,7 @@ def _failure_evidence(root: Path) -> dict[str, dict[str, Any]]:
         ("powershell.terminal.txt", 32 << 10),
         ("cmd.processes.json", 8 << 10), ("powershell.processes.json", 8 << 10),
         ("cmd.exit.json", 8 << 10), ("powershell.exit.json", 8 << 10),
+        ("cmd.native-error-events.json", 8 << 10), ("powershell.native-error-events.json", 8 << 10),
     ):
         path = root / "diagnostics" / name
         if not path.exists() or remaining < 1024:
@@ -177,12 +181,15 @@ class _InstalledLaunchRejected(RuntimeError):
 
 
 class _ConsumerExited(Exception):
-    def __init__(self, label: str, code: int, control: bool) -> None:
+    def __init__(self, label: str, code: int, control: bool, *, confirmed_shell: str | None = None) -> None:
         super().__init__(label)
         self.label, self.code, self.control = label, code, control
+        self.confirmed_shell = confirmed_shell
 
 
 def _classify_consumer_exit(error: _ConsumerExited, output: bytes | bytearray) -> NoReturn:
+    if error.confirmed_shell is not None:
+        raise RuntimeError(f"{error.confirmed_shell}: interactive exit returned {error.code}")
     text = _visible(output)
     if (
         error.control and error.label == "rendered project Picker" and error.code != 0
@@ -411,16 +418,17 @@ def _candidate_snapshot(
     if result.returncode:
         raise RuntimeError("Could not retain the exact candidate consumer bytes")
     snapshot = root / "candidate"
-    snapshot.mkdir()
-    with tarfile.open(archive) as source:
+    native_snapshot = native_test_path(snapshot)
+    native_snapshot.mkdir()
+    with tarfile.open(native_test_path(archive)) as source:
         for member in source.getmembers():
-            path = snapshot / member.name
-            if not path.resolve().is_relative_to(snapshot.resolve()) or not (
+            path = native_snapshot / member.name
+            if not path.resolve().is_relative_to(native_snapshot.resolve()) or not (
                 member.isfile() or member.isdir()
             ):
                 raise RuntimeError("Candidate archive contains a non-file or unsafe path")
-        source.extractall(snapshot, filter="data")
-    archive.unlink()
+        source.extractall(native_snapshot, filter="data")
+    native_test_path(archive).unlink()
     return snapshot
 
 
@@ -431,9 +439,9 @@ def _payloads(
 
     snapshot = _candidate_snapshot(root, identity, env, diagnostics)
     marketplace = root / "payloads" / ".github" / "plugin"
-    marketplace.mkdir(parents=True)
-    shutil.copy2(snapshot / ".github" / "plugin" / "marketplace.json",
-                 marketplace / "marketplace.json")
+    native_test_path(marketplace).mkdir(parents=True)
+    shutil.copy2(native_test_path(snapshot / ".github" / "plugin" / "marketplace.json"),
+                 native_test_path(marketplace / "marketplace.json"))
     payloads = {}
     for component in ("worktree-manager", "agent-worktrees"):
         source = snapshot / ("worktree-manager" if component == "worktree-manager"
@@ -441,8 +449,8 @@ def _payloads(
         destination = root / "payloads" / (
             component if component == "worktree-manager" else "plugins/" + component
         )
-        if (source / "runtime-source.json").is_file():
-            shutil.copytree(source, destination)
+        if native_test_path(source / "runtime-source.json").is_file():
+            shutil.copytree(native_test_path(source), native_test_path(destination))
         else:
             prepare_runtime_source._materialize(snapshot, component, destination)
             sys.path.insert(0, str(REPO / "libs" / "versioned-runtime"))
@@ -460,10 +468,10 @@ def _payloads(
                 component, version, identity["source_commit"], source_tree, assembly,
                 provenance.runtime_version(version, identity["source_commit"], assembly),
             )
-            (destination / provenance.SOURCE_FILE).write_text(
+            native_test_path(destination / provenance.SOURCE_FILE).write_text(
                 json.dumps(receipt.document()), encoding="utf-8",
             )
-        receipt = json.loads((destination / "runtime-source.json").read_text(encoding="utf-8"))
+        receipt = json.loads(native_test_path(destination / "runtime-source.json").read_text(encoding="utf-8"))
         if receipt["source_commit"] != identity["source_commit"]:
             raise RuntimeError(f"{component} has different release-source provenance")
         payloads[component] = destination
@@ -650,6 +658,29 @@ def _consumer_exit_evidence(
     }
 
 
+def _retain_consumer_fault(
+    diagnostics: Path, label: str, receipt: dict[str, Any], observations: dict[str, Any],
+    *, earliest: int, env: dict[str, str], project: Path,
+) -> None:
+    from plugin_test_containment import UnreapedProcessError
+
+    owners: dict[int, FaultOwner] = {}
+    for pid, process in receipt["retained_descendants"].items():
+        image = observations.get(pid, {}).get("image")
+        if process["exit_code"] == 0xC0000005 and isinstance(image, str) and image:
+            owners[int(pid)] = {"birth": process["birth"], "image": image}
+    try:
+        events = capture_fault_events(
+            owners, earliest=earliest, latest=filetime_now(), deadline=_WORK_DEADLINE or time.monotonic() + 5,
+            env=env, project=project,
+        )
+        (diagnostics / f"{label}.native-error-events.json").write_text(json.dumps(events), encoding="utf-8")
+    except UnreapedProcessError:
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 def _witness(
     shell: str, stub: Path, env: dict[str, str], project: Path, diagnostics: Path,
     manager_python: Path, engine_python: Path, *, control: bool = False,
@@ -661,6 +692,7 @@ def _witness(
     argv = _project_entry_command(shell, stub)
     captured = b""
     started = time.monotonic()
+    wall_started = filetime_now()
     input_sent = False
     with _owned_console(argv, env=env, cwd=project) as console:
         pinned: dict[str, dict[str, int]] = {}
@@ -717,7 +749,7 @@ def _witness(
             console.send(b"y")
             code = console.wait(15000)
             if code != 0:
-                raise RuntimeError(f"{shell}: interactive exit returned {code}")
+                raise _ConsumerExited("confirmed interactive quit", code, control, confirmed_shell=shell)
             for name, handle in descendants.values():
                 if not console.exited(handle, 5000):
                     raise RuntimeError(f"{shell}: owned {name} survived clean interactive exit")
@@ -736,10 +768,15 @@ def _witness(
                 "native_terminal_offer_hosts": [offer["host_pid"] for offer in offers],
             }
         except _ConsumerExited as error:
-            label = shell + ("-negative" if control else "")
-            (diagnostics / (label + ".exit.json")).write_text(json.dumps(
-                _consumer_exit_evidence(console, error, descendants, started, input_sent),
-            ), encoding="utf-8")
+            try:
+                receipt = _consumer_exit_evidence(console, error, descendants, started, input_sent)
+                (diagnostics / f"{label}.exit.json").write_text(json.dumps(receipt), encoding="utf-8")
+            except (OSError, RuntimeError, ValueError):
+                pass
+            else:
+                _retain_consumer_fault(
+                    diagnostics, label, receipt, observations, earliest=wall_started, env=env, project=project,
+                )
             raise
         finally:
             captured = bytes(console.output)
@@ -1163,10 +1200,50 @@ def test_consumer_exit_evidence_precedes_owned_job_cleanup(
     _consumer_exit_case(tmp_path, monkeypatch, pending=False)
 
 
+def test_native_payload_preparation_preserves_deep_files_under_ordinary_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pytest
+
+    if os.name != "nt":
+        pytest.skip("Windows extended-length filesystem boundary")
+    snapshot = tmp_path / "source"
+    marketplace = snapshot / ".github" / "plugin" / "marketplace.json"
+    marketplace.parent.mkdir(parents=True)
+    marketplace.write_text("{}", encoding="utf-8")
+    identity = {"source_commit": "a" * 40}
+    filename = "payload-" + "x" * 100 + ".py"
+    for relative in ("worktree-manager", "plugins/agent-worktrees"):
+        source = snapshot / relative
+        native_test_path(source).mkdir(parents=True)
+        native_test_path(source / "runtime-source.json").write_text(json.dumps(identity), encoding="utf-8")
+        native_test_path(source / filename).write_bytes(b"actual retained payload bytes\n")
+    root = tmp_path / ("ordinary-owner-" * 6)
+    native_test_path(root).mkdir()
+    monkeypatch.setitem(globals(), "_candidate_snapshot", lambda *_args: snapshot)
+    payloads = _payloads(root, identity, {}, tmp_path)
+    for payload in payloads.values():
+        file = payload / filename
+        assert len(str(file)) > 260
+        assert native_test_path(file).read_bytes() == b"actual retained payload bytes\n"
+
+
 def test_consumer_exit_after_pending_probe_preserves_pre_input_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _consumer_exit_case(tmp_path, monkeypatch, pending=True)
+
+
+def test_post_confirmation_fault_evidence_survives_until_owned_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _consumer_exit_case(tmp_path, monkeypatch, pending=False, confirmed=True)
+
+
+def test_diagnostic_io_failure_does_not_replace_post_confirmation_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _consumer_exit_case(tmp_path, monkeypatch, pending=False, confirmed=True, diagnostic_fails=True)
 
 
 def test_in_process_powershell_entry_admits_the_console_shell_as_terminal_host(
@@ -1184,7 +1261,7 @@ def test_offer_from_outside_the_console_tree_is_still_a_bypass(
 
 def _consumer_exit_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pending: bool,
-    shell: str = "cmd", host_pid: int = 101,
+    shell: str = "cmd", host_pid: int = 101, confirmed: bool = False, diagnostic_fails: bool = False,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1192,12 +1269,15 @@ def _consumer_exit_case(
     import pytest
     from agent_procutil import _terminal_offer
 
+    if shell == "cmd" and "COMSPEC" not in os.environ:
+        monkeypatch.setenv("COMSPEC", "cmd.exe")
     request = tmp_path / "ce-terminal-fixture" / "request.json"
     request.parent.mkdir()
     request.touch()
     diagnostics = tmp_path / "diagnostics"
     diagnostics.mkdir()
     exit_path = diagnostics / (shell + ".exit.json")
+    native_path = diagnostics / (shell + ".native-error-events.json")
     admitted = host_pid in {100, 101, 102}
     cleaned: list[bool] = []
 
@@ -1219,14 +1299,26 @@ def _consumer_exit_case(
             assert evidence["input_sent"] is (not pending)
             assert evidence["exit_code"] == 0xFFFFFFFF
             assert evidence["retained_descendants"] == {
-                "101": {"name": "manager", "birth": 1020, "exit_code": 7},
+                "101": {"name": "manager", "birth": 1020, "exit_code": 0xC0000005 if confirmed else 7},
                 "102": {"name": "engine", "birth": 1030, "exit_code": None},
             }
+            if confirmed:
+                assert evidence["label"] == "confirmed interactive quit"
+                if diagnostic_fails:
+                    assert not native_path.exists()
+                else:
+                    assert json.loads(native_path.read_text(encoding="utf-8")) == {
+                        "status": "matched", "events": [{"pid": 101, "module": "sample.dll"}],
+                    }
             cleaned.append(True)
 
         def send(self, value: bytes) -> None:
-            assert value == b"q"
-            self.input_sent = True
+            if value == b"q":
+                self.input_sent = True
+                if confirmed:
+                    self.output += b"Leave the worktree picker?"
+            else:
+                assert confirmed and value == b"y"
 
         def exited(self, handle: object) -> bool:
             return pending or self.input_sent
@@ -1239,7 +1331,7 @@ def _consumer_exit_case(
 
         def exit_code(self, handle: int) -> int | None:
             assert not cleaned
-            return 7 if handle == 1010 else None
+            return (0xC0000005 if confirmed else 7) if handle == 1010 else None
 
         def close(self) -> None:
             assert cleaned
@@ -1249,18 +1341,31 @@ def _consumer_exit_case(
 
     def probe(
         _console: _Console, _manager: Path, _engine: Path,
-        _observations: dict[str, Any], retained: dict[int, tuple[str, object]],
+        observations: dict[str, Any], retained: dict[int, tuple[str, object]],
     ) -> tuple[dict[int, tuple[str, object]], dict[str, dict[str, int]]] | None:
         sampled: dict[int, tuple[str, object]] = {
             101: ("manager", 1010), 102: ("engine", 1020),
         }
         retained.update(sampled)
+        if confirmed:
+            observations["101"] = {"image": r"C:\fixture\python.exe"}
         return None if pending else (sampled, {})
 
     monkeypatch.setitem(globals(), "_installed_picker", probe)
+    if confirmed:
+        def capture(owners: dict[int, FaultOwner], **_kwargs: object) -> dict[str, object]:
+            assert owners == {101: {"birth": 1020, "image": r"C:\fixture\python.exe"}}
+            assert not cleaned
+            if diagnostic_fails:
+                raise OSError("controlled diagnostic output failure")
+            return {"status": "matched", "events": [{"pid": 101, "module": "sample.dll"}]}
+
+        monkeypatch.setitem(globals(), "capture_fault_events", capture)
     label = "rendered project Picker" if pending else "keyboard-driven quit dialog"
     expected = ("Consumer exited 4294967295 before " + label if admitted
                 else "bypassed its native terminal capability admission")
+    if confirmed:
+        expected = rf"{shell}: interactive exit returned 4294967295"
     with pytest.raises(RuntimeError, match=expected):
         _witness(shell, tmp_path / ("project." + shell), {"TEMP": str(tmp_path)}, tmp_path,
                  diagnostics, tmp_path / "manager", tmp_path / "engine")
@@ -1632,7 +1737,7 @@ def test_unreaped_error_preserves_enclosing_sandboxes_and_original_exception(
                 assert evidence["cleanup"]["owned_processes_reaped"] is False
         finally:
             # No process was launched: retire only these synthetic retained files.
-            outer._rmtree(outer.name)
+            cast(Callable[[str], None], outer._rmtree)(outer.name)
 
 
 def test_negative_control_does_not_accept_unreaped_error(tmp_path: Path) -> None:
@@ -1723,7 +1828,7 @@ def test_terminal_teardown_errors_remain_unreaped_not_negative_success(
             assert owner.retained and (root / "python.exe").is_file()
         finally:
             # No native console was launched in this bookkeeping regression.
-            owner._rmtree(owner.name)
+            cast(Callable[[str], None], owner._rmtree)(owner.name)
 
 
 def test_inherited_git_context_cannot_redirect_private_repository(
