@@ -479,17 +479,18 @@ def _project(
     hosting, hosting_reason = _resolve_hosting(
         mode_session, host, metadata, registration, mux_obs, is_live=is_live,
     )
-    from .bridge_turn_observation import BridgeTurnObservation, managed_turn, registered_turn
+    from .bridge_native_activity import TURN_OBSERVATION_FIELDS
 
-    activity = BridgeTurnObservation()
+    evidence = None
     if is_live is True and not ambiguous:
         if registration:
-            value = registration.get("turn_observation")
-            activity = (
-                BridgeTurnObservation.model_validate(value) if isinstance(value, dict) else registered_turn(registration)
-            )
+            evidence = registration.get("turn_observation")
         elif native is not None and current.get("acp_session_id") == native:
-            activity = managed_turn(current)
+            evidence = current.get("turn_observation")
+    activity = {
+        field: evidence.get(field) if isinstance(evidence, dict) else None
+        for field in TURN_OBSERVATION_FIELDS
+    }
     return {
         "handle": handle,
         "session_id": None if ambiguous else native,
@@ -520,7 +521,7 @@ def _project(
         "live": is_live,
         "active": active,
         "activity_reason": activity_reason,
-        **activity.model_dump(),
+        **activity,
         "hosting": hosting,
         "hosting_reason": hosting_reason,
         "transport": transport,
@@ -732,7 +733,7 @@ async def inventory(
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
-    from .bridge_turn_observation import observe_mux_turns
+    from .bridge_turn_observation import managed_turn, observe_mux_turns
     from .routes.sessions import _session_info
 
     if scope.get("include_archived") is True:
@@ -763,6 +764,12 @@ async def inventory(
     resolver = getattr(request.app.state, "resolver", None)
     host = local_machine(resolver)
     targets = normalize_targets(targets, resolver, catalog["sources"].get("worktrees"))
+    targets = [
+        {**item, "session": {
+            **item["session"], "turn_observation": managed_turn(item["session"]).model_dump(),
+        }}
+        if item.get("kind") == "managed" else item for item in targets
+    ]
     omitted_advisory = False
     if local_only:
         local_targets = []

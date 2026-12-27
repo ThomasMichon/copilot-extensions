@@ -101,17 +101,17 @@ def inbox_observations(db: Database, rows: list[dict[str, Any]]) -> dict[str, tu
 
 def registered_turn(
     row: dict[str, Any], depth: int | None = None, *, store: LiveEventStore | None = None,
-    acceptance_only: bool = False,
+    acceptance_only: bool | None = None,
 ) -> BridgeTurnObservation:
     if row.get("status") not in (None, "live"):
         return BridgeTurnObservation()
     value = row.get("turn_state")
     state = _TURN_MAP.get(value) if isinstance(value, str) else None
-    if acceptance_only and state == "busy":
+    if acceptance_only is not False and state == "busy":
         state = None
     timestamps = [
         _timestamp(row.get(key)) for key in ("last_activity_at", "last_turn_completed_at")
-        if key != "last_activity_at" or not acceptance_only
+        if key != "last_activity_at" or acceptance_only is False
     ]
     at = max((item for item in timestamps if item is not None), default=None)
     sid = row.get("session_id")
@@ -213,6 +213,8 @@ def _event_observation(events: list[dict[str, Any]], born: datetime) -> BridgeTu
             if kind in {"user.message", "assistant.turn_start"}:
                 pending.clear()
                 uncorrelated = 0
+                state = "busy"
+            elif kind == "tool.execution_start" and state in {None, "idle"}:
                 state = "busy"
             elif state not in {"busy", "input_required"}:
                 continue

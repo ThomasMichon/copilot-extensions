@@ -52,7 +52,7 @@ def parse_venue(raw: Any) -> LiveSessionVenue | None:
 
 def to_info(
     row: dict[str, Any], *, depth: int | None = None, store: LiveEventStore | None = None,
-    acceptance_only: bool = False,
+    acceptance_only: bool | None = None,
 ) -> LiveSessionInfo:
     from .dispatch_cli_origin import inspect
 
@@ -87,7 +87,7 @@ def observed_infos(
     observations = inbox_observations(db, rows)
     infos = []
     for row in rows:
-        depth, acceptance_only = observations.get(row["session_id"], (None, False))
+        depth, acceptance_only = observations.get(row["session_id"], (None, None))
         infos.append(to_info(row, depth=depth, store=store, acceptance_only=acceptance_only))
     return infos
 

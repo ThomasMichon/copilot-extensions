@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .bridge_turn_observation import BridgeTurnObservation
+from .bridge_native_activity import TURN_OBSERVATION_FIELDS
 
 
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
@@ -193,7 +193,7 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
 
 
 def _merge_turn(exact_live: list[dict[str, Any]], primary: dict[str, Any]) -> dict[str, Any]:
-    projected = BridgeTurnObservation().model_dump()
+    projected: dict[str, Any] = dict.fromkeys(TURN_OBSERVATION_FIELDS)
     if not exact_live:
         return projected
     observed = [row for row in exact_live if row.get("turn_state_source") in {"registration", "managed", "mux"}]

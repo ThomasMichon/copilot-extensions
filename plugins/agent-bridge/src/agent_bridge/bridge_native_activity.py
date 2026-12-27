@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+TURN_OBSERVATION_FIELDS = (
+    "turn_state", "turn_state_source", "last_activity_at", "undelivered_inbox_depth",
+)
+
 
 def recorded_native_sessions(metadata: dict[str, Any]) -> set[str]:
     identities = metadata.get("live_session_ids")

@@ -112,3 +112,25 @@ def test_fleet_uses_compatible_exact_evidence_and_drops_it_when_identity_conflic
     assert not conflict and merged["turn_state"] == "idle" and merged["undelivered_inbox_depth"] is None
     ambiguous, conflict = merge_rows([base, {**current, "session_id": "native-b"}])
     assert conflict and ambiguous["turn_state"] is None and ambiguous["last_activity_at"] is None
+
+
+def test_unavailable_inbox_evidence_cannot_turn_legacy_running_into_busy() -> None:
+    row = {"status": "live", "turn_state": "running", "last_activity_at": 60}
+    unqualified = turns.registered_turn(row)
+    assert unqualified.turn_state is None and unqualified.last_activity_at is None
+    assert turns.registered_turn(row, 0, acceptance_only=False).turn_state == "busy"
+
+
+@pytest.mark.parametrize("prefix", [[], [{"type": "assistant.turn_end", "timestamp": 51}]])
+@pytest.mark.parametrize("nested", [False, True])
+def test_mux_recognizes_only_root_tool_start_after_idle_or_a_missing_prefix(
+    tmp_path: Path, prefix: list[dict[str, Any]], nested: bool,
+) -> None:
+    path = tmp_path / "native-a"
+    path.mkdir()
+    event = {"type": "tool.execution_start", "timestamp": 52, "agentId": "child" if nested else None}
+    (path / "events.jsonl").write_text(
+        "".join(json.dumps(item) + "\n" for item in [*prefix, event]), encoding="utf-8",
+    )
+    evidence = turns.read_mux_turn(tmp_path, "native-a", 50)
+    assert evidence.turn_state == (("idle" if prefix else None) if nested else "busy")
