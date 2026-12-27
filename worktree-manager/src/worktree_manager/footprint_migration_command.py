@@ -11,6 +11,13 @@ from pathlib import Path
 OUTPUT_BYTES = 1 << 20
 
 
+def _exit_status(result: int) -> int:
+    if result < 0 and os.name == "posix":
+        print(f"lifecycle-signal:{-result}")
+        return 0
+    return result
+
+
 def main(argv: list[str]) -> int:
     output_mode, output_path, *command = argv
     durable_output = output_mode == "append"
@@ -25,7 +32,7 @@ def main(argv: list[str]) -> int:
             output.write(f"{type(error).__name__}: {error}\n".encode("utf-8", errors="replace"))
             return 127
         if durable_output:
-            return process.wait()
+            return _exit_status(process.wait())
         assert process.stdout is not None
         fd = process.stdout.fileno()
 
@@ -52,7 +59,7 @@ def main(argv: list[str]) -> int:
         reader.join(timeout=0.5)
         if not reader.is_alive():
             process.stdout.close()
-        return result
+        return _exit_status(result)
 
 
 if __name__ == "__main__":

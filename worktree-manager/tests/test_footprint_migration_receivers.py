@@ -1990,6 +1990,20 @@ def test_source_manager_runs_lifecycle_wrapper_without_importing_the_package(
     assert "lifecycle command ran" in log.read_text(encoding="utf-8")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX subprocess signal exit status")
+@pytest.mark.parametrize("may_detach", [False, True])
+def test_lifecycle_preserves_signal_and_ordinary_exit_status(tmp_path: Path, may_detach: bool) -> None:
+    import signal
+
+    log = tmp_path / "services.log"
+    env = dict(os.environ)
+    killed = [sys.executable, "-c", "import signal; signal.raise_signal(signal.SIGTERM)"]
+    ordinary = [sys.executable, "-c", "print('lifecycle-signal:15'); raise SystemExit(241)"]
+    assert receivers.run_logged(killed, env, 15, log, may_detach=may_detach) == -signal.SIGTERM
+    assert receivers.run_logged(ordinary, env, 15, log, may_detach=may_detach) == 241
+    assert "-> exit -15" in log.read_text(encoding="utf-8")
+
+
 def test_lifecycle_timeout_retires_the_owned_helper(tmp_path: Path) -> None:
     from importlib import import_module
 

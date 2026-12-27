@@ -283,6 +283,11 @@ def run_logged(
             env=dict(env), timeout=timeout, max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
         result = completed.returncode
+        if result == 0 and os.name == "posix":
+            # Child output goes only to the journal; stdout here belongs to the wrapper.
+            prefix, _, frame = (completed.stdout or "").strip().partition(":")
+            if prefix == "lifecycle-signal" and frame.isascii() and frame.isdecimal() and len(frame) <= 3 and 0 < int(frame) < 256:
+                result = -int(frame)
         notice = f"-> exit {result}"
     except subprocess.TimeoutExpired:
         result, notice = _TIMED_OUT, f"-> timeout ({timeout}s); owned command settled, exit {_TIMED_OUT}"
