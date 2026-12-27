@@ -1,0 +1,13 @@
+{
+  "comment": "Include and load the canonical short-slot installer helper in the Chat wheel",
+  "changes": [
+    {
+      "plugin": "services/chat",
+      "type": "dev"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
