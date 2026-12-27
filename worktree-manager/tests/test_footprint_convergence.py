@@ -244,7 +244,8 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
 
     write_unit(
         "agent-vault", str(vault), f"AGENT_VAULT_HOME={vault}",
-        f'/bin/sh "{vault}/bin/vault-service.sh" "{vault}/versions/1.0/bin/python" "{vault}" --foreground',
+        f'/bin/sh "{vault}/bin/vault-service.sh" "{vault}/versions/1.0/bin/python" "{vault}" '
+        "--foreground --persistent --handoff-stdin --configuration-root /example/configuration",
     )
     write_unit("agent-bridge", f"{bridge}/.", f"AGENT_BRIDGE_INSTALL_DIR={bridge}", "/bin/bash bin/start-agent-bridge")
     write_unit(
@@ -297,7 +298,9 @@ def test_posix_autostart_reports_selected_targets_without_mutating(
 
 
 @pytest.mark.parametrize("extra", ["", "ExecStartPre=/bin/bash /legacy/start\n",
-                                   "ExecCondition=/legacy/check\n", "ExecStartPost=/legacy/after\n"])
+                                   "ExecCondition=/legacy/check\n", "ExecStartPost=/legacy/after\n",
+                                   "Environment=\n", "RootDirectory=/example/root\n",
+                                   "RootImage=/example/root.img\n"])
 def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
     tmp_path: Path, extra: str,
 ) -> None:
@@ -321,6 +324,15 @@ def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> Non
     assert autostart._target_matches(text, "agent-vault", "agent-vault.service", root)
     assert not autostart._target_matches(
         text.replace("%%literal$$name", "%h/$name"), "agent-vault", "agent-vault.service", root,
+    )
+    assert autostart._target_matches(
+        text.rstrip() + " --native-default-owner\n", "agent-vault", "agent-vault.service", root,
+    )
+    assert not autostart._target_matches(
+        text.rstrip() + " --stop\n", "agent-vault", "agent-vault.service", root,
+    )
+    assert not autostart._target_matches(
+        text.replace(' "/example/%%literal$$name"', ""), "agent-vault", "agent-vault.service", root,
     )
 
 

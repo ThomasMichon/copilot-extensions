@@ -20,6 +20,10 @@ UnitReader = Callable[[Path, int], bytes | None]
 _STARTUP_OVERRIDES = frozenset({
     "BASH_ENV", "ENV", "PYTHONHOME", "PYTHONPATH", "AGENT_RT_ROOT", "AGENT_RT_PY",
 })
+_FILESYSTEM_OVERRIDES = (
+    "RootDirectory", "RootImage", "BindPaths", "BindReadOnlyPaths", "MountImages",
+    "ExtensionImages", "ExtensionDirectories", "TemporaryFileSystem",
+)
 
 
 def _app(role: str) -> str:
@@ -49,12 +53,24 @@ def _service_fields(unit: str) -> dict[str, list[str]]:
     return entries
 
 
+def _environment(fields: dict[str, list[str]]) -> list[str]:
+    assignments: list[str] = []
+    for line in fields.get("Environment", []):
+        if not line:
+            assignments.clear()
+        else:
+            assignments.extend(shlex.split(line))
+    return assignments
+
+
 def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
+    if any(line.rstrip().endswith("\\") for line in text.splitlines()):
+        return False
     fields = _service_fields(text)
     workdirs = fields.get("WorkingDirectory", [])
     entries = fields.get("ExecStart", [])
     if len(workdirs) != 1 or len(entries) != 1 or any(
-        fields.get(key) for key in ("ExecCondition", "ExecStartPre", "ExecStartPost")
+        fields.get(key) for key in ("ExecCondition", "ExecStartPre", "ExecStartPost", *_FILESYSTEM_OVERRIDES)
     ):
         return False
     owner_root = str(root).replace("%", "%%") if role == "agent-bridge" else str(root)
@@ -65,8 +81,7 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
         "agent-bridge": "AGENT_BRIDGE_INSTALL_DIR",
     }.get(role, "AGENT_DISPATCH_INSTALL_DIR")
     owner_values = [
-        value.partition("=")[2] for line in fields.get("Environment", []) for value in shlex.split(line)
-        if value.partition("=")[0] == owner_key
+        value.partition("=")[2] for value in _environment(fields) if value.partition("=")[0] == owner_key
     ]
     if owner_values != [owner_root] or fields.get("UnsetEnvironment"):
         return False
@@ -74,16 +89,22 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
     # program or expand variables from a unit.
     argv = shlex.split(entries[0])
     if role == "agent-vault":
-        configuration = argv.index("--configuration-root") + 1 if "--configuration-root" in argv else None
+        if (
+            len(argv) not in (9, 10)
+            or argv[4:8] != ["--foreground", "--persistent", "--handoff-stdin", "--configuration-root"]
+            or not Path(argv[8]).is_absolute()
+            or argv[9:] not in ([], ["--native-default-owner"])
+        ):
+            return False
         for index, value in enumerate(argv):
-            if index == configuration:
+            if index == 8:
                 value = value.replace("%%", "").replace("$$", "")
             if "$" in value or "%" in value or "\n" in value or "\\" in value:
                 return False
         return (
-            len(argv) >= 5 and argv[:2] == ["/bin/sh", str(root / "bin/vault-service.sh")]
+            argv[:2] == ["/bin/sh", str(root / "bin/vault-service.sh")]
             and Path(argv[2]).is_relative_to(root / "versions") and ".." not in Path(argv[2]).parts
-            and argv[3:5] == [str(root), "--foreground"]
+            and argv[3] == str(root)
         )
     if any(any(character in value for character in ("\n", "\\", "$", "%")) for value in argv):
         return False
@@ -99,9 +120,7 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
 
 def _startup_environment_observed(text: str, role: str, root: Path) -> bool:
     fields = _service_fields(text)
-    keys = {
-        item.partition("=")[0] for line in fields.get("Environment", []) for item in shlex.split(line)
-    }
+    keys = {item.partition("=")[0] for item in _environment(fields)}
     if keys & _STARTUP_OVERRIDES or any(key.startswith("LD_") for key in keys) or fields.get("PassEnvironment"):
         return False
     files = fields.get("EnvironmentFile", [])
