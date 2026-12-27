@@ -842,6 +842,18 @@ def test_sanitize_probe_error_prefixed_keys_spaced_home_multiline_and_truncation
     assert "SYNTHETIC_JSON_AUTH" not in json_auth
     assert '"error": "denied"' in json_auth
 
+    camel_json = probe.sanitize_probe_error(
+        '{"error":"tunnel failed","accessToken":"SYNTHETIC_ACCESS",'
+        '"refreshToken":"SYNTHETIC_REFRESH","clientSecret":"SYNTHETIC_CLIENT"}',
+        returncode=255,
+    )
+    assert "SYNTHETIC_ACCESS" not in camel_json
+    assert "SYNTHETIC_REFRESH" not in camel_json
+    assert "SYNTHETIC_CLIENT" not in camel_json
+    assert '"accessToken":[REDACTED]' in camel_json
+    assert '"refreshToken":[REDACTED]' in camel_json
+    assert '"clientSecret":[REDACTED]' in camel_json
+
 
 def test_probe_alias_detail_detects_permanent_error_in_earlier_multiline_stderr(
     monkeypatch: pytest.MonkeyPatch,
@@ -1081,3 +1093,52 @@ def test_posix_probes_forward_config_file_flag(
     )
     assert batch[0].reachable is True
     assert seen_async[0][:3] == ("ssh", "-F", "/etc/ssh/custom.conf")
+
+
+def test_auto_reaped_child_loses_anchor_and_never_signals_pgroup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _AutoReapedChild:
+        pid = 93001
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            raise ChildProcessError("already reaped under ignored SIGCHLD")
+
+    def _raise_child_lost(*_args: Any, **_kwargs: Any) -> Any:
+        raise ChildProcessError
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(probe, "_ORIG_POPEN", _AutoReapedChild)
+    monkeypatch.setattr(os, "waitid", _raise_child_lost, raising=False)
+    monkeypatch.setattr(os, "P_PID", 1, raising=False)
+    monkeypatch.setattr(os, "WEXITED", 4, raising=False)
+    monkeypatch.setattr(os, "WNOWAIT", 16, raising=False)
+    monkeypatch.setattr(os, "WNOHANG", 1, raising=False)
+
+    sync_res = probe._wait_popen_unreaped_sync(
+        cast(subprocess.Popen[bytes], _AutoReapedChild()),
+        5,
+    )
+    assert sync_res == (None, False, False)
+
+    async_res = asyncio.run(
+        probe._wait_popen_unreaped_async(
+            cast(subprocess.Popen[bytes], _AutoReapedChild()),
+            5,
+        )
+    )
+    assert async_res == (None, False, False)
+
+    signaled: list[int] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, _sig: signaled.append(pgid), raising=False)
+    probe._settle_posix_process_group_sync(
+        cast(subprocess.Popen[bytes], _AutoReapedChild()),
+        93001,
+        leader_anchored=sync_res[2],
+    )
+    assert signaled == []

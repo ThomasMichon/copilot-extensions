@@ -24,7 +24,7 @@ _AUTH_GENERIC_RE = re.compile(
     r"(?![ \t]*(?:\[REDACTED\]|(?:bearer|basic)\s+\[REDACTED\]))[^\r\n]+"
 )
 _SECRET_KV_RE = re.compile(
-    r"""(?i)(?<!\w)(["']?(?:[A-Za-z0-9_-]*[_-])?"""
+    r"""(?i)(?<!\w)(["']?[A-Za-z0-9_-]*"""
     r"""(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)["']?)"""
     rf"""\s*([=:])\s*{_CRED_VALUE_RE}"""
 )

@@ -165,8 +165,11 @@ def _owned_posix_pgid(process: Any, *, started_new_session: bool) -> int | None:
     return pid
 
 
-def _poll_unreaped_exit(pid: int) -> int | None:
-    """Return exit code via ``WNOWAIT`` without reaping *pid*, anchoring its PGID."""
+_CHILD_LOST = object()
+
+
+def _poll_unreaped_exit(pid: int) -> int | object | None:
+    """Return exit code via ``WNOWAIT``, ``None`` if running, or ``_CHILD_LOST``."""
     if sys.platform == "win32":
         return None
     waitid = getattr(os, "waitid", None)
@@ -175,7 +178,7 @@ def _poll_unreaped_exit(pid: int) -> int | None:
     try:
         info = waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
     except ChildProcessError:
-        return None
+        return _CHILD_LOST
     if info is None:
         return None
     if info.si_code == os.CLD_EXITED:
@@ -183,12 +186,12 @@ def _poll_unreaped_exit(pid: int) -> int | None:
     return -int(info.si_status)
 
 
-def _observe_exit_kqueue_once(pid: int, wait_seconds: float) -> bool | None:
+def _observe_exit_kqueue_once(pid: int, wait_seconds: float) -> bool | object | None:
     """Observe unreaped *pid* exit on Darwin/BSD via ``kqueue(KQ_FILTER_PROC)``.
 
     Returns ``True`` if *pid* exited (still unreaped), ``False`` if still
-    running after *wait_seconds*, or ``None`` if ``kqueue`` proc filtering is
-    unavailable on this platform.
+    running after *wait_seconds*, ``_CHILD_LOST`` if the process is already
+    absent/reaped, or ``None`` if ``kqueue`` proc filtering is unavailable.
     """
     kqueue_ctor = getattr(select, "kqueue", None)
     kevent_ctor = getattr(select, "kevent", None)
@@ -216,7 +219,7 @@ def _observe_exit_kqueue_once(pid: int, wait_seconds: float) -> bool | None:
         try:
             events = kq.control([event], 1, max(0.0, wait_seconds))
         except ProcessLookupError:
-            return True
+            return _CHILD_LOST
         except OSError:
             return None
         return bool(events)
@@ -230,25 +233,32 @@ def _wait_popen_unreaped_sync(
 ) -> tuple[int | None, bool, bool]:
     """Wait up to *timeout* seconds for *child* to exit without reaping when supported.
 
-    Returns ``(returncode, timed_out, anchored)``. When Darwin ``kqueue``
-    observes exit without reaping, ``returncode`` is ``None``, ``timed_out`` is
-    ``False``, and ``anchored`` is ``True`` so settlement reaps the leader last
-    and retrieves the exit code.
+    Returns ``(returncode, timed_out, anchored)``. When the child is already
+    reaped (for example under ignored ``SIGCHLD``), returns ``anchored=False``
+    so settlement never signals an unanchored PGID.
     """
     if sys.platform != "win32" and isinstance(child, _ORIG_POPEN):
         if hasattr(os, "waitid"):
             deadline = time.monotonic() + timeout
             while True:
                 rc = _poll_unreaped_exit(child.pid)
-                if rc is not None:
+                if rc is _CHILD_LOST:
+                    return None, False, False
+                if isinstance(rc, int):
                     return rc, False, True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     final_rc = _poll_unreaped_exit(child.pid)
-                    return final_rc, final_rc is None, True
+                    if final_rc is _CHILD_LOST:
+                        return None, False, False
+                    if isinstance(final_rc, int):
+                        return final_rc, False, True
+                    return None, True, True
                 time.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
         observed = _observe_exit_kqueue_once(child.pid, float(timeout))
-        if observed is not None:
+        if observed is _CHILD_LOST:
+            return None, False, False
+        if isinstance(observed, bool):
             return None, not observed, True
     try:
         return child.wait(timeout=timeout), False, False
@@ -266,20 +276,28 @@ async def _wait_popen_unreaped_async(
             deadline = time.monotonic() + timeout
             while True:
                 rc = _poll_unreaped_exit(child.pid)
-                if rc is not None:
+                if rc is _CHILD_LOST:
+                    return None, False, False
+                if isinstance(rc, int):
                     return rc, False, True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     final_rc = _poll_unreaped_exit(child.pid)
-                    return final_rc, final_rc is None, True
+                    if final_rc is _CHILD_LOST:
+                        return None, False, False
+                    if isinstance(final_rc, int):
+                        return final_rc, False, True
+                    return None, True, True
                 await asyncio.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
             observed = _observe_exit_kqueue_once(child.pid, 0.0)
+            if observed is _CHILD_LOST:
+                return None, False, False
             if observed is None:
                 break
-            if observed:
+            if observed is True:
                 return None, False, True
             if remaining <= 0:
                 return None, True, True
@@ -303,26 +321,38 @@ def _settle_posix_process_group_sync(
     reader_alive: Callable[[], bool] | None = None,
 ) -> int | None:
     """Terminate probe-owned descendants only while the unreaped leader anchors PGID."""
-    if sys.platform != "win32" and owned_pgid is not None and leader_anchored:
+    if sys.platform != "win32" and owned_pgid is not None:
+        if not leader_anchored:
+            return proc.returncode
         # Leader is still unreaped, so owned_pgid cannot have been recycled.
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(owned_pgid, signal.SIGTERM)
         deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
+        anchor_lost = False
         while time.monotonic() < deadline:
             if hasattr(os, "waitid"):
-                leader_done = _poll_unreaped_exit(proc.pid) is not None
+                polled = _poll_unreaped_exit(proc.pid)
+                if polled is _CHILD_LOST:
+                    anchor_lost = True
+                    break
+                leader_done = isinstance(polled, int)
             else:
-                leader_done = _observe_exit_kqueue_once(proc.pid, 0.0) is True
+                observed = _observe_exit_kqueue_once(proc.pid, 0.0)
+                if observed is _CHILD_LOST:
+                    anchor_lost = True
+                    break
+                leader_done = observed is True
             pipe_done = reader_alive is None or not reader_alive()
             if leader_done and pipe_done:
                 break
             time.sleep(0.05)
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(owned_pgid, signal.SIGKILL)
+        if not anchor_lost:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(owned_pgid, signal.SIGKILL)
         # Reap the leader LAST, after the final process-group signal.
         try:
             return proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, ChildProcessError):
             return None
     if proc.poll() is None:
         with contextlib.suppress(ProcessLookupError, OSError):
@@ -353,25 +383,35 @@ async def _settle_posix_process_group_async(
                 os.killpg(owned_pgid, signal.SIGTERM)
             deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
             pid = getattr(process, "pid", None)
+            anchor_lost = False
             while time.monotonic() < deadline:
                 if isinstance(pid, int):
                     if hasattr(os, "waitid"):
-                        leader_done = _poll_unreaped_exit(pid) is not None
+                        polled = _poll_unreaped_exit(pid)
+                        if polled is _CHILD_LOST:
+                            anchor_lost = True
+                            break
+                        leader_done = isinstance(polled, int)
                     else:
-                        leader_done = _observe_exit_kqueue_once(pid, 0.0) is True
+                        observed = _observe_exit_kqueue_once(pid, 0.0)
+                        if observed is _CHILD_LOST:
+                            anchor_lost = True
+                            break
+                        leader_done = observed is True
                 else:
                     leader_done = False
                 pipe_done = reader_alive is None or not reader_alive()
                 if leader_done and pipe_done:
                     break
                 await asyncio.sleep(0.05)
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(owned_pgid, signal.SIGKILL)
+            if not anchor_lost:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(owned_pgid, signal.SIGKILL)
             # Reap the leader LAST, after all group signals have been sent.
             if isinstance(process, _ORIG_POPEN):
                 try:
                     return process.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, ChildProcessError):
                     return None
             return None
         # For asyncio.subprocess.Process, only signal while returncode is still
