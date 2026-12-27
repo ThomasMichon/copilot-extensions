@@ -12,7 +12,7 @@ import stat
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from collections.abc import Callable, Iterator
 from functools import cache
@@ -737,7 +737,8 @@ def _follow_lease(suite: Path) -> bool | None:
     key = _lease_key(suite)
     if key in _follow_lease_held or key in _resident_scope.get():
         return False
-    with _lease_lock:
+    termination_guard = getattr(_writer_identity(), "writer_termination_guard", nullcontext)
+    with _lease_lock, termination_guard():
         if release := _scoped_leases.pop(key, None):
             atexit.register(release)
             _follow_lease_held.append(key)

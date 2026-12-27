@@ -12,12 +12,14 @@ import os
 import signal
 import socket
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any
 
 
@@ -85,26 +87,59 @@ def writer_lease_domain() -> str | None:
         return None
 
 
-def install_linux_writer_shutdown() -> None:
-    """Unwind the standalone CLI on SIGTERM, without changing its native exit."""
-    if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
-        return
-    terminating = False
+class _HookTermination:
+    def __init__(self) -> None:
+        self.depth = 0
+        self.received = False
+        self.unwinding = False
 
-    def terminate(signum: int, _frame: FrameType | None) -> None:
-        nonlocal terminating
-        if not terminating:
-            terminating = True
-            raise SystemExit(128 + signum)
+    def __call__(self, _signum: int, _frame: FrameType | None) -> None:
+        self.received = True
+        self.deliver()
 
-    def restore_native_exit() -> None:
-        if terminating:
+    def deliver(self) -> None:
+        if self.received and self.depth == 0 and not self.unwinding:
+            self.unwinding = True
+            raise SystemExit(128 + signal.SIGTERM)
+
+    def restore_native_exit(self) -> None:
+        if self.unwinding:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.raise_signal(signal.SIGTERM)
 
+
+_linux_writer_handler: _HookTermination | None = None
+
+
+def install_linux_writer_shutdown() -> None:
+    """Unwind the standalone CLI on SIGTERM, without changing its native exit."""
+    global _linux_writer_handler
+    if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
+    termination = _HookTermination()
     # The CLI registers this before it takes leases, so their atexit handlers run first.
-    atexit.register(restore_native_exit)
-    signal.signal(signal.SIGTERM, terminate)
+    atexit.register(termination.restore_native_exit)
+    signal.signal(signal.SIGTERM, termination)
+    _linux_writer_handler = termination
+
+
+@contextmanager
+def writer_termination_guard() -> Iterator[None]:
+    """Defer the CLI's SIGTERM until a newly published lease has exit custody."""
+    handler = _linux_writer_handler
+    if (
+        sys.platform != "linux" or handler is None
+        or signal.getsignal(signal.SIGTERM) is not handler
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    handler.depth += 1
+    try:
+        yield
+    finally:
+        handler.depth -= 1
+        handler.deliver()
 
 
 def _start_time_darwin(pid: int) -> str | None:
