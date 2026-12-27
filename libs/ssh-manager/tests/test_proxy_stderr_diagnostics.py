@@ -108,3 +108,58 @@ def test_proxy_broker_serve_records_stderr_and_respects_redaction(
 
     assert asyncio.run(_run(redact=False)) == b"proxy: tunnel unavailable\n"
     assert asyncio.run(_run(redact=True)) == b""
+
+
+def test_nested_proxy_stderr_propagates_to_parent_and_respects_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run(redact: bool) -> bytes:
+        parent = ssh_proxy._ProxyBroker(["outer"], None, redact_diagnostics=redact)
+        child_broker = ssh_proxy._ProxyBroker(["inner"], None, redact_diagnostics=redact)
+        child_broker._stderr_tail.extend(b"inner-proxy: Permission denied\n")
+
+        class _NestedProc:
+            def __init__(self) -> None:
+                self.returncode: int | None = 255
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_eof()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_eof()
+
+            async def wait(self) -> int:
+                return 255
+
+        nested_proc = cast(asyncio.subprocess.Process, _NestedProc())
+        ssh_proxy._PROCESS_BROKERS[nested_proc] = child_broker
+
+        async def _noop_retire(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        async def _noop_cleanup(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(parent, "_retire_child", _noop_retire)
+        monkeypatch.setattr(ssh_proxy, "run_process_cleanup", _noop_cleanup)
+
+        class _FakeWriter:
+            def __init__(self) -> None:
+                self.transport = SimpleNamespace(abort=lambda: None)
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        parent._stderr_tail.extend(b"Connection closed by UNKNOWN port 65535\n")
+        await parent._cleanup_connection(
+            nested_proc, [], cast(asyncio.StreamWriter, _FakeWriter()), None,
+        )
+        return parent.captured_stderr()
+
+    unredacted = asyncio.run(_run(redact=False))
+    assert b"inner-proxy: Permission denied" in unredacted
+    assert unredacted.index(b"inner-proxy: Permission denied") < unredacted.index(
+        b"Connection closed by UNKNOWN"
+    )
+    assert asyncio.run(_run(redact=True)) == b""

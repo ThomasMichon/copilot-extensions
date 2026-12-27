@@ -220,6 +220,15 @@ class _ProxyBroker:
             return b""
         return bytes(self._stderr_tail)
 
+    def _merge_nested_stderr(self, nested: bytes) -> None:
+        if self._redact or not nested:
+            return
+        if self._stderr_tail:
+            combined = nested.rstrip(b"\r\n") + b"\n" + bytes(self._stderr_tail)
+        else:
+            combined = nested
+        self._stderr_tail[:] = combined[-4096:]
+
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
         return int(self._server.sockets[0].getsockname()[1])
@@ -418,6 +427,9 @@ class _ProxyBroker:
                         await run_process_cleanup(process)
                         await process.wait()
                         await drained
+                        nested = take_proxy_stderr(process)
+                        if nested:
+                            self._merge_nested_stderr(nested)
                         settled = True
                         break
                     except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):

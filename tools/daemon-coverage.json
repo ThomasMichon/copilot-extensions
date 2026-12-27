@@ -617,7 +617,7 @@
     },
     "caller-contained": {
       "s:probe.py::_probe_posix_async_detail::create_subprocess_exec": 1,
-      "s:probe.py::_probe_posix_sync_detail::Popen": 1,
+      "s:probe.py::_spawn_posix_probe::Popen": 1,
       "s:windows_command_init.py::main::Popen": 1,
       "l:sync/events_rotate.py::_ProcessTree.popen::Popen": 2,
       "t:dispatch_bridge_ipc_trial.py::main::Popen": 1,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
@@ -12,12 +13,12 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from agent_ssh import __main__ as ssh_main
-from agent_ssh import fragment_registry, probe
+from agent_ssh import _probe_diagnostics, fragment_registry, probe
 
 
 @pytest.fixture(autouse=True)
@@ -678,7 +679,14 @@ def test_probe_posix_async_succeeds_when_descendant_keeps_stderr_open(
     async def fake_exec(*_argv: str, **_kwargs: Any) -> _HeldStderrProc:
         return _HeldStderrProc()
 
-    async def fake_settle(process: Any, _pgid: int | None) -> None:
+    async def fake_settle(
+        process: Any,
+        _pgid: int | None,
+        *,
+        leader_anchored: bool = False,
+        reader_alive: Any = None,
+    ) -> None:
+        del leader_anchored, reader_alive
         settled.append(process)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -715,7 +723,14 @@ def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
         def poll(self) -> int | None:
             return self._rc
 
-    def fake_settle(child: Any, owned_pgid: int | None) -> None:
+    def fake_settle(
+        child: Any,
+        owned_pgid: int | None,
+        *,
+        leader_anchored: bool = True,
+        reader_alive: Any = None,
+    ) -> None:
+        del leader_anchored, reader_alive
         settled.append((child, owned_pgid))
 
     monkeypatch.setattr(subprocess, "Popen", _NoisyPopen)
@@ -743,3 +758,177 @@ def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
     assert timed.timed_out is True
     assert timed.reason == "timed out after 4s (ssh-proxy: warming up)"
     assert len(settled) == 1
+
+
+def test_sanitize_probe_error_prefixed_keys_spaced_home_multiline_and_truncation() -> None:
+    prefixed = probe.sanitize_probe_error(
+        "proxy: access_token=opaque123 client_secret=private456 "
+        "C:\\Users\\Alice Smith\\.ssh\\config C:/Users/Bob Jones/.ssh/key",
+        returncode=255,
+    )
+    assert "opaque123" not in prefixed
+    assert "private456" not in prefixed
+    assert "access_token=[REDACTED]" in prefixed
+    assert "client_secret=[REDACTED]" in prefixed
+    assert "Alice" not in prefixed
+    assert "Smith" not in prefixed
+    assert "Bob" not in prefixed
+    assert "Jones" not in prefixed
+    assert "~\\.ssh\\config" in prefixed
+    assert "~/.ssh/key" in prefixed
+
+    multiline = probe.sanitize_probe_error(
+        'proxy: token="first-secret-line\nsecond-secret-line"\n',
+        returncode=255,
+    )
+    assert "first-secret-line" not in multiline
+    assert "second-secret-line" not in multiline
+    assert "token=[REDACTED]" in multiline
+
+    truncated_only_line = probe.sanitize_probe_error(
+        b"LEFTOVER_VALUE_BYTES_AFTER_PREFIX_CUT",
+        returncode=255,
+        truncated=True,
+    )
+    assert "LEFTOVER_VALUE" not in truncated_only_line
+    assert truncated_only_line == "ssh exited with code 255"
+
+    truncated_with_later_line = probe.sanitize_probe_error(
+        b"PARTIAL_LEADING_SECRET\nssh-proxy: clean later line\n",
+        returncode=255,
+        truncated=True,
+    )
+    assert "PARTIAL_LEADING_SECRET" not in truncated_with_later_line
+    assert truncated_with_later_line == "ssh-proxy: clean later line"
+
+
+def test_probe_alias_detail_detects_permanent_error_in_earlier_multiline_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            returncode=255,
+            stderr=(
+                b"Received disconnect from 203.0.113.10 port 22:2: "
+                b"Too many authentication failures\n"
+                b"Disconnected from 203.0.113.10 port 22\n"
+            ),
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    result = probe.probe_alias_detail("host-a", 8, retries=2, retry_delay=1.0)
+    assert result.reachable is False
+    assert result.retryable is False
+    assert result.attempts == 1
+    assert calls == 1
+    assert sleeps == []
+    assert "Too many authentication failures" in result.reason
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PGID and pipe semantics")
+def test_posix_pgroup_settlement_anchors_leader_and_skips_unanchored_reused_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":
+        return
+    events: list[str] = []
+
+    class _FakeChild:
+        def __init__(self, pid: int, rc: int | None) -> None:
+            self.pid = pid
+            self._rc = rc
+            self.returncode = rc
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            events.append("wait")
+            self._rc = 0
+            self.returncode = 0
+            return 0
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        events.append(f"killpg:{pgid}:{sig}")
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    monkeypatch.setattr(probe, "_poll_unreaped_exit", lambda _pid: 0)
+
+    anchored_child = _FakeChild(91001, None)
+    probe._settle_posix_process_group_sync(
+        cast(subprocess.Popen[bytes], anchored_child),
+        91001,
+        leader_anchored=True,
+    )
+    assert events == [
+        f"killpg:91001:{signal.SIGTERM}",
+        f"killpg:91001:{signal.SIGKILL}",
+        "wait",
+    ]
+
+    events.clear()
+    reaped_child = _FakeChild(91002, 0)
+    probe._settle_posix_process_group_sync(
+        cast(subprocess.Popen[bytes], reaped_child),
+        91002,
+        leader_anchored=False,
+    )
+    assert events == []
+
+    events.clear()
+
+    class _AsyncReaped:
+        pid = 91003
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    asyncio.run(
+        probe._settle_posix_process_group_async(
+            _AsyncReaped(),
+            91003,
+            leader_anchored=False,
+        )
+    )
+    assert events == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX nonblocking pipe drain test")
+def test_sync_stderr_drain_returns_promptly_when_detached_writer_keeps_pipe_open() -> None:
+    if sys.platform == "win32":
+        return
+    r_fd, w_fd = os.pipe()
+    reader_file = os.fdopen(r_fd, "rb", buffering=0)
+    try:
+        os.write(w_fd, b"ssh-proxy: detached child stderr\n")
+        capture = _probe_diagnostics.StderrTailCapture()
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=probe._drain_sync_stderr_tail,
+            args=(reader_file, capture, stop_event),
+            daemon=True,
+        )
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and b"detached child stderr" not in capture.data():
+            time.sleep(0.02)
+        assert b"detached child stderr" in capture.data()
+        started = time.monotonic()
+        stop_event.set()
+        thread.join(timeout=1.0)
+        assert not thread.is_alive()
+        assert time.monotonic() - started < 1.0
+        reader_file.close()
+    finally:
+        with contextlib.suppress(OSError):
+            reader_file.close()
+        with contextlib.suppress(OSError):
+            os.close(w_fd)
