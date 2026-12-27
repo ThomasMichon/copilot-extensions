@@ -13,7 +13,6 @@ from test_metadata_consolidation_preflight import (
     metadata_workflows as metadata_workflows,
     resolved_pulls as resolved_pulls,
     test_actual_selected_main_gate_on_real_git_candidate as test_actual_selected_main_gate_on_real_git_candidate,
-    test_dry_run_binds_disposable_git_heads_and_shares_guard_steps as test_dry_run_binds_disposable_git_heads_and_shares_guard_steps,
     test_source_keeps_job_permissions_and_promotion_consumer as test_source_keeps_job_permissions_and_promotion_consumer,
     test_source_partition_keeps_current_and_departed_head_obligations as test_source_partition_keeps_current_and_departed_head_obligations,
     test_source_workflow_admission_counts as test_source_workflow_admission_counts,
@@ -38,21 +37,19 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert "source-attribution" not in workflow["jobs"]
     guard = workflow["jobs"]["workflow-lockdown-guard"]
     assert guard["name"] == "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
-    assert guard["needs"] == ["resolve", "resolve-guards"]
+    assert guard["needs"] == "resolve"
     assert guard["if"] == (
-        "!cancelled() && (needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') != '[]' && "
+        "needs.resolve.outputs.head_groups != '[]' && "
         "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
     )
-    assert guard["strategy"]["matrix"]["group"] == (
-        "${{ fromJSON(needs.resolve-guards.outputs.head_groups || needs.resolve.outputs.head_groups || '[]') }}"
-    )
+    assert guard["strategy"]["matrix"]["group"] == "${{ fromJSON(needs.resolve.outputs.head_groups) }}"
     assert guard["concurrency"] == {
         "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
-        "cancel-in-progress": "false", "queue": "max",
+        "cancel-in-progress": "false",
     }
     assert workflow["jobs"]["resolve"]["outputs"]["head_groups"] == "${{ steps.resolve.outputs.head_groups }}"
     assert workflow["jobs"]["resolve"]["outputs"]["review_pulls"] == "${{ steps.resolve.outputs.review_pulls }}"
-    checkout = next(step for step in guard["steps"] if step.get("id") == "checkout")
+    checkout = guard["steps"][0]
     assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
     assert checkout["with"] == {
         "ref": "${{ github.workflow_sha }}", "persist-credentials": "false", "fetch-depth": "0",
@@ -76,8 +73,8 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert "always()" in reconcile["if"]
     assert "steps.install_parser.outcome == 'success'" in reconcile["if"]
     assert reconcile["env"] == {
-        "PR_NUMBERS": "${{ toJSON(fromJSON(steps.resolve.outputs.guard_group || '{}').numbers) }}",
-        "BOUND_HEAD": "${{ fromJSON(steps.resolve.outputs.guard_group || '{}').head }}",
+        "PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}",
+        "BOUND_HEAD": "${{ matrix.group.head }}",
     }
     assert "boundHead: process.env.BOUND_HEAD" in reconcile["with"]["script"]
     assert "required-pr-attribution.cjs" in reconcile["with"]["script"]
