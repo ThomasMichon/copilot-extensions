@@ -148,6 +148,7 @@ class _PaneChild:
         self._survivor_waiting = False
         self._survivor_alive = False
         self._logical_returncode: int | None = None
+        self._survivor_task: asyncio.Task[int | None] | None = None
         self._terminating = False
 
     def _record_survivor(self, pid: int, creation_ft: int) -> None:
@@ -227,36 +228,46 @@ class _PaneChild:
         return self.proc.poll()
 
     async def wait(self) -> int:
+        if self._logical_returncode is not None:
+            return self._logical_returncode
         await self.started.wait()
         assert self.proc is not None
         try:
             while (result := self.proc.poll()) is None:
                 await asyncio.sleep(0.05)
+            if self._logical_returncode is not None:
+                return self._logical_returncode
             if not self._terminating and self._session_id and sys.platform == "win32":
                 from . import survivor_wait
 
                 self._survivor_waiting = True
                 try:
-                    survivor_rc = await survivor_wait.wait_for_session_survivors(
-                        self._session_id,
-                        exited_pid=self.proc.pid,
-                        launched_birth=self._launched_birth,
-                        stop_requested=lambda: self._terminating,
-                        session_state_root=self._session_state_root,
-                        on_survivor=self._record_survivor,
-                    )
+                    if self._survivor_task is None:
+                        self._survivor_task = asyncio.create_task(
+                            survivor_wait.wait_for_session_survivors(
+                                self._session_id,
+                                exited_pid=self.proc.pid,
+                                launched_birth=self._launched_birth,
+                                stop_requested=lambda: self._terminating,
+                                session_state_root=self._session_state_root,
+                                on_survivor=self._record_survivor,
+                            )
+                        )
+                    survivor_rc = await asyncio.shield(self._survivor_task)
                     if survivor_rc is not None:
                         result = survivor_rc
-                        self._logical_returncode = survivor_rc
                 finally:
-                    self._survivor_waiting = False
-                    self._survivor_alive = False
+                    if self._survivor_task is None or self._survivor_task.done():
+                        self._survivor_waiting = False
+                        self._survivor_alive = False
             if self.job is not None or self._cleanup_task is not None:
                 await self._finish_handoff()
+            self._logical_returncode = result
             return result
         finally:
-            self._survivor_waiting = False
-            self._survivor_alive = False
+            if self._survivor_task is None or self._survivor_task.done():
+                self._survivor_waiting = False
+                self._survivor_alive = False
 
     async def _finish_handoff(self) -> None:
         from agent_procutil.owned_process import OwnedCleanupError

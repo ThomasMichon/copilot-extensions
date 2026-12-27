@@ -379,15 +379,27 @@ async def test_survivor_handshake_after_shim_exit_before_wait_poll_and_crash_exi
         await w2.wait_closed()
         _ = r2
     finally:
+        child._terminating = True
         await backend.close()
+        if child._survivor_task is not None:
+            await asyncio.gather(child._survivor_task, return_exceptions=True)
 
-    # Finding 4 (Pass 3): survivor crash exit code (17) is propagated through both wait() and returncode.
+    # Finding 4 (Pass 3) + Finding 1 (Pass 9): survivor crash exit code (17) is cached
+    # across concurrent and repeated wait() callers (e.g. Backend._observe_exit + Host EOF).
+    child2 = launcher._PaneChild(session_id=session_id)
+    child2.launch(["copilot", "--resume", session_id], env={"COPILOT_HOME": str(child_home)})
+    wait_calls = [0]
+
     async def fake_crash_wait(*_a: object, **_kw: object) -> int | None:
+        wait_calls[0] += 1
         return 17
 
     monkeypatch.setattr(survivor_wait, "wait_for_session_survivors", fake_crash_wait)
-    assert await child.wait() == 17
-    assert child.returncode == 17
+    r_a, r_b = await asyncio.gather(child2.wait(), child2.wait())
+    assert r_a == 17 and r_b == 17
+    assert await child2.wait() == 17
+    assert child2.returncode == 17
+    assert wait_calls[0] == 1
 
 
 @pytest.mark.asyncio

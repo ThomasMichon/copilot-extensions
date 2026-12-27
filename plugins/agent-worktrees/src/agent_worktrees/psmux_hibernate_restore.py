@@ -338,6 +338,34 @@ def _launch_same_head_restore(
     )
 
 
+def _confirm_native_head_started(
+    mux_session: str,
+    head_session_id: str,
+    *,
+    observe_mux: Callable[[str], Observation],
+    check_liveness: Callable[[str], str],
+    timeout_s: float = 5.0,
+    poll_s: float = 0.25,
+) -> tuple[bool, str]:
+    """Wait briefly for the deferred command to start ``head_session_id`` inside the pane."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        if check_liveness(head_session_id) == "live":
+            return True, "restored"
+        try:
+            obs = observe_mux(mux_session)
+            if obs.status == "absent":
+                return False, "pane_exited_before_native_start"
+            if obs.status == "present" and obs.panes and all(pane.dead for pane in obs.panes):
+                return False, "pane_failed_before_native_start"
+        except Exception:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "native_launch_unconfirmed"
+        time.sleep(min(poll_s, remaining))
+
+
 def restore_worktree_mux(
     worktree_id: str,
     *,
@@ -350,9 +378,10 @@ def restore_worktree_mux(
     observe_mux: Callable[[str], Observation] = _default_observe_mux,
     check_liveness: Callable[[str], str] = session_liveness,
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
-    find_bound_copilots: Callable[[str, str], list[dict[str, Any]]] = _default_bound_copilots,
+    find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
     launcher: Callable[[cfg.Config, tracking.WorktreeRecord, str], dict[str, Any]] = _launch_same_head_restore,
+    confirm_native_start: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate and (unless dry_run) durably restore one worktree's lost PSMux session."""
     store = receipts if receipts is not None else RestoreReceiptStore()
@@ -466,7 +495,21 @@ def restore_worktree_mux(
                     "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}",
                 }
             if launch_result.get("ok") is True and launch_result.get("created") is not False:
-                clear_explicit_stop(worktree_id, project=fresh.repo)
+                if confirm_native_start is not None:
+                    confirmed, confirm_reason = confirm_native_start(recheck["mux_session"], head_id)
+                else:
+                    confirmed, confirm_reason = _confirm_native_head_started(
+                        recheck["mux_session"],
+                        head_id,
+                        observe_mux=observe_mux,
+                        check_liveness=check_liveness,
+                    )
+                if not confirmed:
+                    return {
+                        **recheck, "ok": False, "restored": False, "pane_created": True,
+                        "dry_run": False, "resume_epoch": resume_epoch,
+                        "reason": confirm_reason, "launch": launch_result,
+                    }
                 try:
                     store.mark_restored(
                         worktree_id, head_id, resume_epoch,
@@ -678,7 +721,6 @@ class ResidentPsmuxResumeRestorer:
                     self._tracked_live.pop(resolved_wt, None)
                     continue
                 assert head_id is not None
-                clear_explicit_stop(resolved_wt, project=project)
                 self._tracked_live[resolved_wt] = LiveMuxSnapshot(
                     worktree_id=resolved_wt,
                     project=project,

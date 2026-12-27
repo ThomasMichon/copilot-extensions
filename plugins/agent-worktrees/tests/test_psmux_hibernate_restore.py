@@ -264,6 +264,7 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
         find_bound_copilots=lambda _w, _p: [],
         find_bridge_worktrees=lambda: set(),
         launcher=ok_launcher,
+        confirm_native_start=lambda _m, _h: (True, "restored"),
     )
 
     # Dry-run writes no receipt and launches nothing.
@@ -300,6 +301,38 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     assert retry["prior_state"] == "uncertain"
     assert len(launches) == 2
 
+    # Pane created, but deferred setup/admission fails before native head becomes live:
+    # receipt must stay "uncertain" (never marked "restored") and report ok=False, pane_created=True.
+    pane_fail = restore.restore_worktree_mux(
+        rec.worktree_id,
+        dry_run=False,
+        **{
+            **common,
+            "resume_epoch": 778000,
+            "confirm_native_start": None,
+            "observe_mux": lambda _s: Observation("absent"),
+        },
+    )
+    assert pane_fail["ok"] is False and pane_fail["restored"] is False
+    assert pane_fail.get("pane_created") is True
+    assert pane_fail["reason"] == "pane_exited_before_native_start"
+    assert store.get(rec.worktree_id, HEAD_UUID, 778000)["state"] == "uncertain"  # type: ignore[index]
+
+    # Stop marker arriving after eligibility check must NOT be cleared by restore_worktree_mux.
+    def launcher_races_stop(_cfg: Any, record: tracking.WorktreeRecord, head_id: str) -> dict[str, Any]:
+        restore.record_explicit_stop(record.worktree_id, project=record.repo)
+        return {"ok": True, "created": True, "session": f"wt-{record.worktree_id}", "head": head_id}
+
+    try:
+        restore.restore_worktree_mux(
+            rec.worktree_id,
+            dry_run=False,
+            **{**common, "resume_epoch": 779000, "launcher": launcher_races_stop},
+        )
+        assert restore.has_explicit_stop(rec.worktree_id, project=rec.repo) is True
+    finally:
+        restore.clear_explicit_stop(rec.worktree_id, project=rec.repo)
+
     # Corrupt receipt file fails closed without overwriting or launching.
     corrupt_path = store.entry_path(rec.worktree_id, HEAD_UUID, 999000)
     corrupt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -309,7 +342,7 @@ def test_restore_worktree_mux_is_idempotent_and_never_retries_uncertain_launch(
     )
     assert corrupt_res["ok"] is False and corrupt_res["reason"] == "receipt_store_unavailable"
     assert corrupt_path.read_text(encoding="utf-8") == "{corrupt-json"
-    assert len(launches) == 2
+    assert len(launches) == 3
 
     # Concurrent reservations across distinct keys preserve all entries; same-key admits exactly one.
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -537,6 +570,7 @@ def test_unmanaged_path_lookup_handoff_invalidation_and_project_scope(
             find_bound_copilots=lambda _w, _p: [],
             find_bridge_worktrees=lambda: set(),
             launcher=scoped_launcher,
+            confirm_native_start=lambda _m, _h: (True, "restored"),
         )
         assert project_context.active_project(None) == "ambient-proj"
     assert res["ok"] is True and res["restored"] is True
@@ -574,7 +608,13 @@ def test_pre_resume_stop_prunes_snapshot_and_strict_owner_check_fails_closed(
         }
     }
     assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
-    restorer.observe_live_mux({"wt-prune-wt-1"}, managed_mux_cache=managed)
+    # Stop marker arriving before observe_live_mux must NOT be cleared merely by a live mux catalog entry.
+    restore.record_explicit_stop("prune-wt-1", project="demo")
+    try:
+        restorer.observe_live_mux({"wt-prune-wt-1"}, managed_mux_cache=managed)
+        assert restore.has_explicit_stop("prune-wt-1", project="demo") is True
+    finally:
+        restore.clear_explicit_stop("prune-wt-1", project="demo")
     assert "prune-wt-1" in restorer._tracked_live
 
     # Normal pre-resume sweep without wt-prune-wt-1 prunes the stopped session.
@@ -789,6 +829,8 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
             native_resume_session=HEAD_UUID, automatic_restore=False,
         )
         assert isinstance(stopped_explicit, launch_seed_exec.PreparedLaunch)
+        # Explicit user resume admission clears the prior Stop marker.
+        assert restore.has_explicit_stop("pane-admit-1", project="demo") is False
     finally:
         restore.clear_explicit_stop("pane-admit-1", project="demo")
 

@@ -757,6 +757,8 @@ def _prepare(
             return launch_failure.refuse(
                 record_path, "native-resume-cold-check-refused", cold_error, execution=execution,
             )
+        if not automatic_restore:
+            psmux_restore_store.clear_explicit_stop(record.worktree_id, project=record.repo)
     if admission_only:
         if (
             record.pending_seed
