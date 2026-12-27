@@ -243,44 +243,36 @@ def _host_copilot_model_settings() -> dict[str, str]:
     return out
 
 
-def resolve_acp_model_config() -> dict[str, str]:
-    """Resolve the model/effort to apply to a dispatched ACP session.
+def resolve_acp_model_config(*, repo_root: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    """Resolve model/effort for a dispatched ACP session.
 
-    Precedence: explicit env override (``AGENT_BRIDGE_ACP_MODEL`` /
-    ``AGENT_CODESPACES_ACP_MODEL`` and the ``*_EFFORT`` siblings) -> host
-    ``~/.copilot/settings.json`` (``model`` / ``effortLevel``) -> none. Opt out
-    entirely with ``AGENT_BRIDGE_MODEL_PROPAGATE=0`` (or the ``AGENT_CODESPACES_``
-    alias). Returns a possibly-empty mapping keyed by ACP config-option id
-    (``model`` / ``reasoning_effort``).
+    Precedence: env override -> in-repo/machine-local ``acp_defaults`` /
+    ``acp-defaults.json`` -> host ``~/.copilot/settings.json``. Opt out with
+    ``AGENT_BRIDGE_MODEL_PROPAGATE=0``.
     """
+    from .acp_defaults import config_acp_model_defaults
+
     off = _first_env(_ACP_PROPAGATE_OFF_ENV)
     if off is not None and off.lower() in ("0", "false", "no", "off"):
         return {}
     cfg = _host_copilot_model_settings()
-    model = _first_env(_ACP_MODEL_ENV)
-    if model:
+    cfg.update(config_acp_model_defaults(repo_root=repo_root))
+    if model := _first_env(_ACP_MODEL_ENV):
         cfg[_ACP_MODEL_CONFIG_ID] = model
-    effort = _first_env(_ACP_EFFORT_ENV)
-    if effort:
+    if effort := _first_env(_ACP_EFFORT_ENV):
         cfg[_ACP_EFFORT_CONFIG_ID] = effort
     return cfg
 
 
-
-
-
-
 class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):  # type: ignore[misc]
-    """Wraps a single Copilot CLI subprocess running in ACP mode.
-
-    Handles the ACP protocol (initialize, session/new, session/prompt)
-    and pushes streaming events to a callback for the session's EventLog.
-    """
+    """Wraps a single Copilot CLI subprocess running in ACP mode."""
 
     def _resolve_caller_preferences(self) -> dict[str, str]:
         if self._remote_transport is not None:
             return {}
-        return resolve_acp_model_config()
+        if self._pre_resolved_caller_preferences is not None:
+            return dict(self._pre_resolved_caller_preferences)
+        return resolve_acp_model_config(repo_root=self._repo_root) if self._repo_root is not None else resolve_acp_model_config()
 
     MAX_STDERR_LINES = 50
     # Cap the number of child-stderr lines persisted as ``acp_child_log`` events
@@ -309,16 +301,20 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         confirmed_preferences: dict[str, str] | None = None,
         provider_intent: bool = False,
         local_target_settings: bool = False,
+        repo_root: str | os.PathLike[str] | None = None,
+        caller_preferences: dict[str, str] | None = None,
     ) -> None:
         self._on_event = on_event
         self._on_permission = on_permission
         # Per-session model / reasoning-effort override (highest precedence over
-        # the env / host-settings resolution in ``resolve_acp_model_config``).
+        # config-file / env / host-settings resolution in ``resolve_acp_model_config``).
         # Set from ``agent-bridge create --model/--effort`` so a single session
         # can run a chosen model regardless of the daemon's ambient default.
         # See ``_apply_model_config``.
         self.model_override = model_override
         self.effort_override = effort_override
+        self._repo_root = repo_root
+        self._pre_resolved_caller_preferences = dict(caller_preferences) if caller_preferences is not None else None
         self._initialize_preferences(
             preference_source, context_override, target_preferences,
             launch_preferences, confirmed_preferences, provider_intent,

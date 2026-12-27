@@ -196,8 +196,14 @@ or lower-precedence compatibility model environment variable.
 
 `AGENT_BRIDGE_ACP_MODEL` / `_EFFORT` / `_CONTEXT` and historical
 `AGENT_CODESPACES_ACP_*` aliases are intentional overrides, not inferred caller
-defaults. Bridge-native names win. `AGENT_BRIDGE_MODEL_PROPAGATE=0` (or its
-historical alias) disables inherited defaults, not explicit requests/profiles.
+defaults. Bridge-native names win. In `caller-settings` mode, config-file
+defaults (`acp_defaults` in `<repo>/.copilot-extensions/agent-bridge/config.yaml`,
+`<config_dir>/config.yaml#acp_defaults`, and the optional machine-local JSON
+drop-in `<config_dir>/acp-defaults.json`) override host `~/.copilot/settings.json`
+without requiring daemon environment variables, while explicit per-session
+`model`/`effort` requests remain highest precedence.
+`AGENT_BRIDGE_MODEL_PROPAGATE=0` (or its historical alias) disables inherited
+defaults, not explicit requests/profiles.
 Valid caller-settings selection behavior remains unchanged.
 Unreadable, unparseable or non-mapping configuration refuses startup because
 its authority cannot be established. Legacy fallback remains only when a

@@ -1,0 +1,9 @@
+{
+  "comment": "Support config-file ACP model and reasoning_effort defaults in agent-bridge (config.yaml#acp_defaults, acp-defaults.json, and RepoBridgeConfig.acp_defaults).",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}
