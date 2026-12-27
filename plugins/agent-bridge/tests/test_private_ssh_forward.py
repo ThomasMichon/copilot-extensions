@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import stat
 import sys
+import tempfile
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -283,6 +284,54 @@ async def test_reconciler_uses_supplied_attach_callback_for_unix_forward(runner:
         closer.assert_awaited_once()
     finally:
         await owner.cancel(endpoint)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early_exit", [False, True])
+async def test_preprobe_socket_is_disposed_only_after_scope_settlement(
+    runner: _Runner, monkeypatch: pytest.MonkeyPatch, early_exit: bool,
+) -> None:
+    owner = _owner()
+    probing = asyncio.Event()
+
+    async def exit_without_stamping(*_args: Any) -> None:
+        probing.set()
+        if early_exit:
+            await runner.processes[-1].stop()
+            raise ConnectionError("fixture exited before the first socket probe")
+        await asyncio.Future[None]()
+
+    monkeypatch.setattr(owner, "_wait_ready", exit_without_stamping)
+    operation = asyncio.create_task(owner.establish())
+    await asyncio.wait_for(probing.wait(), 2)
+    if early_exit:
+        with pytest.raises(RedactedSSHConnectionError):
+            await operation
+    else:
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+    proc = runner.processes[-1]
+    assert proc.returncode == 0 and not proc.path.parent.exists()
+    assert not owner.cleanup_pending
+
+
+@pytest.mark.asyncio
+async def test_tmp_root_with_ssh_escape_uses_safe_fallback(
+    runner: _Runner, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="route\\escaped-") as root:
+        suspect = Path(root)
+        assert len(os.fsencode(suspect / "sf-xxxxxxxx" / "s")) <= 103
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: root)
+        owner = _owner()
+        endpoint = await owner.establish()
+        try:
+            path = runner.processes[-1].path
+            assert path.parent.parent == Path("/tmp").resolve()
+            assert list(suspect.iterdir()) == []
+        finally:
+            await owner.cancel(endpoint)
 
 
 @pytest.mark.asyncio

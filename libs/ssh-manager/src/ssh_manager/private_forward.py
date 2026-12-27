@@ -165,5 +165,5 @@ class PrivateUnixForward:
             await terminate_ssh_process_tree(process)
         if process is not None and not _process_scope_settled(process):
             raise ConnectionError("Private SSH forward process scope is unsettled")
-        lease.dispose()
+        lease.dispose(settled_process=process is not None)
         self._lease = None

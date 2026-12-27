@@ -49,7 +49,7 @@ def _trusted_temporary_root() -> Path:
             root = candidate.resolve(strict=True)
             if len(os.fsencode(root / "sf-xxxxxxxx" / _SOCKET_NAME)) > _MAX_ADDRESS_BYTES:
                 continue
-            if any(character in str(root) for character in ":\n\r"):
+            if any(character in str(root) for character in ":\\\n\r"):
                 continue
             for path in (root, *root.parents):
                 st = path.stat()
@@ -119,15 +119,19 @@ class _SocketLease:
             raise ConnectionError("Private SSH forward generation is not live")
         self.probe_identity()
 
-    def dispose(self) -> None:
+    def dispose(self, *, settled_process: bool) -> None:
         self.check_directory()
         try:
             stamp = self.probe_identity()
         except FileNotFoundError:
             pass
         else:
-            if self.stamp != stamp:
+            if self.stamp is None and not settled_process:
                 raise ConnectionError("Private SSH forward has an unrecognized socket")
+            # An unstamped socket can appear after the last probe. Only a
+            # settled process in this private directory can account for it.
+            self.stamp = stamp
+            self.probe_identity()
             os.unlink(_SOCKET_NAME, dir_fd=self.fd)
         self.directory.rmdir()
         os.close(self.fd)
