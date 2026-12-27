@@ -142,10 +142,14 @@ def build_forward_ssh_args(
     decided = _FORWARD_DECIDED_OPTIONS
     if _unix_lease is not None:
         _unix_lease.check_directory()
-        decided |= {"streamlocalbindmask", "streamlocalbindunlink", "forkafterauthentication"}
+        decided |= {
+            "streamlocalbindmask", "streamlocalbindunlink", "forkafterauthentication", "ignoreunknown",
+        }
         args += [
             "-o", "StreamLocalBindMask=0177", "-o", "StreamLocalBindUnlink=no",
-            "-o", "ForkAfterAuthentication=no",
+            # IgnoreUnknown predates Unix forwarding; older clients can't
+            # background from profile config and ignore only this newer knob.
+            "-o", "IgnoreUnknown=ForkAfterAuthentication", "-o", "ForkAfterAuthentication=no",
         ]
     for key, val in [*config.extra_options.items(), *(extra_options or {}).items()]:
         # Control and per-shape forward options are decided above.

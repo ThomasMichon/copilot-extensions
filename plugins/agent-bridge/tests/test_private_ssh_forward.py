@@ -118,7 +118,7 @@ def _owner() -> PrivateUnixForward:
     return PrivateUnixForward(
         SSHConfig(_ALIAS, extra_options={
             "StreamLocalBindUnlink": "yes", "StreamLocalBindMask": "0000",
-            "ForkAfterAuthentication": "yes",
+            "ForkAfterAuthentication": "yes", "IgnoreUnknown": "*",
         }),
         43126, ready_timeout=.20, probe_interval=.01,
     )
@@ -137,6 +137,7 @@ async def test_refresh_has_a_new_path_and_stale_cancel_cannot_touch_it(runner: _
         assert "StreamLocalBindMask=0000" not in runner.calls[-1]
         assert "ForkAfterAuthentication=no" in runner.calls[-1]
         assert "ForkAfterAuthentication=yes" not in runner.calls[-1]
+        assert "IgnoreUnknown=*" not in runner.calls[-1]
         second = await owner.refresh(first)
         new = runner.processes[-1]
         assert old.returncode == 0 and not old.path.parent.exists()
@@ -150,6 +151,35 @@ async def test_refresh_has_a_new_path_and_stale_cancel_cannot_touch_it(runner: _
     finally:
         await owner.cancel()
     assert not new.path.parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_option", [False, True])
+async def test_foreground_policy_is_recognized_or_narrowly_ignored_by_selected_ssh(
+    runner: _Runner, monkeypatch: pytest.MonkeyPatch, supports_option: bool,
+) -> None:
+    async def selected_ssh(*argv: str, **kwargs: Any) -> _FakeProcess:
+        ignored: set[str] = set()
+        fork_mode = None
+        for index, flag in enumerate(argv[:-1]):
+            if flag != "-o":
+                continue
+            name, _, value = argv[index + 1].partition("=")
+            if name == "IgnoreUnknown":
+                ignored.update(value.split(","))
+            if name == "ForkAfterAuthentication":
+                if supports_option:
+                    fork_mode = value
+                elif name not in ignored:
+                    raise OSError("fixture client rejects unknown option")
+        assert fork_mode == ("no" if supports_option else None)
+        assert ignored == {"ForkAfterAuthentication"}
+        return await runner.spawn(*argv, **kwargs)
+
+    monkeypatch.setattr(private_forward, "create_ssh_subprocess", selected_ssh)
+    owner = _owner()
+    endpoint = await owner.establish()
+    await owner.cancel(endpoint)
 
 
 @pytest.mark.asyncio
