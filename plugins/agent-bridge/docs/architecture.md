@@ -1448,9 +1448,10 @@ are unchanged.
   before the byte closes the writer and invokes the Host's bounded
   owner-stop path, including its own POSIX process group when it leads one.
   A direct child exit does not discard that decision while the launcher
-  still owns the pipe. This works even when neither the index record nor
-  cleanup hold could be written. The final atomic replacement makes the byte-committed record
-  adoptable. An error after replacement can leave that record visible even
+  still owns the pipe. An already-admitted Host stop never waits for that
+  writer to close. This works even when neither the index record nor cleanup
+  hold could be written. The final atomic replacement makes the byte-committed
+  record adoptable. An error after replacement can leave that record visible even
   if the final flush did not confirm; a crash can also leave the earlier
   retirement-only row. After the byte is sent, an interrupted or unconfirmed
   registration detaches without competing with recovery: the index holds

@@ -235,7 +235,7 @@ async def test_child_exit_before_launcher_decision(
     monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda _: None)
     child = SimpleNamespace(returncode=None, kill=lambda: group_members.discard("provider"))
     host = SimpleNamespace(close=AsyncMock())
-    stop, uninstall = host_custody.owner_stop_handler(host, child)
+    stop, uninstall, owner_stop = host_custody.owner_stop_handler(host, child)
     handoff = StartupHandoff()
     assert handoff.reader is not None
     server = asyncio.create_task(asyncio.Event().wait())
@@ -244,8 +244,10 @@ async def test_child_exit_before_launcher_decision(
     child_task = asyncio.create_task(exited.wait())
     try:
         with os.fdopen(os.dup(handoff.reader), "rb") as reader:
-            startup = asyncio.create_task(wait_for_startup_abandonment(reader, stop=stop))
-            finished = asyncio.create_task(finish_host_tasks(server, child_task, host=host, startup=startup))
+            startup = asyncio.create_task(wait_for_startup_abandonment(reader.fileno(), stop=stop))
+            finished = asyncio.create_task(finish_host_tasks(
+                server, child_task, host=host, startup=startup, owner_stop=owner_stop,
+            ))
             await child_task
             await asyncio.sleep(0)
             assert not finished.done()
@@ -306,9 +308,9 @@ async def test_restart_retires_failed_first_handoff_without_adopting_it(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")
-@pytest.mark.parametrize("committed", [False, True], ids=["bridge lost", "durably indexed"])
-def test_real_host_ends_only_if_original_launcher_is_lost_before_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool,
+@pytest.mark.parametrize("decision", ["bridge lost", "durably indexed", "explicit rollback"])
+def test_real_host_startup_lifetime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str,
 ) -> None:
     workspace = tmp_path / "workspace"
     (workspace / ".git").mkdir(parents=True)
@@ -339,16 +341,20 @@ def test_real_host_ends_only_if_original_launcher_is_lost_before_commit(
             state_dir=tmp_path / "hosts", ready_timeout=15, startup_handoff=handoff,
         )
         assert handle.host_start and handle.child_start
-        if committed:
+        if decision == "durably indexed":
             handoff.commit()
             with pytest.raises(subprocess.TimeoutExpired):
                 handle.proc.wait(timeout=0.3)
             release.touch()
-        else:
+        elif decision == "bridge lost":
             handoff.close()
-        code = handle.proc.wait(timeout=10)
+        else:
+            handle.proc.terminate()
+        code = handle.proc.wait(timeout=2 if decision == "explicit rollback" else 10)
         diagnostics[0].wait_until_drained()
         assert code == 0, diagnostics[0].tail_text()
+        if decision == "explicit rollback":
+            assert handoff.writer >= 0
         assert hosted_cleanup_pending.exited(handle.child_pid, handle.child_start)
     finally:
         handoff.close()

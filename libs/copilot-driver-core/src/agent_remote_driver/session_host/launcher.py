@@ -746,9 +746,9 @@ async def run_host(
                        local_child_drain=drain_owned_child if drain_local else None)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
-    stop, uninstall_stop = (None, None)
+    stop, uninstall_stop, owner_stop = (None, None, None)
     if terminate_on_sigterm or startup_commit_pipe:
-        stop, uninstall_stop = owner_stop_handler(host, native_child)
+        stop, uninstall_stop, owner_stop = owner_stop_handler(host, native_child)
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:
@@ -836,9 +836,11 @@ async def run_host(
             startup_task = None
             if startup_commit_pipe:
                 assert stop is not None
-                startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.buffer, stop=stop))
+                startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.fileno(), stop=stop))
                 tasks.append(startup_task)
-            await finish_host_tasks(server_task, child_task, host=host, startup=startup_task)
+            await finish_host_tasks(
+                server_task, child_task, host=host, startup=startup_task, owner_stop=owner_stop,
+            )
     finally:
         if uninstall_stop is not None:
             uninstall_stop()

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from typing import Any
 
 from .osutil import process_start_time
 
@@ -78,11 +78,12 @@ class StartupHandoff:
 
 
 async def wait_for_startup_abandonment(
-    reader: BinaryIO, *, stop: Callable[[], asyncio.Task[None]],
+    reader: int, *, stop: Callable[[], asyncio.Task[None]],
 ) -> bool:
     """Return true on commitment; on EOF, stop the owner before returning false."""
     loop = asyncio.get_running_loop()
     result: asyncio.Future[bool] = loop.create_future()
+    descriptor = os.dup(reader)
 
     def publish(committed: bool) -> None:
         if not result.done():
@@ -90,16 +91,23 @@ async def wait_for_startup_abandonment(
 
     def receive() -> None:
         try:
-            committed = reader.read(1) == _STARTUP_COMMITTED
+            committed = os.read(descriptor, 1) == _STARTUP_COMMITTED
         except OSError:
             committed = False
+        finally:
+            os.close(descriptor)
         try:
             loop.call_soon_threadsafe(publish, committed)
         except RuntimeError:
             pass  # A normal Host shutdown may have closed the loop.
 
-    # A blocked pipe must not hold up the loop's default executor shutdown.
-    threading.Thread(target=receive, daemon=True).start()
+    # A blocked pipe must not hold up executor shutdown or lock buffered stdin
+    # when explicit owner stop lets the Host exit with the writer still open.
+    try:
+        threading.Thread(target=receive, daemon=True).start()
+    except RuntimeError:
+        os.close(descriptor)
+        raise
     if await result:
         return True
     await asyncio.shield(stop())
@@ -109,11 +117,18 @@ async def wait_for_startup_abandonment(
 async def finish_host_tasks(
     server: asyncio.Task[Any], child: asyncio.Task[Any], *,
     host: Any, startup: asyncio.Task[bool] | None,
+    owner_stop: asyncio.Future[asyncio.Task[None]] | None,
 ) -> None:
     # A direct child can exit while its workers still run. Until the startup
     # pipe resolves, those workers are still owed the uncommitted owner stop.
-    if startup is not None and not await startup:
-        return
+    if startup is not None:
+        assert owner_stop is not None
+        done, _ = await asyncio.wait((startup, owner_stop), return_when=asyncio.FIRST_COMPLETED)
+        if owner_stop in done:
+            await asyncio.shield(owner_stop.result())
+            return
+        if not await startup:
+            return
     done, _ = await asyncio.wait((server, child), return_when=asyncio.FIRST_COMPLETED)
     for task in done:
         if task is not server or not task.cancelled() or not host.closing:
