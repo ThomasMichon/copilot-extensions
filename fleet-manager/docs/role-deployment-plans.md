@@ -123,6 +123,30 @@ current Server/Stack custody and exact content-bound admission before fixed
 Core APIs. This is explicit code composition, not a projection flag or an
 activation path in the planner.
 
+### Gateway SSH provider selection
+
+`fleet-manager gateway-ssh-role plan` and `apply` accept a complete selection:
+`--fleet-config <file> --provider-implementation <id> --provider-instance <instance_ref>`.
+The shared `extensions.role_bindings.providers` declaration must contain that
+instance reference with the same implementation. The provider declaration name
+is not an instance reference. Omitting all three flags keeps existing
+provider-less operation; a partial, undeclared or unavailable selection is an
+error, not a fallback.
+
+A provider-owned launcher composes the installed console with
+`fleet_manager.__main__.main(argv, gateway_provider_factories=...)`.
+It supplies an explicit mapping from an implementation ID to a factory taking
+the validated `ProviderInstance` and selected Gateway controller name. The
+standalone console supplies no provider factories by default. Configuration
+cannot register code, import modules, select commands or supply credentials.
+Factories, `machine_identity()` and `tunnel_status()` are observation-only;
+all provider results must be non-secret. `apply --dry-run` uses the same plan
+path; only explicit `apply` may call `ensure_session()`. The provider remains
+responsible for validating the controller and admitting that operation within
+its selected manager's existing authority. SSH daemon configuration retains
+its separate approval digest. Selection is not proof of live enrollment or
+deployment readiness.
+
 ## Bootstrap is a requirement, not a fabricated receipt
 
 Each selected manager retains its explicit `bootstrap_ref` and target, with
