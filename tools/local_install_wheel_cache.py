@@ -385,6 +385,8 @@ class _SiblingWheelCandidate:
     sha256: str
     inputs_dir: Path
     source_rel: str
+    artifact: dict[str, Any]
+    manifest_doc: dict[str, Any]
 
 
 class WheelBuildCache:
@@ -413,6 +415,7 @@ class WheelBuildCache:
         self._build_hashes: dict[Path, str] = {}
         self._intra_run: dict[tuple[str, tuple[str, ...], str, bool], tuple[Path, str]] = {}
         self._sibling_index: dict[tuple[str, str], list[_SiblingWheelCandidate]] | None = None
+        self._verified_artifacts: dict[tuple[Path, str], bool] = {}
         self._compatible_tags: frozenset[Any] | None = None
         self.stats = WheelCacheStats()
 
@@ -588,6 +591,7 @@ class WheelBuildCache:
                         _SiblingWheelCandidate(
                             row=row, wheel_path=wheel_path, sha256=sha256,
                             inputs_dir=inputs_dir, source_rel=source_rel,
+                            artifact=artifact, manifest_doc=manifest_doc,
                         )
                     )
         return index
@@ -619,8 +623,9 @@ class WheelBuildCache:
         from install_source import _member
         from installer_wheel_snapshot import retain_wheel_inputs
         try:
+            from local_install_adopter import declared_sources
             from packaging.tags import parse_tag, sys_tags
-            from promotion_python_artifacts import PromotionArtifactError, validate_wheel
+            from promotion_python_artifacts import PromotionArtifactError, validate_source_binding, validate_wheel
         except ImportError:
             return None
 
@@ -647,6 +652,18 @@ class WheelBuildCache:
                 )
             try:
                 sibling_source_root = _member(candidate.inputs_dir, "source")
+                artifact_key = (candidate.inputs_dir, str(candidate.artifact.get("artifact_id", "")))
+                binding_ok = self._verified_artifacts.get(artifact_key)
+                if binding_ok is None:
+                    try:
+                        with declared_sources(candidate.manifest_doc):
+                            validate_source_binding(candidate.artifact, sibling_source_root)
+                        binding_ok = True
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, PromotionArtifactError, ArtifactBuildError):
+                        binding_ok = False
+                    self._verified_artifacts[artifact_key] = binding_ok
+                if not binding_ok:
+                    continue
                 sibling_source_dir = _member(sibling_source_root, candidate.source_rel)
                 if _build_tree_hash(sibling_source_dir) != current_tree_hash:
                     continue

@@ -670,6 +670,8 @@ def test_cross_run_reuse_falls_back_when_packaging_unavailable(
                 sha256="sha256:" + "0" * 64,
                 inputs_dir=tmp_path,
                 source_rel="plugins/alpha-app",
+                artifact={},
+                manifest_doc={},
             )
         ]
     }
@@ -711,12 +713,16 @@ def test_damaged_manager_embedded_metadata_in_sibling_treated_as_cache_miss(
                 sha256="sha256:" + "0" * 64,
                 inputs_dir=sibling_inputs,
                 source_rel="worktree-manager",
+                artifact={},
+                manifest_doc={},
             )
         ]
     }
+    import promotion_python_artifacts as ppa
     import standalone_python_artifacts as spa
     import standalone_consumers as sc
 
+    monkeypatch.setattr(ppa, "validate_source_binding", lambda *a, **kw: None)
     monkeypatch.setattr(sc, "standalone_build_resources", lambda *a, **kw: ())
 
     def fail_on_sibling(path: Path) -> dict[str, Any]:
@@ -815,3 +821,66 @@ def test_intra_run_cache_key_distinguishes_declared_package_data_under_dist_dir(
     assert built == [pkg_a, pkg_b]
     assert cache.stats.intra_run_hits == 0
     assert cache.stats.fresh_builds == 2
+
+
+def test_cross_run_rejects_sibling_whose_retained_pyproject_was_mutated(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for retained-manifest source-binding regression")
+    toolchain = _local_toolchain(tmp_path)
+    apps_root = _make_private_dir(tmp_path / "applications")
+
+    def write_pkg(root: Path, *, desc: str) -> Path:
+        pkg = root / "plugins" / "meta-app"
+        src = pkg / "src" / "meta_app"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (pkg / "pyproject.toml").write_text(
+            '[build-system]\nrequires = ["setuptools>=68", "wheel"]\nbuild-backend = "setuptools.build_meta"\n\n'
+            '[project]\nname = "meta-app"\nversion = "1.0.0"\n'
+            f'description = {json.dumps(desc)}\nrequires-python = ">=3.10"\n\n'
+            '[tool.setuptools.packages.find]\nwhere = ["src"]\n',
+            encoding="utf-8",
+        )
+        return pkg
+
+    run1 = _make_private_dir(apps_root / "run-1")
+    source1 = run1 / "inputs" / "source"
+    pkg1 = write_pkg(source1, desc="Original summary")
+    builder1 = _load_isolated_builder(source1)
+    manifest1 = builder1.build_plugin_artifacts(
+        "meta-app", out_dir=run1 / "inputs" / "wheels" / "meta-app",
+        toolchain=toolchain, uv=uv, deadline=time.monotonic() + 180.0,
+    )
+    _write_completed_sibling(run1, source1, {"meta-app": manifest1}, commit="1" * 40, tree="a" * 40)
+
+    # Tamper sibling's retained pyproject.toml description to match run2 WITHOUT rebuilding run1's wheel.
+    (pkg1 / "pyproject.toml").write_text(
+        (pkg1 / "pyproject.toml").read_text(encoding="utf-8").replace("Original summary", "New summary"),
+        encoding="utf-8",
+    )
+
+    run2 = _make_private_dir(apps_root / "run-2")
+    source2 = run2 / "inputs" / "source"
+    write_pkg(source2, desc="New summary")
+    builder2 = _load_isolated_builder(source2)
+    cache2 = wheel_cache.install_builder_wheel_cache(
+        builder2,
+        toolchain=toolchain,
+        candidate_root=source2,
+        adopter=False,
+        search_roots=(apps_root,),
+        deadline=time.monotonic() + 180.0,
+    )
+    assert cache2 is not None
+    manifest2 = builder2.build_plugin_artifacts(
+        "meta-app", out_dir=run2 / "inputs" / "wheels" / "meta-app",
+        toolchain=toolchain, uv=uv, deadline=time.monotonic() + 180.0,
+    )
+    assert cache2.stats.fresh_builds == 1
+    assert cache2.stats.cross_run_hits == 0
+    row2 = next(r for r in manifest2["wheels"] if r["role"] == "plugin")
+    wheel2 = run2 / "inputs" / "wheels" / "meta-app" / row2["filename"]
+    with zipfile.ZipFile(wheel2) as zf:
+        metadata_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+        assert "New summary" in zf.read(metadata_name).decode("utf-8")
