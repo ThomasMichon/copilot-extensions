@@ -555,13 +555,15 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_list_impl(args: argparse.Namespace, *, list_deadline: Any = None) -> int:
-    from . import list_inventory
+    from . import bridge_turn_evidence, list_inventory
+
+    turn_deadline = list_deadline.deadline if list_deadline is not None else None
 
     inv_error = list_inventory.validate_inventory_args(args)
     if inv_error is not None:
         return _core_helper("_list_error", _list_error)(args, inv_error)
     if getattr(args, "all_projects", False):
-        return list_inventory.cmd_list_all_projects(args)
+        return list_inventory.cmd_list_all_projects(args, deadline=turn_deadline)
     if getattr(args, "follow", False) or getattr(args, "current", False) or getattr(
         args, "passive", False
     ) or (
@@ -627,6 +629,7 @@ def _cmd_list_impl(args: argparse.Namespace, *, list_deadline: Any = None) -> in
                 emitted["worktrees"] = list_inventory.apply_filters_and_sort(
                     list(cached["worktrees"]), args,
                 )
+                bridge_turn_evidence.annotate_list(emitted["worktrees"], args, deadline=turn_deadline)
                 output._json_output(emitted)
                 return 0
         if _status_monitor_enabled():
@@ -728,6 +731,9 @@ def _cmd_list_impl(args: argparse.Namespace, *, list_deadline: Any = None) -> in
                 list_inventory.attach_local_closure(row, rec)
         emitted_payload["worktrees"] = list_inventory.apply_filters_and_sort(
             raw_rows, args,
+        )
+        bridge_turn_evidence.annotate_list(
+            emitted_payload["worktrees"], args, deadline=turn_deadline,
         )
         output._json_output(emitted_payload)
         return 0

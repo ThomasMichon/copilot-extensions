@@ -312,6 +312,8 @@ def peer_environment(
             "AGENT_BRIDGE_INSTALLATION_ID": f"{context['marketplaceId']}/{plugin}",
             "AGENT_BRIDGE_CONNECT_LOG": str(Path(context["logsRoot"]) / "connect.log"),
         })
+        if owner == "agent-worktrees" and inherited.get("AGENT_BRIDGE_NO_ENSURE") == "1":
+            environment["AGENT_BRIDGE_NO_ENSURE"] = "1"
     elif plugin == "agent-codespaces":
         environment["AGENT_CODESPACES_HOME"] = context["pluginRoot"]
     elif plugin == "agent-containers":

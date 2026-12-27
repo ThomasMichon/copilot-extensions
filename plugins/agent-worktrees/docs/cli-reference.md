@@ -184,6 +184,15 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
   liveness signals: they can include idle rows and dead or retained sessions.
 - Keep each row's `live_rest`, `fact_provenance`, and `observed_at` so a busy,
   live-idle, or awaiting-operator worktree stays distinguishable.
+- Turn evidence is separate from worktree lifecycle and liveness. JSON rows
+  add `turn_state` (`busy`, `idle`, `input_required`, `autopilot_stopped`,
+  `error`), `last_activity_at` (UTC ISO 8601), `undelivered_inbox_depth`
+  (nonnegative integer), and `turn_state_source` (`registration` or `mux`).
+  `null` means unknown; `0` is an observed empty inbox. The fleet makes one
+  bounded, best-effort Bridge read, matches the exact Worktrees head by
+  project, execution machine, worktree, and native session, and does not
+  start Bridge. Unavailable hosts, advisory rosters and ambiguous matches
+  do not acquire a turn state from liveness or from another session.
 
 Coverage is explicit, never inferred:
 
@@ -1677,6 +1686,13 @@ passive read then also returns the labeled saved roster, never a demand read. It
 cannot be combined with `--follow`, `--glance` or `--refresh`, and the feed
 refuses a passive subscription. Runtimes that
 predate it reject `--passive` as an unrecognized argument (exit 2).
+Ordinary JSON snapshots and `list-sessions` also carry the four Bridge turn
+fields described under `fleet`. Session rows match their own native ID, not
+the workspace's latest transcript; a session listing without Bridge evidence
+can retain its older shape with these optional fields absent. Passive,
+cache-only, mux-detail and streaming worktree reads retain their existing
+output and do not query Bridge: these are also used by Bridge to discover
+Worktrees and must not reenter that inventory read.
 `--stream --follow` holds the engine-owned snapshot/update feed. See the
 [engine/Picker contract](engine-picker-contract.md) for barriers, order,
 selection, recovery and cutover rules.

@@ -1,0 +1,209 @@
+"""The JSON view joins Bridge's flat turn evidence without deriving it from liveness."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from argparse import Namespace
+from typing import Any
+
+import pytest
+
+from agent_worktrees import (
+    _peer_launch, bridge_turn_evidence as turns, config, list_views_cli as fleet,
+    list_cache, session_tracking_cli, tracking, worktrees_client,
+)
+from worktree_identity import WorktreeMachineIdentity
+
+_STAMP = "2026-12-27T21:56:01.125Z"
+_FIELDS = ("turn_state", "last_activity_at", "undelivered_inbox_depth", "turn_state_source")
+
+
+def _roster_row(machine: str, environment: str, native: str) -> dict[str, Any]:
+    physical = machine.removesuffix("-wsl")
+    return {
+        "id": "same-wt", "repo": "example", "state": "active",
+        **WorktreeMachineIdentity(physical, environment, machine).to_record_fields(),
+        "reciprocal_relation": {"binding": {"state": "bound-here", "session_id": native}},
+    }
+
+
+def _bridge_row(machine: str, native: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "handle": "same-wt", "project": "example", "machine": machine,
+        "worktree_id": "same-wt", "session_id": native, "live": True,
+        "turn_state": "idle", "turn_state_source": "registration",
+        "last_activity_at": _STAMP, "undelivered_inbox_depth": 0,
+        **extra,
+    }
+
+
+def _fields(row: dict[str, Any]) -> tuple[object, ...]:
+    return tuple(row[field] for field in _FIELDS)
+
+
+def _fake_peer(
+    monkeypatch: pytest.MonkeyPatch, report: object,
+) -> list[tuple[list[str], dict[str, Any]]]:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(turns, "_selected_bridge", lambda _budget: (["selected"], {"AGENT_BRIDGE_NO_ENSURE": "1"}))
+
+    def capture(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report), "")
+
+    monkeypatch.setattr(turns, "run_caller_owned", capture)
+    return calls
+
+
+def test_fleet_snapshot_joins_one_batch_for_mirrored_and_probed_rows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(config, "load_config", lambda: None)
+    monkeypatch.setattr(config, "project_name", lambda: "example")
+    monkeypatch.setattr(fleet, "_fleet_targets", lambda _cfg: [
+        ("lab", "windows", "lab", "pwsh", False), ("lab", "wsl", "lab-wsl", "bash", True),
+        ("stale", "linux", "stale", "bash", False),
+    ])
+    monkeypatch.setattr(fleet, "_read_local_fleet_mirror", lambda *_a, **_kw: {})
+    monkeypatch.setattr(fleet, "_mirror_peer_index", lambda *_a, **_kw: ({"lab:windows": {}}, {}, 1))
+
+    def host(machine: str, env: str, native: str) -> dict[str, Any]:
+        return {
+            "machine": machine.removesuffix("-wsl"), "env": env, "reachable": True,
+            fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "projection": {
+                "quality": "current", "roster_count": 1, "selected_count": 1,
+                "freshness": {"refreshed_age_s": 1.0, "bound_s": 120.0},
+            },
+            "worktrees": [_roster_row(machine, env, native)],
+        }
+
+    mirrored = host("lab", "windows", "win-head")
+    probed = [host("lab-wsl", "wsl", "wsl-head"), host("stale", "linux", "stale-head")]
+    probed[1]["availability"] = {"status": "stale"}
+    monkeypatch.setattr(fleet, "_mirror_host_row", lambda *_a, **_kw: mirrored)
+    monkeypatch.setattr(fleet, "_probe_targets", lambda *_a, **_kw: probed)
+    calls = _fake_peer(monkeypatch, {
+        "version": 1, "complete": False,
+        "sources": {"hosts": {
+            "lab": {"availability": "available"}, "lab-wsl": {"availability": "available"},
+            "stale": {"availability": "available"}, "offline": {"availability": "unavailable"},
+        }},
+        "bridges": [
+            _bridge_row("lab", "win-head", route={"host": "lab"}),
+            _bridge_row("lab-wsl", "wsl-head", route={"host": "lab-wsl"}, turn_state="busy",
+                        turn_state_source="mux", undelivered_inbox_depth=None),
+            _bridge_row("lab-wsl", "predecessor", route={"host": "lab-wsl"}, turn_state="error"),
+            _bridge_row("stale", "stale-head", route={"host": "stale"}, turn_state="input_required"),
+        ],
+    })
+    assert fleet.run_fleet(["--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    win, wsl, stale = [host_row["worktrees"][0] for host_row in payload["hosts"]]
+    assert _fields(win) == ("idle", _STAMP, 0, "registration")
+    assert _fields(wsl) == ("busy", _STAMP, None, "mux")
+    assert _fields(stale) == (None, None, None, None)
+    assert win["state"] == wsl["state"] == "active"
+    [(argv, options)] = calls
+    assert argv == ["selected", "--project", "example", "list", "--json", "--fleet"]
+    assert options["env"]["AGENT_BRIDGE_NO_ENSURE"] == "1"
+    assert 0 < options["budget"].deadline - time.monotonic() <= 20
+
+
+def test_fleet_evidence_rejects_unavailable_hosts_duplicates_and_foreign_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        _roster_row("lab-wsl", "wsl", name)
+        for name in ("unavailable", "duplicate", "foreign", "old", "malformed")
+    ]
+    report = {"version": 1, "sources": {"hosts": {
+        "online": {"availability": "available"}, "offline": {"availability": "unavailable"},
+    }}, "bridges": [
+        _bridge_row("lab-wsl", "unavailable", route={"host": "offline"}),
+        _bridge_row("lab-wsl", "duplicate", route={"host": "online"}),
+        _bridge_row("lab-wsl", "duplicate", route={"host": "online"}, turn_state="error"),
+        _bridge_row("lab", "foreign", route={"host": "online"}),
+        _bridge_row("lab-wsl", "foreign", project="elsewhere", route={"host": "online"}),
+        _bridge_row("lab-wsl", "foreign", worktree_id="elsewhere", route={"host": "online"}),
+        {"machine": "lab-wsl", "session_id": "old", "project": "example",
+         "worktree_id": "same-wt", "live": True, "route": {"host": "online"}},
+        _bridge_row("lab-wsl", "malformed", route={"host": "online"},
+                    turn_state="running", undelivered_inbox_depth=False,
+                    last_activity_at="2026-02-31T10:00:00Z"),
+    ]}
+    _fake_peer(monkeypatch, report)
+    turns.annotate_fleet([{
+        "reachable": True, "worktrees": rows, fleet.PROBE_STARTED_KEY: time.monotonic(),
+        "projection": {"quality": "current", "freshness": {"refreshed_age_s": 0, "bound_s": 60}},
+    }], "example", 1)
+    assert [_fields(row) for row in rows] == [(None, None, None, None)] * len(rows)
+
+
+def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    source = _roster_row("lab-wsl", "wsl", "head")
+    monkeypatch.setattr(worktrees_client, "read_current", lambda *_a, **_kw: {
+        "worktrees": [source],
+    })
+    monkeypatch.setattr(config, "project_name", lambda: "example")
+    monkeypatch.setattr(list_cache, "cache_key", lambda *_a, **_kw: "not-cached")
+    monkeypatch.setattr(list_cache, "note_demand", lambda *_a, **_kw: None)
+    calls = _fake_peer(monkeypatch, {
+        "version": 1, "sources": {}, "bridges": [_bridge_row("lab-wsl", "head")],
+    })
+    assert worktrees_client.emit_current(Namespace(tracking_status="all", json=True)) == 0
+    assert _fields(json.loads(capfd.readouterr().out)["worktrees"][0]) == ("idle", _STAMP, 0, "registration")
+    for flag in ("passive", "mux_details", "cache_only"):
+        assert worktrees_client.emit_current(Namespace(tracking_status="all", json=True, **{flag: True})) == 0
+        assert not set(_FIELDS).intersection(json.loads(capfd.readouterr().out)["worktrees"][0])
+    assert len(calls) == 1
+    assert "turn_state" not in source
+
+
+def test_session_view_uses_each_native_id_and_refuses_conflicting_ownership(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import profile_assignment, sessions
+
+    records = [
+        tracking.WorktreeRecord(
+            worktree_id=wid, repo="example", branch=wid, worktree_path=f"/{wid}",
+            machine="lab-wsl", platform="wsl", status="active", started_at=_STAMP,
+            last_resumed_at=_STAMP, resume_count=0, title=None, completed_at=None,
+        ) for wid in ("same-wt", "other-wt")
+    ]
+    monkeypatch.setattr(config, "tracking_dir", lambda: None)
+    monkeypatch.setattr(tracking, "list_records", lambda _path: records)
+    monkeypatch.setattr(sessions, "list_worktree_sessions", lambda record: (
+        [{"id": "prior"}, {"id": "head", "is_head": True}, {"id": "collision"}]
+        if record.worktree_id == "same-wt" else [{"id": "collision"}]
+    ))
+    monkeypatch.setattr(profile_assignment, "assignment_for_session", lambda *_a: None)
+    calls = _fake_peer(monkeypatch, {"version": 1, "sources": {}, "bridges": [
+        _bridge_row("lab-wsl", "head", turn_state="autopilot_stopped", undelivered_inbox_depth=2),
+        _bridge_row("lab-wsl", "prior", turn_state="input_required"),
+        _bridge_row("lab-wsl", "collision", turn_state="busy"),
+    ]})
+    assert session_tracking_cli.cmd_list_sessions(Namespace()) == 0
+    by_id = {row["id"]: row for row in json.loads(capfd.readouterr().out)["sessions"]}
+    assert _fields(by_id["head"]) == ("autopilot_stopped", _STAMP, 2, "registration")
+    assert _fields(by_id["prior"]) == ("input_required", _STAMP, 0, "registration")
+    assert _fields(by_id["collision"]) == (None, None, None, None)
+    assert len(calls) == 1
+
+
+def test_same_cell_keeps_no_ensure_fence_but_discards_caller_bridge_routing() -> None:
+    context = {
+        "pluginId": "agent-bridge", "installReceipt": "receipt", "payloadRoot": "payload",
+        "pluginRoot": "peer", "logsRoot": "logs", "marketplaceId": "market",
+    }
+    environment = _peer_launch.peer_environment(
+        context, {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_INSTALL_DIR": "caller"},
+        owner="agent-worktrees",
+    )
+    assert environment["AGENT_BRIDGE_NO_ENSURE"] == "1"
+    assert environment["AGENT_BRIDGE_INSTALL_DIR"] == "peer"

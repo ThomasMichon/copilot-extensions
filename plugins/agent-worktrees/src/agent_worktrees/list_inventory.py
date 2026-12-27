@@ -416,7 +416,7 @@ def _read_project_rows(
             }
             result = worktrees_client.read_current(request, recover=False)
             quality = str((result.get("projection") or {}).get("quality") or "current")
-            source = "advisory" if quality == "advisory" else "resident"
+            source = "advisory" if quality == "advisory" or result.get("availability") else "resident"
             rows = [dict(row) for row in (result.get("worktrees") or [])]
             for row in rows:
                 if not row.get("repo"):
@@ -427,7 +427,9 @@ def _read_project_rows(
     return _rows_from_tracking_fallback(project, args), "tracking"
 
 
-def cmd_list_all_projects(args: argparse.Namespace) -> int:
+def cmd_list_all_projects(
+    args: argparse.Namespace, *, deadline: float | None = None,
+) -> int:
     """Enumerate worktrees across all registered worktree-class repositories."""
     projects = discover_worktree_projects()
     prior_project = cfg.active_project()
@@ -460,6 +462,12 @@ def cmd_list_all_projects(args: argparse.Namespace) -> int:
 
     final_rows = apply_filters_and_sort(combined, args)
     if getattr(args, "json", False):
+        from . import bridge_turn_evidence
+
+        bridge_turn_evidence.annotate_list(
+            final_rows, args, deadline=deadline,
+            advisory_projects={p["project"] for p in project_summaries if p.get("source") == "advisory"},
+        )
         output._json_output({
             "worktrees": final_rows,
             "count": len(final_rows),

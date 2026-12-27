@@ -42,6 +42,7 @@ ROW_FIELDS = frozenset("""
 id branch path repo machine platform machine_identity_version environment execution_machine
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_session_id head_yielded execution_leg
+turn_state last_activity_at undelivered_inbox_depth turn_state_source
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
 picker_hidden agent_bound bound_agent dispatch_attempt active_effort charter follow_up paused startup_policy recovery_candidate startup_pending_auth
 sparse_mode sparse_paths

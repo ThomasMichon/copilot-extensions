@@ -1,0 +1,224 @@
+"""Optional Bridge turn observations for exact Worktrees JSON identities."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from argparse import Namespace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil.owned_process import run_caller_owned
+from worktree_identity import WorktreeMachineIdentityError, execution_machine_from_fields
+
+Identity = tuple[str, str, str, str]
+_STATES = frozenset({"busy", "idle", "input_required", "autopilot_stopped", "error"})
+_SOURCES = frozenset({"registration", "mux"})
+_UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)")
+_UNKNOWN = dict.fromkeys(
+    ("turn_state", "last_activity_at", "undelivered_inbox_depth", "turn_state_source"),
+)
+
+
+def identity(project: object, machine: object, worktree: object, native: object) -> Identity | None:
+    if (
+        isinstance(project, str) and project.strip()
+        and isinstance(machine, str) and machine.strip()
+        and isinstance(worktree, str) and worktree.strip()
+        and isinstance(native, str) and native.strip()
+    ):
+        return project, machine.casefold(), worktree, native
+    return None
+
+
+def owner_identity(
+    row: dict[str, Any], project: object, worktree: object, native: object,
+) -> Identity | None:
+    try:
+        machine = execution_machine_from_fields(row)
+    except WorktreeMachineIdentityError:
+        return None
+    return identity(project, machine, worktree, native)
+
+
+def _worktree_identity(row: dict[str, Any], project: str | None) -> Identity | None:
+    repo = row.get("repo")
+    if project is not None and repo is not None and repo != project:
+        return None
+    native = row.get("head_session_id")
+    if "reciprocal_relation" in row:
+        from .list_inventory import annotate_row
+
+        native = annotate_row(dict(row))["head_session_id"]
+    return owner_identity(row, project if project is not None else repo, row.get("id"), native)
+
+
+def _utc_stamp(value: object) -> str | None:
+    if not isinstance(value, str) or not _UTC_STAMP.fullmatch(value):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    return value if stamp.utcoffset() == timedelta(0) else None
+
+
+def _turn_fields(row: dict[str, Any]) -> dict[str, object]:
+    source = row.get("turn_state_source")
+    state = row.get("turn_state")
+    depth = row.get("undelivered_inbox_depth")
+    known = isinstance(source, str) and source in _SOURCES and isinstance(state, str) and state in _STATES
+    return {
+        "turn_state": state if known else None,
+        "last_activity_at": _utc_stamp(row.get("last_activity_at")),
+        "undelivered_inbox_depth": depth if type(depth) is int and depth >= 0 else None,
+        "turn_state_source": source if known else None,
+    }
+
+
+def _index(report: object, *, fleet: bool) -> dict[Identity, dict[str, object] | None]:
+    if not isinstance(report, dict) or type(report.get("version")) is not int or report["version"] != 1:
+        return {}
+    rows = report.get("bridges")
+    sources = report.get("sources")
+    if not isinstance(rows, list) or not isinstance(sources, dict):
+        return {}
+    hosts = sources.get("hosts")
+    result: dict[Identity, dict[str, object] | None] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = identity(row.get("project"), row.get("machine"), row.get("worktree_id"), row.get("session_id"))
+        if key is None:
+            continue
+        route = row.get("route")
+        host = route.get("host") if isinstance(route, dict) else None
+        evidence = hosts.get(host) if isinstance(hosts, dict) and isinstance(host, str) else None
+        if (
+            key in result or row.get("control_reason") == "identity_ambiguous"
+            or _UNKNOWN.keys().isdisjoint(row)
+            or (fleet and not (isinstance(evidence, dict) and evidence.get("availability") == "available"))
+        ):
+            result[key] = None
+        else:
+            result[key] = _turn_fields(row)
+    return result
+
+
+def _selected_bridge(budget: OwnedExecutionBudget) -> tuple[list[str], dict[str, str]]:
+    from . import _peer_launch, peer_launch_adapter, reconcile
+
+    if "COPILOT_EXTENSIONS_CONTEXT" in os.environ:
+        own = peer_launch_adapter.validate_context()
+        if own is None:
+            raise ValueError("Bridge observation requires a valid installation context")
+        prefix, _python = _peer_launch.pinned_launch_prefix(
+            "agent-worktrees", Path(own["pluginRoot"]), own["installReceipt"], "agent-bridge",
+        )
+        environment = dict(os.environ)
+    else:
+        payload = reconcile.core_installed_payload_dir("agent-bridge")
+        if payload is None:
+            raise ValueError("Bridge payload is unavailable")
+        installation = reconcile.resolve_runtime_installation("agent-bridge", payload, budget=budget)
+        if (
+            installation.status != "ready" or installation.context is not None
+            or installation.actual_mode not in {"legacy", "application"}
+        ):
+            raise ValueError("Bridge observation requires the selected installation's native context")
+        root = installation.runtime_root
+        python = _peer_launch._peer_python_inprocess({
+            "pluginId": "agent-bridge", "pluginRoot": str(root),
+            "versionsRoot": str(root / "versions"), "payloadRoot": str(payload),
+        })
+        if python is None:
+            raise ValueError("Bridge has no completed runtime")
+        prefix = [str(python), "-I", "-B", "-X", "utf8", "-m", "agent_bridge"]
+        environment = _peer_launch.legacy_peer_environment(dict(os.environ))
+    environment["AGENT_BRIDGE_NO_ENSURE"] = "1"
+    return prefix, environment
+
+
+def _observe(project: str | None, *, fleet: bool, deadline: float | None) -> object:
+    now = time.monotonic()
+    end = now + (20.0 if fleet else 3.0)
+    if deadline is not None:
+        end = min(end, deadline)
+    if end - now <= 0.1:
+        return None
+    budget = OwnedExecutionBudget(end, min(1.0, (end - now) / 4))
+    try:
+        prefix, environment = _selected_bridge(budget)
+        args = [*prefix, *([] if project is None else ["--project", project]), "list", "--json"]
+        if fleet:
+            args.append("--fleet")
+        elif project is None:
+            args.append("--all-projects")
+        response = run_caller_owned(
+            args, timeout=None, budget=budget, env=environment,
+            max_stdout_bytes=8 * 1024 * 1024, max_stderr_bytes=64 * 1024,
+        )
+        return json.loads(response.stdout) if response.returncode == 0 else None
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def annotate(
+    entries: list[tuple[dict[str, Any], Identity | None]], *,
+    observe: bool = True, project: str | None = None, fleet: bool = False,
+    deadline: float | None = None, preserve_legacy_shape: bool = False,
+) -> None:
+    keys = {key for _, key in entries if key is not None}
+    if project is None:
+        projects = {key[0] for key in keys}
+        if len(projects) == 1:
+            project = next(iter(projects))
+    evidence = _index(_observe(project, fleet=fleet, deadline=deadline), fleet=fleet) if observe and keys else {}
+    if preserve_legacy_shape and not any(evidence.get(key) is not None for key in keys):
+        return
+    for row, key in entries:
+        row.update((evidence.get(key) if key is not None else None) or _UNKNOWN)
+
+
+def annotate_list(
+    rows: list[dict[str, Any]], args: Namespace, *, current: bool = True,
+    deadline: float | None = None, project: str | None = None,
+    advisory_projects: set[str] | None = None,
+) -> None:
+    # Older Bridge owners read Worktrees with these modes during inventory discovery.
+    if any(
+        getattr(args, flag, False)
+        for flag in ("passive", "cache_only", "mux_details", "stream", "follow")
+    ):
+        return
+    annotate(
+        [
+            (row, _worktree_identity(row, project) if current and (
+                not advisory_projects or str(row.get("repo")) not in advisory_projects
+            ) else None)
+            for row in rows
+        ],
+        observe=current, project=project, deadline=deadline,
+    )
+
+
+def annotate_fleet(hosts: list[dict[str, Any]], project: str, timeout: float) -> None:
+    from .delegate_cli import host_roster_is_current
+
+    entries = [
+        (row, _worktree_identity(row, project) if current else None)
+        for host in hosts
+        for current in (host_roster_is_current(host),)
+        for row in host["worktrees"]
+    ]
+    # The Bridge's own per-host timeout gets time to return partial evidence.
+    annotate(entries, project=project, fleet=True, deadline=time.monotonic() + timeout + 3.0)
+    for host in hosts:
+        if not host_roster_is_current(host):
+            for row in host["worktrees"]:
+                row.update(_UNKNOWN)

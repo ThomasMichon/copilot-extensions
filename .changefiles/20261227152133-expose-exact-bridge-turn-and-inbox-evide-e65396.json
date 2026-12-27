@@ -1,0 +1,9 @@
+{
+  "comment": "Expose exact Bridge turn and inbox evidence in Worktrees JSON views.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
