@@ -165,6 +165,18 @@ def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
     assert "turn_state" not in source
 
 
+def test_current_view_preserves_legacy_shape_when_bridge_has_no_turn_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _roster_row("lab-wsl", "wsl", "head")
+    original = dict(row)
+    _fake_peer(monkeypatch, {"version": 1, "sources": {}, "bridges": [{
+        key: value for key, value in _bridge_row("lab-wsl", "head").items() if key not in _FIELDS
+    }]})
+    turns.annotate_list([row], Namespace())
+    assert row == original
+
+
 def test_session_view_uses_each_native_id_and_refuses_conflicting_ownership(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:

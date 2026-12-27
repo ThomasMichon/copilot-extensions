@@ -205,7 +205,7 @@ def annotate_list(
             ) else None)
             for row in rows
         ],
-        observe=current, project=project, deadline=deadline,
+        observe=current, project=project, deadline=deadline, preserve_legacy_shape=True,
     )
 
 

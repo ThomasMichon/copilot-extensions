@@ -1688,9 +1688,9 @@ cannot be combined with `--follow`, `--glance` or `--refresh`, and the feed
 refuses a passive subscription. Runtimes that
 predate it reject `--passive` as an unrecognized argument (exit 2).
 Ordinary JSON snapshots and `list-sessions` also carry the four Bridge turn
-fields described under `fleet`. Session rows match their own native ID, not
-the workspace's latest transcript; a session listing without Bridge evidence
-can retain its older shape with these optional fields absent. Passive,
+fields described under `fleet` when Bridge supplies matching evidence. Session
+rows match their own native ID, not the workspace's latest transcript. A
+listing with no matching Bridge evidence retains its older shape. Passive,
 cache-only, mux-detail and streaming worktree reads retain their existing
 output and do not query Bridge: these are also used by Bridge to discover
 Worktrees and must not reenter that inventory read.
