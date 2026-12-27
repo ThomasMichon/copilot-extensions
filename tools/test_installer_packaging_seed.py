@@ -48,15 +48,34 @@ import installer_engine_ref
 from runtime_source_lock import retain_source_configuration
 from test_installer_closed_wheels import engine as engine  # noqa: PLC0414
 from test_installer_wheel_acquisition import CERTIFICATE, _running, feeds as feeds, worker_procutil  # noqa: PLC0414
-from test_runtime_feed_configuration import environment
+from test_runtime_feed_configuration import environment, non_guest_policy_context as non_guest_policy_context
 from test_runtime_source_authentication import adopter as adopter, configured_source as configured_source  # noqa: PLC0414
 from test_runtime_source_build import packaging_feed, source_with_process_owner
 from test_runtime_source_lock import plan, target as target  # noqa: PLC0414
 
 import installer_packaging_seed as seed
 from installer_wheel_acquisition import AcquisitionLimits
-from installer_wheel_inputs import WheelLimits
+from installer_wheel_inputs import WheelError, WheelLimits
 from wheel_input_fixture import wheel_bytes
+
+# Full-source fixtures exercise lifecycle behavior, not the small byte-limit boundary.
+TOOLING_FIXTURE_BYTES = 2 << 20
+
+
+def test_tooling_identity_rejects_combined_source_over_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installer, runtime = tmp_path / "installer", tmp_path / "runtime"
+    installer.mkdir()
+    runtime.mkdir()
+    installed = installer / "installer_seed.py"
+    versioned = runtime / "versioned_runtime.py"
+    installed.write_bytes(b"# x\n")
+    versioned.write_bytes(b"# y\n")
+    monkeypatch.setattr(seed, "__file__", str(installed))
+    monkeypatch.setattr(seed.engine.runtime, "__file__", str(versioned))
+    with pytest.raises(WheelError, match="tooling seed source byte limit exceeded"):
+        seed._tooling_identity(7, time.monotonic() + 10)
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -418,7 +437,7 @@ def selected_seed(
             "policy": selected.policy(), "uv": Path(cast(str, shutil.which("uv"))),
             "python": Path(sys.executable), "verify_owner": verify,
             "opaque_identity": lambda value: hashlib.sha256(value.encode()).hexdigest(),
-            "limits": seed.SeedLimits(16_384, 32 << 20, 1 << 20),
+            "limits": seed.SeedLimits(16_384, 32 << 20, TOOLING_FIXTURE_BYTES),
             "acquisition_limits": AcquisitionLimits(
                 max_packages=1, max_requests=10, max_redirects=3, max_candidates_per_project=10,
                 max_index_bytes=16_384, max_total_metadata_bytes=32_768,
@@ -573,7 +592,7 @@ def test_origin_tooling_rechecks_current_feed_without_source_configuration_callb
             with bootstrap.retain_origin_tooling(
                 origin, installation=adopter[1], uv=Path(cast(str, shutil.which("uv"))),
                 python=Path(sys.executable), env=env, deadline=deadline,
-                limits=seed.SeedLimits(16_384, 32 << 20, 1 << 20),
+                limits=seed.SeedLimits(16_384, 32 << 20, TOOLING_FIXTURE_BYTES),
                 acquisition_limits=AcquisitionLimits(
                     max_packages=1, max_requests=10, max_redirects=3, max_candidates_per_project=10,
                     max_index_bytes=16_384, max_total_metadata_bytes=32_768,
