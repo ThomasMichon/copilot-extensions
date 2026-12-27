@@ -213,21 +213,34 @@ class _ProxyBroker:
         self._used = False
         self._close_task: asyncio.Task[Any] | None = None
         self._stderr_tail = bytearray()
+        self._stderr_truncated = False
 
     def captured_stderr(self) -> bytes:
         """Return bounded stderr collected from the brokered proxy child."""
         if self._redact:
             return b""
-        return bytes(self._stderr_tail)
+        data = bytes(self._stderr_tail)
+        if not self._stderr_truncated:
+            return data
+        newline = data.find(b"\n")
+        if newline == -1:
+            return b""
+        return data[newline + 1 :]
 
     def _merge_nested_stderr(self, nested: bytes) -> None:
         if self._redact or not nested:
             return
-        if self._stderr_tail:
-            combined = nested.rstrip(b"\r\n") + b"\n" + bytes(self._stderr_tail)
+        current = self.captured_stderr()
+        if current:
+            combined = nested.rstrip(b"\r\n") + b"\n" + current
         else:
             combined = nested
-        self._stderr_tail[:] = combined[-4096:]
+        if len(combined) > 4096:
+            self._stderr_tail[:] = combined[-4096:]
+            self._stderr_truncated = True
+        else:
+            self._stderr_tail[:] = combined
+            self._stderr_truncated = False
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -284,7 +297,9 @@ class _ProxyBroker:
                 del stderr_tail[:-4096]
                 if not self._redact:
                     self._stderr_tail.extend(chunk)
-                    del self._stderr_tail[:-4096]
+                    if len(self._stderr_tail) > 4096:
+                        del self._stderr_tail[:-4096]
+                        self._stderr_truncated = True
 
         try:
             capability = await asyncio.wait_for(

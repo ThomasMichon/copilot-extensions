@@ -38,6 +38,7 @@ from ._probe_diagnostics import (
 
 IS_WINDOWS = sys.platform == "win32"
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_POPEN = subprocess.Popen
 _ORIG_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
 
 DEFAULT_VERIFY_RETRIES = 2
@@ -182,54 +183,115 @@ def _poll_unreaped_exit(pid: int) -> int | None:
     return -int(info.si_status)
 
 
+def _observe_exit_kqueue_once(pid: int, wait_seconds: float) -> bool | None:
+    """Observe unreaped *pid* exit on Darwin/BSD via ``kqueue(KQ_FILTER_PROC)``.
+
+    Returns ``True`` if *pid* exited (still unreaped), ``False`` if still
+    running after *wait_seconds*, or ``None`` if ``kqueue`` proc filtering is
+    unavailable on this platform.
+    """
+    kqueue_ctor = getattr(select, "kqueue", None)
+    kevent_ctor = getattr(select, "kevent", None)
+    filter_proc = getattr(select, "KQ_FILTER_PROC", None)
+    note_exit = getattr(select, "KQ_NOTE_EXIT", None)
+    ev_add = getattr(select, "KQ_EV_ADD", None)
+    ev_oneshot = getattr(select, "KQ_EV_ONESHOT", None)
+    if (
+        not callable(kqueue_ctor)
+        or not callable(kevent_ctor)
+        or filter_proc is None
+        or note_exit is None
+        or ev_add is None
+        or ev_oneshot is None
+    ):
+        return None
+    kq = kqueue_ctor()
+    try:
+        event = kevent_ctor(
+            pid,
+            filter=filter_proc,
+            flags=ev_add | ev_oneshot,
+            fflags=note_exit,
+        )
+        try:
+            events = kq.control([event], 1, max(0.0, wait_seconds))
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return None
+        return bool(events)
+    finally:
+        kq.close()
+
+
 def _wait_popen_unreaped_sync(
     child: subprocess.Popen[bytes],
     timeout: int,
-) -> tuple[int | None, bool]:
+) -> tuple[int | None, bool, bool]:
     """Wait up to *timeout* seconds for *child* to exit without reaping when supported.
 
-    Returns ``(returncode, anchored)`` where ``anchored`` is ``True`` if *child*
-    has NOT been reaped yet (so its PID/PGID cannot be reused by the OS).
+    Returns ``(returncode, timed_out, anchored)``. When Darwin ``kqueue``
+    observes exit without reaping, ``returncode`` is ``None``, ``timed_out`` is
+    ``False``, and ``anchored`` is ``True`` so settlement reaps the leader last
+    and retrieves the exit code.
     """
-    if sys.platform != "win32" and isinstance(child, subprocess.Popen) and hasattr(os, "waitid"):
-        deadline = time.monotonic() + timeout
-        while True:
-            rc = _poll_unreaped_exit(child.pid)
-            if rc is not None:
-                return rc, True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return _poll_unreaped_exit(child.pid), True
-            time.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
+    if sys.platform != "win32" and isinstance(child, _ORIG_POPEN):
+        if hasattr(os, "waitid"):
+            deadline = time.monotonic() + timeout
+            while True:
+                rc = _poll_unreaped_exit(child.pid)
+                if rc is not None:
+                    return rc, False, True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    final_rc = _poll_unreaped_exit(child.pid)
+                    return final_rc, final_rc is None, True
+                time.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
+        observed = _observe_exit_kqueue_once(child.pid, float(timeout))
+        if observed is not None:
+            return None, not observed, True
     try:
-        return child.wait(timeout=timeout), False
+        return child.wait(timeout=timeout), False, False
     except subprocess.TimeoutExpired:
-        return None, True
+        return None, True, True
 
 
 async def _wait_popen_unreaped_async(
     child: subprocess.Popen[bytes],
     timeout: int,
-) -> tuple[int | None, bool]:
-    """Async ``WNOWAIT`` root-exit wait that keeps *child* unreaped as PGID anchor."""
-    if sys.platform != "win32" and isinstance(child, subprocess.Popen) and hasattr(os, "waitid"):
+) -> tuple[int | None, bool, bool]:
+    """Async unreaped root-exit wait keeping *child* as PGID ownership anchor."""
+    if sys.platform != "win32" and isinstance(child, _ORIG_POPEN):
+        if hasattr(os, "waitid"):
+            deadline = time.monotonic() + timeout
+            while True:
+                rc = _poll_unreaped_exit(child.pid)
+                if rc is not None:
+                    return rc, False, True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    final_rc = _poll_unreaped_exit(child.pid)
+                    return final_rc, final_rc is None, True
+                await asyncio.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
         deadline = time.monotonic() + timeout
         while True:
-            rc = _poll_unreaped_exit(child.pid)
-            if rc is not None:
-                return rc, True
             remaining = deadline - time.monotonic()
+            observed = _observe_exit_kqueue_once(child.pid, 0.0)
+            if observed is None:
+                break
+            if observed:
+                return None, False, True
             if remaining <= 0:
-                return _poll_unreaped_exit(child.pid), True
+                return None, True, True
             await asyncio.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
     deadline = time.monotonic() + timeout
     while True:
         rc = child.poll()
         if rc is not None:
-            return rc, False
+            return rc, False, False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None, True
+            return None, True, True
         await asyncio.sleep(min(remaining, _ROOT_EXIT_POLL_SECONDS))
 
 
@@ -239,7 +301,7 @@ def _settle_posix_process_group_sync(
     *,
     leader_anchored: bool = True,
     reader_alive: Callable[[], bool] | None = None,
-) -> None:
+) -> int | None:
     """Terminate probe-owned descendants only while the unreaped leader anchors PGID."""
     if sys.platform != "win32" and owned_pgid is not None and leader_anchored:
         # Leader is still unreaped, so owned_pgid cannot have been recycled.
@@ -247,7 +309,10 @@ def _settle_posix_process_group_sync(
             os.killpg(owned_pgid, signal.SIGTERM)
         deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            leader_done = _poll_unreaped_exit(proc.pid) is not None
+            if hasattr(os, "waitid"):
+                leader_done = _poll_unreaped_exit(proc.pid) is not None
+            else:
+                leader_done = _observe_exit_kqueue_once(proc.pid, 0.0) is True
             pipe_done = reader_alive is None or not reader_alive()
             if leader_done and pipe_done:
                 break
@@ -255,19 +320,23 @@ def _settle_posix_process_group_sync(
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(owned_pgid, signal.SIGKILL)
         # Reap the leader LAST, after the final process-group signal.
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
-        return
+        try:
+            return proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None
     if proc.poll() is None:
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.terminate()
         try:
-            proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+            return proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+            try:
+                return proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                return None
+    return proc.returncode
 
 
 async def _settle_posix_process_group_async(
@@ -276,7 +345,7 @@ async def _settle_posix_process_group_async(
     *,
     leader_anchored: bool = False,
     reader_alive: Callable[[], bool] | None = None,
-) -> None:
+) -> int | None:
     """Settle async POSIX probe without ever signalling an unanchored PGID."""
     if sys.platform != "win32" and owned_pgid is not None:
         if leader_anchored:
@@ -285,7 +354,13 @@ async def _settle_posix_process_group_async(
             deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
             pid = getattr(process, "pid", None)
             while time.monotonic() < deadline:
-                leader_done = isinstance(pid, int) and _poll_unreaped_exit(pid) is not None
+                if isinstance(pid, int):
+                    if hasattr(os, "waitid"):
+                        leader_done = _poll_unreaped_exit(pid) is not None
+                    else:
+                        leader_done = _observe_exit_kqueue_once(pid, 0.0) is True
+                else:
+                    leader_done = False
                 pipe_done = reader_alive is None or not reader_alive()
                 if leader_done and pipe_done:
                     break
@@ -293,34 +368,47 @@ async def _settle_posix_process_group_async(
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(owned_pgid, signal.SIGKILL)
             # Reap the leader LAST, after all group signals have been sent.
-            if isinstance(process, subprocess.Popen):
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
-            return
+            if isinstance(process, _ORIG_POPEN):
+                try:
+                    return process.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    return None
+            return None
         # For asyncio.subprocess.Process, only signal while returncode is still
         # None (unreaped); once reaped, the PGID is unanchored and must not be signaled.
         if getattr(process, "returncode", None) is None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(owned_pgid, signal.SIGTERM)
             try:
-                await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+                return int(
+                    await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+                )
             except asyncio.TimeoutError:
                 if getattr(process, "returncode", None) is None:
                     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                         os.killpg(owned_pgid, signal.SIGKILL)
                 with contextlib.suppress(asyncio.TimeoutError, OSError):
-                    await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
-        return
+                    return int(
+                        await asyncio.wait_for(
+                            process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS
+                        )
+                    )
+        return None
     if getattr(process, "returncode", None) is None:
         with contextlib.suppress(ProcessLookupError, OSError):
             process.terminate()
         try:
-            await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+            return int(
+                await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+            )
         except asyncio.TimeoutError:
             with contextlib.suppress(ProcessLookupError, OSError):
                 process.kill()
             with contextlib.suppress(asyncio.TimeoutError, OSError):
-                await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+                return int(
+                    await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+                )
+    return None
 
 
 def _spawn_posix_probe(
@@ -402,13 +490,12 @@ async def _probe_windows_detail(
                     broker_stderr = captured
     if not timed_out and returncode == 0:
         return ProbeResult(reachable=True, returncode=0)
-    combined_stderr = _combine_probe_stderr(broker_stderr, stderr_capture.data())
+    combined_stderr = _combine_probe_stderr(broker_stderr, stderr_capture.complete_data())
     return _build_failure_result(
         combined_stderr,
         timed_out=timed_out,
         returncode=returncode,
         timeout=timeout,
-        truncated=stderr_capture.truncated and not broker_stderr,
     )
 
 
@@ -465,14 +552,13 @@ def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
     timed_out = False
     returncode: int | None = None
     anchored = True
+    reaped_rc: int | None = None
     try:
-        returncode, anchored = _wait_popen_unreaped_sync(child, timeout)
-        if returncode is None:
-            timed_out = True
-        elif reader is not None:
+        returncode, timed_out, anchored = _wait_popen_unreaped_sync(child, timeout)
+        if not timed_out and reader is not None:
             reader.join(timeout=_STDERR_DRAIN_GRACE_SECONDS)
     finally:
-        _settle_posix_process_group_sync(
+        reaped_rc = _settle_posix_process_group_sync(
             child,
             owned_pgid,
             leader_anchored=anchored,
@@ -484,14 +570,15 @@ def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
         if child.stderr is not None and (reader is None or not reader.is_alive()):
             with contextlib.suppress(OSError):
                 child.stderr.close()
+    if returncode is None and not timed_out:
+        returncode = reaped_rc
     if not timed_out and returncode == 0:
         return ProbeResult(reachable=True, returncode=0)
     return _build_failure_result(
-        stderr_capture.data(),
+        stderr_capture.complete_data(),
         timed_out=timed_out,
         returncode=returncode,
         timeout=timeout,
-        truncated=stderr_capture.truncated,
     )
 
 
@@ -526,17 +613,16 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
         timed_out = False
         returncode: int | None = None
         anchored = True
+        reaped_rc: int | None = None
         try:
-            returncode, anchored = await _wait_popen_unreaped_async(child, timeout)
-            if returncode is None:
-                timed_out = True
-            elif reader is not None:
+            returncode, timed_out, anchored = await _wait_popen_unreaped_async(child, timeout)
+            if not timed_out and reader is not None:
                 grace_deadline = time.monotonic() + _STDERR_DRAIN_GRACE_SECONDS
                 while reader.is_alive() and time.monotonic() < grace_deadline:
                     await asyncio.sleep(0.02)
         finally:
             try:
-                await _settle_posix_process_group_async(
+                reaped_rc = await _settle_posix_process_group_async(
                     child,
                     owned_pgid,
                     leader_anchored=anchored,
@@ -549,14 +635,15 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
                 if child.stderr is not None and (reader is None or not reader.is_alive()):
                     with contextlib.suppress(OSError):
                         child.stderr.close()
+        if returncode is None and not timed_out:
+            returncode = reaped_rc
         if not timed_out and returncode == 0:
             return ProbeResult(reachable=True, returncode=0)
         return _build_failure_result(
-            stderr_capture.data(),
+            stderr_capture.complete_data(),
             timed_out=timed_out,
             returncode=returncode,
             timeout=timeout,
-            truncated=stderr_capture.truncated,
         )
 
     exec_kwargs: dict[str, Any] = {
@@ -594,11 +681,10 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
     if not timed_out and returncode == 0:
         return ProbeResult(reachable=True, returncode=0)
     return _build_failure_result(
-        stderr_capture.data(),
+        stderr_capture.complete_data(),
         timed_out=timed_out,
         returncode=returncode,
         timeout=timeout,
-        truncated=stderr_capture.truncated,
     )
 
 

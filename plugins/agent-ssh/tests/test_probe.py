@@ -729,11 +729,16 @@ def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
         *,
         leader_anchored: bool = True,
         reader_alive: Any = None,
-    ) -> None:
+    ) -> int | None:
         del leader_anchored, reader_alive
         settled.append((child, owned_pgid))
+        return None
+
+    def fail_if_kernel_waitid_called(_pid: int) -> int | None:
+        raise AssertionError("kernel waitid must not run for monkeypatched fake Popen")
 
     monkeypatch.setattr(subprocess, "Popen", _NoisyPopen)
+    monkeypatch.setattr(probe, "_poll_unreaped_exit", fail_if_kernel_waitid_called)
     monkeypatch.setattr(probe, "_settle_posix_process_group_sync", fake_settle)
     result = probe.probe_alias_detail("host-a", 4, retries=0)
     assert result.reachable is False
@@ -932,3 +937,76 @@ def test_sync_stderr_drain_returns_promptly_when_detached_writer_keeps_pipe_open
             reader_file.close()
         with contextlib.suppress(OSError):
             os.close(w_fd)
+
+
+def test_darwin_kqueue_fallback_preserves_ownership_anchor_without_waitid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeKQueue:
+        def __init__(self, responses: list[list[object]]) -> None:
+            self._responses = responses
+            self.closed = False
+
+        def control(
+            self,
+            _changelist: list[object],
+            _max_events: int,
+            _timeout: float,
+        ) -> list[object]:
+            return self._responses.pop(0) if self._responses else []
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeChild:
+        def __init__(self) -> None:
+            self.pid = 92001
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            raise AssertionError("poll() must not reap before anchored kqueue settlement")
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            raise AssertionError("wait() must not reap before anchored kqueue settlement")
+
+    import select as select_mod
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(probe, "_ORIG_POPEN", _FakeChild)
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(select_mod, "KQ_FILTER_PROC", 1, raising=False)
+    monkeypatch.setattr(select_mod, "KQ_NOTE_EXIT", 2, raising=False)
+    monkeypatch.setattr(select_mod, "KQ_EV_ADD", 4, raising=False)
+    monkeypatch.setattr(select_mod, "KQ_EV_ONESHOT", 8, raising=False)
+    monkeypatch.setattr(
+        select_mod,
+        "kevent",
+        lambda pid, **_kw: ("kevent", pid),
+        raising=False,
+    )
+
+    sync_kq = _FakeKQueue([[("exit-event",)]])
+    monkeypatch.setattr(select_mod, "kqueue", lambda: sync_kq, raising=False)
+    rc, timed_out, anchored = probe._wait_popen_unreaped_sync(
+        cast(subprocess.Popen[bytes], _FakeChild()),
+        5,
+    )
+    assert (rc, timed_out, anchored) == (None, False, True)
+    assert sync_kq.closed is True
+
+    async_responses: list[list[object]] = [[], [("exit-event",)]]
+    monkeypatch.setattr(
+        select_mod,
+        "kqueue",
+        lambda: _FakeKQueue([async_responses.pop(0)]),
+        raising=False,
+    )
+    monkeypatch.setattr(probe, "_ROOT_EXIT_POLL_SECONDS", 0.01)
+    async_rc, async_timed_out, async_anchored = asyncio.run(
+        probe._wait_popen_unreaped_async(
+            cast(subprocess.Popen[bytes], _FakeChild()),
+            5,
+        )
+    )
+    assert (async_rc, async_timed_out, async_anchored) == (None, False, True)

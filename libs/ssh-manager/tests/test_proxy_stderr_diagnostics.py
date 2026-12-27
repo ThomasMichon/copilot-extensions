@@ -163,3 +163,26 @@ def test_nested_proxy_stderr_propagates_to_parent_and_respects_redaction(
         b"Connection closed by UNKNOWN"
     )
     assert asyncio.run(_run(redact=True)) == b""
+
+
+def test_proxy_broker_withholds_truncated_leading_credential_fragment() -> None:
+    broker = ssh_proxy._ProxyBroker(["dummy"], None, redact_diagnostics=False)
+    # Simulate >4 KiB single-line credential whose `token=` prefix was dropped.
+    broker._stderr_tail.extend(b"S" * 4096)
+    broker._stderr_truncated = True
+    assert broker.captured_stderr() == b""
+
+    # When a complete line follows the truncated fragment, only the complete line survives.
+    broker2 = ssh_proxy._ProxyBroker(["dummy"], None, redact_diagnostics=False)
+    broker2._stderr_tail.extend(b"TRUNCATED_CREDENTIAL_FRAGMENT\nproxy: tunnel closed\n")
+    broker2._stderr_truncated = True
+    assert broker2.captured_stderr() == b"proxy: tunnel closed\n"
+
+    # Truncation during nested merge also strips any partial leading line.
+    parent = ssh_proxy._ProxyBroker(["outer"], None, redact_diagnostics=False)
+    parent._stderr_tail.extend(b"outer: clean line\n")
+    parent._merge_nested_stderr(b"token=" + b"X" * 5000 + b"\ninner: root cause\n")
+    captured = parent.captured_stderr()
+    assert b"XXXX" not in captured
+    assert b"inner: root cause" in captured
+    assert b"outer: clean line" in captured

@@ -91,6 +91,16 @@ class StderrTailCapture:
     def data(self) -> bytes:
         return bytes(self._buf)
 
+    def complete_data(self) -> bytes:
+        """Return captured bytes after dropping any incomplete leading line on truncation."""
+        raw = bytes(self._buf)
+        if not self.truncated:
+            return raw
+        newline = raw.find(b"\n")
+        if newline == -1:
+            return b""
+        return raw[newline + 1 :]
+
 
 def combine_probe_stderr(broker_stderr: bytes, ssh_stderr: bytes) -> bytes:
     """Prepend brokered proxy stderr before outer SSH stderr when both exist."""

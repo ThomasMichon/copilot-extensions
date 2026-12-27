@@ -237,3 +237,38 @@ def test_windows_probe_detail_retries_transient_timeout_and_recovers(
     assert result == probe.ProbeResult(reachable=True, attempts=2, returncode=0)
     assert spawn.await_count == 2
     assert cleanup.await_count == 2
+
+
+def test_windows_probe_detail_drops_truncated_ssh_prefix_before_broker_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = config_sources.SSHConfig("target")
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        stderr = asyncio.StreamReader()
+        # Overflows 8 KiB capture so `token=` is dropped from the SSH tail.
+        stderr.feed_data(
+            b"token=" + b"Z" * 9000 + b"\nConnection closed by UNKNOWN port 65535\n"
+        )
+        stderr.feed_eof()
+        return SimpleNamespace(wait=AsyncMock(return_value=255), stderr=stderr)
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(
+        config_sources, "SSHProfileSource",
+        lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
+    )
+    monkeypatch.setattr(proxy, "create_ssh_subprocess", fake_spawn)
+    monkeypatch.setattr(
+        proxy,
+        "take_proxy_stderr",
+        lambda _proc: b"Connection closed by UNKNOWN port 65535\n",
+    )
+    monkeypatch.setattr(process, "terminate_ssh_process_tree", cleanup)
+
+    result = probe.probe_alias_detail("target", 8, retries=0)
+    assert result.reachable is False
+    assert "ZZZZ" not in result.reason
+    assert result.reason == "Connection closed by UNKNOWN port 65535"
