@@ -104,15 +104,16 @@ def validate_discussions(rows: tuple[dict[str, Any], ...], iteration_ids: set[in
         if (not isinstance(row.get("properties") or {}, dict)
                 or not isinstance(row.get("pullRequestThreadContext") or {}, dict)):
             raise RemediationError("Native discussion context is malformed")
-        if row.get("isDeleted") is True or _is_vote_update(row):
+        if _is_vote_update(row):
             continue
         comments = row.get("comments")
         if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
             raise RemediationError("Native nested discussion evidence is unavailable")
-        if not any(c.get("commentType") in ("text", 1) and not c.get("isDeleted") for c in comments):
-            continue
         if any(not isinstance(c.get("author"), dict) for c in comments):
             raise RemediationError("Native discussion author evidence is unavailable")
+        if (row.get("isDeleted") is True
+                or not any(c.get("commentType") in ("text", 1) and not c.get("isDeleted") for c in comments)):
+            continue
         thread_fingerprint(row)
         comment_ids = {comment["id"] for comment in comments}
         if any(c["parentCommentId"] and c["parentCommentId"] not in comment_ids for c in comments):

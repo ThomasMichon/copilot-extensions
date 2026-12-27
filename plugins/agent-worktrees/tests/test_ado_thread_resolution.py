@@ -574,3 +574,16 @@ def test_resolution_succeeds_with_unrelated_incomplete_vote_updates(backend: Bac
     )
     assert status(vote_result) == "not-attempted" and vote_result["error"]
     assert len(backend.writes) == 1
+
+
+def test_resolution_still_rejects_malformed_author_on_non_vote_non_text_row(backend: Backend) -> None:
+    expected = backend.expectations()
+    backend.rows.append({
+        "id": 60,
+        "comments": [{"commentType": "system"}],
+    })
+    report = get_report(azure.AzureDevOpsProvider(), REPO, 7, api_base=ORG, token="fixture")
+    assert report["resolution_candidate"]["available"] is False
+    result = execute(backend, **expected)
+    assert status(result) == "not-attempted" and result["error"]
+    assert not backend.writes
