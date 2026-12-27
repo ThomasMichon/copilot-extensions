@@ -180,12 +180,20 @@ def test_evaluate_worktree_for_restore_enforces_fail_closed_safety_gates(
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, mux_live=False), snapshot=stale_snap, **kwargs,
     )["eligible"] is True
-    # Durable explicit Stop marker DOES refuse even when a pre-resume snapshot exists.
+    # Durable explicit Stop marker DOES refuse even when a pre-resume snapshot exists,
+    # including when marker contents are empty/mismatched JSON (fail closed).
     restore.record_explicit_stop("demo-wt-1234", project="demo")
     try:
         assert restore.evaluate_worktree_for_restore(
             _make_record(tmp_path, mux_live=False), snapshot=stale_snap, **kwargs,
         )["reason"] == "explicitly_stopped_mux"
+        from agent_worktrees import psmux_restore_store
+
+        marker = psmux_restore_store._stop_marker_path("demo", "demo-wt-1234")
+        marker.write_text("{}", encoding="utf-8")
+        assert restore.has_explicit_stop("demo-wt-1234", project="demo") is True
+        marker.write_text('{"worktree_id": "other"}', encoding="utf-8")
+        assert restore.has_explicit_stop("demo-wt-1234", project="demo") is True
     finally:
         restore.clear_explicit_stop("demo-wt-1234", project="demo")
     assert restore.evaluate_worktree_for_restore(
@@ -716,33 +724,74 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
         ),
     )
 
-    # Inside the restoration's own newly created setup pane (%1): admission SUCCEEDS.
+    # Inside the restoration's own newly created setup pane (%1 on wt-pane-admit-1): admission SUCCEEDS.
     monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-pane-admit-1")
     admitted = launch_seed_exec._prepare(
         yaml_path, ["copilot", "--resume", HEAD_UUID],
-        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
     )
     assert isinstance(admitted, launch_seed_exec.PreparedLaunch)
 
-    # Foreign pane (%9 != %1) or absent pane env: REFUSED.
+    # Identical pane ID (%1) on a DIFFERENT server (wt-other-server): REFUSED.
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-other-server")
+    foreign_server = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
+    )
+    assert isinstance(foreign_server, int) and foreign_server != 0
+
+    # Foreign pane (%9 != %1) on the same server: REFUSED.
     monkeypatch.setenv("TMUX_PANE", "%9")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-pane-admit-1")
     foreign = launch_seed_exec._prepare(
         yaml_path, ["copilot", "--resume", HEAD_UUID],
-        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
     )
     assert isinstance(foreign, int) and foreign != 0
 
-    # Pause or head change during pane setup: REFUSED even inside own pane %1.
+    # Automatic restore refuses paused or explicitly stopped worktrees, while EXPLICIT
+    # user resume (automatic_restore=False) remains allowed (paused is informational).
     monkeypatch.setenv("TMUX_PANE", "%1")
+    monkeypatch.setenv("PSMUX_SESSION", "wt-pane-admit-1")
     rec.paused = True
     tracking.save_record(rec, yaml_path)
-    paused = launch_seed_exec._prepare(
+    paused_auto = launch_seed_exec._prepare(
         yaml_path, ["copilot", "--resume", HEAD_UUID],
-        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
     )
-    assert isinstance(paused, int) and paused != 0
+    assert isinstance(paused_auto, int) and paused_auto != 0
+    paused_explicit = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=False,
+    )
+    assert isinstance(paused_explicit, launch_seed_exec.PreparedLaunch)
 
     rec.paused = False
+    tracking.save_record(rec, yaml_path)
+    restore.record_explicit_stop("pane-admit-1", project="demo")
+    try:
+        stopped_auto = launch_seed_exec._prepare(
+            yaml_path, ["copilot", "--resume", HEAD_UUID],
+            invoke=False, seed_id=None, admission_only=True,
+            native_resume_session=HEAD_UUID, automatic_restore=True,
+        )
+        assert isinstance(stopped_auto, int) and stopped_auto != 0
+        stopped_explicit = launch_seed_exec._prepare(
+            yaml_path, ["copilot", "--resume", HEAD_UUID],
+            invoke=False, seed_id=None, admission_only=True,
+            native_resume_session=HEAD_UUID, automatic_restore=False,
+        )
+        assert isinstance(stopped_explicit, launch_seed_exec.PreparedLaunch)
+    finally:
+        restore.clear_explicit_stop("pane-admit-1", project="demo")
+
     new_head = "99999999-8888-4777-8666-555555555555"
     rec.head_session = new_head
     rec.head_revision = 4
@@ -764,9 +813,80 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
     tracking.save_record(rec, yaml_path)
     changed_head = launch_seed_exec._prepare(
         yaml_path, ["copilot", "--resume", HEAD_UUID],
-        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
     )
     assert isinstance(changed_head, int) and changed_head != 0
+
+
+def test_governance_deferral_requeues_restore_candidate_until_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import loop_governance
+
+    class _Deferred(Exception):
+        pass
+
+    tracking_dir = tmp_path / "tracking-gov"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
+    rec = _make_record(tmp_path, worktree_id="gov-wt-1", mux_live=True)
+    tracking.save_record(rec, tracking_dir / f"{rec.worktree_id}.yaml")
+
+    now = [100.0]
+    bias = [0]
+    restored: list[tuple[str, int]] = []
+
+    def fake_restore(wid: str, *, resume_epoch: int, **_kw: Any) -> dict[str, Any]:
+        restored.append((wid, resume_epoch))
+        return {"ok": True, "restored": True}
+
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: bias[0],
+        clock=lambda: now[0],
+        settle_delay_s=5.0,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+        restore_fn=fake_restore,
+    )
+    managed = {
+        "k1": {
+            "project": "demo", "worktree_id": "gov-wt-1",
+            "mux_session": "wt-gov-wt-1", "session_incarnation": "$1:100", "live": True,
+        }
+    }
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+    restorer.observe_live_mux({"wt-gov-wt-1"}, managed_mux_cache=managed)
+    now[0] = 200.0
+    bias[0] = 900 * 10_000_000
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+    now[0] = 210.0
+    due = restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed)
+    assert due is not None
+
+    # Governance defers on first attempt -> candidate is requeued, not lost!
+    allow = [False]
+
+    def fake_recheck(_gov: Any, _cp: str) -> None:
+        if not allow[0]:
+            raise _Deferred("backing off")
+
+    monkeypatch.setattr(loop_governance, "recheck_status_monitor", fake_recheck)
+    with pytest.raises(_Deferred):
+        restore.run_due_restore_step(
+            resume_restorer=restorer, due=due, governance=object(), deferred_exc=_Deferred,
+        )
+    assert restored == []
+
+    # Governance becomes ready on next tick -> requeued candidate executes cleanly!
+    allow[0] = True
+    due2 = restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed)
+    assert due2 is not None and due2.snapshot.worktree_id == "gov-wt-1"
+    out = restore.run_due_restore_step(
+        resume_restorer=restorer, due=due2, governance=object(), deferred_exc=_Deferred,
+    )
+    assert out is not None and out["restored"] is True
+    assert restored == [("gov-wt-1", 900 * 10_000_000)]
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(

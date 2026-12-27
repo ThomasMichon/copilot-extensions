@@ -62,18 +62,19 @@ def deferred_command(
     command: list[str], record_path: Path, *, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
     prepare_native: bool = True,
     environment: dict[str, str] | None = None,
     mux: bool = False,
 ) -> list[str]:
     native = None
-    if admission_only and prepare_native and native_resume_session is None:
+    if admission_only and prepare_native and native_resume_session is None and not automatic_restore:
         native = _headed_admission_command(
             command, record_path, preserve_seed_id=preserve_seed_id, correlation=correlation,
             environment=environment, mux=mux,
         )
-    if native is None and prepare_native:
+    if native is None and prepare_native and not automatic_restore:
         native = _native_setup_command(
             command, record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
@@ -98,6 +99,8 @@ def deferred_command(
         prefix += ["--preserve-seed-id", preserve_seed_id]
     if native_resume_session:
         prefix += ["--native-resume-session", native_resume_session]
+    if automatic_restore:
+        prefix += ["--automatic-restore"]
     if correlation:
         prefix += correlation.options()
     return [*prefix, "--", *command]
@@ -453,6 +456,7 @@ def launch(
     record_path: Path, command: list[str], *, invoke: bool = False, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
 ) -> int:
     if (invoke or admission_only) and _headed_session(command) is not None and correlation is None:
@@ -461,7 +465,7 @@ def launch(
         return _admitted_launch(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
     return launch_execution.run(record_path, correlation, work) if correlation else work()
 
@@ -565,6 +569,7 @@ def _launch_headed(
 def _admitted_launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None,
 ) -> int:
     if not _valid_request(
@@ -579,12 +584,13 @@ def _admitted_launch(
                 record_path, command, invoke=invoke, seed_id=seed_id, admission_only=True,
                 preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session,
+                automatic_restore=automatic_restore,
                 execution=execution,
             )
     return _launch(
         record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-        execution=execution,
+        automatic_restore=automatic_restore, execution=execution,
     )
 
 
@@ -686,18 +692,45 @@ def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str 
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
+def _current_mux_session_name() -> str | None:
+    """Resolve the session name of the mux server hosting THIS process."""
+    for key in ("PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    mux_bin = sessions._mux_bin()
+    if not mux_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [mux_bin, "display-message", "-p", "#{session_name}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    name = (proc.stdout or "").strip()
+    return name if proc.returncode == 0 and name else None
+
+
 def _other_mux_live(worktree_id: str) -> bool:
-    """True when another mux session or pane already occupies ``worktree_id``."""
+    """True unless this process is running inside ``worktree_id``'s own setup pane."""
     if not sessions.has_mux_session(worktree_id):
         return False
     own_pane = os.environ.get("TMUX_PANE") or os.environ.get("PSMUX_PANE")
-    return not own_pane or sessions.mux_active_pane(worktree_id) != own_pane
+    if not own_pane:
+        return True
+    expected_session = sessions.mux_session_name(worktree_id)
+    own_session = _current_mux_session_name()
+    if own_session != expected_session:
+        return True
+    return sessions.mux_active_pane(worktree_id) != own_pane
 
 
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
     planned_status: str | None = None,
 ) -> PreparedLaunch | int:
@@ -737,7 +770,7 @@ def _prepare(
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
-            or (admission_only and (
+            or (automatic_restore and (
                 record.paused
                 or psmux_restore_store.has_explicit_stop(record.worktree_id, project=record.repo)
             ))
@@ -839,6 +872,7 @@ def _launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
     # Head writers use this record lock, not the independent launch lease.
@@ -853,7 +887,7 @@ def _launch(
         prepared = _prepare(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
         if isinstance(prepared, int):
             return prepared
@@ -928,6 +962,7 @@ def main() -> int:
     parser.add_argument("--admission-only", action="store_true")
     parser.add_argument("--preserve-seed-id", default=None)
     parser.add_argument("--native-resume-session", default=None)
+    parser.add_argument("--automatic-restore", action="store_true")
     parser.add_argument("--launch-attempt-id", default=None)
     parser.add_argument("--launch-resolution-id", default=None)
     parser.add_argument("--launch-parent-id", default=None)
@@ -950,6 +985,7 @@ def main() -> int:
             admission_only=args.admission_only,
             preserve_seed_id=args.preserve_seed_id,
             native_resume_session=args.native_resume_session,
+            automatic_restore=args.automatic_restore,
             correlation=correlation,
         )
     except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:

@@ -329,6 +329,7 @@ def _launch_same_head_restore(
         yaml_path,
         admission_only=True,
         native_resume_session=head_session_id,
+        automatic_restore=True,
         environment=env,
         mux=True,
     )
@@ -728,6 +729,14 @@ class ResidentPsmuxResumeRestorer:
             managed_mux_live=_managed_mux_live_for(managed_mux_cache, snapshot.worktree_id),
         )
 
+    def requeue_candidate(self, due: DueRestoreCandidate) -> None:
+        """Return a governance-deferred candidate to the front of the queue."""
+        if not any(item.worktree_id == due.snapshot.worktree_id for item in self._pending_queue):
+            self._pending_queue.insert(0, due.snapshot)
+        if self._pending_epoch is None or self._pending_epoch < due.resume_epoch:
+            self._pending_epoch = due.resume_epoch
+        self._pending_settle_until = 0.0
+
     def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
         """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
         try:
@@ -834,6 +843,7 @@ def run_due_restore_step(
         loop_governance.recheck_status_monitor(governance, "pre-mutation:restore-psmux")
         return resume_restorer.execute_candidate(due)
     except deferred_exc:
+        resume_restorer.requeue_candidate(due)
         raise
     except Exception:
         return None

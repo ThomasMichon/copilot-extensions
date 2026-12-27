@@ -333,7 +333,7 @@ async def wait_for_session_survivors(
     launched_birth: str | None,
     stop_requested: Callable[[], bool],
     poll_interval: float = 0.25,
-    discovery_grace: float = 2.0,
+    discovery_grace: float = 0.5,
     session_state_root: Path | None = None,
     inspect_process: Callable[[int], tuple[bool, int | None, str | None]] | None = None,
     on_survivor: Callable[[int, int], None] | None = None,
@@ -371,9 +371,10 @@ async def wait_for_session_survivors(
         )
         if survivor is None and grace_seconds > 0.0:
             deadline = time.monotonic() + grace_seconds
+            grace_step = min(poll_interval, 0.05)
             while not stop_requested() and time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
-                await asyncio.sleep(min(poll_interval, max(0.0, remaining)))
+                await asyncio.sleep(min(grace_step, max(0.0, remaining)))
                 if stop_requested():
                     return last_exit_code
                 survivor = find_live_session_copilot(

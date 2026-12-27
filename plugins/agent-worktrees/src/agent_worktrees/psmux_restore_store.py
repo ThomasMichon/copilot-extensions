@@ -217,17 +217,18 @@ def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None
 
 
 def has_explicit_stop(worktree_id: str, *, project: str | None = None) -> bool:
-    """True if an explicit Stop marker exists (or fails closed when unreadable)."""
+    """True whenever an explicit Stop marker file exists for this worktree.
+
+    The marker filename already selects ``(project, worktree_id)``. Any existing
+    marker -- including corrupt, empty, or mismatched JSON -- fails closed and
+    preserves the Stop hold rather than treating invalid evidence as absence.
+    """
     effective_project = project or cfg.project_name()
     target = _stop_marker_path(effective_project, worktree_id)
     try:
-        raw = target.read_text(encoding="utf-8")
+        target.lstat()
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return True
-    return not isinstance(data, dict) or data.get("worktree_id") == worktree_id
+    return True
