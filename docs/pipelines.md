@@ -937,11 +937,20 @@ to four concurrent verifications, with the same pinned identities, read-only
 token and per-subject deadline. Every verification must pass and all workers
 are joined before the caller can publish or emit a success receipt.
 The CLI's exact Public Good verifier-initialization-unavailable error or
-`error creating Sigstore verifier: no valid Sigstore verifiers could be initialized` permits
-one explicitly logged retry with identical subject, identity constraints and
-read-only authority, sharing the original 120-second per-subject deadline.
-Signature, identity, policy and other failures are not retried; a second
-initialization failure or exhausted deadline still fails publication closed.
+`error creating Sigstore verifier: no valid Sigstore verifiers could be initialized`
+permits a trust-only refresh using `gh attestation trusted-root --verify-only`.
+The refresh retries only recognized transport failures, timeouts or HTTP 5xx
+from the default trust mirrors, with backoff under the original 120-second
+per-subject deadline or a stricter caller deadline. Waiting subjects using
+the same runner and cache can reuse a validated concurrent refresh. A
+successful validated refresh permits one verification
+with identical subject, identity constraints and read-only authority. No
+custom trust root is supplied. Signature, identity, policy and trust-metadata
+validation failures are not retried, and an exhausted deadline fails closed.
+The recovery uses the selected `gh` executable's `trusted-root`, `--hostname`
+and `--verify-only` support. An older executable that rejects this syntax
+fails recovery explicitly; a healthy verification does not use it. Exhausted
+recovery reports the last transport class, without raw URLs or command output.
 `promote_release.py --python-artifacts-dir <dir>`
 recomputes composition and refuses missing/corrupt/mis-targeted artifacts
 before pushing a candidate, including repeating the archive-content checks.
