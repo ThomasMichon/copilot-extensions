@@ -17,6 +17,13 @@ from credential_relay.sources import git_credential as gc
 from credential_relay.sources.git_credential import GitCredentialSource
 
 
+@pytest.fixture(autouse=True)
+def _disable_wsl_powershell_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep direct-path and real-Git tests deterministic even when run under WSL."""
+    monkeypatch.setattr(gc, "_IS_WSL", False)
+    monkeypatch.setattr(gc, "_powershell", lambda: None)
+
+
 class _FakeProc:
     def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
         self.returncode = returncode
@@ -97,6 +104,27 @@ def test_neutral_cwd_falls_back_to_tempdir_when_home_is_a_git_repo(
     assert gc._neutral_git_cwd() == str(clean_tmp)
 
 
+def test_neutral_cwd_rejects_bare_repository_root_and_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare_repo = tmp_path / "bare-home"
+    bare_repo.mkdir()
+    (bare_repo / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (bare_repo / "objects").mkdir()
+    (bare_repo / "refs").mkdir()
+    nested_dir = bare_repo / "subdir"
+    nested_dir.mkdir()
+    clean_tmp = tmp_path / "clean-tmp"
+    clean_tmp.mkdir()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: nested_dir))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(clean_tmp))
+
+    assert gc._is_inside_git_repo(bare_repo) is True
+    assert gc._is_inside_git_repo(nested_dir) is True
+    assert gc._neutral_git_cwd() == str(clean_tmp)
+
+
 def test_neutral_cwd_refuses_repository_scoped_home_and_temp_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -148,6 +176,9 @@ def test_run_via_powershell_sets_neutral_location_and_cwd(
     assert captured["cwd"] == str(neutral_home)
     ps_cmd = captured["args"][3]
     assert "Split-Path -Parent" in ps_cmd
+    assert "Join-Path $c 'HEAD'" in ps_cmd
+    assert "Join-Path $c 'objects'" in ps_cmd
+    assert "Join-Path $c 'refs'" in ps_cmd
     assert "if (-not $neutral) { exit 1 }" in ps_cmd
     assert "Set-Location -LiteralPath $neutral" in ps_cmd
     assert "| git credential fill" in ps_cmd

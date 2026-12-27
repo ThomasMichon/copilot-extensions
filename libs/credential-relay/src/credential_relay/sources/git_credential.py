@@ -78,10 +78,21 @@ def _noninteractive_env() -> dict[str, str]:
     return env
 
 
+def _is_git_repo_root(directory: Path) -> bool:
+    return (
+        (directory / ".git").exists()
+        or (
+            (directory / "HEAD").is_file()
+            and (directory / "objects").is_dir()
+            and (directory / "refs").is_dir()
+        )
+    )
+
+
 def _is_inside_git_repo(directory: Path) -> bool:
     try:
         resolved = directory.resolve()
-        return any((parent / ".git").exists() for parent in (resolved, *resolved.parents))
+        return any(_is_git_repo_root(parent) for parent in (resolved, *resolved.parents))
     except OSError:
         return False
 
@@ -459,7 +470,11 @@ class GitCredentialSource:
             "function _isGit([string]$p) { "
             "$c = [System.IO.Path]::GetFullPath($p); "
             "while ($c) { "
-            "if (Test-Path -LiteralPath (Join-Path $c '.git')) { return $true }; "
+            "if ((Test-Path -LiteralPath (Join-Path $c '.git')) -or ("
+            "(Test-Path -LiteralPath (Join-Path $c 'HEAD') -PathType Leaf) -and "
+            "(Test-Path -LiteralPath (Join-Path $c 'objects') -PathType Container) -and "
+            "(Test-Path -LiteralPath (Join-Path $c 'refs') -PathType Container))) "
+            "{ return $true }; "
             "$parent = Split-Path -Parent $c; "
             "if (-not $parent -or $parent -eq $c) { break }; "
             "$c = $parent "
