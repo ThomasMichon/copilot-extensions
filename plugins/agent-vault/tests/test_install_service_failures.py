@@ -142,6 +142,7 @@ systemctl() {
     [[ "$SCENARIO" != unsupported-manager ]]
 }
 """ if scenario != "missing-systemd" else ""
+    windows_pipe = r"\\.\pipe\agent-vault-fixture"
     script = f"""
 set -euo pipefail
 umask 002
@@ -153,7 +154,7 @@ RUN_DIR="$INSTALL_DIR/run"
 ACTION={shlex.quote(action.removeprefix('do_'))}
 SYSTEMD_UNIT=agent-vault-fixture.service
 SOCKET_PATH="$RUN_DIR/fixture.sock"
-PIPE_PATH=fixture-pipe
+PIPE_PATH={shlex.quote(windows_pipe)}
 PID_FILE="$RUN_DIR/fixture.pid"
 LOG_FILE="$INSTALL_DIR/logs/fixture.log"
 LINK_PYTHON={shlex.quote(str(python))}
@@ -348,6 +349,35 @@ def test_failed_fresh_enrollment_retries_without_enabling_existing_units(
     assert commands.count("--user restart agent-vault-fixture.service") == 1
     assert target.is_file()
     assert result.stdout.rstrip().endswith("OK: agent-vault update")
+
+
+def test_posix_unit_omits_windows_pipe_and_retains_unix_socket(tmp_path: Path) -> None:
+    result, target, _commands = _invoke(tmp_path, "do_install", "fresh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    rendered = target.read_text(encoding="utf-8")
+    assert f"Environment=AGENT_VAULT_SOCKET={tmp_path / 'runtime/run/fixture.sock'}\n" in rendered
+    assert "AGENT_VAULT_PIPE" not in rendered
+    assert r"\\.\pipe" not in rendered
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd unit syntax is Linux-specific")
+def test_posix_unit_passes_native_systemd_syntax_verification(tmp_path: Path) -> None:
+    analyze = shutil.which("systemd-analyze")
+    if analyze is None:
+        pytest.skip("systemd-analyze unavailable")
+    result, target, _commands = _invoke(tmp_path, "do_install", "fresh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    runtime = tmp_path / "xdg"
+    runtime.mkdir(mode=0o700)
+    verified = subprocess.run(
+        [analyze, "--user", "--man=no", "--recursive-errors=no", "verify", str(target)],
+        cwd=tmp_path, env={
+            "PATH": os.defpath, "LC_ALL": "C", "HOME": str(tmp_path), "XDG_RUNTIME_DIR": "/proc/self/cwd/xdg",
+        },
+        capture_output=True, text=True, timeout=15,
+    )
+    assert verified.returncode == 0, verified.stdout + verified.stderr
+    assert not verified.stderr.strip(), verified.stderr
 
 
 def test_explicit_start_refreshes_the_retained_units_selected_interpreter(tmp_path: Path) -> None:

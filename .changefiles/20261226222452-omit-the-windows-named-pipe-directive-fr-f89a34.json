@@ -1,0 +1,9 @@
+{
+  "comment": "Omit the Windows named-pipe directive from the POSIX systemd user unit.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
