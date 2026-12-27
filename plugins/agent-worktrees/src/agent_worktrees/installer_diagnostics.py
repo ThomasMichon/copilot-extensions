@@ -86,17 +86,21 @@ def _helper() -> ModuleType:
 class Launch:
     """Diagnostics never replace the existing process owner or its native result."""
 
-    def __init__(self, environment: Mapping[str, str]) -> None:
+    def __init__(self, environment: Mapping[str, str], *, plugin: str = "agent-worktrees") -> None:
+        self.plugin = plugin
         self.environment = dict(environment)
+        self.output_prefix: dict[str, bytes] | None = None
+        self.relay_exit: int | None = None
+        self.observed_native_exit: int | None = None
         self.reference: dict[str, Any] = {"status": "missing", "installer_entry": "unknown",
                           "missing_diagnostics": True}
         self.helper: ModuleType | None = None
         self.warned = False
         try:
             helper = _helper()
-            self.environment = helper.reserve_launch(environment)
+            self.environment = helper.reserve_launch(environment, plugin=plugin)
             self.helper = helper
-            self.reference = helper.launch_reference(self.environment)
+            self.reference = helper.launch_reference(self.environment, plugin=plugin)
             _notify(f"Installer diagnostics (UNATTRIBUTED): {self.reference['directory']}")
         except Exception:
             # This boundary contains only optional diagnostics, never the installer.
@@ -108,15 +112,25 @@ class Launch:
         self.warned = True
         _notify("WARNING: Installer diagnostics unavailable; continuing with missing diagnostics.")
 
-    def finish(self, outcome: str = "interrupted", *, native_exit: int | None = None) -> dict[str, Any]:
+    def finish(
+        self, outcome: str = "interrupted", *, native_exit: int | None = None,
+        receipt_matched: bool = False,
+    ) -> dict[str, Any]:
         if self.helper is not None:
             try:
                 self.reference = self.helper.complete_launch(
-                    self.environment, outcome, native_exit,
+                    self.environment, outcome,
+                    self.observed_native_exit if outcome == "interrupted" else native_exit,
+                    plugin=self.plugin, relay_exit=self.relay_exit,
+                    receipt_matched=receipt_matched, output_prefix=self.output_prefix,
                 )
             except Exception:
                 self.reference = {**self.reference, "status": "unknown",
                                   "installer_entry": "unknown", "missing_diagnostics": True}
-        if self.reference["missing_diagnostics"]:
-            self._warn()
+                self._warn()
+            else:
+                caller = self.reference.get("caller_output", {})
+                if (caller.get("status") == "missing"
+                        or (self.plugin == "agent-worktrees" and self.reference["missing_diagnostics"])):
+                    self._warn()
         return self.reference
