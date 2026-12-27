@@ -148,6 +148,26 @@ def test_consumption_before_ack_is_monotonic_and_nested_or_foreign_events_do_not
     assert api.get("/api/v1/live-sessions/wt-1/result").json()["state"]["pending_messages"]["value"] == []
 
 
+def test_display_preview_quoting_an_envelope_cannot_settle_its_receipt(
+    api: TestClient, tmp_db: Database,
+) -> None:
+    mid = _send(api)["message_id"]
+    envelope = f'<agent-message msg-id="{mid}">original</agent-message>'
+    record_consumption(tmp_db, "live-1", [{
+        "type": "user.message",
+        "data": {
+            "source": "agent-bridge",
+            "content": f"Message from a peer (via agent-bridge)\n\nQuoting: {envelope}",
+        },
+    }])
+    assert _receipt(tmp_db, "live-1", mid)["stage"] == "admitted"
+    record_consumption(tmp_db, "live-1", [{
+        "type": "user.message",
+        "data": {"source": "agent-bridge", "content": envelope},
+    }])
+    assert _receipt(tmp_db, "live-1", mid)["stage"] == "consumed"
+
+
 def test_mixed_ack_retry_does_not_mark_busy_for_an_older_unconsumed_acceptance(
     api: TestClient, tmp_db: Database,
 ) -> None:

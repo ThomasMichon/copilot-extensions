@@ -99,7 +99,9 @@ export function buildDeliveredSendOptions(msg) {
   };
 }
 
-const MSG_ID_ATTR = /<agent-message\b[^>]*\bmsg-id="(\d+)"/;
+export const RUNTIME_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>\r?\n\r?\n/;
+const LEADING_MESSAGE_HEADER = /^\s*<agent-message(?=\s|>)([^>]*)>/;
+const MESSAGE_ATTR = /(?:^|\s)([\w-]+)="([^"]*)"(?=\s|$)/g;
 
 // The bridge message id a `user.message` event carries, when it is one of our
 // deliveries (the rendered envelope names it), else null.
@@ -107,8 +109,13 @@ export function consumedMessageId(event) {
   if (event?.type !== "user.message" || isSubAgentEvent(event)) return null;
   const data = event.data || {};
   if (data.source !== undefined && data.source !== DELIVERY_SOURCE) return null;
-  const match = MSG_ID_ATTR.exec(String(data.transformedContent ?? data.content ?? ""));
-  return match ? Number(match[1]) : null;
+  const content = data.transformedContent ?? data.content;
+  if (typeof content !== "string") return null;
+  const header = LEADING_MESSAGE_HEADER.exec(content.replace(RUNTIME_DATETIME_PREFIX, ""));
+  if (!header) return null;
+  const ids = [...header[1].matchAll(MESSAGE_ATTR)].filter((match) => match[1] === "msg-id");
+  const id = ids.length === 1 && /^\d+$/.test(ids[0][2]) ? Number(ids[0][2]) : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 // Messages handed to session.send() that the CLI has not yet recorded as a
