@@ -91,6 +91,7 @@ async def test_wait_for_session_survivors_holds_until_chained_inner_copilots_exi
         launched_birth=str(outer_birth),
         stop_requested=lambda: False,
         poll_interval=0.005,
+        discovery_grace=0.05,
         session_state_root=tmp_path,
         inspect_process=fake_inspect,
         observe_exit_code=lambda pid, _birth: 42 if pid == 3000 else 0,
@@ -447,6 +448,7 @@ async def test_stale_lock_reused_pid_handle_failure_and_terminate_clear_survivor
         launched_birth=str(fresh_birth_ft - 5_000_000),
         stop_requested=lambda: False,
         poll_interval=0.005,
+        discovery_grace=0.02,
         session_state_root=tmp_path,
     )
     assert rc == 1
@@ -471,6 +473,82 @@ async def test_stale_lock_reused_pid_handle_failure_and_terminate_clear_survivor
     await asyncio.wait_for(host._terminate_child(), timeout=1.0)
     assert child.returncode == -9
     assert host.child_alive is False
+
+
+@pytest.mark.asyncio
+async def test_wait_for_session_survivors_handles_delayed_initial_and_successor_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    session_id = "33333333-4444-4555-8666-777777777777"
+    state_dir = tmp_path / session_id
+    state_dir.mkdir()
+    outer_birth = 134_400_000_000_000_000
+
+    # Initially NO lock exists; inner pid 2100 publishes its lock after 25ms, exits,
+    # then successor pid 2200 publishes its lock 25ms later (testing both delayed initial
+    # and delayed self-update successor lock publication).
+    live: dict[int, tuple[int, str]] = {}
+
+    async def schedule_locks() -> None:
+        await asyncio.sleep(0.025)
+        (state_dir / "inuse.2100.lock").write_text("2100", encoding="utf-8")
+        live[2100] = (outer_birth + 5_000_000, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe")
+        await asyncio.sleep(0.025)
+        live.pop(2100, None)
+        (state_dir / "inuse.2100.lock").unlink(missing_ok=True)
+        await asyncio.sleep(0.025)
+        (state_dir / "inuse.2200.lock").write_text("2200", encoding="utf-8")
+        live[2200] = (outer_birth + 9_000_000, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe")
+        await asyncio.sleep(0.025)
+        live.pop(2200, None)
+        (state_dir / "inuse.2200.lock").unlink(missing_ok=True)
+
+    seen_pids: list[int] = []
+    driver = asyncio.create_task(schedule_locks())
+    try:
+        rc = await survivor_wait.wait_for_session_survivors(
+            session_id,
+            exited_pid=1000,
+            launched_birth=str(outer_birth),
+            stop_requested=lambda: False,
+            poll_interval=0.005,
+            discovery_grace=0.15,
+            session_state_root=tmp_path,
+            inspect_process=lambda pid: (True, live[pid][0], live[pid][1]) if pid in live else (False, None, None),
+            on_survivor=lambda pid, _b: seen_pids.append(pid),
+            observe_exit_code=lambda pid, _b: 0 if pid == 2100 else 19,
+        )
+    finally:
+        await driver
+    assert seen_pids == [2100, 2200]
+    assert rc == 19
+
+    # Stop request interrupts discovery_grace promptly.
+    stop_flag = [False]
+
+    async def stop_soon() -> None:
+        await asyncio.sleep(0.02)
+        stop_flag[0] = True
+
+    stopper = asyncio.create_task(stop_soon())
+    try:
+        stopped_rc = await asyncio.wait_for(
+            survivor_wait.wait_for_session_survivors(
+                session_id,
+                exited_pid=1000,
+                launched_birth=str(outer_birth),
+                stop_requested=lambda: stop_flag[0],
+                poll_interval=0.005,
+                discovery_grace=10.0,
+                session_state_root=tmp_path,
+                inspect_process=lambda _pid: (False, None, None),
+            ),
+            timeout=1.0,
+        )
+    finally:
+        await stopper
+    assert stopped_rc is None
 
 
 def test_session_host_bundle_includes_survivor_wait_module(tmp_path: Path) -> None:

@@ -691,6 +691,84 @@ def test_launch_same_head_restore_routes_through_final_launch_admission(
     assert mux_calls and mux_calls[0][:3] == ["pwsh", "-File", "admitted-launch.ps1"]
 
 
+def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign_or_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import agent_policy, launch_seed_exec, retained_native_resume, session_liveness
+
+    tracking_dir = tmp_path / "tracking-own-pane"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    rec = _make_record(tmp_path, worktree_id="pane-admit-1")
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    monkeypatch.setattr(agent_policy, "require", lambda _p: None)
+    monkeypatch.setattr(retained_native_resume, "require_record", lambda _r, _s: None)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _s: "dead")
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: True)
+    monkeypatch.setattr(sessions, "mux_active_pane", lambda _wt: "%1")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda _r: SimpleNamespace(
+            probes_ok=True, mux_probe_ok=True, live_session_ids=[], bare=False, mux_live=True,
+        ),
+    )
+
+    # Inside the restoration's own newly created setup pane (%1): admission SUCCEEDS.
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    admitted = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+    )
+    assert isinstance(admitted, launch_seed_exec.PreparedLaunch)
+
+    # Foreign pane (%9 != %1) or absent pane env: REFUSED.
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    foreign = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+    )
+    assert isinstance(foreign, int) and foreign != 0
+
+    # Pause or head change during pane setup: REFUSED even inside own pane %1.
+    monkeypatch.setenv("TMUX_PANE", "%1")
+    rec.paused = True
+    tracking.save_record(rec, yaml_path)
+    paused = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+    )
+    assert isinstance(paused, int) and paused != 0
+
+    rec.paused = False
+    new_head = "99999999-8888-4777-8666-555555555555"
+    rec.head_session = new_head
+    rec.head_revision = 4
+    assert rec.sessions is not None
+    rec.sessions.append(
+        tracking.SessionEntry(
+            session_id=new_head,
+            started_at="2026-12-26T00:15:00Z",
+            state="active",
+            activations=[
+                tracking.SessionActivation(
+                    ordinal=1,
+                    started_at="2026-12-26T00:15:00Z",
+                    start_recorded_at="2026-12-26T00:15:00Z",
+                )
+            ],
+        )
+    )
+    tracking.save_record(rec, yaml_path)
+    changed_head = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True, native_resume_session=HEAD_UUID,
+    )
+    assert isinstance(changed_head, int) and changed_head != 0
+
+
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

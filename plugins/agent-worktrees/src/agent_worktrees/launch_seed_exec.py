@@ -686,6 +686,14 @@ def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str 
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
+def _other_mux_live(worktree_id: str) -> bool:
+    """True when another mux session or pane already occupies ``worktree_id``."""
+    if not sessions.has_mux_session(worktree_id):
+        return False
+    own_pane = os.environ.get("TMUX_PANE") or os.environ.get("PSMUX_PANE")
+    return not own_pane or sessions.mux_active_pane(worktree_id) != own_pane
+
+
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
@@ -716,6 +724,7 @@ def _prepare(
         else launch_seed_state.peek(record_path)
     )
     if native_resume_session:
+        from . import psmux_restore_store
         from .session_liveness import session_liveness
 
         effective_planned = planned_status
@@ -728,10 +737,14 @@ def _prepare(
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
+            or (admission_only and (
+                record.paused
+                or psmux_restore_store.has_explicit_stop(record.worktree_id, project=record.repo)
+            ))
             or getattr(record, "execution_leg_opaque", False)
             or getattr(record, "session_backend_opaque", False)
             or _native_status_refused(record, effective_planned)
-            or sessions.has_mux_session(record.worktree_id)
+            or _other_mux_live(record.worktree_id)
             or session_liveness(native_resume_session) != "dead"
         ):
             return launch_failure.refuse(

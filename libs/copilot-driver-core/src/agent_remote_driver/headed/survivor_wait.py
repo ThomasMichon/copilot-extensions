@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -332,12 +333,17 @@ async def wait_for_session_survivors(
     launched_birth: str | None,
     stop_requested: Callable[[], bool],
     poll_interval: float = 0.25,
+    discovery_grace: float = 2.0,
     session_state_root: Path | None = None,
     inspect_process: Callable[[int], tuple[bool, int | None, str | None]] | None = None,
     on_survivor: Callable[[int, int], None] | None = None,
     observe_exit_code: Callable[[int, int], int | None] | None = None,
 ) -> int | None:
     """Keep the headed coordinator alive while a verified inner Copilot CLI runs.
+
+    Waits up to ``discovery_grace`` seconds (stop-interruptible) on empty scans
+    so a newly spawned inner CLI or self-update successor that has not yet
+    published ``inuse.<pid>.lock`` is not missed.
 
     Returns the last verified survivor's exit code (or ``1`` if a verified
     survivor exited with an unreadable status), or ``None`` if no verified
@@ -354,6 +360,7 @@ async def wait_for_session_survivors(
     last_exit_code: int | None = None
     inspector = _inspect_windows_process if inspect_process is None else inspect_process
     use_native_handle = inspect_process is None and observe_exit_code is None
+    grace_seconds = max(0.0, float(discovery_grace))
     while not stop_requested():
         survivor = find_live_session_copilot(
             session_id,
@@ -362,6 +369,22 @@ async def wait_for_session_survivors(
             session_state_root=session_state_root,
             inspect_process=inspector,
         )
+        if survivor is None and grace_seconds > 0.0:
+            deadline = time.monotonic() + grace_seconds
+            while not stop_requested() and time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                await asyncio.sleep(min(poll_interval, max(0.0, remaining)))
+                if stop_requested():
+                    return last_exit_code
+                survivor = find_live_session_copilot(
+                    session_id,
+                    exclude_pid=exited_pid,
+                    min_birth_filetime=min_birth,
+                    session_state_root=session_state_root,
+                    inspect_process=inspector,
+                )
+                if survivor is not None:
+                    break
         if survivor is None:
             return last_exit_code
         pid, expected_birth = survivor
