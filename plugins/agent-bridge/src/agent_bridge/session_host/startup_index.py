@@ -23,6 +23,13 @@ class StartupPublicationUnconfirmed(OSError):
     """The byte was sent; the index now owns either retirement or adoption."""
 
 
+def abandoned_first_hosted_start(record: HostRecord, status: str, acp_session_id: str | None) -> bool:
+    return (
+        status == "failed" and not acp_session_id and record.boundary == "local"
+        and record.extra.get("hosted_startup_handoff") is True
+    )
+
+
 async def finish_startup_registration(custody: HostedLaunchCustody, job: IndexJob) -> None:
     from .index_writer import index_job_outcome
 
@@ -49,6 +56,7 @@ def register_hosted_startup(index: HostIndex, record: HostRecord, writer: int) -
     if not stat.S_ISFIFO(os.fstat(writer).st_mode):
         raise ValueError("Startup registration requires the retained pipe")
     session_id = record.session_id
+    record.extra["hosted_startup_handoff"] = True
     acknowledged = False
     try:
         with index._locked_records() as txn:

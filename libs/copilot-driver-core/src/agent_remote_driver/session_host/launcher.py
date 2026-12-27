@@ -50,8 +50,7 @@ from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_c
 from .child_io import detach_stdio_from_frontend as _detach_stdio_from_frontend
 from .host import SessionHost
 from .host_custody import (
-    boot_id, created_start_token, drain_local_child_tree, install_owner_stop, is_group_leader,
-    watch_local_orphans,
+    boot_id, created_start_token, drain_local_child_tree, is_group_leader, owner_stop_handler, watch_local_orphans,
 )
 from .host_custody import reap_child
 from .host_custody import pinned_identity, process_start_ticks
@@ -59,8 +58,7 @@ from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
 from .startup_admission import (
     CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer,
-    StartupHandoff, detach_stdio_from_frontend as _detach_stdio_from_frontend,
-    wait_for_startup_abandonment,
+    StartupHandoff, wait_for_startup_abandonment,
 )
 
 class LaunchOwner(Protocol):
@@ -749,7 +747,9 @@ async def run_host(
                        local_child_drain=drain_owned_child if drain_local else None)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
-    uninstall_stop = install_owner_stop(host, native_child) if terminate_on_sigterm else None
+    stop, uninstall_stop = (None, None)
+    if terminate_on_sigterm or startup_commit_pipe:
+        stop, uninstall_stop = owner_stop_handler(host, native_child)
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:
@@ -836,14 +836,16 @@ async def run_host(
         else:
             watched: list[asyncio.Task[Any]] = [server_task, child_task]
             if startup_commit_pipe:
-                startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.buffer))
+                assert stop is not None
+                startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.buffer, stop=stop))
                 tasks.append(startup_task)
                 watched.append(startup_task)
             done, _pending = await asyncio.wait(
                 watched, return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
-                await task
+                if task is not server_task or not task.cancelled() or not host.closing:
+                    await task
     finally:
         if uninstall_stop is not None:
             uninstall_stop()

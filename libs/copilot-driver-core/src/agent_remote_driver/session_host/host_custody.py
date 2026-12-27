@@ -347,6 +347,33 @@ async def _owner_stop(host: Any, child: Any) -> None:
         os._exit(_SIGTERM_STATUS)
 
 
+def owner_stop_handler(
+    host: Any, child: Any,
+) -> tuple[Callable[[], asyncio.Task[None]], Callable[[], None]]:
+    """Share one Host-owned teardown between SIGTERM and an explicit owner request."""
+    loop = asyncio.get_running_loop()
+    stopping: asyncio.Task[None] | None = None
+
+    def stop() -> asyncio.Task[None]:
+        nonlocal stopping
+        if stopping is None:
+            stopping = loop.create_task(_owner_stop(host, child))
+        return stopping
+
+    if sys.platform == "win32":
+        return stop, lambda: None
+    try:
+        loop.add_signal_handler(signal.SIGTERM, stop)
+    except (NotImplementedError, RuntimeError, ValueError):
+        return stop, lambda: None
+
+    def uninstall() -> None:
+        with contextlib.suppress(Exception):
+            loop.remove_signal_handler(signal.SIGTERM)
+
+    return stop, uninstall
+
+
 def install_owner_stop(host: Any, child: Any) -> Callable[[], None]:
     """Stop ``host``'s child tree, then the Host, when it receives SIGTERM.
 
@@ -356,20 +383,4 @@ def install_owner_stop(host: Any, child: Any) -> Callable[[], None]:
     """
     if sys.platform == "win32":
         return lambda: None
-    loop = asyncio.get_running_loop()
-    stopping: list[asyncio.Task[None]] = []
-
-    def on_sigterm() -> None:
-        if not stopping:
-            stopping.append(loop.create_task(_owner_stop(host, child)))
-
-    try:
-        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
-    except (NotImplementedError, RuntimeError, ValueError):
-        return lambda: None
-
-    def uninstall() -> None:
-        with contextlib.suppress(Exception):
-            loop.remove_signal_handler(signal.SIGTERM)
-
-    return uninstall
+    return owner_stop_handler(host, child)[1]

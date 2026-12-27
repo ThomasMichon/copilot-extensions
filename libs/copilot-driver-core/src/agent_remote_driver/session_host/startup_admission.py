@@ -77,7 +77,9 @@ class StartupHandoff:
             self.close()
 
 
-async def wait_for_startup_abandonment(reader: BinaryIO) -> None:
+async def wait_for_startup_abandonment(
+    reader: BinaryIO, *, stop: Callable[[], asyncio.Task[None]],
+) -> None:
     """Return on pre-commit EOF, or stay pending once indexed custody is confirmed."""
     loop = asyncio.get_running_loop()
     result: asyncio.Future[bool] = loop.create_future()
@@ -100,6 +102,8 @@ async def wait_for_startup_abandonment(reader: BinaryIO) -> None:
     threading.Thread(target=receive, daemon=True).start()
     if await result:
         await loop.create_future()
+    else:
+        await asyncio.shield(stop())
 
 
 def _bounded(text: str) -> str:

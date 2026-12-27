@@ -1445,15 +1445,18 @@ are unchanged.
   the new local Host. The index writer requires both creation pins, durably
   publishes a retirement-only record, writes the commitment byte, then
   publishes the adoptable record under the same lock. Losing the launcher
-  before the byte closes the writer and the Host runs its own bounded
-  teardown, even if neither the index record nor cleanup hold could be
+  before the byte closes the writer and invokes the Host's bounded
+  owner-stop path, including its own POSIX process group when it leads one,
+  even if neither the index record nor cleanup hold could be
   written. The final atomic replacement makes the byte-committed record
   adoptable. An error after replacement can leave that record visible even
   if the final flush did not confirm; a crash can also leave the earlier
   retirement-only row. After the byte is sent, an interrupted or unconfirmed
   registration detaches without competing with recovery: the index holds
   either an adoptable launch or a retirement obligation. The child never
-  inherits the pipe. A published handoff keeps ordinary `acp` survival. This
+  inherits the pipe. Active startup recovery claims and retires a failed first
+  handoff without an ACP ID instead of attempting to adopt it. A published
+  handoff with usable session metadata keeps ordinary `acp` survival. This
   is not a process census, a frontend stop signal, or proof that teardown
   has finished; existing retirement and native identity rules still apply.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index

@@ -5,9 +5,11 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +18,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_bridge import hosted_cleanup_pending
+from agent_bridge.db import Database
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import _HostedTransportMixin
 from agent_bridge.session_host import startup_index
@@ -24,8 +27,12 @@ from agent_bridge.session_host.host_record import HostRecord, is_retiring
 from agent_bridge.session_host.index_writer import IndexJob
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
+from agent_bridge.session_manager import SessionManager
+from agent_remote_driver.session_host import host_custody
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
-from agent_remote_driver.session_host.startup_admission import StartupHandoff, write_startup_commit
+from agent_remote_driver.session_host.startup_admission import (
+    StartupHandoff, wait_for_startup_abandonment, write_startup_commit,
+)
 
 
 def _record(
@@ -207,6 +214,64 @@ async def test_an_adoptable_host_fences_another_start(monkeypatch: pytest.Monkey
             manager, session, on_acp_event=None, permission_callback=None,
         )
     admitted.assert_awaited_once_with(session.session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owner process group")
+async def test_precommit_eof_uses_the_owned_group_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    group_members = {"provider", "provider-worker"}
+    group_signals: list[tuple[int, int]] = []
+
+    def signal_group(group: int, signum: int) -> None:
+        group_signals.append((group, signum))
+        group_members.clear()
+
+    monkeypatch.setattr(os, "killpg", signal_group)
+    monkeypatch.setattr(host_custody, "is_group_leader", lambda: True)
+    monkeypatch.setattr(host_custody, "_arm_exit_deadline", lambda _: None)
+    child = SimpleNamespace(returncode=None, kill=lambda: group_members.discard("provider"))
+    host = SimpleNamespace(close=AsyncMock())
+    stop, uninstall = host_custody.owner_stop_handler(host, child)
+    handoff = StartupHandoff()
+    assert handoff.reader is not None
+    try:
+        with os.fdopen(os.dup(handoff.reader), "rb") as reader:
+            handoff.close()
+            await asyncio.wait_for(wait_for_startup_abandonment(reader, stop=stop), 2)
+        assert not group_members
+        assert group_signals == [(0, signal.SIGTERM)]
+        host.close.assert_awaited_once()
+    finally:
+        handoff.close()
+        uninstall()
+
+
+@pytest.mark.asyncio
+async def test_restart_retires_failed_first_handoff_without_adopting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    record = _record()
+    record.extra["hosted_startup_handoff"] = True
+    db.create_session(record.session_id, "fixture", None, None, "command", "failed", time.time())
+    manager = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
+    index = manager._host_index
+    assert index is not None
+    index.register(record)
+    monkeypatch.setattr(manager, "_prune_dead_hosts", lambda: None)
+    monkeypatch.setattr(manager, "_live_host_records", index.all)
+    monkeypatch.setattr(manager, "_claim_host_record", lambda candidate: candidate == record)
+    reap = AsyncMock(return_value=True)
+    attach = AsyncMock(side_effect=AssertionError("failed first start cannot be adopted"))
+    monkeypatch.setattr(manager, "_reap_unless_busy", reap)
+    monkeypatch.setattr(manager, "_reattach_one", attach)
+    assert await manager.reattach_session_hosts(claim_hosts=False) == 0
+    reap.assert_not_awaited()
+    assert await manager.reattach_session_hosts(claim_hosts=True) == 0
+    reap.assert_awaited_once_with(
+        record, "failed hosted startup has no ACP identity", require_exit=False,
+    )
+    attach.assert_not_awaited()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")
