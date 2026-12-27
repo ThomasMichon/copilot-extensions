@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,11 +30,15 @@ import installer_wheel_acquisition as acquisition
 import installer_wheel_inputs as inspection
 import installer_wheel_snapshot as snapshots
 from core_native_feed_errors import GuardedSelectionError, guarded_stop_reason
+from core_native_feed_seed import hold_seeds, project_for_seed, read_seed
 from core_native_feed_target import project_for_target as _target_project, require_native_target
+from core_native_feed_witness import (
+    verify_guarded_cutoffs as verify_guarded_cutoffs,
+    verify_lock_witness as verify_lock_witness,
+)
 from installer_engine_process import ChildLaunchError, ChildTimeoutExpired, run_owned
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.tags import sys_tags
-from packaging.utils import canonicalize_name
 from runtime_wheel_inspection import inspect_wheel_facts
 
 _PLACEHOLDER = "http://127.0.0.1:1/guarded-index-placeholder/simple/"
@@ -98,6 +102,8 @@ def _worker_sources(deadline: float) -> dict[str, bytes]:
     extra = (
         Path(__file__), ROOT / "tools" / "core_native_feed_target.py",
         ROOT / "tools" / "core_native_feed_errors.py",
+        ROOT / "tools" / "core_native_feed_seed.py",
+        ROOT / "tools" / "core_native_feed_witness.py",
         ROOT / "tools" / "runtime_wheel_inspection.py",
         ROOT / "tools" / "artifact_source_build.py",
         ROOT / "libs" / "installer-engine" / "installer_native_feed.py",
@@ -257,10 +263,11 @@ class _GuardedIndex(ThreadingHTTPServer):
     allow_reuse_address = False
 
     def __init__(self, feed, origins, floor, cutoffs, exclusions, limits, wheel_limits,
-                 deadline, context, control_bytes, compatible_tags):
+                 deadline, context, control_bytes, compatible_tags, seeds):
         self.request_queue_size = limits.max_workers * 2
         super().__init__(("127.0.0.1", 0), _Handler)
         self.feed, self.origins = feed, origins
+        self.seeds = seeds
         self.floor, self.cutoffs = floor, cutoffs
         self.exclusions = set(exclusions)
         self.compatible_tags = frozenset(compatible_tags)
@@ -323,6 +330,8 @@ class _GuardedIndex(ThreadingHTTPServer):
                 raise GuardedSelectionError("guarded loopback request budget exceeded")
 
     def _project(self, name):
+        if name in self.seeds:
+            return project_for_seed(self.seeds[name], self.feed.index_url)
         return _fetch_project(
             self.feed, name, self.limits, self.deadline, self.context, self.budget,
         )
@@ -409,24 +418,30 @@ class _GuardedIndex(ThreadingHTTPServer):
             location, uploaded, hint = acquisition._selected(
                 project["entries"], expected, project["base"], self.cutoffs.get(name, self.floor),
             )
-            client = acquisition._Client(self.limits, self.deadline, self.context, {}, self.budget)
-            response, _location, _chain = client.request(
-                location, self.feed, {project["origin"], *self.origins} if self.origins else None,
-                "application/octet-stream",
-            )
-            try:
-                output = io.BytesIO()
-                _body, actual, size = client.read(response, self.limits.max_wheel_bytes, output=output)
-                content = output.getvalue()
-            finally:
-                response.close()
-            if len(content) != size or actual != expected["sha256"]:
-                raise GuardedSelectionError("guarded candidate changed after acquisition")
+            wheel_limits = self.wheel_limits
+            if name in self.seeds:
+                seed = self.seeds[name]
+                content = read_seed(seed, expected, self.budget, self.deadline)
+                wheel_limits = replace(wheel_limits, max_archive_bytes=seed["size"])
+            else:
+                client = acquisition._Client(self.limits, self.deadline, self.context, {}, self.budget)
+                response, _location, _chain = client.request(
+                    location, self.feed, {project["origin"], *self.origins} if self.origins else None,
+                    "application/octet-stream",
+                )
+                try:
+                    output = io.BytesIO()
+                    _body, actual, size = client.read(response, self.limits.max_wheel_bytes, output=output)
+                    content = output.getvalue()
+                finally:
+                    response.close()
+                if len(content) != size or actual != expected["sha256"]:
+                    raise GuardedSelectionError("guarded candidate changed after acquisition")
             facts = inspect_wheel_facts(
-                io.BytesIO(content), {"filename": filename}, limits=self.wheel_limits,
-                max_archive_bytes=self.wheel_limits.max_archive_bytes,
-                max_unpacked_bytes=self.wheel_limits.max_expanded_bytes,
-                max_metadata_bytes=self.wheel_limits.max_metadata_member_bytes,
+                io.BytesIO(content), {"filename": filename}, limits=wheel_limits,
+                max_archive_bytes=wheel_limits.max_archive_bytes,
+                max_unpacked_bytes=wheel_limits.max_expanded_bytes,
+                max_metadata_bytes=wheel_limits.max_metadata_member_bytes,
                 deadline=self.deadline,
             )
             for value in facts.requires_dist:
@@ -572,6 +587,7 @@ def _worker(request, control: Path) -> dict:
         {name: datetime.fromisoformat(value) for name, value in request["cutoffs"].items()},
         request["exclusions"], limits, wheel_limits, deadline,
         acquisition._tls_context(request["tls"]), request["control_bytes"], compatible_tags,
+        request["seeds"],
     )
     config = Path(request["config"])
     template = request["template"]
@@ -848,6 +864,7 @@ def _run_isolated(request, root, sources, limits, deadline, procutil):
 def compile_guarded(
     transaction, projection: str, feed, *, floor: datetime, cutoffs: dict,
     exclusions: tuple[str, ...], target_tags: list[str], limits, wheel_limits, deadline: float, procutil,
+    held_wheels=(), max_held_bytes: int = 0,
 ):
     """Run native UV against inspected, origin-guarded candidates and retain their bytes."""
     inspection._check_deadline(deadline)
@@ -860,7 +877,10 @@ def compile_guarded(
         raise GuardedSelectionError(str(error)) from None
     source = _feed_request(feed)
     sources = _worker_sources(deadline)
-    with dependencies._temporary_inputs(None) as temporary:
+    with dependencies._temporary_inputs(None) as temporary, hold_seeds(
+        held_wheels, floor=floor, cutoffs=cutoffs, exclusions=exclusions, tags=frozenset(sys_tags()),
+        limits=limits, wheel_limits=wheel_limits, max_bytes=max_held_bytes, deadline=deadline,
+    ) as seeds:
         root = Path(dependencies._native_retained_path(
             dependencies._private_retained_root(Path(temporary)).resolve(),
         ))
@@ -873,6 +893,7 @@ def compile_guarded(
             "deadline": deadline, "control_bytes": 0,
             "argv": argv, "cwd": str(transaction.cwd), "environment": environment,
             "config": environment["UV_CONFIG_FILE"], "template": template, "projection": projection,
+            "seeds": seeds,
         }
         response = _run_isolated(request, root, sources, limits, deadline, procutil)
         _validate_response(response, limits, deadline)
@@ -882,6 +903,13 @@ def compile_guarded(
         )
         if snapshot_budget <= 0:
             raise GuardedSelectionError("guarded resolver exhausted its snapshot storage budget")
+        # Local inputs are rechecked through byte custody, not by querying the remote registry.
+        if seeds:
+            response["held_wheels"] = {
+                name: {"filename": row["filename"], "sha256": "sha256:" + row["hashes"]["sha256"]}
+                for name, row in seeds.items()
+            }
+            response["projects"] = {name: value for name, value in response["projects"].items() if name not in seeds}
         yield response, root / "downloads", snapshot_budget
 
 
@@ -909,51 +937,3 @@ def verify_guarded_projects(
         if set(response) != {"status", "usage"}:
             raise GuardedSelectionError("guarded verifier returned invalid evidence")
         _validate_usage(response["usage"], limits)
-
-
-def verify_lock_witness(content: bytes, selected: list[dict], witness: dict, deadline: float) -> dict[str, str]:
-    """Require every lock URL to be offered locally and every selected wheel served."""
-    try:
-        document = dependencies._toml_parser().loads(content.decode("utf-8"))
-        offered, served = witness["offered"], set(witness["served"])
-        selected_keys = {(item["name"], item["filename"], item["sha256"]) for item in selected}
-        observed = {}
-        for package in document.get("packages", []):
-            name = canonicalize_name(package["name"], validate=True)
-            for wheel in package["wheels"]:
-                inspection._check_deadline(deadline)
-                url = wheel["url"]
-                item = offered[url]
-                digest = "sha256:" + wheel["hashes"]["sha256"]
-                if item["sha256"] != digest or unquote(urlsplit(url).path.rsplit("/", 1)[-1]) != item["filename"]:
-                    raise GuardedSelectionError("guarded native lock differs from the offered candidates")
-                key = (name, item["filename"], digest)
-                if key in selected_keys and url in served:
-                    observed[key] = url
-        if set(observed) != selected_keys or len({key[0] for key in selected_keys}) != len(selected_keys):
-            raise GuardedSelectionError("guarded native lock contains an uninspected selection")
-        return {key[0]: url for key, url in observed.items()}
-    except (KeyError, TypeError, ValueError, UnicodeError):
-        raise GuardedSelectionError("guarded native lock lacks its candidate witness") from None
-
-
-def verify_guarded_cutoffs(selected, urls, witness, cutoffs, *, deadline: float) -> None:
-    """Reapply the acquisition owner's file-admission rules to the held selection."""
-    for item in selected:
-        inspection._check_deadline(deadline)
-        try:
-            url = urls[item["name"]]
-            row = witness["offered"][url]
-            admitted = witness["admitted"][url]
-            cutoff = cutoffs[item["name"]]
-            if not isinstance(cutoff, datetime) or cutoff.tzinfo is None:
-                raise GuardedSelectionError("guarded selection lacks a valid cutoff")
-            entry = {
-                "filename": row["filename"], "url": url,
-                "hashes": {"sha256": row["sha256"].removeprefix("sha256:")},
-                "upload-time": admitted["upload-time"], "requires-python": admitted["requires-python"],
-                "yanked": admitted["yanked"], "withdrawn": admitted["withdrawn"],
-            }
-        except (KeyError, TypeError, AttributeError):
-            raise GuardedSelectionError("guarded selection lacks file-admission evidence") from None
-        acquisition._selected([entry], item, url, cutoff)

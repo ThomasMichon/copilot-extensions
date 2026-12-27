@@ -103,6 +103,132 @@ def test_guarded_feed_selects_the_latest_native_candidate(tmp_path, monkeypatch,
     assert paths.count("/files/" + dependency_name) == 1
 
 
+@pytest.mark.parametrize("refusal", [None, "digest", "seasoning", "budget"])
+def test_guarded_resolver_composes_held_seed_with_registry_dependency(tmp_path, monkeypatch, tls_source, refusal):  # noqa: F811
+    import installer_dependency_policy as dependencies
+    from core_native_delivery import _guarded_feed_inputs, _producer_procutil
+    from core_native_feed_resolution import compile_guarded, hold_compile_inputs, verify_lock_witness
+    from core_native_feed_seed import HeldWheel
+    from installer_wheel_acquisition import AcquisitionLimits
+    from local_install_profile import wheel_limits
+    from resolve_index_cpu_wheels import _check_graph, _complete_wheel_inputs
+    from runtime_source_lock import _wheel_pins
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("native uv is required")
+    producer, _, _, state, external, external_digest = tls_source
+    _configure_native_tls(tmp_path, monkeypatch, state)
+    seed = _wheel_bytes("seed", "1.0+cpu", members={
+        "seed-1.0+cpu.dist-info/METADATA": (
+            b"Metadata-Version: 2.4\nName: seed\nVersion: 1.0+cpu\nRequires-Dist: fixture>=1\n"
+        ),
+        "seed/pad": os.urandom(4096),
+    })
+    path = tmp_path / "seed-1.0+cpu-py3-none-any.whl"
+    path.write_bytes(seed)
+    digest = "sha256:" + (("0" * 64) if refusal == "digest" else hashlib.sha256(seed).hexdigest())
+    uploaded = "2999-01-01T00:00:00Z" if refusal == "seasoning" else "2020-01-01T00:00:00Z"
+    deadline = time.monotonic() + 120
+    input_file, lock = tmp_path / "roots.in", tmp_path / "pylock.toml"
+    input_file.write_text("seed==1.0+cpu\n", encoding="ascii")
+    target = _offline_target(producer, deadline)
+    projection = []
+    exclusions = ("fixture-first-party",)
+    limits = AcquisitionLimits(4, 64, 4, 100, 1 << 20, 1 << 20, len(external), 2 << 20, 16 << 20)
+    assert len(seed) > limits.max_wheel_bytes
+    with dependencies.retain_uv_compile(
+        uv, [
+            str(input_file), "--python", sys.executable, "--python-version", target["environment"]["python_full_version"],
+            "--only-binary", ":all:", "--no-python-downloads", "--system-certs",
+            "--format", "pylock.toml", "--output-file", str(lock),
+        ], cwd=tmp_path, env=dict(os.environ), deadline=deadline, native_target=True,
+        excluded_local_packages=exclusions, _projection=projection,
+    ) as transaction, hold_compile_inputs(transaction, deadline):
+        selected = SimpleNamespace(identity=SimpleNamespace(document=lambda: {"source_commit": "a" * 40}))
+        _, feed, floor, cutoffs = _guarded_feed_inputs(
+            selected, transaction, projection, uv=uv, download_origins=(), exclusions=exclusions, deadline=deadline,
+        )
+        guarded = compile_guarded(
+            transaction, projection[1], feed, floor=floor, cutoffs=cutoffs, exclusions=exclusions,
+            target_tags=target["tags"], limits=limits,
+            wheel_limits=replace(wheel_limits(), max_archive_bytes=len(external)),
+            deadline=deadline, procutil=_producer_procutil(),
+            held_wheels=(HeldWheel(path, digest, uploaded, False, False),),
+            max_held_bytes=len(seed) - (refusal == "budget"),
+        )
+        if refusal:
+            with pytest.raises(ValueError), guarded:
+                pytest.fail("the resolver admitted a refused held wheel")
+            assert not state["requests"] and not lock.exists()
+        else:
+            with guarded as (witness, downloads, _budget):
+                content = lock.read_bytes()
+                pins = _wheel_pins(content, target, deadline, prefer_target_tags=True)
+                verify_lock_witness(content, pins, witness, deadline)
+                assert {item["name"]: item["sha256"] for item in pins} == {
+                    "seed": digest, "fixture": "sha256:" + external_digest,
+                }
+                assert (downloads / path.name).read_bytes() == seed
+                assert set(witness["projects"]) == {"fixture"}
+                assert [url for url, _ in state["requests"]] == ["/simple/fixture/", "/files/" + FILENAME]
+                metadata_only = {**witness, "served": [], "admitted": {}}
+                with _complete_wheel_inputs(
+                    content, pins, metadata_only, downloads, (HeldWheel(path, digest, uploaded, False, False),),
+                    replace(feed, cutoffs={"seed": floor, "fixture": floor}), limits, deadline, _producer_procutil(),
+                ) as (paths, uploaded_by_name, _remaining):
+                    assert paths[path.name] == path
+                    assert paths[FILENAME].read_bytes() == external
+                    assert set(uploaded_by_name) == {"seed", "fixture"}
+                    assert set(_check_graph(
+                        {}, ["seed==1.0+cpu"], pins, SimpleNamespace(paths=paths), target,
+                        wheel_limits(), deadline,
+                    )) == {"seed", "fixture"}
+                assert [url for url, _ in state["requests"]] == [
+                    "/simple/fixture/", "/files/" + FILENAME, "/simple/fixture/", "/files/" + FILENAME,
+                ]
+
+
+@pytest.mark.parametrize(("fault", "code"), [
+    ("unknown-url", "WITNESS_MISSING"),
+    ("no-sha256", "WITNESS_MISSING"),
+    ("not-served", "WITNESS_MISSING"),
+    ("unoffered-name", "WITNESS_EXTRA_FILE"),
+    ("wrong-digest", "WITNESS_HASH_MISMATCH"),
+    ("wrong-candidate-set", "WITNESS_CANDIDATE_SET_MISMATCH"),
+])
+def test_guarded_witness_classifies_refusals_without_quoting_input(fault, code):
+    from core_native_feed_errors import GuardedWitnessError
+    from core_native_feed_resolution import verify_lock_witness
+
+    url = "http://127.0.0.1:53121/fixture-private-route/" + FILENAME
+    native_url = url
+    if fault == "unknown-url":
+        native_url = url.replace("fixture-private-route", "foreign-private-route")
+    elif fault == "unoffered-name":
+        native_url = url.replace(FILENAME, "private-extra-1.0-py3-none-any.whl")
+    digest = "a" * 64
+    native_hashes = "" if fault == "no-sha256" else ', hashes = {sha256 = "' + (
+        "b" * 64 if fault == "wrong-digest" else digest
+    ) + '"}'
+    lock = f'[[packages]]\nname = "fixture"\nwheels = [{{url = "{native_url}"{native_hashes}}}]\n'
+    selected = [{
+        "name": "unselected" if fault == "wrong-candidate-set" else "fixture",
+        "filename": FILENAME, "sha256": "sha256:" + digest,
+    }]
+    witness = {
+        "offered": {url: {"filename": FILENAME, "sha256": "sha256:" + digest}},
+        "served": [] if fault == "not-served" else [url],
+    }
+
+    with pytest.raises(GuardedWitnessError) as error:
+        verify_lock_witness(lock.encode("ascii"), selected, witness, time.monotonic() + 10)
+
+    assert error.value.code == code
+    assert "private" not in str(error.value) and "127.0.0.1" not in str(error.value)
+    assert digest not in str(error.value)
+
+
 def test_guarded_feed_reports_a_sanitized_admission_refusal(tmp_path, monkeypatch, tls_source):  # noqa: F811
     uv = shutil.which("uv")
     if uv is None:
