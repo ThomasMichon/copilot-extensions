@@ -368,7 +368,7 @@ generations without overwriting them. This data namespace grants no code-executi
 qualification authority. The separately attested code/index inventory remains
 exact; foreign, malformed, duplicate or arbitrary extra assets are refused.
 An already complete pre-merge artifact release reuses the validated inventory
-for raw readback instead of listing it twice. Tag ownership is checked again
+for raw readback instead of listing it twice. The release ID and tag are checked again
 after readback; any upload still requires fresh verification.
 Actions artifacts remain the original producing-job evidence, while the
 release copy retains the verified packet after Actions retention expires.

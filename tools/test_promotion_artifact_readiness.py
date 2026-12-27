@@ -463,15 +463,16 @@ def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_rea
     assert readiness.prepare_artifacts(directory, **kwargs) == tag
     assert not server.writes
     endpoints = [arg for argv, _ in server.calls for arg in argv if arg.startswith("repos/")]
-    assert sum("/releases/tags/" in endpoint for endpoint in endpoints) == 1
+    assert sum("/releases/tags/" in endpoint for endpoint in endpoints) == 2
     assert sum(endpoint.endswith("/assets?per_page=100") for endpoint in endpoints) == 1
     assert sum("/git/ref/tags/" in endpoint for endpoint in endpoints) == 2
     assert sum(options.get("binary", False) for _, options in server.calls) == len(reads)
     assert all(options["timeout"] == 120 for _, options in server.calls if "timeout" in options)
 
 
-def test_prepare_reused_release_refuses_tag_change_after_readback(
-    hosted: Hosted, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("changed", ["tag", "release"])
+def test_prepare_reused_release_refuses_owner_change_after_readback(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, changed: str,
 ) -> None:
     directory, server, kwargs = hosted
     readiness.prepare_artifacts(directory, **kwargs)
@@ -479,11 +480,15 @@ def test_prepare_reused_release_refuses_tag_change_after_readback(
 
     def readback(repository: str, assets: list[tuple[str, int, str]]) -> None:
         downloads(repository, assets)
-        server.target = "f" * 40
+        if changed == "tag":
+            server.target = "f" * 40
+        else:
+            assert server.release is not None
+            server.release = {**server.release, "id": 2}
 
     monkeypatch.setattr(publisher, "verify_asset_downloads", readback)
     writes = list(server.writes)
-    with pytest.raises(artifacts.PromotionArtifactError, match="tag changed during raw readback"):
+    with pytest.raises(artifacts.PromotionArtifactError, match=f"{changed} changed during raw readback"):
         readiness.prepare_artifacts(directory, **kwargs)
     assert server.writes == writes
 

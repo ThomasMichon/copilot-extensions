@@ -215,6 +215,9 @@ def prepare_artifacts(
         )
     # A complete inventory requires no publication. Verify its bytes without reading it twice.
     _verify_downloads(repository, tag, assets, expected)
+    current = _read_release(repository, tag)
+    if current is None or current["id"] != release["id"]:
+        raise PromotionArtifactError(f"{tag}: candidate release changed during raw readback")
     if publisher._tag_commit(repository, tag) != source:
         raise PromotionArtifactError(f"{tag}: candidate tag changed during raw readback")
     return tag
