@@ -42,7 +42,7 @@ log = logging.getLogger("agent-bridge")
 
 _AWT = ".agent-worktrees"  # marketplace-isolation: allow registry
 _RELATED_REL = Path(_AWT) / "related.yaml"
-_REPOS_YAML = Path(f"~/{_AWT}/repos.yaml").expanduser()
+_REPOS_YAML: Path | None = None
 
 
 def _platform_keys() -> tuple[str, ...]:
@@ -61,6 +61,20 @@ def _load_yaml(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _load_repos_yaml() -> dict[str, Any] | None:
+    from ._plugin_provider_discovery import selected_worktrees_registry_dir
+
+    try:
+        override = os.environ.get("AGENT_WORKTREES_REPOS_YAML", "").strip()
+        path = _REPOS_YAML or (
+            Path(override).expanduser() if override
+            else selected_worktrees_registry_dir() / "repos.yaml"
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return _load_yaml(path)
 
 
 def _plugin_roots(anchor: Path | None) -> list[Path]:
@@ -91,7 +105,7 @@ def _plugin_roots(anchor: Path | None) -> list[Path]:
 
 def _registry_anchor(repo_name: str) -> Path | None:
     """Canonical on-disk anchor for a registered repo name, from repos.yaml."""
-    data = _load_yaml(_REPOS_YAML)
+    data = _load_repos_yaml()
     if not data:
         return None
     repos = data.get("repos")
@@ -143,7 +157,7 @@ def _topologies() -> list[tuple[Path, list[Path]]]:
 
     The anchor is the topology's existing ``source_repo``; else the Git checkout
     holding its ``machines_yaml`` (at any depth); else the registered repo
-    (agent-worktrees ``~/.agent-worktrees/repos.yaml``) for the topology
+    (the selected Worktrees ``repos.yaml``) for the topology
     **name**, which also covers stale paths and external config directories;
     else the ``machines_yaml`` directory. That directory is a document root of
     the anchor when it is another directory shipping ``related.yaml`` (an
@@ -295,7 +309,7 @@ def _registered_project(repository: str) -> str | None:
     target = identity(repository)
     if not target.startswith("network:"):
         return None
-    data = _load_yaml(_REPOS_YAML) or {}
+    data = _load_repos_yaml() or {}
     entries = data.get("repos", data)
     if not isinstance(entries, dict):
         raise RuntimeError("Repository registry returned invalid project entries")

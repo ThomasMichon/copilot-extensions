@@ -1,0 +1,6 @@
+{
+  "comment": "Resolve Bridge related-plugin project anchors and remote matches from the selected Worktrees registry while honoring an explicit registry file.",
+  "changes": [
+    {"plugin": "agent-bridge", "type": "patch"}
+  ]
+}
