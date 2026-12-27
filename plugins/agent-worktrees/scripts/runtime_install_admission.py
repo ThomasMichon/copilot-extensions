@@ -35,7 +35,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 import runtime_input_verifier as verification
-from runtime_install_governance import InstallationRefused, SourceDescriptorOptions
+from runtime_install_governance import InstallationRefused, SourceDescriptorOptions, ordinary_profile_route
 
 
 def _activate() -> None:
@@ -113,14 +113,17 @@ def run(
     _activate()
     import installer_engine as engine
     import installer_dependency_policy as dependencies
+    from installer_source_build import frozen_procutil
     from runtime_admission_bootstrap import retain_origin_tooling
     from runtime_source_authentication import retain_installation_origin
 
-    if expected_policy is not None:
-        from installation_context import resolve_runtime_profile_policy
+    def verify_route() -> None:
+        if expected_policy is not None and ordinary_profile_route(
+            installation["legacy_root"], installation["payload_root"],
+        ) != (installation, expected_policy):
+            raise InstallationRefused("Standalone Worktrees profile policy changed during admission")
 
-        if resolve_runtime_profile_policy(**installation)["runtimeProfiles"] != expected_policy:
-            raise InstallationRefused("Standalone Worktrees profile policy changed before source acquisition")
+    verify_route()
     with retain_installation_origin(installation=installation, deadline=deadline) as origin:
         policy = origin.policy()
         if expected_policy is not None and policy != expected_policy:
@@ -131,16 +134,20 @@ def run(
             engine.runtime_source.manifest_fields(origin.identity) != expected_source_identity
         ):
             raise InstallationRefused("Admission source differs from the selected frontend source")
-        procutil = engine._procutil(engine.FrozenInputs(
+        procutil = frozen_procutil(engine.FrozenInputs(
             origin.payload, engine._package_roots(origin.payload), "",
         ))
+        def verify_tooling() -> None:
+            verify_route()
+            ready.verify()
+
         with retain_origin_tooling(
             origin, installation=installation, uv=uv, python=base_python,
             deadline=deadline, limits=seed_limits,
             acquisition_limits=acquisition_limits, wheel_limits=wheel_limits,
             procutil=procutil,
         ) as ready, verification.LiveInputVerifier(
-            ready.verify, deadline=deadline,
+            verify_tooling, deadline=deadline,
         ) as guard, dependencies._temporary_inputs(None) as temporary:
             result_path = dependencies._private_retained_root(Path(temporary)) / "result.json"
             request = {
@@ -188,6 +195,7 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
     import installer_dependency_policy as dependencies
     from installer_wheel_acquisition import AcquisitionLimits
     from installer_wheel_inputs import WheelLimits, _check_deadline
+    from installer_source_build import frozen_procutil
     from runtime_profile_policy import plan_discovered_installation_profile
     from runtime_source_authentication import borrow_installation_origin
     from runtime_source_build import retain_source_runtime_inputs
@@ -235,7 +243,7 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
         if plan.release_selection is not None:
             inputs_owner = retain_artifact_runtime_inputs(
                 plan, origin, directory, source_checkout=Path(request["checkout"]),
-                procutil=runtime_install.engine._procutil(runtime_install.engine.FrozenInputs(
+                procutil=frozen_procutil(runtime_install.engine.FrozenInputs(
                     payload, runtime_install.engine._package_roots(payload), "",
                 )), **common,
             )

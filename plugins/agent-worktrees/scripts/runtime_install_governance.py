@@ -52,6 +52,8 @@ def ordinary_profile_route(root: Path, payload: Path) -> tuple[dict[str, Any], d
     if deployment["reason"] != "runtime-profile-consumer-required":
         # The existing lifecycle owns all other deployment decisions.
         return None
+    if deployment["runtimeProfiles"].get("backend") != "cpu":
+        raise InstallationRefused("Standalone Worktrees profile installation requires an explicit CPU backend")
     resolution = helper.resolve_runtime_profile_policy(**installation)
     policy = resolution["runtimeProfiles"]
     if (

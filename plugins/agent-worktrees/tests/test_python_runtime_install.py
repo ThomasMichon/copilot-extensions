@@ -181,7 +181,9 @@ def test_cli_preserves_settled_refusal_as_a_nonzero_result(driver: ModuleType, t
     assert json.loads(path.read_text()) == result
 
 
-@pytest.mark.parametrize("mode", ["plain", "profile", "refused", "wrong-source", "managed", "foreign"])
+@pytest.mark.parametrize("mode", [
+    "plain", "profile", "refused", "wrong-source", "managed", "foreign", "implicit-incumbent",
+])
 def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
     driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
@@ -209,9 +211,14 @@ def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
     if mode == "foreign":
         owner["runtimeRoot"] = str(tmp_path / "other")
     if mode != "plain":
+        profile_settings: dict[str, Any] = {"allowSourceFallback": False}
+        if mode == "implicit-incumbent":
+            (root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+        else:
+            profile_settings["backend"] = "cpu"
         (root / helper.RUNTIME_DEPLOYMENT_FILE).write_text(json.dumps({
             "schema": helper.RUNTIME_DEPLOYMENT_SCHEMA, "version": 1, "owner": owner,
-            "managed": mode == "managed", "runtimeProfiles": {"allowSourceFallback": False},
+            "managed": mode == "managed", "runtimeProfiles": profile_settings,
         }), encoding="utf-8")
 
     source = object()
@@ -249,11 +256,12 @@ def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
         "--expected-source-identity", json.dumps({} if mode == "wrong-source" else pin),
         "--recover-adopted-manager",
     ]
-    if mode in {"wrong-source", "managed", "foreign"}:
-        with pytest.raises(driver.InstallationRefused):
+    if mode in {"wrong-source", "managed", "foreign", "implicit-incumbent"}:
+        message = "explicit CPU backend" if mode == "implicit-incumbent" else None
+        with pytest.raises(driver.InstallationRefused, match=message):
             driver.main(argv)
         assert not result.exists()
-        assert calls == ([] if mode == "wrong-source" else ["plain"])
+        assert calls == ([] if mode in {"wrong-source", "implicit-incumbent"} else ["plain"])
     else:
         assert driver.main(argv) == (1 if mode == "refused" else 0)
         assert calls == (["plain"] if mode == "plain" else ["retained"])
@@ -1214,7 +1222,7 @@ def test_semantic_admission_requires_live_parent_before_toolkit_or_source_reads(
         admission.semantic_owner({"version": 1, "verifier": guard.identity})
 
 
-@pytest.mark.parametrize("failure", [None, "seed", "policy-before", "policy-during"])
+@pytest.mark.parametrize("failure", [None, "seed", "policy-before", "policy-during", "policy-live"])
 def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
     driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
@@ -1227,6 +1235,7 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
     deny: list[bool] = []
     policy = {"policyId": "owner"}
     acquired_policy = {"policyId": "changed"} if failure == "policy-during" else policy
+    installation = {"payload_root": tmp_path, "legacy_root": tmp_path / "runtime"}
     identity = SimpleNamespace(plugin="agent-worktrees", source_commit="a" * 40)
     acquired = SimpleNamespace(
         checkout=tmp_path, commit=identity.source_commit,
@@ -1268,14 +1277,14 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         retain_origin_tooling=retain_seed,
     ))
     monkeypatch.setitem(sys.modules, "installer_engine", driver.engine)
-    monkeypatch.setitem(sys.modules, "installation_context", SimpleNamespace(
-        resolve_runtime_profile_policy=lambda **_: {
-            "runtimeProfiles": {"policyId": "changed"} if failure == "policy-before" else policy,
-        },
+    monkeypatch.setattr(admission, "ordinary_profile_route", lambda *_: (
+        None if failure == "policy-before" or (failure == "policy-live" and deny) else (installation, policy)
     ))
     monkeypatch.setattr(admission.verification, "require_source_contract", lambda payload: None)
     monkeypatch.setattr(driver.engine, "_package_roots", lambda payload: ())
-    monkeypatch.setattr(driver.engine, "_procutil", lambda frozen: None)
+    import installer_source_build
+
+    monkeypatch.setattr(installer_source_build, "frozen_procutil", lambda frozen: None)
 
     def settle(argv: list[str], environment: dict[str, str], *, verifier: _Verifier) -> subprocess.CompletedProcess[str]:
         assert active == ["origin", "seed"]
@@ -1285,7 +1294,7 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         assert request["origin"] == {"original": True}
         assert request["verifier"] == verifier.identity
         assert request["recover_adopted_manager"] is True
-        if failure == "seed":
+        if failure in {"seed", "policy-live"}:
             deny.append(True)
         verifier.check()
         Path(request["result"]).write_text('{"settled": true}', encoding="utf-8")
@@ -1299,7 +1308,7 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         max_bytes: int = 1024
 
     arguments = {
-        "installation": {"payload_root": tmp_path}, "uv": tmp_path / "uv",
+        "installation": installation, "uv": tmp_path / "uv",
         "base_python": Path(sys.executable), "deadline": time.monotonic() + 15,
         "seed_limits": Limits(), "acquisition_limits": Limits(), "wheel_limits": Limits(),
         "max_subject_bytes": 1024, "max_lock_bytes": 1024, "max_snapshot_bytes": 1024,
@@ -1313,6 +1322,9 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         return
     if failure == "seed":
         with pytest.raises(ValueError, match="seed revoked"):
+            admission.run(**arguments)
+    elif failure == "policy-live":
+        with pytest.raises(admission.InstallationRefused, match="policy changed"):
             admission.run(**arguments)
     else:
         assert admission.run(**arguments) == {"settled": True}

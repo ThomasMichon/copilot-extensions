@@ -705,7 +705,7 @@ def settle_candidate(
                 print(f"Runtime {version}: selection published", flush=True)
                 committed = True
                 if monitor_scope and not already_serving:
-                    summary = cast(dict[str, Any], cutover.activate_after_update(
+                    summary = cutover.activate_after_update(
                         runtime_python=str(runtime.slot_python(root, version)),
                         monitor_was_live=predecessor is not None,
                         cutover_guard=guard,
@@ -713,7 +713,7 @@ def settle_candidate(
                         transition_custody=custody,
                         asynchronous_retirement=True,
                         retirement_predecessor=retirement_predecessor,
-                    ))
+                    )
                     summary["self_retirement"] = True
                     if outgoing_deferred:
                         summary.setdefault("result", {})["retirement_pending"] = True

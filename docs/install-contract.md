@@ -6187,7 +6187,9 @@ request source fallback or require that fallback be enabled.
 The ordinary Worktrees Python install/update entrypoint routes a standalone
 legacy CPU installation into this API only when its existing, owner-matched
 deployment policy requires profile-aware publication and the frontend supplies
-an exact attributed source. It retains the policy through source acquisition
+an exact attributed source. This bounded route requires an explicit `cpu`
+backend in the deployment policy; it never infers a migration choice from an
+unprofiled incumbent or an implicit default. It retains the policy through source acquisition
 and keeps the existing source selection, input deadlines, health and rollback
 owners. A refusal does not retry through the plain installer. Unprofiled
 installs, managed or namespaced publication, explicit prepared inputs and
