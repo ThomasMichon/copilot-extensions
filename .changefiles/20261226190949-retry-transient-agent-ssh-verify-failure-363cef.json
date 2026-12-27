@@ -1,0 +1,9 @@
+{
+  "comment": "Retry transient agent-ssh verify failures with bounded backoff and report sanitized failure diagnostics.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

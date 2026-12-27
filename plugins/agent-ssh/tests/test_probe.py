@@ -396,3 +396,243 @@ def test_verify_keyboard_interrupt_cancels_queued_probes_immediately(
     time.sleep(0.05)
     assert len(started) == 2
     assert set(started) == {"h0", "h1"}
+
+
+def test_sanitize_probe_error_prefers_proxy_cause_and_redacts_secrets() -> None:
+    synthetic_pat = "ghp_" + "1234567890abcdef"
+    raw = (
+        b"Warning: Permanently added 'host-b' (ED25519) to the list of known hosts.\r\n"
+        + (
+            "\x1b[31mssh-proxy: tunnel failed for C:\\Users\\alice\\.ssh\\id_ed25519 "
+            f"token=supersecret Authorization: Bearer tok123 {synthetic_pat}\x1b[0m\r\n"
+        ).encode()
+        + b"Connection closed by UNKNOWN port 65535\r\n"
+    )
+    reason = probe.sanitize_probe_error(raw, returncode=255, timeout=8)
+    assert "ssh-proxy: tunnel failed" in reason
+    assert "Connection closed by UNKNOWN" not in reason
+    assert "alice" not in reason
+    assert "~\\.ssh\\id_ed25519" in reason
+    assert "supersecret" not in reason
+    assert "tok123" not in reason
+    assert synthetic_pat not in reason
+    assert "\x1b" not in reason
+    assert "token=[REDACTED]" in reason
+    assert "Authorization: Bearer [REDACTED]" in reason
+
+    assert probe.sanitize_probe_error(b"", timed_out=True, timeout=8) == "timed out after 8s"
+    assert (
+        probe.sanitize_probe_error(b"proxy starting /home/bob/cfg", timed_out=True, timeout=5)
+        == "timed out after 5s (proxy starting ~/cfg)"
+    )
+    assert probe.sanitize_probe_error(b"", returncode=255) == "ssh exited with code 255"
+    long_reason = probe.sanitize_probe_error("x" * 300, returncode=1)
+    assert len(long_reason) <= 200
+    assert long_reason.endswith("...")
+
+
+def test_probe_alias_detail_retries_transient_failure_until_reachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        calls.append(len(calls) + 1)
+        if len(calls) < 3:
+            return SimpleNamespace(
+                returncode=255,
+                stderr=(
+                    b"ssh-proxy: tunnel unavailable\n"
+                    b"Connection closed by UNKNOWN port 65535\n"
+                ),
+            )
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(probe.time, "sleep", sleeps.append)
+    result = probe.probe_alias_detail("host-b", 8, retries=2, retry_delay=0.5)
+    assert result == probe.ProbeResult(reachable=True, attempts=3, returncode=0)
+    assert len(calls) == 3
+    assert sleeps == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        b"Permission denied (publickey).\n",
+        b"Host key verification failed.\n",
+        b"Bad configuration option: bogus\n",
+    ],
+)
+def test_probe_alias_detail_stops_immediately_on_permanent_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: bytes,
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(returncode=255, stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(probe.time, "sleep", sleeps.append)
+    result = probe.probe_alias_detail("host-b", 8, retries=2, retry_delay=1.0)
+    assert result.reachable is False
+    assert result.attempts == 1
+    assert calls == 1
+    assert sleeps == []
+    assert result.reason
+
+
+def test_probe_alias_detail_reports_timeout_after_exhausting_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=4, stderr=b"proxy warming up")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = probe.probe_alias_detail("host-b", 4, retries=2, retry_delay=0.0)
+    assert result.reachable is False
+    assert result.timed_out is True
+    assert result.attempts == 3
+    assert result.reason == "timed out after 4s (proxy warming up)"
+    assert calls == 3
+
+
+@pytest.mark.parametrize(
+    ("retries", "retry_delay"),
+    [(-1, 0.0), (True, 0.0), (0, -0.1), (0, True)],
+)
+def test_probe_alias_detail_rejects_invalid_retry_args(
+    retries: Any, retry_delay: Any,
+) -> None:
+    with pytest.raises(ValueError):
+        probe.probe_alias_detail("host-a", 8, retries=retries, retry_delay=retry_delay)
+
+
+def test_probe_aliases_detail_async_retries_and_captures_sanitized_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts: dict[str, int] = {"flaky": 0, "down": 0}
+
+    class _FakeProc:
+        def __init__(self, rc: int, err: bytes) -> None:
+            self.returncode: int | None = None
+            self._rc = rc
+            self.stderr = asyncio.StreamReader()
+            if err:
+                self.stderr.feed_data(err)
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            self.returncode = self._rc
+            return self._rc
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def fake_exec(*argv: str, **_kwargs: Any) -> _FakeProc:
+        alias = argv[-2]
+        attempts[alias] += 1
+        if alias == "flaky" and attempts[alias] == 2:
+            return _FakeProc(0, b"")
+        return _FakeProc(
+            255,
+            b"ssh-proxy: tunnel unavailable\nConnection closed by UNKNOWN port 65535\n",
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    results = probe.probe_aliases_detail(
+        ["flaky", "down"], 8, max_workers=2, retries=2, retry_delay=0.0,
+    )
+    assert results[0] == probe.ProbeResult(reachable=True, attempts=2, returncode=0)
+    assert results[1].reachable is False
+    assert results[1].attempts == 3
+    assert results[1].reason == "ssh-proxy: tunnel unavailable"
+    assert attempts == {"flaky": 2, "down": 3}
+
+
+def test_verify_cli_retries_and_formats_sanitized_diagnostic_with_profile_age(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    now_ns = 1_800_000_000_000_000_000
+    recent_frag = SimpleNamespace(
+        aliases=("down-recent", "flaky"),
+        file_identity=SimpleNamespace(modified_ns=now_ns - 15 * 1_000_000_000),
+    )
+    old_frag = SimpleNamespace(
+        aliases=("down-old",),
+        file_identity=SimpleNamespace(modified_ns=now_ns - 600 * 1_000_000_000),
+    )
+    report = SimpleNamespace(
+        entries={"recent": recent_frag, "old": old_frag},
+        permits_probe=lambda name: name in {"flaky", "down-recent", "down-old"},
+    )
+    monkeypatch.setattr(
+        fragment_registry,
+        "FragmentRegistry",
+        lambda _config_d: SimpleNamespace(refresh=lambda: report),
+    )
+    monkeypatch.setattr(ssh_main.time, "time_ns", lambda: now_ns)
+    monkeypatch.setattr(probe.time, "sleep", lambda _d: None)
+
+    seen: dict[str, int] = {"flaky": 0, "down-recent": 0, "down-old": 0}
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        alias = argv[-2]
+        seen[alias] += 1
+        if alias == "flaky" and seen[alias] >= 2:
+            return SimpleNamespace(returncode=0, stderr=b"")
+        return SimpleNamespace(
+            returncode=255,
+            stderr=b"ssh-proxy: tunnel unavailable\nConnection closed by UNKNOWN port 65535\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = ssh_main.main(["verify", "--timeout", "8", "flaky", "down-recent", "down-old"])
+    assert rc == 1
+    assert seen == {"flaky": 2, "down-recent": 3, "down-old": 3}
+    assert capsys.readouterr().out.splitlines() == [
+        "[OK]   flaky reachable",
+        "[FAIL] down-recent unreachable: ssh-proxy: tunnel unavailable; "
+        "after 3 attempts; profile generated 15s ago",
+        "[FAIL] down-old unreachable: ssh-proxy: tunnel unavailable; after 3 attempts",
+    ]
+
+
+def test_verify_cli_zero_retries_and_invalid_options(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_registry(monkeypatch, {"host-a"})
+    calls = 0
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            returncode=255,
+            stderr=b"ssh: connect to host a: Connection refused",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = ssh_main.main(["verify", "--retries", "0", "host-a"])
+    assert rc == 1
+    assert calls == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "[FAIL] host-a unreachable: ssh: connect to host a: Connection refused",
+    ]
+
+    assert ssh_main.main(["verify", "--retries", "-1", "host-a"]) == 2
+    assert ssh_main.main(["verify", "--timeout", "0", "host-a"]) == 2

@@ -120,3 +120,57 @@ def test_windows_probe_refuses_an_unbounded_deadline_before_launch(monkeypatch, 
     with pytest.raises(ValueError, match="positive integer"):
         probe.probe_alias("target", timeout)
     spawn.assert_not_awaited()
+
+
+def test_windows_probe_detail_captures_and_sanitizes_stderr_pipe(monkeypatch):
+    config = config_sources.SSHConfig("target")
+    created: list[object] = []
+
+    async def fake_spawn(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(
+            b"ssh-proxy: tunnel down token=secret123\r\n"
+            b"Connection closed by UNKNOWN port 65535\r\n"
+        )
+        stderr.feed_eof()
+        child = SimpleNamespace(wait=AsyncMock(return_value=255), stderr=stderr)
+        created.append(child)
+        return child
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(
+        config_sources, "SSHProfileSource",
+        lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
+    )
+    monkeypatch.setattr(proxy, "create_ssh_subprocess", fake_spawn)
+    monkeypatch.setattr(process, "terminate_ssh_process_tree", cleanup)
+
+    result = probe.probe_alias_detail("target", 8, retries=0)
+    assert result.reachable is False
+    assert result.attempts == 1
+    assert result.returncode == 255
+    assert result.reason == "ssh-proxy: tunnel down token=[REDACTED]"
+    cleanup.assert_awaited_once_with(created[0])
+
+
+def test_windows_probe_detail_retries_transient_timeout_and_recovers(monkeypatch):
+    config = config_sources.SSHConfig("target")
+    first = SimpleNamespace(wait=AsyncMock(side_effect=asyncio.TimeoutError))
+    second = SimpleNamespace(wait=AsyncMock(return_value=0))
+    spawn = AsyncMock(side_effect=[first, second])
+    cleanup = AsyncMock()
+    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(
+        config_sources, "SSHProfileSource",
+        lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
+    )
+    monkeypatch.setattr(proxy, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(process, "terminate_ssh_process_tree", cleanup)
+
+    result = probe.probe_alias_detail("target", 8, retries=2, retry_delay=0.0)
+    assert result == probe.ProbeResult(reachable=True, attempts=2, returncode=0)
+    assert spawn.await_count == 2
+    assert cleanup.await_count == 2
