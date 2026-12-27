@@ -26,7 +26,7 @@ def test_construction_floor_refuses_before_resource_loading(monkeypatch: pytest.
     def refuse() -> NoReturn:
         pytest.fail("unsupported bootstrap must not load or inspect construction resources")
 
-    monkeypatch.setattr(construction, "installed_catalog", refuse)
+    monkeypatch.setattr(construction, "_construction_catalog", refuse)
     with pytest.raises(ClientError) as caught:
         construction._engine()
     assert caught.value.code == "construction_python_unavailable"
@@ -39,7 +39,7 @@ def test_construction_floor_refuses_before_resource_loading(monkeypatch: pytest.
 ])
 def test_occupied_import_scope_is_not_replaced(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.setattr(construction.sys, "version_info", (3, 11))
-    monkeypatch.setattr(construction, "installed_catalog", lambda: {})
+    monkeypatch.setattr(construction, "_construction_catalog", lambda: ({}, {}))
     monkeypatch.setattr(construction, "_ENGINE", None)
     foreign = ModuleType(name)
     monkeypatch.setitem(sys.modules, name, foreign)
@@ -104,7 +104,10 @@ def installed_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
             name: hashlib.sha256(value).hexdigest() for name in construction._BOOTSTRAP
         },
     }
-    monkeypatch.setattr(construction, "installed_catalog", lambda: catalog)
+    monkeypatch.setattr(
+        construction, "_construction_catalog",
+        lambda: (catalog, dict.fromkeys(construction._BOOTSTRAP, value)),
+    )
     return slot, value
 
 
@@ -119,7 +122,7 @@ def test_completed_slot_cannot_prepare_bootstrap(tmp_path: Path, monkeypatch: py
         claimed_slot = slot
     runtime: Any = ModuleType("agent_chat_service._versioned_runtime")
     runtime.marker_path = lambda root, version: marker
-    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog: runtime)
+    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog, _contents: runtime)
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     for rejected_slot in (str(foreign), "relative", None):
@@ -164,7 +167,7 @@ def test_installed_health_refuses_bootstrap_drift(
         monkeypatch.setitem(sys.modules, name, module)
         modules[name] = module
     runtime = construction.importlib.import_module("agent_chat_service._versioned_runtime")
-    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog: runtime)
+    monkeypatch.setattr(construction, "_verified_runtime", lambda _catalog, _contents: runtime)
     construction.validate_client()
     construction.validate_service()
     runtime.mark_complete(slot.parent.parent, slot.name, payload_hash="synthetic-inputs")

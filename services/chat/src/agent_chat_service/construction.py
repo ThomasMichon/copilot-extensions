@@ -20,7 +20,7 @@ from typing import Any, Iterator, NamedTuple, TYPE_CHECKING
 if TYPE_CHECKING:
     from installer_engine import ReadyCandidate
 
-from .catalog import _path_key, _resource, installed_catalog
+from .catalog import _construction_catalog, _path_key, _resource
 from .client import ClientError
 
 class _Constructor(NamedTuple):
@@ -48,6 +48,14 @@ _INSTALLER_NAMES = (
     "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
     "installer_engine_short_slot",
 )
+_INSTALLER_HELPERS: dict[str, dict[str, str]] = {
+    "installer_dependency_arguments": {},
+    "installer_retained_content": {},
+    "installer_dependency_config": {
+        "_retained_arguments": "installer_dependency_arguments",
+        "_retained_content": "installer_retained_content",
+    },
+}
 _CLIENT_PACKAGES = ("agent-endpoint-rendezvous", "agent-procutil")
 _SERVICE_PACKAGES = (*_CLIENT_PACKAGES, "agent-single-instance-lease")
 _BOOTSTRAP = {
@@ -86,10 +94,10 @@ def _check_bound(qualified: Iterable[tuple[str, ModuleType]]) -> None:
 
 
 def _verified_module(
-    name: str, resource: str, expected: str, owned: dict[str, ModuleType], **bindings: Any,
+    name: str, resource: str, content: bytes, expected: str, owned: dict[str, ModuleType],
+    **bindings: Any,
 ) -> ModuleType:
     path = Path(__file__).with_name(resource)
-    content = _resource(path)
     if hashlib.sha256(content).hexdigest() != expected:
         raise ClientError("construction_resource_changed", "Chat construction input changed.")
     spec = importlib.util.spec_from_file_location(name, path)
@@ -102,7 +110,7 @@ def _verified_module(
     return module
 
 
-def _verified_runtime(catalog: dict[str, Any]) -> ModuleType:
+def _verified_runtime(catalog: dict[str, Any], contents: dict[str, bytes]) -> ModuleType:
     global _RUNTIME
     resources = ("_versioned_runtime.py", *(name + ".py" for name in _RUNTIME_COMPONENTS))
     digests: dict[str, str] = {name: catalog["resource_sha256s"][name] for name in resources}
@@ -119,15 +127,19 @@ def _verified_runtime(catalog: dict[str, Any]) -> ModuleType:
         try:
             for name in _RUNTIME_COMPONENTS[:-1]:
                 resource = name + ".py"
-                components[name] = _verified_module(_component_name(name), resource, digests[resource], owned)
+                components[name] = _verified_module(
+                    _component_name(name), resource, contents[resource], digests[resource], owned,
+                )
             setattr(components["versioned_runtime_publication"], "_leases", components["versioned_runtime_leases"])
             module = _verified_module(
-                _RUNTIME_NAME, "_versioned_runtime.py", digests["_versioned_runtime.py"], owned,
+                _RUNTIME_NAME, "_versioned_runtime.py",
+                contents["_versioned_runtime.py"], digests["_versioned_runtime.py"], owned,
                 _retained_runtime_components=components,
             )
             source = "versioned_runtime_source"
+            resource = source + ".py"
             components[source] = _verified_module(
-                _component_name(source), source + ".py", digests[source + ".py"], owned,
+                _component_name(source), resource, contents[resource], digests[resource], owned,
                 _retained_runtime=module,
             )
             retained = components.copy()
@@ -156,33 +168,44 @@ def _engine() -> ModuleType:
         raise ClientError(
             "construction_python_unavailable", "Chat setup requires Python 3.11 or newer.",
         )
-    catalog = installed_catalog()
+    catalog, contents = _construction_catalog()
     with _IMPORT_LOCK:
         if _ENGINE is not None:
             _check_bound(_ENGINE.qualified)
             if _ENGINE.digests != tuple(sorted(catalog["resource_sha256s"].items())):
                 raise _import_conflict()
-            _verified_runtime(catalog)
+            _verified_runtime(catalog, contents)
             return _ENGINE.engine
         aliases: dict[str, ModuleType] = {}
         loaded: dict[str, ModuleType] = {}
         lent: dict[str, ModuleType] = {}
         borrowed = (*_INSTALLER_NAMES, "installer_engine", "installer_dependency_config")
-        if any(name in sys.modules for name in borrowed):
+        names = (*_INSTALLER_HELPERS, *_INSTALLER_NAMES[2:], "installer_engine")
+        if any(name in sys.modules for name in (*borrowed, *("agent_chat_service." + n for n in names))):
             raise _import_conflict()
         digests: dict[str, str] = catalog["resource_sha256s"]
+
+        def load(name: str, **bindings: ModuleType) -> ModuleType:
+            resource = name + ".py"
+            return _verified_module(
+                "agent_chat_service." + name, resource, contents[resource], digests[resource],
+                loaded, **bindings,
+            )
+
         try:
-            runtime = _verified_runtime(catalog)
+            runtime = _verified_runtime(catalog, contents)
             aliases["versioned_runtime"] = runtime
             aliases["versioned_runtime_source"] = runtime._runtime_component("versioned_runtime_source")
+            helpers: dict[str, ModuleType] = {}
+            for name, inputs in _INSTALLER_HELPERS.items():
+                helpers[name] = load(name, **{binding: helpers[dep] for binding, dep in inputs.items()})
             for name in (*_INSTALLER_NAMES[2:], "installer_engine"):
-                qualified = "agent_chat_service." + name
-                if qualified in sys.modules:
-                    raise _import_conflict()
                 _lend_names(aliases.items(), lent)
-                resource = name + ".py"
-                aliases[name] = _verified_module(qualified, resource, digests[resource], loaded)
-            aliases["installer_dependency_config"] = aliases["installer_dependency_policy"]._configuration
+                if name == "installer_dependency_policy":
+                    aliases[name] = load(name, _retained_configuration=helpers["installer_dependency_config"])
+                else:
+                    aliases[name] = load(name)
+            aliases["installer_dependency_config"] = helpers["installer_dependency_config"]
             constructor = _Constructor(
                 aliases["installer_engine"],
                 tuple(sorted(digests.items())),
@@ -220,13 +243,13 @@ def _restore_names(bindings: Iterable[tuple[str, ModuleType]]) -> None:
 def _construction_imports(engine: ModuleType) -> Iterator[None]:
     # Deferred imports use ordinary names only during the finite constructor.
     # Bind the original verified objects, never objects looked up from the cache.
-    catalog = installed_catalog()
+    catalog, contents = _construction_catalog()
     with _IMPORT_LOCK:
         constructor = _ENGINE
         if constructor is None or constructor.engine is not engine:
             raise _import_conflict()
         _check_bound(constructor.qualified)
-        _verified_runtime(catalog)
+        _verified_runtime(catalog, contents)
         if constructor.digests != tuple(sorted(catalog["resource_sha256s"].items())):
             raise _import_conflict()
         if any(name in sys.modules for name, _module in constructor.aliases):
@@ -264,28 +287,25 @@ def _prepare_client(data: dict[str, Any]) -> None:
         same_slot = False
     if not same_slot:
         raise ClientError("construction_slot_invalid", "Chat construction has inconsistent inputs.")
-    catalog = installed_catalog()
+    catalog, contents = _construction_catalog()
     slot = _client_slot()
-    runtime = _verified_runtime(catalog)
+    runtime = _verified_runtime(catalog, contents)
     if os.path.lexists(runtime.marker_path(slot.parent.parent, slot.name)):
         raise ClientError("construction_slot_complete", "A completed Chat slot cannot be prepared.")
     bootstrap = slot / ".runtime-bootstrap"
     bootstrap.mkdir()
     for name, target in _BOOTSTRAP.items():
-        contents = _resource(Path(__file__).with_name(name))
-        if hashlib.sha256(contents).hexdigest() != catalog["resource_sha256s"][name]:
-            raise ClientError("construction_resource_changed", "Chat construction input changed.")
         with (bootstrap / target).open("xb") as stream:
-            stream.write(contents)
+            stream.write(contents[name])
 
 
 def validate_client() -> None:
     """Installed health includes the exact slot-local retention bootstrap."""
-    catalog = installed_catalog()
+    catalog, contents = _construction_catalog()
     slot = _client_slot()
     bootstrap = slot / ".runtime-bootstrap"
     expected = set(_BOOTSTRAP.values())
-    runtime = _verified_runtime(catalog)
+    runtime = _verified_runtime(catalog, contents)
     if runtime.is_complete(slot.parent.parent, slot.name):
         expected.add("runtime-generation")
         try:

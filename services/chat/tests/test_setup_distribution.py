@@ -62,9 +62,9 @@ if sys.version_info < (3,11):
         raise AssertionError("canonical constructor unexpectedly supports this bootstrap")
     print(json.dumps({"construction":"requires-python-3.11"}))
     raise SystemExit(0)
-from agent_chat_service.catalog import installed_catalog
+from agent_chat_service.catalog import _construction_catalog
 from agent_chat_service.construction import _engine, _verified_runtime
-runtime=_verified_runtime(installed_catalog())
+runtime=_verified_runtime(*_construction_catalog())
 engine=_engine()
 assert Path(engine.__file__).parent == root
 assert engine.runtime is runtime
@@ -79,8 +79,8 @@ files=(root/"__init__.py",)
 assert engine._construction_hash(files,()) == runtime.fingerprint_source(files)
 assert "versioned_runtime" not in sys.modules
 policy=sys.modules["agent_chat_service.installer_dependency_policy"]
-assert Path(policy._configuration_path).parent == root
-assert Path(policy._configuration._content_path).parent == root
+assert Path(policy._configuration.__file__).parent == root
+assert Path(policy._configuration._content.__file__).parent == root
 assert callable(engine.numbered_candidate)
 assert engine.check_construction.__module__ == "agent_chat_service.installer_provider_roots"
 assert callable(runtime.remove_owned_candidate)
@@ -155,10 +155,10 @@ if sys.version_info >= (3,11):
     assert sys.modules.pop(companion) is occupied
     assert runtime_name not in sys.modules
     assert not any(name in sys.modules for name in names)
-    original_catalog=construction.installed_catalog
-    catalog=original_catalog()
+    original_catalog=construction._construction_catalog
+    catalog,contents=original_catalog()
     catalog["resource_sha256s"]["versioned_runtime_construction.py"]="0"*64
-    construction.installed_catalog=lambda:catalog
+    construction._construction_catalog=lambda:(catalog,contents)
     try:
         _engine()
     except ClientError as error:
@@ -167,12 +167,44 @@ if sys.version_info >= (3,11):
         raise AssertionError("a runtime companion differing from its receipt was executable")
     assert runtime_name not in sys.modules and companion not in sys.modules
     assert not any(name in sys.modules for name in names)
-    construction.installed_catalog=original_catalog
-    engine=_engine()
+    catalog,contents=original_catalog()
+    helper_files={name for name in catalog["resource_sha256s"] if name.startswith("installer_")}
+    helper_names={name[:-3]: "agent_chat_service."+name[:-3] for name in helper_files}
+    for resource in sorted(helper_files):
+        broken=dict(contents)
+        broken[resource]+=b"\\n"
+        construction._construction_catalog=lambda:(catalog,broken)
+        try:
+            _engine()
+        except ClientError as error:
+            assert error.code=="construction_resource_changed", (resource,error.code)
+        else:
+            raise AssertionError(f"unverified {resource} reached construction")
+        assert not any(name in sys.modules for name in (*helper_names, *helper_names.values()))
+    construction._construction_catalog=original_catalog
+    package=runtime_path.parent
+    opened=set()
+    original_open=Path.open
+    def open_once(path,*args,**kwargs):
+        if path.parent==package and path.name in helper_files:
+            assert path.name not in opened, f"reopened verified helper {path.name}"
+            opened.add(path.name)
+        return original_open(path,*args,**kwargs)
+    Path.open=open_once
+    try:
+        engine=_engine()
+    finally:
+        Path.open=original_open
+    assert opened==helper_files
+    modules={name:sys.modules[qualified] for name,qualified in helper_names.items()}
+    config=modules["installer_dependency_config"]
+    assert modules["installer_dependency_policy"]._configuration is config
+    assert config._arguments is modules["installer_dependency_arguments"]
+    assert config._content is modules["installer_retained_content"]
     alias="installer_engine_short_slot"
     qualified="agent_chat_service."+alias
     verified=sys.modules[qualified]
-    for owned_name in (qualified,companion):
+    for owned_name in (*helper_names.values(),companion):
         bound=sys.modules[owned_name]
         for replacement in (None, ModuleType(owned_name)):
             if replacement is None:
@@ -187,9 +219,9 @@ if sys.version_info >= (3,11):
             assert sys.modules.get(owned_name) is replacement
             assert alias not in sys.modules
             sys.modules[owned_name]=bound
-    catalog=original_catalog()
+    catalog,contents=original_catalog()
     catalog["resource_sha256s"]["installer_engine_health.py"]="0"*64
-    construction.installed_catalog=lambda:catalog
+    construction._construction_catalog=lambda:(catalog,contents)
     def lend_cached():
         with _construction_imports(engine):
             pass
@@ -201,7 +233,7 @@ if sys.version_info >= (3,11):
         else:
             raise AssertionError("a different verified inventory reused old resource objects")
     assert alias not in sys.modules
-    construction.installed_catalog=original_catalog
+    construction._construction_catalog=original_catalog
     foreign=ModuleType(alias)
     sys.modules[alias]=foreign
     try:
