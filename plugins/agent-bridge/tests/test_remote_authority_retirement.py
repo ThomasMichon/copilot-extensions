@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shlex
 
 import pytest
 
+from agent_remote_driver.session_host.host_state import write_host_state
+from agent_bridge.session_host.authority_retirement import clear_authority_command
 from agent_bridge.session_host.remote_stop import StopVerdict, remote_stop_command
 from test_hosted_remote_stop import NONCE, _Host, _run, linux_only
 
@@ -116,3 +121,48 @@ def test_retirement_refuses_a_symlinked_authority_directory(
         False, "authority retirement failed", "failed",
     )
     assert launch.state.read_bytes() == original and not launch.noted()
+
+
+def test_resume_reestablishes_receipt_durability_before_capture(authority_launch: _Host) -> None:
+    launch = authority_launch
+    script = _stop_script(launch)
+    sync = "os.fsync(self.receipt_fd)"
+    assert script.count(sync) == 2
+    lost_sync = script.replace(sync, "os._exit(71)")
+    original = launch.state.read_bytes()
+    for _ in range(2):
+        assert _run_script(lost_sync) == StopVerdict(False, "stop command failed")
+        assert launch.state.read_bytes() == original
+        assert not list(launch.state.parent.glob(".capture-*"))
+        assert len(list(launch.state.parent.glob(".retire-*.json"))) == 1
+    assert launch.stop(retire=True, pids=()) == StopVerdict(True, "host exited", "retired")
+    assert launch.noted() == ["attach", "terminate"]
+
+
+def test_launch_reset_publication_and_retirement_share_directory_exclusion(
+    authority_launch: _Host,
+) -> None:
+    import os
+    if sys.platform != "linux":
+        pytest.skip("directory flock requires Linux")
+    import fcntl
+
+    launch = authority_launch
+    original = launch.state.read_bytes()
+    replacement = {**launch.authority, "nonce": "fixture-next"}
+    clear = shlex.split(clear_authority_command(str(launch.state)))
+    fd = os.open(launch.state.parent, os.O_RDONLY | os.O_DIRECTORY)
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            launch.kill()
+            reset = subprocess.run([sys.executable, *clear[1:]], capture_output=True, timeout=5)
+            assert reset.returncode == 1 and launch.state.read_bytes() == original
+            assert launch.stop(retire=True, pids=()) == StopVerdict(
+                False, "authority retirement failed", "failed",
+            )
+            publication = writer.submit(write_host_state, launch.state, replacement)
+            assert not publication.done() and launch.state.read_bytes() == original
+        finally:
+            os.close(fd)
+        assert publication.result(5) and json.loads(launch.state.read_bytes()) == replacement

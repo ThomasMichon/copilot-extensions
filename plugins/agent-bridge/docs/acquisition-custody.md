@@ -126,8 +126,9 @@ far-side authority record there after the Host exits.
 The legacy far-side abort may retire its authority only after positive exit
 evidence for the original session, launch nonce, and process identity. It
 first syncs a private capture journal in the held authority directory. A
-retry reopens that directory and receipt, rechecks exit, and resolves the
-recorded capture even when the original name is gone. It never replaces a
+retry reopens and syncs that directory and receipt, rechecks exit, and resolves
+the capture even when the original name is gone. Launch reset and publication
+take the same directory lock as capture. The abort never replaces a
 successor to restore a raced-in record. Ambiguous capture, restore, or cleanup
 keeps the existing target reservation; ordinary stop does not retire authority.
 

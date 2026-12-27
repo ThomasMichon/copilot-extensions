@@ -274,6 +274,7 @@ def build_remote_launch(
     Paths are POSIX (the far side is Linux).
     """
     import posixpath
+    from .authority_retirement import clear_authority_command
 
     state_dir = posixpath.dirname(state_remote)
     dirs = sorted({
@@ -289,10 +290,8 @@ def build_remote_launch(
             + " || exit 1; "
         )
     if state_dir:
-        prep += (
-            f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
-            f"rm -f {shlex.quote(state_remote)} || exit 1; "
-        )
+        prep += f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
+        prep += f"{clear_authority_command(state_remote)} || exit 1; "
     host_cmd = (
         f"python3 -I -S {shlex.quote(bundle_remote)} --port 0 "
         "--mode headless --backend native-acp --lifetime-policy acp "

@@ -1,6 +1,8 @@
 """The legacy far-side abort's descriptor-bound authority capture journal."""
 
-RETIREMENT_SOURCE = """
+import shlex
+
+DIRECTORY_SOURCE = """
 def open_authority_directory(path):
     parent, leaf = os.path.split(path)
     parts = parent.split("/")[1:]
@@ -26,6 +28,13 @@ def open_authority_directory(path):
         if fd is not None:
             os.close(fd)
 
+
+def lock_authority_directory(fd):
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+"""
+
+RETIREMENT_SOURCE = DIRECTORY_SOURCE + """
 
 def stamp(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns
@@ -124,6 +133,10 @@ class AuthorityRetirement:
             or authority_identity(data["process"]) != data["process"]
         ):
             raise OSError("retirement receipt disagrees with this attempt")
+        self.verify_directory()
+        self._same_receipt()
+        os.fsync(self.receipt_fd)
+        os.fsync(self.fd)
         self.intent = data
         return data["process"]
 
@@ -168,6 +181,7 @@ class AuthorityRetirement:
                 and authority_identity(record) is not None and not names_launch(record)
             )
 
+        lock_authority_directory(self.fd)
         self.verify_directory()
         capture = self.intent["capture"] if self.intent is not None else None
         if capture is not None:
@@ -221,3 +235,19 @@ class AuthorityRetirement:
             return self.complete("retired")
         return "failed"
 """
+
+
+def clear_authority_command(path: str) -> str:
+    """The legacy launch's existing reset, under the same directory exclusion."""
+    source = "import os, sys\n" + DIRECTORY_SOURCE + """
+try:
+    fd, leaf, _identity = open_authority_directory(sys.argv[1])
+    lock_authority_directory(fd)
+    try:
+        os.unlink(leaf, dir_fd=fd)
+    except FileNotFoundError:
+        pass
+except OSError:
+    raise SystemExit(1)
+"""
+    return f"python3 -I -S -c {shlex.quote(source)} {shlex.quote(path)}"
