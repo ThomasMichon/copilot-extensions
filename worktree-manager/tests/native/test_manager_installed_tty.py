@@ -687,12 +687,13 @@ def _witness(
     shell: str, stub: Path, env: dict[str, str], project: Path, diagnostics: Path,
     manager_python: Path, engine_python: Path, *, control: bool = False,
 ) -> dict[str, Any]:
+    from plugin_test_containment import UnreapedProcessError
+
     label = shell + ("-negative" if control else "")
     fault_directory = diagnostics / (label + "-faults")
     fault_directory.mkdir()
     env = {**env, "WORKTREE_MANAGER_FAULT_DIR": str(fault_directory)}
     argv = _project_entry_command(shell, stub)
-    captured = b""
     started = time.monotonic()
     wall_started = filetime_now()
     input_sent = False
@@ -701,6 +702,7 @@ def _witness(
         descendants: dict[int, tuple[str, object]] = {}
         observations: dict[str, Any] = {}
         next_probe = 0.0
+        query_unreaped = None
 
         def wait(predicate: Callable[[], bool], label: str) -> None:
             deadline = min(time.monotonic() + 30, _WORK_DEADLINE or float("inf"))
@@ -755,7 +757,6 @@ def _witness(
             for name, handle in descendants.values():
                 if not console.exited(handle, 5000):
                     raise RuntimeError(f"{shell}: owned {name} survived clean interactive exit")
-            captured = bytes(console.output)
             return {
                 "shell": shell, "terminal": "conpty", "project_binstub": True,
                 "capability_query": True, "rendered": True, "input_visible_change": True,
@@ -776,25 +777,38 @@ def _witness(
             except (OSError, RuntimeError, ValueError):
                 pass
             else:
-                _retain_consumer_fault(
-                    diagnostics, label, receipt, observations, earliest=wall_started, env=env, project=project,
-                )
+                try:
+                    _retain_consumer_fault(
+                        diagnostics, label, receipt, observations, earliest=wall_started, env=env, project=project,
+                    )
+                except UnreapedProcessError as cleanup:
+                    query_unreaped = cleanup
+                    raise
             raise
         finally:
-            captured = bytes(console.output)
-            label = shell + ("-negative" if control else "")
-            (diagnostics / (label + ".terminal.txt")).write_bytes(captured)
-            (diagnostics / (label + ".processes.json")).write_text(json.dumps({
-                "expected_manager": str(manager_python), "expected_engine": str(engine_python),
-                "observed": observations,
-            }), encoding="utf-8")
-            if console.job is not None:
-                _confirm_job_empty(console.job, 5, label)
-                console.job = None
-            (diagnostics / (label + ".custody.json")).write_text(json.dumps({
-                "pid": console.process.pid, "birth": console.birth(console.process.process),
-                "native_job_empty": True,
-            }), encoding="utf-8")
+            try:
+                try:
+                    (diagnostics / (label + ".terminal.txt")).write_bytes(bytes(console.output))
+                    (diagnostics / (label + ".processes.json")).write_text(json.dumps({
+                        "expected_manager": str(manager_python), "expected_engine": str(engine_python),
+                        "observed": observations,
+                    }), encoding="utf-8")
+                finally:
+                    if console.job is not None:
+                        _confirm_job_empty(console.job, 5, label)
+                        console.job = None
+                (diagnostics / (label + ".custody.json")).write_text(json.dumps({
+                    "pid": console.process.pid, "birth": console.birth(console.process.process),
+                    "native_job_empty": True,
+                }), encoding="utf-8")
+            except UnreapedProcessError as cleanup:
+                if query_unreaped is None:
+                    raise
+                raise query_unreaped from cleanup
+            except (OSError, RuntimeError, ValueError):
+                if query_unreaped is None:
+                    raise
+                cast(_NoteReceiver, query_unreaped).add_note("Terminal diagnostics could not be retained")
 
 
 def _environment(root: Path) -> dict[str, str]:
@@ -1269,6 +1283,44 @@ def test_unreaped_fault_query_retains_its_job_but_closes_settled_console(
     _consumer_exit_case(tmp_path, monkeypatch, pending=False, confirmed=True, diagnostic_unreaped=True)
 
 
+def test_unreaped_fault_query_and_terminal_diagnostics_io_failure_keep_cleanup_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_bytes, write_text = Path.write_bytes, Path.write_text
+    for filename in ("cmd.terminal.txt", "cmd.processes.json", "cmd.custody.json"):
+        root = tmp_path / filename
+        root.mkdir()
+        writes: list[str] = []
+
+        def reject(path: Path, *, name: str = filename, seen: list[str] = writes) -> None:
+            if path.name == name:
+                seen.append(name)
+                raise OSError("controlled terminal evidence write failure")
+
+        def record_bytes(path: Path, data: bytes) -> int:
+            reject(path)
+            return write_bytes(path, data)
+
+        def record_text(path: Path, data: str, *, encoding: str | None = None) -> int:
+            reject(path)
+            return write_text(path, data, encoding=encoding)
+
+        with monkeypatch.context() as variant:
+            variant.setattr(Path, "write_bytes", record_bytes)
+            variant.setattr(Path, "write_text", record_text)
+            _consumer_exit_case(root, variant, pending=False, confirmed=True, diagnostic_unreaped=True)
+        assert writes == [filename]
+
+
+def test_unreaped_fault_query_preserves_an_independent_failed_terminal_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _consumer_exit_case(
+        tmp_path, monkeypatch, pending=False, confirmed=True,
+        diagnostic_unreaped=True, terminal_unreaped=True,
+    )
+
+
 def test_in_process_powershell_entry_admits_the_console_shell_as_terminal_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1285,7 +1337,7 @@ def test_offer_from_outside_the_console_tree_is_still_a_bypass(
 def _consumer_exit_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pending: bool,
     shell: str = "cmd", host_pid: int = 101, confirmed: bool = False, diagnostic_fails: bool = False,
-    diagnostic_unreaped: bool = False,
+    diagnostic_unreaped: bool = False, terminal_unreaped: bool = False,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1306,7 +1358,9 @@ def _consumer_exit_case(
     admitted = host_pid in {100, 101, 102}
     cleaned: list[bool] = []
     closed: list[bool] = []
-    query_failure = UnreapedProcessError("owned query cleanup unconfirmed")
+    query_job = object()
+    query_failure = UnreapedProcessError("owned query cleanup unconfirmed", job=cast("JobHandle", query_job))
+    terminal_failures: list[UnreapedProcessError] = []
 
     class FailedConsole:
         process = SimpleNamespace(pid=100, process=1000)
@@ -1338,6 +1392,10 @@ def _consumer_exit_case(
                         "status": "matched", "events": [{"pid": 101, "module": "sample.dll"}],
                     }
             cleaned.append(True)
+            if terminal_unreaped:
+                error = UnreapedProcessError("owned terminal cleanup unconfirmed", job=cast("JobHandle", self.job))
+                terminal_failures.append(error)
+                raise error
 
         def send(self, value: bytes) -> None:
             if value == b"q":
@@ -1402,9 +1460,11 @@ def _consumer_exit_case(
     with pytest.raises(error_class, match=expected) as caught:
         _witness(shell, tmp_path / ("project." + shell), {"TEMP": str(tmp_path)}, tmp_path,
                  diagnostics, tmp_path / "manager", tmp_path / "engine")
-    assert cleaned == closed == [True]
+    assert cleaned == [True] and closed == ([] if terminal_unreaped else [True])
     if diagnostic_unreaped:
-        assert caught.value is query_failure
+        assert caught.value is query_failure and query_failure.job is query_job
+    if terminal_unreaped:
+        assert len(terminal_failures) == 1 and caught.value.__cause__ is terminal_failures[0]
     if admitted:
         assert _failure_evidence(tmp_path)[shell + ".exit.json"]["truncated"] is False
 
