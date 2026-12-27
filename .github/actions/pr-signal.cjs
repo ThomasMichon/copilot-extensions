@@ -86,6 +86,15 @@ function groupPullsByHead(pulls) {
   });
 }
 
+function routeGuardGroups(pulls, inlineHead) {
+  const groups = groupPullsByHead(pulls);
+  if (SHA.test(inlineHead) && groups.length === 1 &&
+      groups[0].head === inlineHead && groups[0].pulls.length === 1) {
+    return { inline: groups[0], fallback: [] };
+  }
+  return { inline: null, fallback: groups };
+}
+
 const COPILOT_REVIEWER_BOT = "copilot-pull-request-reviewer[bot]";
 const REVIEW_REQUEST_GRACE_MS = 5 * 60_000;
 
@@ -215,5 +224,5 @@ async function finishStatus({ github, context, core, name, number, numbers, head
 
 module.exports = {
   SIGNAL, SIGNAL_PATH, selection, resolvePulls, groupByHead, groupPullsByHead,
-  selectReviewPulls, startStatus, finishStatus,
+  routeGuardGroups, selectReviewPulls, startStatus, finishStatus,
 };

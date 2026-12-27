@@ -1494,6 +1494,15 @@ optional, and syntax validation is not proof of actual source ownership.
 
 #### Required contexts are commit statuses
 
+For an ordinary PR signal whose trusted resolver finds exactly one open Dev PR
+still on the signalled head, the resolver and both source guards share one
+Ubuntu runner instead of reserving a second one. They run the same steps under
+the same per-head serialization as the fallback. Signals that select departed
+or shared heads, manual rechecks and review-only routing retain their existing
+paths. Unresolved signals sharing a head queue without replacing each other;
+the separate licensed review-request job stays isolated. No PR checkout or
+new trigger is involved.
+
 `workflow-lockdown-guard`, `source-attribution` and `maintainer-approval` are
 published as commit statuses (`statuses: write`), not check runs. A check run
 created through the REST API with `GITHUB_TOKEN` is attached to an arbitrary
