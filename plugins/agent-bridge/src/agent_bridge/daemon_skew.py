@@ -240,34 +240,3 @@ def print_status_health(
     if warning:
         print(warning)
 
-
-def format_426_remediation(
-    endpoint: str,
-    *,
-    health: dict[str, Any] | None = None,
-    client_older: bool = False,
-) -> str:
-    """Return a version-skew note and restart remediation suffix for HTTP 426 errors."""
-    skew_note = ""
-    if isinstance(health, dict):
-        raw_version = health.get("version")
-        daemon_version = (
-            raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
-        )
-        if daemon_version is not None:
-            from . import __version__
-
-            if __version__ and _compare_versions(daemon_version, __version__) != "current":
-                skew_note = f" (daemon {daemon_version}, client {__version__})"
-    is_loopback = _is_loopback_endpoint(endpoint)
-    if client_older:
-        action = (
-            "update the agent-bridge client or run 'agent-bridge service restart'"
-            if is_loopback
-            else "update the agent-bridge client or restart the bridge service on the target host"
-        )
-    elif is_loopback:
-        action = "run 'agent-bridge service restart' to activate the current daemon version"
-    else:
-        action = "restart the agent-bridge service on the target host"
-    return f"{skew_note}; {action}"

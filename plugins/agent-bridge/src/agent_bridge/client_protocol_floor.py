@@ -2,11 +2,67 @@
 
 from __future__ import annotations
 
+import re
+import sys
 import time
+import urllib.parse
 from functools import partial
 from typing import Any, Callable
 
 _Request = Callable[..., dict[str, Any] | None]
+
+
+def _normalize_version_for_426(value: str) -> str:
+    base, plus, local = value.strip().partition("+")
+    normalized = re.sub(r"[-_](?=(?:dev|post)\d+$)", ".", base, flags=re.IGNORECASE)
+    normalized = re.sub(r"[-_.](?=(?:rc|a|b)\d+$)", "", normalized, flags=re.IGNORECASE).lower()
+    return f"{normalized}+{local}" if plus else normalized
+
+
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    if not endpoint:
+        return True
+    host = (urllib.parse.urlparse(endpoint).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _format_426_remediation(
+    endpoint: str,
+    *,
+    health: dict[str, Any] | None = None,
+    client_older: bool = False,
+) -> str:
+    """Return a version-skew note and restart remediation suffix for HTTP 426 errors."""
+    skew_note = ""
+    if isinstance(health, dict):
+        raw_version = health.get("version")
+        daemon_version = (
+            raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
+        )
+        pkg = sys.modules.get(__package__ or "")
+        raw_client = getattr(pkg, "__version__", None)
+        client_version = (
+            raw_client.strip() if isinstance(raw_client, str) and raw_client.strip() else None
+        )
+        if (
+            daemon_version is not None
+            and client_version is not None
+            and _normalize_version_for_426(daemon_version)
+            != _normalize_version_for_426(client_version)
+        ):
+            skew_note = f" (daemon {daemon_version}, client {client_version})"
+    is_loopback = _is_loopback_endpoint(endpoint)
+    if client_older:
+        action = (
+            "update the agent-bridge client or run 'agent-bridge service restart'"
+            if is_loopback
+            else "update the agent-bridge client or restart the bridge service on the target host"
+        )
+    elif is_loopback:
+        action = "run 'agent-bridge service restart' to activate the current daemon version"
+    else:
+        action = "restart the agent-bridge service on the target host"
+    return f"{skew_note}; {action}"
 
 
 def hold_protocol_floor(client: Any, floor: int) -> None:
@@ -104,17 +160,13 @@ def _request_with_floor(
             retrying, last_error = True, last_error or unanswered
             continue
         if version < floor:
-            from .daemon_skew import format_426_remediation
-
             raise BridgeClientError(
                 426, f"the bridge daemon now at {endpoint} predates protocol "
                 f"{floor}; not sending the request there"
-                f"{format_426_remediation(endpoint, health=health)}",
+                f"{_format_426_remediation(endpoint, health=health)}",
             )
         if negotiate_http_protocol(version, peer_minimum, required=floor) is None:
-            from .daemon_skew import format_426_remediation
-
-            remediation = format_426_remediation(
+            remediation = _format_426_remediation(
                 endpoint, health=health, client_older=peer_minimum > HTTP_PROTOCOL_VERSION,
             )
             raise BridgeClientError(
@@ -127,13 +179,11 @@ def _request_with_floor(
         for name, minimum in capabilities.items():
             actual = advertised.get(name) if isinstance(advertised, dict) else None
             if type(actual) is not int or actual < minimum:
-                from .daemon_skew import format_426_remediation
-
                 raise BridgeClientError(
                     426, f"the bridge daemon now at {endpoint} does not support "
                     f"required capability {name} version {minimum}; "
                     "the request was not sent"
-                    f"{format_426_remediation(endpoint, health=health)}",
+                    f"{_format_426_remediation(endpoint, health=health)}",
                 )
         if last_error is not None and time.monotonic() >= deadline:
             raise last_error
