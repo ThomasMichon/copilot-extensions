@@ -319,6 +319,33 @@ def test_blocked_wmi_without_fallback_is_explicit(
     assert inspect_instances() == []
 
 
+@pytest.mark.parametrize(
+    ("name", "native_status", "attempted", "diagnostic", "policy_hint"),
+    [
+        ("a" * 255, "returnvalue=21", True, "returnvalue=21", False),
+        ("a" * 254 + "\U0001f600", "returnvalue=21", False, "259 > 258", False),
+        ("short", "returnvalue=2", True, "returnvalue=2", True),
+        ("short", "returnvalue=3", True, "returnvalue=3", True),
+    ],
+)
+def test_wmi_activation_distinguishes_long_paths_from_access_denial(
+    monkeypatch: pytest.MonkeyPatch, name: str, native_status: str, attempted: bool,
+    diagnostic: str, policy_hint: bool,
+) -> None:
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(broker, "_bootstrap_python", lambda: "python.exe")
+    native = Mock(return_value=subprocess.CompletedProcess([], 1, native_status, ""))
+    monkeypatch.setattr(subprocess, "run", native)
+    with pytest.raises(pu.DaemonSpawnError, match=diagnostic) as caught:
+        broker.spawn_brokered_daemon(
+            ["python.exe"], cwd="C:\\" + name, env={}, creationflags=0,
+            log_path="unused.log", stderr_log_path=None,
+        )
+    assert (native.call_count == 1) is attempted
+    assert (broker.WMI_POLICY_HINT in str(caught.value)) is policy_hint
+    assert caught.value.process_created is False and caught.value.cleanup_confirmed
+
+
 @pytest.mark.parametrize("contained", [False, True])
 def test_containment_never_uses_the_broker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, contained: bool,

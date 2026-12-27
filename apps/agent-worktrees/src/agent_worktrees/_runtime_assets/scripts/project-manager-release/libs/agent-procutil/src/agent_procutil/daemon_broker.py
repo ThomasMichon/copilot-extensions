@@ -62,6 +62,13 @@ WMI_POLICY_HINT = (
     "Defender ASR rule 'Block process creations originating from PSExec and "
     "WMI commands'"
 )
+_WINDOWS_CWD_LIMIT = 258
+
+
+class _WmiActivationError(OSError):
+    def __init__(self, detail: str, *, access_denied: bool = False) -> None:
+        super().__init__(detail)
+        self.access_denied = access_denied
 
 
 def _kernel32() -> Any:
@@ -357,6 +364,12 @@ def _resume(process: WindowsDaemonProcess) -> None:
 def _activate(command: list[str], env: dict[str, str], cwd: str, deadline: float) -> int:
     from . import detached_kwargs, no_window_kwargs
 
+    cwd_length = len(cwd.encode("utf-16-le", errors="surrogatepass")) // 2
+    if cwd_length > _WINDOWS_CWD_LIMIT:
+        raise _WmiActivationError(
+            f"working directory exceeds the Windows launch limit ({cwd_length} > {_WINDOWS_CWD_LIMIT} UTF-16 units); "
+            "use a shorter installation root"
+        )
     powershell = Path(os.environ["SystemRoot"]) / (
         r"System32\WindowsPowerShell\v1.0\powershell.exe"
     )
@@ -377,7 +390,10 @@ def _activate(command: list[str], env: dict[str, str], cwd: str, deadline: float
         # that could carry environment or command details.
         status = str(result.stdout or "").strip().splitlines()[-1:] or ["no-status"]
         detail = status[0] if status[0].replace("=", "").replace("_", "").isalnum() else "unknown"
-        raise OSError(f"daemon broker activation failed (Win32_Process.Create {detail[:64]})")
+        raise _WmiActivationError(
+            f"daemon broker activation failed (Win32_Process.Create {detail[:64]})",
+            access_denied=detail in ("returnvalue=2", "returnvalue=3"),
+        )
     try:
         pid = int(result.stdout.strip())
     except ValueError:
@@ -582,9 +598,15 @@ def spawn_brokered_daemon(
         problems.extend("child-" + problem for problem in cleanup)
     if problems:
         if activation_detail:
+            policy_hint = (
+                f"; {WMI_POLICY_HINT}"
+                if isinstance(cause, _WmiActivationError) and cause.access_denied
+                or isinstance(cause, OSError) and getattr(cause, "winerror", None) in (5, 1314)
+                else ""
+            )
             message = (
                 "spawn_daemon: Windows durable launch via WMI Win32_Process.Create "
-                f"failed: {activation_detail}; {WMI_POLICY_HINT}; daemon not started"
+                f"failed: {activation_detail}{policy_hint}; daemon not started"
             )
         else:
             message = (

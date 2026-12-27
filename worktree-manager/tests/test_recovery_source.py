@@ -1165,7 +1165,7 @@ def test_unattributable_engine_uses_native_fresh_installation(
             "posix": {"script": "scripts/construct.sh", "argument": "--from-bundle"},
         }), encoding="utf-8")
     prepared = SimpleNamespace(
-        payload=artifact, install_source=tmp_path / "inputs" if declared else None,
+        payload=artifact, application=None, install_source=tmp_path / "inputs" if declared else None,
     )
     primitive = SimpleNamespace(_current_environment=lambda **kw: ({}, str(tmp_path)))
     monkeypatch.setattr(update_bootstrap, "_policy_sdk", lambda *args: (

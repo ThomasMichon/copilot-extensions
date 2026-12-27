@@ -1946,10 +1946,12 @@ It composes the helpers above, so its flags never drift from them:
   outlive their launcher: installers starting their services, daemon
   self-restart, watchdog/supervisor restarts and a CLI ensuring its own backing
   daemon. CLI-to-CLI calls, bounded helpers and request/tool/test children keep
-  ordinary creation and Jobs; WMI is never a general spawn fallback. A blocked
-  WMI creation (for example the Defender ASR rule "Block process creations
-  originating from PSExec and WMI commands", or a Windows container/silo)
-  raises `DaemonSpawnError` naming that cause. See
+  ordinary creation and Jobs; WMI is never a general spawn fallback. The WMI
+  route refuses a working directory longer than 258 UTF-16 units before
+  launching PowerShell and reports the measured length without exposing the
+  path. A native access-denial or insufficient-privilege result may carry a
+  policy hint; other failures keep their original diagnostic without that
+  suggestion. See
   `docs/patterns/windows-background-process-launch.md`.
   Finite workers keep native breakaway and start the Windows child suspended.
   Both paths use the canonical cleanup-scope checks before admission.
