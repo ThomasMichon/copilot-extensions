@@ -320,6 +320,9 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
             })
         if context.direction == BACKWARD and applied is None:
             refusals.append({"step": "plan", "reason": "no-applied-migration"})
+    write_fence = follow.describe_fence(home)
+    if write_fence["state"] == "unreadable":
+        refusals.append({"step": "drain", "reason": "fence-unreadable"})
     if os.path.lexists(states.suite_root(home) / "maintenance"):
         refusals.append({"step": "maintenance", "reason": "maintenance-active"})
     found = processes.census(context.census_roots(), **context.census_options())
@@ -343,7 +346,7 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
     if incoming_refusal is not None:
         refusals.append(incoming_refusal)
     report = {
-        "direction": context.direction, "home": str(home), "selector": selector,
+        "direction": context.direction, "home": str(home), "selector": selector, "writeFence": write_fence,
         "staged": states.staged_apps(home), "stateMap": state_summary,
         "processes": found.report(),
         "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders],

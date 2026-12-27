@@ -456,6 +456,20 @@ def test_without_a_raised_fence_no_registered_waiter_is_excused(home: Path) -> N
     assert [entry["pid"] for entry in result["processes"]["holders"]] == [4300]
 
 
+def test_plan_and_status_report_an_unreadable_fence_without_changing_it(home: Path) -> None:
+    legacy_profile(home)
+    path = follow.folder(home) / "fence"
+    path.mkdir(parents=True)
+
+    report = run(migration.plan, home, FakeSteps(home), enumerator=_fake())
+    status = detaching.status(home, enumerator=_fake())
+
+    assert not report["ready"]
+    assert report["writeFence"]["state"] == status["writeFence"]["state"] == "unreadable"
+    assert any(r["reason"] == "fence-unreadable" for r in report["refusals"])
+    assert path.is_dir()
+
+
 def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> None:
     # A hook running a payload script under a PATH interpreter names no migrated
     # root; the lease it took before reading the fence makes it a holder unless it

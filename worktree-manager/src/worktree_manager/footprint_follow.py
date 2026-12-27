@@ -322,12 +322,23 @@ def renew_fence(home: Path, migration_id: str, seconds: float, margin: float = 5
     ``False`` once the fence lapsed or is about to: fenced writers may already
     have resumed, so the caller must stop rather than raise it again.
     """
-    fence = read_fence(home)
-    if fence is None or fence["migrationId"] != migration_id:
-        return False
-    if now() + margin >= fence["expiresAt"]:
-        return False
-    return extend_fence(home, migration_id, seconds)
+    delays = (0.05, 0.1)
+    for attempt in range(len(delays) + 1):
+        try:
+            fence = read_fence(home)
+            if fence is None or fence["migrationId"] != migration_id or fence["pid"] != os.getpid():
+                return False
+            observed = now()
+            if observed + margin >= fence["expiresAt"]:
+                return False
+            expires = max(fence["expiresAt"], int(observed + max(1.0, seconds)))
+            _write(folder(home) / "fence", f"{fence['pid']} {expires} {migration_id}\n".encode("ascii"))
+            return True
+        except OSError:
+            if attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+    raise AssertionError("unreachable fence retry")
 
 
 class FenceHeartbeat:
@@ -439,6 +450,18 @@ def read_fence(home: Path) -> dict[str, Any] | None:
     if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
         return None
     return {"pid": int(parts[0]), "expiresAt": int(parts[1]), "migrationId": parts[2]}
+
+
+def describe_fence(home: Path) -> dict[str, Any]:
+    """Report fence evidence without releasing, replacing, or raising a fence."""
+    try:
+        fence = read_fence(home)
+    except OSError:
+        return {"state": "unreadable"}
+    if fence is None:
+        return {"state": "unreadable" if os.path.lexists(folder(home) / "fence") else "absent"}
+    active = now() < fence["expiresAt"] and _alive(fence["pid"])
+    return {"state": "active" if active else "inactive", **fence}
 
 
 def _alive(pid: int) -> bool:
