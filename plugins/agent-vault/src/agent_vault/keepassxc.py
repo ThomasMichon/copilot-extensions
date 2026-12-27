@@ -11,7 +11,13 @@ import uuid
 from collections.abc import Iterator
 
 from agent_procutil import no_window_kwargs
-from .credential_fields import attribute_name, password_write_error
+from .credential_fields import attribute_name
+
+
+def password_write_error(password: str | None) -> str | None:
+    if isinstance(password, str) and ("\n" in password or "\r" in password):
+        return "Passwords must be single-line; encode multi-line values or use an attachment."
+    return None
 
 
 def _staging_title() -> str:

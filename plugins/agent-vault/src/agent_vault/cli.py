@@ -742,7 +742,7 @@ def cmd_unlock(args: Any) -> int:
 
 @ordinary_mutation
 def cmd_add(args: Any) -> int:
-    from .credential_fields import password_write_error
+    from .keepassxc import password_write_error
 
     if not args.generate and (error := password_write_error(args.password)):
         print(f"Error: {error}", file=sys.stderr)

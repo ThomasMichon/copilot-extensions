@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .cache_warm_selection import PASSWORD_ACTIONS
 from .command_transport import Reply, use_password_sender
-from .credential_fields import password_write_error
+from .keepassxc import password_write_error
 from .mutation_client import MutationOutcomeUnknown, MutationSession, run_scoped_mutation
 
 if TYPE_CHECKING:

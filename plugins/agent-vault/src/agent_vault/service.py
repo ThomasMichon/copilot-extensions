@@ -25,7 +25,7 @@ from .cache import PersistentCache
 from .cache_warm import CacheWarmQueue, CacheWarmRuntime as CacheWarmRuntime
 from .unlock_broker import provide_unlock_with_broker
 from . import cache_warm_selection
-from .credential_fields import canonical_field, password_write_error
+from .credential_fields import canonical_field
 from . import __version__ as _PROCESS_VERSION
 from .config import (
     CONFIG_ENV,
@@ -49,7 +49,7 @@ from .config import within_group as _within_group
 from .extensions import ActionContext, UnlockContext, get_registry as get_registry
 from .extensions import StartupContext as StartupContext
 from .gcm import git_credential_action
-from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb
+from .keepassxc import KeePassXCBackend, PasswordMutationAmbiguous, canonical_kpdb, password_write_error
 from .federated_relay import RelayRuntime
 from .prompt import prompt_password
 from .rendezvous import (
