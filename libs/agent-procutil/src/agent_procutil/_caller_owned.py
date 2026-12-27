@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+from os import environ
 from pathlib import Path
 import select
 import signal
@@ -527,8 +528,8 @@ def run(
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
             **(
-                {"target_env": dict(env)}
-                if env is not None and os.name != "nt" and not borrow_parent_scope else {}
+                {"target_env": dict(environ if env is None else env)}
+                if os.name != "nt" and not borrow_parent_scope else {}
             ),
             **({"stdout_fd": stdout_fd} if stdout_fd is not None else {}),
         })

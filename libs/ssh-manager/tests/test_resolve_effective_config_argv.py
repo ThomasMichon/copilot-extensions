@@ -78,3 +78,24 @@ def test_native_probe_receives_the_exact_supplied_environment(
     )
     assert result.returncode == 0
     assert result.stdout == expected and result.stderr == b""
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") and sys.platform != "darwin",
+    reason="the POSIX caller-owned supervisor is not used on Windows",
+)
+def test_native_probe_inherits_environment_before_guardian_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = shutil.which("printenv")
+    if executable is None:
+        pytest.skip("native printenv utility is unavailable")
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.delenv("LC_CTYPE", raising=False)
+    result = run_caller_owned(
+        [executable, "LC_CTYPE"], timeout=5,
+        max_stdout_bytes=4096, max_stderr_bytes=4096, binary=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == result.stderr == b""
