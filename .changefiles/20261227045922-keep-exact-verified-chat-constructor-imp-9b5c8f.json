@@ -1,0 +1,9 @@
+{
+  "comment": "Keep exact verified Chat constructor imports pinned for the construction lease",
+  "changes": [
+    {
+      "plugin": "services/chat",
+      "type": "dev"
+    }
+  ]
+}

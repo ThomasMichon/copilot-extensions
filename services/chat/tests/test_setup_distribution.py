@@ -101,7 +101,7 @@ def test_installed_construction_refuses_foreign_imports_without_mutation(
 import json,sys
 from types import ModuleType
 from agent_chat_service.client import ClientError
-from agent_chat_service.construction import _engine
+from agent_chat_service.construction import _construction_imports, _engine
 names=("versioned_runtime","versioned_runtime_source",
        "installer_dependency_policy","installer_engine_process",
        "installer_wheel_inputs","installer_wheel_snapshot",
@@ -122,6 +122,39 @@ for name in names:
     assert sys.modules[name] is foreign
     assert not any("agent_chat_service."+item in sys.modules for item in names[1:])
     del sys.modules[name]
+if sys.version_info >= (3,11):
+    engine=_engine()
+    alias="installer_engine_short_slot"
+    qualified="agent_chat_service."+alias
+    verified=sys.modules[qualified]
+    for replacement in (None, ModuleType(qualified)):
+        if replacement is None:
+            del sys.modules[qualified]
+        else:
+            sys.modules[qualified]=replacement
+        try:
+            with _construction_imports(engine):
+                raise AssertionError("altered cached module reached construction")
+        except ClientError as error:
+            assert error.code=="construction_import_conflict"
+        assert sys.modules.get(qualified) is replacement
+        assert alias not in sys.modules
+        sys.modules[qualified]=verified
+    foreign=ModuleType(alias)
+    sys.modules[alias]=foreign
+    try:
+        with _construction_imports(engine):
+            raise AssertionError("an occupied module name was lent")
+    except ClientError as error:
+        assert error.code=="construction_import_conflict"
+    assert sys.modules.pop(alias) is foreign
+    try:
+        with _construction_imports(engine):
+            assert sys.modules[alias] is verified
+            raise RuntimeError("controlled constructor error")
+    except RuntimeError as error:
+        assert str(error)=="controlled constructor error"
+    assert alias not in sys.modules and _engine() is engine
 print(json.dumps({"foreign_imports_preserved":len(names)}))
 """
     assert json.loads(installed_chat.run(
@@ -218,6 +251,10 @@ with client_candidate(root,"0.1.0+client",**arguments) as candidate:
     assert (candidate.frozen_plugin/"_standalone_runtime_build.py").is_file()
     frozen=candidate.frozen_plugin
 assert not frozen.exists()
+assert not any(name in sys.modules for name in (
+    "installer_engine", "installer_dependency_policy", "installer_dependency_config",
+    "installer_engine_health", "installer_engine_short_slot", "versioned_runtime",
+))
 assert runtime.current_version(root) is None
 with client_candidate(root,"0.1.0+client",**{
     **arguments,"uv":root/"absent-uv","python":root/"absent-python",

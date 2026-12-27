@@ -5,16 +5,18 @@ This is an internal setup seam, not installation ownership or release selection.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 import hashlib
 import importlib as importlib
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import os
 from pathlib import Path
 import sys as sys
 import threading
 from types import ModuleType
-from typing import Any, Iterator, TYPE_CHECKING
+from typing import Any, Iterator, NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from installer_engine import ReadyCandidate
@@ -22,8 +24,22 @@ if TYPE_CHECKING:
 from .catalog import _path_key, _resource, installed_catalog
 from .client import ClientError
 
-_ENGINE: ModuleType | None = None
-_IMPORT_LOCK = threading.Lock()
+class _Constructor(NamedTuple):
+    engine: ModuleType
+    qualified: tuple[tuple[str, ModuleType], ...]
+    aliases: tuple[tuple[str, ModuleType], ...]
+
+
+_ENGINE: _Constructor | None = None
+_IMPORT_LOCK = threading.RLock()
+_INSTALLER_NAMES = (
+    "versioned_runtime", "versioned_runtime_source",
+    "installer_engine_process", "installer_dependency_policy",
+    "installer_wheel_inputs", "installer_wheel_snapshot",
+    "installer_provider_roots",
+    "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
+    "installer_engine_short_slot",
+)
 _CLIENT_PACKAGES = ("agent-endpoint-rendezvous", "agent-procutil")
 _SERVICE_PACKAGES = (*_CLIENT_PACKAGES, "agent-single-instance-lease")
 _BOOTSTRAP = {
@@ -38,6 +54,18 @@ _BOOTSTRAP = {
 }
 
 
+def _import_conflict() -> ClientError:
+    return ClientError(
+        "construction_import_conflict",
+        "Chat setup requires its own installed construction resources without foreign bindings.",
+    )
+
+
+def _check_bound(constructor: _Constructor) -> None:
+    if any(sys.modules.get(name) is not module for name, module in constructor.qualified):
+        raise _import_conflict()
+
+
 def _engine() -> ModuleType:
     global _ENGINE
     if sys.version_info < (3, 11):
@@ -47,55 +75,90 @@ def _engine() -> ModuleType:
     installed_catalog()
     with _IMPORT_LOCK:
         if _ENGINE is not None:
-            return _ENGINE
+            _check_bound(_ENGINE)
+            return _ENGINE.engine
         root = Path(__file__).parent
-        aliases = {}
-        loaded = []
-        names = (
-            "versioned_runtime", "versioned_runtime_source",
-            "installer_engine_process", "installer_dependency_policy",
-            "installer_wheel_inputs", "installer_wheel_snapshot",
-            "installer_provider_roots",
-            "installer_source_wheel_cache", "installer_source_build", "installer_engine_health",
-            "installer_engine_short_slot",
-        )
-        if any(name in sys.modules for name in names):
-            raise ClientError(
-                "construction_import_conflict",
-                "Chat setup requires a process without another canonical installer loaded.",
-            )
+        aliases: dict[str, ModuleType] = {}
+        loaded: dict[str, ModuleType] = {}
+        lent: dict[str, ModuleType] = {}
+        borrowed = (*_INSTALLER_NAMES, "installer_engine", "installer_dependency_config")
+        if any(name in sys.modules for name in borrowed):
+            raise _import_conflict()
         try:
-            aliases["versioned_runtime"] = importlib.import_module(
-                "agent_chat_service._versioned_runtime",
-            )
-            for name in (*names[1:], "installer_engine"):
+            runtime = importlib.import_module("agent_chat_service._versioned_runtime")
+            spec = runtime.__spec__
+            origin = getattr(runtime, "__file__", None)
+            expected = _path_key(root / "_versioned_runtime.py")
+            if (
+                spec is None or spec.name != "agent_chat_service._versioned_runtime"
+                or not isinstance(spec.loader, SourceFileLoader) or spec.origin is None
+                or _path_key(Path(spec.origin)) != expected
+                or not isinstance(origin, str) or _path_key(Path(origin)) != expected
+            ):
+                raise _import_conflict()
+            aliases["versioned_runtime"] = runtime
+            for name in (*_INSTALLER_NAMES[1:], "installer_engine"):
                 qualified = "agent_chat_service." + name
                 if qualified in sys.modules:
-                    raise ClientError(
-                        "construction_import_conflict",
-                        "Chat setup requires its own installed construction resources.",
-                    )
+                    raise _import_conflict()
                 spec = importlib.util.spec_from_file_location(qualified, root / (name + ".py"))
                 if spec is None or spec.loader is None:
-                    raise ClientError(
-                        "construction_unavailable", "Installed Chat construction is unavailable.",
-                    )
+                    raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
                 module = importlib.util.module_from_spec(spec)
-                loaded.append(qualified)
-                sys.modules[qualified] = module
-                for alias, resource in aliases.items():
-                    sys.modules[alias] = resource
+                _lend_names(((qualified, module),), loaded)
+                _lend_names(aliases.items(), lent)
                 spec.loader.exec_module(module)
                 aliases[name] = module
-            _ENGINE = aliases["installer_engine"]
+            aliases["installer_dependency_config"] = aliases["installer_dependency_policy"]._configuration
+            constructor = _Constructor(
+                aliases["installer_engine"],
+                (("agent_chat_service._versioned_runtime", runtime), *loaded.items()),
+                tuple(aliases.items()),
+            )
+            _check_bound(constructor)
+            _ENGINE = constructor
         except BaseException:
-            for name in loaded:
-                sys.modules.pop(name, None)
+            _restore_names(loaded.items())
             raise
         finally:
-            for name in names:
-                sys.modules.pop(name, None)
-        return _ENGINE
+            _restore_names(lent.items())
+        return constructor.engine
+
+
+def _lend_names(bindings: Iterable[tuple[str, ModuleType]], lent: dict[str, ModuleType]) -> None:
+    for name, module in bindings:
+        if name in lent:
+            if lent[name] is not module or sys.modules.get(name) is not module:
+                raise _import_conflict()
+        else:
+            if name in sys.modules or sys.modules.setdefault(name, module) is not module:
+                raise _import_conflict()
+            lent[name] = module
+
+
+def _restore_names(bindings: Iterable[tuple[str, ModuleType]]) -> None:
+    for name, module in bindings:
+        if sys.modules.get(name) is module:
+            del sys.modules[name]
+
+
+@contextmanager
+def _construction_imports(engine: ModuleType) -> Iterator[None]:
+    # Deferred imports use ordinary names only during the finite constructor.
+    # Bind the original verified objects, never objects looked up from the cache.
+    with _IMPORT_LOCK:
+        constructor = _ENGINE
+        if constructor is None or constructor.engine is not engine:
+            raise _import_conflict()
+        _check_bound(constructor)
+        if any(name in sys.modules for name, _module in constructor.aliases):
+            raise _import_conflict()
+        lent: dict[str, ModuleType] = {}
+        try:
+            _lend_names(constructor.aliases, lent)
+            yield
+        finally:
+            _restore_names(lent.items())
 
 
 def _client_slot() -> Path:
@@ -203,7 +266,7 @@ def client_candidate(
         from installer_engine import numbered_candidate
     else:
         numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
+    with _construction_imports(engine), numbered_candidate(
         root, version, plugin=project, uv=uv, base_python=python,
         extras=("client",), local_packages=_CLIENT_PACKAGES,
         health_module="agent_chat_service.construction", health_callable="validate_client",
@@ -229,7 +292,7 @@ def service_candidate(
         from installer_engine import numbered_candidate
     else:
         numbered_candidate = engine.numbered_candidate
-    with numbered_candidate(
+    with _construction_imports(engine), numbered_candidate(
         root, version, plugin=project, uv=uv, base_python=python,
         extras=("service",), local_packages=_SERVICE_PACKAGES,
         health_module="agent_chat_service.construction", health_callable="validate_service",
