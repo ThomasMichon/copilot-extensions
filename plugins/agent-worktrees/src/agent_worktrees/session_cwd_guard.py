@@ -136,16 +136,21 @@ class OwnershipSnapshot:
         cached = self._cache.get(norm)
         if cached is not None:
             return cached
-        result: tuple[OwnerKind, str | None, str, str] = ("none", None, "", "")
-        for _nlen, wnorm, project_name, wt_id, raw_path in self.worktrees:
+        best_wt: tuple[int, str | None, str, str] | None = None
+        for nlen, wnorm, project_name, wt_id, raw_path in self.worktrees:
             if _norm_within(norm, wnorm):
-                result = ("worktree", project_name, wt_id, raw_path)
+                best_wt = (nlen, project_name, wt_id, raw_path)
                 break
-        if result[0] == "none":
-            for _nlen, anorm, repo_name, raw_anchor in self.anchors:
-                if _norm_within(norm, anorm):
-                    result = ("anchor", None, repo_name, raw_anchor)
-                    break
+        best_anchor: tuple[int, str, str] | None = None
+        for nlen, anorm, repo_name, raw_anchor in self.anchors:
+            if _norm_within(norm, anorm):
+                best_anchor = (nlen, repo_name, raw_anchor)
+                break
+        result: tuple[OwnerKind, str | None, str, str] = ("none", None, "", "")
+        if best_anchor is not None and (best_wt is None or best_anchor[0] > best_wt[0]):
+            result = ("anchor", None, best_anchor[1], best_anchor[2])
+        elif best_wt is not None:
+            result = ("worktree", best_wt[1], best_wt[2], best_wt[3])
         self._cache[norm] = result
         return result
 
@@ -175,6 +180,12 @@ def build_ownership_snapshot(
         active_dir_key = f"{_normalize_path(str(tdir))}:{mtime}"
     except Exception:
         active_dir_key = ""
+    try:
+        reg_path = cfg.install_dir() / "projects.yaml"
+        reg_mtime = reg_path.stat().st_mtime_ns if reg_path.exists() else 0
+        active_dir_key = f"{active_dir_key}|reg:{reg_mtime}"
+    except Exception:
+        pass
     now = time.monotonic()
     if use_cache:
         with _snapshot_lock:
@@ -256,10 +267,10 @@ def cwd_matches_foreign_checkout(
         ):
             return False, ""
         return True, f"cwd belongs to tracked worktree '{owner_name}'"
-    if cwd_within(cwd, target_worktree_path):
-        return False, ""
     if kind == "anchor":
         return True, f"cwd belongs to repository anchor for '{owner_name}'"
+    if cwd_within(cwd, target_worktree_path):
+        return False, ""
     return False, ""
 
 
@@ -286,13 +297,13 @@ def check_registration_admission(
     record = _load_target_record(worktree_id)
     if record is None or not record.worktree_path:
         return None
-    target_project = cfg.active_project() or record.repo or None
+    target_project = record.repo or cfg.active_project() or None
     ownership = snapshot
 
     def _get_snapshot() -> OwnershipSnapshot:
         nonlocal ownership
         if ownership is None:
-            ownership = build_ownership_snapshot(target_project)
+            ownership = build_ownership_snapshot(target_project, use_cache=True)
         return ownership
 
     if cwd:
@@ -404,6 +415,14 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
             return {
                 "error": "validation",
                 "message": f"session '{session_id}' is not registered on worktree '{record.worktree_id}'",
+            }
+        if entry.state in tracking._CONCLUDED_SESSION_STATES:
+            return {
+                "error": "validation",
+                "message": (
+                    f"session '{session_id}' on worktree '{record.worktree_id}' "
+                    f"is already '{entry.state}'"
+                ),
             }
         current_recorded_cwd = _read_workspace_cwd(session_id, session_state_dir=state_dir)
         current_rep_cwd = (
@@ -561,6 +580,11 @@ def reconcile_foreign_session_registration(
             raise ValueError(
                 f"session '{session_id}' is not registered on worktree '{snapshot.worktree_id}'"
             )
+        if entry.state in tracking._CONCLUDED_SESSION_STATES:
+            raise ValueError(
+                f"session '{session_id}' on worktree '{snapshot.worktree_id}' "
+                f"is already '{entry.state}'"
+            )
         recorded_cwd = _read_workspace_cwd(
             session_id, session_state_dir=session_state_dir,
         )
@@ -635,6 +659,7 @@ def reconcile_foreign_session_registration(
             boot_wait_s=0.0,
         )
         if result.get("ok") is True:
+            invalidate_ownership_snapshot_cache()
             return result
         err = result.get("error")
         message = str(result.get("message") or "foreign session reconciliation failed")

@@ -18,6 +18,14 @@ def _override(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
     return local
 
 
+_pre_routing_cwd: str | None = None
+
+
+def pre_routing_cwd() -> str | None:
+    """Return the process CWD captured before explicit ``-p`` routing chdir'd to an anchor."""
+    return _pre_routing_cwd
+
+
 def resolve_invocation_project(
     args_list: list[str],
     explicit: str | None,
@@ -25,6 +33,8 @@ def resolve_invocation_project(
     contains_cwd: Callable[[Any], bool],
     is_no_project: Callable[[list[str]], bool],
 ) -> bool:
+    global _pre_routing_cwd
+    _pre_routing_cwd = None
     if args_list[:1] == ["doctor"] and any(
         option.startswith("--rec") and "--recovery-report".startswith(option)
         for option in (arg.partition("=")[0] for arg in args_list[1:])
@@ -62,9 +72,10 @@ def resolve_invocation_project(
         cfg.set_active_project(project)
         if explicit and assumed is not None and not contains_cwd(assumed):
             try:
+                _pre_routing_cwd = os.getcwd()
                 os.chdir(assumed)
             except OSError:
-                pass
+                _pre_routing_cwd = None
     return bool(cfg.active_project())
 
 

@@ -611,9 +611,11 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
             f"'{wdir}' is not inside a tracked worktree; pass --worktree-dir "
             "pointing at the worktree checkout (or --worktree-id)", exit_code=3,
         )
+    from . import invocation_project
+    admission_cwd = explicit_wdir or invocation_project.pre_routing_cwd() or os.getcwd()
     refusal = session_cwd_guard.check_registration_admission(
         session_id=session_id, worktree_id=wt_id,
-        cwd=wdir, selector_kind="env-binding",
+        cwd=admission_cwd, selector_kind="env-binding",
     )
     if refusal is not None:
         return output._json_error(refusal, exit_code=3)
