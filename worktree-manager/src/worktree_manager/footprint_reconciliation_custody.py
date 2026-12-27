@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -19,17 +20,42 @@ from . import footprint_migration_services as services
 from . import footprint_migration_state as states
 
 
-def _scope() -> str | None:
+_BOOT_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def _scope(home: Path) -> dict[str, str] | None:
+    transient: dict[str, str]
     try:
         if sys.platform.startswith("linux") and os.readlink("/proc/self") == str(os.getpid()):
-            domain = birth_identity(os.getpid()).rsplit(":", 1)[0]
+            _, boot, namespace, _ = birth_identity(os.getpid()).split(":")
+            machine = Path("/etc/machine-id").read_text("ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{32}", machine) or machine == "0" * 32 or not _BOOT_ID.fullmatch(boot):
+                return None
+            profile = home.resolve()
+            stable = f"linux:{machine}:{profile}:{profile.stat().st_ino}"
+            transient = {"boot": boot, "pidNamespace": namespace}
         elif sys.platform == "win32":
-            domain = ":".join(("windows", *path_identity(Path.home())))
+            stable = ":".join(("windows", *path_identity(home)))
+            transient = {}
         else:
             return None
-        return hashlib.sha256(f"{socket.gethostname()}:{domain}".encode()).hexdigest()
+        domain = hashlib.sha256(f"{socket.gethostname()}:{stable}".encode()).hexdigest()
+        return {"domain": domain, **transient}
     except (OSError, ValueError):
         return None
+
+
+def _retired_boot(previous: Any, current: dict[str, str]) -> str | None:
+    if not isinstance(previous, dict) or previous.get("domain") != current["domain"]:
+        return None
+    before, after = previous.get("boot"), current.get("boot")
+    if (
+        isinstance(before, str) and isinstance(after, str) and before != after
+        and _BOOT_ID.fullmatch(before) is not None and _BOOT_ID.fullmatch(after) is not None
+        and isinstance(previous.get("pidNamespace"), str) and bool(previous["pidNamespace"])
+    ):
+        return before
+    return None
 
 
 def _capture_birth(pid: int, start: int) -> str | None:
@@ -41,7 +67,7 @@ def _capture_birth(pid: int, start: int) -> str | None:
 
 
 def capture(
-    steps: list[dict[str, Any]], *, forwarding_enabled: bool, session_hosts: list[Path],
+    home: Path, steps: list[dict[str, Any]], *, forwarding_enabled: bool, session_hosts: list[Path],
 ) -> dict[str, Any]:
     drains = [step["result"] for step in steps if step.get("step") == "drain"]
     owners: set[tuple[int, str]] = set()
@@ -60,20 +86,24 @@ def capture(
             else:
                 owners.add((pid, birth))
     return {
-        "version": 1, "admissionHold": 1, "scope": _scope(), "complete": complete,
+        "version": 2, "admissionHold": 1, "scope": _scope(home), "complete": complete,
         "writers": [{"pid": pid, "birth": birth} for pid, birth in sorted(owners)],
     }
 
 
-def original_writers(custody: Any) -> list[dict[str, Any]] | None:
+def original_writers(home: Path, custody: Any) -> list[dict[str, Any]] | None:
     """Return blockers, or None when capture cannot prove a complete cohort."""
-    scope = _scope()
+    scope = _scope(home)
     if (
-        scope is None or not isinstance(custody, dict) or custody.get("version") != 1
+        scope is None or not isinstance(custody, dict) or custody.get("version") != 2
         or custody.get("admissionHold") != 1
-        or custody.get("scope") != scope or custody.get("complete") is not True
+        or custody.get("complete") is not True
         or not isinstance(custody.get("writers"), list)
     ):
+        return None
+    previous = custody.get("scope")
+    retired_boot = _retired_boot(previous, scope)
+    if previous != scope and retired_boot is None:
         return None
     blockers = []
     for item in custody["writers"]:
@@ -82,6 +112,10 @@ def original_writers(custody: Any) -> list[dict[str, Any]] | None:
         pid, birth = item.get("pid"), item.get("birth")
         if type(pid) is not int or not 0 < pid < 2**31 or not isinstance(birth, str) or not birth:
             return None
+        if retired_boot is not None:
+            if not birth.startswith(f"linux:{retired_boot}:"):
+                return None
+            continue
         status = identity_state(pid, birth)
         if status not in {"dead", "reused"}:
             blockers.append({"pid": pid, "state": status})

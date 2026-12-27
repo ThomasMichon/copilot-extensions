@@ -830,7 +830,7 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
         journal["reconciliationCustody"] = reconciliation.capture(
-            context.steps, forwarding_enabled=shims.shims_enabled(context.legacy_shims),
+            home, context.steps, forwarding_enabled=shims.shims_enabled(context.legacy_shims),
             session_hosts=[root / "psmux" for root in context.census_roots()],
         )
         context.emit("copy: started")

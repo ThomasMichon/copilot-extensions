@@ -24,7 +24,7 @@ from worktree_manager.atomic_no_replace import move_no_replace
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
-    monkeypatch.setattr(custody, "_scope", lambda: "fixture-process-domain")
+    monkeypatch.setattr(custody, "_scope", lambda _home: {"domain": "fixture-process-domain"})
     target = isolate_home(tmp_path, monkeypatch)
     legacy_profile(target)
     return target
@@ -315,6 +315,54 @@ def test_settlement_ignores_new_edits_to_already_indexed_exchanges(
     assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
     assert (legacy / first).read_text("utf-8") == "newer selected edit\n"
     assert (legacy / second).read_text("utf-8") == "reconciled\n"
+
+
+def test_settlement_proves_old_cohort_gone_after_a_same_profile_reboot(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, selected, relative = _paths(home)
+    old_boot, new_boot = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
+    scope = {"domain": "fixture-profile", "boot": old_boot, "pidNamespace": "4026531836"}
+    monkeypatch.setattr(custody, "_scope", lambda _home: scope.copy())
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    captured = journal(applied)
+    captured["reconciliationCustody"]["writers"] = [{"pid": 42, "birth": f"linux:{old_boot}:4026531836:19"}]
+    states.write_journal(home, captured)
+    monkeypatch.setattr(custody, "identity_state", lambda _pid, _birth: "dead")
+    write(legacy / relative, "late update\n")
+    before = _preview(home)
+    publish = reconciliation._publish
+
+    def unconfirmed(*args: Any) -> None:
+        publish(*args)
+        raise OSError("fixture: write completed, readback unavailable")
+
+    monkeypatch.setattr(reconciliation, "_publish", unconfirmed)
+    result = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert result["outcome"] == "failed" and follow.reconciliation_held(home)
+
+    scope["pidNamespace"] = "4026532555"
+    assert _preview(home)["reason"] == "legacy-writer-custody-unproved"
+    scope.update(boot=new_boot, domain="different-profile")
+    assert _preview(home)["reason"] == "legacy-writer-custody-unproved"
+    scope["domain"] = "fixture-profile"
+
+    def cannot_compare_old_pids(*_args: Any) -> Any:
+        pytest.fail("the old boot's PIDs must not be probed in the new kernel")
+
+    monkeypatch.setattr(custody, "identity_state", cannot_compare_old_pids)
+    live = processes.ProcessInfo(42, None, sys.executable, f'python "{legacy / "writer.py"}"', started=19)
+    blocked = reconciliation.reconcile(home, None, None, enumerator=lambda: [live])
+    assert blocked["reason"] == "writers-still-running"
+    preview = _preview(home)
+    settled = reconciliation.reconcile(
+        home, preview["settlementFingerprint"], "fixture", enumerator=list, settle=True,
+    )
+    assert settled["outcome"] == "settled" and settled["confirmed"] == 1
+    assert (selected / relative).read_text("utf-8") == "late update\n"
+    assert not follow.reconciliation_held(home)
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
 
 
 @pytest.mark.parametrize("new_record", (False, True), ids=("existing-record", "new-record"))

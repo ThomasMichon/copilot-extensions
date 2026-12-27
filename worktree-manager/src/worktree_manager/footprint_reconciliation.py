@@ -52,7 +52,7 @@ def _refusal(home: Path, journal: dict[str, Any], *, fence: str | None) -> dict[
         return {"reason": "reconciliation-fence-lost"}
     if os.path.lexists(follow.recovery_path(home)):
         return {"reason": "selector-recovery-record-present"}
-    blockers = custody.original_writers(journal.get("reconciliationCustody"))
+    blockers = custody.original_writers(home, journal.get("reconciliationCustody"))
     if blockers is None:
         return {"reason": "legacy-writer-custody-unproved"}
     if blockers:

@@ -105,8 +105,10 @@ worktree-manager footprint reconcile --confirm <fingerprint> --owner-session <se
 
 Confirmation is an installation-owner action, not an automatic migration
 or a side effect of `--plan` or `--status`. It requires the original held-over
-writers to have exited, the same native process domain, and no active runner,
-maintenance, or writer in the affected roots. Older migrations without writer
+writers to have exited and no active runner, maintenance, or writer in the
+affected roots. Linux/WSL can also prove the old cohort is gone after a reboot
+of the same verified machine and profile. A different PID namespace during
+the same boot is not proof of exit. Older migrations without writer
 custody cannot use confirmed reconciliation. This first writer-custody
 contract supports Linux/WSL and native Windows profiles. Recheck the preview
 if custody, the selector, or any compared file changes.
