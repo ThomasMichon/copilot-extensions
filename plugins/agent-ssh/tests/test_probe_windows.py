@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,11 +15,14 @@ from agent_ssh import probe
 
 
 @pytest.mark.parametrize("returncode", [0, 255])
-def test_windows_probe_uses_owned_profile_launcher(monkeypatch, returncode):
+def test_windows_probe_uses_owned_profile_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+) -> None:
     config = config_sources.SSHConfig("target", effective_config=(("proxyjump", "jump"),))
-    sources = []
+    sources: list[tuple[str, dict[str, Any]]] = []
 
-    def source(name, **kwargs):
+    def source(name: str, **kwargs: Any) -> SimpleNamespace:
         sources.append((name, kwargs))
         return SimpleNamespace(get_ssh_config=lambda: config)
 
@@ -25,7 +30,7 @@ def test_windows_probe_uses_owned_profile_launcher(monkeypatch, returncode):
     spawn = AsyncMock(return_value=child)
     cleanup = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda name: "selected-ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "selected-ssh")
     monkeypatch.setattr(config_sources, "SSHProfileSource", source)
     monkeypatch.setattr(proxy, "create_ssh_subprocess", spawn)
     monkeypatch.setattr(process, "terminate_ssh_process_tree", cleanup)
@@ -33,18 +38,21 @@ def test_windows_probe_uses_owned_profile_launcher(monkeypatch, returncode):
     assert sources == [("target", {
         "config_file": None, "resolve_timeout": 8, "ssh_executable": "selected-ssh",
     })]
+    assert spawn.await_args is not None
     assert spawn.await_args.args[0] == "selected-ssh"
     assert spawn.await_args.args[-2:] == ("target", "exit 0")
     assert spawn.await_args.kwargs["config"] is config
     cleanup.assert_awaited_once_with(child)
 
 
-def test_windows_probe_deadline_waits_for_owned_cleanup(monkeypatch):
+def test_windows_probe_deadline_waits_for_owned_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = config_sources.SSHConfig("target")
     child = SimpleNamespace(wait=AsyncMock(side_effect=asyncio.TimeoutError))
     cleanup = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda name: "ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
     monkeypatch.setattr(
         config_sources, "SSHProfileSource",
         lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
@@ -55,11 +63,13 @@ def test_windows_probe_deadline_waits_for_owned_cleanup(monkeypatch):
     cleanup.assert_awaited_once_with(child)
 
 
-def test_windows_probe_cleanup_error_is_not_unreachable(monkeypatch):
+def test_windows_probe_cleanup_error_is_not_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = config_sources.SSHConfig("target")
     child = SimpleNamespace(wait=AsyncMock(return_value=0))
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda name: "ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
     monkeypatch.setattr(
         config_sources, "SSHProfileSource",
         lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
@@ -73,14 +83,16 @@ def test_windows_probe_cleanup_error_is_not_unreachable(monkeypatch):
         probe.probe_alias("target", 8)
 
 
-def test_windows_probe_configuration_error_does_not_launch(monkeypatch):
+def test_windows_probe_configuration_error_does_not_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     spawn = AsyncMock()
 
-    def invalid():
+    def invalid() -> config_sources.SSHConfig:
         raise ValueError("invalid profile")
 
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda name: "ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
     monkeypatch.setattr(
         config_sources, "SSHProfileSource",
         lambda *args, **kwargs: SimpleNamespace(get_ssh_config=invalid),
@@ -91,7 +103,9 @@ def test_windows_probe_configuration_error_does_not_launch(monkeypatch):
     spawn.assert_not_awaited()
 
 
-def test_windows_probe_refuses_an_unpaired_old_library_before_launch(monkeypatch):
+def test_windows_probe_refuses_an_unpaired_old_library_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     spawn = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
     monkeypatch.delattr(proxy, "WINDOWS_OWNED_PROBE_VERSION")
@@ -102,7 +116,10 @@ def test_windows_probe_refuses_an_unpaired_old_library_before_launch(monkeypatch
 
 
 @pytest.mark.parametrize("support", [None, True, 1.0, 0, 2, "1"])
-def test_windows_probe_refuses_invalid_contract_declarations(monkeypatch, support):
+def test_windows_probe_refuses_invalid_contract_declarations(
+    monkeypatch: pytest.MonkeyPatch,
+    support: object,
+) -> None:
     spawn = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
     monkeypatch.setattr(proxy, "WINDOWS_OWNED_PROBE_VERSION", support)
@@ -113,7 +130,10 @@ def test_windows_probe_refuses_invalid_contract_declarations(monkeypatch, suppor
 
 
 @pytest.mark.parametrize("timeout", [0, -1])
-def test_windows_probe_refuses_an_unbounded_deadline_before_launch(monkeypatch, timeout):
+def test_windows_probe_refuses_an_unbounded_deadline_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: int,
+) -> None:
     spawn = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
     monkeypatch.setattr(proxy, "create_ssh_subprocess", spawn)
@@ -122,11 +142,13 @@ def test_windows_probe_refuses_an_unbounded_deadline_before_launch(monkeypatch, 
     spawn.assert_not_awaited()
 
 
-def test_windows_probe_detail_captures_and_sanitizes_stderr_pipe(monkeypatch):
+def test_windows_probe_detail_captures_and_sanitizes_stderr_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = config_sources.SSHConfig("target")
     created: list[object] = []
 
-    async def fake_spawn(*_args, **_kwargs):
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
         stderr = asyncio.StreamReader()
         stderr.feed_data(
             b"ssh-proxy: tunnel down token=secret123\r\n"
@@ -139,7 +161,7 @@ def test_windows_probe_detail_captures_and_sanitizes_stderr_pipe(monkeypatch):
 
     cleanup = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
     monkeypatch.setattr(
         config_sources, "SSHProfileSource",
         lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
@@ -155,14 +177,55 @@ def test_windows_probe_detail_captures_and_sanitizes_stderr_pipe(monkeypatch):
     cleanup.assert_awaited_once_with(created[0])
 
 
-def test_windows_probe_detail_retries_transient_timeout_and_recovers(monkeypatch):
+def test_windows_probe_detail_surfaces_brokered_proxy_stderr_and_stops_on_auth_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = config_sources.SSHConfig("target")
+    spawns = 0
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal spawns
+        spawns += 1
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(b"Connection closed by UNKNOWN port 65535\r\n")
+        stderr.feed_eof()
+        return SimpleNamespace(wait=AsyncMock(return_value=255), stderr=stderr)
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(
+        config_sources, "SSHProfileSource",
+        lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),
+    )
+    monkeypatch.setattr(proxy, "create_ssh_subprocess", fake_spawn)
+    monkeypatch.setattr(
+        proxy,
+        "take_proxy_stderr",
+        lambda _proc: b'ssh-proxy: Permission denied token="quoted-secret"\r\n',
+    )
+    monkeypatch.setattr(process, "terminate_ssh_process_tree", cleanup)
+
+    result = probe.probe_alias_detail("target", 8, retries=2, retry_delay=0.0)
+    assert result.reachable is False
+    assert result.attempts == 1
+    assert spawns == 1
+    assert "Permission denied" in result.reason
+    assert "quoted-secret" not in result.reason
+    assert "token=[REDACTED]" in result.reason
+    assert "Connection closed by UNKNOWN" not in result.reason
+
+
+def test_windows_probe_detail_retries_transient_timeout_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = config_sources.SSHConfig("target")
     first = SimpleNamespace(wait=AsyncMock(side_effect=asyncio.TimeoutError))
     second = SimpleNamespace(wait=AsyncMock(return_value=0))
     spawn = AsyncMock(side_effect=[first, second])
     cleanup = AsyncMock()
     monkeypatch.setattr(probe, "IS_WINDOWS", True)
-    monkeypatch.setattr(probe.shutil, "which", lambda _name: "ssh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "ssh")
     monkeypatch.setattr(
         config_sources, "SSHProfileSource",
         lambda *args, **kwargs: SimpleNamespace(get_ssh_config=lambda: config),

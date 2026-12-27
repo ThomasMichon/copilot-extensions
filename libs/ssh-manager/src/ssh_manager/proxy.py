@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -211,6 +212,13 @@ class _ProxyBroker:
         self._child_jobs: set[JobHandle] = set()
         self._used = False
         self._close_task: asyncio.Task[Any] | None = None
+        self._stderr_tail = bytearray()
+
+    def captured_stderr(self) -> bytes:
+        """Return bounded stderr collected from the brokered proxy child."""
+        if self._redact:
+            return b""
+        return bytes(self._stderr_tail)
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -265,6 +273,9 @@ class _ProxyBroker:
             while chunk := await stream.read(4096):
                 stderr_tail.extend(chunk)
                 del stderr_tail[:-4096]
+                if not self._redact:
+                    self._stderr_tail.extend(chunk)
+                    del self._stderr_tail[:-4096]
 
         try:
             capability = await asyncio.wait_for(
@@ -477,6 +488,20 @@ async def _watch_process(process: asyncio.subprocess.Process) -> None:
 
 _WATCHERS: set[asyncio.Task[Any]] = set()
 _OWNER_JOB_WATCHERS: set[asyncio.Task[Any]] = set()
+_PROCESS_BROKERS: weakref.WeakKeyDictionary[asyncio.subprocess.Process, _ProxyBroker] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def take_proxy_stderr(process: asyncio.subprocess.Process) -> bytes:
+    """Return and clear bounded proxy stderr captured for *process*, if any."""
+    try:
+        broker = _PROCESS_BROKERS.pop(process, None)
+    except TypeError:
+        return b""
+    if broker is None:
+        return b""
+    return broker.captured_stderr()
 
 
 def _watcher_done(task: asyncio.Task[Any], *, redact: bool = False) -> None:
@@ -735,6 +760,9 @@ async def _create_prepared_ssh(
     except BaseException:
         await broker.close()
         raise
+    if not redact:
+        with contextlib.suppress(TypeError):
+            _PROCESS_BROKERS[process] = broker
     register_process_cleanup(process, broker.close, **({"redact": True} if redact else {}))
     watcher = asyncio.create_task(
         redacted_body(redact, "proxy cleanup", partial(_watch_process, process)),

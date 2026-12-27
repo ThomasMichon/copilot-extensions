@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import IO, Any, TypeVar
 
 from agent_procutil import no_window_flags
 
@@ -24,17 +27,20 @@ MAX_RETRY_DELAY = 4.0
 _STDERR_TAIL_BYTES = 8192
 _MAX_DIAGNOSTIC_CHARS = 200
 _STDERR_DRAIN_GRACE_SECONDS = 0.5
+_ROOT_EXIT_POLL_SECONDS = 0.05
+_PGROUP_SETTLE_TIMEOUT_SECONDS = 2.0
 
 _R = TypeVar("_R")
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CRED_VALUE_RE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'\"]+)"""
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization\s*:\s*(?:(?:bearer|basic)\s+)?|bearer\s+)[^\s,;'\"]+"
+    rf"(?i)\b(authorization\s*:\s*(?:(?:bearer|basic)\s+)?|bearer\s+){_CRED_VALUE_RE}"
 )
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)"
-    r"\s*([=:])\s*[^\s,;'\"]+"
+    rf"\s*([=:])\s*{_CRED_VALUE_RE}"
 )
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
 _HOME_PATH_RE = re.compile(
@@ -57,6 +63,13 @@ _NON_RETRYABLE_RE = re.compile(
     r"|host key verification failed"
     r"|remote host identification has changed"
     r"|bad configuration option"
+    r"|bad owner or permissions on"
+    r"|bad port\b"
+    r"|invalid (?:user|hostname|port)\b"
+    r"|garbage at end of line"
+    r"|missing argument"
+    r"|unterminated quote"
+    r"|can't open user config file"
     r"|no such identity"
     r"|permissions .+ are too open"
     r")"
@@ -176,6 +189,144 @@ async def _drain_stderr_tail(stream: asyncio.StreamReader, buf: bytearray) -> No
         return
 
 
+def _drain_sync_stderr_tail(stream: IO[bytes], buf: bytearray) -> None:
+    try:
+        while chunk := stream.read(4096):
+            buf.extend(chunk)
+            if len(buf) > _STDERR_TAIL_BYTES:
+                del buf[:-_STDERR_TAIL_BYTES]
+    except (OSError, ValueError):
+        return
+
+
+def _combine_probe_stderr(broker_stderr: bytes, ssh_stderr: bytes) -> bytes:
+    if broker_stderr and ssh_stderr:
+        return broker_stderr.rstrip(b"\r\n") + b"\n" + ssh_stderr
+    return broker_stderr or ssh_stderr
+
+
+async def _wait_for_root_exit(process: Any, timeout: int) -> int | None:
+    """Wait for the root SSH process exit independently of descendant stderr EOF.
+
+    Python's asyncio ``BaseSubprocessTransport`` resolves ``process.wait()`` only
+    after both root exit and all pipe EOFs, so a lingering ProxyCommand child
+    holding ``stderr`` open can stall ``process.wait()`` even after ``ssh`` has
+    already set ``process.returncode``.
+    """
+    wait_task: asyncio.Task[int] = asyncio.create_task(process.wait())
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                rc = getattr(process, "returncode", None)
+                return rc if isinstance(rc, int) else None
+            done, _pending = await asyncio.wait(
+                {wait_task},
+                timeout=min(remaining, _ROOT_EXIT_POLL_SECONDS),
+            )
+            if done:
+                try:
+                    return wait_task.result()
+                except asyncio.TimeoutError:
+                    return None
+            rc = getattr(process, "returncode", None)
+            if isinstance(rc, int):
+                return rc
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+        await asyncio.gather(wait_task, return_exceptions=True)
+
+
+def _owned_posix_pgid(process: Any, *, started_new_session: bool) -> int | None:
+    if sys.platform == "win32" or not started_new_session:
+        return None
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        caller_pgid = os.getpgrp()
+    except OSError:
+        return None
+    if pid == caller_pgid:
+        return None
+    return pid
+
+
+def _posix_pgroup_alive(pgid: int) -> bool:
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _settle_posix_process_group_sync(
+    proc: subprocess.Popen[bytes],
+    owned_pgid: int | None,
+) -> None:
+    if sys.platform != "win32" and owned_pgid is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(owned_pgid, signal.SIGTERM)
+        deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not _posix_pgroup_alive(owned_pgid):
+                return
+            time.sleep(0.05)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(owned_pgid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+        return
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+
+
+async def _settle_posix_process_group_async(
+    process: Any,
+    owned_pgid: int | None,
+) -> None:
+    if sys.platform != "win32" and owned_pgid is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(owned_pgid, signal.SIGTERM)
+        deadline = time.monotonic() + _PGROUP_SETTLE_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            rc = getattr(process, "returncode", None)
+            if isinstance(rc, int) and not _posix_pgroup_alive(owned_pgid):
+                return
+            await asyncio.sleep(0.05)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(owned_pgid, signal.SIGKILL)
+        with contextlib.suppress(asyncio.TimeoutError, OSError):
+            await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+        return
+    if getattr(process, "returncode", None) is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with contextlib.suppress(asyncio.TimeoutError, OSError):
+                await asyncio.wait_for(process.wait(), timeout=_PGROUP_SETTLE_TIMEOUT_SECONDS)
+
+
 async def _probe_windows_detail(
     name: str, timeout: int, *, config_file: str | None = None,
 ) -> ProbeResult:
@@ -216,13 +367,14 @@ async def _probe_windows_detail(
     )
     timed_out = False
     returncode: int | None = None
+    broker_stderr = b""
     try:
-        returncode = await asyncio.wait_for(process.wait(), timeout=timeout)
-        if drain_task is not None:
+        returncode = await _wait_for_root_exit(process, timeout)
+        if returncode is None:
+            timed_out = True
+        elif drain_task is not None:
             with contextlib.suppress(asyncio.TimeoutError, OSError):
                 await asyncio.wait_for(drain_task, timeout=_STDERR_DRAIN_GRACE_SECONDS)
-    except asyncio.TimeoutError:
-        timed_out = True
     finally:
         try:
             await terminate_ssh_process_tree(process)
@@ -231,12 +383,18 @@ async def _probe_windows_detail(
                 if not drain_task.done():
                     drain_task.cancel()
                 await asyncio.gather(drain_task, return_exceptions=True)
+            take_stderr = getattr(ssh_proxy, "take_proxy_stderr", None)
+            if callable(take_stderr):
+                captured = take_stderr(process)
+                if isinstance(captured, bytes):
+                    broker_stderr = captured
     if not timed_out and returncode == 0:
         return ProbeResult(reachable=True, returncode=0)
+    combined_stderr = _combine_probe_stderr(broker_stderr, bytes(stderr_tail))
     return ProbeResult(
         reachable=False,
         reason=sanitize_probe_error(
-            bytes(stderr_tail),
+            combined_stderr,
             timed_out=timed_out,
             returncode=returncode,
             timeout=timeout,
@@ -253,44 +411,105 @@ async def _probe_windows(
 
 
 def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
-    try:
-        proc = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                f"ConnectTimeout={timeout}",
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                name,
-                "exit 0",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            creationflags=no_window_flags(),
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
+    argv = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={timeout}",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        name,
+        "exit 0",
+    ]
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            proc = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                creationflags=no_window_flags(),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return ProbeResult(
+                reachable=False,
+                reason=sanitize_probe_error(exc.stderr, timed_out=True, timeout=timeout),
+                timed_out=True,
+            )
+        if proc.returncode == 0:
+            return ProbeResult(reachable=True, returncode=0)
+        raw_stderr = getattr(proc, "stderr", None)
         return ProbeResult(
             reachable=False,
-            reason=sanitize_probe_error(exc.stderr, timed_out=True, timeout=timeout),
-            timed_out=True,
+            reason=sanitize_probe_error(raw_stderr, returncode=proc.returncode, timeout=timeout),
+            returncode=proc.returncode,
         )
-    if proc.returncode == 0:
+
+    started_new_session = sys.platform != "win32"
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.PIPE,
+        "creationflags": no_window_flags(),
+    }
+    if started_new_session:
+        popen_kwargs["start_new_session"] = True
+    child = subprocess.Popen(argv, **popen_kwargs)
+    owned_pgid = _owned_posix_pgid(child, started_new_session=started_new_session)
+    stderr_tail = bytearray()
+    reader: threading.Thread | None = None
+    if child.stderr is not None:
+        reader = threading.Thread(
+            target=_drain_sync_stderr_tail,
+            args=(child.stderr, stderr_tail),
+            name="ssh-probe-stderr",
+            daemon=True,
+        )
+        reader.start()
+    timed_out = False
+    returncode: int | None = None
+    try:
+        try:
+            returncode = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        if not timed_out and reader is not None:
+            reader.join(timeout=_STDERR_DRAIN_GRACE_SECONDS)
+    finally:
+        _settle_posix_process_group_sync(child, owned_pgid)
+        if child.stderr is not None:
+            with contextlib.suppress(OSError):
+                child.stderr.close()
+        if reader is not None:
+            reader.join(timeout=1.0)
+    if not timed_out and returncode == 0:
         return ProbeResult(reachable=True, returncode=0)
-    raw_stderr = getattr(proc, "stderr", None)
     return ProbeResult(
         reachable=False,
-        reason=sanitize_probe_error(raw_stderr, returncode=proc.returncode, timeout=timeout),
-        returncode=proc.returncode,
+        reason=sanitize_probe_error(
+            bytes(stderr_tail),
+            timed_out=timed_out,
+            returncode=returncode,
+            timeout=timeout,
+        ),
+        timed_out=timed_out,
+        returncode=returncode,
     )
 
 
 async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
     """Async POSIX SSH reachability probe with owned child-process cleanup."""
+    started_new_session = sys.platform != "win32"
+    exec_kwargs: dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.DEVNULL,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if started_new_session:
+        exec_kwargs["start_new_session"] = True
     process = await asyncio.create_subprocess_exec(
         "ssh",
         "-o",
@@ -301,10 +520,9 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
         "StrictHostKeyChecking=accept-new",
         name,
         "exit 0",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+        **exec_kwargs,
     )
+    owned_pgid = _owned_posix_pgid(process, started_new_session=started_new_session)
     stderr_tail = bytearray()
     drain_task: asyncio.Task[None] | None = (
         asyncio.create_task(_drain_stderr_tail(process.stderr, stderr_tail))
@@ -314,27 +532,15 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
     timed_out = False
     returncode: int | None = None
     try:
-        returncode = await asyncio.wait_for(process.wait(), timeout=timeout)
-        if drain_task is not None:
+        returncode = await _wait_for_root_exit(process, timeout)
+        if returncode is None:
+            timed_out = True
+        elif drain_task is not None:
             with contextlib.suppress(asyncio.TimeoutError, OSError):
                 await asyncio.wait_for(drain_task, timeout=_STDERR_DRAIN_GRACE_SECONDS)
-    except asyncio.TimeoutError:
-        timed_out = True
     finally:
         try:
-            if process.returncode is None:
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                    await process.wait()
+            await _settle_posix_process_group_async(process, owned_pgid)
         finally:
             if drain_task is not None:
                 if not drain_task.done():

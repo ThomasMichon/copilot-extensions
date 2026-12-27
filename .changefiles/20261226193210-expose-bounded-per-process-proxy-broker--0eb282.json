@@ -1,0 +1,9 @@
+{
+  "comment": "Expose bounded per-process proxy broker stderr diagnostics via take_proxy_stderr when redaction is disabled.",
+  "changes": [
+    {
+      "plugin": "libs/ssh-manager",
+      "type": "patch"
+    }
+  ]
+}

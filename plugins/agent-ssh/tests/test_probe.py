@@ -420,6 +420,17 @@ def test_sanitize_probe_error_prefers_proxy_cause_and_redacts_secrets() -> None:
     assert "token=[REDACTED]" in reason
     assert "Authorization: Bearer [REDACTED]" in reason
 
+    quoted_reason = probe.sanitize_probe_error(
+        'proxy error token="synthetic \\"quoted\\" secret" '
+        "password='synthetic-single' "
+        'Authorization: Bearer "synthetic-bearer"',
+        returncode=255,
+    )
+    assert "synthetic" not in quoted_reason
+    assert "token=[REDACTED]" in quoted_reason
+    assert "password=[REDACTED]" in quoted_reason
+    assert "Authorization: Bearer [REDACTED]" in quoted_reason
+
     assert probe.sanitize_probe_error(b"", timed_out=True, timeout=8) == "timed out after 8s"
     assert (
         probe.sanitize_probe_error(b"proxy starting /home/bob/cfg", timed_out=True, timeout=5)
@@ -450,7 +461,7 @@ def test_probe_alias_detail_retries_transient_failure_until_reachable(
         return SimpleNamespace(returncode=0, stderr=b"")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(probe.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     result = probe.probe_alias_detail("host-b", 8, retries=2, retry_delay=0.5)
     assert result == probe.ProbeResult(reachable=True, attempts=3, returncode=0)
     assert len(calls) == 3
@@ -463,6 +474,8 @@ def test_probe_alias_detail_retries_transient_failure_until_reachable(
         b"Permission denied (publickey).\n",
         b"Host key verification failed.\n",
         b"Bad configuration option: bogus\n",
+        b"Bad owner or permissions on /home/alice/.ssh/config\n",
+        b"Bad port 'invalid'\n",
     ],
 )
 def test_probe_alias_detail_stops_immediately_on_permanent_failure(
@@ -478,7 +491,7 @@ def test_probe_alias_detail_stops_immediately_on_permanent_failure(
         return SimpleNamespace(returncode=255, stderr=stderr)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(probe.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     result = probe.probe_alias_detail("host-b", 8, retries=2, retry_delay=1.0)
     assert result.reachable is False
     assert result.attempts == 1
@@ -584,8 +597,8 @@ def test_verify_cli_retries_and_formats_sanitized_diagnostic_with_profile_age(
         "FragmentRegistry",
         lambda _config_d: SimpleNamespace(refresh=lambda: report),
     )
-    monkeypatch.setattr(ssh_main.time, "time_ns", lambda: now_ns)
-    monkeypatch.setattr(probe.time, "sleep", lambda _d: None)
+    monkeypatch.setattr(time, "time_ns", lambda: now_ns)
+    monkeypatch.setattr(time, "sleep", lambda _d: None)
 
     seen: dict[str, int] = {"flaky": 0, "down-recent": 0, "down-old": 0}
 
@@ -636,3 +649,97 @@ def test_verify_cli_zero_retries_and_invalid_options(
 
     assert ssh_main.main(["verify", "--retries", "-1", "host-a"]) == 2
     assert ssh_main.main(["verify", "--timeout", "0", "host-a"]) == 2
+
+
+def test_probe_posix_async_succeeds_when_descendant_keeps_stderr_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settled: list[object] = []
+
+    class _HeldStderrProc:
+        def __init__(self) -> None:
+            self.pid = 424242
+            self.returncode: int | None = None
+            self.stderr = asyncio.StreamReader()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            # Simulate BaseSubprocessTransport waiting on an unclosed pipe held
+            # by a ProxyCommand descendant after the SSH root already exited 0.
+            await asyncio.sleep(60)
+            return 0
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+    async def fake_exec(*_argv: str, **_kwargs: Any) -> _HeldStderrProc:
+        return _HeldStderrProc()
+
+    async def fake_settle(process: Any, _pgid: int | None) -> None:
+        settled.append(process)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(probe, "_settle_posix_process_group_async", fake_settle)
+    monkeypatch.setattr(probe, "_STDERR_DRAIN_GRACE_SECONDS", 0.05)
+
+    started = time.monotonic()
+    results = probe.probe_aliases_detail(
+        ["host-a"], 5, max_workers=1, retries=2, retry_delay=0.0,
+    )
+    assert time.monotonic() - started < 2.0
+    assert results == [probe.ProbeResult(reachable=True, attempts=1, returncode=0)]
+    assert len(settled) == 1
+
+
+def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    settled: list[tuple[object, int | None]] = []
+
+    class _NoisyPopen:
+        def __init__(self, _argv: list[str], **_kwargs: Any) -> None:
+            self.pid = 55555
+            self.stderr = io.BytesIO(b"A" * 20_000 + b"\nssh-proxy: tail cause\n")
+            self._rc: int | None = 255
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            assert self._rc is not None
+            return self._rc
+
+        def poll(self) -> int | None:
+            return self._rc
+
+    def fake_settle(child: Any, owned_pgid: int | None) -> None:
+        settled.append((child, owned_pgid))
+
+    monkeypatch.setattr(subprocess, "Popen", _NoisyPopen)
+    monkeypatch.setattr(probe, "_settle_posix_process_group_sync", fake_settle)
+    result = probe.probe_alias_detail("host-a", 4, retries=0)
+    assert result.reachable is False
+    assert result.reason == "ssh-proxy: tail cause"
+    assert len(settled) == 1
+
+    class _TimeoutPopen:
+        def __init__(self, _argv: list[str], **_kwargs: Any) -> None:
+            self.pid = 55556
+            self.stderr = io.BytesIO(b"ssh-proxy: warming up\n")
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd=["ssh"], timeout=timeout or 4)
+
+        def poll(self) -> int | None:
+            return None
+
+    settled.clear()
+    monkeypatch.setattr(subprocess, "Popen", _TimeoutPopen)
+    timed = probe.probe_alias_detail("host-a", 4, retries=0)
+    assert timed.reachable is False
+    assert timed.timed_out is True
+    assert timed.reason == "timed out after 4s (ssh-proxy: warming up)"
+    assert len(settled) == 1
