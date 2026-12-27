@@ -17,7 +17,7 @@ from agent_bridge.session_host.host_record import HostRecord, is_retiring
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
-from agent_remote_driver.session_host.startup_admission import StartupHandoff
+from agent_remote_driver.session_host.startup_admission import StartupHandoff, write_startup_commit
 
 
 def _record(
@@ -71,7 +71,7 @@ def test_interrupted_hosted_registration_is_never_adoptable(
     index_path = tmp_path / "hosts" / "index.json"
     index = HostIndex(index_path)
     record = _record()
-    flush, write = index._flush, startup_index.write_startup_commit
+    flush = index._flush
     phases: list[str] = []
 
     def flush_index(
@@ -91,7 +91,7 @@ def test_interrupted_hosted_registration_is_never_adoptable(
         assert is_retiring(HostIndex(index_path).get(record.session_id))
         if failure == "before-byte":
             raise OSError(failure)
-        write(writer)
+        write_startup_commit(writer)
 
     monkeypatch.setattr(index, "_flush", flush_index)
     monkeypatch.setattr(startup_index, "write_startup_commit", commit_pipe)
