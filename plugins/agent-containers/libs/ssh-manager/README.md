@@ -134,6 +134,21 @@ running, before its final `CommandResult`. Captured output and stdin behavior
 are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
 
+On multiplexed platforms, `ensure_connected(..., confirm_session_remote_forwards=True)`
+keeps profile-declared forwarding under its existing policy and separately
+requires an OpenSSH control reply for each explicit session-owned loopback
+reverse forward. The request names one exact loopback bind address. The
+manager only publishes the connection after confirmation;
+on failure it retires the uncommitted connection, not a pre-existing remote
+listener. Use `open_stdio_channel(..., required_session_forwards=forwards)` to
+refuse a replaced or unconfirmed connection at launch. A confirmed connection
+uses only its own master socket; a lost socket does not trigger a direct dial.
+Conflicting profile listeners are refused rather than treated as owned.
+The foreground master discards its output so logging cannot block forwarding.
+This option does not allocate new ports, probe application readiness, or
+support forward confirmation on native Windows. Default direct calls are
+unchanged.
+
 `direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
 environment for a stdio SSH client that another owner spawns and keeps. (A
 Session Host is not such an owner: it runs on the machine of the agent it
