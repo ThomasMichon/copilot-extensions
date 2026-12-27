@@ -7,16 +7,17 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
+from agent_remote_driver.session_host.acp_boundary import AcpWireStamp
 from pydantic import TypeAdapter
 from zdd.private_peer import PeerProcess
-from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PeerIdentity, PrivateIPCError, Refusal
+from zdd.private_protocol import MAX_FRAME_BYTES, Deadline, PeerIdentity, Refusal
 from zdd.routing import Endpoint
 
 from ..predecessor_runtime import RetainedChannel, _matches_publication, _native_channel_type
 from ..resolver_runtime import _encode
-from .acp_boundary import AcpWireStamp
+from .private_ipc_errors import refuse_unchained
 
 
 @dataclass(frozen=True)
@@ -51,14 +52,14 @@ class HostReceipt:
     frontend_data_endpoint: DataEndpoint | None = None
 
 
-_ADAPTER = TypeAdapter(HostReceipt)
+_ADAPTER: TypeAdapter[HostReceipt] = TypeAdapter(HostReceipt)
 
 
 def decode_host_receipt(payload: object) -> HostReceipt:
     try:
         wire = _encode(payload)
         if len(wire) > MAX_FRAME_BYTES - 2048:
-            raise PrivateIPCError(Refusal.SIZE)
+            refuse_unchained(Refusal.SIZE)
         receipt = _ADAPTER.validate_json(wire, strict=True)
         canonical = json.loads(_ADAPTER.dump_json(receipt))
         for name in ("acp_wire", "frontend_data_endpoint"):
@@ -75,7 +76,8 @@ def decode_host_receipt(payload: object) -> HostReceipt:
             or not 0 <= receipt.ack_cursor <= receipt.max_seq
             or receipt.child_pid <= 0 or receipt.host.pid <= 0
             or not receipt.host.start_time or not receipt.host.principal
-            or receipt.frontend.pid <= 0 or not receipt.frontend.process_start_time
+            or receipt.frontend.pid is None or receipt.frontend.pid <= 0
+            or not receipt.frontend.process_start_time
             or receipt.frontend.generation <= 0
             or not 0 < receipt.frontend.port <= 65535
             or not receipt.frontend.version or not receipt.frontend.bind
@@ -83,24 +85,23 @@ def decode_host_receipt(payload: object) -> HostReceipt:
             or receipt.data_endpoint.bind not in ("127.0.0.1", "::1")
             or not 0 < receipt.data_endpoint.port <= 65535
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if receipt.acp_wire is not None and (
             any(type(value) is not int or not 0 <= value < (1 << 63)
                 for value in receipt.acp_wire.__dict__.values())
             or receipt.acp_wire.cursor != receipt.ack_cursor
             or receipt.ack_cursor != receipt.max_seq
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if receipt.frontend_data_endpoint is not None and (
             receipt.frontend_data_endpoint.bind not in ("127.0.0.1", "::1")
             or not 0 < receipt.frontend_data_endpoint.port <= 65535
         ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         return receipt
-    except PrivateIPCError:
-        raise
     except (TypeError, ValueError, AttributeError, RecursionError):
-        raise PrivateIPCError(Refusal.AUTHORITY) from None
+        pass
+    refuse_unchained(Refusal.AUTHORITY)
 
 
 class VerifiedHostReceipt:
@@ -115,7 +116,7 @@ class VerifiedHostReceipt:
             or type(frontend) is not Endpoint or type(deadline) is not Deadline
             or type(session_id) is not str or type(host_context) is not str
         ):
-            raise PrivateIPCError(Refusal.IDENTITY)
+            refuse_unchained(Refusal.IDENTITY)
         channel.check_peer(deadline)
         receipt = decode_host_receipt(payload)
         if (
@@ -124,14 +125,14 @@ class VerifiedHostReceipt:
             or not _matches_publication(receipt.frontend.to_dict(), frontend)
             or receipt.session_id != session_id or receipt.config_identity != host_context
         ):
-            raise PrivateIPCError(Refusal.IDENTITY)
+            refuse_unchained(Refusal.IDENTITY)
         reference = channel.retain_peer(deadline)
         try:
             if (
                 type(reference) is not PeerProcess or reference.peer != host
                 or reference.exited(deadline)
             ):
-                raise PrivateIPCError(Refusal.IDENTITY)
+                refuse_unchained(Refusal.IDENTITY)
             channel.check_peer(deadline)
             self._reference = reference
             self._deadline = deadline
@@ -155,16 +156,16 @@ class VerifiedHostReceipt:
                 self._thread, self._pid, self._deadline,
             ) != self._contract
         ):
-            raise PrivateIPCError(Refusal.IDENTITY)
+            refuse_unchained(Refusal.IDENTITY)
         self._deadline.remaining()
         deadline.remaining()
         if self._reference.exited(deadline):
-            raise PrivateIPCError(Refusal.IDENTITY)
-        return json.loads(self._wire)
+            refuse_unchained(Refusal.IDENTITY)
+        return cast(dict[str, object], json.loads(self._wire))
 
     def close(self) -> None:
         if os.getpid() != self._pid or threading.current_thread() is not self._thread:
-            raise PrivateIPCError(Refusal.AUTHORITY)
+            refuse_unchained(Refusal.AUTHORITY)
         if not self._closed:
             self._closed = True
             self._contract[0].close()

@@ -1,7 +1,10 @@
 """Committed metadata retains its UTF-8 bytes even on legacy-code-page hosts."""
 from __future__ import annotations
 
+import asyncio
 import importlib
+from importlib.machinery import ModuleSpec
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +15,50 @@ import pytest
 import agent_bridge_contract_git as evidence
 import agent_bridge_contract_registry as codec
 import prepare_bridge_contract_evidence as preparation
+
+
+def test_capture_refuses_import_not_owned_by_attributed_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    capture = importlib.import_module("capture_bridge_current_authority")
+    name = "agent_remote_driver.session_host.protocol"
+    monkeypatch.setattr(
+        importlib.util, "find_spec",
+        lambda module: ModuleSpec(module, loader=None, origin=str(tmp_path / "different.py")),
+    )
+    monkeypatch.setattr(
+        importlib, "import_module", lambda _: pytest.fail("unattributed module reached import"),
+    )
+    with pytest.raises(ValueError, match="does not resolve to attributed source"):
+        capture.import_committed_module("unused", name, capture.SOURCES[3])
+
+
+@pytest.mark.parametrize("reference", ["wire", "settings"])
+def test_current_authority_capture_refuses_changed_reference_behavior(
+    monkeypatch: pytest.MonkeyPatch, reference: str,
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "libs/copilot-driver-core/src"))
+    capture = importlib.import_module("capture_bridge_current_authority")
+    current = root / capture.CURRENT
+    if reference == "wire":
+        protocol = importlib.import_module("agent_remote_driver.session_host.protocol")
+        vector = json.loads((current / "messages.json").read_text(encoding="utf-8"))
+        asyncio.run(capture.verify_wire_vector(protocol, vector))
+        with monkeypatch.context() as producer:
+            producer.setattr(protocol, "pack_attach", lambda seq, _: protocol.pack_u64(seq))
+            with pytest.raises(ValueError, match="wire payload producer differs for attach"):
+                asyncio.run(capture.verify_wire_vector(protocol, vector))
+        vector["messages"]["attach"]["frame_base64"] = vector["messages"]["ack"]["frame_base64"]
+        with pytest.raises(ValueError, match="wire producer differs for attach"):
+            asyncio.run(capture.verify_wire_vector(protocol, vector))
+    else:
+        preferences = importlib.import_module("agent_remote_driver.session_preferences")
+        vector = json.loads((current / "wrapper-settings-reader.json").read_text(encoding="utf-8"))
+        capture.verify_settings_vector(preferences, vector)
+        vector["cases"][0]["values"]["model"] = "not-observed"
+        with pytest.raises(ValueError, match="current settings reader differs"):
+            capture.verify_settings_vector(preferences, vector)
 
 
 @pytest.mark.parametrize("reader", ["authority", "preparation"])
@@ -25,7 +72,7 @@ def test_committed_provenance_is_not_locale_decoded(
             ["git", "-c", "core.longpaths=true", "-C", str(tmp_path), *arguments],
             capture_output=True, check=True,
             timeout=10, env=evidence.clean_git_environment(),
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
         )
 
     chunk = codec.encode({
@@ -54,7 +101,7 @@ def test_committed_provenance_is_not_locale_decoded(
         git(*args)
     commit = git("rev-parse", "HEAD").stdout.decode("ascii").strip()
 
-    def legacy_locale(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+    def legacy_locale(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         if kwargs.get("text"):
             kwargs.setdefault("encoding", "cp1252")
         return run(*args, **kwargs)

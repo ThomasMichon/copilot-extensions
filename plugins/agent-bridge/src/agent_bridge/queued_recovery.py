@@ -49,30 +49,56 @@ def settle(session: Any) -> None:
     session._queue_recovery = None
 
 
-def restore(manager: Any) -> int:
-    """Re-arm, due at once, the recoveries a restart dropped; returns the count.
-
-    Durable state alone identifies them: a session still STOPPED with
-    background recovery enabled (an explicit stop, the idle reaper and
-    dormancy persist it disabled), a native conversation to resume, queued
-    prompts and no Session Host record. A recorded Host belongs to its own
-    reattach or pending-stop pass, and a cold-outage session to cold recovery.
-    """
+def _startup_eligible(
+    manager: Any, session: Any, *, account_for_resume: bool = False,
+    allow_disconnected_idle: bool = False,
+) -> bool:
     from .cold_outages import latest
     from .managed_stop_state import prompt_fenced
     from .session_status import SessionStatus
 
+    sid = session.session_id
+    resuming = (
+        account_for_resume
+        and session.status in (SessionStatus.STOPPED, SessionStatus.STARTING)
+        and session._lifecycle_lock.locked()
+    )
+    recoverable = (
+        session.status == SessionStatus.STOPPED
+        or allow_disconnected_idle and session.status == SessionStatus.IDLE
+    )
+    return bool(
+        (resuming or recoverable and not manager._client_running(session))
+        and session.background_recovery_enabled
+        and session.acp_session_id
+        and manager._db.count_pending_prompts(sid)
+        and latest(manager._db, sid) is None
+        and not prompt_fenced(manager, sid)
+    )
+
+
+def waiting_for_startup_owner(manager: Any, session: Any) -> bool:
+    """Check zero-attempt startup work before a heartbeat can resume it."""
+    recovery = state(session)
+    if recovery is None or recovery[0] != 0:
+        return False
+    if not _startup_eligible(manager, session, allow_disconnected_idle=True):
+        settle(session)
+        return False
+    index = manager._host_index
+    return index is None or index.get(session.session_id) is not None
+
+
+def restore(manager: Any) -> int:
+    """Re-arm durable eligible queues, including ones with a temporary owner.
+
+    The heartbeat waits for the lifecycle lock and any indexed Host before
+    spending an attempt. Cold outages and fenced or explicitly stopped
+    sessions remain under their existing owners.
+    """
     restored = 0
     for session in list(manager._sessions.values()):
-        sid = session.session_id
-        if (
-            owed(session) or session.status != SessionStatus.STOPPED
-            or not session.background_recovery_enabled or not session.acp_session_id
-            or manager._client_running(session) or session._lifecycle_lock.locked()
-            or manager._host_index.get(sid) is not None
-            or not manager._db.count_pending_prompts(sid)
-            or latest(manager._db, sid) is not None or prompt_fenced(manager, sid)
-        ):
+        if owed(session) or not _startup_eligible(manager, session, account_for_resume=True):
             continue
         session._queue_recovery = (0, _now())
         restored += 1
