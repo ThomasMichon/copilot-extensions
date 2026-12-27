@@ -15,6 +15,7 @@ from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detached
 from . import footprint_migration_processes as processes
+from . import footprint_migration_services as services
 
 
 def _scope() -> str | None:
@@ -107,6 +108,8 @@ def current_writers(
     # Unlike initial migration, do not excuse the hosted cohort from this drain.
     found = processes.census(
         roots, enumerator=enumerator,
+        session_hosts=[root / "psmux" for root in roots],
+        writers=services.state_writers(roots),
         waiting=lambda: follow.waiters(home, migration_id),
         leased=lambda: follow.writer_leases(home),
     )

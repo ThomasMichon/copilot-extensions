@@ -16,6 +16,7 @@ from worktree_manager import footprint_migration_hosted as hosted
 from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_reconciliation as reconciliation
 from worktree_manager import footprint_reconciliation_custody as custody
+from worktree_manager.atomic_no_replace import move_no_replace
 
 
 @pytest.fixture
@@ -127,12 +128,61 @@ def test_confirm_refuses_a_replaced_selection_preimage(home: Path) -> None:
     assert (selected / rel).read_text("utf-8") == "initial\n"
 
 
+def test_rollback_restores_an_apply_digest_restored_after_reconciliation(home: Path) -> None:
+    legacy, selected, _ = _paths(home)
+    relative = Path("worktrees/track.yaml")
+    write(legacy / relative, "original\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / relative, "reconciled\n")
+    before = _preview(home)
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "reconciled", fixed
+    write(selected / relative, "original\n")
+    rollback = run(migration.rollback, home, FakeSteps(home))
+    assert rollback["outcome"] == "rolled-back", rollback
+    assert (legacy / relative).read_text("utf-8") == "original\n"
+
+
+def test_census_checks_routing_identified_writers_but_not_native_mux_hosts(home: Path) -> None:
+    legacy, _, _ = _paths(home)
+    relative = Path("worktrees/track.yaml")
+    write(legacy / relative, "original\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / relative, "late update\n")
+    root = home / ".agent-worktrees"
+    monitor = processes.ProcessInfo(
+        35036, None, sys.executable, f'"{sys.executable}" -m agent_worktrees status-monitor', started=1001,
+    )
+    mux = processes.ProcessInfo(35037, None, str(root / "psmux" / "psmux.exe"), None, started=1002)
+    write(root / "status-monitor-routing" / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35036, "process_start_time": "1001"},
+    }))
+    with_monitor = reconciliation.reconcile(home, None, None, enumerator=lambda: [mux, monitor])
+    assert with_monitor["reason"] == "writers-still-running"
+    assert [row["pid"] for row in with_monitor["writers"]] == [monitor.pid]
+    with_mux_only = reconciliation.reconcile(home, None, None, enumerator=lambda: [mux])
+    assert with_mux_only["ready"], with_mux_only
+
+
+def test_new_record_publication_does_not_replace_an_incumbent(tmp_path: Path) -> None:
+    staged = write(tmp_path / "staged", "prepared bytes\n")
+    target = write(tmp_path / "target", "incumbent bytes\n")
+    with pytest.raises(FileExistsError):
+        move_no_replace(staged, target)
+    assert target.read_text("utf-8") == "incumbent bytes\n"
+    assert staged.read_text("utf-8") == "prepared bytes\n"
+
+
+@pytest.mark.parametrize("new_record", (False, True), ids=("existing-record", "new-record"))
 def test_unconfirmed_write_blocks_reconciliation_and_rollback(
-    home: Path, monkeypatch: pytest.MonkeyPatch,
+    home: Path, monkeypatch: pytest.MonkeyPatch, new_record: bool,
 ) -> None:
     legacy, selected, _ = _paths(home)
     rel = Path("worktrees/track.yaml")
-    write(legacy / rel, "initial\n")
+    if not new_record:
+        write(legacy / rel, "initial\n")
     applied = run(migration.apply, home, FakeSteps(home))
     assert applied["outcome"] == "applied", applied
     write(legacy / rel, "legacy edit\n")
@@ -141,6 +191,7 @@ def test_unconfirmed_write_blocks_reconciliation_and_rollback(
 
     def unconfirmed(*args: Any) -> None:
         publish(*args)
+        assert (selected / rel).stat().st_nlink == 1
         raise OSError("fixture: write completed, readback unavailable")
 
     monkeypatch.setattr(reconciliation, "_publish", unconfirmed)

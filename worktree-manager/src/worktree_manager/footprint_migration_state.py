@@ -824,12 +824,12 @@ def copy_back(
             deleted.append(str(target))
             continue
         present.append(entry)
-        changed, mine = _changed(entry), earlier.get(_key(legacy), set())
+        reconciled = reconciled_digest(applied, legacy, target) if entry.get("kind") == "file" else None
+        changed, mine = _changed(entry, reconciled), earlier.get(_key(legacy), set())
         current = sha256(legacy) if (changed or mine) and legacy.is_file() else None
         # Legacy still holding a failed rollback's write is refreshed even when the
         # new side has since returned to its applied content.
         if changed or (current is not None and current in mine):
-            reconciled = reconciled_digest(applied, legacy, target) if entry.get("kind") == "file" else None
             if (reconciled is not None and current == reconciled and sha256(target) == reconciled
                     and first_indirect(_root_of(entry, "source").parent, legacy) is None):
                 continue
@@ -929,14 +929,14 @@ def verify(journal: dict[str, Any]) -> list[str]:
     return [entry["target"] for entry in journal.get("entries", []) if _changed(entry)]
 
 
-def _changed(entry: dict[str, Any]) -> bool:
+def _changed(entry: dict[str, Any], baseline: str | None = None) -> bool:
     target = Path(entry["target"])
     if not target.is_file():
         return True
     # Committed pages still in a database log are changes the main file does not show.
     if entry.get("kind") == "sqlite" and _pending_log(target):
         return True
-    return sha256(target) != entry.get("sha256After")
+    return sha256(target) != (baseline if baseline is not None else entry.get("sha256After"))
 
 
 def _pending_log(path: Path) -> bool:

@@ -18,6 +18,7 @@ from . import footprint_migration_state as states
 from . import footprint_reconciliation_custody as custody
 from . import footprint_reconciliation_pending as pending
 from . import footprint_reconciliation_records as records
+from .atomic_no_replace import move_no_replace
 
 _MODE = {"action": "footprint-reconcile", "mode": "reconcile"}
 _COPYABLE = {"legacy-only", "legacy-created"}
@@ -111,7 +112,7 @@ def _publish(pair: records.Pair, source: records.File, old: dict[str, Any] | Non
         if os.name == "posix":
             os.chmod(staged, source.mode & (int(old["mode"]) if old else 0o777))
         if old is None:
-            os.link(staged, pair.selected)
+            move_no_replace(staged, pair.selected)
         else:
             copying.replace_with_retry(staged, pair.selected)
         copying._sync_directory(pair.selected.parent)
