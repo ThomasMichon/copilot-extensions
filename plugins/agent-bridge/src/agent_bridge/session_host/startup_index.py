@@ -1,6 +1,7 @@
 """Durable registration of a local Host whose launcher still holds its startup pipe."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import os
 import stat
@@ -12,12 +13,33 @@ from .host_record import HostIndexFenceError, is_retiring
 from .host_record_v2 import is_v2
 
 if TYPE_CHECKING:
+    from ..hosted_transport_launch import HostedLaunchCustody
     from .host_index import HostIndex
     from .host_record import HostRecord
+    from .index_writer import IndexJob
+
+
+class StartupPublicationUnconfirmed(OSError):
+    """The byte was sent; the index now owns either retirement or adoption."""
+
+
+async def finish_startup_registration(custody: HostedLaunchCustody, job: IndexJob) -> None:
+    from .index_writer import index_job_outcome
+
+    work, interrupted = await index_job_outcome(job)
+    failure = None if work.cancelled() else work.exception()
+    settled = not work.cancelled() and failure is None
+    if isinstance(failure, StartupPublicationUnconfirmed) or interrupted and settled:
+        custody.defer_startup_recovery()
+    if interrupted:
+        raise asyncio.CancelledError from failure
+    if work.cancelled():
+        raise RuntimeError("Host startup registration did not run")
+    work.result()
 
 
 def register_hosted_startup(index: HostIndex, record: HostRecord, writer: int) -> None:
-    """Keep an interrupted registration non-adoptable until both steps commit."""
+    """Keep the first crash-durable record retirement-only until adoption is published."""
     if (
         record.boundary != "local" or is_v2(record) or is_retiring(record)
         or not record.nonce or not record.extra.get("hosted_transport")
@@ -37,5 +59,9 @@ def register_hosted_startup(index: HostIndex, record: HostRecord, writer: int) -
         pending = replace(record, extra={**record.extra, "retiring": True})
         index._commit(txn, {**txn.read, session_id: pending}, durable=True)
         write_startup_commit(writer)
-        index._commit(txn, {**txn.read, session_id: record}, durable=True)
-    index.set_local_baseline(record)
+        try:
+            index._commit(txn, {**txn.read, session_id: record}, durable=True)
+        except BaseException as exc:
+            raise StartupPublicationUnconfirmed(
+                "Host acknowledged; final index publication is unconfirmed",
+            ) from exc

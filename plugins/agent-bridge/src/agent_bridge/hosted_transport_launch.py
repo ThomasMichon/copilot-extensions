@@ -597,6 +597,7 @@ class HostedLaunchCustody(LocalSpawner):
         # The Host index whose live records name the stderr logs pruning keeps.
         self.index_path = index_path
         self._startup_handoff: StartupHandoff | None = None
+        self.startup_recovery_owns = False
         self.spawned: SpawnedHost | None = None
         # Only a completed reap is final; an unfinished one is retried.
         self.reaped: dict[str, Any] | None = None
@@ -668,6 +669,10 @@ class HostedLaunchCustody(LocalSpawner):
     def registered(self) -> None:
         self._close_startup_handoff()
 
+    def defer_startup_recovery(self) -> None:
+        self.startup_recovery_owns = True
+        self.registered()
+
     def _close_startup_handoff(self) -> None:
         if self._startup_handoff is not None:
             handoff, self._startup_handoff = self._startup_handoff, None
@@ -712,6 +717,10 @@ class HostedLaunchCustody(LocalSpawner):
         """
         spawned = self.spawned
         if spawned is None:
+            return None
+        if self.startup_recovery_owns:
+            if await self._close_connection():
+                raise asyncio.CancelledError
             return None
         if self.reaped is not None:
             return self.reaped

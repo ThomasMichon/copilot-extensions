@@ -121,6 +121,7 @@ class _SessionHostLaunchCustodyMixin:
         spawned Host is never left running unindexed by this bridge.
         """
         from .session_host.index_writer import IndexJob, run_index_job
+        from .session_host.startup_index import finish_startup_registration
 
         guard = empty_slot_guard(session_id)
         record, job = self._registration_job(spawned, session_id, extra)
@@ -128,7 +129,12 @@ class _SessionHostLaunchCustodyMixin:
             writer = startup_custody.registration_writer(record)
             if writer is not None:
                 manager = cast("SessionManager", self)
-                job = IndexJob(manager._host_index, "register_hosted_startup", (record, writer))
+                await finish_startup_registration(
+                    startup_custody,
+                    IndexJob(manager._host_index, "register_hosted_startup", (record, writer)),
+                )
+                cast(Any, manager._host_index).set_local_baseline(record)
+                job = None
         if job is not None:
             await run_index_job(job, f"Session Host registration for {session_id}")
             settle_empty_slot_guard(session_id, guard)

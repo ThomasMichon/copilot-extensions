@@ -1,19 +1,25 @@
 """The original local launcher owns an ACP Host until durable registration."""
 from __future__ import annotations
 
+import asyncio
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_bridge import hosted_cleanup_pending
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
+from agent_bridge.hosted_transport_prepare import _HostedTransportMixin
 from agent_bridge.session_host import startup_index
 from agent_bridge.session_host.host_index import HostIndex
 from agent_bridge.session_host.host_record import HostRecord, is_retiring
+from agent_bridge.session_host.index_writer import IndexJob
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
@@ -100,7 +106,8 @@ def test_interrupted_hosted_registration_is_never_adoptable(
     with os.fdopen(os.dup(handoff.reader), "rb") as reader:
         try:
             if failure is not None:
-                with pytest.raises(OSError, match=failure):
+                expected = "publication is unconfirmed" if failure == "final-write" else failure
+                with pytest.raises(OSError, match=expected):
                     index.register_hosted_startup(record, handoff.writer)
             else:
                 index.register_hosted_startup(record, handoff.writer)
@@ -115,6 +122,77 @@ def test_interrupted_hosted_registration_is_never_adoptable(
     else:
         assert recovered is not None
         assert is_retiring(recovered) is (failure is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX directory fsync publication fault")
+async def test_post_replace_error_preserves_index_ownership_without_startup_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "hosts"
+    HostIndex.provision_root(root)
+    index_path = root / "index.json"
+    index, record = HostIndex(index_path), _record()
+    real_sync = os.fsync
+    directory_sync = 0
+
+    def fail_final_directory_sync(descriptor: int) -> None:
+        nonlocal directory_sync
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            directory_sync += 1
+            if directory_sync == 2:
+                raise OSError("fixture directory fsync failed after replacement")
+        real_sync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fail_final_directory_sync)
+    spawned = PinnedSpawnedHost(
+        local_port=1, nonce=record.nonce, host_pid=10, child_pid=11, protocol_version=1,
+        host_start="fixture-host", child_start="fixture-child",
+    )
+    spawn = AsyncMock(return_value=spawned)
+    monkeypatch.setattr(LocalSpawner, "spawn", spawn)
+    monkeypatch.setattr(
+        "agent_bridge.hosted_transport_launch.retire_launch",
+        lambda *_a, **_kw: pytest.fail("startup rollback tried to retire the published Host"),
+    )
+    custody = HostedLaunchCustody()
+    await custody.spawn(["fixture-command"])
+    writer = custody.registration_writer(record)
+    assert writer is not None
+    job = IndexJob(index, "register_hosted_startup", (record, writer))
+    with pytest.raises(startup_index.StartupPublicationUnconfirmed):
+        await startup_index.finish_startup_registration(custody, job)
+    assert custody.startup_recovery_owns
+    visible = HostIndex(index_path).admit(record.session_id)
+    assert visible == record and not is_retiring(visible)
+    assert await custody.reap(None, record.session_id, "startup failed") is None  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_defers_after_successful_index_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def completed(job: IndexJob) -> tuple[asyncio.Future[None], bool]:
+        result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        result.set_result(None)
+        return result, True
+
+    monkeypatch.setattr("agent_bridge.session_host.index_writer.index_job_outcome", completed)
+    custody = HostedLaunchCustody()
+    with pytest.raises(asyncio.CancelledError):
+        await startup_index.finish_startup_registration(custody, IndexJob(None, "register_hosted_startup"))
+    assert custody.startup_recovery_owns
+
+
+@pytest.mark.asyncio
+async def test_an_adoptable_host_fences_another_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    admitted = AsyncMock(return_value=_record())
+    manager: Any = SimpleNamespace(_admitted_record_off_loop=admitted)
+    monkeypatch.setattr(hosted_cleanup_pending, "require_settled_async", AsyncMock())
+    session: Any = SimpleNamespace(session_id="new-hosted-fixture")
+    with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+        await _HostedTransportMixin._connect_owned_host(
+            manager, session, on_acp_event=None, permission_callback=None,
+        )
+    admitted.assert_awaited_once_with(session.session_id)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")
