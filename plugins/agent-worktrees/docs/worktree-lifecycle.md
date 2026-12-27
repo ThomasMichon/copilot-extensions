@@ -835,6 +835,10 @@ claim, so a retried `finalize` can proceed.
 
 ### Pausing a worktree instead of finalizing (a runbook, not a subcommand)
 
+`closeout-plan` recommends only the read-only `claims sweep --json` preview
+for blockers needing a project-wide sweep. Those steps are manual: the plan
+for one worktree does not authorize applying a sweep to unrelated owners.
+
 `finalize` is all-or-nothing on its resource-obligation-settlement gate: any
 unsettled outbound legacy claim either blocks it outright, or `--abandon
 --handoff-to <recipient>` re-homes the *entire* unsettled set elsewhere.

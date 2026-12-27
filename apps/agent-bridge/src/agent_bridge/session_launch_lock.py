@@ -39,13 +39,24 @@ class SessionLaunchLock(asyncio.Lock):
         super().__init__()
         self._token: object | None = None
         self.generation = 0
+        self._waiting = 0
 
     async def acquire(self) -> Literal[True]:
-        await super().acquire()
+        self._waiting += 1
+        try:
+            await super().acquire()
+        finally:
+            self._waiting -= 1
         self.generation += 1
         token = self._token = object()
         _HELD.set(_HELD.get() | {token})
         return True
+
+    async def acquire_if_idle(self) -> bool:
+        """Take the lock without yielding, including during waiter handoff."""
+        if self.locked() or self._waiting:
+            return False
+        return await self.acquire()
 
     def release(self) -> None:
         token, self._token = self._token, None

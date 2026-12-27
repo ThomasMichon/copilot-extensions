@@ -159,8 +159,7 @@ def _collect_node_blockers_and_steps(
 
     # 0. Parent worktree claims that will not be auto-settled by child finalization:
     # producer claims and handoff-reserved claims require manual reconciliation;
-    # lingering finalized-child claims and non-owner legacy claims require `claims sweep --apply`
-    # between child finalization and child cleanup.
+    # lingering finalized-child and non-owner legacy claims require reviewing a project-wide sweep.
     for c_proj, c_wid, child_ref, settle_kind, detail_tag in child_claim_settlements or ():
         if settle_kind == "producer":
             blockers.append({
@@ -199,16 +198,16 @@ def _collect_node_blockers_and_steps(
                 "code": "unsettled-finalized-child-claim",
                 "ref": child_ref,
                 "detail": f"parent still holds unsettled worktree claim on already-finalized child {child_ref}",
-                "safe_automatic": True,
+                "safe_automatic": False,
             })
             child_settle_steps.append((c_proj, c_wid, _step_dict(
                 project=project,
                 worktree_id=wid,
                 role=role,
                 category="settle-finalized-child-claim",
-                safe_automatic=True,
-                summary=f"Settle parent {wid}'s lingering active claim on finalized child {child_ref}",
-                command=f"{proj_prefix} claims sweep --apply",
+                safe_automatic=False,
+                summary=f"Review the project-wide sweep preview for child claim {child_ref}",
+                command=f"{proj_prefix} claims sweep --json",
             )))
         elif settle_kind == "sweep-active":
             child_settle_steps.append((c_proj, c_wid, _step_dict(
@@ -216,9 +215,12 @@ def _collect_node_blockers_and_steps(
                 worktree_id=wid,
                 role=role,
                 category="settle-child-claim",
-                safe_automatic=True,
-                summary=f"Settle non-owner parent {wid}'s legacy claim on {child_ref} after child finalization and before child cleanup",
-                command=f"{proj_prefix} claims sweep --apply",
+                safe_automatic=False,
+                summary=(
+                    f"Review the project-wide sweep preview for legacy claim {child_ref} "
+                    "after child finalization"
+                ),
+                command=f"{proj_prefix} claims sweep --json",
             )))
 
     # 1. Active effort binding
@@ -398,16 +400,16 @@ def _collect_node_blockers_and_steps(
             "code": "expired-self-session-claims",
             "count": len(expired_session_claims),
             "detail": f"{len(expired_session_claims)} expired finalized self-session lease(s)",
-            "safe_automatic": True,
+            "safe_automatic": False,
         })
         steps.append(_step_dict(
             project=project,
             worktree_id=wid,
             role=role,
             category="sweep-expired-session-claims",
-            safe_automatic=True,
-            summary=f"Sweep {len(expired_session_claims)} expired self-session claim(s) on {wid}",
-            command=f"{proj_prefix} claims sweep --apply",
+            safe_automatic=False,
+            summary=f"Review the project-wide sweep preview for expired sessions on {wid}",
+            command=f"{proj_prefix} claims sweep --json",
         ))
 
     # Session claims are advisory for finalize on non-finalized nodes, but still

@@ -425,6 +425,9 @@ class _RemoteRetirementMixin:
         self = cast("SessionManager", self)
         from .session_host_launch_fence import LaunchFencePendingError
 
+        session = self._sessions.get(session_id)
+        await self._await_hosted_reap(session_id, getattr(session, "_lifecycle_lock", None))
+
         index = self._host_index
         if index is None:
             return None

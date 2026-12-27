@@ -275,7 +275,7 @@ class _SessionMonitoringMixin:
             if not is_compatible(rec.protocol_version)
         ]
 
-    def sweep_stranded_hosts(self) -> int:
+    async def sweep_stranded_hosts(self) -> int:
         """Reap stranded incompatible Session Hosts that are now reapable.
 
         A periodic counterpart to the startup-time gate in
@@ -284,10 +284,9 @@ class _SessionMonitoringMixin:
         one may outlive the configured ``session_host_stale_reap_seconds`` sprawl
         bound. This re-evaluates every live host and reaps those whose disposition
         is REAP_STOPPED or FORCE_REAP -- never touching a compatible host or a
-        stranded host still within the bound. Runs synchronously on the event
+        stranded host still within the bound. Decisions stay on the event
         loop: a session whose launch lock is held is left to its in-flight
-        operation, and each busy sample and its reap have no await between
-        them (a local reap's exit wait blocks the loop for at most 0.5 s).
+        operation. Legacy local exits are joined off-loop, in roster order.
         Returns the count reaped.
         """
         self = cast("SessionManager", self)
@@ -296,7 +295,7 @@ class _SessionMonitoringMixin:
         from .session_host.version_mux import HostDisposition, plan_host
 
         self._prune_dead_hosts()
-        self._finish_interrupted_retirements()
+        await self._finish_interrupted_retirements()
         now = time.time()
         reaped = 0
         for rec in self._live_host_records():
@@ -311,7 +310,7 @@ class _SessionMonitoringMixin:
                 # REAP_STOPPED is a child-liveness verdict, which reads an
                 # unqueryable process as stopped: a hosted launch then needs
                 # positive exit evidence. FORCE_REAP is the age bound's policy.
-                if self._reap_unless_busy(
+                if await self._reap_unless_busy(
                     rec, plan.reason,
                     require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
                 ):
@@ -358,12 +357,12 @@ class _SessionMonitoringMixin:
         self = cast("SessionManager", self)
         from .acquisition_contract import AcquisitionRefused
         from .owned_workspace import retains_allocation
-        from .session_resume import _NATIVE_OWNER_CALLER_PREFIX
+        from .native_session_import import NATIVE_OWNER_CALLER_PREFIX
 
         worktree_id = session.target.worktree_id
         if (
             worktree_id is not None
-            and session.caller_id == _NATIVE_OWNER_CALLER_PREFIX + worktree_id
+            and session.caller_id == NATIVE_OWNER_CALLER_PREFIX + worktree_id
         ):
             return True
         try:
