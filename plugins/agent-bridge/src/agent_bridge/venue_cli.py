@@ -591,9 +591,7 @@ def _cmd_deploy(
                     "POST", "/api/v1/session-hosts/reattach",
                     request_timeout=5.0, allow_retry=False,
                 ) or {}
-                res.steps.append(
-                    f"post-cutover reattach: {reattach.get('reattached', 0)} session(s)"
-                )
+                res.steps.extend(_format_post_cutover_reattach_steps(reattach))
             except Exception as exc:  # noqa: BLE001 -- best-effort, never fails the cutover
                 res.steps.append(f"post-cutover reattach failed (non-fatal): {exc}")
 
@@ -627,6 +625,21 @@ def _cmd_deploy(
         else:
             print(f"[FAIL] Cutover failed: {res.error}", file=sys.stderr)
     sys.exit(0 if res.ok else 1)
+
+
+def _format_post_cutover_reattach_steps(reattach: dict[str, Any]) -> list[str]:
+    """Render post-cutover reattach counts and any unreattached stopped sessions."""
+    steps = [f"post-cutover reattach: {reattach.get('reattached', 0)} session(s)"]
+    stopped = reattach.get("stopped_sessions")
+    if isinstance(stopped, list) and stopped:
+        preview = ", ".join(str(sid) for sid in stopped[:5])
+        more = f" (+{len(stopped) - 5} more)" if len(stopped) > 5 else ""
+        steps.append(
+            f"post-cutover notice: {len(stopped)} previously active/idle "
+            f"session(s) could not be reattached and are now stopped "
+            f"({preview}{more}); run 'agent-bridge resume <id>' or recreate them"
+        )
+    return steps
 
 
 def add_deploy_cutover_flags(

@@ -562,3 +562,67 @@ async def stop_session_if_quiescent(
                 facade._reattach_pending.discard(sid)
                 facade._sync_record(snap, background_recovery_enabled=False)
         return facade._view_from_record(facade._require_record(sid), snapshot=snap)
+
+
+_PRE_RESTART_RECOVERABLE_V2 = frozenset(
+    {
+        SessionState.IDLE,
+        SessionState.RUNNING,
+        SessionState.DISCONNECTED,
+        SessionState.STOPPED,
+    },
+)
+
+
+def record_v2_reattach_outcomes(
+    facade: CoreV2SessionFacade,
+    eligible_states: dict[str, SessionState],
+    outcomes: list[tuple[str, bool]],
+) -> None:
+    """Track previously active/recoverable V2 sessions left stopped after reattachment."""
+    unreattached = getattr(facade, "_unreattached_v2_sessions", None)
+    if not isinstance(unreattached, set):
+        return
+    for sid, attached in outcomes:
+        if attached:
+            unreattached.discard(sid)
+            continue
+        if eligible_states.get(sid) not in _PRE_RESTART_RECOVERABLE_V2:
+            unreattached.discard(sid)
+            continue
+        rec = facade._registry.get(sid)
+        if rec is None or not rec.background_recovery_enabled:
+            unreattached.discard(sid)
+            continue
+        actor = facade._engine.get_actor(sid)
+        current_state = actor.snapshot().state if actor is not None else rec.state
+        if current_state is SessionState.STOPPED:
+            unreattached.add(sid)
+        else:
+            unreattached.discard(sid)
+
+
+def unreattached_v2_restart_sessions(facade: CoreV2SessionFacade) -> list[str]:
+    """Union previously active/idle legacy and V2 sessions still stopped after restart."""
+    result: set[str] = set()
+    legacy_fn = getattr(facade._legacy, "unreattached_restart_sessions", None)
+    if callable(legacy_fn):
+        result.update(str(sid) for sid in legacy_fn())
+    unreattached = getattr(facade, "_unreattached_v2_sessions", None)
+    if isinstance(unreattached, set):
+        stale: list[str] = []
+        for sid in list(unreattached):
+            rec = facade._registry.get(sid)
+            if rec is None or not rec.background_recovery_enabled:
+                stale.append(sid)
+                continue
+            actor = facade._engine.get_actor(sid)
+            current_state = actor.snapshot().state if actor is not None else rec.state
+            if current_state is SessionState.STOPPED:
+                result.add(sid)
+            else:
+                stale.append(sid)
+        for sid in stale:
+            unreattached.discard(sid)
+    return sorted(result)
+

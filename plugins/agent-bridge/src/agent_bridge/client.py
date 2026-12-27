@@ -164,30 +164,22 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         connect_grace: float = DEFAULT_RESTART_GRACE,
         session_settle_grace: float | None = None,
         reresolve: "Callable[[], str | None] | None" = None,
+        forwarded_endpoint: str | None = None,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout
-        # One sustained-outage budget is shared by every request from this
-        # short-lived CLI client, including its protocol preflight.
         self._connect_grace = max(0.0, connect_grace)
         self._outage_deadline: float | None = None
         self._outage_replacement_used = False
-        # A healthy daemon may briefly lack an adopted session around a routing
-        # flip, but a genuinely unknown session must settle much sooner than a
-        # full daemon outage. An explicit shorter connect grace remains an
-        # upper bound for backward-compatible tests and pinned clients.
         requested_settle_grace = (
             DEFAULT_SESSION_SETTLE_GRACE
             if session_settle_grace is None
             else max(0.0, session_settle_grace)
         )
-        self._session_settle_grace = min(
-            self._connect_grace, requested_settle_grace
-        )
-        # Optional live re-resolver: follows dynamic-port cutovers via active.json.
+        self._session_settle_grace = min(self._connect_grace, requested_settle_grace)
         self._reresolve = reresolve
-        # Memoized (protocol_version, min_protocol_version) from /health.
+        self._forwarded_endpoint = forwarded_endpoint.rstrip("/") if forwarded_endpoint else None
         self._daemon_proto: tuple[int, int] | None = None
 
     def _mark_connected(self) -> None:
@@ -228,6 +220,8 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         base_url = "" if dynamic_port else f"http://{bind}:{port}"
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         reresolve: "Callable[[], str | None] | None" = None
+        initial_forwarded: str | None = None
+        client_ref: list[BridgeClient] = []
         if explicit:
             base_url = explicit.rstrip("/")
         elif os.environ.get("AGENT_BRIDGE_NO_ROUTING_TABLE") not in ("1", "true"):
@@ -239,11 +233,17 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
                     forwarded = forwarded_route_base_url(config_dir())
                     if forwarded is not None:
+                        if client_ref:
+                            client_ref[0]._forwarded_endpoint = forwarded.rstrip("/")
                         return forwarded
                     ep = read_active_endpoint(config_dir(), verify_listener=True)
                 except Exception:
                     return None
-                return ep.base_url if ep is not None else None
+                if ep is not None:
+                    if client_ref:
+                        client_ref[0]._forwarded_endpoint = None
+                    return ep.base_url
+                return None
 
             reresolve = _reresolve_from_table
             try:
@@ -252,13 +252,12 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
                 forwarded = forwarded_route_base_url(config_dir())
                 if forwarded is not None:
-                    base_url = forwarded
+                    base_url, initial_forwarded = forwarded, forwarded
                 else:
                     ep = read_active_endpoint(config_dir())
                     if ep is not None:
                         base_url = ep.base_url
             except Exception:
-                # The routing table is an optimization, never a hard dependency.
                 pass
 
         # Client timeout (seconds) -- configurable, validated
@@ -298,7 +297,12 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             )
             sys.exit(1)
 
-        return cls(base_url, str(token), timeout=timeout, reresolve=reresolve)
+        instance = cls(
+            base_url, str(token), timeout=timeout, reresolve=reresolve,
+            forwarded_endpoint=initial_forwarded,
+        )
+        client_ref.append(instance)
+        return instance
 
     # -- HTTP helpers --------------------------------------------------------
 
