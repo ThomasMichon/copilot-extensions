@@ -108,6 +108,13 @@ negotiation, partial coverage and cursor/lifetime qualification remain explicit.
 The separately negotiated [owner-membership feed](docs/owner-membership.md)
 projects actual committed Bridge records without becoming another custody ledger.
 
+Ordinary Bridge commands without a scoped installation follow the selected
+footprint for session and provider state. A retained app slot or explicit
+`AGENT_BRIDGE_INSTALL_DIR` (or `AGENT_BRIDGE_HOME`) keeps its own scope;
+`AGENT_BRIDGE_CONFIG_DIR` still selects a separate config/state directory.
+Provider discovery and cache invalidation read the same selected Worktrees
+registry, including for a separate `AGENT_HOME` profile.
+
 Native `uninstall` removes explicitly named runtime slots, snapshots, selectors,
 generated resolver files and deployment metadata, rather than treating the
 installation root as disposable. Configuration, databases, authentication,

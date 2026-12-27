@@ -1323,6 +1323,17 @@ def mark_complete(root: Path, version: str, *, payload_hash: str | None = None,
     Only an explicitly claimed dev slot permits replacement. Retention protects
     publication, not the caller's subsequent promotion/drain lifetime.
     """
+    return _mark_complete_at(
+        root, version, version_dir(root, version), payload_hash=payload_hash,
+        pid=pid, dev_owner=dev_owner,
+        admission=lambda: check_admission(root, version, payload_hash=payload_hash),
+    )
+
+
+def _mark_complete_at(
+    root: Path, version: str, vdir: Path, *, payload_hash: str | None,
+    pid: int | None = None, dev_owner: str | None = None, admission: Callable[[], str],
+) -> Path:
     import tempfile
     import time as _t
 
@@ -1337,8 +1348,7 @@ def mark_complete(root: Path, version: str, *, payload_hash: str | None = None,
         raise ValueError("invalid completion publication fields")
     if version.casefold() == DEV_VERSION and version != DEV_VERSION:
         raise ValueError("mutable dev version must be named 'dev'")
-    vdir = version_dir(root, version)
-    dest = marker_path(root, version)
+    dest = vdir / COMPLETE_MARKER
     native = _runtime_component("versioned_runtime_construction").native_path
     storage, destination = native(vdir), native(dest)
     with _kernel_lease(root, version, kind="retention", shared=True):
@@ -1356,7 +1366,7 @@ def mark_complete(root: Path, version: str, *, payload_hash: str | None = None,
                     if not stat.S_ISDIR(slot_stat.st_mode):
                         raise RuntimeError("dev completion requires an ordinary slot directory")
             else:
-                decision = check_admission(root, version, payload_hash=payload_hash)
+                decision = admission()
                 if decision == ADMIT_REUSE:
                     return dest
                 if decision != ADMIT_CONSTRUCT:
@@ -1381,7 +1391,7 @@ def mark_complete(root: Path, version: str, *, payload_hash: str | None = None,
                     try:
                         os.link(tmp, destination)
                     except FileExistsError:
-                        if check_admission(root, version, payload_hash=payload_hash) != ADMIT_REUSE:
+                        if admission() != ADMIT_REUSE:
                             raise RuntimeError(
                                 f"completion publication raced conflicting evidence: {version}"
                             )
@@ -1428,17 +1438,21 @@ def toss_incomplete(root: Path, link_name: str = CURRENT_LINK) -> list[str]:
 @contextmanager
 def retention_lease(root: Path, version: str, *, payload_hash: str | None = None,
                     timeout: float = 60.0, poll_interval: float = 0.05,
-                    require_installed: bool = True) -> Iterator[Path]:
+                    require_installed: bool = True, short_slot: Path | None = None) -> Iterator[Path]:
     """Pin an existing candidate or rollback slot until its lifecycle settles.
 
-    Shared holders coexist. Cleanup takes the same lease exclusively and
-    rechecks selectors before deleting. An optional fingerprint admits only
-    exact completed reuse, checked after acquiring ownership. Builders acquire
-    this lease before releasing construction; retain it through cutover/drain
-    or     rollback, never store a PID/timestamp pin inside the immutable slot.
-    A predecessor reference may pin an invalid entry without qualifying it as
-    an installed runtime; candidate fingerprint admission remains independent.
+    Shared holders coexist; cleanup takes the lease exclusively. A predecessor
+    can be pinned without admitting it as installed. Only a short staging child
+    supplies a bound physical path, revalidated while the logical lease is held.
     """
+    if short_slot is not None:
+        with _kernel_lease(root, version, kind="retention", shared=True, timeout=timeout, poll_interval=poll_interval):
+            if short_slot == version_dir(root, version) or _read_version_dir(root, version) != short_slot:
+                raise ValueError("Runtime retention requires the exact short slot binding.")
+            if payload_hash is not None and _check_admission_at(short_slot, version, payload_hash=payload_hash) != ADMIT_REUSE:
+                raise ValueError("Short runtime retention requires matching completion evidence.")
+            yield short_slot
+        return
     with retention_custody(
         root, version, payload_hash=payload_hash, timeout=timeout, poll_interval=poll_interval,
         require_installed=require_installed,
@@ -1544,24 +1558,10 @@ def fingerprint_source(
 
 
 def check_admission(root: Path, version: str, *, payload_hash: str | None) -> str:
-    """Decide what an ordinary (non-``dev``) caller should do for ``version``
-    without taking a construction lease.
+    """Assess numbered construction at the legacy basename without leasing.
 
-    Returns one of:
-
-    - ``ADMIT_REUSE`` -- the slot already exists, is healthy (valid
-      completion marker), and its recorded payload hash matches
-      ``payload_hash``: there is nothing to build. A caller must not
-      reinstall into it (dotfiles #2174) -- this is the create-once,
-      never-rewrite-a-published-slot half of the immutable-versioned-
-      runtime invariant.
-    - ``ADMIT_CONTENT_CONFLICT`` -- the slot is healthy but its recorded
-      hash does NOT match: this is the same numbered version being asked to
-      publish DIFFERENT content, which the invariant forbids outright (never
-      silently rewrite a published slot, `--force` included -- see
-      ``docs/patterns/mutable-dev-slot.md``'s *Ordinary installers* section).
-      The caller must refuse with actionable guidance (bump the version, or
-      use the claimed ``dev`` slot), never rebuild in place.
+    An exact healthy completion permits reuse. Healthy mismatched content
+    conflicts and requires a distinct generation, never a rebuild in place.
     - ``ADMIT_HEALTH_REPAIR_REQUIRED`` -- either the completion-marker path
       is present but is not a plain regular file (a directory, or a
       symlink -- dangling or not), or fails validation once read (corrupt
@@ -1575,14 +1575,8 @@ def check_admission(root: Path, version: str, *, payload_hash: str | None) -> st
       contract's create-once guarantee ever noticing -- the whole point of
       immutability is defeated if "is this the same identity" can be
       answered by whatever a mutable link currently happens to point at.
-      None of this is the same as "never built": it is ambiguous/invalid
-      evidence that an already-published, possibly-in-use slot was altered
-      outside this contract (truncated write, disk fault, a concurrent
-      writer racing outside this contract, or a tampered/retargeted link)
-      -- so a caller must never silently treat it as safe to construct
-      over. Surface this for explicit operator/health-repair handling (e.g.
-      ``toss_incomplete`` only after confirming the slot is not live)
-      instead of reconstructing over possibly-published content.
+      Ambiguous evidence is a repair decision, never permission to rebuild
+      over a possibly published or in-use slot.
     - ``ADMIT_CONSTRUCT`` -- the slot path is genuinely ABSENT, or exists as
       a plain directory with no completion-marker path at all (never built,
       or a prior build crashed or was killed before ever reaching the
@@ -1627,8 +1621,12 @@ def check_admission(root: Path, version: str, *, payload_hash: str | None) -> st
     plain pathname open followed by an ``fstat()`` identity check against
     what was probed, narrowing (never fully closing) the same window.
     """
+    return _check_admission_at(version_dir(root, version), version, payload_hash=payload_hash)
+
+
+def _check_admission_at(slot: Path, version: str, *, payload_hash: str | None) -> str:
     native = _runtime_component("versioned_runtime_construction").native_path
-    vdir = native(version_dir(root, version))
+    vdir = native(slot)
     try:
         vdir_lstat = os.lstat(vdir)
     except FileNotFoundError:
@@ -1646,7 +1644,7 @@ def check_admission(root: Path, version: str, *, payload_hash: str | None) -> st
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     dir_fd_supported = os.open in os.supports_dir_fd
-    marker_file = native(marker_path(root, version))
+    marker_file = vdir / COMPLETE_MARKER
     vdir_fd = None
     marker_fd = None
     try:

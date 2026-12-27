@@ -70,20 +70,22 @@ def _owner_peer_and_resolver(application: Path | None) -> tuple[Path, Path | Non
         # The application footprint's owner is the sibling Worktrees application,
         # resolved through the executing slot's retained helper.
         return worktrees_runtime_root(application), retained_runtime_sdk()
-    own_root = Path(os.environ.get("AGENT_RT_ROOT") or default_home_dir())
     legacy = Path.home() / ".agent-mcp"
-    if own_root.resolve() != legacy.resolve():
-        return None
-    path = own_root / "scripts" / "versioned_runtime.py"
     prefix_root = Path(sys.prefix)
     slot = prefix_root.parent if prefix_root.name == ".venv" else prefix_root
-    if (
+    running_legacy_slot = (
         slot.parent.name == "versions"
-        and slot.parent.parent.resolve() == own_root.resolve()
+        and slot.parent.parent.resolve() == legacy.resolve()
         and Path(__file__).resolve().is_relative_to(prefix_root.resolve())
-    ):
+    )
+    override = os.environ.get("AGENT_RT_ROOT")
+    if override or not running_legacy_slot:
+        if Path(override or default_home_dir()).resolve() != legacy.resolve():
+            return None
+    path = legacy / "scripts" / "versioned_runtime.py"
+    if running_legacy_slot:
         # New installs retain the canonical helper with the executing generation,
-        # not in the mutable root. Never borrow another interpreter's bootstrap.
+        # even when ordinary data has switched to the application footprint.
         retained = slot / ".runtime-bootstrap" / "versioned_runtime.py"
         if retained.is_file():
             path = retained

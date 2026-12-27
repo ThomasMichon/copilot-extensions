@@ -15,6 +15,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -111,6 +112,9 @@ def _retire_one(
     record: dict[str, Any] = {"pid": process.pid}
     if process.started is None:
         return {**record, "method": "identity-unavailable", "exited": False}
+    if sys.platform == "darwin":
+        # A census birth token qualifies observation, not native monitor retirement.
+        return {**record, "method": "native-retirement-unqualified", "exited": False}
     token = identity(process.pid)
     if processes.start_ticks(process.pid) != process.started:
         return {**record, "method": "already-exited", "exited": True}

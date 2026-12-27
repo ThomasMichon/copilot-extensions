@@ -462,6 +462,47 @@ def test_unselected_source_app_preserves_the_ordinary_path_dependency(
     assert not (output / "src/alpha_lib").exists()
 
 
+def test_future_frozen_input_app_is_not_emitted_without_one_process_owner(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    _write(embedding_app, "scripts/installer_source_build.py", "raise AssertionError('must stay inert')\n")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "exactly one canonical agent-procutil" in line for line in report)
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
+def test_frozen_input_package_without_project_metadata_fails_only_its_application(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "scripts/installer_source_build.py", "raise AssertionError('must stay inert')\n")
+    _write(plugin, "libs/beta/pyproject.toml", '[build-system]\nrequires = ["setuptools"]\n')
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "no ordinary project name" in line for line in report), report
+    assert not (candidate / "apps/agent-example").exists()
+    assert (candidate / "apps/worktree-manager/pyproject.toml").is_file()
+
+
+@pytest.mark.parametrize("also_in", ["src", "libs/alpha/src"])
+def test_retained_process_owner_import_cannot_also_be_embedded(
+    candidate: Path, embedding_app: Path, also_in: str,
+) -> None:
+    manifest = embedding_app / "pyproject.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        "[tool.uv.sources]\n", '[tool.uv.sources]\nagent-procutil = {path = "libs/agent-procutil"}\n',
+    ), encoding="utf-8")
+    owner = embedding_app / "libs/agent-procutil"
+    _write(owner, "pyproject.toml", (
+        '[build-system]\nrequires = ["setuptools>=83"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "agent-procutil"\nversion = "1"\nrequires-python = ">=3.11"\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+    ))
+    _write(owner, "src/agent_procutil/__init__.py", "VALUE = 'owned'\n")
+    _write(embedding_app, f"{also_in}/agent_procutil/__init__.py", "VALUE = 'duplicate'\n")
+    shutil.copytree(owner, candidate / "libs/agent-procutil")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "package collides: agent_procutil" in line for line in report), report
+    assert not (candidate / "apps/agent-example").exists()
+
+
 @pytest.fixture
 def emitted_index(candidate: Path) -> Path:
     from materialize_main import materialize_uv_editable_ref_into
@@ -492,9 +533,9 @@ def test_index_source_app_embeds_libraries_without_promoting_host_dependencies(
     relocated = tmp_path / "relocated-index"
     emitted_index.rename(relocated)
     candidate.rename(tmp_path / "concealed")
-    assert not (relocated / "libs").exists()
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
     project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert set(project["dependencies"]) == {"httpx>=0.27", "pyyaml>=6.0"}
+    assert set(project["dependencies"]) == {"agent-procutil", "agent-zdd", "httpx>=0.27", "pyyaml>=6.0"}
     assert "lancedb" in project["optional-dependencies"]["store"]
     assert "uvicorn>=0.52.3" in project["optional-dependencies"]["server"]
     assert project["optional-dependencies"]["fleet"] == []
@@ -504,8 +545,8 @@ def test_index_source_app_embeds_libraries_without_promoting_host_dependencies(
     backend = importlib.import_module("setuptools.build_meta")
     with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
         names = archive.namelist()
-        assert {"agent_index/__main__.py", "configuration_layers/__init__.py",
-                "agent_procutil/daemon_instance_runtime.pyz", "zdd/LICENSE"} <= set(names)
+        assert {"agent_index/__main__.py", "configuration_layers/__init__.py"} <= set(names)
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
         assert any(name.endswith("/share/copilot-extensions/agent_index/readiness-isolation.json") for name in names)
 
 
@@ -515,7 +556,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
     relocated = tmp_path / "relocated-logger"
     emitted_logger.rename(relocated)
     candidate.rename(tmp_path / "concealed")
-    assert not (relocated / "libs").exists()
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     monkeypatch.chdir(relocated)
@@ -523,13 +564,52 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
     with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
         assert {
             "agent_logger/__init__.py",
-            "agent_procutil/daemon_instance_runtime.pyz",
             "configuration_layers/__init__.py",
             "single_instance_lease/operation.sh",
-            "zdd/LICENSE",
         } <= set(archive.namelist())
         metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
-        assert not any(row.startswith("Requires-Dist: agent-") for row in archive.read(metadata).decode().splitlines())
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in archive.namelist())
+        assert {row for row in archive.read(metadata).decode().splitlines()
+                if row.startswith("Requires-Dist: agent-")} == {
+            "Requires-Dist: agent-procutil", 'Requires-Dist: agent-zdd; sys_platform == "win32"',
+        }
+
+
+@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index"])
+@pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
+def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
+    candidate: Path, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+    emitter: str, owner_declared: bool,
+) -> None:
+    if not owner_declared:
+        import source_application_embedding
+
+        monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
+        monkeypatch.setattr(source_application_embedding, "_installer_source_closure", lambda _libraries: set())
+    emitted: Path = request.getfixturevalue(emitter)
+    relocated = tmp_path / emitted.name
+    emitted.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", (
+            "import sys; from pathlib import Path; "
+            "sys.path.insert(0, sys.argv[1]); sys.path.insert(1, sys.argv[2]); "
+            "import installer_engine as engine; "
+            "inputs = engine.freeze_inputs(Path(sys.argv[3]), Path(sys.argv[4])); "
+            "owner = engine._procutil(inputs); "
+            "expected = inputs.plugin / 'libs/agent-procutil/src/agent_procutil/__init__.py'; "
+            "assert Path(owner.__file__).resolve() == expected.resolve(); "
+            "assert callable(owner.spawn_sync_in_kill_on_close_job)"
+        ), str(ROOT / "libs/installer-engine"), str(ROOT / "libs/versioned-runtime"),
+         str(relocated), str(tmp_path / "frozen")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if owner_declared:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "Runtime inputs do not declare the canonical agent-procutil dependency" in result.stderr
 
 
 @pytest.mark.parametrize(("name", "emitter", "selector_var"), [
@@ -1063,6 +1143,22 @@ def test_a_base_dependency_on_a_sibling_application_carries_it_flat_inside_the_e
     }
     assert "carried sibling applications: agent-sibling" in next(line for line in report if "agent-example" in line)
     assert _tree(sibling) == before and _tree(plugin) == original
+
+
+def test_frozen_input_app_can_retain_the_process_owner_through_an_adopted_sibling(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "scripts/installer_source_build.py", "raise AssertionError('must stay inert')\n")
+    sibling = _plugin_sibling(candidate, manifest=(
+        'dependencies = ["agent-procutil"]\n[tool.uv.sources]\nagent-procutil = {path = "libs/agent-procutil"}\n'
+    ))
+    _write(sibling, "libs/agent-procutil/pyproject.toml", '[project]\nname = "agent-procutil"\nversion = "1"\n')
+    _write(sibling, "libs/agent-procutil/src/agent_procutil/__init__.py", "VALUE = 'owned'\n")
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert (emitted / "libs/agent-procutil/src/agent_procutil/__init__.py").is_file()
+    assert _emitted(candidate)["tool"]["uv"]["sources"]["agent-sibling"] == {"path": "libs/agent-sibling"}
 
 
 def test_a_carried_application_gets_the_sources_for_the_first_party_projects_it_requires(
@@ -1951,14 +2047,14 @@ def test_promotion_publishes_the_other_applications_when_one_cannot_be_carried(
 def test_an_application_that_fails_while_it_is_written_leaves_no_partial_output(
     candidate: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import materialize_source_applications as module
+    import published_application
 
     _add_plugin_application(candidate)
 
-    def fail(_members: object) -> str:
+    def fail(_members: object, _helper: str) -> str:
         raise OSError("disk full")
 
-    monkeypatch.setattr(module, "_manifest_in", fail)
+    monkeypatch.setattr(published_application, "source_manifest_in", fail)
     report = applications.materialize(candidate)
     assert [line.split()[0] for line in report] == ["SKIP", "SKIP"], report
     assert list((candidate / "apps").iterdir()) == []
