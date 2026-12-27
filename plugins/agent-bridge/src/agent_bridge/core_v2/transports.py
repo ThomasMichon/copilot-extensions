@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from ssh_manager import PrivateUnixForward, UnixEndpoint
+if TYPE_CHECKING:
+    from ssh_manager import PrivateUnixForward, UnixEndpoint
 
 
 class TransportUnavailableError(RuntimeError):

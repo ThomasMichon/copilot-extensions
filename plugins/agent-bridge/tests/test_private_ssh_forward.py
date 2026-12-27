@@ -229,13 +229,13 @@ async def test_failed_probe_retains_unconfirmed_settlement_and_never_uses_tcp(
 async def test_remote_adapter_keeps_failed_forward_owner_until_cleanup(
     runner: _Runner, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_bridge.core_v2 import driver_transport
+    import ssh_manager
 
     class ShortPrivateForward(PrivateUnixForward):
         def __init__(self, config: SSHConfig, port: int) -> None:
             super().__init__(config, port, ready_timeout=.10, probe_interval=.01)
 
-    monkeypatch.setattr(driver_transport, "PrivateUnixForward", ShortPrivateForward)
+    monkeypatch.setattr(ssh_manager, "PrivateUnixForward", ShortPrivateForward)
     runner.listen = False
     runner.termination_unconfirmed = True
     adapter = DriverRemoteVenueTransport(

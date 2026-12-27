@@ -21,10 +21,9 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from remote_login_shell import is_posix_login_shell, wrap_login_shell
-from ssh_manager import PrivateUnixForward, UnixEndpoint
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
@@ -38,6 +37,9 @@ from .transports import (
     select_registration,
     tunnel_dial,
 )
+
+if TYPE_CHECKING:
+    from ssh_manager import UnixEndpoint
 
 log = logging.getLogger("agent-bridge.core-v2.driver-transport")
 
@@ -823,6 +825,8 @@ class DriverRemoteVenueTransport:
             if self._forward_factory is not None:
                 forward = self._forward_factory(config, remote_port)
             elif use_private_forward:
+                from ssh_manager import PrivateUnixForward
+
                 private = PrivateUnixForward(config, remote_port)
                 tunnel = UnixForwardTunnel(private)
                 try:

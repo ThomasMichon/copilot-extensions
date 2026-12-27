@@ -15,9 +15,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
-
-from ssh_manager import UnixEndpoint
+from typing import TYPE_CHECKING, Any
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
@@ -29,6 +27,9 @@ from .transports import (
     VenueTransport,
     select_registration,
 )
+
+if TYPE_CHECKING:
+    from ssh_manager import UnixEndpoint
 
 
 class ReconcileOutcome(str, Enum):

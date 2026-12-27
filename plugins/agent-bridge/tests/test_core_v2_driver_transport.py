@@ -621,10 +621,9 @@ async def test_mesh_ssh_open_tunnel_enables_redaction_and_drops_raw_ssh_stderr(
             raise ConnectionError("ssh: Could not resolve hostname secret-host.internal")
 
     import ssh_manager
-    from agent_bridge.core_v2 import driver_transport
 
     monkeypatch.setattr(ssh_manager, "LocalForward", _RecordingLocalForward)
-    monkeypatch.setattr(driver_transport, "PrivateUnixForward", _RecordingLocalForward)
+    monkeypatch.setattr(ssh_manager, "PrivateUnixForward", _RecordingLocalForward)
     remote = _MeshOnlyTransport(remote_home="/home/alice")
     venue = DriverRemoteVenueTransport(
         remote,
