@@ -823,8 +823,7 @@ class VaultService:
                 entry,
                 username=request.get("username"),
                 url=request.get("url"),
-                password=password,
-                generate=generate,
+                password=password, generate=generate,
             )
             if ok:
                 service_cache.clear_memory(self, kpdb, entry)
