@@ -1436,7 +1436,7 @@ async def test_a_restart_during_a_queue_recoverys_backoff_still_delivers_the_que
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocker", ["host", "lock", "resume"])
+@pytest.mark.parametrize("blocker", ["host", "lock", "resume", "disconnected-idle"])
 @pytest.mark.parametrize("stopped", [False, True])
 async def test_startup_queue_waits_for_a_temporary_owner_then_rechecks_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str, stopped: bool,
@@ -1450,7 +1450,7 @@ async def test_startup_queue_waits_for_a_temporary_owner_then_rechecks_authority
         monkeypatch.setattr(index, "get", lambda sid: object() if sid == "s1" else original_get(sid))
     else:
         await session._lifecycle_lock.acquire()
-        if blocker == "resume":
+        if blocker in ("resume", "disconnected-idle"):
             session.status = SessionStatus.STARTING
 
     assert queued_recovery.restore(mgr) == 1
@@ -1463,7 +1463,9 @@ async def test_startup_queue_waits_for_a_temporary_owner_then_rechecks_authority
     if blocker == "host":
         monkeypatch.setattr(index, "get", original_get)
     else:
-        session.status = SessionStatus.STOPPED
+        session.status = (
+            SessionStatus.IDLE if blocker == "disconnected-idle" else SessionStatus.STOPPED
+        )
         session._lifecycle_lock.release()
     if stopped:
         await mgr.stop_session("s1")

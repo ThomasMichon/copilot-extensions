@@ -49,7 +49,10 @@ def settle(session: Any) -> None:
     session._queue_recovery = None
 
 
-def _startup_eligible(manager: Any, session: Any, *, account_for_resume: bool = False) -> bool:
+def _startup_eligible(
+    manager: Any, session: Any, *, account_for_resume: bool = False,
+    allow_disconnected_idle: bool = False,
+) -> bool:
     from .cold_outages import latest
     from .managed_stop_state import prompt_fenced
     from .session_status import SessionStatus
@@ -60,8 +63,12 @@ def _startup_eligible(manager: Any, session: Any, *, account_for_resume: bool = 
         and session.status in (SessionStatus.STOPPED, SessionStatus.STARTING)
         and session._lifecycle_lock.locked()
     )
+    recoverable = (
+        session.status == SessionStatus.STOPPED
+        or allow_disconnected_idle and session.status == SessionStatus.IDLE
+    )
     return bool(
-        (resuming or session.status == SessionStatus.STOPPED and not manager._client_running(session))
+        (resuming or recoverable and not manager._client_running(session))
         and session.background_recovery_enabled
         and session.acp_session_id
         and manager._db.count_pending_prompts(sid)
@@ -75,7 +82,7 @@ def waiting_for_startup_owner(manager: Any, session: Any) -> bool:
     recovery = state(session)
     if recovery is None or recovery[0] != 0:
         return False
-    if not _startup_eligible(manager, session):
+    if not _startup_eligible(manager, session, allow_disconnected_idle=True):
         settle(session)
         return False
     index = manager._host_index
