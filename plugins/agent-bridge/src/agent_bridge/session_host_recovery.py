@@ -54,6 +54,15 @@ def _authority_v2(record: Any) -> bool:
 class _SessionHostRecoveryMixin:
     """Session Host authority recovery and reattach helpers."""
 
+    def unreattached_restart_sessions(self) -> list[str]:
+        """Return previously active/recoverable sessions still stopped after restart."""
+        from .daemon_skew import unreattached_legacy_restart_sessions
+
+        self = cast("SessionManager", self)
+        return unreattached_legacy_restart_sessions(
+            self._sessions, getattr(self, "_reattached_session_ids", set()),
+        )
+
     def _claim_host_record(self, rec: Any) -> bool:
         """Claim ``rec`` for this process's own generation (Phase 3).
 
@@ -370,6 +379,9 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             if attached:
+                reattached_ids: set[str] = getattr(self, "_reattached_session_ids", set())
+                reattached_ids.add(session.session_id)
+                self._reattached_session_ids = reattached_ids
                 reattached += 1
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)

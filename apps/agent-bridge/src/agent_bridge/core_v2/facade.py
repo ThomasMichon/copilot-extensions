@@ -88,6 +88,7 @@ class CoreV2SessionFacade(
         self._crossed_thresholds: dict[str, set[str]] = {}
         self._adopted_hosts: set[str] = {r.session_id for r in self._registry.list_all() if r.state is SessionState.RUNNING}
         self._reattach_pending: set[str] = set()
+        self._unreattached_v2_sessions: set[str] = set()
         self._handoffs_in_progress: set[str] = set()
         self._reserved_ws_keys: dict[tuple[str, ...], str] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}

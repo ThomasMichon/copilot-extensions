@@ -496,24 +496,24 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if getattr(args, "full", False):
         print("[FAIL] status --full requires a session ID", file=sys.stderr)
         sys.exit(2)
-    client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
-    base = getattr(client, "_base", "")
+    from .daemon_skew import print_status_health, status_health_probe
+
+    with status_health_probe():
+        client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
     try:
         info = client.health()
+        base = getattr(client, "_base", "")
         if getattr(args, "json", False):
             core._json_out(info)
             return
-        svc = info.get("service", "agent-bridge")
-        if base:
-            print(f"[OK] agent-bridge is running -- {svc} ({base})")
-        else:
-            print(f"[OK] agent-bridge is running -- {svc}")
+        forwarded = bool(base) and getattr(client, "_forwarded_endpoint", None) == base.rstrip("/")
+        print_status_health(info, base=base, forwarded=forwarded)
     except SystemExit:
         raise
     except Exception as exc:
-        suffix = f" at {base}" if base else ""
+        base = getattr(client, "_base", "")
         detail = f": {exc}" if (getattr(args, "json", False) or not base) else ""
-        print(f"[FAIL] agent-bridge is not responding{suffix}{detail}", file=sys.stderr)
+        print(f"[FAIL] agent-bridge is not responding{f' at {base}' if base else ''}{detail}", file=sys.stderr)
         sys.exit(1)
 
 
