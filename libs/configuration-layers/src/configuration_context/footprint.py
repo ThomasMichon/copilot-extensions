@@ -207,13 +207,14 @@ def route_delivered_report(report: dict[str, Any], home: Path) -> dict[str, Any]
         if selected is None or (selected == "new") == (cell == new_registry):
             return report
         raw = report.get("repository_machine_root")
+        original_root = Path(raw) if isinstance(raw, str) else None
         root = _followed_project_root(
-            home, suite, selected=selected, root=Path(raw) if raw is not None else None,
+            home, suite, selected=selected, root=original_root,
         )
         result = {**report, "context": {
             **context, "installation_cell": str(new_registry if selected == "new" else old_registry),
         }}
-        if root is not None and root != Path(raw):
+        if root is not None and root != original_root:
             result["repository_machine_root"] = str(root)
         if _selected(suite) != selected:
             raise ValueError("footprint selection changed during configuration routing")

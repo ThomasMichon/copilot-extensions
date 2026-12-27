@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any, TypeAlias
 
 import pytest
 
@@ -95,8 +96,11 @@ def test_same_owner_matches_a_legacy_delivered_context(tmp_path: Path) -> None:
     assert not same_owner(fresh, {**delivered, "repository_id": "other"})
 
 
+_Inherited: TypeAlias = tuple[dict[str, Any], Path, Path, dict[str, Any]]
+
+
 @pytest.fixture
-def inherited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def inherited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Inherited:
     home = tmp_path / "home"
     monkeypatch.setattr(Path, "home", lambda: home)
     suite = home / ".copilot-extensions"
@@ -137,7 +141,7 @@ def inherited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return report, selector, receipt, record
 
 
-def test_inherited_report_routes_only_recorded_roots_then_reverses(inherited) -> None:
+def test_inherited_report_routes_only_recorded_roots_then_reverses(inherited: _Inherited) -> None:
     report, selector, receipt, record = inherited
     new_root = Path(record["roots"][1]["new"])
     old_root = Path(record["roots"][1]["legacy"])
@@ -147,6 +151,7 @@ def test_inherited_report_routes_only_recorded_roots_then_reverses(inherited) ->
     before = receipt.read_bytes()
     env = {CONTEXT_ENV: json.dumps(report)}
     moved = delivered_context(env, repository_root=report["context"]["base_root"])
+    assert moved is not None
     assert moved == {
         **report,
         "context": {**report["context"], "installation_cell": record["roots"][0]["new"]},
@@ -162,7 +167,9 @@ def test_inherited_report_routes_only_recorded_roots_then_reverses(inherited) ->
 
 
 @pytest.mark.parametrize("problem", ["missing", "ambiguous", "linked", "bad-selector"])
-def test_inherited_report_refuses_unconfirmed_transition(inherited, problem: str) -> None:
+def test_inherited_report_refuses_unconfirmed_transition(
+    inherited: _Inherited, problem: str,
+) -> None:
     report, selector, receipt, record = inherited
     if problem == "missing":
         receipt.unlink()
@@ -182,7 +189,9 @@ def test_inherited_report_refuses_unconfirmed_transition(inherited, problem: str
         delivered_context({CONTEXT_ENV: json.dumps(report)})
 
 
-def test_inherited_report_does_not_rebind_namespace_or_another_profile(inherited) -> None:
+def test_inherited_report_does_not_rebind_namespace_or_another_profile(
+    inherited: _Inherited,
+) -> None:
     report, _, _, _ = inherited
     assert delivered_context({
         CONTEXT_ENV: json.dumps(report), "COPILOT_EXTENSIONS_CONTEXT": "isolated",

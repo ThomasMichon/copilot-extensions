@@ -82,6 +82,15 @@ def context_from_owner(report: object) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(context)))
 
 
+def context_matches_repository(
+    context: Mapping[str, Any], repository_root: str | os.PathLike[str],
+) -> bool:
+    """Check a previously validated context without rereading the delivered report."""
+    return "base_root" in context and (
+        Path(context["base_root"]).resolve() == Path(repository_root).resolve()
+    )
+
+
 def delivered_context(
     environment: Mapping[str, str] | None = None, *,
     repository_root: str | os.PathLike[str] | None = None,
@@ -102,10 +111,7 @@ def delivered_context(
     except (ValueError, UnicodeError) as error:
         raise ConfigurationError("configuration projection is not JSON") from error
     context = context_from_owner(report)
-    if repository_root is not None and (
-        "base_root" not in context
-        or Path(context["base_root"]).resolve() != Path(repository_root).resolve()
-    ):
+    if repository_root is not None and not context_matches_repository(context, repository_root):
         return None
     delivered = cast(dict[str, Any], report)
     if env.get("COPILOT_EXTENSIONS_CONTEXT"):
