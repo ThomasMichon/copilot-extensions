@@ -116,7 +116,13 @@ function _Aw-FenceActive([string]$path) {
       $attrs = [IO.File]::GetAttributes($path)
       if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
           [IO.FileInfo]::new($path).Length -gt 4096) { return '?' }
-      $parts = [IO.File]::ReadAllText($path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+      $stream = [IO.File]::OpenRead($path)
+      try { $bytes = [IO.BinaryReader]::new($stream).ReadBytes(4097) } finally { $stream.Dispose() }
+      if ($bytes.Length -gt 4096) { return '?' }
+      foreach ($byte in $bytes) {
+        if ($byte -notin @(9, 10, 13) -and ($byte -lt 32 -or $byte -gt 126)) { return '?' }
+      }
+      $parts = [Text.Encoding]::ASCII.GetString($bytes).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
     } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
       return ''
     } catch {

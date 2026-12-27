@@ -589,7 +589,10 @@ def read_fence(home: Path) -> dict[str, Any] | None:
             if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
                     or getattr(info, "st_file_attributes", 0) & 0x400):
                 raise InvalidFenceRecord("fence is not a small ordinary file")
-            parts = path.read_text("ascii").split()
+            text = path.read_text("ascii")
+            if any(char not in "\t\r\n" and not " " <= char <= "~" for char in text):
+                raise InvalidFenceRecord("invalid characters in fence")
+            parts = text.split()
             break
         except FileNotFoundError:
             return None

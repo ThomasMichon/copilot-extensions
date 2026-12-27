@@ -97,9 +97,16 @@ _aw_fence_active() {
   [ -e "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ] || return 0
   if [ ! -f "$_aw_fdir/fence" ] || [ -L "$_aw_fdir/fence" ]; then printf '?'; return 0; fi
   _aw_fpid=""; _aw_fexp=""; _aw_fid=""; _aw_fextra=""
-  _aw_record=$(LC_ALL=C head -c 4097 "$_aw_fdir/fence" 2>/dev/null && printf '.') || { printf '?'; return 0; }
-  [ "${#_aw_record}" -le 4097 ] || { printf '?'; return 0; }
-  _aw_record=${_aw_record%.}
+  _aw_bytes=$(LC_ALL=C od -An -v -tu1 -N4097 "$_aw_fdir/fence" 2>/dev/null) || { printf '?'; return 0; }
+  _aw_record=$(printf '%s\n' "$_aw_bytes" | LC_ALL=C awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        b = $i + 0
+        if (++n > 4096 || (b != 9 && b != 10 && b != 13 && (b < 32 || b > 126))) exit 1
+        printf "%c", b
+      }
+    }
+  ') || { printf '?'; return 0; }
   _aw_record=$(printf '%s\n' "$_aw_record" | LC_ALL=C awk '
     { gsub(/\r/, " ") }
     NF { if (seen++ || NF != 3) exit 1; record = $1 " " $2 " " $3 }

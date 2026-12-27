@@ -483,12 +483,19 @@ else
 fi
 
 _fallback_fence_active() {
-    local fdir="$1" fpid="" fexp="" fid="" fextra="" record=""
+    local fdir="$1" fpid="" fexp="" fid="" fextra="" record="" bytes=""
     [[ -e "$fdir/fence" || -L "$fdir/fence" ]] || return 0
     if [[ ! -f "$fdir/fence" || -L "$fdir/fence" ]]; then printf '?'; return 0; fi
-    record=$(LC_ALL=C head -c 4097 "$fdir/fence" 2>/dev/null && printf '.') || { printf '?'; return 0; }
-    [ "${#record}" -le 4097 ] || { printf '?'; return 0; }
-    record=${record%.}
+    bytes=$(LC_ALL=C od -An -v -tu1 -N4097 "$fdir/fence" 2>/dev/null) || { printf '?'; return 0; }
+    record=$(printf '%s\n' "$bytes" | LC_ALL=C awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if (++n > 4096 || (b != 9 && b != 10 && b != 13 && (b < 32 || b > 126))) exit 1
+                printf "%c", b
+            }
+        }
+    ') || { printf '?'; return 0; }
     record=$(printf '%s\n' "$record" | LC_ALL=C awk '
         { gsub(/\r/, " ") }
         NF { if (seen++ || NF != 3) exit 1; record = $1 " " $2 " " $3 }

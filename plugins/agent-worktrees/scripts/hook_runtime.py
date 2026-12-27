@@ -767,7 +767,10 @@ def _follow_fence(folder: Path) -> str | None:
             if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
                     or getattr(info, "st_file_attributes", 0) & 0x400):
                 return "?"
-            parts = path.read_text("ascii").split()
+            text = path.read_text("ascii")
+            if any(char not in "\t\r\n" and not " " <= char <= "~" for char in text):
+                return "?"
+            parts = text.split()
             break
         except FileNotFoundError:
             return None

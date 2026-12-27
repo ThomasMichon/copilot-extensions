@@ -371,7 +371,17 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
                 $fence = @()
                 break
             }
-            $fence = [IO.File]::ReadAllText($fencePath).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+            $stream = [IO.File]::OpenRead($fencePath)
+            try { $bytes = [IO.BinaryReader]::new($stream).ReadBytes(4097) } finally { $stream.Dispose() }
+            $badByte = $bytes.Length -gt 4096
+            foreach ($byte in $bytes) {
+                if ($byte -notin @(9, 10, 13) -and ($byte -lt 32 -or $byte -gt 126)) {
+                    $badByte = $true
+                    break
+                }
+            }
+            if ($badByte) { $fence = @(); break }
+            $fence = [Text.Encoding]::ASCII.GetString($bytes).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
             break
         } catch {

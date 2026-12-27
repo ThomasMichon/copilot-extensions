@@ -633,7 +633,10 @@ def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadabl
 
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
-@pytest.mark.parametrize("record", [b"damaged fence\n", b"1 1 fixture-owner\ndamaged trailing fields\n"])
+@pytest.mark.parametrize("record", [
+    b"damaged fence\n", b"1 1 fixture-owner\ndamaged trailing fields\n",
+    b"1 1\x00 fixture-owner\n", b"1 1 invalid-\xff\n",
+])
 def test_resolver_refuses_a_malformed_fence_with_status_guidance(
     home: Path, shell: str, record: bytes,
 ) -> None:
