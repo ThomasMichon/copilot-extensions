@@ -49,19 +49,23 @@ def register_hosted_startup(index: HostIndex, record: HostRecord, writer: int) -
     if not stat.S_ISFIFO(os.fstat(writer).st_mode):
         raise ValueError("Startup registration requires the retained pipe")
     session_id = record.session_id
-    with index._locked_records() as txn:
-        if index._unreadable(session_id, txn.undecodable):
-            raise HostIndexFenceError("read")
-        if session_id in txn.read:
-            raise HostIndexFenceError("reserved", txn.read[session_id])
-        # No other writer can act on the provisional retirement while this
-        # transaction owns the index lock. A successor can only retire it.
-        pending = replace(record, extra={**record.extra, "retiring": True})
-        index._commit(txn, {**txn.read, session_id: pending}, durable=True)
-        write_startup_commit(writer)
-        try:
+    acknowledged = False
+    try:
+        with index._locked_records() as txn:
+            if index._unreadable(session_id, txn.undecodable):
+                raise HostIndexFenceError("read")
+            if session_id in txn.read:
+                raise HostIndexFenceError("reserved", txn.read[session_id])
+            # No other writer can act on the provisional retirement while this
+            # transaction owns the index lock. A successor can only retire it.
+            pending = replace(record, extra={**record.extra, "retiring": True})
+            index._commit(txn, {**txn.read, session_id: pending}, durable=True)
+            write_startup_commit(writer)
+            acknowledged = True
             index._commit(txn, {**txn.read, session_id: record}, durable=True)
-        except BaseException as exc:
-            raise StartupPublicationUnconfirmed(
-                "Host acknowledged; final index publication is unconfirmed",
-            ) from exc
+    except BaseException as exc:
+        if not acknowledged:
+            raise
+        raise StartupPublicationUnconfirmed(
+            "Host acknowledged; final index publication is unconfirmed",
+        ) from exc

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 import stat
 import subprocess
@@ -126,8 +128,9 @@ def test_interrupted_hosted_registration_is_never_adoptable(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX directory fsync publication fault")
+@pytest.mark.parametrize("failure", ["fsync", "unlock"])
 async def test_post_replace_error_preserves_index_ownership_without_startup_signal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     root = tmp_path / "hosts"
     HostIndex.provision_root(root)
@@ -144,7 +147,18 @@ async def test_post_replace_error_preserves_index_ownership_without_startup_sign
                 raise OSError("fixture directory fsync failed after replacement")
         real_sync(descriptor)
 
-    monkeypatch.setattr(os, "fsync", fail_final_directory_sync)
+    if failure == "fsync":
+        monkeypatch.setattr(os, "fsync", fail_final_directory_sync)
+    else:
+        locked = index._locked_index
+
+        @contextmanager
+        def fail_after_unlock(*, create_parent: bool = True) -> Iterator[None]:
+            with locked(create_parent=create_parent):
+                yield
+            raise OSError("fixture index lock release failed after replacement")
+
+        monkeypatch.setattr(index, "_locked_index", fail_after_unlock)
     spawned = PinnedSpawnedHost(
         local_port=1, nonce=record.nonce, host_pid=10, child_pid=11, protocol_version=1,
         host_start="fixture-host", child_start="fixture-child",
