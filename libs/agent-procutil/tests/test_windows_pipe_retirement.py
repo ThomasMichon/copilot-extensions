@@ -16,6 +16,7 @@ def test_windows_idle_retirement_drains_available_bytes_without_hiding_query_err
 ) -> None:
     output = streaming.SyncProcessOutput.__new__(streaming.SyncProcessOutput)
     output._archive_fds, output._best_effort = {}, False
+    output._diagnostic_prefix = {}
     output._events = queue.Queue()
     output._lock = threading.Lock()
     output._last_output, output._has_output = 0.0, False
@@ -60,6 +61,7 @@ def test_retirement_reprobes_bytes_written_after_the_initial_idle_probe(
 ) -> None:
     output = streaming.SyncProcessOutput.__new__(streaming.SyncProcessOutput)
     output._archive_fds, output._best_effort = {}, False
+    output._diagnostic_prefix = {}
     output._events = queue.Queue()
     output._lock = threading.Lock()
     output._last_output, output._has_output = 0.0, False

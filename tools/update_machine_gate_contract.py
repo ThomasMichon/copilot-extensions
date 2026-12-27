@@ -195,15 +195,29 @@ def _check_receipt_judgment(source: Path) -> None:
         def unowned(*_args: object, **_kwargs: object) -> NoReturn:
             raise ContractViolation("targeted installer bypassed the receipt owner")
 
-        def result(status: str, rc: int | None, version: str | None, complete: bool, duration: float) -> SimpleNamespace:
-            return SimpleNamespace(
-                status=status, rc=rc, receipt_version=version, receipt_complete=complete, duration_s=duration,
-            )
+        @dataclasses.dataclass
+        class FixtureResult:
+            status: str
+            rc: int | None
+            receipt_version: str | None
+            receipt_complete: bool
+            duration_s: float
+            diagnostics: dict[str, Any] | None = None
+
+        class FixtureLaunch:
+            helper = None
+
+            def __init__(self, _environment: dict[str, str], *, plugin: str) -> None:
+                self.plugin = plugin
+
+            def finish(self, outcome: str, **_kwargs: Any) -> dict[str, str]:
+                return {"plugin": self.plugin, "outcome": outcome}
 
         runner_namespace = {
             "__package__": package_name, "codecs": codecs, "io": io, "math": math, "os": os,
             "subprocess": subprocess, "sys": sys, "tempfile": tempfile, "time": time,
-            "ExitStack": ExitStack, "InstallerRun": result, "_WATCHDOG_EXIT": watchdog,
+            "ExitStack": ExitStack, "InstallerRun": FixtureResult, "_WATCHDOG_EXIT": watchdog,
+            "Launch": FixtureLaunch, "dataclasses": dataclasses,
             "_spawn": spawn, "SyncProcessOutput": Capture, "_kill_tree": lambda *_args: None,
             "contained_test_mode": lambda: True, "_judge": judge,
         }
@@ -221,10 +235,15 @@ def _check_receipt_judgment(source: Path) -> None:
             "installer_run": SimpleNamespace(run_installer=owned), "subprocess": process,
             "output": output, "powershell_file_target": lambda _argv: None,
         })
+        events: list[tuple[str, dict[str, str], str]] = []
         execute = _function(source / "update_runtime.py", "_execute_runtime_installer_step", {
             "__package__": package_name, "update_runtime_plan": SimpleNamespace(RuntimeUpdateStep=object),
             "functools": functools, "_run_human_installer": adapter, "output": output,
             "subprocess": process, "cast": cast, "_DiagnosticOptions": dict,
+            "update_events": SimpleNamespace(
+                installer_diagnostics=lambda component, reference, *, phase:
+                    events.append((component, reference, phase)),
+            ),
         })
         execute = _function(source / "update_runtime.py", "_execute_runtime_step", execute.__globals__)
         step = SimpleNamespace(
@@ -245,9 +264,19 @@ def _check_receipt_judgment(source: Path) -> None:
             state.update(rc=rc, expired=expired, deployed=version)
             step.target_version = target
             calls.clear()
+            events.clear()
             status = execute(step)
             _expect(len(calls) == 1 and status.startswith(expected),
                     f"{label}: targeted installer outcome ignored its receipt or failure")
+            _expect(
+                events == [(
+                    "agent-example@copilot-extensions",
+                    {"plugin": "agent-example",
+                     "outcome": "timeout" if expired or rc == watchdog else "returned"},
+                    "runtime_reconcile",
+                )],
+                f"{label}: per-app evidence did not keep its runtime phase",
+            )
 
 
 def check_machine_gate(source: Path) -> list[str]:
