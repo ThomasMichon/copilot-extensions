@@ -153,7 +153,11 @@ def _get_client(
 
     if ensure and (globals().get("_ensure_daemon") or __getattr__("_ensure_daemon"))() is False and require_available:
         raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
+    from .daemon_skew import in_status_health_probe
+
     client = BridgeClient.from_config()
+    if in_status_health_probe():
+        return client
     try:
         client.assert_client_supported()
     except BridgeClientError as exc:

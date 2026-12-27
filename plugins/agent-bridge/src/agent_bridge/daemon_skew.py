@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import urllib.parse
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+_IN_STATUS_HEALTH_PROBE: ContextVar[bool] = ContextVar(
+    "_IN_STATUS_HEALTH_PROBE", default=False,
+)
+
+
+@contextlib.contextmanager
+def status_health_probe() -> Iterator[None]:
+    """Allow top-level status commands to inspect /health before protocol refusal."""
+    token = _IN_STATUS_HEALTH_PROBE.set(True)
+    try:
+        yield
+    finally:
+        _IN_STATUS_HEALTH_PROBE.reset(token)
+
+
+def in_status_health_probe() -> bool:
+    """True while top-level ``status`` / ``service status`` acquires its client."""
+    return _IN_STATUS_HEALTH_PROBE.get()
 
 
 def _is_loopback_endpoint(endpoint: str) -> bool:
@@ -71,8 +93,26 @@ def _read_marker_name(path: Path) -> str | None:
     return raw
 
 
+def _resolve_physical_slot(root: Path, name: str) -> Path | None:
+    """Resolve a logical version selector to its physical short or legacy slot."""
+    versions_dir = root / "versions"
+    try:
+        from ._installation_slot_binding import find_short_runtime_slot
+
+        short_slot = find_short_runtime_slot(versions_dir, name)
+    except ValueError:
+        return None
+    except ImportError:
+        short_slot = None
+    if short_slot is not None:
+        return short_slot
+    return versions_dir / name
+
+
 def _slot_is_usable(root: Path, name: str) -> bool:
-    target = root / "versions" / name
+    target = _resolve_physical_slot(root, name)
+    if target is None:
+        return False
     marker = target / ".install-complete.json"
     rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     if not target.is_dir() or not marker.is_file():
@@ -147,10 +187,13 @@ def format_status_skew_warning(
     daemon_min = raw_min if type(raw_min) is int and raw_min >= 0 else 0
 
     is_local = (not forwarded) and _is_loopback_endpoint(base)
-    protocol_incompatible = (
-        daemon_proto is not None
-        and max(client_min_protocol, daemon_min) > min(client_protocol, daemon_proto)
+    client_protocol_too_old = (
+        daemon_proto is not None and daemon_min > client_protocol
     )
+    daemon_protocol_too_old = (
+        daemon_proto is not None and daemon_proto < client_min_protocol
+    )
+    protocol_incompatible = client_protocol_too_old or daemon_protocol_too_old
     protocol_older = (
         daemon_version is not None
         and daemon_proto is not None
@@ -181,7 +224,10 @@ def format_status_skew_warning(
     show_proto = daemon_proto is not None and (protocol_incompatible or protocol_older)
     daemon_desc = daemon_version or "unknown"
     if show_proto:
-        daemon_desc = f"{daemon_desc} (protocol {daemon_proto})"
+        if client_protocol_too_old:
+            daemon_desc = f"{daemon_desc} (protocol {daemon_min}-{daemon_proto})"
+        else:
+            daemon_desc = f"{daemon_desc} (protocol {daemon_proto})"
 
     if version_rel != "current" or protocol_older or protocol_incompatible:
         expected_desc = f"installed client is {client_version}"
@@ -197,20 +243,28 @@ def format_status_skew_warning(
         expected_desc = f"selected runtime slot is {selected}"
 
     daemon_stale = (
-        version_rel == "older"
-        or protocol_older
-        or protocol_incompatible
-        or selected_rel == "older"
+        not client_protocol_too_old
+        and (
+            version_rel == "older"
+            or protocol_older
+            or daemon_protocol_too_old
+            or selected_rel == "older"
+        )
     )
-    impact = (
-        "; commands requiring newer capabilities may fail with HTTP 426"
-        if daemon_stale
-        else ""
-    )
-    if (
+    if client_protocol_too_old:
+        impact = (
+            "; this client predates the daemon's minimum supported protocol and "
+            "requests will fail with HTTP 426"
+        )
+    elif daemon_stale:
+        impact = "; commands requiring newer capabilities may fail with HTTP 426"
+    else:
+        impact = ""
+
+    if client_protocol_too_old or (
         version_rel == "newer"
         and not protocol_older
-        and not protocol_incompatible
+        and not daemon_protocol_too_old
         and selected_rel == "current"
     ):
         remediation = "Update the agent-bridge client or verify the active installation."

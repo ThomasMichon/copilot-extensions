@@ -134,29 +134,10 @@ async def shutdown(request: Request) -> dict[str, Any]:
     return {"shutting_down": True, "released_claims": released}
 
 
-def _unreattached_restart_sessions(mgr: SessionManager) -> list[str]:
-    """Return IDs of previously active/idle sessions still stopped after restart."""
-    from ..session_status import SessionStatus
-
-    pre_restart_active = {
-        SessionStatus.IDLE.value,
-        SessionStatus.RUNNING.value,
-        SessionStatus.STARTING.value,
-    }
-    sessions = getattr(mgr, "_sessions", None)
-    if not isinstance(sessions, dict):
-        return []
-    return sorted(
-        sid
-        for sid, session in sessions.items()
-        if getattr(session, "restart_status", None) in pre_restart_active
-        and getattr(session, "status", None) == SessionStatus.STOPPED
-    )
-
-
 def _reattach_response(mgr: SessionManager, reattached: int) -> dict[str, Any]:
     payload: dict[str, Any] = {"reattached": reattached}
-    stopped = _unreattached_restart_sessions(mgr)
+    collect = getattr(mgr, "unreattached_restart_sessions", None)
+    stopped = list(collect()) if callable(collect) else []
     if stopped:
         payload["stopped_sessions"] = stopped
     return payload

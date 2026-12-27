@@ -228,7 +228,9 @@ def test_reattach_route_reports_previously_idle_sessions_left_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "none.yaml"))
-    cfg = ServiceConfig(port=0, bind="127.0.0.1", db_path=str(tmp_path / "t.db"))
+    cfg = ServiceConfig(
+        port=0, bind="127.0.0.1", db_path=str(tmp_path / "t.db"), enable_credential_relay=False,
+    )
     app = create_app(config=cfg, token="test-token")
     with TestClient(app) as client:
         client.headers["Authorization"] = "Bearer test-token"
@@ -287,4 +289,342 @@ def test_post_cutover_reattach_step_formatting_reports_stopped_sessions() -> Non
     assert "6 previously active/idle session(s)" in steps[1]
     assert "s1, s2, s3, s4, s5 (+1 more)" in steps[1]
     assert "agent-bridge resume <id>" in steps[1]
+
+
+def test_http_426_forwarded_loopback_uses_host_restart_and_tracks_reresolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agent_bridge, "__version__", "0.9.600.dev1")
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_BRIDGE_BASE_URL", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ROUTING_TABLE", raising=False)
+    (tmp_path / "config.yaml").write_text("port: 0\nbind: 127.0.0.1\n", encoding="utf-8")
+    (tmp_path / "auth.yaml").write_text("token: test-tok\n", encoding="utf-8")
+
+    # Initial active route is a loopback forward to a host bridge.
+    (tmp_path / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.1", "port": 54321, "forwarded": True}}),
+        encoding="utf-8",
+    )
+    client = BridgeClient.from_config()
+    assert client._base == "http://127.0.0.1:54321"
+    assert client._forwarded_endpoint == "http://127.0.0.1:54321"
+    client._request = lambda method, path, *a, **k: {  # type: ignore[method-assign]
+        "version": "0.9.59-dev1",
+        "protocol_version": HTTP_PROTOCOL_VERSION,
+        "min_protocol_version": 1,
+        "capabilities": {"bridge_inventory": 1},
+    }
+    with pytest.raises(BridgeClientError) as fwd_err:
+        protocol_floored_request(
+            client, 1, capabilities={"bridge_inventory": 2},
+        )("GET", "/api/v1/bridges")
+    assert fwd_err.value.status == 426
+    assert "host agent-bridge service" in str(fwd_err.value)
+    assert "agent-bridge service restart" not in str(fwd_err.value)
+
+    # After a retry re-resolves from a local route to a forwarded loopback URL,
+    # forwarding provenance follows the newly selected endpoint.
+    from agent_bridge.client import BridgeConnectionError
+
+    retrying: BridgeClient | None = None
+
+    def _reresolve_to_forward() -> str:
+        assert retrying is not None
+        retrying._forwarded_endpoint = "http://127.0.0.1:54322"
+        return "http://127.0.0.1:54322"
+
+    retrying = BridgeClient(
+        "http://127.0.0.1:54320",
+        "tok",
+        connect_grace=5.0,
+        reresolve=_reresolve_to_forward,
+    )
+    calls = {"n": 0}
+
+    def _retry_req(method: str, path: str, *a: Any, **k: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise BridgeConnectionError("cutover in progress")
+        return {
+            "version": "0.9.59-dev1",
+            "protocol_version": HTTP_PROTOCOL_VERSION,
+            "min_protocol_version": 1,
+            "capabilities": {},
+        }
+
+    retrying._request = _retry_req  # type: ignore[method-assign]
+    monkeypatch.setattr("agent_bridge.client_read_budget.pause", lambda _s: None)
+    with pytest.raises(BridgeClientError) as retry_err:
+        protocol_floored_request(
+            retrying, 1, capabilities={"bridge_inventory": 2},
+        )("GET", "/api/v1/bridges")
+    assert retry_err.value.status == 426
+    assert "host agent-bridge service" in str(retry_err.value)
+    assert "agent-bridge service restart" not in str(retry_err.value)
+
+
+def test_selected_slot_resolves_short_runtime_slot_without_false_lkg_skew(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from agent_bridge._installation_slot_binding import (
+        SHORT_RUNTIME_OWNERSHIP_FILE,
+        short_runtime_name,
+    )
+
+    rel_py = Path("Scripts", "python.exe") if os.name == "nt" else Path("bin", "python")
+    versions_dir = tmp_path / "versions"
+
+    # Older legacy LKG slot.
+    legacy = versions_dir / "0.9.500.dev1"
+    (legacy / ".venv" / rel_py).parent.mkdir(parents=True)
+    (legacy / ".venv" / rel_py).touch()
+    (legacy / ".install-complete.json").write_text(
+        json.dumps({"version": "0.9.500.dev1"}), encoding="utf-8",
+    )
+
+    # Current logical version stored in a canonical short slot `versions/~s-...`.
+    logical = "0.9.600.dev1+source.abcdef123456"
+    short_dir = versions_dir / short_runtime_name(logical)
+    (short_dir / ".venv" / rel_py).parent.mkdir(parents=True)
+    (short_dir / ".venv" / rel_py).touch()
+    (short_dir / ".install-complete.json").write_text(
+        json.dumps({"version": logical}), encoding="utf-8",
+    )
+    (short_dir / SHORT_RUNTIME_OWNERSHIP_FILE).write_text(
+        json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership",
+            "version": 1,
+            "runtime": {"version": logical, "root": str(short_dir)},
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text(logical, encoding="utf-8")
+    (tmp_path / "last-known-good").write_text("0.9.500.dev1", encoding="utf-8")
+
+    warn = format_status_skew_warning(
+        {
+            "version": logical,
+            "protocol_version": HTTP_PROTOCOL_VERSION,
+            "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
+        },
+        base="http://127.0.0.1:54321",
+        forwarded=False,
+        client_version=logical,
+        install_root=tmp_path,
+    )
+    assert warn is None
+
+
+def test_status_non_overlapping_protocol_ranges_and_real_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Client too old (`daemon_min > client_protocol`) recommends client update.
+    too_old_client = format_status_skew_warning(
+        {
+            "version": "2.0.0",
+            "protocol_version": HTTP_PROTOCOL_VERSION + 10,
+            "min_protocol_version": HTTP_PROTOCOL_VERSION + 5,
+        },
+        base="http://127.0.0.1:54321",
+        client_version="0.9.600.dev1",
+        install_root=tmp_path,
+    )
+    assert too_old_client is not None
+    assert "predates the daemon's minimum supported protocol" in too_old_client
+    assert "Update the agent-bridge client" in too_old_client
+    assert "agent-bridge service restart" not in too_old_client
+
+    # 2. Daemon too old (`daemon_proto < client_min_protocol`) recommends restart.
+    too_old_daemon = format_status_skew_warning(
+        {
+            "version": "0.1.0",
+            "protocol_version": 2,
+            "min_protocol_version": 1,
+        },
+        base="http://127.0.0.1:54321",
+        client_version="2.0.0",
+        client_protocol=10,
+        client_min_protocol=5,
+        install_root=tmp_path,
+    )
+    assert too_old_daemon is not None
+    assert "agent-bridge service restart" in too_old_daemon
+
+    # 3. Real `_get_client()` preflight: top-level status / service status bypass
+    # `assert_client_supported()` to print skew guidance, while ordinary commands
+    # keep the exit-3 HTTP 426 refusal gate intact.
+    incompatible_health = {
+        "service": "agent-bridge",
+        "version": "2.0.0",
+        "protocol_version": HTTP_PROTOCOL_VERSION + 10,
+        "min_protocol_version": HTTP_PROTOCOL_VERSION + 5,
+        "ready": True,
+    }
+    real_client = BridgeClient("http://127.0.0.1:54321", "tok")
+    real_client.health = lambda: dict(incompatible_health)  # type: ignore[method-assign]
+    monkeypatch.setattr(agent_bridge, "__version__", "0.9.600.dev1")
+    monkeypatch.setattr(BridgeClient, "from_config", classmethod(lambda cls: real_client))
+    monkeypatch.setattr(m, "_ensure_daemon", lambda: True)
+    monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
+
+    m._cmd_status(_status_args())
+    out = capsys.readouterr().out
+    assert "[OK] agent-bridge is running" in out
+    assert "Update the agent-bridge client" in out
+
+    with pytest.raises(SystemExit) as gate_exit:
+        m._get_client(ensure=False)
+    assert gate_exit.value.code == 3
+    assert "no compatible agent-bridge HTTP contract range" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_reattach_clears_restart_status_and_excludes_intentional_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_host.host_index import HostRecord
+    from agent_bridge.session_manager import SessionManager
+
+    db = Database(str(tmp_path / "legacy.db"))
+    mgr = SessionManager(db)
+    try:
+        reattached_sess = Session(
+            "sess-reattached", "reattached-one", SpawnTarget(type="command", cwd=str(tmp_path)),
+        )
+        reattached_sess.acp_session_id = "acp-reattached"
+        reattached_sess.restart_status = SessionStatus.IDLE.value
+        reattached_sess.status = SessionStatus.STOPPED
+        db.create_session(
+            reattached_sess.session_id,
+            reattached_sess.name,
+            None,
+            str(tmp_path),
+            "command",
+            SessionStatus.STOPPED.value,
+            1.0,
+            target_json=reattached_sess.target.to_json(),
+            acp_session_id="acp-reattached",
+        )
+        mgr._sessions["sess-reattached"] = reattached_sess
+        rec = HostRecord(
+            session_id="sess-reattached",
+            port=9123,
+            host_pid=999991,
+            child_pid=999992,
+        )
+        mgr._host_index.register(rec)
+        monkeypatch.setattr(mgr, "_prune_dead_hosts", lambda: 0)
+        monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
+        monkeypatch.setattr(mgr, "_live_host_records", lambda: [rec])
+        monkeypatch.setattr(mgr, "_claim_host_record", lambda _rec: True)
+
+        async def _fake_reattach_one(_rec: Any, sess: Session, **_kw: Any) -> bool:
+            sess.status = SessionStatus.IDLE
+            return True
+
+        monkeypatch.setattr(mgr, "_reattach_one", _fake_reattach_one)
+        assert await mgr.reattach_session_hosts() == 1
+        assert reattached_sess.restart_status is None
+
+        monkeypatch.setattr(mgr, "_reap_launch", AsyncMock())
+        await mgr.stop_session("sess-reattached", reap_host=True, allow_background_recovery=False)
+        assert reattached_sess.status == SessionStatus.STOPPED
+        assert reattached_sess.background_recovery_enabled is False
+        assert "sess-reattached" not in mgr.unreattached_restart_sessions()
+
+        # Also exclude any dormant session even if restart_status remained set.
+        dormant = Session(
+            "sess-dormant", "dormant-one", SpawnTarget(type="command", cwd=str(tmp_path)),
+        )
+        dormant.restart_status = SessionStatus.IDLE.value
+        dormant.status = SessionStatus.STOPPED
+        dormant.background_recovery_enabled = False
+        mgr._sessions["sess-dormant"] = dormant
+        assert "sess-dormant" not in mgr.unreattached_restart_sessions()
+    finally:
+        db.close()
+
+
+def test_reattach_route_includes_v2_session_with_absent_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    from typing import cast
+
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.actor_types import SessionDriver
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+    from agent_bridge.core_v2.transports import VenueCapabilities, VenueTransport
+
+    class _AbsentTransport:
+        venue_id = "local-test"
+        capabilities = VenueCapabilities()
+
+        async def is_target_awake(self) -> bool:
+            return True
+
+        async def list_registrations(self, _session_id: str) -> list[Any]:
+            return []
+
+    def _unexpected_driver(_host: Any) -> SessionDriver:
+        raise AssertionError("driver should not be created when Host is absent")
+
+    def _make_transport(_venue_id: str, _meta: Mapping[str, Any]) -> VenueTransport:
+        return cast(VenueTransport, _AbsentTransport())
+
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "none.yaml"))
+    cfg = ServiceConfig(
+        port=0, bind="127.0.0.1", db_path=str(tmp_path / "t.db"), enable_credential_relay=False,
+    )
+    app = create_app(config=cfg, token="test-token")
+
+    registry = SessionRegistryStore(tmp_path / "v2.db")
+    registry.upsert(
+        session_id="v2-lost",
+        venue_id="local-test",
+        secret_hex="00" * 32,
+        cwd=str(tmp_path),
+        state=SessionState.IDLE,
+        background_recovery_enabled=True,
+    )
+    registry.upsert(
+        session_id="v2-dormant",
+        venue_id="local-test",
+        secret_hex="11" * 32,
+        cwd=str(tmp_path),
+        state=SessionState.STOPPED,
+        background_recovery_enabled=False,
+    )
+    engine = SessionEngine(tmp_path / "ops.db", driver_factory=_unexpected_driver)
+    try:
+        with TestClient(app) as client:
+            client.headers["Authorization"] = "Bearer test-token"
+            app.state.uvicorn_server = SimpleNamespace(should_exit=False)
+            mgr = app.state.session_manager
+            monkeypatch.setattr(mgr, "_live_host_records", list)
+            facade = CoreV2SessionFacade(
+                legacy_manager=mgr,
+                engine=engine,
+                registry=registry,
+                transport_factory=_make_transport,
+                enabled=True,
+            )
+            app.state.session_manager = facade
+            try:
+                res = client.post("/api/v1/session-hosts/reattach")
+                assert res.status_code == 200
+                assert res.json() == {"reattached": 0, "stopped_sessions": ["v2-lost"]}
+            finally:
+                app.state.session_manager = mgr
+                assert client.portal is not None
+                client.portal.call(engine.shutdown)
+    finally:
+        registry.close()
+
 

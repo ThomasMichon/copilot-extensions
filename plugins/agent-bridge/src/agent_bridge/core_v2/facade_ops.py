@@ -635,10 +635,18 @@ class _FacadeOpsMixin:
                 return False
 
         reattached = 0
+        eligible_states = {rec.session_id: rec.state for rec in eligible}
         if budget > 0.0 and eligible:
             outcomes = await asyncio.gather(
                 *(_reattach_one(rec) for rec in eligible),
                 return_exceptions=True,
+            )
+            from .adopted_reconcile import record_v2_reattach_outcomes
+
+            record_v2_reattach_outcomes(
+                facade,
+                eligible_states,
+                [(rec.session_id, item is True) for rec, item in zip(eligible, outcomes, strict=True)],
             )
             reattached += sum(1 for item in outcomes if item is True)
             if reattached > 0:
@@ -664,6 +672,12 @@ class _FacadeOpsMixin:
                 fwd["recover_cold"] = recover_cold
             reattached += int(await legacy_reattach(**fwd))
         return reattached
+
+    def unreattached_restart_sessions(self) -> list[str]:
+        """Return previously active/idle legacy and V2 sessions still stopped after restart."""
+        from .adopted_reconcile import unreattached_v2_restart_sessions
+
+        return unreattached_v2_restart_sessions(cast("CoreV2SessionFacade", self))
 
     def set_draining(
         self,

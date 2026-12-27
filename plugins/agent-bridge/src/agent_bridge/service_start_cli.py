@@ -496,15 +496,16 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if getattr(args, "full", False):
         print("[FAIL] status --full requires a session ID", file=sys.stderr)
         sys.exit(2)
-    client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
+    from .daemon_skew import print_status_health, status_health_probe
+
+    with status_health_probe():
+        client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
     base = getattr(client, "_base", "")
     try:
         info = client.health()
         if getattr(args, "json", False):
             core._json_out(info)
             return
-        from .daemon_skew import print_status_health
-
         forwarded = bool(getattr(core, "_active_endpoint_is_forward", lambda: False)())
         print_status_health(info, base=base, forwarded=forwarded)
     except SystemExit:

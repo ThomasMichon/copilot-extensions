@@ -31,6 +31,7 @@ def _format_426_remediation(
     *,
     health: dict[str, Any] | None = None,
     client_older: bool = False,
+    forwarded: bool = False,
 ) -> str:
     """Return a version-skew note and restart remediation suffix for HTTP 426 errors."""
     skew_note = ""
@@ -51,15 +52,18 @@ def _format_426_remediation(
             != _normalize_version_for_426(client_version)
         ):
             skew_note = f" (daemon {daemon_version}, client {client_version})"
-    is_loopback = _is_loopback_endpoint(endpoint)
+    is_local = (not forwarded) and _is_loopback_endpoint(endpoint)
     if client_older:
-        action = (
-            "update the agent-bridge client or run 'agent-bridge service restart'"
-            if is_loopback
-            else "update the agent-bridge client or restart the bridge service on the target host"
-        )
-    elif is_loopback:
+        if is_local:
+            action = "update the agent-bridge client or run 'agent-bridge service restart'"
+        elif forwarded:
+            action = "update the agent-bridge client or restart the host agent-bridge service"
+        else:
+            action = "update the agent-bridge client or restart the bridge service on the target host"
+    elif is_local:
         action = "run 'agent-bridge service restart' to activate the current daemon version"
+    elif forwarded:
+        action = "restart the host agent-bridge service to activate the current daemon version"
     else:
         action = "restart the agent-bridge service on the target host"
     return f"{skew_note}; {action}"
@@ -159,15 +163,22 @@ def _request_with_floor(
                 raise unanswered from None
             retrying, last_error = True, last_error or unanswered
             continue
+        forwarded = (
+            bool(endpoint)
+            and getattr(client, "_forwarded_endpoint", None) == endpoint.rstrip("/")
+        )
         if version < floor:
             raise BridgeClientError(
                 426, f"the bridge daemon now at {endpoint} predates protocol "
                 f"{floor}; not sending the request there"
-                f"{_format_426_remediation(endpoint, health=health)}",
+                f"{_format_426_remediation(endpoint, health=health, forwarded=forwarded)}",
             )
         if negotiate_http_protocol(version, peer_minimum, required=floor) is None:
             remediation = _format_426_remediation(
-                endpoint, health=health, client_older=peer_minimum > HTTP_PROTOCOL_VERSION,
+                endpoint,
+                health=health,
+                client_older=peer_minimum > HTTP_PROTOCOL_VERSION,
+                forwarded=forwarded,
             )
             raise BridgeClientError(
                 426, "no compatible agent-bridge HTTP contract range "
@@ -183,7 +194,7 @@ def _request_with_floor(
                     426, f"the bridge daemon now at {endpoint} does not support "
                     f"required capability {name} version {minimum}; "
                     "the request was not sent"
-                    f"{_format_426_remediation(endpoint, health=health)}",
+                    f"{_format_426_remediation(endpoint, health=health, forwarded=forwarded)}",
                 )
         if last_error is not None and time.monotonic() >= deadline:
             raise last_error

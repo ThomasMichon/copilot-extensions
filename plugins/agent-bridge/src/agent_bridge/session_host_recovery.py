@@ -54,6 +54,22 @@ def _authority_v2(record: Any) -> bool:
 class _SessionHostRecoveryMixin:
     """Session Host authority recovery and reattach helpers."""
 
+    def unreattached_restart_sessions(self) -> list[str]:
+        """Return previously active/idle sessions still stopped and recoverable after restart."""
+        self = cast("SessionManager", self)
+        pre_restart_active = {
+            SessionStatus.IDLE.value,
+            SessionStatus.RUNNING.value,
+            SessionStatus.STARTING.value,
+        }
+        return sorted(
+            sid
+            for sid, session in self._sessions.items()
+            if session.restart_status in pre_restart_active
+            and session.status == SessionStatus.STOPPED
+            and session.background_recovery_enabled
+        )
+
     def _claim_host_record(self, rec: Any) -> bool:
         """Claim ``rec`` for this process's own generation (Phase 3).
 
@@ -370,6 +386,7 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             if attached:
+                session.restart_status = None
                 reattached += 1
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)
