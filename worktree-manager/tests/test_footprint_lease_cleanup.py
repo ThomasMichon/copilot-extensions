@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _footprint_migration_fixtures import isolate_home
@@ -14,6 +15,7 @@ from _footprint_migration_fixtures import isolate_home
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_lease_cleanup as cleanup
 from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_copy as copying
 from worktree_manager import footprint_migration_processes as processes
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "scripts"
@@ -106,6 +108,59 @@ def test_cleanup_refuses_a_replaced_or_unobservable_lease(
     result = cleanup.cleanup(home, preview["fingerprint"], "fixture")
     assert result["outcome"] == "refused" and result["reason"] == "lease-inventory-changed"
     assert lease.is_file()
+
+
+def test_cleanup_receipt_reports_unlink_even_when_directory_sync_fails(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = follow.writers_folder(home)
+    lease = directory / f"{os.getpid()}.42"
+    monkeypatch.setattr(cleanup, "_domain", lambda: "fixture")
+    monkeypatch.setattr(follow, "_start_ticks", lambda _pid: 12)
+    _write(lease, "v1 fixture\n")
+    preview = cleanup.cleanup(home, None, None)
+    sync_directory = copying._sync_directory
+
+    def fail_lease_sync(path: Path) -> None:
+        if path == directory:
+            raise OSError("fixture: lease directory synchronization failed")
+        sync_directory(path)
+
+    monkeypatch.setattr(copying, "_sync_directory", fail_lease_sync)
+    result = cleanup.cleanup(home, preview["fingerprint"], "fixture")
+    assert result["outcome"] == "failed"
+    assert not lease.exists() and result["removed"] == [lease.name]
+    receipt = json.loads(Path(result["receipt"]).read_text("utf-8"))
+    assert receipt["state"] == "interrupted" and receipt["removed"] == [lease.name]
+    assert Path(receipt["progress"]).read_text("ascii").splitlines() == [lease.name]
+
+
+def test_cleanup_journals_multiple_batches_without_rewriting_the_inventory(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = follow.writers_folder(home)
+    monkeypatch.setattr(cleanup, "_domain", lambda: "fixture")
+    monkeypatch.setattr(follow, "_start_ticks", lambda _pid: 1)
+    count = cleanup._SYNC_BATCH * 2 + 1
+    names = {f"{os.getpid()}.{start}" for start in range(2, 2 + count)}
+    for name in names:
+        _write(directory / name, "v1 fixture\n")
+    preview = cleanup.cleanup(home, None, None)
+    writes: list[str] = []
+    write_json = copying.write_json_private
+
+    def observe_receipt(path: Path, payload: Any) -> None:
+        if path.name == "receipt.json":
+            writes.append(str(payload["state"]))
+        write_json(path, payload)
+
+    monkeypatch.setattr(copying, "write_json_private", observe_receipt)
+    result = cleanup.cleanup(home, preview["fingerprint"], "fixture")
+    assert result["outcome"] == "pruned" and set(result["removed"]) == names
+    assert writes == ["prepared", "pruned"]
+    receipt = json.loads(Path(result["receipt"]).read_text("utf-8"))
+    entries = Path(receipt["progress"]).read_text("ascii").splitlines()
+    assert len(entries) == count and set(entries) == names
 
 
 def test_darwin_census_brackets_process_info_with_birth_reads(monkeypatch: pytest.MonkeyPatch) -> None:

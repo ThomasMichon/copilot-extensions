@@ -19,6 +19,7 @@ from . import footprint_migration_state as states
 
 _NAME = re.compile(r"([0-9]{1,10})\.([0-9]{1,20})")
 _MAX_ENTRIES = 4096
+_SYNC_BATCH = 32
 _MODE = {"action": "footprint-leases", "mode": "lease-cleanup"}
 
 
@@ -139,21 +140,32 @@ def _prune(home: Path, observed: dict[str, Any]) -> dict[str, Any]:
         copying.private_directory(root)
     directory = Path(tempfile.mkdtemp(prefix="lease-cleanup-", dir=root))
     path = directory / "receipt.json"
+    progress = directory / "unlinked.log"
+    removed: list[str] = []
     record: dict[str, Any] = {
         "schema": "copilot-extensions.footprint-lease-cleanup", "version": 1,
-        "before": observed, "state": "prepared", "removed": [],
+        "before": observed, "state": "prepared", "removed": removed, "progress": str(progress),
     }
     copying.write_json_private(path, record)
     folder = follow.writers_folder(home)
     try:
-        for candidate in observed["leases"]:
-            lease = folder / candidate["name"]
-            if copying.first_indirect(home, lease) is not None or _stale(lease, domain) != candidate:
-                raise ValueError(f"lease no longer matches the observation: {lease.name}")
-            lease.unlink()
-            copying._sync_directory(folder)
-            record["removed"].append(lease.name)
-            copying.write_json_private(path, record)
+        with progress.open("x", encoding="ascii") as events:
+            copying._sync_directory(directory)
+            for candidate in observed["leases"]:
+                lease = folder / candidate["name"]
+                if copying.first_indirect(home, lease) is not None or _stale(lease, domain) != candidate:
+                    raise ValueError(f"lease no longer matches the observation: {lease.name}")
+                lease.unlink()
+                removed.append(lease.name)
+                events.write(lease.name + "\n")
+                if len(removed) % _SYNC_BATCH == 0:
+                    events.flush()
+                    os.fsync(events.fileno())
+                    copying._sync_directory(folder)
+            if len(removed) % _SYNC_BATCH:
+                events.flush()
+                os.fsync(events.fileno())
+                copying._sync_directory(folder)
     except (OSError, ValueError) as error:
         record.update(state="interrupted", error=str(error))
     else:
