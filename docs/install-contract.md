@@ -892,7 +892,8 @@ also recognize a short physical slot when its existing ownership receipt
 binds the full logical runtime version to the exact ordinary directory.
 The short name is derived from the logical version; a digest by itself is
 not authority. An unreadable or conflicting short receipt refuses. On-disk
-publication and activation still use the full version basename. Legacy
+publication and activation still use the full version basename; `slot-cutover`
+refuses a short-only slot without writing selectors. Legacy
 shell readers are unchanged and must be qualified before any short-slot
 writer is enabled. No existing slot is renamed, migrated or retired by this
 reader support. For an installation that needs a shorter root now, choose

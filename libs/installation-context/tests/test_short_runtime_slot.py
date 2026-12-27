@@ -90,6 +90,16 @@ def test_read_runtime_slot_ownership(tmp_path: Path, layout_kind: str) -> None:
                 assert completed["reason"] == "runtime-slot-completion-valid"
                 assert completed["slotRoot"] == str(short_or_legacy)
                 assert completed["activated"] is False and completed["operative"] is False
+                with pytest.raises(
+                    module.InstallationContextError,
+                    match="Runtime slot must be an existing directory",
+                ):
+                    module.cutover_runtime_slot(
+                        **args,
+                        expected_namespace_generation=1,
+                        expected_install_generation=2,
+                        expect_current_absent=True,
+                    )
             else:
                 with pytest.raises(module.InstallationContextError, match="does not match the validated"):
                     module.validate_runtime_slot_completion(**args)

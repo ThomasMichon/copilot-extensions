@@ -322,7 +322,33 @@ def validate_runtime_slot_completion(
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate immutable runtime build completion without activating the slot."""
+    return _validate_runtime_slot_completion(
+        context=context,
+        expected_marketplace_id=expected_marketplace_id,
+        expected_plugin_id=expected_plugin_id,
+        expected_payload_root=expected_payload_root,
+        expected_payload_version=expected_payload_version,
+        snapshot_id=snapshot_id,
+        runtime_version=runtime_version,
+        durable_home=durable_home,
+        environment=environment,
+        allow_short=True,
+    )
 
+
+def _validate_runtime_slot_completion(
+    *,
+    context: str | os.PathLike[str],
+    expected_marketplace_id: str,
+    expected_plugin_id: str,
+    expected_payload_root: str | os.PathLike[str],
+    expected_payload_version: str,
+    snapshot_id: str,
+    runtime_version: str,
+    durable_home: str | os.PathLike[str] | None,
+    environment: Mapping[str, str] | None,
+    allow_short: bool,
+) -> dict[str, Any]:
     _validate_marketplace_id(expected_marketplace_id)
     _assert_plugin_id(expected_plugin_id)
     _assert_snapshot_id(snapshot_id)
@@ -366,14 +392,14 @@ def validate_runtime_slot_completion(
         validated,
         snapshot,
         runtime_version,
-        allow_short=True,
+        allow_short=allow_short,
     )
     return _validated_runtime_slot_completion(
         validated,
         snapshot,
         ownership,
         runtime_version,
-        allow_short=True,
+        allow_short=allow_short,
     )
 
 
@@ -720,7 +746,8 @@ def cutover_runtime_slot(
                 "operative": False,
             }
 
-        completion = validate_runtime_slot_completion(
+        # Legacy shell readers still resolve the selectors by version basename.
+        completion = _validate_runtime_slot_completion(
             context=install_path,
             expected_marketplace_id=expected_marketplace_id,
             expected_plugin_id=expected_plugin_id,
@@ -730,6 +757,7 @@ def cutover_runtime_slot(
             runtime_version=runtime_version,
             durable_home=durable,
             environment={},
+            allow_short=False,
         )
         confirmed_current_version = _read_runtime_marker(
             current_path,
