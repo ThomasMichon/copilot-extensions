@@ -15,7 +15,11 @@ from types import ModuleType
 GUI_BOOTSTRAP_VERSION = 1
 
 
-def _gui_environment(python: Path | None) -> None:
+def _gui_environment(runtime: ModuleType, root: Path, slot: Path) -> None:
+    _bind_gui_environment(runtime.slot_python(root, slot.name))
+
+
+def _bind_gui_environment(python: Path | None) -> None:
     """Bind the physical Windows GUI host to this retained virtual environment."""
     if sys.platform != "win32" or python is None:
         raise RuntimeError("GUI retention bootstrap requires a Windows runtime")
@@ -83,6 +87,41 @@ def _selected_short_generation(runtime: ModuleType, root: Path, slot: Path) -> s
     return version
 
 
+def _require_short_environment(runtime: ModuleType, slot: Path, python: Path | None) -> None:
+    environment = slot / ".venv"
+
+    def named(path: str | Path) -> Path:
+        return Path(runtime._normalize_windows_extended_path(str(path)))
+
+    # Keep the invocation spelling: resolving links or comparing inodes alone
+    # would not establish where Python will read its environment configuration.
+    invocation = named(sys.executable)
+    if (
+        python is None or python.parent.parent != environment
+        or not invocation.is_absolute() or ".." in invocation.parts or invocation != named(python)
+        or any(named(prefix) != named(base) and named(prefix) != named(environment)
+               for prefix, base in ((sys.prefix, sys.base_prefix), (sys.exec_prefix, sys.base_exec_prefix)))
+    ):
+        raise RuntimeError("Retained short application requires its own interpreter")
+    if sys.platform == "darwin" and "__PYVENV_LAUNCHER__" in os.environ:
+        if named(os.environ["__PYVENV_LAUNCHER__"]) != invocation:
+            raise RuntimeError("Retained short application requires its own interpreter")
+    try:
+        (python.parent / "pyvenv.cfg").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError("Retained short application has an unexpected adjacent environment file")
+    flags = [
+        value.strip().casefold()
+        for line in _identity_bytes(environment / "pyvenv.cfg", 65536).decode("utf-8").splitlines()
+        for key, separator, value in (line.partition("="),)
+        if separator and key.strip().casefold() == "include-system-site-packages"
+    ]
+    if flags != ["false"]:
+        raise RuntimeError("Retained short application requires an isolated environment")
+
+
 def main() -> None:
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         raise RuntimeError("Runtime retention bootstrap requires -I -S -B")
@@ -130,16 +169,21 @@ def main() -> None:
             _selected_short_generation(runtime, root, slot)
         if expected_identity is not None and runtime_identity(slot) != expected_identity:
             raise RuntimeError("Retained runtime build identity changed")
-        python = runtime._slot_python_at(slot) if short else runtime.slot_python(root, version)
+        python = runtime._slot_python_at(slot) if short else None
         if gui_runtime:
             if expected_identity is None:
                 raise RuntimeError("GUI retention bootstrap requires a selected build identity")
-            _gui_environment(python)
-        elif short and (python is None or not Path(sys.executable).samefile(python)):
-            raise RuntimeError("Retained short application requires its own interpreter")
+            if short:
+                _bind_gui_environment(python)
+            else:
+                _gui_environment(runtime, root, slot)
+        if short:
+            _require_short_environment(runtime, slot, python)
         import site
 
         site.main()
+        if not short:
+            python = runtime.slot_python(root, version)
         if python is None or not Path(sys.prefix).samefile(python.parent.parent):
             raise RuntimeError("Retained runtime interpreter resolved outside its slot")
         if arguments[0] == "-m":

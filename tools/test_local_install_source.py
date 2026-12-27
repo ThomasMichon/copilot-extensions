@@ -4189,6 +4189,12 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     assert selected_launch.stdout == "prepared application ready\n"
     foreign = launch([sys.executable, *argv[1:]])
     assert foreign.returncode != 0 and "requires its own interpreter" in foreign.stderr
+    launcher = importlib.import_module("runtime_launcher")
+    with monkeypatch.context() as simulated:
+        simulated.setattr(sys, "executable", str(tmp_path / "other-environment" / python.parent.name / python.name))
+        simulated.setattr(Path, "samefile", lambda *_args: True)
+        with pytest.raises(RuntimeError, match="requires its own interpreter"):
+            launcher._require_short_environment(runtime, slot, python)
     unpinned = launch(argv[:5] + argv[7:])
     assert unpinned.returncode != 0 and "requires a selected build identity" in unpinned.stderr
     owner = slot / ".runtime-slot-ownership.json"
