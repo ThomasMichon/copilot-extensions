@@ -19,6 +19,21 @@ _READER = (
     Path(__file__).resolve().parents[1]
     / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py"
 )
+_APPLICATION = {
+    "commands": ["fixture-app"],
+    "root_environment": "FIXTURE_APP_HOME",
+    "default_directory": ".fixture-app",
+}
+
+
+def _short_sources(slot: Path) -> tuple[bytes, bytes]:
+    renderer = Path(runtime_application_binstubs.__file__).read_bytes()
+    reader = _READER.read_bytes()
+    retained = slot / ".runtime-bootstrap"
+    retained.mkdir()
+    (slot / "runtime_application_binstubs.py").write_bytes(renderer)
+    (retained / _READER.name).write_bytes(reader)
+    return renderer, reader
 
 
 def _slot(root: Path, version: str, *, short: bool, label: str) -> Path:
@@ -31,10 +46,13 @@ def _slot(root: Path, version: str, *, short: bool, label: str) -> Path:
     slot = root / "versions" / physical
     slot.mkdir(parents=True)
     if short:
+        recorded = str(slot)
+        if os.name == "nt":
+            recorded = "\\\\?\\UNC\\" + recorded[2:] if recorded.startswith("\\\\") else "\\\\?\\" + recorded
         (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
             "schema": "copilot-extensions.runtime-slot-ownership",
             "version": 1,
-            "runtime": {"root": str(slot), "version": version},
+            "runtime": {"root": recorded, "version": version},
         }), encoding="utf-8")
     (slot / "fixture-app.sh").write_text(
         f"#!/bin/sh\nprintf '%s\\n' '{label}' \"$@\"\n", encoding="utf-8",
@@ -75,20 +93,15 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path
     lkg.write_text("2.0+source.first\n", encoding="ascii")
     directory = tmp_path / "global bin"
     directory.mkdir()
-    shutil.copyfile(
-        runtime_application_binstubs.__file__, first / "runtime_application_binstubs.py",
-    )
-    retained = first / ".runtime-bootstrap"
-    retained.mkdir()
-    shutil.copyfile(_READER, retained / _READER.name)
-    files = _global_replacements(first, {
-        "commands": ["fixture-app"],
-        "root_environment": "FIXTURE_APP_HOME",
-        "default_directory": ".fixture-app",
-    }, directory)
+    files = _global_replacements(first, _APPLICATION, directory, verified_short_sources=_short_sources(first))
     for path, content in files.items():
         path.write_bytes(content)
-    command = [*prefix, str(directory / ("fixture-app" + suffix)), "a value"]
+    frontdoor = directory / ("fixture-app" + suffix)
+    if host == "cmd":
+        invocation = subprocess.list2cmdline([str(frontdoor), "a value"])
+        command: str | list[str] = f'"{prefix[0]}" /d /s /c "{invocation}"'
+    else:
+        command = [*prefix, str(frontdoor), "a value"]
 
     def invoke() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -124,6 +137,35 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path
     assert rejected.returncode != 0 and not rejected.stdout
     assert lkg.read_text(encoding="ascii").strip() == "2.0+source.first"
     assert first.is_dir() and second.is_dir()
+
+
+@pytest.mark.parametrize("member", ["none", "runtime_application_binstubs.py", ".runtime-bootstrap/_short_runtime_slot.py"])
+def test_short_global_renderer_requires_verified_sources(tmp_path: Path, member: str) -> None:
+    slot = _slot(tmp_path / "app", "2.0", short=True, label="short")
+    sources = _short_sources(slot)
+    if member != "none":
+        path = slot / member
+        path.write_bytes(path.read_bytes() + b"\n# changed after source verification\n")
+    with pytest.raises(ValueError, match="verified"):
+        _global_replacements(
+            slot, _APPLICATION, tmp_path / "bin",
+            verified_short_sources=sources if member != "none" else None,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_short_global_renderer_refuses_a_bootstrap_link_into_the_application(tmp_path: Path) -> None:
+    root = tmp_path / "app"
+    root.mkdir()
+    slot_owned = root / "not-a-bootstrap"
+    slot_owned.touch()
+    external = tmp_path / "linked-bootstrap"
+    external.symlink_to(slot_owned)
+    with pytest.raises(ValueError, match="external bootstrap"):
+        global_binstubs(
+            "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=root,
+            short_selector=(external, _READER.read_text(encoding="utf-8")),
+        )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")

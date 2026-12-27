@@ -729,9 +729,12 @@ def _short_global_binstubs(
     name: str, root_environment: str, default_directory: str, root: Path,
     command: str, bootstrap: Path, ownership_reader: str,
 ) -> dict[str, str]:
+    if not bootstrap.is_absolute() or ".." in bootstrap.parts or bootstrap.is_relative_to(root):
+        raise ValueError("Short application selection requires a fixed external bootstrap")
+    bootstrap = bootstrap.resolve(strict=True)
     if (
-        not bootstrap.is_absolute() or ".." in bootstrap.parts
-        or bootstrap.is_relative_to(root) or any(c in str(bootstrap) for c in '\r\n"%!')
+        not bootstrap.is_file() or bootstrap.is_relative_to(root.resolve(strict=True))
+        or any(c in str(bootstrap) for c in '\r\n"%!')
     ):
         raise ValueError("Short application selection requires a fixed external bootstrap")
     helper = f"{name}-select-slot.py"

@@ -921,7 +921,9 @@ slot.
 
 The short-capable global launcher renderer bundles the same ownership reader
 next to the entry point, using a fixed existing bootstrap outside the
-application root. It reads `current-version` and validates the bound physical
+application root after resolving its physical path. The short renderer and
+reader must match independently verified construction inputs before the
+bundle is rendered. It reads `current-version` and validates the bound physical
 slot before invoking its command. Switching a selection back to a
 last-known-good generation still uses `current-version`; the entry point
 does not write either selector or implicitly choose a fallback. Legacy
