@@ -1,4 +1,4 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -65,7 +65,6 @@ def test_client_policy_delegates_one_canonical_candidate(
     monkeypatch.setattr(
         construction, "_engine", lambda: SimpleNamespace(numbered_candidate=numbered_candidate),
     )
-    monkeypatch.setattr(construction, "_construction_imports", lambda _engine: nullcontext())
     arguments: CandidateArguments = {
         "project": tmp_path / "project", "uv": tmp_path / "uv", "python": tmp_path / "python",
         "wait_timeout": 12, "child_timeout": 34,
