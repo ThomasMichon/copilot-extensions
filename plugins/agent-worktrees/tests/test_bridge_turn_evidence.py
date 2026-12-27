@@ -13,7 +13,7 @@ import pytest
 from agent_procutil.owned_process import OwnedCleanupError
 from agent_worktrees import (
     _peer_launch, bridge_turn_evidence as turns, config, list_views_cli as fleet,
-    list_cache, session_tracking_cli, tracking, worktrees_client,
+    list_cache, session_tracking_cli, tracking, worktrees_client, worktrees_projection,
 )
 from worktree_identity import WorktreeMachineIdentity
 
@@ -157,7 +157,10 @@ def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
         "version": 1, "sources": {}, "bridges": [_bridge_row("lab-wsl", "head")],
     })
     assert worktrees_client.emit_current(Namespace(tracking_status="all", json=True)) == 0
-    assert _fields(json.loads(capfd.readouterr().out)["worktrees"][0]) == ("idle", _STAMP, 0, "registration")
+    emitted = json.loads(capfd.readouterr().out)["worktrees"][0]
+    assert _fields(emitted) == ("idle", _STAMP, 0, "registration")
+    wid, encoded = worktrees_projection._encode_row(emitted)
+    assert wid == "same-wt" and _fields(json.loads(encoded)) == _fields(emitted)
     for flag in ("passive", "mux_details", "cache_only"):
         assert worktrees_client.emit_current(Namespace(tracking_status="all", json=True, **{flag: True})) == 0
         assert not set(_FIELDS).intersection(json.loads(capfd.readouterr().out)["worktrees"][0])
