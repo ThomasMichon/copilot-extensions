@@ -140,6 +140,12 @@ def _linux_processes() -> list[ProcessInfo]:
 
 
 def _ps_processes() -> list[ProcessInfo]:
+    prior: dict[int, int | None] = {}
+    if sys.platform == "darwin":
+        ids = subprocess.run(
+            ["ps", "-ax", "-o", "pid="], capture_output=True, text=True, check=True, timeout=30,
+        )
+        prior = {int(word): start_ticks(int(word)) for word in ids.stdout.split() if word.isdigit()}
     completed = subprocess.run(
         ["ps", "-axww", "-o", "pid=,ppid=,command="],
         capture_output=True, text=True, check=True, timeout=30,
@@ -150,7 +156,12 @@ def _ps_processes() -> list[ProcessInfo]:
         if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
             continue
         command = fields[2] if len(fields) > 2 else None
-        result.append(ProcessInfo(int(fields[0]), int(fields[1]), None, command))
+        pid = int(fields[0])
+        # A PID reused around ps must not lend its old command line to a new birth.
+        started = prior.get(pid)
+        if started is not None and start_ticks(pid) != started:
+            started = None
+        result.append(ProcessInfo(pid, int(fields[1]), None, command, started))
     return result
 
 
@@ -167,6 +178,10 @@ def start_ticks(pid: int) -> int | None:
     """``pid``'s start time in the census's units, or ``None`` when unknowable."""
     if os.name == "nt":
         return _windows_started(pid)
+    if sys.platform == "darwin":
+        from .footprint_follow import _start_ticks
+
+        return _start_ticks(pid)
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -622,11 +637,18 @@ def census(
     for pid, start in leased() if leased is not None else ():
         leases.setdefault(pid, set()).add(start)
     for process in processes:
+        leased_writer = _holds_lease(process, leases)
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
-            or _holds_lease(process, leases)
+            or leased_writer
             or (writers is not None and writers(process))
         ):
+            continue
+        if leased_writer and process.started is None and process.pid != me:
+            # An unpaired command line cannot exempt a leased PID for another incarnation.
+            holders.append(process)
+            if process.pid in ancestors:
+                hosting.append(process)
             continue
         launch = _launch(process)
         program = _identities(process, launch)

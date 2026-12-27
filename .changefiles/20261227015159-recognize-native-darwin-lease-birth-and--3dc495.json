@@ -1,0 +1,9 @@
+{
+  "comment": "Recognize native Darwin lease birth and preview or prune only proven stale POSIX writer leases.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

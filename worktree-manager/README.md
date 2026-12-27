@@ -468,6 +468,10 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   selector, rollback otherwise) and reports the state map, the current
   selector, running processes that hold migrated state, and any refusals.
   `ready` is false when that move would refuse.
+- `worktree-manager footprint leases` previews stale Python POSIX writer
+  leases. Confirmation with `--confirm <fingerprint>` only removes the
+  observed stale incarnations and records a receipt. It cannot remove old
+  leases without process-domain evidence or bypass an active migration.
 - `--apply` and `--rollback` work under the canonical user maintenance marker.
   They add the standby fields (`status`, `ownerSessionId`, `summary`,
   `startedAt`) to `~/.copilot-extensions/maintenance.json`, and on release

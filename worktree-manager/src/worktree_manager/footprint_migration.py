@@ -954,16 +954,11 @@ def _detach(home: Path, args: argparse.Namespace, steps: Steps,
 def main(argv: list[str] | None = None) -> int:
     from .footprint_migration_receivers import RealFootprints, ReceiverSteps
 
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if not 0 <= args.drain_timeout <= 3600:
-        parser.error("--drain-timeout must be seconds in [0, 3600]")
-    if (args.detach or args.runner_of is not None) and not (args.apply or args.rollback):
-        parser.error("--detach applies to --apply or --rollback")
-    if args.detach and args.runner_of is not None:
-        parser.error("--detach starts a runner; it cannot be one")
-    if args.footprint is not None and (args.source or args.ref):
-        parser.error("--footprint is already prepared; --source and --ref prepare one")
+    args = _cli.parse_arguments(argv)
+    if args.command == "leases":
+        from .footprint_lease_cleanup import main as leases
+
+        return leases(args)
     home = Path.home()
     if args.status or args.settle_launch:
         result = detaching.status(home) if args.status else detaching.settle(home)

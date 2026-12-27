@@ -12,6 +12,9 @@ def parser() -> argparse.ArgumentParser:
         description="Move durable state between the legacy and app install footprints.",
     )
     commands = root.add_subparsers(dest="command", required=True)
+    leases = commands.add_parser("leases", allow_abbrev=False, help="preview stale POSIX writer lease cleanup")
+    leases.add_argument("--confirm", help="prune the exact lease set from this preview")
+    leases.add_argument("--owner-session", help="owner of confirmed stale lease cleanup")
     migrate = commands.add_parser("migrate", allow_abbrev=False, help=(
         "plan, apply or roll back the legacy to app-footprint migration (JSON output)"
     ))
@@ -47,6 +50,22 @@ def parser() -> argparse.ArgumentParser:
     migrate.add_argument("--runner-of", type=int, help=argparse.SUPPRESS)
     migrate.add_argument("--run-id", help=argparse.SUPPRESS)
     return root
+
+
+def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
+    command = parser()
+    args = command.parse_args(argv)
+    if args.command != "migrate":
+        return args
+    if not 0 <= args.drain_timeout <= 3600:
+        command.error("--drain-timeout must be seconds in [0, 3600]")
+    if (args.detach or args.runner_of is not None) and not (args.apply or args.rollback):
+        command.error("--detach applies to --apply or --rollback")
+    if args.detach and args.runner_of is not None:
+        command.error("--detach starts a runner; it cannot be one")
+    if args.footprint is not None and (args.source or args.ref):
+        command.error("--footprint is already prepared; --source and --ref prepare one")
+    return args
 
 
 def runner_arguments(args: argparse.Namespace, owner: str) -> list[str]:

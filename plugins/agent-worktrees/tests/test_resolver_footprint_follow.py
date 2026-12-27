@@ -151,7 +151,7 @@ def _path(host: str, text: str) -> Path | None:
 
 
 def _started(pid: int) -> str:
-    """``pid``'s start time in the migration census's units (as resolvers record it)."""
+    """``pid``'s start time as recorded by the shell resolvers."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -174,6 +174,18 @@ def _started(pid: int) -> str:
         return "-"
     text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     return str(int(text[text.rindex(")") + 2:].split()[19]))
+
+
+def _python_started(pid: int) -> str:
+    if sys.platform != "darwin":
+        return _started(pid)
+    from agent_worktrees.locks import process_start_time
+
+    birth = process_start_time(pid)
+    if birth is None:
+        return "-"
+    seconds, microseconds = map(int, birth.split(":"))
+    return str(seconds * 1_000_000 + microseconds)
 
 
 def _python(root: Path, version: str) -> Path:
@@ -563,7 +575,7 @@ def test_hook_runtime_holds_briefly_for_a_live_fence_then_writes_nothing(
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
     monkeypatch.setattr(runtime.time, "sleep", sleep)
     # Registered while it waited, bound to the migration and this process's start.
-    assert markers and markers[0] == {str(os.getpid()): f"m-1 {_started(os.getpid())}\n"}
+    assert markers and markers[0] == {str(os.getpid()): f"m-1 {_python_started(os.getpid())}\n"}
     assert time.monotonic() - started < 5
     # The budget is per hook process: a second lookup does not wait again.
     started = time.monotonic()
@@ -691,7 +703,7 @@ def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
     )
     legacy_tracking.write_text(record, encoding="utf-8")
     _with_project(home, "legacy")
-    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
     fence = home / ".copilot-extensions" / "footprint-migration" / "fence"
     original = nudge._update_counter
     expected_root = _legacy(home)
@@ -764,7 +776,7 @@ def test_lifetime_lease_from_another_runtime_alias_is_not_released_by_resident(
     if preexisting:
         assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
     with resident.resident_writer_scope(home) as admitted:
-        assert admitted and _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+        assert admitted and _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
         assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
     held = _leases(home)
     assert len(held) == 1
@@ -808,7 +820,7 @@ def test_a_hook_that_resolved_before_the_fence_stays_a_leased_writer(
     # Resolved the outgoing root before the migration fenced: the lease names this
     # process incarnation in the census's units, so the drain counts it as a writer.
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
-    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
     assert _leases(home) == [lease]
     _publish(home, "new")
     fence = _fence(home, os.getpid())
@@ -846,7 +858,7 @@ def test_a_hook_leases_a_suite_that_does_not_exist_yet(home: Path) -> None:
     runtime = _load("hook_runtime")
     shutil.rmtree(home / ".copilot-extensions", ignore_errors=True)
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
-    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+    assert _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
 
 
 @pytest.mark.usefixtures("hook_env")
@@ -854,7 +866,7 @@ def test_a_hook_leases_each_profile_it_writes(home: Path, tmp_path: Path) -> Non
     runtime = _load("hook_runtime")
     other = tmp_path / "other-home"
     (other / ".agent-worktrees").mkdir(parents=True)
-    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
     assert runtime.follow_runtime_root(other, _legacy(other)) == _legacy(other)
     assert _leases(home) == [lease] and _leases(other) == [lease]
@@ -889,7 +901,7 @@ def test_a_python_hook_lease_ends_with_its_process(home: Path) -> None:
         lease = process.stdout.readline().strip()
         # A venv interpreter may run behind a redirector: the lease names the real one.
         pid = int(lease.split(".")[0])
-        assert lease == f"{pid}.{_started(pid)}"
+        assert lease == f"{pid}.{_python_started(pid)}"
         assert _leases(home) == [lease]
         os.kill(pid, signal.SIGTERM)
     finally:
@@ -1064,7 +1076,7 @@ def test_a_first_migration_bind_lookup_leases_before_it_stamps(
     bind = _load("bind_nudge")
     assert bind.decide({"cwd": str(checkout)}, home=home) is not None
     assert (tracking.parent / "wt-1.bind-nudge-at").is_file()
-    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+    assert _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
 
 
 @pytest.mark.usefixtures("hook_env")

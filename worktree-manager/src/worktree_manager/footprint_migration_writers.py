@@ -29,6 +29,20 @@ def recorded_pid(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _routing_start(value: str) -> str | None:
+    if sys.platform != "darwin":
+        return value
+    if ":" not in value:
+        return value if value.isascii() and value.isdecimal() else None
+    fields = value.split(":")
+    if len(fields) != 2 or not all(field.isascii() and field.isdecimal() for field in fields):
+        return None
+    seconds, microseconds = fields
+    if len(seconds) > 20 or len(microseconds) > 6:
+        return None
+    return str(int(seconds) * 1_000_000 + int(microseconds))
+
+
 def matches_routing_record(
     roots: Iterable[Path],
     app: str,
@@ -41,7 +55,7 @@ def matches_routing_record(
 
     When a routing record carries ``process_start_time`` and the census recorded
     ``process.started``, a stale reused PID whose start time no longer matches is
-    rejected. When ``process.started`` is ``None`` (as on macOS ``ps`` census),
+    rejected. When ``process.started`` is ``None``,
     the writer is retained as an unknown-identity drain blocker (never terminated).
     """
     for root in roots:
@@ -59,10 +73,11 @@ def matches_routing_record(
                     continue
                 recorded_start = entry.get("process_start_time")
                 if isinstance(recorded_start, str) and recorded_start.strip():
-                    if process.started is None or str(process.started) == recorded_start.strip():
+                    expected = _routing_start(recorded_start.strip())
+                    if process.started is None or expected is None or str(process.started) == expected:
                         return True
                     continue
-                if not require_start_time or process.started is None:
+                if not require_start_time or process.started is None or sys.platform == "darwin":
                     return True
     return False
 

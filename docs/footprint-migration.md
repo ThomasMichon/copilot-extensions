@@ -175,6 +175,23 @@ a callback. It yields without writing if the migration fence is already up.
 An in-flight writer remains visible until it finishes; finishing the nudge
 does not release a separate lifetime lease used by another writer.
 
+On Linux and macOS, the Python writer lease records the process's birth and,
+when available, the current boot and PID domain. Darwin lease birth values
+use native epoch microseconds, matching the migration census. Lease inventory
+and migration plan/status remain read-only by default. To inspect or prune
+provably stale Python leases outside a migration, use:
+
+```shell
+worktree-manager footprint leases
+worktree-manager footprint leases --confirm <fingerprint> --owner-session <session>
+```
+
+Confirmation uses user maintenance exclusion, rechecks the exact observation,
+and records which stale leases it removed. A missing domain, unreadable
+inventory, changed file, or live owner is not permission to remove anything.
+Older leases without the domain record are left alone by this command.
+Native PowerShell lease behavior is unchanged.
+
 Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:
