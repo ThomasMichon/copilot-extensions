@@ -1368,7 +1368,9 @@ exact profile bytes, source revision, peer, digest, and verified remote home
 and machine ID. Each transport instance uses a private validated copy as its
 actual SSH `-F` input for commands and forwards. Recovery never substitutes
 the current profile for missing or mismatched proof. Host-key verification
-is required; agent forwarding, backgrounding, includes, and proxy or
+is required. Each new forward first authenticates the recorded v2 Host
+through that forward; the cached command-side identity is not that proof.
+Agent forwarding, backgrounding, includes, and proxy or
 conditional profile directives are not admitted. Legacy and Windows paths
 are unchanged.
 

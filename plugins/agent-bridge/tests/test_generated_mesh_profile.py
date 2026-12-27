@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -14,7 +14,8 @@ from agent_bridge.core_v2 import mesh_profile
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
 from agent_bridge.core_v2.facade_compat import _FacadeCompatMixin
 from agent_bridge.core_v2.transport_builder import build_venue_transport
-from agent_bridge.core_v2.transports import TransportUnavailableError
+from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
+from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host import ssh_transport
 from agent_bridge.session_host.ssh_destination import SshDestinationError
 from agent_bridge.session_host.ssh_remote_scripts import HOME_COMMAND, HOME_END_MARKER
@@ -134,3 +135,67 @@ async def test_missing_generated_proof_refuses_before_registering_a_host(
             }, "/home/fixture",
         )
     registry.upsert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_generated_transport_refuses_each_replacement_forward_before_host_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
+    meta = {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: profile.payload(),
+        mesh_profile.IDENTITY_KEY: ["/home/fixture", _MACHINE],
+    }
+    command_probes: list[str] = []
+
+    async def exec_command(manager: _Manager, _key: str, command: str, **kwargs: Any) -> Any:
+        command_probes.append(command)
+        return SimpleNamespace(exit_code=0, stdout=f"/home/fixture\n{_MACHINE}\n{HOME_END_MARKER}", stderr="")
+
+    monkeypatch.setattr(ssh_transport, "ConnectionManager", _Manager)
+    monkeypatch.setattr(_Manager, "exec_command", exec_command)
+    owner = build_venue_transport("fixture-session", meta)
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    reg = HostRegistration(
+        "fixture-session", "a" * 32, 40402, 4242, 50,
+        "00000000-0000-4000-8000-000000000001",
+    )
+    owner.register_secret(reg.session_id, reg.launch_id, "b" * 64)
+    forwards: list[Any] = []
+
+    def forward(config: SSHConfig, port: int) -> Any:
+        assert config.config_file is not None and Path(config.config_file).read_bytes() == _ORIGINAL
+        assert port == reg.remote_port
+        local_port = 40500 + len(forwards)
+        fixture = SimpleNamespace(establish=AsyncMock(return_value=local_port), cancel=AsyncMock())
+        forwards.append(fixture)
+        return fixture
+
+    different_peer = "rejected"
+
+    async def inspect(_host: str, port: int, auth: Any, expected: Any) -> dict[str, str]:
+        assert expected.port == reg.remote_port and expected.host_pid == reg.host_pid
+        assert expected.boot_id == reg.boot_id and auth.launch_id == reg.launch_id
+        return {"state": "responsive" if port == 40500 else different_peer}
+
+    monkeypatch.setattr(owner, "_forward_factory", forward)
+    monkeypatch.setattr(far_side_client, "inspect", inspect)
+    stop = AsyncMock()
+    monkeypatch.setattr(far_side_client, "terminate", stop)
+    original = await owner.open_tunnel(reg)
+    await original.close()
+    with pytest.raises(TransportUnavailableError, match="did not authenticate"):
+        await owner.open_tunnel(reg)
+    with pytest.raises(TransportUnavailableError, match="did not authenticate"):
+        await owner.stop_host(reg)
+    different_peer = "unavailable"
+    verified_absence = AsyncMock(return_value=[])
+    monkeypatch.setattr(owner, "list_registrations", verified_absence)
+    assert await owner.stop_host(reg)
+    verified_absence.assert_awaited_once_with(reg.session_id)
+    stop.assert_not_awaited()
+    assert command_probes == [HOME_COMMAND]
+    assert len(forwards) == 4
+    for fixture in forwards:
+        fixture.cancel.assert_awaited_once()

@@ -538,9 +538,13 @@ class MeshSshTransport:
         return self._config
 
     async def ensure_route(self) -> None:
-        """Check a journaled peer before even a forward-only recovery operation."""
+        """Check the command-side route; the new forward must authenticate separately."""
         if self._generated is not None:
             await self.home_dir()
+
+    @property
+    def requires_forward_identity(self) -> bool:
+        return self._generated is not None
 
     def destination(self) -> dict[str, str]:
         """The pinned destination plus far-side machine id, once both are known."""

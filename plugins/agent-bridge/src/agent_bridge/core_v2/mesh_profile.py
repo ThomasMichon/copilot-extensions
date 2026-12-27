@@ -10,10 +10,14 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
-from .transports import TransportUnavailableError
+from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, tunnel_dial
 
 KEY = "generated_mesh_profile"
 IDENTITY_KEY = "generated_mesh_identity"
+
+
+class GeneratedForwardUnavailable(TransportUnavailableError):
+    """The forward could not see a Host; guarded rediscovery may prove absence."""
 
 
 def _read_owner_export(alias: str) -> dict[str, Any]:
@@ -62,3 +66,24 @@ async def prepare_mesh_profile(metadata: dict[str, Any]) -> None:
         await reader.aclose()
     metadata[KEY] = payload
     metadata[IDENTITY_KEY] = [home, machine_id]
+
+
+async def verify_forward_peer(
+    tunnel: TunnelHandle, registration: HostRegistration, secret: str | None,
+) -> None:
+    """Authenticate the forwarded endpoint, not a separate SSH command route."""
+    from agent_bridge.session_host import far_side_client, far_side_v2
+
+    if secret is None or registration.host_start_ticks is None or registration.boot_id is None:
+        raise TransportUnavailableError("Generated mesh forward lacks recorded Host identity")
+    auth = far_side_v2.make_auth(secret, registration.session_id, registration.launch_id)
+    expected = far_side_v2.expected_identity(
+        port=registration.remote_port, host_pid=registration.host_pid,
+        host_start_ticks=registration.host_start_ticks, boot_id=registration.boot_id,
+    )
+    host, port = tunnel_dial(tunnel)
+    result = await far_side_client.inspect(host, port, auth, expected)
+    if result.get("state") == "unavailable":
+        raise GeneratedForwardUnavailable("Generated mesh forward could not reach the recorded Host")
+    if result.get("state") != "responsive":
+        raise TransportUnavailableError("Generated mesh forward did not authenticate the recorded Host")

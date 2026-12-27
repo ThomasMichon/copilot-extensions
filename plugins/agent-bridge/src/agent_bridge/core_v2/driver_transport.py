@@ -33,6 +33,7 @@ from .transports import (
     TunnelHandle,
     UnixForwardTunnel,
     VenueCapabilities,
+    create_tcp_forward,
     registration_from_driver_hint,
     select_registration,
     tunnel_dial,
@@ -817,35 +818,30 @@ class DriverRemoteVenueTransport:
         """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
         remote_port = reg.remote_port
         use_private_forward = self._forward_factory is None and os.name == "posix"
+        tunnel: TunnelHandle
         try:
             for name in ("ensure_gh_env", "ensure_route"):
                 ensure = getattr(self._transport, name, None)
                 if callable(ensure):
                     await ensure()
             config = self._transport.ssh_config()
-            if self._forward_factory is not None:
-                forward = self._forward_factory(config, remote_port)
-            elif use_private_forward:
+            if use_private_forward:
                 from ssh_manager import PrivateUnixForward
 
                 private = PrivateUnixForward(config, remote_port)
-                tunnel = UnixForwardTunnel(private)
+                unix_tunnel = UnixForwardTunnel(private)
                 try:
-                    await tunnel.establish()
+                    await unix_tunnel.establish()
                 except BaseException:
                     if private.cleanup_pending:
-                        self._retain_tunnel(reg.session_id, tunnel)
+                        self._retain_tunnel(reg.session_id, unix_tunnel)
                     raise
-                return tunnel
+                tunnel = unix_tunnel
             else:
-                from ssh_manager import LocalForward
-
-                forward = LocalForward(
-                    config,
-                    remote_port,
-                    redact_diagnostics=self._boundary == "ssh",
+                forward = self._forward_factory(config, remote_port) if self._forward_factory else (
+                    create_tcp_forward(config, remote_port, self._boundary == "ssh")
                 )
-            local_port = await forward.establish()
+                tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
         except Exception as exc:
             description = (
                 "private tunnel establish failed" if use_private_forward
@@ -854,7 +850,15 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError(
                 f"{description} ({type(exc).__name__})"
             ) from None
-        return ForwardTunnel(_forward=forward, local_host="127.0.0.1", local_port=int(local_port))
+        if getattr(self._transport, "requires_forward_identity", False):
+            from .mesh_profile import verify_forward_peer
+
+            try:
+                await verify_forward_peer(tunnel, reg, self._lookup_secret(reg.session_id, reg.launch_id))
+            except BaseException:
+                await self._close_or_retain(reg.session_id, tunnel)
+                raise
+        return tunnel
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         if not await self._settle_unclosed_tunnels(reg.session_id):
@@ -952,10 +956,13 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
-            tunnel = await self._open_forward(reg)
+            from .mesh_profile import GeneratedForwardUnavailable
+
+            tunnel = None
             unavailable = False
             complete = False
             try:
+                tunnel = await self._open_forward(reg)
                 connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
                     connect_host,
@@ -964,12 +971,17 @@ class DriverRemoteVenueTransport:
                     secret_hex,
                     timeout=self._terminate_timeout_s,
                 )
+            except GeneratedForwardUnavailable:
+                unavailable = True
             except far_side_v2.FarSideError as exc:
                 if exc.code != "unavailable":
                     return False
                 unavailable = True
             finally:
-                closed = await self._close_or_retain(reg.session_id, tunnel)
+                closed = (
+                    await self._close_or_retain(reg.session_id, tunnel)
+                    if tunnel is not None else not self._unclosed_tunnels.get(reg.session_id)
+                )
             if complete:
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
                 return closed

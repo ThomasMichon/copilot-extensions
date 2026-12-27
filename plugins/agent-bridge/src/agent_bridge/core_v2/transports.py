@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from ssh_manager import PrivateUnixForward, UnixEndpoint
+    from ssh_manager import LocalForward, PrivateUnixForward, SSHConfig, UnixEndpoint
 
 
 class TransportUnavailableError(RuntimeError):
@@ -66,6 +66,12 @@ class UnixTunnelHandle(Protocol):
 
 
 TunnelHandle = TcpTunnelHandle | UnixTunnelHandle
+
+
+def create_tcp_forward(config: SSHConfig, remote_port: int, redact: bool) -> LocalForward:
+    from ssh_manager import LocalForward
+
+    return LocalForward(config, remote_port, redact_diagnostics=redact)
 
 
 def tunnel_dial(tunnel: TunnelHandle) -> tuple[str | UnixEndpoint, int | None]:
