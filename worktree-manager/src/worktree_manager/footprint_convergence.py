@@ -25,7 +25,9 @@ from . import footprint_follow as follow
 from . import footprint_migration_processes as processes
 from . import main_marketplace
 from . import promoted_footprint as promoted
-from .footprint_migration_state import APPLICATIONS, JOURNAL_SCHEMA, SHARED_ROOTS, migration_dir, suite_root
+from .footprint_migration_state import (
+    APPLICATIONS, SHARED_ROOTS, migration_dir, reconciled_digest, suite_root, supported_journal,
+)
 from .harness_state import copilot_home
 from .self_install import _runtime_scripts
 
@@ -394,45 +396,65 @@ def _late_record_paths(
     return legacy, new
 
 
-def _late_legacy_writes(home: Path) -> dict[str, Any]:
-    result: dict[str, Any] = {"scope": "recorded-worktree-files", "state": "unavailable"}
+class LateWriteEvidenceError(ValueError):
+    """A stable refusal reason for incompatible selected migration evidence."""
+
+
+def _late_origin(home: Path) -> tuple[str, dict[str, Any], list[Any]]:
     try:
         raw = _read_file(follow.folder(home) / "selected.json", _LATE_JOURNAL_BYTES)
         if raw is None:
-            return {**result, "reason": "selection-record-missing"}
+            raise LateWriteEvidenceError("selection-record-missing")
         selected = json.loads(raw)
         if not isinstance(selected, dict):
-            return {**result, "reason": "selection-record-incompatible"}
+            raise LateWriteEvidenceError("selection-record-incompatible")
         migration_id, roots = selected.get("migrationId"), selected.get("roots")
         if (
             selected.get("schema") != follow.SCHEMA or selected.get("version") != 1
             or selected.get("direction") != "legacy-to-new" or not isinstance(roots, list)
             or not isinstance(migration_id, str) or not _MIGRATION_ID.fullmatch(migration_id)
         ):
-            return {**result, "reason": "selection-record-incompatible"}
+            raise LateWriteEvidenceError("selection-record-incompatible")
         raw = _read_file(migration_dir(home, migration_id) / "journal.json", _LATE_JOURNAL_BYTES)
         if raw is None:
-            return {**result, "reason": "journal-missing"}
+            raise LateWriteEvidenceError("journal-missing")
         journal = json.loads(raw)
         if not isinstance(journal, dict):
-            return {**result, "reason": "journal-incompatible"}
+            raise LateWriteEvidenceError("journal-incompatible")
         entries = journal.get("entries")
         if (
-            journal.get("schema") != JOURNAL_SCHEMA or journal.get("version") != 1
+            not supported_journal(journal)
             or journal.get("migrationId") != migration_id or journal.get("direction") != "legacy-to-new"
             or journal.get("state") not in ("switched", "applied")
             or not isinstance(entries, list)
         ):
-            return {**result, "reason": "journal-incompatible"}
-    except (OSError, ValueError):
-        return {**result, "reason": "journal-evidence-unreadable"}
-    projects: set[tuple[str, str, str]] = set()
+            raise LateWriteEvidenceError("journal-incompatible")
+    except LateWriteEvidenceError:
+        raise
+    except (OSError, ValueError) as error:
+        raise LateWriteEvidenceError("journal-evidence-unreadable") from error
+    return migration_id, journal, roots
+
+
+def _late_projects(roots: list[Any]) -> set[tuple[str, str, str]]:
+    projects = set()
     for root in roots:
         if not isinstance(root, dict) or root.get("kind") != "project":
             continue
         name, legacy_root, new_root = (root.get(key) for key in ("app", "legacy", "new"))
         if isinstance(name, str) and isinstance(legacy_root, str) and isinstance(new_root, str):
             projects.add((name, legacy_root, new_root))
+    return projects
+
+
+def _late_legacy_writes(home: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {"scope": "recorded-worktree-files", "state": "unavailable"}
+    try:
+        migration_id, journal, roots = _late_origin(home)
+    except LateWriteEvidenceError as error:
+        return {**result, "reason": str(error)}
+    entries = journal["entries"]
+    projects = _late_projects(roots)
     inspected, unobserved, truncated = 0, 0, False
     findings: list[dict[str, str]] = []
     for row in entries:
@@ -452,6 +474,8 @@ def _late_legacy_writes(home: Path) -> dict[str, Any]:
         ):
             unobserved += 1
             continue
+        if reconciled := reconciled_digest(journal, legacy, new):
+            before = after = reconciled
         try:
             legacy_data = _read_file(legacy, _LATE_FILE_BYTES)
             if legacy_data is None or (legacy_hash := hashlib.sha256(legacy_data).hexdigest()) == before:

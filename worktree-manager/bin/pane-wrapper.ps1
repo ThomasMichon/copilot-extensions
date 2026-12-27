@@ -720,14 +720,18 @@ Write-Host "  Press any key to close, or wait ${waitTimeout}s..."
 Write-Host '------------------------------------------------------------'
 # Timed wait for a keypress (bash uses `read -t`); poll KeyAvailable so the
 # timeout is honored. No console (KeyAvailable throws) -> just sleep the timeout.
+$userClosed = $false
 try {
     $deadline = (Get-Date).AddSeconds($waitTimeout)
     while ((Get-Date) -lt $deadline) {
-        if ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null; break }
+        if ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null; $userClosed = $true; break }
         Start-Sleep -Milliseconds 150
     }
 } catch {
     Start-Sleep -Seconds $waitTimeout
+}
+if (-not $userClosed -and ($awMuxSession -or $env:PSMUX_SESSION -or $env:TMUX)) {
+    exit $(if ($exitCode -ne 0) { $exitCode } else { 1 })
 }
 exit 0
 } finally {

@@ -45,6 +45,8 @@ _PSMUX_SESSION_OPTIONS: tuple[tuple[str, str], ...] = (
     ("pwsh-mouse-selection", "off"),
 )
 
+_PSMUX_REMAIN_ON_EXIT: tuple[str, str] = ("remain-on-exit", "failed")
+
 
 def _is_psmux_binary(mux_bin: str) -> bool:
     name = mux_bin.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
@@ -172,6 +174,25 @@ def apply_mux_session_options(
             return False
         except (OSError, subprocess.SubprocessError):
             all_ok = False
+    # Applied separately as a pane option (`-p`) because psmux 3.4.0 only parses
+    # `remain-on-exit failed` on pane options (session-level parses as bool off),
+    # and older psmux builds that reject it must not fail the primary batch.
+    remaining = _remaining_timeout(deadline)
+    if remaining > 0:
+        try:
+            subprocess.run(
+                [mux_bin, "set-option", "-p", "-t", session, *_PSMUX_REMAIN_ON_EXIT],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                check=False,
+                **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        except (OSError, subprocess.SubprocessError):
+            pass
     remaining = _remaining_timeout(deadline)
     if remaining <= 0:
         return all_ok

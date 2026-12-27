@@ -850,7 +850,7 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
                 waiter.unlink()
             except OSError:
                 pass
-    if has_migration and _follow_recovery(suite):
+    if has_migration and (_reconciliation_held(folder) or _follow_recovery(suite)):
         return None
     key = _lease_key(suite)
     if key in _follow_lease_held and key not in _lifetime_writers:
@@ -866,6 +866,16 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if selected[0] == "legacy" and _follow_same(runtime, app):
         return legacy
     return runtime
+
+
+def _reconciliation_held(folder: Path) -> bool:
+    try:
+        (folder / "reconciliation-hold").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _follow_recovery(suite: Path) -> bool:

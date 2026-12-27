@@ -64,7 +64,8 @@ def prepare(
     record_path: Path, command: list[str], *, seed_id: str | None,
     correlation: launch_execution.Correlation | None = None,
     setup: bool = False, admission_only: bool = False, preserve_seed_id: str | None = None,
-    native_resume_session: str | None = None, pid: int | None = None,
+    native_resume_session: str | None = None, automatic_restore: bool = False,
+    pid: int | None = None,
     process_start_time: str | None = None,
     headed: bool = False,
 ) -> dict[str, Any]:
@@ -114,7 +115,8 @@ def prepare(
             prepared = launch_seed_exec._prepare(
                 record_path, command, invoke=invoke, seed_id=seed_id,
                 admission_only=admission_only, preserve_seed_id=preserve_seed_id,
-                native_resume_session=native_resume_session, execution=execution,
+                native_resume_session=native_resume_session,
+                automatic_restore=automatic_restore, execution=execution,
                 planned_status=planned_status,
             )
         if execution.failed:
@@ -230,7 +232,8 @@ def _headed_command(command: list[str]) -> tuple[list[str], str] | None:
 def admit(
     record_path: Path, correlation: launch_execution.Correlation, operation_id: str,
     *, admission_only: bool = False, preserve_seed_id: str | None = None,
-    native_resume_session: str | None = None, planned_status: str | None = None,
+    native_resume_session: str | None = None, automatic_restore: bool = False,
+    planned_status: str | None = None,
 ) -> None:
     """Recheck the original launch immediately before its retained coordinator creates native."""
     if native_resume_session is not None:
@@ -239,13 +242,13 @@ def admit(
         _admission_check(
             record_path, correlation, operation_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            planned_status=planned_status,
+            automatic_restore=automatic_restore, planned_status=planned_status,
         )()
         return
     with admission(
         record_path, correlation, operation_id, admission_only=admission_only,
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-        planned_status=planned_status,
+        automatic_restore=automatic_restore, planned_status=planned_status,
     ):
         pass
 
@@ -305,7 +308,8 @@ def _status_refused(
 def admission(
     record_path: Path, correlation: launch_execution.Correlation, operation_id: str,
     *, admission_only: bool = False, preserve_seed_id: str | None = None,
-    native_resume_session: str | None = None, require_cold_stop: bool = True,
+    native_resume_session: str | None = None, automatic_restore: bool = False,
+    require_cold_stop: bool = True,
     planned_status: str | None = None,
     head_fence: ExitStack | None = None,
 ) -> Iterator[Callable[[], None]]:
@@ -324,6 +328,7 @@ def admission(
         check = _admission_check(
             record_path, correlation, operation_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             require_cold_stop=require_cold_stop, planned_status=planned_status,
         )
         check()
@@ -333,7 +338,8 @@ def admission(
 def _admission_check(
     record_path: Path, correlation: launch_execution.Correlation, operation_id: str,
     *, admission_only: bool = False, preserve_seed_id: str | None = None,
-    native_resume_session: str | None = None, require_cold_stop: bool = True,
+    native_resume_session: str | None = None, automatic_restore: bool = False,
+    require_cold_stop: bool = True,
     planned_status: str | None = None,
 ) -> Callable[[], None]:
     from . import launch_seed_exec, launch_seed_state, tracking
@@ -357,7 +363,7 @@ def _admission_check(
             prepared = launch_seed_exec._prepare(
                 record_path, ["admission-check"], invoke=False, seed_id=None, admission_only=True,
                 preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-                planned_status=planned,
+                automatic_restore=automatic_restore, planned_status=planned,
             )
             if isinstance(prepared, int):
                 raise ValueError("Original admission-only launch intent changed before creation")
@@ -449,6 +455,19 @@ def spawned(
             raise ValueError("Backend started, but its seed completion is unconfirmed")
     if execution.failed:
         raise ValueError("Backend started, but its spawn observation is unconfirmed")
+    try:
+        from datetime import datetime, timezone
+        from . import psmux_restore_store, tracking
+
+        first_at = saved["events"][0].get("at") if saved.get("events") else None
+        if isinstance(first_at, str) and first_at:
+            before_ts = datetime.fromisoformat(first_at.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
+            proj = tracking.load_record(record_path).repo
+            psmux_restore_store.clear_explicit_stop_if_before(
+                record_path.stem, before_ts=before_ts, project=proj,
+            )
+    except Exception:
+        pass
 
 
 def spawn_failed(
@@ -519,6 +538,7 @@ def main() -> int:
     parser.add_argument("--admission-only", action="store_true")
     parser.add_argument("--preserve-seed-id")
     parser.add_argument("--native-resume-session")
+    parser.add_argument("--automatic-restore", action="store_true")
     parser.add_argument("--launch-attempt-id")
     parser.add_argument("--launch-resolution-id")
     parser.add_argument("--launch-parent-id")
@@ -574,7 +594,8 @@ def main() -> int:
             result = prepare(
                 args.record, command, seed_id=args.seed_id, correlation=correlation, setup=setup,
                 admission_only=args.admission_only, preserve_seed_id=args.preserve_seed_id,
-                native_resume_session=args.native_resume_session, pid=args.pid,
+                native_resume_session=args.native_resume_session,
+                automatic_restore=args.automatic_restore, pid=args.pid,
                 process_start_time=args.process_start_time,
                 headed=args.backend_mode == "headed-live-owner-v1",
             )
@@ -632,6 +653,7 @@ def main() -> int:
                         args.record, correlation, args.operation_id,
                         admission_only=args.admission_only, preserve_seed_id=args.preserve_seed_id,
                         native_resume_session=args.native_resume_session,
+                        automatic_restore=args.automatic_restore,
                     )
                 except ValueError as exc:
                     # The Windows responder relays this bounded line to the session host.

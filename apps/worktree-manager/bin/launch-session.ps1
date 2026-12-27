@@ -751,6 +751,16 @@ function Resolve-FallbackRuntimeRoot {
         }
     }
     $selected = Read-FootprintSelectorStrict (Join-Path $suite 'install-footprint')
+    $reconciliationHeld = $true
+    try {
+        $null = [IO.File]::GetAttributes((Join-Path $followDir 'reconciliation-hold'))
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $reconciliationHeld = $false
+    } catch {}
+    if ($reconciliationHeld) {
+        [Console]::Error.WriteLine("footprint migration reconciliation holds writers until the pending exchange is settled")
+        return $null
+    }
     $recoveryPath = Join-Path $followDir 'recovery'
     if (-not $selected -and [IO.File]::Exists($recoveryPath)) {
         $recoveryId = '?'

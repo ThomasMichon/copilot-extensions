@@ -184,6 +184,19 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $_awHome) {
         $AwFenced = $_awFenceId
       }
     }
+    if (-not $_awFollowBlocked) {
+      try {
+        $null = [IO.File]::GetAttributes((Join-Path $_awFollowDir 'reconciliation-hold'))
+        $_awFollowBlocked = $true
+      } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+      } catch {
+        $_awFollowBlocked = $true
+      }
+      if ($_awFollowBlocked) {
+        [Console]::Error.WriteLine("footprint migration reconciliation holds writers until the pending exchange is settled")
+        $AwFenced = '?'
+      }
+    }
     $_awSelected = _Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')
     # A failed rollback that left the selector unreadable holds callers until it is repaired.
     $_awRecovery = Join-Path $_awFollowDir 'recovery'
