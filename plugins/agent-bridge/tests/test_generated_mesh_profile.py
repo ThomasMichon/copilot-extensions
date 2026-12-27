@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from agent_bridge.core_v2.transport_builder import build_venue_transport
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host import ssh_transport
-from agent_bridge.session_host.ssh_destination import SshDestinationError
+from agent_bridge.session_host.ssh_destination import SshDestinationError, SshTransportError
 from agent_bridge.session_host.ssh_remote_scripts import HOME_COMMAND, HOME_END_MARKER
 from ssh_manager import SSHConfig, build_forward_ssh_args, build_remote_exec_args
 from ssh_manager.generated_profile import GeneratedHostProfile
@@ -236,3 +237,68 @@ async def test_rejected_forward_must_settle_before_replacement(monkeypatch: pyte
     await reopened.close()
     assert rejected.cancel.await_count == 3 and factory.call_count == 2 and proof.await_count == 2
     replacement.cancel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_driver_teardown_retains_profile_until_deferred_command_and_forward_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
+    meta = {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: profile.payload(),
+        mesh_profile.IDENTITY_KEY: ["/home/fixture", _MACHINE],
+    }
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def exec_command(manager: _Manager, _key: str, command: str, **kwargs: Any) -> Any:
+        if command == HOME_COMMAND:
+            return SimpleNamespace(exit_code=0, stdout=f"/home/fixture\n{_MACHINE}\n{HOME_END_MARKER}", stderr="")
+        entered.set()
+        try:
+            await asyncio.Future[None]()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            raise
+
+    monkeypatch.setattr(ssh_transport, "ConnectionManager", _Manager)
+    monkeypatch.setattr(_Manager, "exec_command", exec_command)
+    owner = build_venue_transport("fixture-session", meta)
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    remote = owner._transport
+    assert isinstance(remote, ssh_transport.MeshSshTransport)
+    config = remote.ssh_config()
+    assert config.config_file is not None
+    copy = Path(config.config_file)
+    reg = HostRegistration(
+        "fixture-session", "a" * 32, 40402, 4242, 50,
+        "00000000-0000-4000-8000-000000000001",
+    )
+    owner.register_secret(reg.session_id, reg.launch_id, "b" * 64)
+    forward = SimpleNamespace(establish=AsyncMock(return_value=40500), cancel=AsyncMock())
+    monkeypatch.setattr(owner, "_forward_factory", Mock(return_value=forward))
+    monkeypatch.setattr(far_side_client, "inspect", AsyncMock(return_value={"state": "responsive"}))
+    await owner.open_tunnel(reg)
+    close_remote = remote.aclose
+
+    async def bounded_close() -> None:
+        await close_remote(timeout=.01)
+
+    monkeypatch.setattr(remote, "aclose", bounded_close)
+    command = asyncio.create_task(remote.run("fixture-held-command", timeout=.10))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        with pytest.raises(SshTransportError, match="timed out"):
+            await command
+        await asyncio.wait_for(cancelled.wait(), 1)
+        await owner.aclose()
+        assert copy.read_bytes() == _ORIGINAL
+        forward.cancel.assert_not_awaited()
+        with pytest.raises(TransportUnavailableError, match="forward-owner-closing"):
+            await owner.open_tunnel(reg)
+    finally:
+        release.set()
+        await close_remote()
+    assert not copy.parent.exists()
+    forward.cancel.assert_awaited_once()

@@ -8,12 +8,31 @@ import os
 import shutil
 import subprocess
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, tunnel_dial
 
 KEY = "generated_mesh_profile"
 IDENTITY_KEY = "generated_mesh_identity"
+
+if TYPE_CHECKING:
+    from .driver_transport import DriverRemoteVenueTransport
+
+
+async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
+    transport = owner._transport
+    generated = getattr(transport, "requires_forward_identity", False)
+    if generated:
+        owner._closing = True
+        for lock, _references in tuple(owner._cleanup_locks.values()):
+            async with lock:
+                pass
+    try:
+        await owner.close_pending_tunnels()
+    finally:
+        await owner.close_relays()
+    if generated:
+        await transport.aclose()
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):

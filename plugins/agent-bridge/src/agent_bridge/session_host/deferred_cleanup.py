@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 log = logging.getLogger("agent-bridge.session-host.deferred-cleanup")
@@ -43,6 +43,9 @@ class DeferredCleanup:
 
     def __init__(self) -> None:
         self._tasks: set[asyncio.Future[Any]] = set()
+        self._active: set[asyncio.Future[Any]] = set()
+        self._retirement: asyncio.Task[None] | None = None
+        self._retiring = False
 
     @property
     def pending(self) -> int:
@@ -57,11 +60,16 @@ class DeferredCleanup:
         that operation is cancelled and its cleanup tracked here instead.
         """
         task = asyncio.ensure_future(awaitable)
+        self._active.add(task)
         try:
+            if self._retiring:
+                raise ConnectionError("Session Host transport has closed")
             done, _pending = await asyncio.wait({task}, timeout=max(timeout, 0.0))
         except BaseException:
             self._adopt(task)
             raise
+        finally:
+            self._active.discard(task)
         if not done:
             self._adopt(task)
             raise TimeoutError
@@ -92,3 +100,26 @@ class DeferredCleanup:
         for task in tasks:
             task.cancel()
         await asyncio.wait(tasks, timeout=max(timeout, 0.0))
+
+    async def retire(self, cleanup: Callable[[], Awaitable[None]], timeout: float) -> None:
+        """Retain one finalizer until every operation that used its resource settles."""
+        self._retiring = True
+        if self._retirement is None or (
+            self._retirement.done()
+            and (self._retirement.cancelled() or self._retirement.exception() is not None)
+        ):
+            tasks = self._active | self._tasks
+            for task in self._active:
+                task.cancel()
+
+            async def finish() -> None:
+                if tasks:
+                    await asyncio.wait(tasks)
+                await cleanup()
+
+            self._retirement = asyncio.create_task(finish())
+            _RUNNING.add(self._retirement)
+            self._retirement.add_done_callback(_retrieve)
+        done, _ = await asyncio.wait({self._retirement}, timeout=max(timeout, 0.0))
+        if done:
+            self._retirement.result()

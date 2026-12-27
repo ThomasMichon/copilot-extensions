@@ -219,6 +219,7 @@ class MeshSshTransport:
         self._identity: tuple[str, str] | None = None
         self._establish_lock = asyncio.Lock()
         self._cleanup = DeferredCleanup()
+        self._forwards: set[Callable[[], Awaitable[None]]] = set()
         #: Launch directory, recorded in the endpoint for restart-time spawners.
         self.remote_dir: str | None = None
 
@@ -302,8 +303,6 @@ class MeshSshTransport:
         # long-lived recovery transport keeps working across master loss. The
         # shared manager's own logs, launches and errors for this key stay
         # value-free (its ``redact_diagnostics`` policy, sticky for the key).
-        if self._generated is not None:
-            self._generated.get_ssh_config()
         await self._manager.ensure_connected(
             self._key, self._source, [], redact_diagnostics=True,
         )
@@ -566,6 +565,10 @@ class MeshSshTransport:
     def reverse_forwards(self) -> list[str]:
         return list(self._reverse_forwards)
 
+    def hold_forward(self, close: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+        self._forwards.add(close)
+        return lambda: self._forwards.discard(close)
+
     async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
         """Finish cleanup that operations abandoned at their deadline.
 
@@ -573,7 +576,17 @@ class MeshSshTransport:
         referenced until it settles. The transport's ControlMaster is left to
         ssh-manager, as before.
         """
-        await self._cleanup.aclose(timeout)
+        if self._generated is None:
+            await self._cleanup.aclose(timeout)
+            return
+        generated = self._generated
+
+        async def settle() -> None:
+            for close in tuple(self._forwards):
+                await close()
+            await asyncio.to_thread(generated.close)
+
+        await self._cleanup.retire(settle, timeout)
 
     async def _bounded(
         self, what: str, timeout: float, body: Callable[[float], Awaitable[_T]],

@@ -343,6 +343,7 @@ class ForwardTunnel:
     _forward: Any = field(repr=False)
     local_host: str
     local_port: int
+    on_close: Callable[[], None] | None = field(default=None, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
 
     async def close(self) -> None:
@@ -350,6 +351,8 @@ class ForwardTunnel:
             return
         await self._forward.cancel()
         self._closed = True
+        if self.on_close is not None:
+            self.on_close()
 
 
 class DriverRemoteVenueTransport:
@@ -420,6 +423,7 @@ class DriverRemoteVenueTransport:
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
+        self._closing = False
         self._cleanup_locks: dict[str, list[Any]] = {}
         self._relay_lock = asyncio.Lock()
         self._relays: dict[str, Any] = {}
@@ -625,10 +629,9 @@ class DriverRemoteVenueTransport:
 
     async def aclose(self) -> None:
         """Settle retained tunnels and stop shared venue credential relays."""
-        try:
-            await self.close_pending_tunnels()
-        finally:
-            await self.close_relays()
+        from .mesh_profile import close_venue_transport
+
+        await close_venue_transport(self)
 
     async def _resolve_remote_dir(self) -> str:
         if self._remote_dir is not None:
@@ -812,6 +815,8 @@ class DriverRemoteVenueTransport:
         lock = self._borrow_cleanup_lock(reg.session_id)
         try:
             async with lock:
+                if self._closing:
+                    raise TransportUnavailableError("forward-owner-closing")
                 if not await self._settle_tunnels_locked(reg.session_id):
                     raise TransportUnavailableError("pending-tunnel-cleanup")
                 return await self._establish_forward(reg)
@@ -857,6 +862,7 @@ class DriverRemoteVenueTransport:
         if getattr(self._transport, "requires_forward_identity", False):
             from .mesh_profile import verify_forward_peer
 
+            tunnel.on_close = self._transport.hold_forward(tunnel.close)
             try:
                 await verify_forward_peer(tunnel, reg, self._lookup_secret(reg.session_id, reg.launch_id))
             except BaseException:
