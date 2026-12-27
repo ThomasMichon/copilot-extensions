@@ -76,3 +76,20 @@ def test_fresh_install_must_have_its_own_preservation_controls(tmp_path: Path) -
     (tmp_path / "versions").mkdir()
     with pytest.raises(ValueError, match="fresh install exposed no declared preservation controls"):
         TOOL.require_preserved_controls(tmp_path, {".install.lock", "bridges"})
+
+
+@pytest.mark.parametrize("limit", ["bytes", "depth"])
+def test_preservation_inventory_refuses_without_truncating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit: str,
+) -> None:
+    leases = tmp_path / ".construction-leases"
+    leases.mkdir()
+    (leases / "fixture.lock").write_bytes(b"fixture lock")
+    if limit == "bytes":
+        monkeypatch.setattr(TOOL, "INVENTORY_BYTES", 1)
+        message = "byte limit"
+    else:
+        monkeypatch.setattr(TOOL, "INVENTORY_DEPTH", 1)
+        message = "depth limit"
+    with pytest.raises(ValueError, match=message):
+        TOOL.require_preserved_controls(tmp_path, {leases.name})

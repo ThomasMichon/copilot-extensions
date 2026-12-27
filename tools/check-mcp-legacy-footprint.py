@@ -17,7 +17,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
+
+INVENTORY_ENTRIES = 4096
+INVENTORY_DEPTH = 32
+INVENTORY_BYTES = 128 * 1024 * 1024
+INVENTORY_SECONDS = 20.0
 
 
 class FixtureUnsettled(RuntimeError):
@@ -75,7 +81,13 @@ def run_installer(
 
 
 def names(path: Path) -> set[str]:
-    return {entry.name for entry in path.iterdir()} if path.is_dir() else set()
+    found: set[str] = set()
+    if path.is_dir():
+        for entry in path.iterdir():
+            if len(found) >= INVENTORY_ENTRIES:
+                raise ValueError("fixture directory exceeds its entry limit")
+            found.add(entry.name)
+    return found
 
 
 def install_environment(home: Path, scratch: Path, prepared: Path) -> dict[str, str]:
@@ -134,20 +146,39 @@ def preserved_controls(
     root: Path, entries: set[str],
 ) -> dict[str, tuple[int, int, int, bytes | None]]:
     result: dict[str, tuple[int, int, int, bytes | None]] = {}
-    pending = [root / name for name in names(root) & entries]
+    pending = [(root / name, 1) for name in names(root) & entries]
+    count, remaining = len(pending), INVENTORY_BYTES
+    deadline = time.monotonic() + INVENTORY_SECONDS
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise ValueError("preserved fixture inventory exceeds its time limit")
+
     while pending:
-        path = pending.pop()
+        check_deadline()
+        path, depth = pending.pop()
         name = path.relative_to(root).as_posix()
         info = path.lstat()
         if stat.S_ISREG(info.st_mode):
+            if info.st_size > remaining:
+                raise ValueError("preserved fixture inventory exceeds its byte limit")
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 while chunk := stream.read(65_536):
+                    check_deadline()
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("preserved fixture inventory exceeds its byte limit")
                     digest.update(chunk)
             contents = digest.digest()
         elif stat.S_ISDIR(info.st_mode):
             contents = None
-            pending.extend(path.iterdir())
+            for child in path.iterdir():
+                check_deadline()
+                count += 1
+                if count > INVENTORY_ENTRIES or depth >= INVENTORY_DEPTH:
+                    raise ValueError("preserved fixture inventory exceeds its entry or depth limit")
+                pending.append((child, depth + 1))
         else:
             raise ValueError(f"unsupported preserved fixture entry: {name}")
         result[name] = (info.st_dev, info.st_ino, info.st_mode, contents)

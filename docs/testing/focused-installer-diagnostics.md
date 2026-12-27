@@ -49,7 +49,9 @@ home with serving disabled. It compares the observed runtime root, resolver
 directory and user command directory with `uninstall-profile.json`, lists
 declared paths not emitted by this install choice, and verifies that generated
 commands disappear while the observed coordination entries retain their
-identities and fixture user data retains its bytes. Unconfirmed descendant
+identities and fixture user data retains its bytes. The inventory fails rather
+than truncating evidence at its entry, depth, aggregate byte or time limit.
+Unconfirmed descendant
 cleanup retains the fixture directory until the container owner settles it. A live
 unattributed process is still a refusal; do not stop it to make this test
 pass. This optional check does not qualify Windows or the Manager-owned
