@@ -10,6 +10,7 @@ from agent_bridge import elevated
 from agent_bridge import provider_sources
 from agent_bridge import runtime_version
 from agent_bridge import telemetry
+from agent_bridge._plugin_provider_discovery import selected_worktrees_registry_dir
 from agent_bridge.install_paths import (
     effective_config_dir,
     elevated_task_name,
@@ -119,3 +120,40 @@ def test_application_footprint_slot_auto_detects_install_dir_without_env(
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(explicit_cfg))
     assert install_dir() == app_root.resolve()
     assert effective_config_dir() == explicit_cfg
+
+
+@pytest.mark.parametrize("selection", ("legacy", "new"))
+def test_ordinary_bridge_uses_selected_state_and_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str,
+) -> None:
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text(selection + "\n", encoding="ascii")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for name in (
+        "AGENT_HOME", "AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_HOME", "AGENT_BRIDGE_CONFIG_DIR",
+        "AGENT_BRIDGE_PROVIDERS_DIR", "AGENT_WORKTREES_HOME",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    selected = home / ".agent-bridge" if selection == "legacy" else suite / "apps" / "agent-bridge"
+    registry = home / ".agent-worktrees" if selection == "legacy" else suite / "registry"
+
+    assert config.default_db_path() == selected / "sessions.db"
+    assert provider_sources.providers_dir() == selected / "providers.d"
+    assert selected_worktrees_registry_dir() == registry
+
+    scoped_profile = tmp_path / "scoped"
+    scoped_suite = scoped_profile / ".copilot-extensions"
+    scoped_suite.mkdir(parents=True)
+    (scoped_suite / "install-footprint").write_text("new\n", encoding="ascii")
+    monkeypatch.setenv("AGENT_HOME", str(scoped_profile))
+    assert selected_worktrees_registry_dir() == scoped_suite / "registry"
+
+    app_override = scoped_suite / "apps" / "agent-bridge"
+    monkeypatch.delenv("AGENT_HOME")
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(app_override))
+    assert config.default_db_path() == app_override / "sessions.db"
+    assert selected_worktrees_registry_dir() == scoped_suite / "registry"
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "explicit-registry"))
+    assert selected_worktrees_registry_dir() == tmp_path / "explicit-registry"

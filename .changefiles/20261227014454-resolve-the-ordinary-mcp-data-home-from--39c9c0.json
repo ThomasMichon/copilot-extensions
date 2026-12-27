@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve the ordinary MCP data home from the selected install footprint while preserving explicit data overrides.",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    }
+  ]
+}

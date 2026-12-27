@@ -7,7 +7,7 @@ import pytest
 from agent_dispatch import config
 from agent_dispatch import procutil
 from agent_dispatch import telemetry
-from agent_dispatch.install_paths import installation_suffix
+from agent_dispatch.install_paths import installation_suffix, worktrees_registry_dir
 from agent_dispatch.managed_runtime import managed_runtime_root
 from agent_dispatch.registrar_discovery import registrar_dir
 from agent_dispatch.registrar_registry import registrar_dropins_dir
@@ -113,4 +113,31 @@ def test_app_footprint_dispatch_ignores_stale_legacy_install_dir_override_under_
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell" / "install.json"))
     assert install_paths.install_dir() == legacy_root
     assert registrar_discovery.install_dir() == legacy_root
+
+
+@pytest.mark.parametrize("selection", ("legacy", "new"))
+def test_ordinary_dispatch_uses_selected_state_and_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str,
+) -> None:
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text(selection + "\n", encoding="ascii")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for name in ("AGENT_DISPATCH_INSTALL_DIR", "AGENT_DISPATCH_HOME", "AGENT_DISPATCH_RUN_DIR",
+                 "AGENT_DISPATCH_REGISTRAR_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    selected = home / ".agent-dispatch" if selection == "legacy" else suite / "apps" / "agent-dispatch"
+    registry = home / ".agent-worktrees" if selection == "legacy" else suite / "registry"
+
+    assert config.default_db_path() == selected / "tasks.db"
+    assert config.run_dir() == selected / "run"
+    assert registrar_dir() == selected / "registrar"
+    assert worktrees_registry_dir(tmp_path / "non-app-install") == registry
+
+    override = tmp_path / "profile-suite" / "apps" / "agent-dispatch"
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(override))
+    assert config.run_dir() == override / "run"
+    assert worktrees_registry_dir() == override.parent.parent / "registry"
+    assert not override.exists()
 

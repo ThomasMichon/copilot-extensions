@@ -77,6 +77,29 @@ def test_sweep_interval_default(monkeypatch: pytest.MonkeyPatch) -> None:
     assert load_config().sweep_interval == DEFAULT_SWEEP_INTERVAL
 
 
+@pytest.mark.parametrize(("selection", "port"), [(None, 45001), ("legacy", 45001), ("new", 45002), ("invalid", 45000)])
+def test_wsl_windows_rendezvous_uses_the_mounted_profiles_selected_footprint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str | None, port: int,
+) -> None:
+    mount = tmp_path / "mount"
+    profile = mount / "Users" / "fixture-user"
+    suite = profile / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    if selection is not None:
+        (suite / "install-footprint").write_text(selection + "\n", encoding="ascii")
+    rendezvous.write_endpoint(profile / ".agent-dispatch" / "run", "tcp", "127.0.0.1:45001")
+    rendezvous.write_endpoint(suite / "apps" / "agent-dispatch" / "run", "tcp", "127.0.0.1:45002")
+    monkeypatch.setenv("AGENT_DISPATCH_WINDOWS_MOUNT", str(mount))
+    monkeypatch.delenv("AGENT_DISPATCH_WINDOWS_RUN_DIR")
+
+    assert config_mod._discovered_wsl_port(45000) == port
+
+    override = tmp_path / "explicit-windows-run"
+    rendezvous.write_endpoint(override, "tcp", "127.0.0.1:45003")
+    monkeypatch.setenv("AGENT_DISPATCH_WINDOWS_RUN_DIR", str(override))
+    assert config_mod._discovered_wsl_port(45000) == 45003
+
+
 def test_coordinator_start_lock_follows_the_captured_routing_root(tmp_path: Path) -> None:
     assert config_mod.coordinator_start_lock_path() == tmp_path / "routing" / "serve-start.lock"
     assert config_mod.coordinator_start_lock_path(tmp_path / "other") == tmp_path / "other" / "serve-start.lock"
