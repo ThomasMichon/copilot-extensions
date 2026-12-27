@@ -4172,7 +4172,7 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     probe.write_text("from demo_app import main\nraise SystemExit(main())\n", encoding="utf-8")
     argv = [
         str(python), "-I", "-S", "-B", str(bootstrap / "runtime_launcher.py"),
-        "--runtime-identity", identity, str(probe), "--probe",
+        "--runtime-identity", identity, str(probe),
     ]
 
     def launch(command: list[str] = argv) -> subprocess.CompletedProcess[str]:

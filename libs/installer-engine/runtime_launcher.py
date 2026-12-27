@@ -136,7 +136,7 @@ def main() -> None:
         arguments = arguments[1:]
     expected_identity = None
     if arguments[:1] == ["--runtime-identity"]:
-        if len(arguments) < 4 or not re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", arguments[1]):
+        if len(arguments) < 3 or not re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", arguments[1]):
             raise ValueError("Runtime retention bootstrap requires a selected build identity")
         expected_identity = arguments[1]
         arguments = arguments[2:]
