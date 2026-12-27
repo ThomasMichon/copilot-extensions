@@ -360,7 +360,10 @@ class HostedRelease:
                 payload = json.dumps(payload)
             return subprocess.CompletedProcess(argv, code, payload, error)
 
-        if argv[0] == "api" and "POST" in argv and any(value.endswith("/releases") for value in argv):
+        release_path = next(
+            (value for value in argv if value.startswith("repos/") and value.endswith("/releases")), None,
+        )
+        if argv[0] == "api" and "POST" in argv and release_path is not None:
             if self.failure == "create":
                 return result(code=1, error="publication unavailable")
             self.tag = next(value.removeprefix("tag_name=") for value in argv if value.startswith("tag_name="))
@@ -370,7 +373,7 @@ class HostedRelease:
                 "id": 1, "draft": False, "prerelease": True,
                 "tag_name": self.tag, "assets": [],
                 "upload_url": (
-                    f"https://uploads.github.com/repos/{argv[argv.index('--repo') + 1]}/releases/1/assets"
+                    f"https://uploads.github.com/{release_path}/1/assets"
                     "{?name,label}"
                 ),
             }
@@ -459,10 +462,38 @@ def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_rea
     assert set(uploads[0][5:]) == {str(path) for path in directory.iterdir()}
     reads = [argv for argv, options in server.calls if options.get("binary")]
     assert len(reads) == len(server.assets)
-    writes = list(server.writes)
+    server.calls.clear()
     assert readiness.prepare_artifacts(directory, **kwargs) == tag
-    assert server.writes == writes
+    assert not server.writes
+    endpoints = [arg for argv, _ in server.calls for arg in argv if arg.startswith("repos/")]
+    assert sum("/releases/tags/" in endpoint for endpoint in endpoints) == 2
+    assert sum(endpoint.endswith("/assets?per_page=100") for endpoint in endpoints) == 1
+    assert sum("/git/ref/tags/" in endpoint for endpoint in endpoints) == 2
+    assert sum(options.get("binary", False) for _, options in server.calls) == len(reads)
     assert all(options["timeout"] == 120 for _, options in server.calls if "timeout" in options)
+
+
+@pytest.mark.parametrize("changed", ["tag", "release"])
+def test_prepare_reused_release_refuses_owner_change_after_readback(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    directory, server, kwargs = hosted
+    readiness.prepare_artifacts(directory, **kwargs)
+    downloads = publisher.verify_asset_downloads
+
+    def readback(repository: str, assets: list[tuple[str, int, str]]) -> None:
+        downloads(repository, assets)
+        if changed == "tag":
+            server.target = "f" * 40
+        else:
+            assert server.release is not None
+            server.release = {**server.release, "id": 2}
+
+    monkeypatch.setattr(publisher, "verify_asset_downloads", readback)
+    writes = list(server.writes)
+    with pytest.raises(artifacts.PromotionArtifactError, match=f"{changed} changed during raw readback"):
+        readiness.prepare_artifacts(directory, **kwargs)
+    assert server.writes == writes
 
 
 def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted: Hosted) -> None:

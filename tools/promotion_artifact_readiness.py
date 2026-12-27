@@ -200,7 +200,8 @@ def prepare_artifacts(
     if release is None:
         _create_candidate_release(repository, tag, source)
         release = _read_release(repository, tag)
-    if release is None or publisher._tag_commit(repository, tag) != source:
+        target = publisher._tag_commit(repository, tag)
+    if release is None or target != source:
         raise PromotionArtifactError(f"{tag}: candidate release/tag creation was not verified")
     assets = _assets(repository, release, expected)
     missing = [str(directory / name) for name in expected if name not in assets]
@@ -208,10 +209,18 @@ def prepare_artifacts(
         _check(getattr(publisher, "_gh")([
             "release", "upload", tag, "--repo", repository, *missing,
         ], timeout=120))
-    return verify_ready_artifacts(
-        directory, repository=repository, candidate_commit=candidate_commit,
-        dev_head=dev_head, repo=repo,
-    )
+        return verify_ready_artifacts(
+            directory, repository=repository, candidate_commit=candidate_commit,
+            dev_head=dev_head, repo=repo,
+        )
+    # A complete inventory requires no publication. Verify its bytes without reading it twice.
+    _verify_downloads(repository, tag, assets, expected)
+    current = _read_release(repository, tag)
+    if current is None or current["id"] != release["id"]:
+        raise PromotionArtifactError(f"{tag}: candidate release changed during raw readback")
+    if publisher._tag_commit(repository, tag) != source:
+        raise PromotionArtifactError(f"{tag}: candidate tag changed during raw readback")
+    return tag
 
 
 def verify_ready_artifacts(
