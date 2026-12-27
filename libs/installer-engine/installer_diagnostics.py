@@ -138,9 +138,7 @@ def _read_record(path: Path) -> dict[str, Any]:
     return value
 
 
-def context(
-    environment: Mapping[str, str] | None = None, *, plugin: str = "agent-worktrees",
-) -> Path:
+def context(environment: Mapping[str, str] | None = None, *, plugin: str = "agent-worktrees") -> Path:
     environment = os.environ if environment is None else environment
     root = diagnostic_root(environment)
     attempt = environment.get("COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT", "")
