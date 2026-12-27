@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+import ast
 import hashlib
 import importlib
 import base64
@@ -210,6 +211,18 @@ def test_short_candidate_child_packets_retain_only_the_bound_logical_slot(
     with process_inputs(engine, tmp_path) as inputs:
         result = engine._child(["fixture-child"], inputs=inputs, descriptor=19, timeout=1, candidate=short)
     assert result.stdout == "staged"
+
+
+def test_release_guard_refuses_a_changed_optional_short_reader_member() -> None:
+    from promotion_unit_contract import UnitEvidenceError
+    from release_helper_loaders import _ACTOR_SOURCE, dynamic_loads
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / _ACTOR_SOURCE).read_text(encoding="utf-8")
+    before = '_SHORT_MEMBER = "_short_runtime_slot.py"'
+    assert before in source
+    with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
+        dynamic_loads(ast.parse(source.replace(before, '_SHORT_MEMBER = "other.py"')), _ACTOR_SOURCE)
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])

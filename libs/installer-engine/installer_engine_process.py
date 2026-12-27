@@ -70,7 +70,6 @@ _GUARDIAN_BOOTSTRAP = (
 _RETENTION_SCOPE_ENV = "COPILOT_EXTENSIONS_INSTALLER_RETENTION_SCOPE"
 _SCOPE_PACKET_LIMIT = 256 * 1024
 
-
 class _ScopeDeadlineExpired(TimeoutError):
     pass
 
@@ -403,8 +402,7 @@ def run_owned(
     else:
         owner_read, owner_write = os.pipe()
         try:
-            # The guardian retains the custody descriptor until all children
-            # exit, including after SIGKILL closes the caller's liveness pipe.
+
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-I", str(Path(__file__).resolve()),
@@ -773,8 +771,10 @@ def _supervise_windows(args: Namespace, argv: list[str]) -> dict[str, Any]:
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return expired
             with ExitStack() as custody:
-                binding = {"short_slot": args.short_slot} if args.short_slot is not None else {}
-                custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version, **binding))
+                if args.short_slot is None:
+                    custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version))
+                else:
+                    custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version, short_slot=args.short_slot))
                 destinations, warn = custody.enter_context(
                     _diagnostic_capture(getattr(args, "diagnostics_path", None)),
                 )
