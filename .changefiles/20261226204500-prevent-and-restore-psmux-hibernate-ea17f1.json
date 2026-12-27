@@ -1,0 +1,25 @@
+{
+  "comment": "Keep Windows headed session-host alive across outer Copilot shim exits, set PSMux remain-on-exit failed, and add fail-closed post-hibernation same-head PSMux restoration",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
