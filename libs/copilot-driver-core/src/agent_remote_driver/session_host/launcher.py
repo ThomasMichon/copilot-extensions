@@ -58,7 +58,7 @@ from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
 from .startup_admission import (
     CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer,
-    StartupHandoff, wait_for_startup_abandonment,
+    StartupHandoff, finish_host_tasks, wait_for_startup_abandonment,
 )
 
 class LaunchOwner(Protocol):
@@ -833,18 +833,12 @@ async def run_host(
             if not server_task.cancelled() or not host.closing:
                 await server_task
         else:
-            watched: list[asyncio.Task[Any]] = [server_task, child_task]
+            startup_task = None
             if startup_commit_pipe:
                 assert stop is not None
                 startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.buffer, stop=stop))
                 tasks.append(startup_task)
-                watched.append(startup_task)
-            done, _pending = await asyncio.wait(
-                watched, return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in done:
-                if task is not server_task or not task.cancelled() or not host.closing:
-                    await task
+            await finish_host_tasks(server_task, child_task, host=host, startup=startup_task)
     finally:
         if uninstall_stop is not None:
             uninstall_stop()

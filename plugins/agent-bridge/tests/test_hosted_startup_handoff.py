@@ -29,9 +29,10 @@ from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_manager import SessionManager
 from agent_remote_driver.session_host import host_custody
+from agent_remote_driver.session_host import launcher
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
 from agent_remote_driver.session_host.startup_admission import (
-    StartupHandoff, wait_for_startup_abandonment, write_startup_commit,
+    StartupHandoff, finish_host_tasks, wait_for_startup_abandonment, write_startup_commit,
 )
 
 
@@ -218,7 +219,10 @@ async def test_an_adoptable_host_fences_another_start(monkeypatch: pytest.Monkey
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owner process group")
-async def test_precommit_eof_uses_the_owned_group_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("committed", [False, True])
+async def test_child_exit_before_launcher_decision(
+    monkeypatch: pytest.MonkeyPatch, committed: bool,
+) -> None:
     group_members = {"provider", "provider-worker"}
     group_signals: list[tuple[int, int]] = []
 
@@ -234,21 +238,36 @@ async def test_precommit_eof_uses_the_owned_group_stop(monkeypatch: pytest.Monke
     stop, uninstall = host_custody.owner_stop_handler(host, child)
     handoff = StartupHandoff()
     assert handoff.reader is not None
+    server = asyncio.create_task(asyncio.Event().wait())
+    exited = asyncio.Event()
+    exited.set()
+    child_task = asyncio.create_task(exited.wait())
     try:
         with os.fdopen(os.dup(handoff.reader), "rb") as reader:
-            handoff.close()
-            await asyncio.wait_for(wait_for_startup_abandonment(reader, stop=stop), 2)
-        assert not group_members
-        assert group_signals == [(0, signal.SIGTERM)]
-        host.close.assert_awaited_once()
+            startup = asyncio.create_task(wait_for_startup_abandonment(reader, stop=stop))
+            finished = asyncio.create_task(finish_host_tasks(server, child_task, host=host, startup=startup))
+            await child_task
+            await asyncio.sleep(0)
+            assert not finished.done()
+            if committed:
+                handoff.commit()
+            else:
+                handoff.close()
+            await asyncio.wait_for(finished, 2)
+        assert group_signals == ([] if committed else [(0, signal.SIGTERM)])
+        assert host.close.await_count == (0 if committed else 1)
+        assert group_members == ({"provider", "provider-worker"} if committed else set())
     finally:
         handoff.close()
         uninstall()
+        server.cancel()
+        await asyncio.gather(server, return_exceptions=True)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("swapped", [False, True])
 async def test_restart_retires_failed_first_handoff_without_adopting_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped: bool,
 ) -> None:
     db = Database(tmp_path / "sessions.db")
     record = _record()
@@ -258,9 +277,15 @@ async def test_restart_retires_failed_first_handoff_without_adopting_it(
     index = manager._host_index
     assert index is not None
     index.register(record)
+    replacement = _record(nonce="fixture-replacement")
+
+    def scan() -> list[HostRecord]:
+        if swapped:
+            index.register(replacement)
+        return [record]
+
     monkeypatch.setattr(manager, "_prune_dead_hosts", lambda: None)
-    monkeypatch.setattr(manager, "_live_host_records", index.all)
-    monkeypatch.setattr(manager, "_claim_host_record", lambda candidate: candidate == record)
+    monkeypatch.setattr(manager, "_live_host_records", scan)
     reap = AsyncMock(return_value=True)
     attach = AsyncMock(side_effect=AssertionError("failed first start cannot be adopted"))
     monkeypatch.setattr(manager, "_reap_unless_busy", reap)
@@ -268,9 +293,15 @@ async def test_restart_retires_failed_first_handoff_without_adopting_it(
     assert await manager.reattach_session_hosts(claim_hosts=False) == 0
     reap.assert_not_awaited()
     assert await manager.reattach_session_hosts(claim_hosts=True) == 0
-    reap.assert_awaited_once_with(
-        record, "failed hosted startup has no ACP identity", require_exit=False,
-    )
+    if swapped:
+        reap.assert_not_awaited()
+        assert index.admit(record.session_id) == replacement
+    else:
+        reap.assert_awaited_once_with(
+            record, "failed hosted startup has no ACP identity", require_exit=False,
+        )
+        claimed = index.admit(record.session_id)
+        assert claimed is not None and claimed.owner_generation == manager._generation_id
     attach.assert_not_awaited()
 
 
@@ -287,6 +318,14 @@ def test_real_host_ends_only_if_original_launcher_is_lost_before_commit(
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    diagnostics: list[launcher._CrashTailCapture] = []
+
+    class Capture(launcher._CrashTailCapture):
+        def __init__(self, stream: Any) -> None:
+            super().__init__(stream)
+            diagnostics.append(self)
+
+    monkeypatch.setattr(launcher, "_CrashTailCapture", Capture)
     release = tmp_path / "child-release"
     child = (
         "import sys,time; from pathlib import Path\n"
@@ -307,7 +346,9 @@ def test_real_host_ends_only_if_original_launcher_is_lost_before_commit(
             release.touch()
         else:
             handoff.close()
-        assert handle.proc.wait(timeout=10) == 0
+        code = handle.proc.wait(timeout=10)
+        diagnostics[0].wait_until_drained()
+        assert code == 0, diagnostics[0].tail_text()
         assert hosted_cleanup_pending.exited(handle.child_pid, handle.child_start)
     finally:
         handoff.close()

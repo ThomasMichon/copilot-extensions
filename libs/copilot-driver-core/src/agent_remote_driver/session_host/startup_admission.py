@@ -79,8 +79,8 @@ class StartupHandoff:
 
 async def wait_for_startup_abandonment(
     reader: BinaryIO, *, stop: Callable[[], asyncio.Task[None]],
-) -> None:
-    """Return on pre-commit EOF, or stay pending once indexed custody is confirmed."""
+) -> bool:
+    """Return true on commitment; on EOF, stop the owner before returning false."""
     loop = asyncio.get_running_loop()
     result: asyncio.Future[bool] = loop.create_future()
 
@@ -101,9 +101,23 @@ async def wait_for_startup_abandonment(
     # A blocked pipe must not hold up the loop's default executor shutdown.
     threading.Thread(target=receive, daemon=True).start()
     if await result:
-        await loop.create_future()
-    else:
-        await asyncio.shield(stop())
+        return True
+    await asyncio.shield(stop())
+    return False
+
+
+async def finish_host_tasks(
+    server: asyncio.Task[Any], child: asyncio.Task[Any], *,
+    host: Any, startup: asyncio.Task[bool] | None,
+) -> None:
+    # A direct child can exit while its workers still run. Until the startup
+    # pipe resolves, those workers are still owed the uncommitted owner stop.
+    if startup is not None and not await startup:
+        return
+    done, _ = await asyncio.wait((server, child), return_when=asyncio.FIRST_COMPLETED)
+    for task in done:
+        if task is not server or not task.cancelled() or not host.closing:
+            await task
 
 
 def _bounded(text: str) -> str:
