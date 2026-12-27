@@ -126,7 +126,7 @@ def test_nested_engine_cleanup_runs_single_consumer_scan_and_still_refuses_engin
         }), encoding="utf-8")
 
     payload = REPO / "plugins" / "agent-index"
-    host = shutil.which("pwsh" if os.name == "nt" else "bash")
+    host = (shutil.which("pwsh") or shutil.which("powershell.exe")) if os.name == "nt" else shutil.which("bash")
     assert host is not None
 
     inspected_roots: list[Path] = []
@@ -224,7 +224,7 @@ def test_index_finite_uninstall_caches_validated_python_per_root(
         + f"$script:nextPy = {ps_quote(other_py)}\n"
         + "Invoke-IndexFiniteUninstall -Root $rootA -Mode '--remove-runtime'\n"
         + "@{ probes = $script:probeCalls; invocations = $script:invocations } | ConvertTo-Json -Depth 4 -Compress\n",
-        encoding="utf-8",
+        encoding="utf-8-sig",
     )
     res = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
