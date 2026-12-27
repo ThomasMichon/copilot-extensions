@@ -27,6 +27,7 @@ from zdd.routing import Endpoint
 
 from ..predecessor_runtime import _matches_publication, _native_channel_type
 from .. import __version__
+from .private_ipc_errors import refuse_unchained
 
 if TYPE_CHECKING:
     from agent_remote_driver.session_host.host import SessionHost, _Front
@@ -84,7 +85,7 @@ def _owning_loop() -> asyncio.AbstractEventLoop:
         return asyncio.get_running_loop()
     except RuntimeError:
         pass
-    raise PrivateIPCError(Refusal.AUTHORITY)
+    refuse_unchained(Refusal.AUTHORITY)
 
 
 class PrivateAttachment:
@@ -179,7 +180,7 @@ class PrivateAttachment:
             pass
         else:
             return
-        raise PrivateIPCError(Refusal.AUTHORITY)
+        refuse_unchained(Refusal.AUTHORITY)
 
     def _check_listener(self) -> None:
         server = self._host._server
@@ -277,7 +278,7 @@ class PrivateAttachment:
             reason = Refusal.DEADLINE
         except (OSError, ValueError, TypeError, AttributeError):
             reason = Refusal.AUTHORITY
-        raise PrivateIPCError(reason)
+        refuse_unchained(reason)
 
     async def handle(self, channel: RetainedChannel, deadline: Deadline) -> None:
         """Serve one framed native request without blocking the host event loop."""
@@ -432,7 +433,7 @@ class PrivateAttachment:
             )
         except (asyncio.TimeoutError, TimeoutError, asyncio.IncompleteReadError, protocol.ProtocolError):
             pass
-        raise PrivateIPCError(Refusal.PROTOCOL)
+        refuse_unchained(Refusal.PROTOCOL)
 
     async def prepare_stream(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, ticket: bytes,

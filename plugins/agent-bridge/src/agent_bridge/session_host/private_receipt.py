@@ -17,6 +17,7 @@ from zdd.routing import Endpoint
 
 from ..predecessor_runtime import RetainedChannel, _matches_publication, _native_channel_type
 from ..resolver_runtime import _encode
+from .private_ipc_errors import refuse_unchained
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ def decode_host_receipt(payload: object) -> HostReceipt:
         return receipt
     except (TypeError, ValueError, AttributeError, RecursionError):
         pass
-    raise PrivateIPCError(Refusal.AUTHORITY)
+    refuse_unchained(Refusal.AUTHORITY)
 
 
 class VerifiedHostReceipt:
