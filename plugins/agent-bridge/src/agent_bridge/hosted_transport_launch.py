@@ -481,6 +481,16 @@ def same_launch(record: Any, nonce: str, host_pid: int, host_start: str | None) 
     )
 
 
+def exact_hosted_index_record(record: Any, spawned: SpawnedHost) -> bool:
+    host_start, child_start, _ = pinned_identities(spawned)
+    return bool(
+        record is not None and host_start and child_start
+        and same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+        and record.child_pid == spawned.child_pid
+        and (record.extra or {}).get("child_process_start") == child_start
+    )
+
+
 def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] | None = None) -> bool:
     """Block until every pid in ``pids`` is confirmed gone, at most ``timeout`` s.
 
@@ -638,7 +648,9 @@ class HostedLaunchCustody(LocalSpawner):
             **({"elevated": True} if self.elevated else {}),
         }
 
-    async def reap(self, manager: SessionManager, session_id: str, reason: str) -> dict[str, Any] | None:
+    async def reap(
+        self, manager: SessionManager, session_id: str, reason: str, *, require_index: bool = False,
+    ) -> dict[str, Any] | None:
         """Stop this launch through its Host; retire its records only once gone.
 
         Only a completed reap (every member confirmed gone and the index
@@ -676,6 +688,8 @@ class HostedLaunchCustody(LocalSpawner):
         index = getattr(manager, "_host_index", None)
 
         def matches(record: Any) -> bool:
+            if require_index:
+                return exact_hosted_index_record(record, spawned)
             return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
 
         def retire() -> tuple[HostedRetirement, bool, bool | None]:
@@ -691,6 +705,13 @@ class HostedLaunchCustody(LocalSpawner):
                     # A signal may be sent: commit the retiring marker first.
                     mark = mark_index_retiring(index, session_id, matches)
                     marked, durable = bool(mark), mark == "marked"
+                    if require_index and not durable:
+                        group = (spawned.host_pid, host_start) if group_leader and host_start else None
+                        hosted_cleanup_pending.record_incomplete_index(
+                            session_id, spawned.nonce, (spawned.host_pid, host_start),
+                            (spawned.child_pid, child_start), group,
+                        )
+                        marked = False
                 retired = retire_launch(
                     session_id, spawned.nonce,
                     host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),

@@ -1412,10 +1412,14 @@ are unchanged.
   start that fails before its index record exists has only the cleanup hold as
   durable intent: if the hold cannot be written (write failure or busy
   ledger), its Host is not signalled and the launch stays pending. The
-  bridge then keeps that launch's custody for the session in memory, and the
-  next launch of the session first retries its reap and is refused until
-  every member is confirmed gone, so an empty ledger never admits a second
-  launch beside it. A bridge exit in that double-failure window drops the
+  bridge keeps that launch's custody for the session in memory. Before a new
+  admission, if the retained local hosted launch has no usable exact index
+  row, the bridge refuses while any recorded member lacks positive exit
+  evidence. It records the original members in the cleanup ledger as an
+  `incomplete-index` receipt; no stop or replacement is attempted to resolve
+  that uncertainty. A fresh frontend checks that receipt before launch, and
+  a failed write still refuses admission without discarding custody. A bridge
+  exit before the receipt can be persisted in that double-failure window drops the
   in-memory custody, and that is a residual limitation. The Host runs with
   the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
   sweep finds a Host that has no index record. That Host and its child keep

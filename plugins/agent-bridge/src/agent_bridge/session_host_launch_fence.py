@@ -805,8 +805,8 @@ class _SessionHostLaunchFenceMixin:
         stop and is retired at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
-        from .hosted_transport_prepare import _settle_unsettled
-        await _settle_unsettled(self, session.session_id)
+        from .hosted_transport_prepare import settle_local_launch_for_admission
+        await settle_local_launch_for_admission(self, session.session_id)
         rec = await self._admit_relaunch(session)
         if rec is None:
             return

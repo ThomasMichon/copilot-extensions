@@ -89,7 +89,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(zdd.diagnostics, "terminate_pid_if_identity", w.terminate)
     monkeypatch.setattr(zdd.diagnostics, "process_start_time", lambda pid: w.current_host_token)
     monkeypatch.setattr(os, "kill", w.kill)
-    monkeypatch.setattr("agent_remote_driver.session_host.osutil.reap_zombie", lambda pid: None)
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.osutil.reap_zombie", lambda pid, *, attempts=1: None,
+    )
     monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
     monkeypatch.setattr(hosted_transport_launch, "ELEVATED_EXIT_GRACE_S", 0.1)
     return w

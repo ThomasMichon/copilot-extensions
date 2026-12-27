@@ -89,9 +89,9 @@ class _SessionHostConnectionMixin(
         """
         session_id = options["session_id"]
         if options.get("hosted_launch") is None:
-            from .hosted_transport_prepare import _settle_unsettled
+            from .hosted_transport_prepare import settle_local_launch_for_admission
 
-            await _settle_unsettled(self, session_id)
+            await settle_local_launch_for_admission(cast("SessionManager", self), session_id)
         custody = None if any(
             options.get(owner) is not None
             for owner in ("hosted_launch", "acquisition_launch", "recovery_operation")

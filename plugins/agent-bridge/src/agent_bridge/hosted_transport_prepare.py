@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agent_remote_driver.session_host.child_io import stderr_tail as _read_stderr_tail
 
 from . import hosted_cleanup_pending
-from .hosted_transport_launch import HostedLaunchCustody, launch_overlay
+from .hosted_transport_launch import HostedLaunchCustody, exact_hosted_index_record, launch_overlay
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -294,7 +294,7 @@ _UNSETTLED: dict[str, Any] = {}
 
 
 async def _settle_unsettled(
-    manager: Any, session_id: str, *, allow_reap: bool = True,
+    manager: Any, session_id: str, *, allow_reap: bool = True, require_index: bool = False,
 ) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
     custody = _UNSETTLED.get(session_id)
@@ -305,12 +305,63 @@ async def _settle_unsettled(
     try:
         if custody.reaped is None:
             with contextlib.suppress(Exception):
-                await custody.reap(manager, session_id, "settling an earlier failed launch")
+                await custody.reap(
+                    manager, session_id, "settling an earlier failed launch",
+                    **({"require_index": True} if require_index else {}),
+                )
     finally:
         if custody.reaped is not None and _UNSETTLED.get(session_id) is custody:
             del _UNSETTLED[session_id]
     if custody.reaped is None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
+
+
+async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> None:
+    """Require positive evidence rather than retrying a stop against an unusable index."""
+    from .session_host.index_writer import LedgerJob, run_index_job
+    from .session_host.pinned_host import PinnedSpawnedHost
+    from .session_host_launch_fence import LaunchFencePendingError
+
+    custody = _UNSETTLED.get(session_id)
+    require_index = False
+    if isinstance(custody, HostedLaunchCustody) and custody.reaped is None:
+        spawned = custody.spawned
+        if (
+            isinstance(spawned, PinnedSpawnedHost) and spawned.boundary == "local" and spawned.nonce
+            and (spawned.host_pid > 0 or spawned.child_pid > 0)
+        ):
+            try:
+                record = await manager._admitted_record_off_loop(session_id)
+            except LaunchFencePendingError:
+                record = None
+            if not exact_hosted_index_record(record, spawned):
+                host_start, child_start = spawned.host_start, spawned.child_start
+                group = (spawned.host_pid, host_start) if spawned.host_group_leader and host_start else None
+                job = LedgerJob("incomplete-index", session_id, (
+                    spawned.nonce, (spawned.host_pid, host_start), (spawned.child_pid, child_start), group,
+                ))
+                try:
+                    pending = await run_index_job(job, f"Hosted cleanup evidence for {session_id}")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+                if pending:
+                    raise hosted_cleanup_pending.HostedCleanupPendingError()
+                if _UNSETTLED.get(session_id) is custody:
+                    del _UNSETTLED[session_id]
+            else:
+                require_index = True
+    try:
+        clear = await run_index_job(
+            LedgerJob("check-incomplete-index", session_id),
+            f"Hosted cleanup evidence for {session_id}",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+    if not clear:
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    if require_index and _UNSETTLED.get(session_id) is not custody:
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    await _settle_unsettled(manager, session_id, require_index=require_index)
 
 
 async def settle_local_launch_for_session_end(
@@ -382,7 +433,7 @@ class _HostedTransportMixin:
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
-        await _settle_unsettled(manager, session.session_id)
+        await settle_local_launch_for_admission(manager, session.session_id)
         await hosted_cleanup_pending.require_settled_async(session.session_id)
         # A strict fresh read: another writer's committed ``retiring`` marker
         # must not hide behind this process's cache, and unreadable storage

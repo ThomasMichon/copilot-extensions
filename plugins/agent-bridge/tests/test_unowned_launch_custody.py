@@ -549,8 +549,9 @@ async def test_a_reap_without_a_confirmed_stop_is_retained_on_the_record(
     real = index_writer.index_job_outcome
     if how == "cancelled":
         async def interrupted(job: Any) -> Any:
-            work, _ = await real(job)
-            return work, True  # Committed, with a cancellation held through it.
+            work, was_interrupted = await real(job)
+            # Inject cancellation through registration, not the admission read.
+            return work, was_interrupted or job.op == "register"
 
         monkeypatch.setattr(index_writer, "index_job_outcome", interrupted)
         expected: type[BaseException] = asyncio.CancelledError

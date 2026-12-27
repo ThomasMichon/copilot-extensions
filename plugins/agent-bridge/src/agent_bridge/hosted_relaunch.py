@@ -43,9 +43,9 @@ from .committed_cleanup import run_owned
 from .hosted_transport_prepare import (
     _UNSETTLED,
     HostedLaunch,
-    _settle_unsettled,
     hostable_locally,
     prepare_hosted_launch,
+    settle_local_launch_for_admission,
     spawner_stderr_tail,
 )
 from .session_host import host_record_v2
@@ -250,7 +250,7 @@ async def relaunch_hosted(
 
     target = prepared.target
     sid = session.session_id
-    await _settle_unsettled(manager, sid)
+    await settle_local_launch_for_admission(manager, sid)
     await hosted_cleanup_pending.require_settled_async(sid)
     await manager._retire_before_owned_spawn(
         session, target, reason="replaced by a hosted relaunch",

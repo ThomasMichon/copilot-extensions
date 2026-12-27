@@ -91,7 +91,7 @@ _INDEX_OPS = frozenset({
     "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register",
     "reserve_launch", "set_resume_flag", "v2_launches",
 })
-_LEDGER_OPS = frozenset({"settle", "sweep"})
+_LEDGER_OPS = frozenset({"incomplete-index", "check-incomplete-index", "settle", "sweep"})
 STRICT_ENV = "AGENT_BRIDGE_STRICT_INDEX_IO"
 
 
@@ -224,10 +224,12 @@ class LedgerJob:
 
     op: str
     session_id: str
+    args: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         if self.op not in _LEDGER_OPS:
             raise ValueError(f"unknown ledger writer operation {self.op!r}")
+        _refuse_code(self.args)
 
     def run(self) -> Any:
         from .. import hosted_cleanup_pending
@@ -235,6 +237,10 @@ class LedgerJob:
         if self.op == "sweep":
             hosted_cleanup_pending.sweep_step(self.session_id)
             return None
+        if self.op == "incomplete-index":
+            return hosted_cleanup_pending.record_incomplete_index(self.session_id, *self.args)
+        if self.op == "check-incomplete-index":
+            return hosted_cleanup_pending.incomplete_index_settled(self.session_id)
         return hosted_cleanup_pending.settle_step(self.session_id)
 
 
