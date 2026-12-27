@@ -19,7 +19,7 @@ import installer_dependency_policy as dependencies
 from core_native_delivery import _guarded_feed_inputs, _producer_procutil
 from core_native_feed_errors import GuardedWitnessError
 from core_native_feed_resolution import compile_guarded, hold_compile_inputs, verify_lock_witness
-from core_native_feed_seed import HeldWheel
+from core_native_feed_seed import HeldWheel, hold_seeds
 from installer_native_feed import NativeFeedInputs
 from installer_wheel_acquisition import AcquisitionLimits
 from local_install_profile import wheel_limits
@@ -43,7 +43,7 @@ _guarded_inputs = cast(
 )
 
 
-@pytest.mark.parametrize("refusal", [None, "digest", "seasoning", "budget"])
+@pytest.mark.parametrize("refusal", [None, "digest", "seasoning", "budget", "missing"])
 def test_held_seed_with_registry_dependency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     tls_source: tuple[ModuleType, Path, dict[str, Any], dict[str, Any], bytes, str], refusal: str | None,  # noqa: F811
@@ -60,7 +60,8 @@ def test_held_seed_with_registry_dependency(
         "seed/pad": hashlib.shake_256(b"held seed fixture").digest(4096),
     })
     path = tmp_path / "seed-1.0+cpu-py3-none-any.whl"
-    path.write_bytes(seed)
+    if refusal != "missing":
+        path.write_bytes(seed)
     digest = "sha256:" + ("0" * 64 if refusal == "digest" else hashlib.sha256(seed).hexdigest())
     uploaded = "2999-01-01T00:00:00Z" if refusal == "seasoning" else "2020-01-01T00:00:00Z"
     deadline = time.monotonic() + 120
@@ -90,8 +91,12 @@ def test_held_seed_with_registry_dependency(
             deadline=deadline, procutil=_procutil(), held_wheels=seeds, max_held_bytes=len(seed) - (refusal == "budget"),
         )
         if refusal:
-            with pytest.raises(ValueError), guarded:
+            with pytest.raises(ValueError) as error, guarded:
                 pytest.fail("the resolver admitted a refused held wheel")
+            if refusal == "missing":
+                assert isinstance(error.value, GuardedWitnessError)
+                assert error.value.code == "WITNESS_MISSING"
+                assert str(path) not in str(error.value)
             assert not state["requests"] and not lock.exists()
             return
         with guarded as (witness, downloads, _budget):
@@ -105,6 +110,18 @@ def test_held_seed_with_registry_dependency(
             assert set(witness["projects"]) == {"fixture"}
             external_requests = ["/simple/fixture/", "/files/" + FILENAME]
             assert [url for url, _ in state["requests"]] == external_requests
+            tight = replace(limits, max_closure_bytes=witness["usage"]["wheel_bytes"])
+            with consumer._complete_wheel_inputs(
+                content, pins, witness, downloads, seeds, replace(feed, cutoffs={"seed": floor, "fixture": floor}),
+                tight, deadline, _procutil(),
+            ) as (paths, _, metadata_limits):
+                assert sum(path.stat().st_size for path in paths.values()) == tight.max_closure_bytes
+                assert metadata_limits.max_closure_bytes > 0
+                assert metadata_limits.max_requests == tight.max_requests - witness["usage"]["requests"]
+                assert metadata_limits.max_total_metadata_bytes == (
+                    tight.max_total_metadata_bytes - witness["usage"]["metadata_bytes"]
+                )
+            assert [url for url, _ in state["requests"]] == external_requests
             metadata_only = {**witness, "served": [], "admitted": {}}
             with consumer._complete_wheel_inputs(
                 content, pins, metadata_only, downloads, seeds, replace(feed, cutoffs={"seed": floor, "fixture": floor}),
@@ -117,6 +134,11 @@ def test_held_seed_with_registry_dependency(
                     {}, ["seed==1.0+cpu"], pins, SimpleNamespace(paths=paths), target, wheel_limits(), deadline,
                 )) == {"seed", "fixture"}
             assert [url for url, _ in state["requests"]] == external_requests * 2
+        with pytest.raises(FileNotFoundError, match="unrelated caller"), hold_seeds(
+            seeds, floor=floor, cutoffs={}, exclusions=exclusions, tags=frozenset(sys_tags()), limits=limits,
+            wheel_limits=wheel_limits(), max_bytes=len(seed), deadline=deadline,
+        ):
+            raise FileNotFoundError("unrelated caller")
 
 
 @pytest.mark.parametrize(("fault", "code"), [

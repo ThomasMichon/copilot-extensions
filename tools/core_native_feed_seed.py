@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -70,10 +70,14 @@ def hold_seeds(
         }
         acquisition._selected([records[name]], {"filename": filename, "sha256": wheel.sha256},
                               "https://held.invalid/", cutoffs.get(name, floor))
-    with snapshots.retain_wheel_inputs(
-        paths, hashes, max_wheels=limits.max_packages, max_archive_bytes=max_bytes,
-        max_total_bytes=max_bytes, max_snapshot_bytes=max_bytes, deadline=deadline,
-    ) as snapshot:
+    with ExitStack() as custody:
+        try:
+            snapshot = custody.enter_context(snapshots.retain_wheel_inputs(
+                paths, hashes, max_wheels=limits.max_packages, max_archive_bytes=max_bytes,
+                max_total_bytes=max_bytes, max_snapshot_bytes=max_bytes, deadline=deadline,
+            ))
+        except FileNotFoundError:
+            raise GuardedWitnessError("WITNESS_MISSING", "admitted held wheel is unavailable") from None
         total = 0
         seed_limits = replace(wheel_limits, max_archive_bytes=max_bytes)
         for name, row in records.items():

@@ -207,6 +207,8 @@ def _complete_wheel_inputs(
         max_closure_bytes=limits.max_closure_bytes - witness["usage"]["wheel_bytes"] - held_bytes,
         max_temporary_bytes=limits.max_temporary_bytes - 3 * witness["usage"]["wheel_bytes"] - held_bytes,
     )
+    if remaining.max_closure_bytes < 0:
+        raise ProfileError("exact wheel closure exceeded its byte budget")
     try:
         with (acquire_wheel_inputs(
             remote, feeds=feed.feeds, download_origins=feed.download_origins,
@@ -236,11 +238,13 @@ def _complete_wheel_inputs(
                     remaining, max_requests=remaining.max_requests - evidence["request_count"],
                     max_redirects=remaining.max_redirects - evidence["redirect_count"],
                     max_total_metadata_bytes=remaining.max_total_metadata_bytes - evidence["metadata_bytes"],
+                    max_closure_bytes=remaining.max_closure_bytes - evidence["wheel_bytes"],
                 )
             verify_guarded_cutoffs(
                 selected, completed, {**witness, "admitted": evidence_by_url}, feed.cutoffs, deadline=deadline,
             )
-            yield paths, {name: evidence_by_url[url]["upload-time"] for name, url in completed.items()}, remaining
+            metadata_limits = replace(remaining, max_closure_bytes=max(1, remaining.max_closure_bytes))
+            yield paths, {name: evidence_by_url[url]["upload-time"] for name, url in completed.items()}, metadata_limits
     except WheelError as error:
         if str(error) in {
             "acquired wheel digest differs from the exact lock",
@@ -297,7 +301,7 @@ def resolve(
             with compile_guarded(
                 transaction, projection[1], feed, floor=cutoff, cutoffs={}, exclusions=exclusions,
                 target_tags=target["tags"], limits=limits, wheel_limits=wheel_limits(),
-                deadline=deadline, procutil=procutil, held_wheels=seeds, max_held_bytes=256 << 20,
+                deadline=deadline, procutil=procutil, held_wheels=seeds, max_held_bytes=min(max_bytes, 256 << 20),
             ) as (witness, downloads, snapshot_budget):
                 lock = _read_document(native_lock, deadline, limit=4 << 20, label="native wheel selection")
                 selected = _wheel_pins(lock, target, deadline, prefer_target_tags=True)
