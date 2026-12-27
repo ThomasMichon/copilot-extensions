@@ -281,7 +281,6 @@ def launch_session_host(
     redirects that output to ``os.devnull`` and no longer needs the frontend.
     With ``startup_handoff``, the Host retains its original launcher lifetime
     until the caller commits durable registration over the private pipe.
-
     Without ``state_dir`` the host's records live in a labeled scratch
     directory (``scratch-owner.json`` breadcrumb). A launch that fails before
     spawning, or whose host is confirmed to have exited, removes that
