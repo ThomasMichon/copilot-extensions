@@ -8,8 +8,6 @@ import sys
 import threading
 from pathlib import Path
 
-from agent_procutil import no_window_kwargs
-
 OUTPUT_BYTES = 1 << 20
 
 
@@ -21,7 +19,7 @@ def main(argv: list[str]) -> int:
             process = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL,
                 stdout=output if durable_output else subprocess.PIPE, stderr=subprocess.STDOUT,
-                bufsize=0, **no_window_kwargs(),
+                bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as error:
             output.write(f"{type(error).__name__}: {error}\n".encode("utf-8", errors="replace"))

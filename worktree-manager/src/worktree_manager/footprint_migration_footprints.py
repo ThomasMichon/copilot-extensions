@@ -262,7 +262,7 @@ def run_logged(
     """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
     from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
 
-    from .footprint_migration_command import OUTPUT_BYTES
+    from . import footprint_migration_command
 
     log.parent.mkdir(parents=True, exist_ok=True)
     def log_line(line: str) -> None:
@@ -278,7 +278,7 @@ def run_logged(
     settled = True
     try:
         completed = run_installation_owned(
-            [sys.executable, "-I", "-B", "-m", "worktree_manager.footprint_migration_command",
+            [sys.executable, "-I", "-S", "-B", footprint_migration_command.__file__,
              "retain" if captured is not None else "append", str(captured or log), *argv],
             env=dict(env), timeout=timeout, max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
@@ -301,9 +301,9 @@ def run_logged(
         if settled and captured is not None:
             try:
                 with captured.open("rb") as source, log.open("ab") as target:
-                    data = source.read(OUTPUT_BYTES + 1)
-                    target.write(data[:OUTPUT_BYTES])
-                    if len(data) > OUTPUT_BYTES:
+                    data = source.read(footprint_migration_command.OUTPUT_BYTES + 1)
+                    target.write(data[:footprint_migration_command.OUTPUT_BYTES])
+                    if len(data) > footprint_migration_command.OUTPUT_BYTES:
                         target.write(b"\n-> lifecycle output truncated\n")
             finally:
                 with contextlib.suppress(OSError):

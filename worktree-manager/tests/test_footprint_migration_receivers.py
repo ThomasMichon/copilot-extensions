@@ -1971,6 +1971,25 @@ def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> Non
     assert text.count("$ ") == 3
 
 
+def test_source_manager_runs_lifecycle_wrapper_without_importing_the_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    log = tmp_path / "services.log"
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    available = subprocess.run(
+        [python, "-I", "-S", "-c", "import importlib.util; assert not importlib.util.find_spec('worktree_manager')"],
+        capture_output=True, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert available.returncode == 0, available.stderr
+    monkeypatch.setattr(sys, "executable", python)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "untrusted-module-path")}
+    command = [python, "-I", "-c", "print('lifecycle command ran'); raise SystemExit(4)"]
+    assert receivers.run_logged(command, env, 15, log) == 4
+    assert "lifecycle command ran" in log.read_text(encoding="utf-8")
+
+
 def test_lifecycle_timeout_retires_the_owned_helper(tmp_path: Path) -> None:
     from importlib import import_module
 
@@ -2118,6 +2137,46 @@ def test_uncertain_cleanup_stops_migration_before_resume(home: Path, monkeypatch
     assert result["maintenance"]["released"] is False
     assert len(calls) == 1
     assert steps._lifecycle_cleanup is failure
+
+
+def test_later_unsettled_stop_preserves_confirmed_quiesce_results(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    legacy_profile(home)
+    for app in ("agent-vault", "agent-dispatch"):
+        install_launcher(home, app, f"legacy {app}\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    failure = OwnedCleanupError(None)
+    steps = world.steps(FakeFootprints(home, {}))
+    monkeypatch.setattr(
+        steps, "_registrations",
+        lambda _home: SimpleNamespace(hold=lambda *_args: {"held": ["fixture-owner"]}),
+    )
+
+    def run_verb(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        if argv[-1] == "stop":
+            raise failure
+        return world.runner(argv, env, timeout, log)
+
+    steps.runner = run_verb
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home,
+        state=states.build_map(home), enumerator=world.enumerate,
+    )
+    with pytest.raises(OwnedCleanupError) as raised:
+        migration._run(context, "quiesce", lambda: steps.quiesce(context))
+
+    assert raised.value is failure
+    result = context.steps[-1]["result"]
+    assert result["stopped"] == ["agent-dispatch"]
+    assert result["uncertain"] == ["agent-vault"]
+    assert result["registrations"] == {"held": ["fixture-owner"]}
+    assert context.uncertain == "lifecycle-cleanup-unconfirmed"
+    assert world.side("agent-dispatch") is None
 
 
 @pytest.mark.parametrize("verb", ["start", "installer-readiness"])

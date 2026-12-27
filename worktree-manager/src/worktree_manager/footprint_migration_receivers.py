@@ -297,7 +297,8 @@ class ReceiverSteps:
             except StepFailed as error:
                 error.partial.update(partial)
                 raise
-            except OwnedCleanupError:
+            except OwnedCleanupError as error:
+                setattr(error, "partial", partial)
                 raise
             except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
                 raise StepFailed([f"{app} stop failed: {_failure(error)}"], partial) from error
@@ -513,15 +514,16 @@ class ReceiverSteps:
                 context, running, holders, self.stopped,
                 side=self._side(context, outgoing=True), verify_exit=True,
             )
-        except StepFailed as error:
-            done = error.partial["stopped"]
-            error.partial.update({
+        except (StepFailed, OwnedCleanupError) as error:
+            partial = getattr(error, "partial")
+            done = partial["stopped"]
+            partial.update({
                 "waitingFor": [*waiting, *self._unretired(holders)], "notes": self._notes(done),
             })
             if held_regs["held"]:
-                error.partial["registrations"] = held_regs
+                partial["registrations"] = held_regs
             if self.retired:
-                error.partial["retired"] = list(self.retired)
+                partial["retired"] = list(self.retired)
             raise
         result: dict[str, Any] = {
             "stopped": stopped, "waitingFor": [*waiting, *self._unretired(holders)],
