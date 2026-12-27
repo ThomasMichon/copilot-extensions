@@ -16,8 +16,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 log = logging.getLogger("agent-codespaces.relay.git-credential")
 
@@ -48,6 +50,16 @@ _NONINTERACTIVE_ENV = {
     "GCM_GUI_PROMPT": "false",
 }
 
+# Repository-scoped Git environment variables that would cause `git credential`
+# to read a caller repository's local `.git/config` rather than neutral user
+# configuration (matching the standalone serving relay daemon).
+_REPO_GIT_ENV_KEYS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+})
+
 _DEFAULT_GITHUB_HOSTS = frozenset({"github.com"})
 
 
@@ -56,10 +68,54 @@ def _normalize_host(host: str | None) -> str:
 
 
 def _noninteractive_env() -> dict[str, str]:
-    """Return a copy of the process env with interactive prompts disabled."""
-    env = dict(os.environ)
+    """Return a copy of the process env with interactive prompts disabled
+    and repository-scoped Git selectors stripped."""
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in _REPO_GIT_ENV_KEYS
+    }
     env.update(_NONINTERACTIVE_ENV)
     return env
+
+
+def _is_inside_git_repo(directory: Path) -> bool:
+    try:
+        resolved = directory.resolve()
+        return any((parent / ".git").exists() for parent in (resolved, *resolved.parents))
+    except OSError:
+        return False
+
+
+def _neutral_git_cwd() -> str | None:
+    """Return a neutral non-repository directory for ``git credential`` calls.
+
+    Running ``git credential`` in a caller's repository directory lets
+    repo-local ``.git/config`` and ``includeIf "gitdir:..."`` rules alter
+    credential resolution during host preflight even though the standalone
+    serving relay runs from a neutral directory.
+    """
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path.home())
+    except (RuntimeError, OSError):
+        pass
+    try:
+        candidates.append(Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+    for candidate in candidates:
+        try:
+            if candidate.is_dir() and not _is_inside_git_repo(candidate):
+                return str(candidate)
+        except OSError:
+            continue
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
 
 
 def _powershell() -> str | None:
@@ -339,6 +395,7 @@ class GitCredentialSource:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=_SUBPROCESS_FLAGS,
+                cwd=_neutral_git_cwd(),
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(
@@ -376,13 +433,20 @@ class GitCredentialSource:
             log.error("PowerShell not found for WSL credential proxy")
             return None
 
-        # Build PowerShell command with array piping
+        # Build PowerShell command with array piping from a neutral directory
         lines = [
             line for line in credential_input.strip().split("\n")
             if line.strip()
         ]
         ps_array = ",".join(f"'{line}'" for line in lines) + ",''"
-        ps_cmd = f"@({ps_array}) | git credential fill"
+        ps_cmd = (
+            "if ($env:USERPROFILE -and (Test-Path -LiteralPath $env:USERPROFILE) "
+            "-and -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.git'))) "
+            "{ Set-Location -LiteralPath $env:USERPROFILE } "
+            "elseif ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) "
+            "{ Set-Location -LiteralPath $env:TEMP }; "
+            f"@({ps_array}) | git credential fill"
+        )
 
         proc = None
         try:
@@ -391,6 +455,7 @@ class GitCredentialSource:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=_neutral_git_cwd(),
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(
