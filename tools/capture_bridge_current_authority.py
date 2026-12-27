@@ -12,10 +12,12 @@ import json
 import os
 import re
 import stat
+import struct
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import agent_bridge_contract_git as evidence
@@ -40,7 +42,7 @@ SOURCES = (
 )
 
 
-def relocated_vector(commit: str, vector: dict, source: str) -> dict:
+def relocated_vector(commit: str, vector: dict[str, Any], source: str) -> dict[str, Any]:
     """Rebind only the two fixed, byte-identical source moves, not their payloads."""
     legacy = {
         SOURCES[3]: "plugins/agent-bridge/src/agent_bridge/session_host/protocol.py",
@@ -52,6 +54,67 @@ def relocated_vector(commit: str, vector: dict, source: str) -> dict:
             or captured["source_sha256"] != evidence.git_file_sha256(commit, source)):
         raise ValueError("source-only relocation requires identical captured blob and SHA-256")
     return copy.deepcopy(vector)
+
+
+async def verify_wire_vector(protocol: Any, vector: dict[str, Any]) -> None:
+    async def verify(frame: bytes, expected: tuple[Any, bytes], name: str) -> None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        actual = await protocol.read_message(reader)
+        if actual != expected or await protocol.read_message(reader) is not None:
+            raise ValueError(f"current wire reader differs for {name}")
+
+    for name, record in vector["messages"].items():
+        kind = base64.b64decode(record["type_base64"], validate=True)
+        payload = base64.b64decode(record["payload_base64"], validate=True)
+        frame = base64.b64decode(record["frame_base64"], validate=True)
+        if name == "unknown":
+            message_type = None
+            expected_kind = b"Z"
+            encoded = struct.pack(">I", 1 + len(payload)) + expected_kind + payload
+        else:
+            message_type = protocol.MsgType[name.upper()]
+            expected_kind = message_type.value
+            encoded = protocol.encode(message_type, payload)
+        if kind != expected_kind or encoded != frame:
+            raise ValueError(f"current wire producer differs for {name}")
+        await verify(frame, (message_type, payload), name)
+    receipt = vector["hello_preferences"]["receipt"]
+    payload = protocol.pack_u64(0) + protocol.pack_u64(receipt["child_pid"])
+    payload += json.dumps(receipt).encode("utf-8")
+    frame = base64.b64decode(vector["hello_preferences"]["frame_base64"], validate=True)
+    if protocol.encode(protocol.MsgType.HELLO, payload) != frame:
+        raise ValueError("current wire producer differs for HELLO preference tail")
+    await verify(frame, (protocol.MsgType.HELLO, payload), "HELLO preference tail")
+
+
+def verify_settings_vector(preferences: Any, vector: dict[str, Any]) -> None:
+    if (
+        vector["keys"] != preferences.KEYS or vector["flags"] != preferences.FLAGS
+        or vector["source_policies"] != list(preferences.SOURCES)
+    ):
+        raise ValueError("current settings reader declaration differs")
+    with tempfile.TemporaryDirectory(prefix="bridge-settings-capture-") as scratch:
+        with patch.dict(os.environ):
+            for key in ("COPILOT_HOME", "COPILOT_MODEL", "COPILOT_OFFLINE", "COPILOT_PROVIDER_BASE_URL"):
+                os.environ.pop(key, None)
+            for index, case in enumerate(vector["cases"]):
+                if {"COPILOT_HOME", "HOME", "USERPROFILE"}.intersection(case["env"]):
+                    raise ValueError("current settings vector may not select an external home")
+                home = Path(scratch) / str(index)
+                if case["settings"] is not None:
+                    settings = home / ".copilot" / "settings.json"
+                    settings.parent.mkdir(parents=True)
+                    settings.write_text(json.dumps(case["settings"]), encoding="utf-8")
+                with patch.object(Path, "home", return_value=home):
+                    observed = preferences.execution_settings(case["argv"], case["env"], 321)
+                if (
+                    observed["status"] != case["status"] or observed["values"] != case["values"]
+                    or observed.get("provider_selected", False) != case.get("provider_selected", False)
+                    or preferences.validate_receipt(observed, 321) is not None
+                ):
+                    raise ValueError(f"current settings reader differs for {case['name']}")
 
 
 def committed(commit: str, path: str) -> str:
@@ -72,7 +135,9 @@ def unchanged(commit: str, path: str) -> None:
         raise ValueError(f"dirty capture source refused: {path}")
 
 
-def producer_probe(a: Any, terminal: Any, seed: dict, consent: bytes) -> tuple[dict, int, bool]:
+def producer_probe(
+    a: Any, terminal: Any, seed: dict[str, Any], consent: bytes,
+) -> tuple[dict[str, Any], int, bool]:
     """Run the real terminal reader/emitter against deterministic external inputs."""
     nonce = "synthetic-capture-nonce"
     space = seed["receipt"]["authority"]["space"]
@@ -94,7 +159,7 @@ def producer_probe(a: Any, terminal: Any, seed: dict, consent: bytes) -> tuple[d
             return json.dumps(settings)
         return read_text(path, *args, **kwargs)
 
-    def execute(program: str, argv: list[str], environment: dict) -> None:
+    def execute(program: str, argv: list[str], environment: dict[str, str]) -> None:
         if any(key in environment for key in bindings if key != "CAPTURE_UNRELATED"):
             raise ValueError("binding secret escaped terminal capture")
         if environment.get("CAPTURE_UNRELATED") != "preserved":
@@ -121,7 +186,9 @@ def producer_probe(a: Any, terminal: Any, seed: dict, consent: bytes) -> tuple[d
     return frame, status, executed == [("synthetic-agent", ["synthetic-agent"], 321)]
 
 
-async def host_probe(a: Any, host: Any, frame: dict, expected: dict) -> tuple[list[str], bool]:
+async def host_probe(
+    a: Any, host: Any, frame: dict[str, Any], expected: dict[str, Any],
+) -> tuple[list[str], bool]:
     """Observe actual Host verify-before-consent ordering without spawning a child."""
     events = []
     child = SimpleNamespace(pid=321, returncode=None)
@@ -143,9 +210,9 @@ async def host_probe(a: Any, host: Any, frame: dict, expected: dict) -> tuple[li
 
     verify = a.verify_frame
 
-    def verify_recorded(*args: Any) -> dict:
+    def verify_recorded(*args: Any) -> dict[str, Any] | None:
         events.append("verify-frame")
-        return verify(*args)
+        return cast(dict[str, Any] | None, verify(*args))
 
     child.terminate, child.wait = terminate, wait
     reader.recv.side_effect = receive
@@ -193,10 +260,22 @@ def capture(commit: str) -> dict[str, str]:
     registry = copy.deepcopy(snapshot.materialized)
     vectors = [json.loads(committed(commit, CURRENT + name)) for name in FILES]
     authority, execution, consent = vectors[:3]
-    vectors[3:] = [
-        relocated_vector(commit, vector, source)
-        for vector, source in zip(vectors[3:], SOURCES[3:], strict=True)
-    ]
+    protocol = importlib.import_module("agent_bridge.session_host.protocol")
+    preferences = importlib.import_module("agent_remote_driver.session_preferences")
+    replayed = set()
+    for index in (3, 4):
+        vector, source = vectors[index], SOURCES[index]
+        previous = vector["captured_from"]
+        if previous["source_git_blob"] == evidence.git_blob(commit, source):
+            vectors[index] = relocated_vector(commit, vector, source)
+            continue
+        if previous["source_path"] != source:
+            raise ValueError("changed reference vector requires canonical source attribution")
+        if index == 3:
+            asyncio.run(verify_wire_vector(protocol, vector))
+        else:
+            verify_settings_vector(preferences, vector)
+        replayed.add(FILES[index])
     frame, status, executed = producer_probe(a, terminal, authority, b"\x01")
     refused, refused_status, refused_exec = producer_probe(a, terminal, authority, b"")
     if status != 0 or not executed or refused_status != 78 or refused_exec:
@@ -230,9 +309,8 @@ def capture(commit: str) -> dict[str, str]:
     _, bad_accepted = asyncio.run(host_probe(a, host, bad, expected))
     if not accepted or bad_accepted or order != consent["ordering"]:
         raise ValueError("Host capture changed consent ordering")
-    protocol = importlib.import_module("agent_bridge.session_host.protocol")
     generation = protocol.PROTOCOL_VERSION
-    if generation != authority["captured_from"]["protocol_generation"]:
+    if any(generation != vector["captured_from"]["protocol_generation"] for vector in vectors):
         raise ValueError("wire generation change requires separately reviewed vectors")
     if not a.SHELL_MARKER.endswith(f"wrapper-v{authority['wrapper_version']}"):
         raise ValueError("wrapper generation change requires separately reviewed vectors")
@@ -282,6 +360,12 @@ def capture(commit: str) -> dict[str, str]:
                 "ordering with deterministic synthetic execution-space inputs; "
                 "normalize only standalone root-module release labels."
         )
+        if name in replayed:
+            method = (
+                "Committed-source capture_bridge_current_authority.py: replayed the frozen "
+                "current cases through the current wire codec or isolated settings reader; "
+                "non-provenance fields match and were not changed."
+            )
         provenance.update(generation=generation, capture_method=method)
         if provenance not in contract["provenance"]:
             contract["provenance"].append(provenance)
@@ -312,7 +396,7 @@ def output_paths(output: dict[str, str]) -> dict[str, Path]:
             raise ValueError("capture output set must contain only the six approved files and provenance")
     root = REPO.resolve(strict=True)
     paths = {}
-    identities = {}
+    identities: dict[tuple[int, int], Path] = {}
     for relative in output:
         if relative in chunks:
             paths[relative] = safe(root, relative)
@@ -382,7 +466,7 @@ def main() -> int:
     except (ValueError, OSError) as exc:
         print(f"capture-bridge-current-authority: {exc}", file=sys.stderr)
         return 1
-    print(f"capture-bridge-current-authority: OK (3 current vectors, 2 source-only relocations; source {args.source_commit})")
+    print(f"capture-bridge-current-authority: OK (5 current vectors; source {args.source_commit})")
     return 0
 
 
