@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import subprocess
+import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -199,6 +202,43 @@ def test_state_query_budgets_unrelated_discovery_but_not_owning_driver(
         assert reply["container_id"] == FULL_ID and reply["running"] is True
         assert docker.info_elapsed == 4.0
         assert docker.now <= _BRIDGE_PROVIDER_DEADLINE_S - 5.0
+
+
+def test_staggered_driver_results_do_not_renew_settlement_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = ContainersConfig(fleets={
+        name: FleetConfig(driver="synthetic") for name in ("first", "second", "last")
+    })
+    arrivals = [(2.25, "first"), (2.75, "second"), (3.5, "last")]
+    failures: dict[str, str] = {}
+    elapsed = 0.0
+
+    class Mailbox:
+        def get(self, *, timeout: float) -> tuple[str, list[object], RuntimeError]:
+            nonlocal elapsed
+            arrival, name = arrivals[0]
+            if arrival > elapsed + timeout:
+                elapsed += timeout
+                raise queue.Empty
+            arrivals.pop(0)
+            elapsed = arrival
+            return name, [], RuntimeError("late result")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(time, "monotonic", lambda: elapsed)
+        scoped.setattr(queue, "Queue", Mailbox)
+        scoped.setattr(runtime_drivers, "driver_for_fleet", lambda *_args: object())
+        scoped.setattr(runtime_drivers, "threading", SimpleNamespace(
+            Thread=lambda **_kwargs: SimpleNamespace(start=lambda: None),
+        ))
+        assert runtime_drivers._query_fleets(
+            config, config.fleets, timeout=2.0, failures=failures,
+        ) == []
+    assert elapsed == 3.0
+    assert failures == {
+        "first": "late result", "second": "late result", "last": "did not answer within 2s",
+    }
 
 
 @pytest.mark.parametrize(("info_delays", "reads", "engine"), [
