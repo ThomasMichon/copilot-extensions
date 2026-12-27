@@ -56,9 +56,11 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
     root.mkdir()
     digest = hashlib.sha256(str(root).lower().encode("utf-8")).hexdigest().upper()[:24]
     mutex = "Local\\CopilotExtensions.AgentMachines.Stamp." + digest
+    ready = tmp_path / "holder-ready"
+    ready_arg = str(ready).replace("'", "''")
     script = (
         f"$m=[Threading.Mutex]::new($false,'{mutex}'); [void]$m.WaitOne();"
-        "[Console]::Out.WriteLine('held'); [Console]::Out.Flush();"
+        f"[IO.File]::WriteAllText('{ready_arg}','held');"
         "[Console]::In.ReadLine() | Out-Null; $m.ReleaseMutex(); $m.Dispose()"
     )
     holder = subprocess.Popen(  # noqa: S603 -- exact owned per-stamp helper barrier
@@ -68,8 +70,10 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
     )
     publisher = None
     try:
-        assert holder.stdout is not None
-        assert holder.stdout.readline().strip() == "held"
+        deadline = time.monotonic() + 10
+        while not ready.is_file() and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.is_file() and holder.poll() is None, "fixture mutex holder never reported ready"
         publisher = _start(host, root, env, "stamp")
         _observe_owned_transaction(root, publisher)
         contender = native._run(host, None, env, action="stamp-binstub")
@@ -78,7 +82,11 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
         assert publisher.poll() is None
         assert not (root / "payload-dir").exists()
     finally:
-        holder.communicate("\n", timeout=10)
+        try:
+            holder.communicate("\n", timeout=10)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.communicate(timeout=10)
         if publisher is not None:
             stdout, stderr = publisher.communicate(timeout=35)
             assert publisher.returncode == 0, stdout + stderr

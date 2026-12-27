@@ -152,7 +152,8 @@ def write_json(path: Path, value: object) -> None:
 
 @pytest.fixture
 def repair_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RepairFixture:
-    if repair_api.current_platform() == Platform.WSL:
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    if getattr(installation_context, "_is_wsl_guest")():
         monkeypatch.setenv("WSL_DISTRO_NAME", "fixture-wsl")
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()

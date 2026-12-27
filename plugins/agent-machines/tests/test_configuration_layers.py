@@ -42,6 +42,9 @@ def setup(
     base, knowledge, local, home = (tmp_path / part for part in ("base", "knowledge", "local", "home"))
     for root in (base, knowledge, local, home):
         root.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
     monkeypatch.setattr(discover, "home", lambda: home)
     monkeypatch.setattr(layout, "resolve_cwd_repo", lambda: ("base-native", base, base))
     candidates = [discover.RepoCandidate(name="base-native", path=base)]
@@ -176,9 +179,6 @@ def portable(
     from agent_machines import preferences
 
     base, knowledge, local, home, report = setup(tmp_path, monkeypatch)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
     write(base, "native", {"logLevel": "native-only"}, extra={
         "resources": [{"type": "file", "path": "$HOME/not-applied", "content": "protected"}],
     })
