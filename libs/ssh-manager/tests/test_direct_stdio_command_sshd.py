@@ -156,7 +156,7 @@ async def test_confirmed_forward_serves_before_the_stdio_channel_opens(
         source = SSHProfileSource(host_alias="target", config_file=str(profile))
         remote_port = _free_port()
         forwards = [f"-R 127.0.0.1:{remote_port}:127.0.0.1:{local_port}"]
-        await manager.ensure_connected(
+        info = await manager.ensure_connected(
             "target", source, forwards, confirm_session_remote_forwards=True,
         )
         assert await _banner(remote_port) == b"owned forward\n"
@@ -165,6 +165,19 @@ async def test_confirmed_forward_serves_before_the_stdio_channel_opens(
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(b"channel\n"), timeout=5)
         assert proc.returncode == 0 and stdout == b"channel\n"
+
+        moved_socket = info.socket_path.with_name("temporarily-hidden")
+        info.socket_path.rename(moved_socket)
+        try:
+            assert await _banner(remote_port) == b"owned forward\n"
+            refused = await manager.open_stdio_channel(
+                "target", "cat", required_session_forwards=forwards,
+            )
+            stdout, _ = await asyncio.wait_for(refused.communicate(b"must not echo\n"), timeout=5)
+            assert refused.returncode != 0 and stdout == b""
+            assert info.master_process is not None and info.master_process.returncode is None
+        finally:
+            moved_socket.rename(info.socket_path)
 
 
 @pytest.mark.asyncio
