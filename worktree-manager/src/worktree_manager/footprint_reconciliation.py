@@ -62,7 +62,8 @@ def _refusal(home: Path, journal: dict[str, Any], *, fence: str | None) -> dict[
 
 
 def _plan(
-    home: Path, enumerator: processes.Enumerator, *, fence: str | None = None, settle: bool = False,
+    home: Path, enumerator: processes.Enumerator, *, fence: str | None = None,
+    settle: bool = False, include_history: bool = False,
 ) -> tuple[dict[str, Any], list[records.Pair]]:
     result: dict[str, Any] = {**_MODE, "ready": False}
     if follow._selector(home) != "new":
@@ -82,7 +83,7 @@ def _plan(
         pairs, unsupported = records.pairs(home, journal, roots, interrupted=interrupted)
         findings = [_entry(pair)[0] for pair in pairs]
         result.update(migrationId=mid, findings=findings, unsupported=unsupported)
-        if fence is None and not settle and (observed := history.inspect(home, journal, roots)):
+        if include_history and (observed := history.inspect(home, journal, roots)):
             result["dispositionHistory"] = observed
         if refusal := _refusal(home, journal, fence=fence):
             return {**result, **refusal}, []
@@ -236,7 +237,9 @@ def reconcile(
 ) -> dict[str, Any]:
     from .footprint_migration import Maintenance
 
-    before, _ = _plan(home, enumerator, settle=settle)
+    before, _ = _plan(
+        home, enumerator, settle=settle, include_history=confirmation is None and not settle,
+    )
     if confirmation is None:
         return {**before, "outcome": "preview"}
     if not before["ready"] or before["fingerprint"] != confirmation:

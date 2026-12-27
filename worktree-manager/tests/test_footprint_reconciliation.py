@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from _footprint_migration_fixtures import FakeSteps, isolate_home, journal, legacy_profile, run, write
 
+from worktree_manager import footprint_disposition_history_report as history_report
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_hosted as hosted
@@ -140,7 +141,9 @@ def test_unchanged_reconciled_creation_remains_owned_on_reapply(home: Path) -> N
     assert (selected / relative_attempt).read_text("utf-8") == content
 
 
-def test_disposition_history_is_observed_but_not_authorized_for_reconciliation(home: Path) -> None:
+def test_disposition_history_is_observed_but_not_authorized_for_reconciliation(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     legacy, selected, _ = _paths(home)
     track = Path("worktrees/example.yaml")
     history = Path("worktrees/example.history.jsonl")
@@ -168,6 +171,10 @@ def test_disposition_history_is_observed_but_not_authorized_for_reconciliation(h
     assert before["fingerprint"] == after["fingerprint"]
     assert all(Path(row["legacy"]).suffix != ".jsonl" for row in after["findings"])
 
+    def unexpected_history_observation(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("confirmation must not read report-only history")
+
+    monkeypatch.setattr(history_report, "inspect", unexpected_history_observation)
     fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
     assert fixed["outcome"] == "reconciled" and fixed["applied"] == 1, fixed
     assert (selected / track).read_text("utf-8") == "late tracking\n"
