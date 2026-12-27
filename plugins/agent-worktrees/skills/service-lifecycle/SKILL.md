@@ -1,20 +1,6 @@
 ---
 name: service-lifecycle
-description: >
-  Service and tool lifecycle — installer patterns, config layering, deploy
-  manifests, drift detection, and the repo-is-source-not-runtime principle.
-  Use this skill when creating installers, deploying services, managing
-  config, or evaluating deployment patterns.
-  Trigger phrases include:
-  - 'install service'
-  - 'deploy service'
-  - 'uninstall'
-  - 'installer'
-  - 'config layering'
-  - 'drift detection'
-  - 'deploy manifest'
-  - 'repo is source'
-  - 'never edit deployed'
+description: 'Design and audit service/tool lifecycle patterns: installers, layered config, deploy manifests, drift detection, and repo-is-source-not-runtime.'
 ---
 
 # Service Lifecycle

@@ -1,16 +1,6 @@
 ---
 name: review-pull-requests
-description: >
-  Charters the sustained pull-request reviewer role: configurable independent
-  review lanes, retained per-PR follow-ups, repository-specific verdict and
-  merge policies, and agent-to-agent communication through existing owners.
-  Not a single code review, contributor sign-off, backlog bulk closure or
-  service repair.
-  Trigger phrases include:
-  - 'set up sustained PR attention'
-  - 'configure independent PR review lanes'
-  - 'set up a continuous PR review flow'
-  - 'charter a pull-request reviewer role'
+description: 'Charter a sustained multi-PR reviewer role with independent review lanes, follow-ups, and repo verdict/merge policy. Not a single ad hoc code review.'
 ---
 
 # Review Pull Requests (Sustained Role)

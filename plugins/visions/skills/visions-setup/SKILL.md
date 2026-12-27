@@ -1,19 +1,6 @@
 ---
 name: visions-setup
-description: >
-  Adopt the visions system in a repo -- scaffold the visions/ tree (README index
-  + TEMPLATE) and write the repo's addendum that specializes the bindings
-  (chiefly organization, plus any section deltas and issue/effort linkage). Use
-  this for first-time adoption or to revise a repo's vision conventions, not for
-  day-to-day vision work (see envisioning).
-  Trigger phrases include:
-  - 'adopt visions'
-  - 'set up visions'
-  - 'visions setup'
-  - 'visions addendum'
-  - 'configure visions'
-  - 'enable visions in this repo'
-  - 'visions conventions'
+description: 'Adopt or revise the visions/ system in a repo (scaffold README/TEMPLATE and bindings addendum). Use envisioning for daily vision authoring.'
 ---
 
 # Visions Setup

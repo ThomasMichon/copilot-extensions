@@ -1,19 +1,6 @@
 ---
 name: diagnosing-handoff-cutover
-description: >
-  Diagnose a worktree handoff-cutover mismatch between the authoritative
-  head-session ledger and the resident status-monitor's current cutover target
-  roster. Use when a stored handoff exists but the expected successor cutover
-  does not start, starts in the wrong checkout, or a machine has a mix of
-  active and dormant worktrees and one handoff appears stranded. Trigger
-  phrases include:
-  - 'handoff cutover mismatch'
-  - 'head session misalignment'
-  - 'check handoff heads'
-  - 'handoff cutover stuck'
-  - 'status-monitor handoff issue'
-  - 'cutover targeted the wrong worktree'
-  - 'pending handoff not picked up'
+description: 'Diagnose stranded handoff cutovers and mismatches between the head-session ledger and the resident status-monitor cutover roster.'
 ---
 
 # Diagnosing handoff cutover

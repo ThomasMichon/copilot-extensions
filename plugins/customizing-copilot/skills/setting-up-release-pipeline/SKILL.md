@@ -1,17 +1,6 @@
 ---
 name: setting-up-release-pipeline
-description: >
-  Set up or audit a dev/main promotion pipeline with stable releases,
-  changefiles and validation gates for a marketplace or multi-component repo.
-  Trigger phrases include:
-  - 'set up a release pipeline'
-  - 'dev main pipeline'
-  - 'promotion pipeline'
-  - 'stable branch for consumers'
-  - 'changefile system'
-  - 'marketplace repo like this one'
-  - 'tiered dev/main branches'
-  - 'audit our promotion pipeline'
+description: 'Set up or audit a dev-to-main promotion pipeline with stable releases, changefiles, and validation gates for a marketplace or multi-component repo.'
 ---
 
 # Setting Up a Release Pipeline

@@ -1,25 +1,6 @@
 ---
 name: envisioning
-description: >
-  Author and evolve visions -- persistent, in-place-revised north-star documents
-  that state what a system, service, tool, or product is ultimately meant to be
-  (purpose + concepts + expected features + expected behaviors). A vision is
-  intent-level, not a rigid specification; efforts are carved from the delta
-  between a vision and reality. Use this skill to create a vision, revise one in
-  place, or derive the vision-vs-reality delta into issues and efforts. For
-  first-time adoption in a repo, see visions-setup.
-  Trigger phrases include:
-  - 'vision'
-  - 'north star'
-  - 'what should this be'
-  - 'grand vision'
-  - 'product vision'
-  - 'envision'
-  - 'revise the vision'
-  - 'update the vision'
-  - 'vision vs reality'
-  - 'carve an effort from the vision'
-  - 'what should the vision say'
+description: 'Author or revise north-star visions (purpose, concepts, expected behaviors) and turn vision-vs-reality deltas into efforts/issues. Use visions-setup to adopt.'
 ---
 
 # Envisioning

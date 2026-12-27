@@ -1,11 +1,6 @@
 ---
 name: reviewing-copilot-extensions-vision
-description: >-
-  Applies the public Maintainer's Vision Adherence Review to an explicitly
-  assigned copilot-extensions proposal or pull request. Use for conceptual
-  vision alignment, architecture and pattern coherence, proportionate effort
-  planning, or as a repository subcharter paired with a generic PR reviewer.
-  Not a CI, tactical implementation review, merge or deployment workflow.
+description: 'Run Maintainer''s Vision Adherence Review on an assigned copilot-extensions proposal or PR for intent and architecture coherence. Not CI/merge review.'
 ---
 
 # Reviewing copilot-extensions vision alignment

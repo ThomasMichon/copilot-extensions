@@ -1,26 +1,6 @@
 ---
 name: agent-worktrees-repos
-description: >
-  Manage the repos registry — catalog of known repositories, source roots,
-  local checkout paths, and per-repo management class (reference / singleton
-  / worktree). Use when asked to find, add, clone, migrate, status-check, or
-  sync repos, or when deciding how to safely edit a repo. Trigger
-  phrases include:
-  - 'find repo'
-  - 'where is repo'
-  - 'clone repo'
-  - 'register repo'
-  - 'list repos'
-  - 'repo status'
-  - 'sync repos'
-  - 'pull repos'
-  - 'source root'
-  - 'srcroot'
-  - 'repos registry'
-  - 'git-repos'
-  - 'migrate registry'
-  - 'add repo'
-  - 'remove repo'
+description: 'Manage the repos registry: find, add, clone, register, sync, status-check, or migrate repositories and their reference/singleton/worktree class.'
 ---
 
 # Agent Worktrees Repos Registry

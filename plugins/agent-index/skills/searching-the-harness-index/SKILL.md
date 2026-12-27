@@ -1,21 +1,6 @@
 ---
 name: searching-the-harness-index
-description: >
-  Search a harness's semantic + lexical index (agent-index) instead of a broad
-  grep/glob sweep, when the current repository has agent-index enabled. Use
-  this skill whenever a task needs the most-relevant few results across a
-  large corpus by meaning/behavior, a "more like this" pivot from a known hit,
-  or a near-duplicate/cluster view -- not for exact-string hunts, which remain
-  grep's job. Trigger phrases include:
-  - 'search the index'
-  - 'semantic search'
-  - 'agent-index'
-  - 'find similar code'
-  - 'find related chunks'
-  - 'is agent-index enabled'
-  - 'is the index available'
-  - 'search across repos'
-  - 'search this harness'
+description: 'Query an enabled harness agent-index for meaning-based search, similar items, or duplicate clusters across large corpora; use grep for exact strings.'
 ---
 
 # Searching the harness index (agent-index)

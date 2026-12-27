@@ -1,21 +1,6 @@
 ---
 name: defining-subagents
-description: >
-  Write or review a Copilot .agent.md definition, tool scope, MCP readiness
-  and recursion guards. Not for routing a current task.
-  Trigger phrases include:
-  - 'custom agent'
-  - 'create a custom agent'
-  - 'define a custom agent'
-  - 'review a custom agent'
-  - 'create a sub-agent'
-  - 'define a sub-agent'
-  - 'review a sub-agent'
-  - 'custom-agent frontmatter'
-  - 'agent definition'
-  - '.agent.md'
-  - 'anti-recursion guard'
-  - 'MCP readiness section'
+description: 'Write or review a Copilot .agent.md definition, tool scope, MCP readiness, and recursion guards. Not for routing a current task.'
 ---
 
 # Defining Sub-Agents

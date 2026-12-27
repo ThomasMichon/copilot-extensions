@@ -1,19 +1,6 @@
 ---
 name: authoring-skills
-description: >
-  Write or audit a Copilot skill, instruction, rule or hook. Choose the smallest
-  surface that preserves the capability and its constraints.
-  Trigger phrases include:
-  - 'create a skill'
-  - 'new skill'
-  - 'SKILL.md'
-  - 'skill folder structure'
-  - 'skill best practices'
-  - 'skill audit'
-  - 'write a hook'
-  - 'lifecycle hook'
-  - 'custom instructions'
-  - 'AGENTS.md'
+description: 'Write or audit a Copilot skill, instruction, rule, or hook using the smallest surface that preserves the capability and its constraints.'
 ---
 
 # Author guidance for a real task

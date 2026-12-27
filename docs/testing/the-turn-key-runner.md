@@ -618,12 +618,11 @@ The separate native HTTP/2 peer consumes the redirect request body before its
 Historically, a discovery job admitted standalone fleet, Manager and Dispatch PR
 jobs before runner allocation through `tools/ci_job_admission.py`. Dev PR CI no
 longer calls that selector; it remains a standalone tool.
-`tools/test_ci_job_admission.py` exercises pinned real-Git inputs, dependency/
-unknown-path widening, actual job expressions and required aggregate refusal;
-`tools/test_fleet_ci_scope.py` retains all six Linux/Windows partition contracts.
-The contract selection runs once per platform's planner partition, not twelve
-times. Non-PR full/manual/promotion coverage remains enabled even when discovery
-is skipped or fails; the existing aggregate still decides overall success.
+`tools/test_ci_job_admission.py` exercises its pinned real-Git inputs,
+dependency selection and fail-closed handling of unavailable evidence.
+Current Dev PR workflow and gate coverage live separately in
+`tools/test_verify_promotion_workflows.py` and
+`tools/promotion_unit_tests/test_ci_contract.py`.
 
 Guest-environment coverage runs the actual Python, Bash and PowerShell CLIs
 with only operating-system observations substituted (account home, guest kind

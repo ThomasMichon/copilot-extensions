@@ -1,6 +1,6 @@
 ---
 name: troubleshooting-agent-dispatch
-description: Diagnose a stalled, stuck, or silently-starved agent-dispatch task queue -- queued tasks that never claim/spawn, a dead-lettered task, a self-exclusion that permanently strands a task, a supervisor that reports healthy but does nothing, or "no logs anywhere to diagnose with". Use when asked to "troubleshoot agent-dispatch", "agent-dispatch isn't spawning anything", "task stuck queued", "supervisor stalled", "dead-lettered task", "rearm spawn", "carried session confirmed gone", "clear a task exclude", "agent-dispatch has no logs", or "diagnose a stuck dispatch lane".
+description: 'Diagnose stalled, dead-lettered, self-excluded, or silently starved agent-dispatch task queues and supervisors without destroying queue state.'
 ---
 
 # Troubleshooting agent-dispatch

@@ -1,23 +1,6 @@
 ---
 name: codespaces-lifecycle
-description: >
-  GitHub Codespaces operations -- bridge dispatch to codespace agents,
-  diagnostic SSH, list/pool/wait/stop/finalize/delete/status, and credential
-  relay troubleshooting. Use this skill
-  for day-to-day codespace management.
-  Trigger phrases include:
-  - 'codespace'
-  - 'codespace ssh'
-  - 'ssh into codespace'
-  - 'list codespaces'
-  - 'stop codespace'
-  - 'delete codespace'
-  - 'codespace status'
-  - 'credential relay'
-  - 'relay status'
-  - 'codespace doctor'
-  - 'codespace troubleshooting'
-  - 'codespace agent'
+description: 'Day-to-day GitHub Codespaces management via agent-codespaces: list, pool, wait, SSH, stop, finalize, delete, bridge dispatch, and relay auth checks.'
 ---
 
 # Codespaces Lifecycle

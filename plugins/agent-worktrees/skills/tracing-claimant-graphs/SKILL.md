@@ -1,23 +1,6 @@
 ---
 name: tracing-claimant-graphs
-description: >
-  Walk the cross-repo claimant graph backwards from a worktree, or forwards
-  from a PR, to find the root owner that spawned it and whether that owner is
-  still alive. `claims show --worktree-id <id> --json` -> `owner_ref` names the worktree that
-  created a given worktree; `claimant-liveness <owner_ref> --json` reports if
-  that owner is still live, so you can chain hops to a root or a dead end.
-  Use when asked to:
-  - 'which worktree opened this PR'
-  - 'who owns PR #<n>' / 'find the root owner of this PR'
-  - 'trace this PR/worktree back to its root'
-  - 'walk the claimant graph'
-  - 'is this worktree's owner still alive' / 'is this PR orphaned'
-  - 'find the worktree behind this PR'
-  - 'sweep the fleet for open PR claims'
-  - triaging open upstream/dependency-repo PRs to decide if they're still
-    actively driven before commenting, reviewing, or pinging
-  The reverse/discovery direction of the `worktree` skill's own outbound-claim
-  accounting -- read that skill if you're creating the resource, not tracing one.
+description: 'Walk cross-repo claims backwards from a worktree or forwards from a PR (claims show / claimant-liveness) to find the root owner and whether it is alive.'
 ---
 
 # Tracing claimant graphs

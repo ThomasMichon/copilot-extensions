@@ -1,24 +1,6 @@
 ---
 name: validating-in-clean-room
-description: >
-  How to validate copilot-extensions plugins and assembled harnesses in the
-  disposable clean-room rig (tools/clean-room/): run a scenario on a fresh box,
-  evaluate cr-report.json / cr-logs and classified jams, delegate Tier-E
-  literal-mode judging to clean-room-judge, and author scenarios against the
-  scenario contract. Use when running, reading, or extending clean-room
-  validation of install/bootstrap/provision/behavior flows. Trigger phrases
-  include:
-  - 'clean room'
-  - 'clean-room test'
-  - 'validate plugin install'
-  - 'run the clean room'
-  - 'fresh machine test'
-  - 'clean-room scenario'
-  - 'author a clean-room scenario'
-  - 'evaluate a clean-room run'
-  - 'does this plugin self-provision'
-  - 'validate on a fresh box'
-  - 'pristine box test'
+description: 'Run, judge (via clean-room-judge), or author disposable clean-room validation scenarios under tools/clean-room/ for plugins and harnesses.'
 ---
 
 # Validating in the clean room

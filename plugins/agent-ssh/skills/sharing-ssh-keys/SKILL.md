@@ -1,6 +1,6 @@
 ---
 name: sharing-ssh-keys
-description: How SSH keys are handled for dtssh Dev Tunnel SSH, and the private-key hygiene rules. Use when asked to "share my SSH key", "add my key to a host", "where should SSH public keys live", or "distribute SSH keys".
+description: 'Handle SSH public/private keys for dtssh Dev Tunnel SSH, key placement across hosts, and private-key hygiene rules.'
 ---
 
 # SSH Keys for dtssh

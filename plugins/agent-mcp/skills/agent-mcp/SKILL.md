@@ -1,14 +1,6 @@
 ---
 name: agent-mcp
-description: >-
-  Bridge an upstream MCP server (HTTP or stdio) as a local stdio MCP server and
-  inject host credentials, then wire an existing Copilot agent to that bridge.
-  Use when asked to "wrap an MCP", "bridge an MCP", "add auth to an MCP
-  server", "proxy an MCP", "use an MCP that needs az/gh login", "set up a
-  bridge for <service>", "wire an agent to agent-mcp", "materialized fallback",
-  "troubleshoot an agent-mcp bridge", or to expose a remote/authenticated MCP
-  to Copilot. For creating or reviewing the agent definition itself, use
-  `customizing-copilot:defining-subagents`.
+description: 'Bridge an upstream HTTP/stdio MCP server as a local stdio MCP with host credentials via agent-mcp and wire it to a Copilot agent. Not agent authoring.'
 ---
 
 # agent-mcp

@@ -1,10 +1,6 @@
 ---
 name: evaluating-guidance-changes
-description: >
-  Use when designing or judging a controlled A/B test of instructions,
-  hooks, skills or agents. Not for static lint, unit tests, model comparisons
-  or live consequential systems.
-  Trigger phrases include: - 'evaluate a guidance change' - 'benchmark a skill change' - 'regression test guidance' - 'prove a skill change'
+description: 'Design or judge controlled A/B tests of instructions, hooks, skills, or agents. Not for static lint, unit tests, model comparisons, or live consequential systems.'
 ---
 
 # Evaluating Guidance Changes

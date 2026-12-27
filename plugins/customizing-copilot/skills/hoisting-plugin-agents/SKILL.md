@@ -1,15 +1,6 @@
 ---
 name: hoisting-plugin-agents
-description: >
-  Generate, verify or retire a repository fallback when delegated or nested
-  Copilot sessions cannot discover enabled directory-marketplace agents.
-  Trigger phrases include:
-  - 'hoist plugin agents'
-  - 'delegated agent cannot reach my plugin agent'
-  - 'task tool cannot find my custom agent'
-  - 'background subagent cannot invoke my plugin agent'
-  - 'nested copilot process missing my plugin'
-  - 'workaround for custom agent delegation'
+description: 'Generate, verify, or retire a repository agent fallback when nested/delegated Copilot sessions cannot discover directory-marketplace agents.'
 ---
 
 # Hoisting Plugin Agents
