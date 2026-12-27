@@ -729,6 +729,11 @@ class ResidentPsmuxResumeRestorer:
             managed_mux_live=_managed_mux_live_for(managed_mux_cache, snapshot.worktree_id),
         )
 
+    @property
+    def has_demand(self) -> bool:
+        """True while a post-resume recovery queue is settling or pending."""
+        return bool(self._pending_epoch is not None and self._pending_queue)
+
     def requeue_candidate(self, due: DueRestoreCandidate) -> None:
         """Return a governance-deferred candidate to the front of the queue."""
         if not any(item.worktree_id == due.snapshot.worktree_id for item in self._pending_queue):

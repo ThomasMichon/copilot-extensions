@@ -756,6 +756,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             and exit_trace.check("in-flight", not _drain_busy_reasons())
             and exit_trace.check("allocation", not allocation_linker.has_demand())
             and exit_trace.check("dehydration", not dehydration.has_demand())
+            and exit_trace.check("psmux-restore", resume_restorer is None or not resume_restorer.has_demand)
             and exit_trace.check("retirement", not retirements.pending)
             and exit_trace.check("guard-preparation", not guard_prep.is_alive())
             # A completed handler publishes demand before its busy count drops.

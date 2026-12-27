@@ -902,11 +902,14 @@ def test_governance_deferral_requeues_restore_candidate_until_ready(
     now[0] = 200.0
     bias[0] = 900 * 10_000_000
     assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+    # Pending restoration during the settle window advertises resident demand to block idle retirement.
+    assert restorer.has_demand is True
     now[0] = 210.0
     due = restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed)
     assert due is not None
+    assert restorer.has_demand is False
 
-    # Governance defers on first attempt -> candidate is requeued, not lost!
+    # Governance defers on first attempt -> candidate is requeued, restoring demand!
     allow = [False]
 
     def fake_recheck(_gov: Any, _cp: str) -> None:
@@ -919,6 +922,7 @@ def test_governance_deferral_requeues_restore_candidate_until_ready(
             resume_restorer=restorer, due=due, governance=object(), deferred_exc=_Deferred,
         )
     assert restored == []
+    assert restorer.has_demand is True
 
     # Governance becomes ready on next tick -> requeued candidate executes cleanly!
     allow[0] = True
@@ -929,6 +933,73 @@ def test_governance_deferral_requeues_restore_candidate_until_ready(
     )
     assert out is not None and out["restored"] is True
     assert restored == [("gov-wt-1", 900 * 10_000_000)]
+    assert restorer.has_demand is False
+
+
+def test_restore_mux_all_cli_reflects_per_worktree_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    from agent_worktrees import output, reclaim_cli
+
+    tracking_dir = tmp_path / "tracking-all"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    rec1 = _make_record(tmp_path, worktree_id="all-ok-1")
+    rec2 = _make_record(tmp_path, worktree_id="all-fail-2")
+    tracking.save_record(rec1, tracking_dir / f"{rec1.worktree_id}.yaml")
+    tracking.save_record(rec2, tracking_dir / f"{rec2.worktree_id}.yaml")
+
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(output, "_json_output", captured.append)
+    outcomes: dict[str, dict[str, Any]] = {
+        "all-ok-1": {"ok": True, "restored": True, "eligible": True, "reason": "restored", "worktree_id": "all-ok-1"},
+        "all-fail-2": {"ok": False, "restored": False, "eligible": True, "reason": "launch_uncertain:timeout", "worktree_id": "all-fail-2"},
+    }
+    monkeypatch.setattr(restore, "restore_worktree_mux", lambda wid, **_kw: outcomes[wid])
+    args = argparse.Namespace(worktree_id=None, all=True, dry_run=False, resume_epoch=123, json=True)
+    rc_fail = reclaim_cli.cmd_restore_mux(args)
+    assert rc_fail == 1
+    assert captured[-1]["ok"] is False
+
+    outcomes["all-fail-2"] = {
+        "ok": False, "restored": False, "eligible": False, "reason": "mux_already_live", "worktree_id": "all-fail-2",
+    }
+    rc_ok = reclaim_cli.cmd_restore_mux(args)
+    assert rc_ok == 0
+    assert captured[-1]["ok"] is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="session-options.ps1 runs on Windows")
+def test_session_options_ps1_sets_pane_scoped_remain_on_exit_failed(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    pwsh = shutil.which("pwsh.exe") or shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("pwsh required")
+    script = Path(__file__).resolve().parents[3] / "worktree-manager" / "bin" / "session-options.ps1"
+    log_file = tmp_path / "psmux-calls.log"
+    fake_mux = tmp_path / "fake-psmux.cmd"
+    fake_mux.write_text(
+        f'@echo off\r\necho %*>>"{log_file}"\r\nexit /b 0\r\n',
+        encoding="utf-8",
+    )
+    runner = tmp_path / "run.ps1"
+    runner.write_text(
+        f"$script:AwPsmuxBin = '{fake_mux}'\n"
+        f". '{script}'\n"
+        "Set-AwPsmuxSessionOptions 'wt-ordinary-launch'\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(runner)],
+        cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("set-option -p -t wt-ordinary-launch remain-on-exit failed" in line for line in lines)
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(

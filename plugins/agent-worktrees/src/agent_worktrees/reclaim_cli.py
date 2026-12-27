@@ -132,13 +132,26 @@ def cmd_restore_mux(args: argparse.Namespace) -> int:
         for rec in tracking.list_records(cfg.tracking_dir())
         if rec.status == "active"
     ]
-    payload = {"contract": restore.CONTRACT, "ok": True, "dry_run": dry_run, "resume_epoch": epoch, "results": results}
+    benign_skips = frozenset({
+        "mux_already_live", "explicitly_stopped_mux", "paused_hold",
+        "no_prior_live_mux_proof", "inactive_or_ended_head", "ended_native_activation",
+        "terminal_worktree", "managed_kind_excluded", "non_native_execution",
+        "no_canonical_native_head", "pending_handoff", "pending_seed",
+    })
+    batch_ok = all(
+        item.get("ok") is True or (not item.get("eligible") and item.get("reason") in benign_skips)
+        for item in results
+    )
+    payload = {
+        "contract": restore.CONTRACT, "ok": batch_ok, "dry_run": dry_run,
+        "resume_epoch": epoch, "results": results,
+    }
     if as_json:
         output._json_output(payload)
     else:
         for item in results:
             output.info(f"{item.get('worktree_id')}: {item.get('reason')}")
-    return 0
+    return 0 if batch_ok else 1
 
 def cmd_reclaim(args: argparse.Namespace) -> int:
     """``reclaim`` -- free the exact Copilot process(es) bound to a session.
