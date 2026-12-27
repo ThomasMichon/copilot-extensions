@@ -4,6 +4,8 @@
 [#6234](https://github.com/ThomasMichon/copilot-extensions/issues/6234);
 engine application remains
 [#6737](https://github.com/ThomasMichon/copilot-extensions/issues/6737).
+See [Operating governed Python artifacts](../../../docs/governed-artifact-operations.md)
+for the operator evidence and rollback decision guide.
 
 **Status: Design approved in #6795; inert record implemented in #7044.**
 Release approval adapter implemented in #8568; installation-owned policy intent
