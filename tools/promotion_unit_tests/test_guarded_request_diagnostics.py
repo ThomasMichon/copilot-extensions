@@ -70,7 +70,7 @@ def _failure(
                 projects={"fixture": {
                     "entries": [], "base": "https://feed.example/", "origin": "https://feed.example",
                 }},
-                wheel_locks={}, cache={}, admitted={}, cutoffs={}, floor=None, origins=(),
+                wheel_locks={}, cache={}, admitted={}, cutoffs={}, floor=None, origins=(), seeds={},
                 limits=limits, deadline=deadline, context=None, budget=budget, feed=feed,
             )
 

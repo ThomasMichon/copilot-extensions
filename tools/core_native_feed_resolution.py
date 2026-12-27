@@ -439,11 +439,10 @@ class _GuardedIndex(ThreadingHTTPServer):
             location, uploaded, hint = acquisition._selected(
                 project["entries"], expected, project["base"], self.cutoffs.get(name, self.floor),
             )
-            wheel_limits = self.wheel_limits
             if name in self.seeds:
                 seed = self.seeds[name]
                 content = read_seed(seed, expected, self.budget, self.deadline)
-                wheel_limits = replace(wheel_limits, max_archive_bytes=seed["size"])
+                wheel_limits = replace(self.wheel_limits, max_archive_bytes=seed["size"])
             else:
                 client = acquisition._Client(self.limits, self.deadline, self.context, {}, self.budget)
                 response, _location, _chain = client.request(
@@ -458,6 +457,7 @@ class _GuardedIndex(ThreadingHTTPServer):
                     response.close()
                 if len(content) != size or actual != expected["sha256"]:
                     raise GuardedSelectionError("guarded candidate changed after acquisition")
+                wheel_limits = self.wheel_limits
             facts = inspect_wheel_facts(
                 io.BytesIO(content), {"filename": filename}, limits=wheel_limits,
                 max_archive_bytes=wheel_limits.max_archive_bytes,
