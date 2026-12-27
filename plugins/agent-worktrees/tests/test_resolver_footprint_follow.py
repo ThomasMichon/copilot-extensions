@@ -711,6 +711,31 @@ def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None
     assert _native_runtime(home).stdout.startswith("fenced: footprint migration m-1")
 
 
+@pytest.mark.parametrize("host", _HOSTS)
+def test_reconciliation_hold_blocks_shell_resolvers_without_an_active_fence(home: Path, host: str) -> None:
+    _publish(home, "new")
+    hold = home / ".copilot-extensions" / "footprint-migration" / "reconciliation-hold"
+    hold.write_text("fixture\n", encoding="ascii")
+    python, fenced, err, _ = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "reconciliation holds writers" in err
+    hold.unlink()
+    python, fenced, _, _ = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="0")
+    assert (_path(host, python), fenced) == (_python(_app(home), "2.0.0"), "")
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_reconciliation_hold_blocks_python_and_powershell_hook_writers(home: Path) -> None:
+    _publish(home, "new")
+    hold = home / ".copilot-extensions" / "footprint-migration" / "reconciliation-hold"
+    hold.write_text("fixture\n", encoding="ascii")
+    runtime = _load("hook_runtime")
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration reconciliation holds writers")
+    hold.unlink()
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+
+
 def _native_runtime(home: Path, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     executable = _executable("pwsh")
     environ = {key: value for key, value in os.environ.items() if key.upper() not in {

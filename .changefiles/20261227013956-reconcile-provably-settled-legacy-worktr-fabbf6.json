@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile provably settled legacy Worktrees writes with conflict detection, durable preimages, and a no-replay rollback gate.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

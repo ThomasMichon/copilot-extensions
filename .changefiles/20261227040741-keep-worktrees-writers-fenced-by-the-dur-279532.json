@@ -1,0 +1,9 @@
+{
+  "comment": "Keep Worktrees writers fenced by the durable unresolved reconciliation hold.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

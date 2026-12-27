@@ -613,12 +613,14 @@ def status(
     home: Path, enumerator: processes.Enumerator = processes.enumerate_processes,
 ) -> dict[str, Any]:
     """The runner's state, receipt summary and the last progress lines."""
-    from .footprint_follow import describe_fence
+    from .footprint_follow import describe_fence, reconciliation_held
 
     folder = runner_dir(home)
     state = read_state(home)
     report: dict[str, Any] = {"action": "footprint-migrate", "mode": "status",
                               "runnerDir": str(folder), "state": state, "writeFence": describe_fence(home)}
+    if reconciliation_held(home):
+        report["reconciliationHeld"] = True
     if state is None:
         report["outcome"] = "no-runner"
         return report

@@ -546,6 +546,20 @@ def recovery_path(home: Path) -> Path:
     return folder(home) / "recovery"
 
 
+def reconciliation_hold_path(home: Path) -> Path:
+    return folder(home) / "reconciliation-hold"
+
+
+def reconciliation_held(home: Path) -> bool:
+    try:
+        reconciliation_hold_path(home).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def hold_recovery(home: Path, migration_id: str) -> None:
     """Hold every writer while a failed rollback leaves the selector unreadable.
 
@@ -877,6 +891,9 @@ def admit(home: Path | None = None, timeout: float | None = None, *,
 
 
 def _refuse_recovery(home: Path) -> None:
+    if reconciliation_held(home):
+        raise FenceRefused(
+            "footprint migration reconciliation holds writers until the pending exchange is settled")
     held = recovery_hold(home)
     if held is not None:
         raise FenceRefused(
