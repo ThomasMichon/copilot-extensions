@@ -1,0 +1,113 @@
+"""Record the legacy writers a migration deliberately let keep running."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+from agent_procutil._daemon_instance_identity import birth_identity, identity_state, path_identity
+
+from . import footprint_follow as follow
+from . import footprint_migration_copy as copying
+from . import footprint_migration_detach as detached
+from . import footprint_migration_processes as processes
+
+
+def _scope() -> str | None:
+    try:
+        if sys.platform.startswith("linux") and os.readlink("/proc/self") == str(os.getpid()):
+            domain = birth_identity(os.getpid()).rsplit(":", 1)[0]
+        elif sys.platform == "win32":
+            domain = ":".join(("windows", *path_identity(Path.home())))
+        else:
+            return None
+        return hashlib.sha256(f"{socket.gethostname()}:{domain}".encode()).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def _capture_birth(pid: int, start: int) -> str | None:
+    try:
+        birth = birth_identity(pid, include_exited=True)
+    except (OSError, ValueError):
+        return None
+    return birth if birth.rsplit(":", 1)[-1] == str(start) else None
+
+
+def capture(steps: list[dict[str, Any]], *, forwarding_enabled: bool) -> dict[str, Any]:
+    drains = [step["result"] for step in steps if step.get("step") == "drain"]
+    owners: set[tuple[int, str]] = set()
+    complete = forwarding_enabled and bool(drains)
+    for drain in drains:
+        for item in drain["excluded"]:
+            if item["reason"] != "hosted-session":
+                continue
+            pid, start = item.get("pid"), item.get("started")
+            if (type(pid) is not int or not 0 < pid < 2**31 or type(start) is not int or start < 0
+                    or (birth := _capture_birth(pid, start)) is None):
+                complete = False
+            else:
+                owners.add((pid, birth))
+    return {
+        "version": 1, "scope": _scope(), "complete": complete,
+        "writers": [{"pid": pid, "birth": birth} for pid, birth in sorted(owners)],
+    }
+
+
+def original_writers(custody: Any) -> list[dict[str, Any]] | None:
+    """Return blockers, or None when capture cannot prove a complete cohort."""
+    scope = _scope()
+    if (
+        scope is None or not isinstance(custody, dict) or custody.get("version") != 1
+        or custody.get("scope") != scope or custody.get("complete") is not True
+        or not isinstance(custody.get("writers"), list)
+    ):
+        return None
+    blockers = []
+    for item in custody["writers"]:
+        if not isinstance(item, dict):
+            return None
+        pid, birth = item.get("pid"), item.get("birth")
+        if type(pid) is not int or not 0 < pid < 2**31 or not isinstance(birth, str) or not birth:
+            return None
+        status = identity_state(pid, birth)
+        if status not in {"dead", "reused"}:
+            blockers.append({"pid": pid, "state": status})
+    return blockers
+
+
+def pending_runner(home: Path) -> bool:
+    path = detached.runner_dir(home) / "state.json"
+    if copying.first_indirect(home, path) is not None:
+        return True
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    state = detached.read_state(home)
+    return not state or state.get("version") != 1 or state.get("status") != "finished"
+
+
+def rollback_refusals(applied: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if applied is None:
+        return [{"step": "plan", "reason": "no-applied-migration"}]
+    if "pendingReconciliation" in applied:
+        return [{"step": "plan", "reason": "reconciliation-unsettled",
+                 "receipt": applied["pendingReconciliation"]}]
+    return []
+
+
+def current_writers(
+    home: Path, roots: list[Path], migration_id: str, enumerator: processes.Enumerator,
+) -> list[dict[str, Any]]:
+    # Unlike initial migration, do not excuse the hosted cohort from this drain.
+    found = processes.census(
+        roots, enumerator=enumerator,
+        waiting=lambda: follow.waiters(home, migration_id),
+        leased=lambda: follow.writer_leases(home),
+    )
+    return [{"pid": holder.pid, "start": holder.started} for holder in found.holders]

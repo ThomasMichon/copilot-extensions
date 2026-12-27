@@ -93,6 +93,40 @@ are acquired, no GC is invoked, and neither legacy directories nor runtime
 slots are changed. The native GC owner must establish custody and recheck
 all protections for any eventual retirement.
 
+### Reconcile late Worktrees writes
+
+After a forward migration that recorded legacy writer custody, preview a
+bounded reconciliation from an independent Manager terminal:
+
+```shell
+worktree-manager footprint reconcile
+worktree-manager footprint reconcile --confirm <fingerprint> --owner-session <session>
+```
+
+Confirmation is an installation-owner action, not an automatic migration
+or a side effect of `--plan` or `--status`. It requires the original held-over
+writers to have exited, the same native process domain, and no active runner,
+maintenance, or writer in the affected roots. Older migrations without writer
+custody cannot use confirmed reconciliation. This first writer-custody
+contract supports Linux/WSL and native Windows profiles. Recheck the preview
+if custody, the selector, or any compared file changes.
+
+The sweep copies bounded Worktrees tracking files and eligible attempt
+records when the selected copy still matches its baseline or a new destination
+is absent. Both-changed files, deletions, and databases are not overwritten or
+merged. The applied migration journal points to the exact private reconciliation
+receipt, including preserved preimages, and stores the last verified hashes.
+Rollback uses those hashes to distinguish reconciled data from subsequent
+legacy edits and preserves displaced conflicts.
+
+If publication was interrupted, `reconciliation-unsettled` points to the
+receipt. The same preview provides a `settlementFingerprint` only when
+readback matches the recorded before/after states. With installation-owner
+approval, `worktree-manager footprint reconcile --settle <fingerprint>
+--owner-session <session>` confirms this evidence without copying or replaying
+any data. If evidence does not match, leave the hold in place and investigate
+the receipt; do not remove the marker to continue.
+
 ## Step 1 — Update Worktree Manager and legacy applications
 
 Run from a fresh terminal, or clear inherited legacy Manager environment pins

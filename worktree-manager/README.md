@@ -472,6 +472,10 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   leases. Confirmation with `--confirm <fingerprint>` only removes the
   observed stale incarnations and records a receipt. It cannot remove old
   leases without process-domain evidence or bypass an active migration.
+- `worktree-manager footprint reconcile` previews late Worktrees writes after
+  an applied forward migration. `--confirm <fingerprint>` writes only
+  uncontested files after legacy writer custody and current exclusion are
+  verified; the journal keeps preimages and rollback conflict evidence.
 - `--apply` and `--rollback` work under the canonical user maintenance marker.
   They add the standby fields (`status`, `ownerSessionId`, `summary`,
   `startedAt`) to `~/.copilot-extensions/maintenance.json`, and on release

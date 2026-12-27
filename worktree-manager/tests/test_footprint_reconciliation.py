@@ -1,0 +1,166 @@
+"""Reconcile and roll back work from a pre-switch process in disposable profiles."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import FakeSteps, isolate_home, journal, legacy_profile, run, write
+
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_hosted as hosted
+from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_reconciliation as reconciliation
+from worktree_manager import footprint_reconciliation_custody as custody
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    monkeypatch.setattr(custody, "_scope", lambda: "fixture-process-domain")
+    target = isolate_home(tmp_path, monkeypatch)
+    legacy_profile(target)
+    return target
+
+
+def _paths(home: Path) -> tuple[Path, Path, Path]:
+    return (
+        home / ".demo", home / ".copilot-extensions" / "repos" / "demo",
+        Path("worktrees") / "launch-attempts" / ("a" * 32) / ("b" * 32 + ".json"),
+    )
+
+
+def _preview(home: Path) -> dict[str, Any]:
+    return reconciliation.reconcile(home, None, None, enumerator=list)
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="native process birth evidence")
+def test_pre_switch_writer_reconciles_then_rolls_back_without_losing_conflicts(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    legacy, selected, relative_attempt = _paths(home)
+    track, conflict = Path("worktrees/track.yaml"), Path("worktrees/conflict.yaml")
+    write(legacy / track, "initial tracking\n")
+    write(legacy / conflict, "initial conflict candidate\n")
+    program = (
+        "import pathlib, sys\n"
+        "sys.stdin.read()\n"
+        "old = pathlib.Path(sys.argv[1])\n"
+        "(old / sys.argv[2]).write_text('legacy edit\\n', encoding='utf-8')\n"
+        "(old / sys.argv[3]).write_text('legacy conflict\\n', encoding='utf-8')\n"
+        "attempt = old / sys.argv[4]\n"
+        "attempt.parent.mkdir(parents=True, exist_ok=True)\n"
+        "attempt.write_text('{}\\n', encoding='utf-8')\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", program, str(legacy), str(track), str(conflict), str(relative_attempt)],
+        stdin=subprocess.PIPE, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as writer:
+        # A synthetic hosted launcher classification, with a real process crossing apply.
+        monkeypatch.setattr(hosted.HostedSessionCache, "matcher", lambda *_: lambda p: p.pid == writer.pid)
+        observed = processes.ProcessInfo(
+            writer.pid, None, sys.executable, f'python "{legacy / "worktrees" / "launcher.py"}"',
+            started=processes.start_ticks(writer.pid),
+        )
+        try:
+            forward = run(migration.apply, home, FakeSteps(home), enumerator=lambda: [observed])
+            assert forward["outcome"] == "applied", forward
+            write(legacy / track, "edit while writer is still running\n")
+            assert _preview(home)["reason"] == "legacy-writers-may-still-run"
+            writer.communicate(input="", timeout=15)
+            assert writer.returncode == 0
+        finally:
+            if writer.poll() is None:
+                writer.terminate()
+                writer.communicate(timeout=15)
+
+    write(selected / conflict, "selected conflict\n")
+    assert migration.main(["reconcile"]) == 0
+    before = json.loads(capsys.readouterr().out)
+    by_name = {Path(item["legacy"]).name: item["state"] for item in before["findings"]}
+    assert by_name["track.yaml"] == "legacy-only"
+    assert by_name["conflict.yaml"] == "both-changed"
+    assert by_name[relative_attempt.name] == "legacy-created"
+    fixed = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert fixed["outcome"] == "reconciled", fixed
+    assert fixed["applied"] == 2
+    assert (legacy / track).read_bytes() == (selected / track).read_bytes()
+    assert (legacy / relative_attempt).read_bytes() == (selected / relative_attempt).read_bytes()
+    assert (selected / conflict).read_text("utf-8") == "selected conflict\n"
+    assert (legacy / conflict).read_text("utf-8") == "legacy conflict\n"
+    receipt = json.loads(Path(fixed["receipt"]).read_text("utf-8"))
+    assert receipt["state"] == "completed" and len(receipt["applied"]) == 2
+    preimages = list(Path(fixed["receipt"]).parent.glob("preimage-*"))
+    assert len(preimages) == 1 and preimages[0].read_text("utf-8") == "initial tracking\n"
+    assert _preview(home)["reason"] == "no-uncontested-late-writes"
+
+    write(legacy / track, "changed on legacy again\n")
+    write(selected / track, "changed on selected again\n")
+    result = run(migration.rollback, home, FakeSteps(home))
+    assert result["outcome"] == "rolled-back", result
+    recorded = journal(result)
+    assert recorded["lateWriteConflicts"] == [str(legacy / track)]
+    entry = next(row for row in recorded["entries"] if row["target"] == str(legacy / track))
+    displaced = entry["displaced"][0]["movedTo"]
+    assert Path(displaced).read_text("utf-8") == "changed on legacy again\n"
+    assert (legacy / track).read_text("utf-8") == "changed on selected again\n"
+    assert (legacy / relative_attempt).read_text("utf-8") == "{}\n"
+
+
+def test_confirm_refuses_a_replaced_selection_preimage(home: Path) -> None:
+    legacy, selected, _ = _paths(home)
+    rel = Path("worktrees/track.yaml")
+    write(legacy / rel, "initial\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / rel, "legacy edit\n")
+    old = _preview(home)
+    assert old["ready"], old
+    replacement = write(selected / "temporary", "initial\n")
+    replacement.replace(selected / rel)
+    outcome = reconciliation.reconcile(home, old["fingerprint"], "fixture", enumerator=list)
+    assert outcome["outcome"] == "refused" and outcome["reason"] == "reconciliation-changed"
+    assert (selected / rel).read_text("utf-8") == "initial\n"
+
+
+def test_unconfirmed_write_blocks_reconciliation_and_rollback(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy, selected, _ = _paths(home)
+    rel = Path("worktrees/track.yaml")
+    write(legacy / rel, "initial\n")
+    applied = run(migration.apply, home, FakeSteps(home))
+    assert applied["outcome"] == "applied", applied
+    write(legacy / rel, "legacy edit\n")
+    before = _preview(home)
+    publish = reconciliation._publish
+
+    def unconfirmed(*args: Any) -> None:
+        publish(*args)
+        raise OSError("fixture: write completed, readback unavailable")
+
+    monkeypatch.setattr(reconciliation, "_publish", unconfirmed)
+    outcome = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
+    assert outcome["outcome"] == "failed"
+    assert (selected / rel).read_text("utf-8") == "legacy edit\n"
+    assert _preview(home)["reason"] == "reconciliation-unsettled"
+    steps = FakeSteps(home)
+    rollback = run(migration.rollback, home, steps)
+    assert rollback["outcome"] == "refused"
+    assert any(item["reason"] == "reconciliation-unsettled" for item in rollback["refusals"])
+    assert "quiesce" not in steps.calls
+    write(selected / rel, "unrelated replacement\n")
+    ambiguous = _preview(home)
+    assert "settlementFingerprint" not in ambiguous and "settlementError" in ambiguous
+    write(selected / rel, "legacy edit\n")
+    unsettled = _preview(home)
+    settled = reconciliation.reconcile(
+        home, unsettled["settlementFingerprint"], "fixture", enumerator=list, settle=True,
+    )
+    assert settled["outcome"] == "settled" and settled["confirmed"] == 1
+    assert (selected / rel).read_text("utf-8") == "legacy edit\n"
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"

@@ -15,6 +15,13 @@ def parser() -> argparse.ArgumentParser:
     leases = commands.add_parser("leases", allow_abbrev=False, help="preview stale POSIX writer lease cleanup")
     leases.add_argument("--confirm", help="prune the exact lease set from this preview")
     leases.add_argument("--owner-session", help="owner of confirmed stale lease cleanup")
+    reconcile = commands.add_parser("reconcile", allow_abbrev=False, help=(
+        "preview or confirm reconciliation of late writes from the legacy footprint"
+    ))
+    action = reconcile.add_mutually_exclusive_group()
+    action.add_argument("--confirm", help="apply the exact preview fingerprint")
+    action.add_argument("--settle", help="settle an interrupted write using its exact settlement fingerprint")
+    reconcile.add_argument("--owner-session", help="owner of confirmed reconciliation")
     migrate = commands.add_parser("migrate", allow_abbrev=False, help=(
         "plan, apply or roll back the legacy to app-footprint migration (JSON output)"
     ))
@@ -50,6 +57,17 @@ def parser() -> argparse.ArgumentParser:
     migrate.add_argument("--runner-of", type=int, help=argparse.SUPPRESS)
     migrate.add_argument("--run-id", help=argparse.SUPPRESS)
     return root
+
+
+def reconciliation(args: argparse.Namespace) -> int:
+    import json
+
+    from .footprint_reconciliation import reconcile
+
+    settlement = args.settle is not None
+    result = reconcile(Path.home(), args.settle if settlement else args.confirm, args.owner_session, settle=settlement)
+    print(json.dumps(result, indent=2))
+    return {"preview": 0, "reconciled": 0, "settled": 0, "refused": 2}.get(result["outcome"], 1)
 
 
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:

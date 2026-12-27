@@ -788,6 +788,15 @@ def _root_of(entry: dict[str, Any], side: str) -> Path:
     return Path(value) if isinstance(value, str) else Path(entry[side]).parent
 
 
+def reconciled_digest(applied: dict[str, Any], legacy: Path, selected: Path) -> str | None:
+    rows = applied.get("reconciled")
+    row = rows.get(str(legacy)) if isinstance(rows, dict) else None
+    if not isinstance(row, dict) or row.get("selected") != str(selected):
+        return None
+    digest = row.get("sha256")
+    return digest if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) else None
+
+
 def copy_back(
     home: Path, state: StateMap, applied: dict[str, Any], journal: dict[str, Any],
     tick: Callable[[], None] = lambda: None,
@@ -800,6 +809,7 @@ def copy_back(
     present: list[dict[str, Any]] = []
     deleted: list[str] = []
     skipped: list[str] = []
+    conflicts: list[str] = []
     for entry in applied.get("entries", []):
         target, legacy = Path(entry["target"]), Path(entry["source"])
         if not _admitted(state, target):
@@ -819,12 +829,18 @@ def copy_back(
         # Legacy still holding a failed rollback's write is refreshed even when the
         # new side has since returned to its applied content.
         if changed or (current is not None and current in mine):
+            reconciled = reconciled_digest(applied, legacy, target) if entry.get("kind") == "file" else None
+            if (reconciled is not None and current == reconciled and sha256(target) == reconciled
+                    and first_indirect(_root_of(entry, "source").parent, legacy) is None):
+                continue
             # A legacy file changed since apply is kept in the journal, not overwritten.
             # A commit still in a legacy database's log leaves the main file's hash unchanged.
             moved = current is not None and (
-                current != entry.get("sha256Before")
+                current != (reconciled or entry.get("sha256Before"))
                 or (entry.get("kind") == "sqlite" and _pending_log(legacy))
             )
+            if moved and reconciled is not None:
+                conflicts.append(str(legacy))
             pairs.append((
                 "changed", target, legacy, _root_of(entry, "target"), _root_of(entry, "source"),
                 moved,
@@ -832,7 +848,19 @@ def copy_back(
     linked = len(skipped)
     for root, rel, path in _new_side(state, skipped):
         if _key(path) not in recorded:
-            pairs.append(("created", path, root.legacy.joinpath(*rel), root.new, root.legacy, True))
+            legacy = root.legacy.joinpath(*rel)
+            reconciled = reconciled_digest(applied, legacy, path)
+            moved = True
+            if (reconciled is not None and legacy.is_file()
+                    and first_indirect(root.legacy.parent, legacy) is None):
+                moved = sha256(legacy) != reconciled
+                if not moved and sha256(path) == reconciled:
+                    present.append({"source": str(legacy), "target": str(path),
+                                    "sourceRoot": str(root.legacy), "targetRoot": str(root.new)})
+                    continue
+                if moved:
+                    conflicts.append(str(legacy))
+            pairs.append(("created", path, legacy, root.new, root.legacy, moved))
     _refuse_indirect_targets([(pair[4], pair[2]) for pair in pairs])
     journal["entries"] = [
         {"change": change, "source": str(source), "target": str(target),
@@ -842,6 +870,8 @@ def copy_back(
     journal["revertsMigrationId"] = applied["migrationId"]
     # A file deleted on the new side is reported, never deleted from legacy.
     journal["deletedOnNew"] = deleted
+    if conflicts:
+        journal["lateWriteConflicts"] = sorted(conflicts)
     journal["skippedIndirect"] = sorted(set(skipped))
     journal["state"] = "copying"
     write_journal(home, journal)

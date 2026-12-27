@@ -36,6 +36,7 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_shims as shims
 from . import footprint_migration_state as states
+from . import footprint_reconciliation_custody as reconciliation
 
 FORWARD = "legacy-to-new"
 BACKWARD = "new-to-legacy"
@@ -318,8 +319,8 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
                 "step": "plan", "reason": "target-has-foreign-state", "count": len(foreign),
                 "paths": foreign[:_FOREIGN_SHOWN],
             })
-        if context.direction == BACKWARD and applied is None:
-            refusals.append({"step": "plan", "reason": "no-applied-migration"})
+        if context.direction == BACKWARD:
+            refusals.extend(reconciliation.rollback_refusals(applied))
     write_fence = follow.describe_fence(home)
     if write_fence["state"] in {"unreadable", "invalid"}:
         refusals.append({"step": "drain", "reason": f"fence-{write_fence['state']}"})
@@ -829,6 +830,9 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
             return stopped
         tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
+        journal["reconciliationCustody"] = reconciliation.capture(
+            context.steps, forwarding_enabled=shims.shims_enabled(context.legacy_shims),
+        )
         context.emit("copy: started")
         states.copy_forward(home, context.state, journal, tick)
         context.record("copy", {"files": len(journal["entries"])})
@@ -848,6 +852,8 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         applied = states.latest_applied(home)
         if applied is None:
             raise RuntimeError("no applied migration to roll back")
+        if "pendingReconciliation" in applied:
+            raise RuntimeError("settle the reconciliation receipt before rollback")
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
         # A legacy resolver an installer rewrote since the apply would write the
@@ -955,6 +961,8 @@ def main(argv: list[str] | None = None) -> int:
     from .footprint_migration_receivers import RealFootprints, ReceiverSteps
 
     args = _cli.parse_arguments(argv)
+    if args.command == "reconcile":
+        return _cli.reconciliation(args)
     if args.command == "leases":
         from .footprint_lease_cleanup import main as leases
 
