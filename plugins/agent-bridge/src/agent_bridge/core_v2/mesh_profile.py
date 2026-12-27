@@ -10,7 +10,10 @@ import subprocess
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, tunnel_dial
+from .transports import (
+    HostRegistration, TransportUnavailableError, TunnelHandle, UnixForwardTunnel,
+    create_tcp_forward, tunnel_dial,
+)
 
 KEY = "generated_mesh_profile"
 IDENTITY_KEY = "generated_mesh_identity"
@@ -51,6 +54,64 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
 
 class GeneratedForwardUnavailable(TransportUnavailableError):
     """The forward could not see a Host; guarded rediscovery may prove absence."""
+
+
+async def establish_owned_forward(
+    owner: DriverRemoteVenueTransport, reg: HostRegistration,
+) -> TunnelHandle:
+    """Establish and authenticate a route while the caller holds its session lock."""
+    from .driver_transport import ForwardTunnel
+
+    transport = owner._transport
+    generated = bool(getattr(transport, "requires_forward_identity", False))
+    remote_port = reg.remote_port
+    use_private = owner._forward_factory is None and os.name == "posix"
+    tunnel: ForwardTunnel | UnixForwardTunnel
+    try:
+        for name in ("ensure_gh_env", "ensure_route"):
+            ensure = getattr(transport, name, None)
+            if callable(ensure):
+                await ensure()
+        config = transport.ssh_config()
+        if use_private:
+            from ssh_manager import PrivateUnixForward
+
+            private = PrivateUnixForward(config, remote_port)
+            tunnel = UnixForwardTunnel(private)
+            if generated:
+                tunnel.on_close = transport.hold_forward(tunnel.close)
+            try:
+                await tunnel.establish()
+            except BaseException:
+                if private.cleanup_pending:
+                    owner._retain_tunnel(reg.session_id, tunnel)
+                elif tunnel.on_close is not None:
+                    tunnel.on_close()
+                raise
+        else:
+            factory = owner._forward_factory
+            forward = (
+                factory(config, remote_port) if factory is not None
+                else create_tcp_forward(config, remote_port, owner._boundary == "ssh")
+            )
+            tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
+            if generated:
+                tunnel.on_close = transport.hold_forward(tunnel.close)
+    except Exception as exc:
+        description = (
+            "private tunnel establish failed" if use_private
+            else f"tunnel establish failed for remote port {remote_port}"
+        )
+        raise TransportUnavailableError(f"{description} ({type(exc).__name__})") from None
+    if generated:
+        try:
+            await verify_forward_peer(tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id))
+            if owner._closing:
+                raise TransportUnavailableError("forward-owner-closing")
+        except BaseException:
+            await owner._close_or_retain(reg.session_id, tunnel)
+            raise
+    return tunnel
 
 
 def _read_owner_export(alias: str) -> dict[str, Any]:

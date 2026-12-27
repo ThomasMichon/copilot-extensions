@@ -31,9 +31,7 @@ from .transports import (
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
-    UnixForwardTunnel,
     VenueCapabilities,
-    create_tcp_forward,
     registration_from_driver_hint,
     select_registration,
     tunnel_dial,
@@ -818,62 +816,13 @@ class DriverRemoteVenueTransport:
                     raise TransportUnavailableError("forward-owner-closing")
                 if not await self._settle_tunnels_locked(reg.session_id):
                     raise TransportUnavailableError("pending-tunnel-cleanup")
-                return await self._establish_forward(reg)
+                from .mesh_profile import establish_owned_forward
+
+                return await establish_owned_forward(self, reg)
         finally:
             self._release_cleanup_lock(reg.session_id)
 
-    async def _establish_forward(self, reg: HostRegistration) -> TunnelHandle:
-        """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
-        remote_port = reg.remote_port
-        use_private_forward = self._forward_factory is None and os.name == "posix"
-        tunnel: TunnelHandle
-        try:
-            for name in ("ensure_gh_env", "ensure_route"):
-                ensure = getattr(self._transport, name, None)
-                if callable(ensure):
-                    await ensure()
-            config = self._transport.ssh_config()
-            if use_private_forward:
-                from ssh_manager import PrivateUnixForward
-
-                private = PrivateUnixForward(config, remote_port)
-                unix_tunnel = UnixForwardTunnel(private)
-                try:
-                    await unix_tunnel.establish()
-                except BaseException:
-                    if private.cleanup_pending:
-                        self._retain_tunnel(reg.session_id, unix_tunnel)
-                    raise
-                tunnel = unix_tunnel
-            else:
-                forward = self._forward_factory(config, remote_port) if self._forward_factory else (
-                    create_tcp_forward(config, remote_port, self._boundary == "ssh")
-                )
-                tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
-        except Exception as exc:
-            description = (
-                "private tunnel establish failed" if use_private_forward
-                else f"tunnel establish failed for remote port {remote_port}"
-            )
-            raise TransportUnavailableError(
-                f"{description} ({type(exc).__name__})"
-            ) from None
-        if getattr(self._transport, "requires_forward_identity", False):
-            from .mesh_profile import verify_forward_peer
-
-            tunnel.on_close = self._transport.hold_forward(tunnel.close)
-            try:
-                await verify_forward_peer(tunnel, reg, self._lookup_secret(reg.session_id, reg.launch_id))
-                if self._closing:
-                    raise TransportUnavailableError("forward-owner-closing")
-            except BaseException:
-                await self._close_or_retain(reg.session_id, tunnel)
-                raise
-        return tunnel
-
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
-        if not await self._settle_unclosed_tunnels(reg.session_id):
-            raise TransportUnavailableError("pending-tunnel-cleanup")
         await self.ensure_relays()
         return await self._open_forward(reg)
 

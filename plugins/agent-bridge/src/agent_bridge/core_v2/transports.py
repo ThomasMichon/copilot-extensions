@@ -9,7 +9,7 @@ raise ``TransportUnavailableError`` so reconciliation keeps the session
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -85,6 +85,7 @@ class UnixForwardTunnel:
     """Keep the SSH Manager owner even if no endpoint has been admitted yet."""
 
     forward: PrivateUnixForward = field(repr=False)
+    on_close: Callable[[], None] | None = field(default=None, repr=False)
     _endpoint: UnixEndpoint | None = field(default=None, init=False, repr=False)
 
     @property
@@ -98,6 +99,9 @@ class UnixForwardTunnel:
 
     async def close(self) -> None:
         await self.forward.cancel(self._endpoint)
+        callback, self.on_close = self.on_close, None
+        if callback is not None:
+            callback()
 
 
 @dataclass
