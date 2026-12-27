@@ -44,7 +44,7 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
 
     owner._closing = True
     task = owner._close_task
-    if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+    if task is None or task.done():
         task = owner._close_task = retain_cleanup(asyncio.create_task(settle()))
     await asyncio.shield(task)
 

@@ -357,3 +357,63 @@ async def test_cancelled_venue_close_still_settles_forward_and_private_copy(
             await asyncio.wait_for(asyncio.shield(owner._close_task), 2)
     assert not copy.parent.exists()
     forward.cancel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_venue_close_retries_forward_failure_after_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
+    owner = build_venue_transport("fixture-session", {
+        "target": {"type": "ssh", "host": _ALIAS, "cwd": "/home/fixture"},
+        mesh_profile.KEY: profile.payload(),
+        mesh_profile.IDENTITY_KEY: ["/home/fixture", _MACHINE],
+    })
+    assert isinstance(owner, DriverRemoteVenueTransport)
+    remote = owner._transport
+    assert isinstance(remote, ssh_transport.MeshSshTransport)
+    config = remote.ssh_config()
+    assert config.config_file is not None
+    copy = Path(config.config_file)
+    reg = HostRegistration(
+        "fixture-session", "a" * 32, 40402, 4242, 50,
+        "00000000-0000-4000-8000-000000000001",
+    )
+    owner.register_secret(reg.session_id, reg.launch_id, "b" * 64)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def cancel() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+            raise OSError("fixture close failed after deadline")
+
+    forward = SimpleNamespace(establish=AsyncMock(return_value=40500), cancel=cancel)
+    monkeypatch.setattr(remote, "ensure_route", AsyncMock())
+    monkeypatch.setattr(owner, "_forward_factory", Mock(return_value=forward))
+    monkeypatch.setattr(far_side_client, "inspect", AsyncMock(return_value={"state": "responsive"}))
+    await owner.open_tunnel(reg)
+    close_remote = remote.aclose
+
+    async def bounded_close() -> None:
+        await close_remote(timeout=.01 if calls < 1 else 1)
+
+    monkeypatch.setattr(remote, "aclose", bounded_close)
+    try:
+        await owner.aclose()
+        await asyncio.wait_for(entered.wait(), 1)
+        assert copy.is_file() and owner._close_task is not None and owner._close_task.done()
+        retirement = remote._cleanup._retirement
+        assert retirement is not None and not retirement.done()
+        release.set()
+        with pytest.raises(OSError, match="fixture close failed"):
+            await asyncio.wait_for(asyncio.shield(retirement), 1)
+        assert copy.is_file()
+        await owner.aclose()
+        assert calls == 2 and not copy.parent.exists()
+    finally:
+        release.set()
+        await close_remote()
