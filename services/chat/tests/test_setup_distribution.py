@@ -104,6 +104,7 @@ import importlib.util,json,sys
 from pathlib import Path
 from types import ModuleType
 import agent_chat_service
+from agent_chat_service import construction
 from agent_chat_service.client import ClientError
 from agent_chat_service.construction import _construction_imports, _engine
 names=("versioned_runtime","versioned_runtime_source",
@@ -142,23 +143,65 @@ if sys.version_info >= (3,11):
     assert sys.modules[runtime_name] is unowned
     assert not any(name in sys.modules for name in names)
     del sys.modules[runtime_name]
+    companion=runtime_name+"_versioned_runtime_leases"
+    occupied=ModuleType(companion)
+    sys.modules[companion]=occupied
+    try:
+        _engine()
+    except ClientError as error:
+        assert error.code=="construction_import_conflict"
+    else:
+        raise AssertionError("an occupied runtime companion was accepted")
+    assert sys.modules.pop(companion) is occupied
+    assert runtime_name not in sys.modules
+    assert not any(name in sys.modules for name in names)
+    original_catalog=construction.installed_catalog
+    catalog=original_catalog()
+    catalog["resource_sha256s"]["versioned_runtime_construction.py"]="0"*64
+    construction.installed_catalog=lambda:catalog
+    try:
+        _engine()
+    except ClientError as error:
+        assert error.code=="construction_resource_changed"
+    else:
+        raise AssertionError("a runtime companion differing from its receipt was executable")
+    assert runtime_name not in sys.modules and companion not in sys.modules
+    assert not any(name in sys.modules for name in names)
+    construction.installed_catalog=original_catalog
     engine=_engine()
     alias="installer_engine_short_slot"
     qualified="agent_chat_service."+alias
     verified=sys.modules[qualified]
-    for replacement in (None, ModuleType(qualified)):
-        if replacement is None:
-            del sys.modules[qualified]
-        else:
-            sys.modules[qualified]=replacement
+    for owned_name in (qualified,companion):
+        bound=sys.modules[owned_name]
+        for replacement in (None, ModuleType(owned_name)):
+            if replacement is None:
+                del sys.modules[owned_name]
+            else:
+                sys.modules[owned_name]=replacement
+            try:
+                with _construction_imports(engine):
+                    raise AssertionError("altered module reached construction")
+            except ClientError as error:
+                assert error.code=="construction_import_conflict"
+            assert sys.modules.get(owned_name) is replacement
+            assert alias not in sys.modules
+            sys.modules[owned_name]=bound
+    catalog=original_catalog()
+    catalog["resource_sha256s"]["installer_engine_health.py"]="0"*64
+    construction.installed_catalog=lambda:catalog
+    def lend_cached():
+        with _construction_imports(engine):
+            pass
+    for operation in (_engine,lend_cached):
         try:
-            with _construction_imports(engine):
-                raise AssertionError("altered cached module reached construction")
+            operation()
         except ClientError as error:
             assert error.code=="construction_import_conflict"
-        assert sys.modules.get(qualified) is replacement
-        assert alias not in sys.modules
-        sys.modules[qualified]=verified
+        else:
+            raise AssertionError("a different verified inventory reused old resource objects")
+    assert alias not in sys.modules
+    construction.installed_catalog=original_catalog
     foreign=ModuleType(alias)
     sys.modules[alias]=foreign
     try:

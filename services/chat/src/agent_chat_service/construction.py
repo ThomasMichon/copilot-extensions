@@ -25,12 +25,19 @@ from .client import ClientError
 
 class _Constructor(NamedTuple):
     engine: ModuleType
+    digests: tuple[tuple[str, str], ...]
     qualified: tuple[tuple[str, ModuleType], ...]
     aliases: tuple[tuple[str, ModuleType], ...]
 
 
+class _Runtime(NamedTuple):
+    module: ModuleType
+    digests: tuple[tuple[str, str], ...]
+    qualified: tuple[tuple[str, ModuleType], ...]
+
+
 _ENGINE: _Constructor | None = None
-_RUNTIME: tuple[str, ModuleType] | None = None
+_RUNTIME: _Runtime | None = None
 _RUNTIME_NAME = "agent_chat_service._versioned_runtime"
 _IMPORT_LOCK = threading.RLock()
 _INSTALLER_NAMES = (
@@ -53,6 +60,17 @@ _BOOTSTRAP = {
     "versioned_runtime_fingerprint.py": "versioned_runtime_fingerprint.py",
     "runtime_launcher.py": "runtime_launcher.py",
 }
+_RUNTIME_COMPONENTS = (
+    "versioned_runtime_leases", "versioned_runtime_construction", "versioned_runtime_identity",
+    "versioned_runtime_fingerprint", "versioned_runtime_publication", "versioned_runtime_cache",
+    "versioned_runtime_source",
+)
+
+
+def _component_name(name: str) -> str:
+    if name == "versioned_runtime_source":
+        return "agent_chat_service." + name
+    return _RUNTIME_NAME + "_" + name
 
 
 def _import_conflict() -> ClientError:
@@ -62,37 +80,70 @@ def _import_conflict() -> ClientError:
     )
 
 
-def _check_bound(constructor: _Constructor) -> None:
-    if any(sys.modules.get(name) is not module for name, module in constructor.qualified):
+def _check_bound(qualified: Iterable[tuple[str, ModuleType]]) -> None:
+    if any(sys.modules.get(name) is not module for name, module in qualified):
         raise _import_conflict()
+
+
+def _verified_module(
+    name: str, resource: str, expected: str, owned: dict[str, ModuleType], **bindings: Any,
+) -> ModuleType:
+    path = Path(__file__).with_name(resource)
+    content = _resource(path)
+    if hashlib.sha256(content).hexdigest() != expected:
+        raise ClientError("construction_resource_changed", "Chat construction input changed.")
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
+    module = importlib.util.module_from_spec(spec)
+    _lend_names(((name, module),), owned)
+    module.__dict__.update(bindings)
+    exec(compile(content, str(path), "exec"), module.__dict__)
+    return module
 
 
 def _verified_runtime(catalog: dict[str, Any]) -> ModuleType:
     global _RUNTIME
-    expected: str = catalog["resource_sha256s"]["_versioned_runtime.py"]
+    resources = ("_versioned_runtime.py", *(name + ".py" for name in _RUNTIME_COMPONENTS))
+    digests: dict[str, str] = {name: catalog["resource_sha256s"][name] for name in resources}
     with _IMPORT_LOCK:
         if _RUNTIME is not None:
-            digest, module = _RUNTIME
-            if digest != expected or sys.modules.get(_RUNTIME_NAME) is not module:
+            _check_bound(_RUNTIME.qualified)
+            if _RUNTIME.digests != tuple(digests.items()):
                 raise _import_conflict()
-            return module
-        if _RUNTIME_NAME in sys.modules:
+            return _RUNTIME.module
+        if any(name in sys.modules for name in (_RUNTIME_NAME, *map(_component_name, _RUNTIME_COMPONENTS))):
             raise _import_conflict()
-        path = Path(__file__).with_name("_versioned_runtime.py")
-        content = _resource(path)
-        if hashlib.sha256(content).hexdigest() != expected:
-            raise ClientError("construction_resource_changed", "Chat construction input changed.")
-        spec = importlib.util.spec_from_file_location(_RUNTIME_NAME, path)
-        if spec is None or spec.loader is None:
-            raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
-        module = importlib.util.module_from_spec(spec)
+        components: dict[str, ModuleType] = {}
         owned: dict[str, ModuleType] = {}
         try:
-            _lend_names(((_RUNTIME_NAME, module),), owned)
-            exec(compile(content, str(path), "exec"), module.__dict__)
-            if sys.modules.get(_RUNTIME_NAME) is not module:
-                raise _import_conflict()
-            _RUNTIME = expected, module
+            for name in _RUNTIME_COMPONENTS[:-1]:
+                resource = name + ".py"
+                components[name] = _verified_module(_component_name(name), resource, digests[resource], owned)
+            setattr(components["versioned_runtime_publication"], "_leases", components["versioned_runtime_leases"])
+            module = _verified_module(
+                _RUNTIME_NAME, "_versioned_runtime.py", digests["_versioned_runtime.py"], owned,
+                _retained_runtime_components=components,
+            )
+            source = "versioned_runtime_source"
+            components[source] = _verified_module(
+                _component_name(source), source + ".py", digests[source + ".py"], owned,
+                _retained_runtime=module,
+            )
+            retained = components.copy()
+            qualified = tuple(owned.items())
+            _check_bound(qualified)
+
+            def bound_component(name: str) -> ModuleType:
+                try:
+                    component = retained[name]
+                except KeyError:
+                    raise FileNotFoundError(f"Chat runtime component is unavailable: {name}") from None
+                _check_bound(((component.__name__, component),))
+                return component
+
+            setattr(module, "_runtime_component", bound_component)
+            _RUNTIME = _Runtime(module, tuple(digests.items()), qualified)
         except BaseException:
             _restore_names(owned.items())
             raise
@@ -108,38 +159,37 @@ def _engine() -> ModuleType:
     catalog = installed_catalog()
     with _IMPORT_LOCK:
         if _ENGINE is not None:
-            _check_bound(_ENGINE)
+            _check_bound(_ENGINE.qualified)
+            if _ENGINE.digests != tuple(sorted(catalog["resource_sha256s"].items())):
+                raise _import_conflict()
             _verified_runtime(catalog)
             return _ENGINE.engine
-        root = Path(__file__).parent
         aliases: dict[str, ModuleType] = {}
         loaded: dict[str, ModuleType] = {}
         lent: dict[str, ModuleType] = {}
         borrowed = (*_INSTALLER_NAMES, "installer_engine", "installer_dependency_config")
         if any(name in sys.modules for name in borrowed):
             raise _import_conflict()
+        digests: dict[str, str] = catalog["resource_sha256s"]
         try:
             runtime = _verified_runtime(catalog)
             aliases["versioned_runtime"] = runtime
-            for name in (*_INSTALLER_NAMES[1:], "installer_engine"):
+            aliases["versioned_runtime_source"] = runtime._runtime_component("versioned_runtime_source")
+            for name in (*_INSTALLER_NAMES[2:], "installer_engine"):
                 qualified = "agent_chat_service." + name
                 if qualified in sys.modules:
                     raise _import_conflict()
-                spec = importlib.util.spec_from_file_location(qualified, root / (name + ".py"))
-                if spec is None or spec.loader is None:
-                    raise ClientError("construction_unavailable", "Installed Chat construction is unavailable.")
-                module = importlib.util.module_from_spec(spec)
-                _lend_names(((qualified, module),), loaded)
                 _lend_names(aliases.items(), lent)
-                spec.loader.exec_module(module)
-                aliases[name] = module
+                resource = name + ".py"
+                aliases[name] = _verified_module(qualified, resource, digests[resource], loaded)
             aliases["installer_dependency_config"] = aliases["installer_dependency_policy"]._configuration
             constructor = _Constructor(
                 aliases["installer_engine"],
-                ((_RUNTIME_NAME, runtime), *loaded.items()),
+                tuple(sorted(digests.items())),
+                tuple(loaded.items()),
                 tuple(aliases.items()),
             )
-            _check_bound(constructor)
+            _check_bound(constructor.qualified)
             _ENGINE = constructor
         except BaseException:
             _restore_names(loaded.items())
@@ -170,11 +220,15 @@ def _restore_names(bindings: Iterable[tuple[str, ModuleType]]) -> None:
 def _construction_imports(engine: ModuleType) -> Iterator[None]:
     # Deferred imports use ordinary names only during the finite constructor.
     # Bind the original verified objects, never objects looked up from the cache.
+    catalog = installed_catalog()
     with _IMPORT_LOCK:
         constructor = _ENGINE
         if constructor is None or constructor.engine is not engine:
             raise _import_conflict()
-        _check_bound(constructor)
+        _check_bound(constructor.qualified)
+        _verified_runtime(catalog)
+        if constructor.digests != tuple(sorted(catalog["resource_sha256s"].items())):
+            raise _import_conflict()
         if any(name in sys.modules for name, _module in constructor.aliases):
             raise _import_conflict()
         lent: dict[str, ModuleType] = {}
