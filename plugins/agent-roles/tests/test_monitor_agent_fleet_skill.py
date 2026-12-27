@@ -901,6 +901,8 @@ def test_verified_merged_worktree_native_finalization_and_removal_guidance() -> 
     skill = flat(SKILL / "SKILL.md")
     rr = flat(SKILL / "references" / "round-robin-throughput.md")
     hub = flat(SKILL / "references" / "hub-and-spoke-ledger.md")
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    path_ref = flat(SKILL / "references" / "path-to-finalization.md")
     worktree_skill = flat(
         PLUGIN.parent / "agent-worktrees" / "skills" / "worktree" / "SKILL.md"
     )
@@ -909,6 +911,8 @@ def test_verified_merged_worktree_native_finalization_and_removal_guidance() -> 
         ("SKILL.md", skill),
         ("round-robin-throughput.md", rr),
         ("hub-and-spoke-ledger.md", hub),
+        ("CHARTER.md", charter),
+        ("path-to-finalization.md", path_ref),
         ("worktree/SKILL.md", worktree_skill),
     ):
         lower = doc.lower()
@@ -927,10 +931,18 @@ def test_verified_merged_worktree_native_finalization_and_removal_guidance() -> 
         ("SKILL.md", skill),
         ("round-robin-throughput.md", rr),
         ("hub-and-spoke-ledger.md", hub),
+        ("CHARTER.md", charter),
+        ("path-to-finalization.md", path_ref),
     ):
         lower = doc.lower()
         assert "unmerged" in lower and "uncertain" in lower, name
         assert "unused" in lower and "conversation-only" in lower, name
+    assert "agent-worktrees finalize --worktree-id <full-id>" in worktree_skill
+    assert "agent-worktrees cleanup --worktree-id <full-id> --json" in worktree_skill
+    assert (
+        "agent-worktrees cleanup --worktree-id <harness-id> --paired --json"
+        in worktree_skill
+    )
     assert "--include-unused" in worktree_skill
     assert "--include-conversations" in worktree_skill
     assert "--force" in worktree_skill

@@ -418,12 +418,14 @@ When the user asks to clean up worktrees:
    above (PR/effort disposition, claims, pairs, history/artifacts, liveness,
    retention, exact cleanup scope, and explicit holds) may be finalized and
    removed through the native, non-forced operation
-   (`agent-worktrees finalize` and `cleanup --worktree-id <full-id> --json`, or
-   joint `cleanup --paired` for finalized pairs) without a separate operator
-   approval. Use `cleanup --clean` only when the whole eligible set has been
-   reviewed and matches the exact cleanup scope. The tool refreshes safety
-   evidence at removal time. Unmerged, dirty, uncertain, held, or `--force`
-   removals still require explicit operator approval.
+   (`agent-worktrees finalize --worktree-id <full-id>` and
+   `agent-worktrees cleanup --worktree-id <full-id> --json`, or joint
+   `agent-worktrees cleanup --worktree-id <harness-id> --paired --json` for
+   finalized pairs, selecting the harness member's full ID) without a separate
+   operator approval. Use `cleanup --clean` only when the whole eligible set
+   has been reviewed and matches the exact cleanup scope. The tool refreshes
+   safety evidence at removal time. Unmerged, dirty, uncertain, held, or
+   `--force` removals still require explicit operator approval.
 4. **Report empty and conversation-only work separately.** Neither is
    automatically disposable. Ask for explicit operator permission before adding
    `--include-unused` or `--include-conversations`; the former does not

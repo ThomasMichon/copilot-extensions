@@ -52,7 +52,13 @@ acceptance, the next step, its owner, its blocker and the intended ending.
 Most worktrees are expected to reach their goal and finalize. There are two
 acceptable endings. The worktree's own head agent executes them; the monitor
 steers toward them and never finalizes, abandons or edits another owner's
-records itself.
+records itself — with one narrow lifecycle exception: verified merged worktrees
+with zero open follow-ups that pass all PR/effort disposition, claims, pairs,
+history/artifacts, liveness, retention, exact cleanup scope, `git stash list`,
+claimed child-worktree, and explicit-hold checks may be finalized and removed
+through the native, non-forced operation without a separate operator approval
+(unmerged, uncertain, unused, conversation-only, and forced removals still
+require explicit operator authorization).
 
 1. **Complete.** The assignment is done and delivered through its required
    gates (review, CI, merge, release or deployment as its delivery bar
