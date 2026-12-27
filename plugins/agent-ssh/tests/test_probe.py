@@ -820,6 +820,28 @@ def test_sanitize_probe_error_prefixed_keys_spaced_home_multiline_and_truncation
     assert '"access_token":[REDACTED]' in json_and_url
     assert "https://[REDACTED]@proxy.example/connect" in json_and_url
 
+    negotiate = probe.sanitize_probe_error(
+        "proxy failed: Authorization: Negotiate SYNTHETIC_RESPONSE",
+        returncode=255,
+    )
+    assert "SYNTHETIC_RESPONSE" not in negotiate
+    assert "Negotiate" not in negotiate
+    assert "Authorization: [REDACTED]" in negotiate
+
+    digest = probe.sanitize_probe_error(
+        'Proxy-Authorization: Digest username="u", response="SYNTHETIC_DIGEST"',
+        returncode=255,
+    )
+    assert "SYNTHETIC_DIGEST" not in digest
+    assert "Proxy-Authorization: [REDACTED]" in digest
+
+    json_auth = probe.sanitize_probe_error(
+        '{"Authorization": "Negotiate SYNTHETIC_JSON_AUTH", "error": "denied"}',
+        returncode=255,
+    )
+    assert "SYNTHETIC_JSON_AUTH" not in json_auth
+    assert '"error": "denied"' in json_auth
+
 
 def test_probe_alias_detail_detects_permanent_error_in_earlier_multiline_stderr(
     monkeypatch: pytest.MonkeyPatch,

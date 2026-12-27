@@ -12,9 +12,16 @@ _MAX_DIAGNOSTIC_CHARS = 200
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _CRED_VALUE_RE = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;'\"]+)"""
+_QUOTED_VALUE_RE = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$))"""
+_AUTH_JSON_RE = re.compile(
+    rf"""(?i)(?<!\w)(["']?(?:proxy-)?authorization["']?\s*:\s*){_QUOTED_VALUE_RE}"""
+)
 _AUTH_HEADER_RE = re.compile(
-    r"""(?i)(?<!\w)(["']?authorization["']?\s*:\s*["']?(?:(?:bearer|basic)\s+)?|bearer\s+)"""
-    rf"""{_CRED_VALUE_RE}"""
+    rf"(?i)(?<!\w)((?:proxy-)?authorization\s*:\s*(?:bearer|basic)\s+|bearer\s+){_CRED_VALUE_RE}"
+)
+_AUTH_GENERIC_RE = re.compile(
+    r"(?i)(?<!\w)((?:proxy-)?authorization\s*:[ \t]*)"
+    r"(?![ \t]*(?:\[REDACTED\]|(?:bearer|basic)\s+\[REDACTED\]))[^\r\n]+"
 )
 _SECRET_KV_RE = re.compile(
     r"""(?i)(?<!\w)(["']?(?:[A-Za-z0-9_-]*[_-])?"""
@@ -120,7 +127,9 @@ def _redact_full_text(text: str) -> str:
     stripped = _ANSI_RE.sub("", text)
     redacted = _PEM_KEY_RE.sub("[REDACTED]", stripped)
     redacted = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", redacted)
+    redacted = _AUTH_JSON_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _AUTH_GENERIC_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", redacted)
     redacted = _TOKEN_PREFIX_RE.sub("[REDACTED]", redacted)
     return _HOME_PATH_RE.sub("~", redacted)
