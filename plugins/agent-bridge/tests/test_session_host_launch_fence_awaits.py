@@ -501,13 +501,13 @@ async def test_the_stranded_host_sweep_leaves_a_busy_session_to_its_operation(
 
     task = contextvars.Context().run(asyncio.get_running_loop().create_task, operation())
     await held.wait()
-    assert manager.sweep_stranded_hosts() == 0
+    assert await manager.sweep_stranded_hosts() == 0
     assert calls.calls == []
     kept = HostIndex(manager._host_index._path).get("s1")
     assert kept is not None and launch_identity(kept) == launch_identity(stranded)
     release.set()
     await task
-    assert manager.sweep_stranded_hosts() == 1
+    assert await manager.sweep_stranded_hosts() == 1
     assert HostIndex(manager._host_index._path).get("s1") is None
 
 
@@ -578,16 +578,16 @@ async def test_the_stranded_host_sweep_work_is_linear_and_signals_only_reapable_
     reaped = {"host_probe": 0, "child_probe": 0, "kill": size, "fence": 2 * size, "read": 2 * size}
     idle = dict.fromkeys(probes, 0)
     if roster == "healthy":
-        assert manager.sweep_stranded_hosts() == 0
+        assert await manager.sweep_stranded_hosts() == 0
         assert work.take() == probes
-        assert manager.sweep_stranded_hosts() == 0
+        assert await manager.sweep_stranded_hosts() == 0
         assert work.take() == probes
         assert len(manager._host_index.all()) == size
         return
     if roster == "retiring":
-        assert manager.sweep_stranded_hosts() == 0  # finished, not counted as stranded
+        assert await manager.sweep_stranded_hosts() == 0  # finished, not counted as stranded
         assert work.take() == reaped
-        assert manager.sweep_stranded_hosts() == 0
+        assert await manager.sweep_stranded_hosts() == 0
         assert work.take() == idle
         assert HostIndex(manager._host_index._path).all() == []
         return
@@ -607,14 +607,133 @@ async def test_the_stranded_host_sweep_work_is_linear_and_signals_only_reapable_
 
     task = contextvars.Context().run(asyncio.get_running_loop().create_task, operations())
     await held.wait()
-    assert manager.sweep_stranded_hosts() == 0
+    assert await manager.sweep_stranded_hosts() == 0
     assert work.take() == probes
     assert len(HostIndex(manager._host_index._path).all()) == size
     release.set()
     await task
-    assert manager.sweep_stranded_hosts() == size
+    assert await manager.sweep_stranded_hosts() == size
     assert work.take() == {**reaped, "host_probe": 2 * size, "child_probe": size}
     assert HostIndex(manager._host_index._path).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["startup", "sweep"])
+async def test_slow_background_reaps_yield_between_each_legacy_local_exit(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, operation: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    manager = session_manager
+    records = _roster(manager, 3, protocol_version=999)
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: False)
+    gaps: list[float] = []
+    signals: list[int] = []
+
+    def wait_for_exit(_pins: Any, _group: Any = None) -> bool:
+        signals.append(threading.get_ident())
+        time.sleep(0.20)
+        return True
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", wait_for_exit)
+
+    async def unrelated() -> None:
+        last = time.perf_counter()
+        while True:
+            await asyncio.sleep(0)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    ticker = asyncio.create_task(unrelated())
+    await asyncio.sleep(0)
+    try:
+        if operation == "startup":
+            await manager.reattach_session_hosts(recover_cold=False)
+        else:
+            assert await manager.sweep_stranded_hosts() == len(records)
+        await asyncio.sleep(0)
+    finally:
+        ticker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ticker
+    record_property("slow_reap_roster", len(records))
+    record_property("slow_reap_unrelated_max_gap_s", max(gaps))
+    assert len(signals) == len(records)
+    assert threading.get_ident() not in signals
+    assert max(gaps) < 0.15
+    assert not manager._host_index.all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orphan", [False, True], ids=["loaded", "orphan"])
+async def test_cancelled_sweep_holds_relaunch_until_legacy_worker_finishes(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, orphan: bool,
+) -> None:
+    from agent_bridge.session_manager import Session
+
+    manager = session_manager
+    (rec,) = _roster(manager, 1, protocol_version=999)
+    session = Session(rec.session_id, rec.session_id, _local(), "local:p")
+    if not orphan:
+        manager._sessions[rec.session_id] = session
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: False)
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def wait_for_exit(_pins: Any, _group: Any = None) -> bool:
+        loop.call_soon_threadsafe(entered.set)
+        return release.wait(5)
+
+    extant = asyncio.all_tasks()
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", wait_for_exit)
+    sweep: asyncio.Task[int] = asyncio.create_task(manager.sweep_stranded_hosts())
+    relaunch: asyncio.Task[Any] | None = None
+
+    async def admit() -> Any:
+        async with launch_lock_scope(session):
+            return await manager._admit_relaunch(session)
+
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for task in asyncio.all_tasks() - extant:
+            task.cancel()
+        if orphan:
+            manager._sessions[rec.session_id] = session
+        relaunch = asyncio.create_task(admit())
+        done, _ = await asyncio.wait({sweep, relaunch}, timeout=0.05)
+        assert not done
+        assert rec.session_id in manager._hosted_reap_tasks
+        assert manager._launch_lock_busy(rec.session_id)
+        assert await manager.sweep_stranded_hosts() == 0
+    finally:
+        release.set()
+        (outcome,) = await asyncio.gather(sweep, return_exceptions=True)
+        if relaunch is not None:
+            assert await asyncio.wait_for(relaunch, 2) is None
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert not manager._host_index.all()
+    assert not manager._hosted_reap_tasks and not manager._remote_reap_tasks
+
+
+@pytest.mark.asyncio
+async def test_background_lock_skips_a_waiter_between_release_and_handoff() -> None:
+    lock = SessionLaunchLock()
+    queued, acquired = asyncio.Event(), asyncio.Event()
+
+    async def acquire_next() -> None:
+        queued.set()
+        async with lock:
+            acquired.set()
+
+    async with lock:
+        waiter = asyncio.create_task(acquire_next())
+        await queued.wait()
+    assert not await lock.acquire_if_idle()
+    await waiter
+    assert acquired.is_set()
 
 
 @pytest.mark.asyncio
@@ -662,7 +781,7 @@ async def test_a_steady_state_sweep_keeps_unrelated_loop_work_responsive(
     samples: list[float] = []
     for _ in range(50):
         start = time.perf_counter()
-        assert manager.sweep_stranded_hosts() == 0
+        assert await manager.sweep_stranded_hosts() == 0
         samples.append(time.perf_counter() - start)
         await asyncio.sleep(0)
     done = True
@@ -701,12 +820,12 @@ async def test_a_reap_admits_its_launch_after_this_bridge_claimed_the_record(
     claimed = manager._host_index.get("s1")
     assert claimed is not None and claimed.owner_generation == manager._generation_id
     assert claimed != decided
-    assert manager._reap_unless_busy(decided, "claimed, then reaped")
+    assert await manager._reap_unless_busy(decided, "claimed, then reaped")
     assert HostIndex(manager._host_index._path).get("s1") is None
 
     replacement = replace(decided, nonce="new-launch")
     manager._host_index.register(replacement)
-    assert not manager._reap_unless_busy(decided, "a different launch")
+    assert not await manager._reap_unless_busy(decided, "a different launch")
     kept = HostIndex(manager._host_index._path).get("s1")
     assert kept is not None and launch_identity(kept) == launch_identity(replacement)
 
@@ -1693,7 +1812,7 @@ async def test_a_failure_after_signalling_is_a_pending_cleanup_obligation(
 
     monkeypatch.setattr(index, "_flush", flush)
     # The stranded-host pass finishes the committed retirement.
-    assert session_manager._finish_interrupted_retirements() == 1
+    assert await session_manager._finish_interrupted_retirements() == 1
     assert HostIndex(index._path).get("s1") is None
 
 

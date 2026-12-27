@@ -82,9 +82,11 @@ def far_side(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return _Proc()
 
     monkeypatch.setattr("agent_bridge.session_host.remote_reap.create_ssh_subprocess", spawn)
+    # This fixture starts after endpoint selection; it must not resolve an
+    # account for a synthetic CodeSpace before it can reach the SSH double.
     monkeypatch.setattr(
         "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
-        lambda endpoint: SSHConfig(host_alias="synthetic"),
+        lambda endpoint: SSHConfig(host_alias="synthetic", process_env={}),
     )
     return sent
 
@@ -179,7 +181,7 @@ async def test_attempts_are_capped_per_exact_launch_and_a_prune_does_not_reset_t
         await _settle(manager)
 
     manager._prune_dead_hosts()
-    manager.sweep_stranded_hosts()
+    await manager.sweep_stranded_hosts()
     _make_due(manager)
 
     assert await manager.retry_remote_retirements() == 0
@@ -195,7 +197,7 @@ async def test_an_orphan_retiring_record_is_retried_and_retired(
 ) -> None:
     manager._host_index.register(_retiring(_record()))
 
-    manager.sweep_stranded_hosts()
+    await manager.sweep_stranded_hosts()
     assert manager.heartbeat_work_pending()
     assert await manager.retry_remote_retirements() == 1
     await _settle(manager)
@@ -210,7 +212,7 @@ async def test_startup_notes_a_retiring_remote_record_for_the_heartbeat(
 ) -> None:
     manager._host_index.register(_retiring(_record()))
 
-    assert manager._finish_interrupted_retirements() == 0
+    assert await manager._finish_interrupted_retirements() == 0
     assert far_side["commands"] == []
     assert is_retiring(manager._host_index.get("s1"))
     assert manager.heartbeat_work_pending()
@@ -667,7 +669,7 @@ async def test_the_heartbeat_stops_this_daemons_handles_before_releasing_targets
     marked = _retiring(_record())
     if marked_by == "startup":
         manager._host_index.register(marked)
-        manager._finish_interrupted_retirements()
+        await manager._finish_interrupted_retirements()
     else:
         manager._host_index.register(_record())
         _other_writer(manager).register(marked)
@@ -911,7 +913,7 @@ async def test_an_interrupted_relaunch_retirement_is_finished_and_never_adopted(
     # A new daemon: its retirement book starts empty.
     vars(manager).pop("_remote_retirements")
     monkeypatch.setattr(manager, "_recover_remote_host_records", AsyncMock(return_value=0))
-    assert manager._finish_interrupted_retirements() == 0
+    assert await manager._finish_interrupted_retirements() == 0
     assert manager._retirement_book().pending(rec)
     far_side.pop("during")
     far_side["state"] = "gone"
@@ -998,7 +1000,7 @@ async def test_an_interrupted_stop_or_end_retirement_is_finished_and_never_adopt
     # A new daemon: its retirement book starts empty.
     vars(manager).pop("_remote_retirements")
     monkeypatch.setattr(manager, "_recover_remote_host_records", AsyncMock(return_value=0))
-    assert manager._finish_interrupted_retirements() == 0
+    assert await manager._finish_interrupted_retirements() == 0
     assert manager._retirement_book().pending(rec)
     far_side.pop("during")
     far_side["state"] = "gone"
