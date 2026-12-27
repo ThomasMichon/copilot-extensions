@@ -176,9 +176,18 @@ def test_evaluate_worktree_for_restore_enforces_fail_closed_safety_gates(
         head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
         observed_at=100.0,
     )
+    # Observed absence (mux_live=False) during post-resume settle does NOT block valid pre-resume snapshot.
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, mux_live=False), snapshot=stale_snap, **kwargs,
-    )["reason"] == "explicitly_stopped_mux"
+    )["eligible"] is True
+    # Durable explicit Stop marker DOES refuse even when a pre-resume snapshot exists.
+    restore.record_explicit_stop("demo-wt-1234", project="demo")
+    try:
+        assert restore.evaluate_worktree_for_restore(
+            _make_record(tmp_path, mux_live=False), snapshot=stale_snap, **kwargs,
+        )["reason"] == "explicitly_stopped_mux"
+    finally:
+        restore.clear_explicit_stop("demo-wt-1234", project="demo")
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, has_pending_handoff=True), **kwargs,
     )["reason"] == "pending_handoff"
@@ -636,6 +645,50 @@ def test_managed_pane_wrapper_propagates_nonzero_exit_for_remain_on_exit_failed(
         cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
     )
     assert standalone.returncode == 0
+
+
+def test_launch_same_head_restore_routes_through_final_launch_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import handoff_cli, launch_seed_exec, session_driver, session_model_state
+
+    tracking_dir = tmp_path / "tracking-admit"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    rec = _make_record(tmp_path, worktree_id="admit-wt-1")
+    yaml_path = tracking_dir / f"{rec.worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    deferred_calls: list[dict[str, Any]] = []
+    mux_calls: list[list[str]] = []
+
+    monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_kw: SimpleNamespace(error=None))
+    monkeypatch.setattr(session_model_state, "record_selection", lambda *_a, **_kw: None)
+    monkeypatch.setattr(handoff_cli, "_build_launch_cmd", lambda *_a, **_kw: ["copilot", "--allow-all"])
+    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(handoff_cli, "_build_env", lambda *_a, **_kw: {"DEMO": "1"})
+    monkeypatch.setattr(session_driver, "apply_saved", lambda *_a, **_kw: None)
+
+    def fake_deferred(cmd: list[str], path: Path, **kw: Any) -> list[str]:
+        deferred_calls.append({"cmd": cmd, "path": path, **kw})
+        return ["pwsh", "-File", "admitted-launch.ps1", "--", *cmd]
+
+    def fake_mux_new(_wt: str, _wd: str, cmd: list[str], _env: dict[str, str]) -> dict[str, Any]:
+        mux_calls.append(cmd)
+        return {"ok": True, "created": True, "session": "wt-admit-wt-1"}
+
+    monkeypatch.setattr(launch_seed_exec, "deferred_command", fake_deferred)
+    monkeypatch.setattr(sessions, "mux_new_session", fake_mux_new)
+
+    result = restore._launch_same_head_restore(object(), rec, HEAD_UUID)  # type: ignore[arg-type]
+    assert result["ok"] is True
+    assert len(deferred_calls) == 1
+    assert deferred_calls[0]["path"] == yaml_path
+    assert deferred_calls[0]["admission_only"] is True
+    assert deferred_calls[0]["native_resume_session"] == HEAD_UUID
+    assert deferred_calls[0]["mux"] is True
+    assert mux_calls and mux_calls[0][:3] == ["pwsh", "-File", "admitted-launch.ps1"]
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(

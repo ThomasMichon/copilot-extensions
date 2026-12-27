@@ -1,0 +1,233 @@
+"""Durable per-key restore receipts and explicit Stop markers for PSMux recovery."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from typing import Any
+
+from . import config as cfg
+
+_VALID_RECEIPT_STATES = frozenset({"uncertain", "restored"})
+
+
+class ReceiptStoreError(RuntimeError):
+    """Unreadable or corrupt receipt history; never treat as empty or overwrite."""
+
+
+def receipt_dir() -> Path:
+    return cfg.install_dir() / "psmux-restore"
+
+
+class RestoreReceiptStore:
+    """Independently atomic per-key receipt files preventing duplicate restores.
+
+    Each ``(worktree_id, head_session_id, resume_epoch)`` owns its own receipt
+    file so concurrent restores across repositories cannot overwrite each other.
+    Missing files mean no prior attempt; any unreadable, malformed, or schema-
+    mismatched file raises :class:`ReceiptStoreError` so restoration fails
+    closed without overwriting history or dispatching a duplicate.
+    """
+
+    def __init__(self, directory: Path | None = None) -> None:
+        self._directory = directory
+
+    @property
+    def directory(self) -> Path:
+        return self._directory if self._directory is not None else receipt_dir() / "receipts"
+
+    @staticmethod
+    def key(worktree_id: str, head_session_id: str, resume_epoch: int) -> str:
+        return f"{worktree_id}:{head_session_id}:{resume_epoch}"
+
+    def entry_path(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> Path:
+        digest = hashlib.sha256(
+            self.key(worktree_id, head_session_id, resume_epoch).encode("utf-8"),
+        ).hexdigest()
+        return self.directory / f"{digest}.json"
+
+    def _validate_entry(
+        self,
+        data: object,
+        *,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+    ) -> dict[str, Any]:
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or data.get("worktree_id") != worktree_id
+            or data.get("head_session_id") != head_session_id
+            or data.get("resume_epoch") != resume_epoch
+            or data.get("state") not in _VALID_RECEIPT_STATES
+        ):
+            raise ReceiptStoreError("Invalid or mismatched restore receipt schema")
+        return dict(data)
+
+    def get(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> dict[str, Any] | None:
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        try:
+            raw = target.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ReceiptStoreError(f"Unreadable restore receipt: {exc}") from exc
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ReceiptStoreError(f"Malformed restore receipt JSON: {exc}") from exc
+        return self._validate_entry(
+            data, worktree_id=worktree_id, head_session_id=head_session_id,
+            resume_epoch=resume_epoch,
+        )
+
+    def _write_temp(self, entry: dict[str, Any]) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".receipt-", suffix=".tmp", dir=str(self.directory),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(entry, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return Path(tmp_name)
+
+    def reserve_uncertain(
+        self,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+        *,
+        detail: str = "launch-dispatched",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically claim one attempt; returns ``(reserved, entry)``."""
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        entry: dict[str, Any] = {
+            "version": 1,
+            "worktree_id": worktree_id,
+            "head_session_id": head_session_id,
+            "resume_epoch": resume_epoch,
+            "state": "uncertain",
+            "detail": detail,
+            "updated_at": time.time(),
+        }
+        tmp = self._write_temp(entry)
+        try:
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                existing = self.get(worktree_id, head_session_id, resume_epoch)
+                if existing is None:
+                    raise ReceiptStoreError("Restore receipt vanished during conflict check")
+                return False, existing
+            except OSError as exc:
+                raise ReceiptStoreError(f"Could not reserve restore receipt: {exc}") from exc
+            return True, entry
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def mark_restored(
+        self,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+        *,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """Atomically upgrade one reserved receipt file to ``restored``."""
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        entry: dict[str, Any] = {
+            "version": 1,
+            "worktree_id": worktree_id,
+            "head_session_id": head_session_id,
+            "resume_epoch": resume_epoch,
+            "state": "restored",
+            "detail": detail,
+            "updated_at": time.time(),
+        }
+        tmp = self._write_temp(entry)
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise ReceiptStoreError(f"Could not update restore receipt: {exc}") from exc
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return entry
+
+
+def _stop_marker_path(project: str | None, worktree_id: str) -> Path:
+    scope = f"{project or ''}:{worktree_id}"
+    digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    return receipt_dir() / "stops" / f"{digest}.json"
+
+
+def record_explicit_stop(
+    worktree_id: str, *, project: str | None = None, head_session_id: str | None = None,
+) -> None:
+    """Record durable operator Stop intent separate from observed mux absence."""
+    try:
+        effective_project = project or cfg.project_name()
+        target = _stop_marker_path(effective_project, worktree_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1, "worktree_id": worktree_id, "project": effective_project,
+            "head_session_id": head_session_id, "stopped_at": time.time(),
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def clear_explicit_stop(worktree_id: str, *, project: str | None = None) -> None:
+    """Clear explicit Stop marker once a worktree is live again."""
+    try:
+        effective_project = project or cfg.project_name()
+        _stop_marker_path(effective_project, worktree_id).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def has_explicit_stop(worktree_id: str, *, project: str | None = None) -> bool:
+    """True if an explicit Stop marker exists (or fails closed when unreadable)."""
+    effective_project = project or cfg.project_name()
+    target = _stop_marker_path(effective_project, worktree_id)
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return True
+    return not isinstance(data, dict) or data.get("worktree_id") == worktree_id

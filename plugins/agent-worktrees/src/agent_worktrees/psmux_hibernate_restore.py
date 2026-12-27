@@ -27,12 +27,9 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-import hashlib
-import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 import time
 from typing import Any
 from uuid import UUID
@@ -46,6 +43,7 @@ from . import (
     bridge_acquisition_launch,
     config as cfg,
     embody_resume,
+    launch_seed_exec,
     launch_seed_state,
     project_context,
     reclaim,
@@ -55,6 +53,14 @@ from . import (
     status_monitor_runtime,
     tracking,
 )
+from .psmux_restore_store import (
+    ReceiptStoreError as ReceiptStoreError,
+    RestoreReceiptStore as RestoreReceiptStore,
+    clear_explicit_stop as clear_explicit_stop,
+    has_explicit_stop as has_explicit_stop,
+    receipt_dir as _receipt_dir,
+    record_explicit_stop as record_explicit_stop,
+)
 from .session_liveness import session_liveness
 
 CONTRACT = "agent-worktrees.psmux-hibernate-restore.v1"
@@ -62,11 +68,6 @@ _RESTORE_ENV = "AGENT_WORKTREES_PSMUX_RESTORE"
 _OFF = frozenset({"0", "false", "no", "off"})
 _DEFAULT_SETTLE_DELAY_S = 10.0
 _MAX_SNAPSHOT_AGE_S = 86400.0
-_VALID_RECEIPT_STATES = frozenset({"uncertain", "restored"})
-
-
-class ReceiptStoreError(RuntimeError):
-    """Unreadable or corrupt receipt history; never treat as empty or overwrite."""
 
 
 def restore_enabled() -> bool:
@@ -75,10 +76,6 @@ def restore_enabled() -> bool:
         os.environ.get(_RESTORE_ENV, "").strip().lower() not in _OFF
         and not (_receipt_dir() / "DISABLED").exists()
     )
-
-
-def _receipt_dir() -> Path:
-    return cfg.install_dir() / "psmux-restore"
 
 
 def read_windows_sleep_bias() -> int | None:
@@ -128,156 +125,6 @@ class LiveMuxSnapshot:
     observed_at: float
     yaml_mtime_ns: int = 0
     yaml_size: int = 0
-
-
-class RestoreReceiptStore:
-    """Independently atomic per-key receipt files preventing duplicate restores.
-
-    Each ``(worktree_id, head_session_id, resume_epoch)`` owns its own receipt
-    file so concurrent restores across repositories cannot overwrite each other.
-    Missing files mean no prior attempt; any unreadable, malformed, or schema-
-    mismatched file raises :class:`ReceiptStoreError` so restoration fails
-    closed without overwriting history or dispatching a duplicate.
-    """
-
-    def __init__(self, directory: Path | None = None) -> None:
-        self._directory = directory
-
-    @property
-    def directory(self) -> Path:
-        return self._directory if self._directory is not None else _receipt_dir() / "receipts"
-
-    @staticmethod
-    def key(worktree_id: str, head_session_id: str, resume_epoch: int) -> str:
-        return f"{worktree_id}:{head_session_id}:{resume_epoch}"
-
-    def entry_path(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> Path:
-        digest = hashlib.sha256(
-            self.key(worktree_id, head_session_id, resume_epoch).encode("utf-8"),
-        ).hexdigest()
-        return self.directory / f"{digest}.json"
-
-    def _validate_entry(
-        self,
-        data: object,
-        *,
-        worktree_id: str,
-        head_session_id: str,
-        resume_epoch: int,
-    ) -> dict[str, Any]:
-        if (
-            not isinstance(data, dict)
-            or data.get("version") != 1
-            or data.get("worktree_id") != worktree_id
-            or data.get("head_session_id") != head_session_id
-            or data.get("resume_epoch") != resume_epoch
-            or data.get("state") not in _VALID_RECEIPT_STATES
-        ):
-            raise ReceiptStoreError("Invalid or mismatched restore receipt schema")
-        return dict(data)
-
-    def get(self, worktree_id: str, head_session_id: str, resume_epoch: int) -> dict[str, Any] | None:
-        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
-        try:
-            raw = target.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise ReceiptStoreError(f"Unreadable restore receipt: {exc}") from exc
-        try:
-            data = json.loads(raw)
-        except ValueError as exc:
-            raise ReceiptStoreError(f"Malformed restore receipt JSON: {exc}") from exc
-        return self._validate_entry(
-            data, worktree_id=worktree_id, head_session_id=head_session_id,
-            resume_epoch=resume_epoch,
-        )
-
-    def _write_temp(self, entry: dict[str, Any]) -> Path:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".receipt-", suffix=".tmp", dir=str(self.directory),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(entry, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        return Path(tmp_name)
-
-    def reserve_uncertain(
-        self,
-        worktree_id: str,
-        head_session_id: str,
-        resume_epoch: int,
-        *,
-        detail: str = "launch-dispatched",
-    ) -> tuple[bool, dict[str, Any]]:
-        """Atomically claim one attempt; returns ``(reserved, entry)``."""
-        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
-        entry: dict[str, Any] = {
-            "version": 1,
-            "worktree_id": worktree_id,
-            "head_session_id": head_session_id,
-            "resume_epoch": resume_epoch,
-            "state": "uncertain",
-            "detail": detail,
-            "updated_at": time.time(),
-        }
-        tmp = self._write_temp(entry)
-        try:
-            try:
-                os.link(tmp, target)
-            except FileExistsError:
-                existing = self.get(worktree_id, head_session_id, resume_epoch)
-                if existing is None:
-                    raise ReceiptStoreError("Restore receipt vanished during conflict check")
-                return False, existing
-            except OSError as exc:
-                raise ReceiptStoreError(f"Could not reserve restore receipt: {exc}") from exc
-            return True, entry
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-    def mark_restored(
-        self,
-        worktree_id: str,
-        head_session_id: str,
-        resume_epoch: int,
-        *,
-        detail: str = "",
-    ) -> dict[str, Any]:
-        """Atomically upgrade one reserved receipt file to ``restored``."""
-        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
-        entry: dict[str, Any] = {
-            "version": 1,
-            "worktree_id": worktree_id,
-            "head_session_id": head_session_id,
-            "resume_epoch": resume_epoch,
-            "state": "restored",
-            "detail": detail,
-            "updated_at": time.time(),
-        }
-        tmp = self._write_temp(entry)
-        try:
-            os.replace(tmp, target)
-        except OSError as exc:
-            raise ReceiptStoreError(f"Could not update restore receipt: {exc}") from exc
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        return entry
 
 
 def _canonical_uuid(value: str | None) -> bool:
@@ -373,7 +220,10 @@ def evaluate_worktree_for_restore(
         if snapshot.head_session_id != head_id or snapshot.head_revision != record.head_revision:
             return {**base, "reason": "head_changed"}
 
-    if record.mux_live is False:
+    if has_explicit_stop(record.worktree_id, project=record.repo):
+        return {**base, "reason": "explicitly_stopped_mux"}
+
+    if snapshot is None and record.mux_live is False:
         return {**base, "reason": "explicitly_stopped_mux"}
 
     prior_live_proof = bool(
@@ -473,8 +323,17 @@ def _launch_same_head_restore(
         work_dir=record.worktree_path,
     )
     session_driver.apply_saved(env, record)
+    yaml_path = cfg.tracking_dir(record.repo) / f"{record.worktree_id}.yaml"
+    admitted_command = launch_seed_exec.deferred_command(
+        command,
+        yaml_path,
+        admission_only=True,
+        native_resume_session=head_session_id,
+        environment=env,
+        mux=True,
+    )
     return sessions.mux_new_session(
-        record.worktree_id, record.worktree_path, command, env,
+        record.worktree_id, record.worktree_path, admitted_command, env,
     )
 
 
@@ -606,6 +465,7 @@ def restore_worktree_mux(
                     "resume_epoch": resume_epoch, "reason": f"launch_uncertain:{exc}",
                 }
             if launch_result.get("ok") is True and launch_result.get("created") is not False:
+                clear_explicit_stop(worktree_id, project=fresh.repo)
                 try:
                     store.mark_restored(
                         worktree_id, head_id, resume_epoch,
@@ -817,6 +677,7 @@ class ResidentPsmuxResumeRestorer:
                     self._tracked_live.pop(resolved_wt, None)
                     continue
                 assert head_id is not None
+                clear_explicit_stop(resolved_wt, project=project)
                 self._tracked_live[resolved_wt] = LiveMuxSnapshot(
                     worktree_id=resolved_wt,
                     project=project,

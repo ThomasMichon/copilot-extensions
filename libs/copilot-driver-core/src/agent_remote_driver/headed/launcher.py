@@ -229,30 +229,34 @@ class _PaneChild:
     async def wait(self) -> int:
         await self.started.wait()
         assert self.proc is not None
-        while (result := self.proc.poll()) is None:
-            await asyncio.sleep(0.05)
-        if not self._terminating and self._session_id and sys.platform == "win32":
-            from . import survivor_wait
+        try:
+            while (result := self.proc.poll()) is None:
+                await asyncio.sleep(0.05)
+            if not self._terminating and self._session_id and sys.platform == "win32":
+                from . import survivor_wait
 
-            self._survivor_waiting = True
-            try:
-                survivor_rc = await survivor_wait.wait_for_session_survivors(
-                    self._session_id,
-                    exited_pid=self.proc.pid,
-                    launched_birth=self._launched_birth,
-                    stop_requested=lambda: self._terminating,
-                    session_state_root=self._session_state_root,
-                    on_survivor=self._record_survivor,
-                )
-                if survivor_rc is not None:
-                    result = survivor_rc
-                    self._logical_returncode = survivor_rc
-            finally:
-                self._survivor_waiting = False
-                self._survivor_alive = False
-        if self.job is not None or self._cleanup_task is not None:
-            await self._finish_handoff()
-        return result
+                self._survivor_waiting = True
+                try:
+                    survivor_rc = await survivor_wait.wait_for_session_survivors(
+                        self._session_id,
+                        exited_pid=self.proc.pid,
+                        launched_birth=self._launched_birth,
+                        stop_requested=lambda: self._terminating,
+                        session_state_root=self._session_state_root,
+                        on_survivor=self._record_survivor,
+                    )
+                    if survivor_rc is not None:
+                        result = survivor_rc
+                        self._logical_returncode = survivor_rc
+                finally:
+                    self._survivor_waiting = False
+                    self._survivor_alive = False
+            if self.job is not None or self._cleanup_task is not None:
+                await self._finish_handoff()
+            return result
+        finally:
+            self._survivor_waiting = False
+            self._survivor_alive = False
 
     async def _finish_handoff(self) -> None:
         from agent_procutil.owned_process import OwnedCleanupError
@@ -288,6 +292,7 @@ class _PaneChild:
 
     async def terminate(self) -> None:
         self._terminating = True
+        self._survivor_alive = False
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
         elif self.proc is not None and self.proc.poll() is None:

@@ -389,6 +389,90 @@ async def test_survivor_handshake_after_shim_exit_before_wait_poll_and_crash_exi
     assert child.returncode == 17
 
 
+@pytest.mark.asyncio
+async def test_stale_lock_reused_pid_handle_failure_and_terminate_clear_survivor_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from typing import cast
+    from agent_remote_driver.headed.backend import HeadedBackend
+    from agent_remote_driver.session_host.host import ChildProcess, SessionHost
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    session_id = "44444444-5555-4666-8777-888888888888"
+    state_dir = tmp_path / session_id
+    state_dir.mkdir()
+    stale_lock = state_dir / "inuse.7000.lock"
+    stale_lock.write_text("7000", encoding="utf-8")
+    # Backdate lock mtime to 60s before the reused Copilot PID's creation time.
+    old_mtime = 1_700_000_000.0
+    os.utime(stale_lock, (old_mtime, old_mtime))
+    reused_birth_ft = int((old_mtime + 60.0) * 10_000_000) + survivor_wait._WINDOWS_EPOCH_DIFF_100NS
+    outer_birth_ft = reused_birth_ft - 10_000_000
+
+    reused_inspect = lambda pid: (
+        (True, reused_birth_ft, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe")
+        if pid == 7000
+        else (False, None, None)
+    )
+    # Finding 1 (Pass 4): stale lock with newer reused Copilot PID must be rejected by both checks.
+    assert survivor_wait.find_live_session_copilot(
+        session_id, min_birth_filetime=outer_birth_ft, session_state_root=tmp_path,
+        inspect_process=reused_inspect,
+    ) is None
+    assert survivor_wait.verify_session_copilot_pid(
+        session_id, 7000, min_birth_filetime=outer_birth_ft, session_state_root=tmp_path,
+        inspect_process=reused_inspect,
+    ) is None
+
+    # Finding 5 (Pass 4): handle acquisition failure after discovery returns nonzero 1 (never 0).
+    fresh_lock = state_dir / "inuse.7001.lock"
+    fresh_lock.write_text("7001", encoding="utf-8")
+    fresh_mtime = fresh_lock.stat().st_mtime
+    fresh_birth_ft = int((fresh_mtime - 1.0) * 10_000_000) + survivor_wait._WINDOWS_EPOCH_DIFF_100NS
+    calls = [0]
+
+    def one_shot_inspect(pid: int) -> tuple[bool, int | None, str | None]:
+        if pid == 7001:
+            calls[0] += 1
+            if calls[0] == 1:
+                return True, fresh_birth_ft, r"C:\Users\demo\AppData\Local\GitHubCopilotCLI\copilot.exe"
+        return False, None, None
+
+    monkeypatch.setattr(survivor_wait, "_inspect_windows_process", one_shot_inspect)
+    monkeypatch.setattr(survivor_wait, "_open_verified_windows_handle", lambda _p, _b: None)
+    rc = await survivor_wait.wait_for_session_survivors(
+        session_id,
+        exited_pid=1000,
+        launched_birth=str(fresh_birth_ft - 5_000_000),
+        stop_requested=lambda: False,
+        poll_interval=0.005,
+        session_state_root=tmp_path,
+    )
+    assert rc == 1
+
+    # Finding 4 (Pass 4): explicit terminate() after survivor admission clears _survivor_alive.
+    monkeypatch.setattr(launcher, "process_start_time", lambda _pid: str(fresh_birth_ft - 5_000_000))
+    child = launcher._PaneChild(session_id=session_id)
+    killed = [False]
+    fake_proc = SimpleNamespace(
+        pid=1000,
+        poll=lambda: -9 if killed[0] else None,
+        kill=lambda: killed.__setitem__(0, True),
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+    child.launch(["copilot", "--resume", session_id])
+    child._record_survivor(7001, fresh_birth_ft)
+    assert child.returncode is None
+
+    backend = HeadedBackend(child, session_id=session_id, nonce="e" * 64)
+    host = SessionHost(cast(ChildProcess, backend), nonce="f" * 64, lifetime_policy="cli")
+    assert host.child_alive is True
+    await asyncio.wait_for(host._terminate_child(), timeout=1.0)
+    assert child.returncode == -9
+    assert host.child_alive is False
+
+
 def test_session_host_bundle_includes_survivor_wait_module(tmp_path: Path) -> None:
     archive, _digest = bundle.build_session_host_bundle(tmp_path)
     with zipfile.ZipFile(archive) as zf:
