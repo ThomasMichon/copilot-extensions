@@ -43,6 +43,22 @@ class _LockedLedger(Protocol):
     def update(self, key: str, **fields: Any) -> None: ...
 
 
+def _is_vote_update(row: JsonRow) -> bool:
+    props = row.get("properties")
+    return isinstance(props, dict) and _property_value(props, "CodeReviewThreadType") == "VoteUpdate"
+
+
+def _row_comments(row: JsonRow) -> list[JsonRow]:
+    comments = row.get("comments")
+    if _is_vote_update(row):
+        return [c for c in comments if isinstance(c, dict)] if isinstance(comments, list) else []
+    if comments is None:
+        return []
+    if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
+        raise RemediationError("Native discussion comment evidence is invalid")
+    return comments
+
+
 def _property_value(properties: object, key: str) -> Any:
     return cast(Callable[[object, str], Any], property_value)(properties, key)
 
@@ -217,7 +233,11 @@ class Remediator:
 
     def threads(self) -> tuple[JsonRow, ...]:
         rows = complete(self.reader.threads())
-        ids = [positive(row.get("id"), "Thread identity") for row in rows]
+        ids: list[int] = []
+        for row in rows:
+            if _is_vote_update(row) and row.get("id") is None:
+                continue
+            ids.append(positive(row.get("id"), "Thread identity"))
         if len(set(ids)) != len(ids):
             raise RemediationError("Native thread identities are ambiguous")
         return rows
@@ -290,9 +310,14 @@ class Remediator:
 
     @staticmethod
     def marker_threads(rows: Iterable[JsonRow], marker: str) -> list[int]:
-        return sorted(row["id"] for row in rows if any(
-            marker in str(comment.get("content") or "")
-            for comment in row.get("comments") or []))
+        return sorted(
+            positive(row.get("id"), "Thread identity")
+            for row in rows
+            if any(
+                isinstance(comment, dict) and marker in str(comment.get("content") or "")
+                for comment in _row_comments(row)
+            )
+        )
 
     def requeue(self, selector: str, *, expected_head: str, reason: str,
                 evidence: str = "") -> JsonRow:
@@ -338,7 +363,7 @@ class Remediator:
                                          + self.marker_threads(rows, legacy)))
                     if not winners or winners[0] != own:
                         raise RemediationError("Earlier cross-venue reservation won; no requeue")
-                    note = next(row for row in rows if row["id"] == own)
+                    note = next(row for row in rows if row.get("id") == own)
                     if note.get("status") not in ("closed", 4):
                         raise RemediationError("Evidence thread must be closed before requeue")
                 if self.policy(selector, expected_head, reason) != selected:
@@ -360,7 +385,7 @@ class Remediator:
 
     def fresh_thread(self, thread: int) -> JsonRow:
         rows = self.threads()
-        matches = [row for row in rows if row["id"] == thread]
+        matches = [row for row in rows if row.get("id") == thread]
         if len(matches) != 1:
             raise RemediationError("Discussion thread is unavailable or ambiguous")
         row = matches[0]
@@ -395,9 +420,12 @@ class Remediator:
             if prior and prior["request_hash"] != request_hash:
                 raise RemediationError("Idempotency key already binds a different reply")
             row = self.fresh_thread(thread)
-            marked = [(native["id"], comment) for native in self.threads()
-                      for comment in native.get("comments") or []
-                      if prefix in str(comment.get("content") or "")]
+            marked = [
+                (native.get("id"), comment)
+                for native in self.threads()
+                for comment in _row_comments(native)
+                if isinstance(comment, dict) and prefix in str(comment.get("content") or "")
+            ]
             if marked:
                 if (len(marked) != 1 or marked[0][0] != thread
                         or marked[0][1].get("content") != content
