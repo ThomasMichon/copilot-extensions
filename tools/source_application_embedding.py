@@ -32,7 +32,9 @@ def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> 
         manifest = root / "pyproject.toml"
         if not manifest.is_file():
             continue
-        project = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]
+        project = tomllib.loads(manifest.read_text(encoding="utf-8")).get("project")
+        if not isinstance(project, dict) or not isinstance(project.get("name"), str) or not project["name"]:
+            raise ValueError("Frozen runtime package input has no ordinary project name")
         if project.get("name") == _INSTALLER_PROCESS_OWNER:
             owners.append(root)
     if (
@@ -114,16 +116,26 @@ def _notices(library: Path, project: dict[str, Any]) -> dict[str, Path]:
     return files
 
 
-def _add_members(
-    library: Path, project: dict[str, Any], settings: dict[str, Any],
-    taken: set[str], members: dict[str, Path], package_data: dict[str, Any],
-) -> None:
-    base = library / "src"
+def _reserve_import_roots(base: Path, taken: set[str]) -> list[Path]:
     roots = sorted(path for path in base.iterdir() if path.is_dir() and path.name.isidentifier())
     if not roots or any(not (root / "__init__.py").is_file() for root in roots):
         raise ValueError("embedded library has no ordinary import roots")
     if any(path.is_file() and path.suffix in {".py", ".pyi"} for path in base.iterdir()):
         raise ValueError("embedded library has unsupported top-level modules")
+    for root in roots:
+        key = root.name.casefold()
+        if key in taken:
+            raise ValueError(f"embedded library package collides: {root.name}")
+        taken.add(key)
+    return roots
+
+
+def _add_members(
+    library: Path, project: dict[str, Any], settings: dict[str, Any],
+    taken: set[str], members: dict[str, Path], package_data: dict[str, Any],
+) -> None:
+    base = library / "src"
+    roots = _reserve_import_roots(base, taken)
     files = {
         path.relative_to(base).as_posix(): path
         for root in roots for path in root.rglob("*")
@@ -131,10 +143,6 @@ def _add_members(
     }
     notices = _notices(library, project)
     for root in roots:
-        key = root.name.casefold()
-        if not root.name.isidentifier() or key in taken:
-            raise ValueError(f"embedded library package collides or is invalid: {root.name}")
-        taken.add(key)
         for name, path in notices.items():
             member = f"{root.name}/{name}"
             if files.setdefault(member, path) != path:
@@ -268,6 +276,7 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
             raise ValueError(f"application setuptools minimum is too low for embedded library: {name}")
         _same_sources(directory, metadata.get("tool", {}).get("uv", {}).get("sources", {}), libraries)
         if name in retained:
+            _reserve_import_roots(directory / "src", taken)
             continue
         projects[name] = project
         _add_members(directory, project, settings, taken, members, package_data)

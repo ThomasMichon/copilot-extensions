@@ -471,6 +471,38 @@ def test_future_frozen_input_app_is_not_emitted_without_one_process_owner(
     assert not (candidate / "apps" / embedding_app.name).exists()
 
 
+def test_frozen_input_package_without_project_metadata_fails_only_its_application(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "scripts/installer_source_build.py", "raise AssertionError('must stay inert')\n")
+    _write(plugin, "libs/beta/pyproject.toml", '[build-system]\nrequires = ["setuptools"]\n')
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "no ordinary project name" in line for line in report), report
+    assert not (candidate / "apps/agent-example").exists()
+    assert (candidate / "apps/worktree-manager/pyproject.toml").is_file()
+
+
+@pytest.mark.parametrize("also_in", ["src", "libs/alpha/src"])
+def test_retained_process_owner_import_cannot_also_be_embedded(
+    candidate: Path, embedding_app: Path, also_in: str,
+) -> None:
+    manifest = embedding_app / "pyproject.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        "[tool.uv.sources]\n", '[tool.uv.sources]\nagent-procutil = {path = "libs/agent-procutil"}\n',
+    ), encoding="utf-8")
+    owner = embedding_app / "libs/agent-procutil"
+    _write(owner, "pyproject.toml", (
+        '[build-system]\nrequires = ["setuptools>=83"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "agent-procutil"\nversion = "1"\nrequires-python = ">=3.11"\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+    ))
+    _write(owner, "src/agent_procutil/__init__.py", "VALUE = 'owned'\n")
+    _write(embedding_app, f"{also_in}/agent_procutil/__init__.py", "VALUE = 'duplicate'\n")
+    shutil.copytree(owner, candidate / "libs/agent-procutil")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "package collides: agent_procutil" in line for line in report), report
+    assert not (candidate / "apps/agent-example").exists()
+
+
 @pytest.fixture
 def emitted_index(candidate: Path) -> Path:
     from materialize_main import materialize_uv_editable_ref_into
