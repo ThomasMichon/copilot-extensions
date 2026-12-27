@@ -27,9 +27,9 @@ _TRUST_MIRROR = r"https://(?:tuf-repo\.github\.com|tuf-repo-cdn\.sigstore\.dev)/
 _TRANSIENT_TRUST_FETCH = re.compile(
     r"^Failed to verify the TUF repository: "
     r"(?:failed to create TUF client|failed to retrieve trusted root trusted_root\.json via TUF): "
-    rf".*(?:failed to download {_TRUST_MIRROR}, http status code: 5[0-9]{{2}}|"
+    rf".*(?:failed to download {_TRUST_MIRROR}, http status code: (?P<status>5[0-9]{{2}})|"
     rf'Get "{_TRUST_MIRROR}": .*'
-    r"(?:context deadline exceeded(?: \(Client\.Timeout exceeded while awaiting headers\))?|"
+    r"(?P<network>context deadline exceeded(?: \(Client\.Timeout exceeded while awaiting headers\))?|"
     r"i/o timeout|TLS handshake timeout|connection reset by peer|connection refused|"
     r"temporary failure in name resolution|unexpected EOF|EOF))$"
 )
@@ -74,6 +74,7 @@ def _refresh_trust_metadata(
     remaining = deadline - time.monotonic()
     if remaining <= 0 or not _TRUST_REFRESH_LOCK.acquire(timeout=remaining):
         return False
+    last_failure = None
     try:
         current = _last_trust_refresh
         if (
@@ -83,23 +84,32 @@ def _refresh_trust_metadata(
             return time.monotonic() < deadline
         for delay in (0.0, *_TRUST_FETCH_BACKOFF):
             if deadline - time.monotonic() <= delay:
-                return False
+                break
             if delay:
                 time.sleep(delay)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return False
+                break
             try:
                 result = invoke(argv, verification=True, timeout=min(_TRUST_FETCH_TIMEOUT, remaining))
             except subprocess.TimeoutExpired:
+                last_failure = "trust fetch subprocess timed out"
                 continue
             if result.returncode == 0:
                 if cache is not None:
                     _last_trust_refresh = (invoke, cache)
                 return True
-            if result.returncode != 1 or not _TRANSIENT_TRUST_FETCH.fullmatch(result.stderr.strip()):
+            transient = _TRANSIENT_TRUST_FETCH.fullmatch(result.stderr.strip())
+            if result.returncode != 1 or transient is None:
                 _check(result)
-        raise PromotionArtifactError("Sigstore trust metadata fetch exhausted its transport retry budget")
+            else:
+                status = transient["status"]
+                last_failure = f"HTTP {status}" if status else transient["network"]
+        if last_failure is not None:
+            raise PromotionArtifactError(
+                f"Sigstore trust metadata fetch exhausted its transport retry budget; last failure: {last_failure}"
+            )
+        return False
     finally:
         _TRUST_REFRESH_LOCK.release()
 

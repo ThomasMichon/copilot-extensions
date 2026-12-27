@@ -10,27 +10,35 @@ import subprocess
 import sys
 import time
 import zipfile
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
+from typing import Any, NoReturn, cast
 
 import core_release_inputs as intake
 import promote_release as promotion
 import pytest
+from core_release_inputs import CoreReleaseInputs, retain_released_core
+from installer_dependency_policy import _temporary_inputs
 from runtime_profile import ProfileError
-from test_core_native_delivery import _fixture_git
+from test_core_native_delivery import _fixture_git as fixture_git
 from test_core_native_delivery import delivery as original_delivery
-from test_core_release_inputs import DEV, release  # noqa: F401
+from test_core_release_inputs import DEV, Delivery, Release, release  # noqa: F401
+from test_promotion_artifact_readiness import HostedRelease
 
 ROOT = Path(__file__).resolve().parents[1]
+SelectedRelease = tuple[ModuleType, HostedRelease, list[str], dict[str, Any], Path, dict[str, Any], str]
+_fixture_git = cast(Callable[..., str], fixture_git)
 
 
 @pytest.fixture
-def delivery(tmp_path, monkeypatch, request):
+def delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Delivery:
     import test_core_python_artifacts as fixtures
 
-    original = fixtures._fixture
+    original = cast(Callable[[Path], Path], fixtures._fixture)
 
-    def tracked_fixture(root):
+    def tracked_fixture(root: Path) -> Path:
         source = original(root)
         for directory in sorted(root.rglob("*")):
             if directory.is_dir() and not any(directory.iterdir()):
@@ -38,11 +46,12 @@ def delivery(tmp_path, monkeypatch, request):
         return source
 
     monkeypatch.setattr(fixtures, "_fixture", tracked_fixture)
-    return original_delivery.__wrapped__(tmp_path, monkeypatch, request)
+    invoke = cast(Callable[..., Delivery], inspect.unwrap(original_delivery))
+    return invoke(tmp_path, monkeypatch, request)
 
 
 @pytest.fixture
-def selected_release(tmp_path, monkeypatch, release):  # noqa: F811
+def selected_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: Release) -> SelectedRelease:  # noqa: F811
     git = shutil.which("git")
     if git is None:
         pytest.skip("git is required")
@@ -69,8 +78,12 @@ def selected_release(tmp_path, monkeypatch, release):  # noqa: F811
     data = json.dumps(index).encode()
     index_asset.update(payload=data, size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
 
-    def verify(path, *, repository, signer_digest, source_digest, source_ref, runner):
+    def verify(
+        path: Path, *, repository: str, signer_digest: str, source_digest: str,
+        source_ref: str, runner: Callable[..., subprocess.CompletedProcess[Any]], deadline: float,
+    ) -> None:
         assert path.read_bytes() == server.assets[path.name]["payload"]
+        assert deadline == options["deadline"]
         assert (repository, signer_digest, source_digest, source_ref) == (
             "example/plugins", commit, commit, "refs/heads/main",
         )
@@ -95,15 +108,17 @@ def selected_release(tmp_path, monkeypatch, release):  # noqa: F811
     return producer, server, proofs, entry, state, options, git
 
 
-def test_released_core_is_retained_and_staged_through_real_producer(selected_release, monkeypatch):
+def test_released_core_is_retained_and_staged_through_real_producer(
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import core_release_delivery as orchestration
 
     producer, server, proofs, entry, state, options, _git = selected_release
     state.write_text(json.dumps({"last_promotion": {"dev_head": "f" * 40}}), encoding="utf-8")
-    original = producer._build_from_snapshot
-    held = []
+    original = cast(Callable[..., dict[str, Any]], producer._build_from_snapshot)
+    held: list[Path] = []
 
-    def observe(*args, **kwargs):
+    def observe(*args: Any, **kwargs: Any) -> dict[str, Any]:
         selected = inspect.signature(original).bind(*args, **kwargs).arguments
         index, wheels = selected["artifact_index"], selected["wheel_dir"]
         assert index.is_file() and any(wheels.iterdir())
@@ -125,8 +140,8 @@ def test_released_core_is_retained_and_staged_through_real_producer(selected_rel
 
 @pytest.mark.parametrize("kind", ["missing", "malformed", "duplicate", "bad-dev"])
 def test_release_delivery_refuses_unusable_committed_state_before_network(
-    selected_release, kind,
-):
+    selected_release: SelectedRelease, kind: str,
+) -> None:
     import core_release_delivery as orchestration
 
     _producer, server, _proofs, _entry, state, options, git = selected_release
@@ -150,7 +165,7 @@ def test_release_delivery_refuses_unusable_committed_state_before_network(
     assert not server.calls and not options["destination"].exists()
 
 
-def test_release_delivery_rejects_source_outside_selected_main_before_network(selected_release):
+def test_release_delivery_rejects_source_outside_selected_main_before_network(selected_release: SelectedRelease) -> None:
     import core_release_delivery as orchestration
 
     _producer, server, _proofs, _entry, _state, options, git = selected_release
@@ -163,7 +178,9 @@ def test_release_delivery_rejects_source_outside_selected_main_before_network(se
     assert not server.calls and not options["destination"].exists()
 
 
-def test_source_selection_ignores_foreign_git_selectors(selected_release, monkeypatch, tmp_path):
+def test_source_selection_ignores_foreign_git_selectors(
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     import core_release_delivery as orchestration
 
     _producer, server, _proofs, _entry, _state, options, git = selected_release
@@ -187,21 +204,24 @@ def test_source_selection_ignores_foreign_git_selectors(selected_release, monkey
     assert foreign_index.read_bytes() == original
 
 
-def test_source_git_timeout_is_a_clean_refusal(selected_release, monkeypatch):
+def test_source_git_timeout_is_a_clean_refusal(
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import core_release_delivery as orchestration
+    import prepare_runtime_source
 
     _producer, server, _proofs, _entry, _state, options, _git = selected_release
 
-    def timeout(*_args, **_kwargs):
+    def timeout(*_args: object, **_kwargs: object) -> NoReturn:
         raise subprocess.TimeoutExpired("git", 1)
 
-    monkeypatch.setattr(orchestration.source, "_git", timeout)
+    monkeypatch.setattr(prepare_runtime_source, "_git", timeout)
     with pytest.raises(ProfileError, match="source Git.*timed out"):
         orchestration.prepare_release_delivery(**options)
     assert not server.calls and not options["destination"].exists()
 
 
-def test_release_delivery_never_clobbers_existing_output_before_network(selected_release):
+def test_release_delivery_never_clobbers_existing_output_before_network(selected_release: SelectedRelease) -> None:
     import core_release_delivery as orchestration
 
     _producer, server, _proofs, _entry, _state, options, _git = selected_release
@@ -213,15 +233,15 @@ def test_release_delivery_never_clobbers_existing_output_before_network(selected
 
 @pytest.mark.parametrize("kind", ["late-index", "input-cleanup", "output-collision"])
 def test_release_delivery_publishes_only_after_intake_cleanup(
-    selected_release, monkeypatch, kind,
-):
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
     import core_release_delivery as orchestration
 
     producer, _server, _proofs, _entry, _state, options, _git = selected_release
-    original_build = producer._build_from_snapshot
+    original_build = cast(Callable[..., dict[str, Any]], producer._build_from_snapshot)
     built = []
 
-    def observe(*args, **kwargs):
+    def observe(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original_build(*args, **kwargs)
         assert kwargs["destination"].exists() and not options["destination"].exists()
         built.append(True)
@@ -229,21 +249,17 @@ def test_release_delivery_publishes_only_after_intake_cleanup(
 
     monkeypatch.setattr(producer, "_build_from_snapshot", observe)
     if kind == "input-cleanup":
-        temporary_inputs = intake._temporary_inputs
-
         @contextmanager
-        def cleanup_failure(*args, **kwargs):
-            with temporary_inputs(*args, **kwargs) as path:
+        def cleanup_failure(*args: Any, **kwargs: Any) -> Iterator[str]:
+            with _temporary_inputs(*args, **kwargs) as path:
                 yield path
             raise OSError("input cleanup failed")
 
         monkeypatch.setattr(intake, "_temporary_inputs", cleanup_failure)
     else:
-        retain = orchestration.retain_released_core
-
         @contextmanager
-        def late_change(**kwargs):
-            with retain(**kwargs) as core:
+        def late_change(**kwargs: Any) -> Iterator[CoreReleaseInputs]:
+            with retain_released_core(**kwargs) as core:
                 yield core
                 if kind == "late-index":
                     core.index_path.write_bytes(b"changed")
@@ -260,14 +276,16 @@ def test_release_delivery_publishes_only_after_intake_cleanup(
         assert not options["destination"].exists()
 
 
-def test_release_delivery_rechecks_staged_bytes_after_intake(selected_release, monkeypatch):
+def test_release_delivery_rechecks_staged_bytes_after_intake(
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import core_release_delivery as orchestration
 
     producer, _server, _proofs, _entry, _state, options, _git = selected_release
-    original = producer._build_from_snapshot
+    original = cast(Callable[..., dict[str, Any]], producer._build_from_snapshot)
     changed = []
 
-    def mutate(*args, **kwargs):
+    def mutate(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original(*args, **kwargs)
         kwargs["destination"].write_bytes(b"changed after producer")
         changed.append(True)
@@ -279,7 +297,9 @@ def test_release_delivery_rechecks_staged_bytes_after_intake(selected_release, m
     assert changed and not options["destination"].exists()
 
 
-def test_release_delivery_keeps_material_custody_before_publication(selected_release, monkeypatch, tmp_path):
+def test_release_delivery_keeps_material_custody_before_publication(
+    selected_release: SelectedRelease, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     import core_release_delivery as orchestration
 
     producer, _server, _proofs, entry, _state, options, _git = selected_release
@@ -295,10 +315,10 @@ def test_release_delivery_keeps_material_custody_before_publication(selected_rel
         },
     }
     options["material_paths"] = {material.name: material}
-    original = producer.build_profile_delivery
+    original = cast(Callable[..., dict[str, Any]], producer.build_profile_delivery)
     mutated = []
 
-    def mutate(*args, **kwargs):
+    def mutate(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = original(*args, **kwargs)
         mutated.append(True)
         material.write_bytes(b"changed after delivery")
@@ -311,7 +331,9 @@ def test_release_delivery_keeps_material_custody_before_publication(selected_rel
     assert not options["destination"].exists()
 
 
-def test_release_delivery_cli_passes_explicit_inputs(tmp_path, monkeypatch, capsys):
+def test_release_delivery_cli_passes_explicit_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     import core_release_delivery as orchestration
 
     materials = tmp_path / "materials.json"
@@ -319,7 +341,7 @@ def test_release_delivery_cli_passes_explicit_inputs(tmp_path, monkeypatch, caps
     captured = []
     signature = inspect.signature(orchestration.prepare_release_delivery)
 
-    def prepare(*args, **kwargs):
+    def prepare(*args: Any, **kwargs: Any) -> dict[str, str]:
         captured.append(signature.bind(*args, **kwargs).arguments)
         return {"approval": "unattested"}
 
@@ -338,7 +360,10 @@ def test_release_delivery_cli_passes_explicit_inputs(tmp_path, monkeypatch, caps
     assert captured[0]["offline_wheel_pool"] == tmp_path / "pool.json"
 
 
-def test_release_delivery_cli_refuses_release_request_timeout(selected_release, tmp_path, monkeypatch, capsys):
+def test_release_delivery_cli_refuses_release_request_timeout(
+    selected_release: SelectedRelease, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import core_release_delivery as orchestration
 
     _producer, _server, _proofs, _entry, _state, options, _git = selected_release
@@ -346,7 +371,7 @@ def test_release_delivery_cli_refuses_release_request_timeout(selected_release, 
     materials.write_text("{}", encoding="utf-8")
     called = []
 
-    def timeout(*_args, **_kwargs):
+    def timeout(*_args: object, **_kwargs: object) -> NoReturn:
         called.append(True)
         raise subprocess.TimeoutExpired(["gh", "sensitive-request-details"], 1)
 
@@ -366,13 +391,15 @@ def test_release_delivery_cli_refuses_release_request_timeout(selected_release, 
     assert not options["destination"].exists()
 
 
-def test_release_delivery_cli_refuses_downstream_timeout(tmp_path, monkeypatch, capsys):
+def test_release_delivery_cli_refuses_downstream_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     import core_release_delivery as orchestration
 
     materials = tmp_path / "materials.json"
     materials.write_text("{}", encoding="utf-8")
 
-    def timeout(**_kwargs):
+    def timeout(**_kwargs: object) -> NoReturn:
         raise subprocess.TimeoutExpired(["child", "sensitive-request-details"], 1)
 
     monkeypatch.setattr(orchestration, "prepare_release_delivery", timeout)
@@ -388,11 +415,11 @@ def test_release_delivery_cli_refuses_downstream_timeout(tmp_path, monkeypatch, 
     assert "Traceback" not in error and "sensitive-request-details" not in error
 
 
-def test_release_delivery_command_imports_without_ambient_python_paths(tmp_path):
+def test_release_delivery_command_imports_without_ambient_python_paths(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, "-I", str(ROOT / "tools" / "core_release_delivery.py"), "--help"],
         cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
     assert "--repository" in result.stdout and "--guarded-feed" in result.stdout

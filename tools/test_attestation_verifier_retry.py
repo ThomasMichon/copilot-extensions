@@ -127,15 +127,33 @@ def test_unvalidated_or_nontransient_trust_material_blocks_witness_verification(
     assert gh.call_count == 2 and gh.call_args.args == (TRUST_COMMAND,)
 
 
+@pytest.mark.parametrize("rejection", ["unknown command \"trusted-root\"", "unknown flag: --verify-only"])
+def test_older_gh_reports_unsupported_recovery_without_a_verification_fallback(
+    subject: Path, monkeypatch: pytest.MonkeyPatch, rejection: str,
+) -> None:
+    gh = Mock(side_effect=[_result(INIT_ERROR), _result(rejection)])
+    monkeypatch.setattr(publisher, "_gh", gh)
+    with pytest.raises(PromotionArtifactError, match=rejection):
+        publisher.verify_attestation_subject(subject, **IDENTITY)
+    assert gh.call_count == 2 and gh.call_args.args == (TRUST_COMMAND,)
+
+
+@pytest.mark.parametrize("final_failure,reason", [
+    (_result(UNAVAILABLE), "HTTP 503"),
+    (_result(CONNECTION_RESET), "connection reset by peer"),
+    (subprocess.TimeoutExpired(["fixture-internal-command"], 20), "trust fetch subprocess timed out"),
+])
 def test_repeated_transient_trust_failures_exhaust_only_the_fetch_budget(
     subject: Path, monkeypatch: pytest.MonkeyPatch,
+    final_failure: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired, reason: str,
 ) -> None:
-    gh = Mock(side_effect=[_result(NO_VERIFIERS_ERROR), *([_result(UNAVAILABLE)] * 3)])
+    gh = Mock(side_effect=[_result(NO_VERIFIERS_ERROR), _result(UNAVAILABLE), _result(UNAVAILABLE), final_failure])
     delays: list[float] = []
     monkeypatch.setattr(publisher, "_gh", gh)
     monkeypatch.setattr(time, "sleep", delays.append)
-    with pytest.raises(PromotionArtifactError, match="exhausted its transport retry budget"):
+    with pytest.raises(PromotionArtifactError, match=f"exhausted its transport retry budget; last failure: {reason}") as error:
         publisher.verify_attestation_subject(subject, **IDENTITY)
+    assert "fixture-internal-command" not in str(error.value) and TRUST_URL not in str(error.value)
     assert [call.args for call in gh.call_args_list[1:]] == [(TRUST_COMMAND,)] * 3
     assert delays == [1.0, 2.0]
 
@@ -148,7 +166,7 @@ def test_backoff_cannot_start_a_fetch_past_original_verification_deadline(
     monkeypatch.setattr(publisher, "_gh", gh)
     monkeypatch.setattr(time, "sleep", delay)
     monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0.0, 50.0, 50.0, 59.0, 59.0]))
-    with pytest.raises(PromotionArtifactError, match="public good verifier is not available"):
+    with pytest.raises(PromotionArtifactError, match="last failure: HTTP 503"):
         attestation.verify_attestation_subject(subject, runner=gh, deadline=60.0, **IDENTITY)
     assert gh.call_args_list[0].kwargs["timeout"] == 60.0
     assert gh.call_count == 2 and gh.call_args.kwargs["timeout"] == 1.0

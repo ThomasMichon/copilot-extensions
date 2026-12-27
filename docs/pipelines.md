@@ -944,6 +944,10 @@ successful validated refresh permits one verification
 with identical subject, identity constraints and read-only authority. No
 custom trust root is supplied. Signature, identity, policy and trust-metadata
 validation failures are not retried, and an exhausted deadline fails closed.
+The recovery uses the selected `gh` executable's `trusted-root`, `--hostname`
+and `--verify-only` support. An older executable that rejects this syntax
+fails recovery explicitly; a healthy verification does not use it. Exhausted
+recovery reports the last transport class, without raw URLs or command output.
 `promote_release.py --python-artifacts-dir <dir>`
 recomputes composition and refuses missing/corrupt/mis-targeted artifacts
 before pushing a candidate, including repeating the archive-content checks.
