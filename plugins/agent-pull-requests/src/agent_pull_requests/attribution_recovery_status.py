@@ -123,7 +123,6 @@ def observe_edit_status(
     deadline = time.monotonic() + timeout
     path = driver._repo_path(config.repo)
     combined = f"{path}/commits/{subject.head}/status?limit=100"
-    candidate_seen = False
     while time.monotonic() < deadline:
         try:
             status = _status(_get(driver, config, token, combined, deadline), subject, config)
@@ -136,13 +135,14 @@ def observe_edit_status(
                     if _still_current(current, subject) and latest == status and time.monotonic() < deadline:
                         # Custom descriptions and URLs are supplied by the publisher.
                         # Gitea exposes a shared Actions creator, not the task that wrote them.
-                        candidate_seen = True
+                        return {
+                            **result, "state": "unverified",
+                            "reason": "a matching status and run were observed, but Gitea does not authenticate their publishing-job link",
+                        }
         except (TypeError, ValueError):
             pass
         time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
-    reason = (
-        "a matching status and run were observed, but Gitea does not authenticate their publishing-job link"
-        if candidate_seen else
-        "no required status with native body-edit and publishing-run evidence before the deadline"
-    )
-    return {**result, "state": "unverified", "reason": reason}
+    return {
+        **result, "state": "unverified",
+        "reason": "no required status with native body-edit and publishing-run evidence before the deadline",
+    }

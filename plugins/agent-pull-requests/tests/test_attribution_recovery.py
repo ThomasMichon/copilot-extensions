@@ -374,7 +374,7 @@ def test_dry_run_and_confirm_append_only_and_audit(
     captured = capsys.readouterr()
     receipt = json.loads(captured.out)
     assert json.loads(captured.err)["required_status"]["state"] == "pending"
-    assert forge.observed_reads >= 5
+    assert forge.observed_reads == 5
     assert receipt["applied"] is True and receipt["content_version"] == 3
     assert receipt["required_status"]["state"] == "unverified"
     assert "does not authenticate their publishing-job link" in receipt["required_status"]["reason"]

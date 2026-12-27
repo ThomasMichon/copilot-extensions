@@ -244,6 +244,7 @@ def test_unattributed_create_receipt_is_retained_only_for_the_acknowledged_openi
     )
     saved = tracking.load_record(record.yaml_path)
     assert saved is not None and saved.execution_machine == "renamed-machine"
+    assert saved.prs[0].attribution_head == "a" * 40
     receipt = saved.prs[0].creation
     expected = {
         "opening_number": "7", "opening_url": url, "opening_policy": "plaintext",

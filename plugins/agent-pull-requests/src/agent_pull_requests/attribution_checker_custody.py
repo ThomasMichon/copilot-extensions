@@ -9,7 +9,6 @@ import socket
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from agent_procutil.owned_process import OwnedCleanupError
+from agent_procutil._daemon_instance_owner import mkdir_private, mkdtemp_private
 from update_driver.boot import kernel_boot_identity, valid_boot_identity
 
 from .attribution_recovery_proof import RecoveryRefusal
@@ -55,10 +55,10 @@ def _prepare_state_root(root: Path) -> None:
         raise OSError("Checker state root is unavailable")
     _prepare_state_root(root.parent)
     if sys.platform != "win32":
-        root.mkdir(mode=0o700, exist_ok=True)
+        mkdir_private(root, exist_ok=True)
         _sync_directory(root.parent)
         return
-    stage = Path(tempfile.mkdtemp(prefix=".checker-state-", dir=root.parent))
+    stage = mkdtemp_private(root.parent, prefix=".checker-state-")
     try:
         _publish_directory(stage, root)
     except FileExistsError:
@@ -148,10 +148,10 @@ def checker_lease(state_root: Path) -> Iterator[CheckerLease]:
         owner = uuid.uuid4().hex
         boot = kernel_boot_identity()
         staging = state_root / f"attribution-checker-reservation-{owner}"
-        staging.mkdir(mode=0o700)
+        mkdir_private(staging)
         try:
             provisional = CheckerLease(staging, owner, boot)
-            provisional.scratch.mkdir(mode=0o700)
+            mkdir_private(provisional.scratch)
             provisional.record(phase="unstarted")
             _publish_directory(staging, directory)
         finally:

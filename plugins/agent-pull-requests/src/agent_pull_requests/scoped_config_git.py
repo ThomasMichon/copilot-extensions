@@ -8,15 +8,22 @@ from contextvars import ContextVar
 from pathlib import Path
 
 _COMMAND: ContextVar[Path | None] = ContextVar("committed_config_git", default=None)
+_COMMITTED_ONLY: ContextVar[bool] = ContextVar("committed_repository_config_only", default=False)
 
 
 @contextmanager
-def bind_config_git(executable: Path) -> Iterator[None]:
+def bind_config_git(executable: Path, *, committed_only: bool = False) -> Iterator[None]:
     token = _COMMAND.set(executable)
+    policy = _COMMITTED_ONLY.set(committed_only)
     try:
         yield
     finally:
+        _COMMITTED_ONLY.reset(policy)
         _COMMAND.reset(token)
+
+
+def allows_working_tree_config() -> bool:
+    return not _COMMITTED_ONLY.get()
 
 
 def config_git(root: Path, env: dict[str, str]) -> str:

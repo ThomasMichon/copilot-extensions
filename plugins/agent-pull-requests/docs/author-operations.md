@@ -1,4 +1,4 @@
-# Native author operations
+# NAtive author operations
 
 The native frontend delegates to the selected Worktrees runtime. It does not
 keep another PR-policy, credential or source-custody store. Substitute the exact
@@ -260,11 +260,12 @@ Gitea accepts its text and URL from the publisher, and its author API does
 not authenticate the link to the publishing job. The qualified versions
 therefore support revision-fenced writes but not authoritative CI
 confirmation for this check. Every confirmed edit is reported separately
-from diagnostic-only CI observations. At
-`--status-timeout` (default 30 seconds, maximum 120), the result is
-`applied: true`, `required_status.state: unverified`, and exit 3. The
-diagnostic distinguishes a matching but unauthenticated candidate from
-missing evidence. Neither result repeats the description write.
+from diagnostic-only CI observations. `--status-timeout` bounds observation
+(default 30 seconds, maximum 120); observation stops sooner after the first
+fully rechecked candidate. Either way, the result is `applied: true`,
+`required_status.state: unverified`, and exit 3. The diagnostic distinguishes
+a matching but unauthenticated candidate from missing evidence. Neither
+result repeats the description write.
 
 Confirmed recovery supports Gitea's 1.26, 1.27 and 28 release series. The
 exact PR must expose the native content revision; unknown versions refuse.

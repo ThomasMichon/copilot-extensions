@@ -103,7 +103,7 @@ def persist_pull(
                 current.creation["opening_observed_head"] = observed_head
                 if missing_source and observed_head == head_sha:
                     current.creation["unattributed_opening_head"] = observed_head
-        if marker_published and not missing_source:
+        if marker_published:
             current.attribution_head = head_sha
         if not fresh.parent_session and session:
             fresh.parent_session = session

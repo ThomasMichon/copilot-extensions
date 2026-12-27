@@ -489,6 +489,39 @@ def test_windows_custody_directory_publication_uses_write_through_rename(
     assert calls == [(source, destination)]
 
 
+def test_custody_creates_private_state_and_spool_before_publishing_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_procutil._daemon_instance_owner import mkdir_private
+    from agent_pull_requests.watch_private import write_private
+
+    calls: list[Path] = []
+    state = tmp_path / "new-state"
+
+    def private(path: Path, *, exist_ok: bool = False) -> None:
+        mkdir_private(path, exist_ok=exist_ok)
+        calls.append(path)
+
+    def record(path: Path, data: dict[str, Any], *, create_parent: bool) -> None:
+        if data["phase"] == "unstarted":
+            assert calls == [state, path.parent, path.parent / "scratch"]
+        write_private(path, data, create_parent=create_parent)
+
+    monkeypatch.setattr(custody, "mkdir_private", private)
+    if os.name == "nt":
+        from agent_procutil._daemon_instance_owner import mkdtemp_private
+
+        def private_stage(path: Path, *, prefix: str) -> Path:
+            stage = mkdtemp_private(path, prefix=prefix)
+            calls.append(state)
+            return stage
+
+        monkeypatch.setattr(custody, "mkdtemp_private", private_stage)
+    monkeypatch.setattr(custody, "write_private", record)
+    with custody.checker_lease(state) as lease:
+        assert lease.scratch.is_dir()
+
+
 @pytest.mark.parametrize("case", [
     "previous_boot", "same_boot", "wrong_label", "preparing", "unstarted",
     "missing_docker", "unsettled_remove",

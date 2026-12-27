@@ -434,8 +434,10 @@ def _load_committed_inrepo_config(
 
 
 def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[str, Any], str]:
+    from .scoped_config_git import allows_working_tree_config
+
     committed, committed_src = _load_committed_inrepo_config(root, default_branch=default_branch)
-    if committed:
+    if committed or not allows_working_tree_config():
         return committed, committed_src
     for rel in _INREPO_CANDIDATES:
         candidate = root / rel

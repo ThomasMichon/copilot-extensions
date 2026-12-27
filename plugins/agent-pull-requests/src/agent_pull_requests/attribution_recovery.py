@@ -222,7 +222,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
         )
     cwd = Path.cwd()
     git = qualified_git(_find_git_root(cwd) or cwd)
-    with bind_config_git(git):
+    with bind_config_git(git, committed_only=True):
         repo, number, config = resolve_pr_target(args, verb="update")
     if config.protocol != "gitea":
         raise RecoveryRefusal("This provider has no supported atomic PR description update; no recovery write is available")
@@ -447,7 +447,7 @@ def add_parser(
     parser.add_argument("--confirmation", help="Confirmation value from the verified dry run")
     parser.add_argument("--preview-at", help="Audit timestamp from the verified dry run")
     parser.add_argument("--status-timeout", type=int, choices=range(1, 121), default=30, metavar="SECONDS",
-                        help="Bounded post-edit status observation (1–120 seconds; default: 30)")
+                        help="Maximum post-edit status observation time (1–120 seconds; default: 30)")
     parser.add_argument("--require-scheduling-proof", action="store_true",
                         help="Refuse unless native policy proves the check will run before the edit")
     def selected_prefix() -> list[str]:
