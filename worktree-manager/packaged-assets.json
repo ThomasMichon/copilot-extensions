@@ -47,7 +47,7 @@
         "launch_wrapper_assets_ref.py", "uv_editable_ref.py", "nested_uv_editable_ref.py",
         "standalone_consumers.py", "application_sources.py", "python_project_inventory.py",
         "standalone_python_artifacts.py", "promotion_complete_source.py", "promotion_release_scope.py",
-        "published_application.py", "promotion_unit_contract.py"
+        "published_application.py", "promotion_unit_contract.py", "source_application_embedding.py"
       ]
     },
     {
@@ -63,7 +63,7 @@
         "local_install_source.py", "local_install_adopter.py", "local_install_export.py", "local_install_hash.py", "local_install_profile.py", "local_install_closed_wheels.py", "source_preparation_process.py",
         "runtime_application_project.py", "daemon_lifecycle_assets.py",
         "application_sources.py", "python_project_inventory.py",
-        "prepare_runtime_source.py", "materialize_main.py", "materialize_source_applications.py", "materialize_payload_invocation.py",
+        "prepare_runtime_source.py", "materialize_main.py", "materialize_source_applications.py", "materialize_payload_invocation.py", "source_application_embedding.py",
         "materialize_installer_engine.py",
         "installer_engine_ref.py", "materialize_launch_wrapper_assets.py",
         "launch_wrapper_assets_ref.py", "uv_editable_ref.py", "nested_uv_editable_ref.py",
@@ -422,6 +422,7 @@
         "materialize_launch_wrapper_assets.py",
         "materialize_main.py",
         "materialize_source_applications.py",
+        "source_application_embedding.py",
         "materialize_payload_invocation.py",
         "materialized_candidate_inventory.py",
         "native_daemon_artifacts.py",

@@ -353,6 +353,209 @@ def _tree(root: Path) -> dict[str, bytes]:
     }
 
 
+@pytest.fixture
+def embedding_app(candidate: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(applications, "_EMBEDDED_SOURCE_APPS", {"agent-example"})
+    app = _add_plugin_application(candidate, "agent-example")
+    build = '[build-system]\nrequires = ["setuptools>=83"]\nbuild-backend = "setuptools.build_meta"\n'
+    (app / "pyproject.toml").write_text(
+        build + _plugin_manifest("agent-example", ["alpha-lib[client]>=1; sys_platform == 'linux'"]),
+        encoding="utf-8",
+    )
+    for directory, settings in {
+        "alpha": (
+            'dependencies = ["beta-lib"]\n[project.optional-dependencies]\n'
+            'client = ["httpx>=0.28; python_version >= \'3.11\'"]\n'
+            '[tool.uv.sources]\nbeta-lib = {path = "../beta"}\n'
+        ),
+        "beta": 'dependencies = ["packaging>=24"]\n',
+    }.items():
+        library = app / "libs" / directory
+        _write(library, "pyproject.toml", (
+            build +
+            f'[project]\nname = "{directory}-lib"\nversion = "1.0"\nrequires-python = ">=3.11"\n' + settings
+            + '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+        ))
+        _write(library, "LICENSE", directory + " license")
+        shutil.copytree(library, candidate / "libs" / directory)
+    _write(app, "libs/alpha/src/alpha_lib/py.typed", "")
+    return app
+
+
+def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    from packaging.requirements import Requirement
+
+    before = _seal(embedding_app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), report
+    emitted = candidate / "apps" / embedding_app.name
+    manifest = tomllib.loads((emitted / "pyproject.toml").read_text(encoding="utf-8"))
+    assert not (emitted / "libs").exists()
+    assert not manifest.get("tool", {}).get("uv", {}).get("sources")
+    dependencies = {requirement.name: requirement for item in manifest["project"]["dependencies"]
+                    if (requirement := Requirement(item))}
+    assert set(dependencies) == {"packaging", "httpx"}
+    platform = dependencies["packaging"].marker
+    httpx = dependencies["httpx"].marker
+    assert platform is not None and httpx is not None
+    assert platform.evaluate({"sys_platform": "linux"})
+    assert not platform.evaluate({"sys_platform": "win32"})
+    assert httpx.evaluate({"sys_platform": "linux", "python_version": "3.11"})
+    assert not httpx.evaluate({"sys_platform": "linux", "python_version": "3.10"})
+    assert (emitted / "src/alpha_lib/LICENSE").read_text(encoding="utf-8") == "alpha license"
+    assert (emitted / "src/beta_lib/__init__.py").is_file()
+    assert (emitted / "src/alpha_lib/py.typed").is_file()
+    assert manifest["tool"]["setuptools"]["package-data"] == {
+        "alpha_lib": ["LICENSE", "py.typed"], "beta_lib": ["LICENSE"],
+    }
+    assert _seal(embedding_app) == before
+
+
+@pytest.mark.parametrize(("path", "value", "diagnostic"), [
+    ("src/alpha_lib/__init__.py", "VALUE = 'app'\n", "package collides"),
+    ("libs/alpha/setup.py", "from setuptools import setup\nsetup(cmdclass={})\n", "unsupported build"),
+])
+def test_opted_in_application_rejects_unsupported_library_inputs(
+    candidate: Path, embedding_app: Path, path: str, value: str, diagnostic: str,
+) -> None:
+    _write(embedding_app, path, value)
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and diagnostic in line for line in report), report
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
+@pytest.fixture
+def emitted_logger(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = candidate / "plugins/agent-logger"
+    shutil.copytree(ROOT / "plugins/agent-logger", app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    for name in (
+        "agent-procutil", "configuration-layers", "config-migrate", "dropin-registry", "plugin-activation",
+        "plugin-resolve", "single-instance-lease", "update-driver", "zdd",
+    ):
+        shutil.copytree(ROOT / "libs" / name, candidate / "libs" / name,
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=app, dest_consumer_dir=app, canonical_root=candidate,
+    )
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    legacy = _seal(app)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _seal(app) == legacy
+    return candidate / "apps/agent-logger"
+
+
+def test_unselected_source_app_preserves_the_ordinary_path_dependency(
+    candidate: Path, embedding_app: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(applications, "_EMBEDDED_SOURCE_APPS", {"agent-logger"})
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    output = candidate / "apps" / embedding_app.name
+    assert (output / "pyproject.toml").read_bytes() == (embedding_app / "pyproject.toml").read_bytes()
+    assert (output / "libs/alpha/src/alpha_lib/__init__.py").is_file()
+    assert not (output / "src/alpha_lib").exists()
+
+
+def test_logger_builds_with_embedded_libraries_after_relocation(
+    candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-logger"
+    emitted_logger.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert not (relocated / "libs").exists()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        assert {
+            "agent_logger/__init__.py",
+            "agent_procutil/daemon_instance_runtime.pyz",
+            "configuration_layers/__init__.py",
+            "single_instance_lease/operation.sh",
+            "zdd/LICENSE",
+        } <= set(archive.namelist())
+        metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+        assert not any(row.startswith("Requires-Dist: agent-") for row in archive.read(metadata).decode().splitlines())
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.environ.get("QUALIFY_LOGGER_SOURCE_STAGE") != "1",
+    reason="opt-in POSIX source-stage qualification with a managed UV interpreter and package feed",
+)
+def test_emitted_logger_stages_and_runs_without_changing_selection(
+    candidate: Path, emitted_logger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uv = shutil.which("uv")
+    shell = shutil.which("sh")
+    assert uv is not None and shell is not None
+    assert all(line.startswith("OK") for line in applications.bind_source(
+        candidate, source_commit="a" * 40, source_tree="b" * 40,
+    ))
+    identity = json.loads((emitted_logger / "runtime-source.json").read_text(encoding="utf-8"))
+    home = tmp_path / "h"
+    app_root = home / ".copilot-extensions/apps/agent-logger"
+    slot = app_root / "versions" / identity["runtime_version"]
+    slot.parent.mkdir(parents=True)
+    emitted_logger.rename(slot)
+    candidate.rename(tmp_path / "concealed")
+    selector = app_root / "current-version"
+    selector.write_bytes(b"0.9\n")
+    foreign = tmp_path / "foreign-venv"
+    _write(foreign, "untouched", "unrelated environment")
+    before = _seal(foreign)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(foreign))
+    environment = {
+        **os.environ, "HOME": str(home), "USERPROFILE": str(home),
+        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state"),
+        "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
+    }
+    staged = _run_entry(
+        slot / "bin/setup", "--stage", executable=shell, shell="sh",
+        cwd=home, environment=environment, timeout=120,
+    )
+    assert staged.returncode == 0, staged.stderr
+    assert json.loads(staged.stdout)["state"] == "staged"
+    launched = _run_entry(
+        slot / "agent-logger", "--version", executable=shell, shell="sh",
+        cwd=home, environment=environment, timeout=30,
+    )
+    assert launched.returncode == 0, launched.stderr
+    assert "agent-logger" in launched.stdout
+    assert selector.read_bytes() == b"0.9\n"
+    assert _seal(foreign) == before
+
+
+def test_opted_in_application_rejects_ambiguous_library_identity(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    shutil.copytree(candidate / "libs/alpha", candidate / "libs/another-alpha")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "known first-party libraries" in line for line in report), report
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
+def test_opted_in_application_rejects_different_paths_for_one_distribution(
+    candidate: Path, embedding_app: Path,
+) -> None:
+    shutil.copytree(embedding_app / "libs/beta", embedding_app / "libs/other-beta")
+    manifest = embedding_app / "pyproject.toml"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        'alpha-lib = {path = "libs/alpha"}',
+        'alpha-lib = {path = "libs/alpha"}\nbeta-lib = {path = "libs/other-beta"}',
+    ), encoding="utf-8")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "multiple local paths" in line for line in report), report
+    assert not (candidate / "apps" / embedding_app.name).exists()
+
+
 def test_second_application_emits_beside_manager_with_its_nested_libraries(
     candidate: Path,
 ) -> None:
