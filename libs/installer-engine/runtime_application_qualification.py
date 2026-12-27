@@ -908,11 +908,18 @@ def _global_replacements(
     launchers = _installer._load(
         slot / "runtime_application_binstubs.py", "_application_binstubs"
     )
+    selector: dict[str, tuple[Path, str]] = {}
+    if slot.name.casefold().startswith("~s-"):
+        reader = _installer._read(slot / ".runtime-bootstrap" / "_short_runtime_slot.py")
+        base = getattr(_installer.sys, "_base_executable", None)
+        if reader is None or not base or not Path(base).is_file():
+            raise ValueError("Short application selection requires its retained reader and existing bootstrap")
+        selector["short_selector"] = (Path(base), reader.decode("utf-8"))
     globals_text: dict[str, str] = {}
     for name in record["commands"]:
         globals_text.update(
             launchers.global_binstubs(
-                name, record["root_environment"], record["default_directory"], root=root
+                name, record["root_environment"], record["default_directory"], root=root, **selector,
             )
         )
     directory = global_bin or Path.home() / ".local" / "bin"

@@ -917,7 +917,17 @@ when its ownership receipt binds the current logical selector to that
 directory and the caller supplies the exact build identity. It leases the
 logical generation and admits only that slot's interpreter environment. It
 does not select a staged candidate, publish a global launcher, or reclaim a
-slot; global launcher and retirement compatibility remain separate.
+slot.
+
+The short-capable global launcher renderer bundles the same ownership reader
+next to the entry point, using a fixed existing bootstrap outside the
+application root. It reads `current-version` and validates the bound physical
+slot before invoking its command. Switching a selection back to a
+last-known-good generation still uses `current-version`; the entry point
+does not write either selector or implicitly choose a fallback. Legacy
+global launchers remain unchanged and need no bootstrap interpreter to
+dispatch. Source support for this renderer does not enable short activation,
+retirement, or native rollout.
 
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
