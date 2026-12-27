@@ -904,7 +904,8 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
     if frozen_inputs:
         from source_application_embedding import verify_installer_process_owner
 
-        verify_installer_process_owner(destination, (local for _name, local in _path_sources(destination, local_sources)))
+        final_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
+        verify_installer_process_owner(destination, (local for _name, local in _path_sources(destination, final_sources)))
     note = f"; omitted outside its source closure: {', '.join(omitted)}" if omitted else ""
     if closure.placed:
         adopted = sorted(placed.name for placed in closure.placed if placed.name in closure.adopted)

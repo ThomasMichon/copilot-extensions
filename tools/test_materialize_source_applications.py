@@ -1113,6 +1113,22 @@ def test_a_base_dependency_on_a_sibling_application_carries_it_flat_inside_the_e
     assert _tree(sibling) == before and _tree(plugin) == original
 
 
+def test_frozen_input_app_can_retain_the_process_owner_through_an_adopted_sibling(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "scripts/installer_source_build.py", "raise AssertionError('must stay inert')\n")
+    sibling = _plugin_sibling(candidate, manifest=(
+        'dependencies = ["agent-procutil"]\n[tool.uv.sources]\nagent-procutil = {path = "libs/agent-procutil"}\n'
+    ))
+    _write(sibling, "libs/agent-procutil/pyproject.toml", '[project]\nname = "agent-procutil"\nversion = "1"\n')
+    _write(sibling, "libs/agent-procutil/src/agent_procutil/__init__.py", "VALUE = 'owned'\n")
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert (emitted / "libs/agent-procutil/src/agent_procutil/__init__.py").is_file()
+    assert _emitted(candidate)["tool"]["uv"]["sources"]["agent-sibling"] == {"path": "libs/agent-sibling"}
+
+
 def test_a_carried_application_gets_the_sources_for_the_first_party_projects_it_requires(
     candidate: Path,
 ) -> None:
