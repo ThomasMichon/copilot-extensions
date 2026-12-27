@@ -564,8 +564,13 @@ async def stop_session_if_quiescent(
         return facade._view_from_record(facade._require_record(sid), snapshot=snap)
 
 
-_PRE_RESTART_ACTIVE_V2 = frozenset(
-    {SessionState.IDLE, SessionState.RUNNING, SessionState.DISCONNECTED},
+_PRE_RESTART_RECOVERABLE_V2 = frozenset(
+    {
+        SessionState.IDLE,
+        SessionState.RUNNING,
+        SessionState.DISCONNECTED,
+        SessionState.STOPPED,
+    },
 )
 
 
@@ -574,7 +579,7 @@ def record_v2_reattach_outcomes(
     eligible_states: dict[str, SessionState],
     outcomes: list[tuple[str, bool]],
 ) -> None:
-    """Track previously active/idle V2 sessions left stopped after reattachment."""
+    """Track previously active/recoverable V2 sessions left stopped after reattachment."""
     unreattached = getattr(facade, "_unreattached_v2_sessions", None)
     if not isinstance(unreattached, set):
         return
@@ -582,7 +587,7 @@ def record_v2_reattach_outcomes(
         if attached:
             unreattached.discard(sid)
             continue
-        if eligible_states.get(sid) not in _PRE_RESTART_ACTIVE_V2:
+        if eligible_states.get(sid) not in _PRE_RESTART_RECOVERABLE_V2:
             unreattached.discard(sid)
             continue
         rec = facade._registry.get(sid)

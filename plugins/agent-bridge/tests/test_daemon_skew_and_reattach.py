@@ -245,12 +245,23 @@ def test_reattach_route_reports_previously_idle_sessions_left_stopped(
         unreattached.restart_status = SessionStatus.IDLE.value
         unreattached.status = SessionStatus.STOPPED
 
-        # Session that was already STOPPED before restart should not trigger notice.
+        # Intentionally stopped session (`background_recovery_enabled=False`)
+        # must not trigger notice.
         already_stopped = Session(
             "sess-old-2", "old-two", SpawnTarget(type="command", cwd=str(tmp_path)),
         )
         already_stopped.restart_status = SessionStatus.STOPPED.value
         already_stopped.status = SessionStatus.STOPPED
+        already_stopped.background_recovery_enabled = False
+
+        # Session gracefully detached on shutdown (`restart_status="stopped"` with
+        # `background_recovery_enabled=True`) that failed to reattach MUST trigger notice.
+        detached_lost = Session(
+            "sess-detached-4", "detached-four", SpawnTarget(type="command", cwd=str(tmp_path)),
+        )
+        detached_lost.restart_status = SessionStatus.STOPPED.value
+        detached_lost.status = SessionStatus.STOPPED
+        detached_lost.background_recovery_enabled = True
 
         # Previously idle session that WAS reattached (now IDLE) should not trigger notice.
         reattached = Session(
@@ -262,13 +273,18 @@ def test_reattach_route_reports_previously_idle_sessions_left_stopped(
         mgr._sessions["sess-idle-1"] = unreattached
         mgr._sessions["sess-old-2"] = already_stopped
         mgr._sessions["sess-ok-3"] = reattached
+        mgr._sessions["sess-detached-4"] = detached_lost
 
         res = client.post("/api/v1/session-hosts/reattach")
         assert res.status_code == 200
-        assert res.json() == {"reattached": 0, "stopped_sessions": ["sess-idle-1"]}
+        assert res.json() == {
+            "reattached": 0,
+            "stopped_sessions": ["sess-detached-4", "sess-idle-1"],
+        }
 
-        # Once no previously active session remains stopped, key is omitted.
+        # Once no previously recoverable session remains stopped, key is omitted.
         unreattached.status = SessionStatus.IDLE
+        detached_lost.status = SessionStatus.IDLE
         res_clean = client.post("/api/v1/session-hosts/reattach")
         assert res_clean.status_code == 200
         assert res_clean.json() == {"reattached": 0}
@@ -584,20 +600,34 @@ def test_reattach_route_includes_v2_session_with_absent_host(
     )
     app = create_app(config=cfg, token="test-token")
 
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    ws3 = tmp_path / "ws3"
+    ws1.mkdir()
+    ws2.mkdir()
+    ws3.mkdir()
     registry = SessionRegistryStore(tmp_path / "v2.db")
     registry.upsert(
         session_id="v2-lost",
         venue_id="local-test",
         secret_hex="00" * 32,
-        cwd=str(tmp_path),
+        cwd=str(ws1),
         state=SessionState.IDLE,
+        background_recovery_enabled=True,
+    )
+    registry.upsert(
+        session_id="v2-detached-lost",
+        venue_id="local-test",
+        secret_hex="22" * 32,
+        cwd=str(ws2),
+        state=SessionState.STOPPED,
         background_recovery_enabled=True,
     )
     registry.upsert(
         session_id="v2-dormant",
         venue_id="local-test",
         secret_hex="11" * 32,
-        cwd=str(tmp_path),
+        cwd=str(ws3),
         state=SessionState.STOPPED,
         background_recovery_enabled=False,
     )
@@ -619,12 +649,104 @@ def test_reattach_route_includes_v2_session_with_absent_host(
             try:
                 res = client.post("/api/v1/session-hosts/reattach")
                 assert res.status_code == 200
-                assert res.json() == {"reattached": 0, "stopped_sessions": ["v2-lost"]}
+                assert res.json() == {
+                    "reattached": 0,
+                    "stopped_sessions": ["v2-detached-lost", "v2-lost"],
+                }
             finally:
                 app.state.session_manager = mgr
                 assert client.portal is not None
                 client.portal.call(engine.shutdown)
     finally:
         registry.close()
+
+
+def test_status_handles_missing_short_slot_receipt_and_endpoint_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge._installation_slot_binding import short_runtime_name
+    from agent_bridge.install_paths import INSTALL_DIR_ENV
+
+    # 1. Incomplete short slot (directory exists, ownership receipt missing)
+    # must never turn a healthy /health response into `[FAIL]`.
+    logical = "0.9.600.dev1+source.deadbeef1234"
+    (tmp_path / "versions" / short_runtime_name(logical)).mkdir(parents=True)
+    (tmp_path / "current-version").write_text(logical, encoding="utf-8")
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(agent_bridge, "__version__", logical)
+
+    class _HealthyClient:
+        _base = "http://127.0.0.1:54321"
+        _forwarded_endpoint = None
+
+        def health(self) -> dict[str, Any]:
+            return {
+                "service": "agent-bridge",
+                "version": logical,
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
+                "ready": True,
+            }
+
+    monkeypatch.setattr(m, "_get_client", lambda **_kw: _HealthyClient())
+    m._cmd_status(_status_args())
+    out = capsys.readouterr().out
+    assert "[OK] agent-bridge is running -- agent-bridge (http://127.0.0.1:54321)" in out
+
+    # 2. Explicit AGENT_BRIDGE_BASE_URL overrides a forwarded active.json route:
+    # status uses client._forwarded_endpoint provenance (local restart) rather
+    # than active.json presence, and refreshes _base if health() re-resolves.
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("port: 0\nbind: 127.0.0.1\n", encoding="utf-8")
+    (cfg_dir / "auth.yaml").write_text("token: test-tok\n", encoding="utf-8")
+    (cfg_dir / "active.json").write_text(
+        json.dumps({"active": {"bind": "127.0.0.1", "port": 59999, "forwarded": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("AGENT_BRIDGE_BASE_URL", "http://127.0.0.1:54321")
+    monkeypatch.setattr(agent_bridge, "__version__", "0.9.600.dev1")
+    monkeypatch.setattr(m, "_ensure_daemon", lambda: True)
+
+    local_client = BridgeClient.from_config()
+    assert local_client._forwarded_endpoint is None
+    local_client.health = lambda: {  # type: ignore[method-assign]
+        "service": "agent-bridge",
+        "version": "0.9.59-dev1",
+        "protocol_version": 40,
+        "min_protocol_version": 1,
+        "ready": True,
+    }
+    monkeypatch.setattr(m, "_get_client", lambda **_kw: local_client)
+    m._cmd_status(_status_args())
+    local_out = capsys.readouterr().out
+    assert "agent-bridge service restart" in local_out
+    assert "host agent-bridge service" not in local_out
+
+    # 3. If health() re-resolves to a forwarded endpoint, status prints the
+    # refreshed URL and host-restart remediation.
+    class _ReresolvingForwardClient:
+        _base = "http://127.0.0.1:54320"
+        _forwarded_endpoint: str | None = None
+
+        def health(self) -> dict[str, Any]:
+            self._base = "http://127.0.0.1:59999"
+            self._forwarded_endpoint = "http://127.0.0.1:59999"
+            return {
+                "service": "agent-bridge",
+                "version": "0.9.59-dev1",
+                "protocol_version": 40,
+                "min_protocol_version": 1,
+                "ready": True,
+            }
+
+    monkeypatch.setattr(m, "_get_client", lambda **_kw: _ReresolvingForwardClient())
+    m._cmd_status(_status_args())
+    fwd_out = capsys.readouterr().out
+    assert "(http://127.0.0.1:59999)" in fwd_out
+    assert "host agent-bridge service" in fwd_out
+    assert "agent-bridge service restart" not in fwd_out
+
 
 

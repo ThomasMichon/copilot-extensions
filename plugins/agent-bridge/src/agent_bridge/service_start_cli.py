@@ -500,20 +500,20 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
     with status_health_probe():
         client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
-    base = getattr(client, "_base", "")
     try:
         info = client.health()
+        base = getattr(client, "_base", "")
         if getattr(args, "json", False):
             core._json_out(info)
             return
-        forwarded = bool(getattr(core, "_active_endpoint_is_forward", lambda: False)())
+        forwarded = bool(base) and getattr(client, "_forwarded_endpoint", None) == base.rstrip("/")
         print_status_health(info, base=base, forwarded=forwarded)
     except SystemExit:
         raise
     except Exception as exc:
-        suffix = f" at {base}" if base else ""
+        base = getattr(client, "_base", "")
         detail = f": {exc}" if (getattr(args, "json", False) or not base) else ""
-        print(f"[FAIL] agent-bridge is not responding{suffix}{detail}", file=sys.stderr)
+        print(f"[FAIL] agent-bridge is not responding{f' at {base}' if base else ''}{detail}", file=sys.stderr)
         sys.exit(1)
 
 

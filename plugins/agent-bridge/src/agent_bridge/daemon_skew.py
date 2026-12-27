@@ -100,7 +100,7 @@ def _resolve_physical_slot(root: Path, name: str) -> Path | None:
         from ._installation_slot_binding import find_short_runtime_slot
 
         short_slot = find_short_runtime_slot(versions_dir, name)
-    except ValueError:
+    except (OSError, ValueError):
         return None
     except ImportError:
         short_slot = None

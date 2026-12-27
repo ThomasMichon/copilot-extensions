@@ -55,17 +55,18 @@ class _SessionHostRecoveryMixin:
     """Session Host authority recovery and reattach helpers."""
 
     def unreattached_restart_sessions(self) -> list[str]:
-        """Return previously active/idle sessions still stopped and recoverable after restart."""
+        """Return previously active/recoverable sessions still stopped after restart."""
         self = cast("SessionManager", self)
-        pre_restart_active = {
+        pre_restart_recoverable = {
             SessionStatus.IDLE.value,
             SessionStatus.RUNNING.value,
             SessionStatus.STARTING.value,
+            SessionStatus.STOPPED.value,
         }
         return sorted(
             sid
             for sid, session in self._sessions.items()
-            if session.restart_status in pre_restart_active
+            if session.restart_status in pre_restart_recoverable
             and session.status == SessionStatus.STOPPED
             and session.background_recovery_enabled
         )
