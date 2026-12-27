@@ -505,9 +505,16 @@ async def _probe_windows(
     return (await _probe_windows_detail(name, timeout, config_file=config_file)).reachable
 
 
-def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
-    argv = [
-        "ssh",
+def _posix_ssh_argv(
+    name: str,
+    timeout: int,
+    *,
+    config_file: str | None = None,
+) -> list[str]:
+    argv = ["ssh"]
+    if config_file is not None:
+        argv.extend(["-F", config_file])
+    argv.extend([
         "-o",
         "BatchMode=yes",
         "-o",
@@ -516,7 +523,17 @@ def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
         "StrictHostKeyChecking=accept-new",
         name,
         "exit 0",
-    ]
+    ])
+    return argv
+
+
+def _probe_posix_sync_detail(
+    name: str,
+    timeout: int,
+    *,
+    config_file: str | None = None,
+) -> ProbeResult:
+    argv = _posix_ssh_argv(name, timeout, config_file=config_file)
     if subprocess.run is not _ORIG_SUBPROCESS_RUN:
         try:
             proc = subprocess.run(
@@ -582,19 +599,14 @@ def _probe_posix_sync_detail(name: str, timeout: int) -> ProbeResult:
     )
 
 
-async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
+async def _probe_posix_async_detail(
+    name: str,
+    timeout: int,
+    *,
+    config_file: str | None = None,
+) -> ProbeResult:
     """Async POSIX SSH reachability probe with owned child-process cleanup."""
-    argv = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={timeout}",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        name,
-        "exit 0",
-    ]
+    argv = _posix_ssh_argv(name, timeout, config_file=config_file)
     started_new_session = sys.platform != "win32"
     if asyncio.create_subprocess_exec is _ORIG_CREATE_SUBPROCESS_EXEC and started_new_session:
         child = _spawn_posix_probe(argv, started_new_session=True)
@@ -688,8 +700,13 @@ async def _probe_posix_async_detail(name: str, timeout: int) -> ProbeResult:
     )
 
 
-async def _probe_posix_async(name: str, timeout: int) -> bool:
-    return (await _probe_posix_async_detail(name, timeout)).reachable
+async def _probe_posix_async(
+    name: str,
+    timeout: int,
+    *,
+    config_file: str | None = None,
+) -> bool:
+    return (await _probe_posix_async_detail(name, timeout, config_file=config_file)).reachable
 
 
 def _probe_with_retries_sync(
@@ -789,7 +806,7 @@ def probe_alias_detail(
         timeout,
         retries=retries,
         retry_delay=retry_delay,
-        probe_fn=_probe_posix_sync_detail,
+        probe_fn=lambda alias, t: _probe_posix_sync_detail(alias, t, config_file=config_file),
     )
 
 
@@ -900,7 +917,9 @@ def probe_aliases_detail(
                 t,
                 retries=retries,
                 retry_delay=retry_delay,
-                probe_coro=_probe_posix_async_detail,
+                probe_coro=lambda target, limit: _probe_posix_async_detail(
+                    target, limit, config_file=config_file,
+                ),
             ),
         )
     )
@@ -928,7 +947,7 @@ def probe_aliases(
             names,
             timeout,
             max_workers=max_workers,
-            probe_coro=_probe_posix_async,
+            probe_coro=lambda alias, t: _probe_posix_async(alias, t, config_file=config_file),
         )
     )
 

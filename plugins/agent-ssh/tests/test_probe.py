@@ -712,7 +712,10 @@ def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
     class _NoisyPopen:
         def __init__(self, _argv: list[str], **_kwargs: Any) -> None:
             self.pid = 55555
-            self.stderr = io.BytesIO(b"A" * 20_000 + b"\nssh-proxy: tail cause\n")
+            self.stderr = io.BytesIO(
+                b'token="' + b"A" * 10_000 + b'\nCONTINUATION_SECRET"\n'
+                b"Connection closed by UNKNOWN port 65535\n"
+            )
             self._rc: int | None = 255
 
         def wait(self, timeout: float | None = None) -> int:
@@ -742,7 +745,8 @@ def test_probe_posix_sync_popen_bounds_stderr_tail_and_settles_on_timeout(
     monkeypatch.setattr(probe, "_settle_posix_process_group_sync", fake_settle)
     result = probe.probe_alias_detail("host-a", 4, retries=0)
     assert result.reachable is False
-    assert result.reason == "ssh-proxy: tail cause"
+    assert "CONTINUATION_SECRET" not in result.reason
+    assert result.reason == "ssh exited with code 255"
     assert len(settled) == 1
 
     class _TimeoutPopen:
@@ -799,12 +803,22 @@ def test_sanitize_probe_error_prefixed_keys_spaced_home_multiline_and_truncation
     assert truncated_only_line == "ssh exited with code 255"
 
     truncated_with_later_line = probe.sanitize_probe_error(
-        b"PARTIAL_LEADING_SECRET\nssh-proxy: clean later line\n",
+        b'PARTIAL_PREFIX\nCONTINUATION_SECRET"\nConnection closed by UNKNOWN port 65535\n',
         returncode=255,
         truncated=True,
     )
-    assert "PARTIAL_LEADING_SECRET" not in truncated_with_later_line
-    assert truncated_with_later_line == "ssh-proxy: clean later line"
+    assert "CONTINUATION_SECRET" not in truncated_with_later_line
+    assert truncated_with_later_line == "ssh exited with code 255"
+
+    json_and_url = probe.sanitize_probe_error(
+        '{"error":"tunnel failed","access_token":"JSON_SECRET_123"} '
+        "dial https://user:URL_SECRET_123@proxy.example/connect",
+        returncode=255,
+    )
+    assert "JSON_SECRET_123" not in json_and_url
+    assert "URL_SECRET_123" not in json_and_url
+    assert '"access_token":[REDACTED]' in json_and_url
+    assert "https://[REDACTED]@proxy.example/connect" in json_and_url
 
 
 def test_probe_alias_detail_detects_permanent_error_in_earlier_multiline_stderr(
@@ -1010,3 +1024,38 @@ def test_darwin_kqueue_fallback_preserves_ownership_anchor_without_waitid(
         )
     )
     assert (async_rc, async_timed_out, async_anchored) == (None, False, True)
+
+
+def test_posix_probes_forward_config_file_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_sync: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        seen_sync.append(list(argv))
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = probe.probe_alias_detail("host-a", 5, retries=0, config_file="/etc/ssh/custom.conf")
+    assert res.reachable is True
+    assert seen_sync[0][:3] == ["ssh", "-F", "/etc/ssh/custom.conf"]
+
+    seen_async: list[tuple[str, ...]] = []
+
+    class _OkProc:
+        returncode = 0
+        stderr = None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_exec(*argv: str, **_kwargs: Any) -> _OkProc:
+        seen_async.append(argv)
+        return _OkProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    batch = probe.probe_aliases_detail(
+        ["host-a"], 5, max_workers=1, retries=0, config_file="/etc/ssh/custom.conf",
+    )
+    assert batch[0].reachable is True
+    assert seen_async[0][:3] == ("ssh", "-F", "/etc/ssh/custom.conf")

@@ -172,17 +172,15 @@ def test_proxy_broker_withholds_truncated_leading_credential_fragment() -> None:
     broker._stderr_truncated = True
     assert broker.captured_stderr() == b""
 
-    # When a complete line follows the truncated fragment, only the complete line survives.
+    # Even if a newline appears after truncation, a truncated multiline secret
+    # continuation could follow it; withhold the entire ambiguous capture.
     broker2 = ssh_proxy._ProxyBroker(["dummy"], None, redact_diagnostics=False)
-    broker2._stderr_tail.extend(b"TRUNCATED_CREDENTIAL_FRAGMENT\nproxy: tunnel closed\n")
+    broker2._stderr_tail.extend(b"TRUNCATED_PREFIX\nCONTINUATION_SECRET\"\nConnection closed\n")
     broker2._stderr_truncated = True
-    assert broker2.captured_stderr() == b"proxy: tunnel closed\n"
+    assert broker2.captured_stderr() == b""
 
-    # Truncation during nested merge also strips any partial leading line.
+    # Truncation during nested merge also withholds ambiguous output.
     parent = ssh_proxy._ProxyBroker(["outer"], None, redact_diagnostics=False)
     parent._stderr_tail.extend(b"outer: clean line\n")
-    parent._merge_nested_stderr(b"token=" + b"X" * 5000 + b"\ninner: root cause\n")
-    captured = parent.captured_stderr()
-    assert b"XXXX" not in captured
-    assert b"inner: root cause" in captured
-    assert b"outer: clean line" in captured
+    parent._merge_nested_stderr(b'token="' + b"X" * 5000 + b'\nCONTINUATION_SECRET"\n')
+    assert parent.captured_stderr() == b""

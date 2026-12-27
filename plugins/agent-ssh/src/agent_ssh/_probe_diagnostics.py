@@ -13,12 +13,17 @@ _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _CRED_VALUE_RE = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;'\"]+)"""
 _AUTH_HEADER_RE = re.compile(
-    rf"(?i)\b(authorization\s*:\s*(?:(?:bearer|basic)\s+)?|bearer\s+){_CRED_VALUE_RE}"
+    r"""(?i)(?<!\w)(["']?authorization["']?\s*:\s*["']?(?:(?:bearer|basic)\s+)?|bearer\s+)"""
+    rf"""{_CRED_VALUE_RE}"""
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b((?:[A-Za-z0-9_-]*[_-])?"
-    r"(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key))"
-    rf"\s*([=:])\s*{_CRED_VALUE_RE}"
+    r"""(?i)(?<!\w)(["']?(?:[A-Za-z0-9_-]*[_-])?"""
+    r"""(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)["']?)"""
+    rf"""\s*([=:])\s*{_CRED_VALUE_RE}"""
+)
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@'\"\\]+)@")
+_PEM_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
 )
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
 _HOME_PATH_RE = re.compile(
@@ -92,14 +97,10 @@ class StderrTailCapture:
         return bytes(self._buf)
 
     def complete_data(self) -> bytes:
-        """Return captured bytes after dropping any incomplete leading line on truncation."""
-        raw = bytes(self._buf)
-        if not self.truncated:
-            return raw
-        newline = raw.find(b"\n")
-        if newline == -1:
+        """Return captured bytes, or empty bytes when truncation makes redaction ambiguous."""
+        if self.truncated:
             return b""
-        return raw[newline + 1 :]
+        return bytes(self._buf)
 
 
 def combine_probe_stderr(broker_stderr: bytes, ssh_stderr: bytes) -> bytes:
@@ -117,7 +118,9 @@ def _clean_line(raw: str) -> str:
 
 def _redact_full_text(text: str) -> str:
     stripped = _ANSI_RE.sub("", text)
-    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", stripped)
+    redacted = _PEM_KEY_RE.sub("[REDACTED]", stripped)
+    redacted = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", redacted)
+    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", redacted)
     redacted = _TOKEN_PREFIX_RE.sub("[REDACTED]", redacted)
     return _HOME_PATH_RE.sub("~", redacted)
@@ -150,19 +153,16 @@ def _pick_diagnostic_line(lines: Sequence[str]) -> str:
 
 
 def _decode_and_prepare_stderr(raw: bytes | str | None, *, truncated: bool = False) -> str:
+    if truncated:
+        # Tail truncation can split off an opening key or multiline quote;
+        # withhold the ambiguous truncated capture completely.
+        return ""
     if isinstance(raw, bytes):
         text = raw.decode("utf-8", errors="replace")
     elif isinstance(raw, str):
         text = raw
     else:
         text = ""
-    if truncated and text:
-        # Tail truncation can split off a credential prefix (e.g. `token=`) at
-        # the capture boundary; drop the potentially partial leading line.
-        newline = text.find("\n")
-        if newline == -1:
-            return ""
-        text = text[newline + 1 :]
     return _redact_full_text(text)
 
 

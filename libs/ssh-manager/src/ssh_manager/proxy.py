@@ -216,19 +216,17 @@ class _ProxyBroker:
         self._stderr_truncated = False
 
     def captured_stderr(self) -> bytes:
-        """Return bounded stderr collected from the brokered proxy child."""
-        if self._redact:
+        """Return bounded stderr collected from the brokered proxy child.
+
+        Withholds the entire capture when truncation occurred so prefix-split
+        or multiline credentials cannot leak across the capture boundary.
+        """
+        if self._redact or self._stderr_truncated:
             return b""
-        data = bytes(self._stderr_tail)
-        if not self._stderr_truncated:
-            return data
-        newline = data.find(b"\n")
-        if newline == -1:
-            return b""
-        return data[newline + 1 :]
+        return bytes(self._stderr_tail)
 
     def _merge_nested_stderr(self, nested: bytes) -> None:
-        if self._redact or not nested:
+        if self._redact or not nested or self._stderr_truncated:
             return
         current = self.captured_stderr()
         if current:
@@ -236,7 +234,7 @@ class _ProxyBroker:
         else:
             combined = nested
         if len(combined) > 4096:
-            self._stderr_tail[:] = combined[-4096:]
+            self._stderr_tail.clear()
             self._stderr_truncated = True
         else:
             self._stderr_tail[:] = combined

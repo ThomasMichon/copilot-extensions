@@ -246,9 +246,11 @@ def test_windows_probe_detail_drops_truncated_ssh_prefix_before_broker_merge(
 
     async def fake_spawn(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
         stderr = asyncio.StreamReader()
-        # Overflows 8 KiB capture so `token=` is dropped from the SSH tail.
+        # Overflows 8 KiB capture across a multiline quoted secret so `token="`
+        # is dropped before the trailing continuation line.
         stderr.feed_data(
-            b"token=" + b"Z" * 9000 + b"\nConnection closed by UNKNOWN port 65535\n"
+            b'token="' + b"Z" * 9000 + b'\nCONTINUATION_SECRET"\n'
+            b"Connection closed by UNKNOWN port 65535\n"
         )
         stderr.feed_eof()
         return SimpleNamespace(wait=AsyncMock(return_value=255), stderr=stderr)
@@ -271,4 +273,5 @@ def test_windows_probe_detail_drops_truncated_ssh_prefix_before_broker_merge(
     result = probe.probe_alias_detail("target", 8, retries=0)
     assert result.reachable is False
     assert "ZZZZ" not in result.reason
+    assert "CONTINUATION_SECRET" not in result.reason
     assert result.reason == "Connection closed by UNKNOWN port 65535"
