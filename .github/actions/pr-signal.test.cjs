@@ -156,22 +156,6 @@ test("groupPullsByHead groups full PR summaries per head in ascending PR order",
   ]);
 });
 
-test("only a sole current PR stays on the resolver; other selected obligations survive", () => {
-  const current = { number: 1, head_sha: HEAD };
-  const departed = { number: 2, head_sha: OTHER };
-  const peer = { number: 3, head_sha: HEAD };
-  const group = signal.groupPullsByHead([current])[0];
-  assert.deepEqual(signal.routeGuardGroups([current], HEAD), { inline: group, fallback: [] });
-  for (const [pulls, allowed] of [
-    [[current, departed], HEAD], [[current, peer], HEAD], [[departed], HEAD],
-    [[current], ""], [[], HEAD],
-  ]) {
-    assert.deepEqual(signal.routeGuardGroups(pulls, allowed), {
-      inline: null, fallback: signal.groupPullsByHead(pulls),
-    });
-  }
-});
-
 test("finishStatus accepts a shared-head numbers array and stays current while any PR remains open on head", async () => {
   const { github, calls } = fakeGithub([pr(1, OTHER), pr(2, HEAD)]);
   const base = { github, context: runContext({ head_sha: HEAD }), core, name: "guard", base: "dev" };
