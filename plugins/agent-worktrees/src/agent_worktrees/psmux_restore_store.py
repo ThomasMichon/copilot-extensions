@@ -6,11 +6,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from typing import Any
 
-from . import config as cfg
+from . import config as cfg, sessions, tracking
 
 _VALID_RECEIPT_STATES = frozenset({"uncertain", "restored"})
 
@@ -232,3 +233,48 @@ def has_explicit_stop(worktree_id: str, *, project: str | None = None) -> bool:
     except OSError:
         return True
     return True
+
+
+def _current_mux_session_name() -> str | None:
+    """Resolve the session name of the mux server hosting THIS process."""
+    for key in ("PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    mux_bin = sessions._mux_bin()
+    if not mux_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [mux_bin, "display-message", "-p", "#{session_name}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    name = (proc.stdout or "").strip()
+    return name if proc.returncode == 0 and name else None
+
+
+def other_mux_live(worktree_id: str) -> bool:
+    """True unless this process is running inside ``worktree_id``'s own setup pane."""
+    if not sessions.has_mux_session(worktree_id):
+        return False
+    own_pane = os.environ.get("TMUX_PANE") or os.environ.get("PSMUX_PANE")
+    if not own_pane:
+        return True
+    if _current_mux_session_name() != sessions.mux_session_name(worktree_id):
+        return True
+    return sessions.mux_active_pane(worktree_id) != own_pane
+
+
+def automatic_restore_refused(
+    record: tracking.WorktreeRecord, native_resume_session: str,
+) -> bool:
+    """Final-admission refusal check scoped exclusively to automatic restoration."""
+    if record.paused or has_explicit_stop(record.worktree_id, project=record.repo):
+        return True
+    entry = record.session_entry(native_resume_session)
+    if entry is None or entry.state != "active" or entry.ended_at is not None:
+        return True
+    latest = max(entry.activations, key=lambda item: item.ordinal, default=None)
+    return latest is not None and (latest.ended_at is not None or latest.end_reason is not None)

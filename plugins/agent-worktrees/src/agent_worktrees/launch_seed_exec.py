@@ -74,10 +74,11 @@ def deferred_command(
             command, record_path, preserve_seed_id=preserve_seed_id, correlation=correlation,
             environment=environment, mux=mux,
         )
-    if native is None and prepare_native and not automatic_restore:
+    if native is None and prepare_native:
         native = _native_setup_command(
             command, record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, environment=environment, mux=mux,
         )
     if native is not None:
@@ -196,6 +197,7 @@ def copied_setup_command(command: list[str], record_path: Path) -> list[str]:
 def _native_setup_command(
     command: list[str], record_path: Path, *, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None,
     copy_only: bool = False,
     environment: dict[str, str] | None = None,
@@ -218,6 +220,7 @@ def _native_setup_command(
         inner = _native_setup_command(
             command[delimiter + 1:], record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, copy_only=copy_only,
             environment=environment,
             mux=mux,
@@ -313,6 +316,8 @@ def _native_setup_command(
             "-LaunchParentId": "--launch-parent-id",
         }
         flags = [names.get(value, value) if i % 2 == 0 else value for i, value in enumerate(flags)]
+    if automatic_restore:
+        flags.append("--launch-automatic-restore" if posix else "-LaunchAutomaticRestore")
     return [*command[:index], str(prepared.wrapper), *flags, *command[index + 1:]]
 
 
@@ -692,40 +697,6 @@ def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str 
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
-def _current_mux_session_name() -> str | None:
-    """Resolve the session name of the mux server hosting THIS process."""
-    for key in ("PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
-        value = os.environ.get(key, "").strip()
-        if value:
-            return value
-    mux_bin = sessions._mux_bin()
-    if not mux_bin:
-        return None
-    try:
-        proc = subprocess.run(
-            [mux_bin, "display-message", "-p", "#{session_name}"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    name = (proc.stdout or "").strip()
-    return name if proc.returncode == 0 and name else None
-
-
-def _other_mux_live(worktree_id: str) -> bool:
-    """True unless this process is running inside ``worktree_id``'s own setup pane."""
-    if not sessions.has_mux_session(worktree_id):
-        return False
-    own_pane = os.environ.get("TMUX_PANE") or os.environ.get("PSMUX_PANE")
-    if not own_pane:
-        return True
-    expected_session = sessions.mux_session_name(worktree_id)
-    own_session = _current_mux_session_name()
-    if own_session != expected_session:
-        return True
-    return sessions.mux_active_pane(worktree_id) != own_pane
-
-
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
@@ -770,14 +741,11 @@ def _prepare(
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
-            or (automatic_restore and (
-                record.paused
-                or psmux_restore_store.has_explicit_stop(record.worktree_id, project=record.repo)
-            ))
+            or (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
             or getattr(record, "execution_leg_opaque", False)
             or getattr(record, "session_backend_opaque", False)
             or _native_status_refused(record, effective_planned)
-            or _other_mux_live(record.worktree_id)
+            or psmux_restore_store.other_mux_live(record.worktree_id)
             or session_liveness(native_resume_session) != "dead"
         ):
             return launch_failure.refuse(

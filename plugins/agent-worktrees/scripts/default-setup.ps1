@@ -67,6 +67,7 @@ param(
     [string]$LaunchSeedNativeRoot,
     [string]$LaunchSeedPreserveId,
     [string]$LaunchNativeResumeSession,
+    [switch]$LaunchAutomaticRestore,
     [string]$LaunchAttemptId,
     [string]$LaunchResolutionId,
     [string]$LaunchParentId,
@@ -187,6 +188,7 @@ if ($LaunchSeedPreparation) {
         )
     )
     if ($LaunchSeedPreparation -eq 'admission') { $setupArguments += '--admission-only' }
+    if ($LaunchAutomaticRestore) { $setupArguments += '--automatic-restore' }
     foreach ($pair in @(
         @('--seed-id', $LaunchSeedId), @('--preserve-seed-id', $LaunchSeedPreserveId),
         @('--native-resume-session', $LaunchNativeResumeSession),
@@ -520,7 +522,8 @@ function Invoke-CopilotBackend {
             -SeedId $LaunchSeedId -Command (@($Executable) + $LeadingArgs + $CopilotArgs) `
             -LaunchAttemptId $LaunchAttemptId -LaunchResolutionId $LaunchResolutionId -LaunchParentId $LaunchParentId `
             -AdmissionOnly:($LaunchSeedPreparation -eq 'admission') `
-            -PreserveSeedId $LaunchSeedPreserveId -NativeResumeSession $LaunchNativeResumeSession
+            -PreserveSeedId $LaunchSeedPreserveId -NativeResumeSession $LaunchNativeResumeSession `
+            -AutomaticRestore:$LaunchAutomaticRestore
         $global:LASTEXITCODE = $code
         return
     }

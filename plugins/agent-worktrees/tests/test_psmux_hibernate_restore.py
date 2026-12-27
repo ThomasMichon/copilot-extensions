@@ -817,6 +817,48 @@ def test_final_native_resume_admission_allows_own_setup_pane_and_refuses_foreign
         native_resume_session=HEAD_UUID, automatic_restore=True,
     )
     assert isinstance(changed_head, int) and changed_head != 0
+    # Native deregistration (ended_at / end_reason) arriving between eligibility and final
+    # automatic admission must be refused even when resolved_head_session is unchanged.
+    rec.head_session = HEAD_UUID
+    rec.head_revision = 5
+    assert rec.sessions is not None
+    rec.sessions[0].ended_at = "2026-12-26T00:20:00Z"
+    rec.sessions[0].activations[0].ended_at = "2026-12-26T00:20:00Z"
+    rec.sessions[0].activations[0].end_reason = "normal-exit"
+    tracking.save_record(rec, yaml_path)
+    deregistered_auto = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=True,
+    )
+    assert isinstance(deregistered_auto, int) and deregistered_auto != 0
+    # Explicit user resume of the same session remains allowed.
+    deregistered_explicit = launch_seed_exec._prepare(
+        yaml_path, ["copilot", "--resume", HEAD_UUID],
+        invoke=False, seed_id=None, admission_only=True,
+        native_resume_session=HEAD_UUID, automatic_restore=False,
+    )
+    assert isinstance(deregistered_explicit, launch_seed_exec.PreparedLaunch)
+
+    # Verify deferred_command routes automatic_restore through _native_setup_command
+    # (carrying -LaunchAutomaticRestore / --launch-automatic-restore to default-setup).
+    seen_native: list[dict[str, Any]] = []
+
+    def capture_native(cmd: list[str], path: Path, **kw: Any) -> list[str]:
+        seen_native.append({"cmd": cmd, "path": path, **kw})
+        return [*cmd, "-LaunchAutomaticRestore"]
+
+    monkeypatch.setattr(launch_seed_exec, "_native_setup_command", capture_native)
+    built = launch_seed_exec.deferred_command(
+        ["pwsh", "-File", "default-setup.ps1"],
+        yaml_path,
+        admission_only=True,
+        native_resume_session=HEAD_UUID,
+        automatic_restore=True,
+        mux=True,
+    )
+    assert len(seen_native) == 1 and seen_native[0]["automatic_restore"] is True
+    assert "-LaunchAutomaticRestore" in built
 
 
 def test_governance_deferral_requeues_restore_candidate_until_ready(
