@@ -127,6 +127,7 @@ def _failure_evidence(root: Path) -> dict[str, dict[str, Any]]:
     records = {}
     remaining = 192 << 10
     for name, allocation in (
+        ("cmd.native-error-events.json", 8 << 10), ("powershell.native-error-events.json", 8 << 10),
         ("register-project.stdout.txt", 16 << 10), ("register-project.stderr.txt", 16 << 10),
         ("register-project.custody.json", 8 << 10),
         ("install-engine.stderr.txt", 64 << 10), ("install-engine.stdout.txt", 16 << 10),
@@ -136,7 +137,6 @@ def _failure_evidence(root: Path) -> dict[str, dict[str, Any]]:
         ("powershell.terminal.txt", 32 << 10),
         ("cmd.processes.json", 8 << 10), ("powershell.processes.json", 8 << 10),
         ("cmd.exit.json", 8 << 10), ("powershell.exit.json", 8 << 10),
-        ("cmd.native-error-events.json", 8 << 10), ("powershell.native-error-events.json", 8 << 10),
     ):
         path = root / "diagnostics" / name
         if not path.exists() or remaining < 1024:
@@ -221,17 +221,17 @@ def _owned_console(
 
     factory = cast(_ConsoleFactory, Console)
     console = factory(argv, env=env, cwd=cwd)
-    unreaped = False
+    unreaped = None
     exited = None
     try:
         yield console
-    except UnreapedProcessError:
-        unreaped = True
+    except UnreapedProcessError as error:
+        unreaped = error
         raise
     except _ConsumerExited as error:
         exited = error
     finally:
-        if not unreaped:
+        if unreaped is None or console.job is None:
             job = console.job
             if job is not None:
                 _confirm_job_empty(job, 5, "terminal Job")
@@ -239,9 +239,11 @@ def _owned_console(
             try:
                 console.close()
             except (OSError, RuntimeError, AssertionError) as error:
-                raise UnreapedProcessError(
-                    "Terminal cleanup could not be confirmed", job=cast("JobHandle | None", job),
-                ) from error
+                if unreaped is None:
+                    raise UnreapedProcessError(
+                        "Terminal cleanup could not be confirmed", job=cast("JobHandle | None", job),
+                    ) from error
+                cast(_NoteReceiver, unreaped).add_note("Closure of the settled console could not be confirmed")
     if exited is not None:
         _classify_consumer_exit(exited, console.output)
 
@@ -1194,6 +1196,21 @@ def test_failure_evidence_retains_complete_bounded_stderr_and_refuses_oversize(t
         _failure_evidence(tmp_path)
 
 
+def test_failure_excerpt_prioritizes_small_native_fault_metadata(tmp_path: Path) -> None:
+    diagnostics = tmp_path / "diagnostics"
+    diagnostics.mkdir()
+    for name in ("register-project.stdout.txt", "register-project.stderr.txt", "register-project.custody.json",
+                 "install-engine.stderr.txt", "install-engine.stdout.txt", "install-manager.stderr.txt",
+                 "install-manager.driver-0.txt", "seal-start-census.json", "install-manager.custody.json",
+                 "install-engine.custody.json", "cmd.terminal.txt", "powershell.terminal.txt"):
+        (diagnostics / name).write_bytes(b"x" * (64 << 10))
+    native = "powershell.native-error-events.json"
+    (diagnostics / native).write_text('{"status":"unavailable","events":[]}', encoding="utf-8")
+    excerpt = _failure_evidence(tmp_path)
+    assert excerpt[native]["truncated"] is False
+    assert sum(len(row["text"].encode()) + 512 for row in excerpt.values()) <= 192 << 10
+
+
 def test_consumer_exit_evidence_precedes_owned_job_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1246,6 +1263,12 @@ def test_diagnostic_io_failure_does_not_replace_post_confirmation_exit(
     _consumer_exit_case(tmp_path, monkeypatch, pending=False, confirmed=True, diagnostic_fails=True)
 
 
+def test_unreaped_fault_query_retains_its_job_but_closes_settled_console(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _consumer_exit_case(tmp_path, monkeypatch, pending=False, confirmed=True, diagnostic_unreaped=True)
+
+
 def test_in_process_powershell_entry_admits_the_console_shell_as_terminal_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1262,12 +1285,14 @@ def test_offer_from_outside_the_console_tree_is_still_a_bypass(
 def _consumer_exit_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pending: bool,
     shell: str = "cmd", host_pid: int = 101, confirmed: bool = False, diagnostic_fails: bool = False,
+    diagnostic_unreaped: bool = False,
 ) -> None:
     from types import SimpleNamespace
 
     import _terminal_console_fixture
     import pytest
     from agent_procutil import _terminal_offer
+    from plugin_test_containment import UnreapedProcessError
 
     if shell == "cmd" and "COMSPEC" not in os.environ:
         monkeypatch.setenv("COMSPEC", "cmd.exe")
@@ -1280,6 +1305,8 @@ def _consumer_exit_case(
     native_path = diagnostics / (shell + ".native-error-events.json")
     admitted = host_pid in {100, 101, 102}
     cleaned: list[bool] = []
+    closed: list[bool] = []
+    query_failure = UnreapedProcessError("owned query cleanup unconfirmed")
 
     class FailedConsole:
         process = SimpleNamespace(pid=100, process=1000)
@@ -1304,7 +1331,7 @@ def _consumer_exit_case(
             }
             if confirmed:
                 assert evidence["label"] == "confirmed interactive quit"
-                if diagnostic_fails:
+                if diagnostic_fails or diagnostic_unreaped:
                     assert not native_path.exists()
                 else:
                     assert json.loads(native_path.read_text(encoding="utf-8")) == {
@@ -1335,6 +1362,7 @@ def _consumer_exit_case(
 
         def close(self) -> None:
             assert cleaned
+            closed.append(True)
 
     monkeypatch.setattr(_terminal_console_fixture, "Console", FailedConsole)
     monkeypatch.setattr(_terminal_offer, "validate", lambda _: (request, {"host_pid": host_pid}))
@@ -1356,6 +1384,8 @@ def _consumer_exit_case(
         def capture(owners: dict[int, FaultOwner], **_kwargs: object) -> dict[str, object]:
             assert owners == {101: {"birth": 1020, "image": r"C:\fixture\python.exe"}}
             assert not cleaned
+            if diagnostic_unreaped:
+                raise query_failure
             if diagnostic_fails:
                 raise OSError("controlled diagnostic output failure")
             return {"status": "matched", "events": [{"pid": 101, "module": "sample.dll"}]}
@@ -1366,10 +1396,15 @@ def _consumer_exit_case(
                 else "bypassed its native terminal capability admission")
     if confirmed:
         expected = rf"{shell}: interactive exit returned 4294967295"
-    with pytest.raises(RuntimeError, match=expected):
+    if diagnostic_unreaped:
+        expected = "owned query cleanup unconfirmed"
+    error_class = UnreapedProcessError if diagnostic_unreaped else RuntimeError
+    with pytest.raises(error_class, match=expected) as caught:
         _witness(shell, tmp_path / ("project." + shell), {"TEMP": str(tmp_path)}, tmp_path,
                  diagnostics, tmp_path / "manager", tmp_path / "engine")
-    assert cleaned == [True]
+    assert cleaned == closed == [True]
+    if diagnostic_unreaped:
+        assert caught.value is query_failure
     if admitted:
         assert _failure_evidence(tmp_path)[shell + ".exit.json"]["truncated"] is False
 
