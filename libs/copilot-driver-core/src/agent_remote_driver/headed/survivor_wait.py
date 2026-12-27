@@ -236,6 +236,73 @@ def find_live_session_copilot(
     return None
 
 
+def _open_verified_windows_handle(pid: int, expected_birth: int) -> int | None:
+    """Open and verify a Win32 process handle bound to ``(pid, expected_birth)``."""
+    if sys.platform != "win32" or pid <= 0 or expected_birth <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = int(kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid) or 0)
+    if not handle:
+        return None
+    created = wintypes.FILETIME()
+    exited = wintypes.FILETIME()
+    kernel = wintypes.FILETIME()
+    user = wintypes.FILETIME()
+    ok = bool(kernel32.GetProcessTimes(
+        handle, ctypes.byref(created), ctypes.byref(exited),
+        ctypes.byref(kernel), ctypes.byref(user),
+    ))
+    birth = ((int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)) if ok else 0
+    if birth != expected_birth:
+        kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def _poll_windows_handle_exit_code(handle: int) -> int | None:
+    """Return process exit code once exited, or None while still running."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    code = wintypes.DWORD()
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+        return None
+    if code.value == _STILL_ACTIVE:
+        return None
+    return int(code.value)
+
+
+def _close_windows_handle(handle: int | None) -> None:
+    if not handle or sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle(handle)
+
+
 async def wait_for_session_survivors(
     session_id: str,
     *,
@@ -246,22 +313,24 @@ async def wait_for_session_survivors(
     session_state_root: Path | None = None,
     inspect_process: Callable[[int], tuple[bool, int | None, str | None]] = _inspect_windows_process,
     on_survivor: Callable[[int, int], None] | None = None,
-) -> bool:
+    observe_exit_code: Callable[[int, int], int | None] | None = None,
+) -> int | None:
     """Keep the headed coordinator alive while a verified inner Copilot CLI runs.
 
-    Returns True if at least one verified inner Copilot CLI survivor was
-    observed and awaited; returns False immediately if none exists or on
-    non-Windows platforms.
+    Returns the last verified survivor's exit code (or ``1`` if a verified
+    survivor exited with an unreadable status), or ``None`` if no verified
+    survivor was observed or if ``stop_requested()`` ended the wait early.
     """
     if sys.platform != "win32" or not session_id or stop_requested():
-        return False
+        return None
     min_birth = _parse_birth_ticks(launched_birth)
     if min_birth is None:
         # Without the outer launch birth token we cannot prove a lock holder
         # was spawned by/after this launch; fail closed rather than attaching
         # to an unrelated pre-existing process.
-        return False
-    waited = False
+        return None
+    last_exit_code: int | None = None
+    use_native_handle = inspect_process is _inspect_windows_process and observe_exit_code is None
     while not stop_requested():
         survivor = find_live_session_copilot(
             session_id,
@@ -271,19 +340,33 @@ async def wait_for_session_survivors(
             inspect_process=inspect_process,
         )
         if survivor is None:
-            return waited
-        waited = True
+            return last_exit_code
         pid, expected_birth = survivor
         if on_survivor is not None:
             on_survivor(pid, expected_birth)
-        while not stop_requested():
-            alive, current_birth, image_path = inspect_process(pid)
-            if (
-                not alive
-                or current_birth != expected_birth
-                or not image_path
-                or not _is_copilot_cli_image(image_path)
-            ):
-                break
-            await asyncio.sleep(poll_interval)
-    return waited
+        handle = _open_verified_windows_handle(pid, expected_birth) if use_native_handle else None
+        try:
+            while not stop_requested():
+                if handle is not None:
+                    exited = _poll_windows_handle_exit_code(handle)
+                    if exited is not None:
+                        last_exit_code = exited
+                        break
+                else:
+                    alive, current_birth, image_path = inspect_process(pid)
+                    if (
+                        not alive
+                        or current_birth != expected_birth
+                        or not image_path
+                        or not _is_copilot_cli_image(image_path)
+                    ):
+                        if observe_exit_code is not None:
+                            observed = observe_exit_code(pid, expected_birth)
+                            last_exit_code = observed if observed is not None else 1
+                        else:
+                            last_exit_code = 0
+                        break
+                await asyncio.sleep(poll_interval)
+        finally:
+            _close_windows_handle(handle)
+    return last_exit_code

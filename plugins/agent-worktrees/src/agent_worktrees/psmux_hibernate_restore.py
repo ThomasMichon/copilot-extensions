@@ -293,14 +293,23 @@ def _default_observe_mux(mux_session: str) -> Observation:
     return observe_psmux(mux_session, timeout=1.5)
 
 
-def _default_bound_copilots(worktree_id: str, worktree_path: str) -> list[dict[str, Any]]:
+def _default_bound_copilots(
+    worktree_id: str, worktree_path: str, session_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
     table = reclaim.build_process_table()
     if not table:
         # Fail closed when process enumeration is unavailable.
         raise OSError("process table unavailable")
-    return reclaim.resolve_bound_copilots(
+    found: list[dict[str, Any]] = []
+    if session_ids:
+        found.extend(reclaim.resolve_bound_copilots(
+            worktree_id=worktree_id, worktree_path=worktree_path,
+            table=table, session_ids=session_ids, strict=True,
+        ))
+    found.extend(reclaim.resolve_bound_copilots(
         worktree_id=worktree_id, worktree_path=worktree_path, table=table,
-    )
+    ))
+    return list({item["pid"]: item for item in found if "pid" in item}.values())
 
 
 def _default_live_bridge_worktrees() -> set[str]:
@@ -316,7 +325,7 @@ def evaluate_worktree_for_restore(
     observe_mux: Callable[[str], Observation] = _default_observe_mux,
     check_liveness: Callable[[str], str] = session_liveness,
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
-    find_bound_copilots: Callable[[str, str], list[dict[str, Any]]] = _default_bound_copilots,
+    find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
@@ -364,6 +373,9 @@ def evaluate_worktree_for_restore(
         if snapshot.head_session_id != head_id or snapshot.head_revision != record.head_revision:
             return {**base, "reason": "head_changed"}
 
+    if record.mux_live is False:
+        return {**base, "reason": "explicitly_stopped_mux"}
+
     prior_live_proof = bool(
         snapshot is not None or record.mux_live is True or managed_mux_live
     )
@@ -395,8 +407,16 @@ def evaluate_worktree_for_restore(
     if liveness != "dead":
         return {**base, "reason": "head_liveness_unverified"}
 
+    registered_sids = [
+        item.session_id for item in (record.sessions or ()) if item.session_id
+    ]
     try:
-        bound = find_bound_copilots(record.worktree_id, record.worktree_path)
+        if find_bound_copilots is _default_bound_copilots:
+            bound = _default_bound_copilots(
+                record.worktree_id, record.worktree_path, session_ids=registered_sids or None,
+            )
+        else:
+            bound = find_bound_copilots(record.worktree_id, record.worktree_path)
     except Exception:
         return {**base, "reason": "process_owner_unverified"}
     if bound:
@@ -696,6 +716,20 @@ class ResidentPsmuxResumeRestorer:
             return
         now = self._clock()
         wt_live = {name for name in live_sessions if isinstance(name, str) and name.startswith("wt-")}
+        bias = self._sleep_bias_reader()
+        resumed = (
+            bias is not None
+            and self._last_sleep_bias is not None
+            and bias > self._last_sleep_bias
+        )
+        if self._pending_epoch is None and not resumed:
+            # Prune sessions that disappeared on a normal pre-resume sweep so
+            # intentionally stopped worktrees cannot be queued on a later wake.
+            for wt_key in [
+                key for key, snap in self._tracked_live.items()
+                if snap.mux_session not in wt_live
+            ]:
+                self._tracked_live.pop(wt_key, None)
         if not wt_live:
             return
         by_mux: dict[str, Mapping[str, Any]] = {}

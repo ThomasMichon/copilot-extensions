@@ -146,11 +146,14 @@ class _PaneChild:
         self._active_birth: str | None = None
         self._session_state_root: Path | None = None
         self._survivor_waiting = False
+        self._survivor_alive = False
+        self._logical_returncode: int | None = None
         self._terminating = False
 
     def _record_survivor(self, pid: int, creation_ft: int) -> None:
         self._active_pid = pid
         self._active_birth = str(creation_ft)
+        self._survivor_alive = True
 
     def admits_native_pid(self, native_pid: int) -> bool:
         """Accept the outer PID or a verified inner Copilot CLI survivor for this session."""
@@ -217,8 +220,10 @@ class _PaneChild:
 
     @property
     def returncode(self) -> int | None:
-        if self.proc is None or self._survivor_waiting:
+        if self.proc is None or self._survivor_waiting or self._survivor_alive:
             return None
+        if self._logical_returncode is not None:
+            return self._logical_returncode
         return self.proc.poll()
 
     async def wait(self) -> int:
@@ -231,7 +236,7 @@ class _PaneChild:
 
             self._survivor_waiting = True
             try:
-                await survivor_wait.wait_for_session_survivors(
+                survivor_rc = await survivor_wait.wait_for_session_survivors(
                     self._session_id,
                     exited_pid=self.proc.pid,
                     launched_birth=self._launched_birth,
@@ -239,8 +244,12 @@ class _PaneChild:
                     session_state_root=self._session_state_root,
                     on_survivor=self._record_survivor,
                 )
+                if survivor_rc is not None:
+                    result = survivor_rc
+                    self._logical_returncode = survivor_rc
             finally:
                 self._survivor_waiting = False
+                self._survivor_alive = False
         if self.job is not None or self._cleanup_task is not None:
             await self._finish_handoff()
         return result
@@ -535,10 +544,11 @@ async def _run_headed_once(
         state["port"] = await host.serve(port=port)
         state["host_instance_id"] = host.instance_id
         state["extension_pid"] = backend.extension_pid
-        if isinstance(backend.native_pid, int) and backend.native_pid > 0 and backend.native_pid != state.get("child_pid"):
-            state["child_pid"] = backend.native_pid
+        bound_pid = getattr(backend, "native_pid", None)
+        if isinstance(bound_pid, int) and bound_pid > 0 and bound_pid != state.get("child_pid"):
+            state["child_pid"] = bound_pid
             state["child_process_start_time"] = (
-                getattr(owner, "_active_birth", None) or process_start_time(backend.native_pid)
+                getattr(owner, "_active_birth", None) or process_start_time(bound_pid)
             )
         if ws_port is not None:
             websocket = WebSocketTransport(state["port"], nonce)

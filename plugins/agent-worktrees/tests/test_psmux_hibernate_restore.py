@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -164,8 +165,20 @@ def test_evaluate_worktree_for_restore_enforces_fail_closed_safety_gates(
         _make_record(tmp_path, end_reason="normal-exit"), **kwargs,
     )["reason"] == "ended_native_activation"
     assert restore.evaluate_worktree_for_restore(
-        _make_record(tmp_path, mux_live=False), **kwargs,
+        _make_record(tmp_path, mux_live=None), **kwargs,
     )["reason"] == "no_prior_live_mux_proof"
+    assert restore.evaluate_worktree_for_restore(
+        _make_record(tmp_path, mux_live=False), **kwargs,
+    )["reason"] == "explicitly_stopped_mux"
+    stale_snap = restore.LiveMuxSnapshot(
+        worktree_id="demo-wt-1234", project="demo", worktree_path=rec.worktree_path,
+        mux_session="wt-demo-wt-1234", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    assert restore.evaluate_worktree_for_restore(
+        _make_record(tmp_path, mux_live=False), snapshot=stale_snap, **kwargs,
+    )["reason"] == "explicitly_stopped_mux"
     assert restore.evaluate_worktree_for_restore(
         _make_record(tmp_path, has_pending_handoff=True), **kwargs,
     )["reason"] == "pending_handoff"
@@ -512,6 +525,117 @@ def test_unmanaged_path_lookup_handoff_invalidation_and_project_scope(
     assert res["ok"] is True and res["restored"] is True
     assert res["head_session_id"] == successor_uuid
     assert observed_projects == ["other-proj"]
+
+
+def test_pre_resume_stop_prunes_snapshot_and_strict_owner_check_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import reclaim
+    from agent_worktrees.push_timeout import ObservationUnavailable
+
+    tracking_dir = tmp_path / "tracking-prune"
+    tracking_dir.mkdir()
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_kw: tracking_dir)
+    monkeypatch.delenv("AGENT_WORKTREES_PSMUX_RESTORE", raising=False)
+
+    rec = _make_record(tmp_path, worktree_id="prune-wt-1", mux_live=True)
+    tracking.save_record(rec, tracking_dir / f"{rec.worktree_id}.yaml")
+
+    # Finding 3 (Pass 3): session disappears on a pre-resume sweep -> pruned from _tracked_live.
+    now = [100.0]
+    sleep_bias = [0]
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: sleep_bias[0],
+        clock=lambda: now[0],
+        settle_delay_s=5.0,
+        receipts=restore.RestoreReceiptStore(tmp_path / "receipts"),
+    )
+    managed = {
+        "k1": {
+            "project": "demo", "worktree_id": "prune-wt-1",
+            "mux_session": "wt-prune-wt-1", "session_incarnation": "$1:100", "live": True,
+        }
+    }
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache=managed) is None
+    restorer.observe_live_mux({"wt-prune-wt-1"}, managed_mux_cache=managed)
+    assert "prune-wt-1" in restorer._tracked_live
+
+    # Normal pre-resume sweep without wt-prune-wt-1 prunes the stopped session.
+    now[0] = 130.0
+    restorer.observe_live_mux(set(), managed_mux_cache={})
+    assert "prune-wt-1" not in restorer._tracked_live
+
+    # Later hibernate-resume does NOT queue the pre-resume-stopped worktree.
+    now[0] = 200.0
+    sleep_bias[0] = 600 * 10_000_000
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache={}) is None
+    now[0] = 210.0
+    assert restorer.take_due_candidate("psmux.exe", managed_mux_cache={}) is None
+
+    # Finding 2 (Pass 3): default owner check runs strict=True with registered session_ids and fails closed.
+    strict_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: {1: {"ppid": 0, "name": "system"}})
+
+    def strict_unavailable(**kw: Any) -> list[dict[str, Any]]:
+        strict_calls.append(kw)
+        if kw.get("strict"):
+            raise ObservationUnavailable("unreadable lock")
+        return []
+
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", strict_unavailable)
+    res = restore.evaluate_worktree_for_restore(
+        rec,
+        observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _sid: "dead",
+        has_conversation=lambda _sid: True,
+        find_bridge_worktrees=lambda: set(),
+    )
+    assert res["eligible"] is False
+    assert res["reason"] == "process_owner_unverified"
+    assert any(call.get("strict") is True and call.get("session_ids") == [HEAD_UUID] for call in strict_calls)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="pane-wrapper.ps1 runs on Windows")
+def test_managed_pane_wrapper_propagates_nonzero_exit_for_remain_on_exit_failed(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    pwsh = shutil.which("pwsh.exe") or shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("pwsh required")
+    wrapper = Path(__file__).resolve().parents[3] / "worktree-manager" / "bin" / "pane-wrapper.ps1"
+    env = {
+        **dict(os.environ),
+        "WORKTREE_PANE_WAIT_TIMEOUT": "0",
+        "WORKTREE_PANE_MIN_RUNTIME": "0",
+        "WORKTREE_NO_PANE_JOB": "1",
+    }
+    env.pop("TMUX", None)
+    env.pop("PSMUX_SESSION", None)
+
+    # Inside a managed mux pane (-AwMuxSession): child exit 7 propagates rc=7 for remain-on-exit failed.
+    failed = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(wrapper),
+         "-AwMuxSession", "wt-demo-remain", "cmd.exe", "/c", "exit 7"],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert failed.returncode == 7
+
+    # Clean exit 0 inside a managed mux pane still exits 0.
+    clean = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(wrapper),
+         "-AwMuxSession", "wt-demo-remain", "cmd.exe", "/c", "exit 0"],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert clean.returncode == 0
+
+    # Standalone (no mux context) preserves legacy exit 0 on child failure.
+    standalone = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(wrapper), "cmd.exe", "/c", "exit 7"],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+    )
+    assert standalone.returncode == 0
 
 
 def test_apply_psmux_sets_remain_on_exit_failed_best_effort(
