@@ -124,22 +124,42 @@ async def prepare_caller_acp_options(
     return out
 
 
-def driver_acp_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+def driver_acp_meta(meta: Mapping[str, Any], fallback_cwd: str) -> dict[str, Any]:
     """Extract target/caller metadata from a Core v2 session record for ACP defaults."""
     from .core_v2.session_view import deserialize_spawn_target
+    from .transport import _is_agent_containers_target
+    from .venue_plugins import bind_controller_context
 
     raw_target = meta.get("target")
-    target = deserialize_spawn_target(raw_target) if isinstance(raw_target, Mapping) else None
+    target = (
+        deserialize_spawn_target(raw_target, fallback_cwd)
+        if isinstance(raw_target, Mapping)
+        else None
+    )
+    raw_caller_id = meta.get("caller_id")
+    caller_id = raw_caller_id if isinstance(raw_caller_id, str) and raw_caller_id else None
+    raw_owner_ref = meta.get("caller_owner_ref")
+    caller_owner_ref = raw_owner_ref if isinstance(raw_owner_ref, str) and raw_owner_ref else None
+    raw_caller_sid = meta.get("caller_session_id")
+    caller_sid = raw_caller_sid if isinstance(raw_caller_sid, str) and raw_caller_sid else None
+    if target is not None and (caller_id or caller_owner_ref or caller_sid):
+        target = bind_controller_context(
+            target,
+            caller_id=caller_id,
+            caller_owner_ref=caller_owner_ref,
+            caller_session_id=caller_sid,
+        )
+    venue = target.venue if target is not None and isinstance(target.venue, Mapping) else {}
     is_remote = bool(
         target is not None
         and (
-            target.type != "local"
-            or isinstance(target.container, dict)
-            or isinstance(target.codespace, dict)
+            target.type == "ssh"
+            or (isinstance(target.container, Mapping) and bool(target.container.get("name")))
+            or (isinstance(target.codespace, Mapping) and bool(target.codespace.get("name")))
+            or (bool(target.spawn_command) and _is_agent_containers_target(target))
+            or venue.get("transport") == "driver-exec"
         )
     )
-    raw_caller = meta.get("caller_session_id")
-    caller_sid = raw_caller if isinstance(raw_caller, str) and raw_caller else None
     return {
         "remote_venue": is_remote,
         "acp_defaults_target": target,

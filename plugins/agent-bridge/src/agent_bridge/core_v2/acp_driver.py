@@ -294,8 +294,11 @@ class AcpSessionDriver:
 
                 from agent_bridge.acp_defaults import prepare_driver_acp_options
 
-                acp_options = await prepare_driver_acp_options(
-                    self._config, self._acp_client_factory,
+                preserving_existing = bool(adopt and self._acp_session_id is not None)
+                acp_options = (
+                    {}
+                    if preserving_existing
+                    else await prepare_driver_acp_options(self._config, self._acp_client_factory)
                 )
                 client = self._acp_client_factory(
                     on_event=self._config.on_acp_event,

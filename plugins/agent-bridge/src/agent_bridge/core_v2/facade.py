@@ -289,7 +289,7 @@ class CoreV2SessionFacade(
             on_before_adopt_streams=_on_before_adopt_streams, permission_callback=perm_cb,
             auto_approve=auto_approve, model_override=model_override, effort_override=effort_override,
             initial_last_acked=last_acked, default_adopt=bool(default_adopt and acp_sid),
-            **driver_acp_meta(meta),
+            **driver_acp_meta(meta, cwd),
         )
 
     def _view_from_record(

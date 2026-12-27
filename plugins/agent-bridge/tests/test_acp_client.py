@@ -1427,6 +1427,96 @@ def test_hosted_local_command_uses_local_session_cwd_and_remote_recovery_forward
     _run(scenario())
 
 
+def test_driver_acp_meta_classifies_boundaries_binds_caller_and_facade_builds_config(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import driver_acp_meta
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.session_view import SessionRegistryStore, serialize_spawn_target
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.transport import SpawnTarget
+
+    local_cmd = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command="echo hi")
+    local_meta = driver_acp_meta({"target": serialize_spawn_target(local_cmd)}, str(tmp_path))
+    assert local_meta["remote_venue"] is False
+    assert local_meta["acp_defaults_target"].cwd == str(tmp_path)
+
+    ssh_target = SpawnTarget(type="ssh", host="remote-host", cwd="/workspaces/app")
+    remote_meta = driver_acp_meta(
+        {
+            "target": serialize_spawn_target(ssh_target),
+            "caller_id": "caller-1",
+            "caller_owner_ref": "box/repo/wt#sess-9",
+            "caller_session_id": "sess-9",
+        },
+        "/workspaces/app",
+    )
+    assert remote_meta["remote_venue"] is True
+    assert remote_meta["caller_session_id"] == "sess-9"
+    bound = remote_meta["acp_defaults_target"]
+    assert bound.venue is not None
+    assert bound.caller_worktree is None or isinstance(bound.caller_worktree, str)
+
+    # Facade _acp_driver_config_for round-trips a serialized target cleanly.
+    registry = SessionRegistryStore(tmp_path / "reg.db")
+    registry.upsert(
+        session_id="v2-meta-1",
+        venue_id="local:v2-meta-1",
+        secret_hex="a" * 64,
+        cwd=str(tmp_path),
+        state=SessionState.IDLE,
+        metadata={"target": serialize_spawn_target(local_cmd), "caller_session_id": "sess-1"},
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=SimpleNamespace(_db=None),
+        engine=SimpleNamespace(get_actor=lambda _sid: None),  # type: ignore[arg-type]
+        registry=registry,
+        transport_factory=lambda _sid, _m: SimpleNamespace(),  # type: ignore[arg-type,return-value]
+        enabled=True,
+    )
+    cfg = facade._acp_driver_config_for("v2-meta-1")
+    assert cfg.remote_venue is False
+    assert cfg.caller_session_id == "sess-1"
+    assert cfg.acp_defaults_target is not None
+
+
+def test_core_v2_driver_adopt_skips_defaults_discovery_even_when_config_invalid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bad-cfg-adopt"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    (cfg_dir / "config.yaml").write_text("acp_defaults:\n  model: '   '\n", encoding="utf-8")
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+        created.adopt_session = MagicMock()  # type: ignore[method-assign]
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=77)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(cwd=str(tmp_path), acp_session_id="existing-acp-1"),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+    assert _run(driver.connect(adopt=True)) == "existing-acp-1"
+
+
 def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",

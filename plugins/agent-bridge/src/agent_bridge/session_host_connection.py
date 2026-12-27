@@ -382,13 +382,16 @@ class _SessionHostConnectionMixin(
                 preference_options["local_target_settings"] = True
             from .acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
             core = _core()
-            recorded_session = getattr(self, "get_session", lambda _sid: None)(session_id)
-            repo_hint = await resolve_local_repo_hint(
-                target, local_cwd=(session_cwd or work_dir), controller_cwd=controller_cwd,
-                caller_session_id=getattr(recorded_session, "caller_session_id", None),
-                remote=(remote_child_argv is not None),
-            )
-            client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
+            if load_session_id and preference_options.get("confirmed_preferences"):
+                client_opts = dict(preference_options)
+            else:
+                recorded_session = getattr(self, "get_session", lambda _sid: None)(session_id)
+                repo_hint = await resolve_local_repo_hint(
+                    target, local_cwd=(session_cwd or work_dir), controller_cwd=controller_cwd,
+                    caller_session_id=getattr(recorded_session, "caller_session_id", None),
+                    remote=(remote_child_argv is not None),
+                )
+                client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
             client = core.AcpClient(
                 on_event=on_acp_event, on_permission=permission_callback,
                 model_override=model, effort_override=effort,
