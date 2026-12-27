@@ -104,25 +104,36 @@ def _request_with_floor(
             retrying, last_error = True, last_error or unanswered
             continue
         if version < floor:
+            from .daemon_skew import format_426_remediation
+
             raise BridgeClientError(
                 426, f"the bridge daemon now at {endpoint} predates protocol "
-                f"{floor}; not sending the request there",
+                f"{floor}; not sending the request there"
+                f"{format_426_remediation(endpoint, health=health)}",
             )
         if negotiate_http_protocol(version, peer_minimum, required=floor) is None:
+            from .daemon_skew import format_426_remediation
+
+            remediation = format_426_remediation(
+                endpoint, health=health, client_older=peer_minimum > HTTP_PROTOCOL_VERSION,
+            )
             raise BridgeClientError(
                 426, "no compatible agent-bridge HTTP contract range "
                 f"(client {HTTP_PROTOCOL_MIN_SUPPORTED}-{HTTP_PROTOCOL_VERSION}, "
                 f"daemon {peer_minimum}-{version}, required {floor}); "
-                "the request was not sent",
+                f"the request was not sent{remediation}",
             )
         advertised = health.get("capabilities")
         for name, minimum in capabilities.items():
             actual = advertised.get(name) if isinstance(advertised, dict) else None
             if type(actual) is not int or actual < minimum:
+                from .daemon_skew import format_426_remediation
+
                 raise BridgeClientError(
                     426, f"the bridge daemon now at {endpoint} does not support "
                     f"required capability {name} version {minimum}; "
-                    "the request was not sent",
+                    "the request was not sent"
+                    f"{format_426_remediation(endpoint, health=health)}",
                 )
         if last_error is not None and time.monotonic() >= deadline:
             raise last_error

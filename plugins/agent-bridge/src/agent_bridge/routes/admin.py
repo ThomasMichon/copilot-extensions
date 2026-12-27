@@ -134,6 +134,34 @@ async def shutdown(request: Request) -> dict[str, Any]:
     return {"shutting_down": True, "released_claims": released}
 
 
+def _unreattached_restart_sessions(mgr: SessionManager) -> list[str]:
+    """Return IDs of previously active/idle sessions still stopped after restart."""
+    from ..session_status import SessionStatus
+
+    pre_restart_active = {
+        SessionStatus.IDLE.value,
+        SessionStatus.RUNNING.value,
+        SessionStatus.STARTING.value,
+    }
+    sessions = getattr(mgr, "_sessions", None)
+    if not isinstance(sessions, dict):
+        return []
+    return sorted(
+        sid
+        for sid, session in sessions.items()
+        if getattr(session, "restart_status", None) in pre_restart_active
+        and getattr(session, "status", None) == SessionStatus.STOPPED
+    )
+
+
+def _reattach_response(mgr: SessionManager, reattached: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {"reattached": reattached}
+    stopped = _unreattached_restart_sessions(mgr)
+    if stopped:
+        payload["stopped_sessions"] = stopped
+    return payload
+
+
 @router.post("/session-hosts/reattach", response_model=None)
 async def reattach_hosts(request: Request) -> dict[str, Any] | Response:
     """Re-run the Session Host reattach + claim scan on demand.
@@ -154,13 +182,13 @@ async def reattach_hosts(request: Request) -> dict[str, Any] | Response:
     server = getattr(request.app.state, "uvicorn_server", None)
     if getattr(request.app.state, "shutting_down", False) or getattr(server, "should_exit", False):
         raise HTTPException(503, detail="daemon is shutting down; session-host reattach refused")
+    mgr: SessionManager = request.app.state.session_manager
     deferred = getattr(request.app.state, "deferred_cold_start", None)
     if deferred is not None and not deferred.settled:
         if not await deferred.ensure_loaded():
             from ..deferred_cold_start import sessions_loading_response
 
             return sessions_loading_response("session-host reattach")
-        return {"reattached": await deferred.reattached()}
-    mgr: SessionManager = request.app.state.session_manager
+        return _reattach_response(mgr, await deferred.reattached())
     reattached = await mgr.reattach_session_hosts()
-    return {"reattached": reattached}
+    return _reattach_response(mgr, reattached)

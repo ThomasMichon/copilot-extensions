@@ -503,11 +503,10 @@ def _cmd_status(args: argparse.Namespace) -> None:
         if getattr(args, "json", False):
             core._json_out(info)
             return
-        svc = info.get("service", "agent-bridge")
-        if base:
-            print(f"[OK] agent-bridge is running -- {svc} ({base})")
-        else:
-            print(f"[OK] agent-bridge is running -- {svc}")
+        from .daemon_skew import print_status_health
+
+        forwarded = bool(getattr(core, "_active_endpoint_is_forward", lambda: False)())
+        print_status_health(info, base=base, forwarded=forwarded)
     except SystemExit:
         raise
     except Exception as exc:
