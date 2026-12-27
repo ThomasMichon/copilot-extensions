@@ -1,6 +1,6 @@
 ---
 name: setting-up-ssh-host
-description: Set up inbound SSH on a Windows host through Microsoft Dev Tunnels as the real interactive user, using dtssh; and reach a WSL distro (or any behind-the-host loopback listener) as its own SSH target via ProxyJump through that dtssh host. Use when asked to "set up an SSH host", "set up a dtssh host", "host SSH through Dev Tunnel", "configure inbound SSH", "host interactive sessions over SSH", "reach WSL over SSH", "make WSL its own SSH target", "SSH into WSL through dtssh", or "fix ga_init unable to resolve user".
+description: 'Set up inbound Windows SSH through Microsoft Dev Tunnels via dtssh and reach WSL/loopback targets via ProxyJump as the real interactive user.'
 ---
 
 # Setting Up an SSH Host (dtssh)

@@ -1,18 +1,6 @@
 ---
 name: assembling-declarative-fleet
-description: >
-  End-to-end turnkey workflow to requisition Linux fleet nodes, assemble a
-  rootless Podman + Komodo + unified Fleet Gateway control plane with
-  autonomous signed-OCI reconciliation, onboard worker nodes, and guide the
-  operator to opt in their workstations and DevBoxes so every machine consumes
-  federated suite services.
-  Trigger phrases include:
-  - 'assemble a declarative fleet'
-  - 'set up federated fleet services'
-  - 'provision a Podman fleet'
-  - 'requisition fleet machines and opt in my devboxes'
-  - 'connect my devboxes to the fleet gateway'
-  - 'bootstrap a multi-node Komodo Podman fleet'
+description: 'Turnkey workflow to provision Linux fleet nodes, rootless Podman + Komodo + Fleet Gateway with signed-OCI reconciliation, and opt in workstations.'
 ---
 
 # Assembling a Declarative Fleet

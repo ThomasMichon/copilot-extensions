@@ -1,10 +1,6 @@
 ---
 name: finalizing-worktrees
-description: >
-  Closes a worktree's completed objective and resource responsibilities through
-  its managed owner. Use for finalize worktree, finish a worktree, sign off,
-  close out an owned checkout, or verify logical finalization versus physical
-  removal. Not a blanket cleanup or deletion instruction.
+description: 'Close out a worktree''s completed objective and outbound resource obligations through its managed owner. Not a blanket cleanup or deletion command.'
 ---
 
 # Finalizing worktrees

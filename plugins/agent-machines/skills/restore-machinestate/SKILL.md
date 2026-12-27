@@ -1,21 +1,6 @@
 ---
 name: restore-machinestate
-description: >
-  Converge the current machine to desired state declared in a repo's
-  requirement packages via the agent-machines engine -- Copilot settings first,
-  then repo-local modules. Use this skill to inspect or apply machine state:
-  discover which packages apply, plan the change, validate for conflicts, and
-  restore. This is an apply-only workflow for desired state that is already
-  declared; requests to add, change, or standardize configuration across
-  machines belong to agent-machines-setup instead.
-  Trigger phrases include:
-  - 'restore machine state'
-  - 'restore-machinestate'
-  - 'converge this machine'
-  - 'apply my machine config'
-  - 'what requirement packages apply here'
-  - 'validate machine state'
-  - 'apply declared agent-machines state'
+description: 'Inspect, plan, validate, and apply already-declared machine desired state via agent-machines. Use agent-machines-setup to change desired configuration.'
 ---
 
 # restore-machinestate

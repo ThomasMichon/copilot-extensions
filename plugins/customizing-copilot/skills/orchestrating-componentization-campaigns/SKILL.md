@@ -1,16 +1,6 @@
 ---
 name: orchestrating-componentization-campaigns
-description: >
-  Coordinate an assigned multi-file decomposition campaign across worktrees
-  and reviews. For a single module use componentizing-modules instead.
-  Trigger phrases include:
-  - 'run the componentization campaign'
-  - 'dispatch a slice for this file'
-  - 'work down the module-size backlog'
-  - 'coordinate the split across multiple files'
-  - 'the background agent is blocked'
-  - 'main is red, unblock the PR'
-  - 'auto-worker for componentization'
+description: 'Coordinate an assigned multi-file module decomposition campaign across worktrees and reviews. Use componentizing-modules for a single module.'
 ---
 
 # Orchestrating Componentization Campaigns

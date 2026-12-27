@@ -114,8 +114,10 @@ def _fallback_yaml(fm_text: str) -> dict[str, Any]:
             continue
         if rest in ("true", "false"):
             data[key] = rest == "true"
-        elif len(rest) >= 2 and rest[0] in "'\"" and rest[-1] == rest[0]:
-            data[key] = rest[1:-1]
+        elif len(rest) >= 2 and rest[0] == "'" and rest[-1] == "'":
+            data[key] = rest[1:-1].replace("''", "'")
+        elif len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"':
+            data[key] = rest[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         else:
             data[key] = rest
         idx += 1

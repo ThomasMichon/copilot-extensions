@@ -1,10 +1,6 @@
 ---
 name: recovering-codespaces
-description: >-
-  Diagnose a disconnected versus corrupted GitHub CodeSpace, preserve and audit
-  recoverable work, and rebuild only after explicit confirmation. Use when
-  asked to "recover a codespace", "reconnect a codespace session", "rescue a
-  broken codespace", "rebuild a corrupted codespace", or "fix recovery mode".
+description: 'Diagnose disconnected vs corrupted GitHub CodeSpaces, preserve recoverable work, and rebuild only after explicit operator confirmation.'
 ---
 
 # Recovering CodeSpaces

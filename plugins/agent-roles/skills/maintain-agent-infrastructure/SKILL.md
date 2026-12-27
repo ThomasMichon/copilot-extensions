@@ -1,18 +1,6 @@
 ---
 name: maintain-agent-infrastructure
-description: >-
-  Runs a worktree-owned infrastructure maintenance role, not agent-progress
-  monitoring: keeps the harness's plugin, app, tool and service dependencies
-  current on a regular cadence through the full repository update, sweeps a
-  non-stateless harness or paired knowledge repo's maintenance issues for the
-  current machine and fleet, observes agent-tooling releases, plans authorized
-  per-machine updates through existing owners, verifies runtime health, finds
-  crash causes and declares host-ready. Keeps a durable charter across handoffs
-  without an always-on anchor chat. Defaults to read-only until its charter
-  records the expected standing update-recovery-and-repair grant; grants no
-  restart, reboot, credential or agent-steering authority.
-  Use for "maintain agent infrastructure", "maintain-and-update-fleet",
-  "charter maintain-agent-infrastructure", or "assign an infrastructure maintainer".
+description: 'Charter a worktree-owned infrastructure maintenance role to keep plugins, tools, and fleet dependencies current and healthy under recorded update grants.'
 ---
 
 # Maintain agent infrastructure

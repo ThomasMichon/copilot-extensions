@@ -1,19 +1,6 @@
 ---
 name: efforts-setup
-description: >
-  Adopt the efforts planning system in a repo -- scaffold the efforts/ tree
-  (README index + TEMPLATE) and write the repo's addendum that specializes the
-  bindings (grouping, participants seam, archive layout, section deltas). Use
-  this for first-time adoption or to revise a repo's effort conventions, not for
-  day-to-day effort work (see planning-efforts).
-  Trigger phrases include:
-  - 'adopt efforts'
-  - 'set up efforts'
-  - 'efforts setup'
-  - 'efforts addendum'
-  - 'configure efforts'
-  - 'enable efforts in this repo'
-  - 'efforts conventions'
+description: 'Adopt or revise the efforts/ planning system in a repo (scaffold README/TEMPLATE and bindings addendum). Use planning-efforts for daily effort work.'
 ---
 
 # Efforts Setup

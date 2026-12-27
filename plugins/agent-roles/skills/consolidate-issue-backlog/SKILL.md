@@ -1,17 +1,6 @@
 ---
 name: consolidate-issue-backlog
-description: >-
-  Charters finite backlog consolidation: finds duplicate or overlapping issues,
-  preserves every unresolved requirement in accepted canonical issues or plans,
-  verifies completed requests and measures the whole queue against an explicit
-  target. Records eligibility, acquisition limits, evidence and existing custody
-  through one publisher. Defaults to read-only proposals, not implementation,
-  continuous per-issue triage, indiscriminate bulk closure or a new worker service.
-  Trigger phrases include:
-  - 'consolidate an issue backlog'
-  - 'charter backlog consolidation'
-  - 'reduce duplicate backlog issues'
-  - 'reactivate the backlog consolidator'
+description: 'Charter finite backlog consolidation: merge duplicate/overlapping issues into canonical tracked items with evidence; defaults to read-only proposals.'
 ---
 
 # Consolidate Issue Backlog (Finite Role)

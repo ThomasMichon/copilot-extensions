@@ -1,10 +1,6 @@
 ---
 name: auditing-worktree-conclusions
-description: >-
-  Prepare or dispatch a bounded, report-only audit of explicit local worktree
-  conclusions. Use for "audit worktree conclusions", "report-only tidier",
-  "worktree cleanup audit", or "pilot the worktree tidier". Never cleans up,
-  finishes candidate work, or enables recurring execution.
+description: 'Run a bounded, report-only audit of explicit local worktree conclusions without cleaning up, finishing work, or enabling recurring runs.'
 ---
 
 # Audit worktree conclusions

@@ -1,23 +1,6 @@
 ---
 name: copilot-extensions-setup
-description: >
-  Install and adopt for the copilot-extensions plugins (agent-worktrees,
-  agent-bridge, agent-codespaces, agent-containers, and agent-mcp) -- runtime
-  bootstrap, repo adoption, topology wiring, and service registration. One
-  skill for all setup flows. Trigger phrases include:
-  - 'install agent-worktrees'
-  - 'install agent-bridge'
-  - 'set up copilot extensions'
-  - 'set up agent-worktrees'
-  - 'bootstrap agent-bridge'
-  - 'agent-bridge not installed'
-  - 'agent-mcp not found'
-  - 'runtime not installed'
-  - 'adopt this repo'
-  - 'register project'
-  - 'agent-bridge config adopt'
-  - 'wire agent-bridge topology'
-  - 'bootstrap this machine'
+description: 'Bootstrap, adopt, wire topology, and register services for copilot-extensions plugins (agent-worktrees, bridge, codespaces, containers, mcp).'
 ---
 
 # Copilot Extensions Setup

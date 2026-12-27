@@ -1,17 +1,6 @@
 ---
 name: context-handoff-setup
-description: >
-  Diagnose missing context-handoff rules, extension tools or reminders.
-  Trigger phrases include:
-  - 'context-handoff not loading'
-  - 'context-handoff extension missing'
-  - 'handoff extension not working'
-  - 'handoff guidance missing'
-  - 'no handoff reminders'
-  - 'generate_handoff_prompt missing'
-  - 'trigger_handoff missing'
-  - 'enable context-handoff'
-  - 'set up context-handoff'
+description: 'Diagnose missing context-handoff plugin rules, extension tools, CLI fallback, or pressure reminders.'
 ---
 
 # Context Handoff Setup

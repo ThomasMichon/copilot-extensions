@@ -1,27 +1,6 @@
 ---
 name: monitor-agent-fleet
-description: >-
-  Charters the sustained fleet-monitor ("task master") role. It keeps
-  assigned agents on task and drives them toward outcome-shaped root goals
-  and their charters to resolution. It rebuilds purpose from history,
-  keeps a charter summary per agent, holds standing authority to nudge
-  agents to set goals and lodge them in their charters, diagnoses
-  misdirection and sends separately authorized, deduplicated
-  steers, corrects dormant charters, and delegates parallel repair under grants.
-  Defaults to one read-only sweep; recurring observation may nudge goals unless
-  excluded; action charters advance work. Not status reporting, dispatch,
-  review, tooling maintenance or blanket control.
-  Trigger phrases include:
-  - 'task master'
-  - 'monitor the agent fleet'
-  - 'audit agent efficiency'
-  - 'agents going in circles'
-  - 'watch agent progress'
-  - 'steer struggling agents'
-  - 'drive agents to completion'
-  - 'establish agent goals'
-  - 'unstick blocked fleet agents'
-  - 'correct dormant charters'
+description: 'Charter the sustained fleet-monitor role to keep assigned agents aligned to root goals, nudge dormant charters, and coordinate approved repairs.'
 ---
 
 # Monitor Agent Fleet (Sustained Role)

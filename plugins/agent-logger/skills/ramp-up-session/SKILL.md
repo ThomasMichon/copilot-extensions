@@ -1,17 +1,6 @@
 ---
 name: ramp-up-session
-description: >
-  Take over a dormant Copilot session from its on-disk state. Use this skill
-  when a session cannot be resumed (a wedged CLI, a machine restart, an
-  abandoned worktree) but its work should continue. It discovers the worktree's
-  most recent session, collates its events.jsonl into a digest, and reconstructs
-  where it left off so a fresh session can pick up the torch. By default it
-  **delegates the context-expensive ramp-in to the `session-rampup` sub-agent**,
-  which returns a compact takeover briefing so the dormant session's transcript
-  never floods the main session.
-  Trigger phrases include: - 'ramp up on <worktree>' - 'take over that session'
-  - 'resume the dormant session' - 'pick up where the old session left off'
-  - 'session takeover' - 'I can''t resume the session, continue its work'
+description: 'Take over a dormant or unresumable Copilot session from on-disk events.jsonl by delegating digest reconstruction to the session-rampup sub-agent.'
 ---
 
 # Session Ramp-Up

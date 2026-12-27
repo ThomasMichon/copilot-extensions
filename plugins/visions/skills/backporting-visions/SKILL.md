@@ -1,19 +1,6 @@
 ---
 name: backporting-visions
-description: >
-  Derive or reset a north-star vision from an existing component in two modes:
-  (A) Onboarding Superset for a healthy un-envisioned component, or (B)
-  Architecture Reset (Backport -> Prune against adopter invariants -> Blind
-  Re-Derive with transitional shims) to simplify accreted spaghetti and command
-  bloat. Also audits design/service invariant conformance. Composes envisioning
-  and planning-efforts.
-  Trigger phrases include:
-  - 'backport a vision'
-  - 'backport visions from reality'
-  - 'reverse-engineer a vision'
-  - 'derive a vision from what exists'
-  - 'prune and redesign from vision'
-  - 'audit design/service invariants'
+description: 'Derive or reset a north-star vision from an existing component (Onboarding Superset or Architecture Reset) and audit invariant conformance.'
 ---
 
 # Backporting Visions

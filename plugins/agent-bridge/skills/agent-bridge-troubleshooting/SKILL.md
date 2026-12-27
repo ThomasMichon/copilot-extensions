@@ -1,18 +1,6 @@
 ---
 name: agent-bridge-troubleshooting
-description: >
-  Diagnose agent-bridge transport and CodeSpace dispatch failures without
-  destroying evidence or changing shared state by default. Covers expected disconnect-and-resume,
-  ACP resume hangs, 409 starting/not-idle errors, protocol disconnects,
-  mid-turn aborts, credential-relay auth flaps, persisted traces, split-brain
-  checks, carrier EOF/timeouts, Windows SSH stdio stalls, agent-bridge peek,
-  and operator-authorized remediation. Use for
-  "agent-bridge session stuck/wedged", "resume hang", "dispatch stuck in
-  starting", "send returns 409", "agent-bridge protocol error", "session
-  aborted mid-turn", "connection closed", "restart agent-bridge", "codespace
-  can't push", "relay unreachable", "unable to get password",
-  "carrier_unavailable", "bridge unavailable", or
-  "diagnose an agent-bridge dispatch".
+description: 'Diagnose agent-bridge transport, ACP resume, 409/disconnect, relay-auth, or CodeSpace dispatch failures read-only without destroying evidence or shared state.'
 ---
 
 # Troubleshooting agent-bridge transport and dispatch

@@ -1,24 +1,6 @@
 ---
 name: diagnosing-validate-and-promote-failures
-description: >
-  Diagnose a red `validate-and-promote` GitHub Actions run
-  (`.github/workflows/validate-and-promote.yml`) -- the automated dev-to-main
-  release-pipeline gate for copilot-extensions. Walks the `gh run`/`gh run
-  view --log` sequence to identify every failed job (a per-plugin fan-out
-  job or one of the other required gate jobs), read a fan-out job's failure
-  literally, and classify it as a known accepted flake, a
-  CI-environment-specific test bug, or a genuine regression. Diagnose within
-  the assignment; source fixes and reporting retain separate authority. Use when
-  `validate-and-promote`/`dev-advanced` is failing, promotion is stuck, or a
-  contributor asks "why won't dev promote to main".
-  Trigger phrases include:
-  - 'validate-and-promote failing'
-  - 'dev to main promotion stuck'
-  - 'release pipeline red'
-  - 'dev-advanced workflow failed'
-  - 'why is the promotion blocked'
-  - 'diagnose the release pipeline'
-  - 'full suite failed in CI'
+description: 'Diagnose red validate-and-promote dev-to-main CI runs: inspect failed jobs literally and classify flakes, CI env bugs, or regressions.'
 ---
 
 # Diagnosing `validate-and-promote` failures

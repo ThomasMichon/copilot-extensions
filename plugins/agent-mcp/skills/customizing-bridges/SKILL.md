@@ -1,16 +1,6 @@
 ---
 name: customizing-bridges
-description: >-
-  Customize or tune an EXISTING agent-mcp bridge on this machine -- change which
-  upstream tools are exposed, add/remove decorators (filter, defer, code-mode,
-  rename, storage, transform, gate, input_gate), or tweak headers / auth / resource /
-  timeout / upstream -- WITHOUT editing the committed or plugin-shipped config,
-  by writing a machine-local override overlay file (deep-merged at load). Use when asked to "customize a bridge", "override an mcp
-  bridge config", "change which tools <bridge> exposes", "expose all/more tools",
-  "add a decorator to a bridge", "make a bridge lean / defer / code-mode",
-  "per-machine / per-host mcp override", or "tune @spark / @ado-data / an
-  existing bridge powered by agent-mcp without editing the plugin". To *create* a bridge from
-  scratch (transport, auth, a sub-agent), use the `agent-mcp` skill instead.
+description: 'Tune an existing local agent-mcp bridge (exposed tools, decorators, auth/headers, timeouts) via a machine-local override without editing plugin source.'
 ---
 
 # customizing-bridges
