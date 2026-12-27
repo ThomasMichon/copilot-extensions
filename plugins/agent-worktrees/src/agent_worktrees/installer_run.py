@@ -629,10 +629,12 @@ def _run_installer(
                 raise InstallerActivityError(
                     f"native write observation failed after verified cleanup: {exc}",
                 ) from exc
+        if require_tree_exit and isinstance(exc, OSError):
+            raise InstallerCleanupError(
+                f"installer output failed after verified cleanup: {relay_error or exc}",
+            ) from exc
         if relay_error is not None:
             raise relay_error from exc
-        if require_tree_exit and isinstance(exc, OSError):
-            raise InstallerCleanupError(f"installer output failed after verified cleanup: {exc}") from exc
         raise
     else:
         if require_tree_exit:

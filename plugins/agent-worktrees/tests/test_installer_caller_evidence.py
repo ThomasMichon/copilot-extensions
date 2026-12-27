@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -75,8 +76,10 @@ def test_module_failure_records_redacted_caller_evidence(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
+@pytest.mark.parametrize("require_tree_exit", [False, True])
 def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    require_tree_exit: bool,
 ) -> None:
     spawn = procutil.spawn_sync_in_kill_on_close_job
 
@@ -91,18 +94,27 @@ def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
 
     monkeypatch.setattr(procutil, "spawn_sync_in_kill_on_close_job", spawn_failing_relay)
     with (tmp_path / "output").open("wb") as stream:
-        result = installer_run.run_installer(
+        run = partial(
+            installer_run.run_installer,
             [sys.executable, "-I", "-B", "-c",
              "import time; print('staged', flush=True); time.sleep(20)"],
             cwd=tmp_path, env=private_environment, deadline_s=10,
             diagnostics=True, diagnostic_plugin="agent-index", output_fd=stream.fileno(),
             receipt=lambda: pytest.fail("relay failure must not judge publication"),
+            require_tree_exit=require_tree_exit,
         )
-    assert "installer exit unknown" in result.status
-    assert result.rc is None and not result.receipt_complete
-    assert result.diagnostics is not None
-    directory = Path(result.diagnostics["directory"])
-    record = json.loads((directory / "launch-result.json").read_text(encoding="utf-8"))
+        if require_tree_exit:
+            with pytest.raises(installer_run.InstallerCleanupError, match="installer exit unknown"):
+                run()
+            root = tmp_path / ".copilot-extensions" / "installer-diagnostics"
+            [record_path] = root.glob("*/launch-result.json")
+        else:
+            result = run()
+            assert "installer exit unknown" in result.status
+            assert result.rc is None and not result.receipt_complete
+            assert result.diagnostics is not None
+            record_path = Path(result.diagnostics["directory"]) / "launch-result.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["plugin"] == "agent-index"
     assert record["outcome"] == "interrupted"
     assert record["native_exit"] is None
