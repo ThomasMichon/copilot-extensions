@@ -378,6 +378,15 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
         (Get-Process -Id ([int]$fence[0]) -ErrorAction SilentlyContinue)) {
         throw "footprint migration $($fence[2]) is copying state"
     }
+    $reconciliationHeld = $true
+    try {
+        $null = [IO.File]::GetAttributes([IO.Path]::Combine($folder, 'reconciliation-hold'))
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $reconciliationHeld = $false
+    } catch {}
+    if ($reconciliationHeld) {
+        throw "footprint migration reconciliation holds writers until the pending exchange is settled"
+    }
     $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
     $selected = 'legacy'
     if ([IO.File]::Exists($selectorPath)) {

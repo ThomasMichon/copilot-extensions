@@ -8,11 +8,37 @@ from pathlib import Path
 from typing import Any
 
 from . import footprint_convergence as convergence
+from . import footprint_follow as follow
 from . import footprint_migration_copy as copying
 from . import footprint_migration_state as states
 from . import footprint_reconciliation_records as records
 
 _RECEIPT_SCHEMA = "copilot-extensions.footprint-reconciliation"
+
+
+def _hold_bytes(receipt: Path) -> bytes:
+    return hashlib.sha256(str(receipt).encode("utf-8")).hexdigest().encode("ascii") + b"\n"
+
+
+def hold_writers(home: Path, receipt: Path) -> None:
+    if not copying.create_private_exclusive(follow.reconciliation_hold_path(home), _hold_bytes(receipt)):
+        raise ValueError("another reconciliation admission hold already exists")
+
+
+def verify_hold(home: Path, receipt: Path) -> bool:
+    current = convergence._read_file(follow.reconciliation_hold_path(home), 65)
+    if current is None:
+        return False
+    if current != _hold_bytes(receipt):
+        raise ValueError("reconciliation admission hold does not match the pending receipt")
+    return True
+
+
+def release_writers(home: Path, receipt: Path) -> None:
+    if verify_hold(home, receipt):
+        hold = follow.reconciliation_hold_path(home)
+        hold.unlink()
+        copying._sync_directory(hold.parent)
 
 
 def read_receipt(home: Path, journal: dict[str, Any]) -> tuple[Path, bytes, dict[str, Any]]:
@@ -36,6 +62,7 @@ def read_receipt(home: Path, journal: dict[str, Any]) -> tuple[Path, bytes, dict
         or not isinstance(receipt.get("applied"), list)
     ):
         raise ValueError("invalid pending reconciliation receipt")
+    verify_hold(home, path)
     return path, raw, receipt
 
 
@@ -95,5 +122,7 @@ def commit(home: Path, journal: dict[str, Any], evidence: dict[str, Any]) -> Non
         "confirmed": evidence["confirmed"],
     }
     copying.write_json_private(Path(evidence["receipt"]), record)
+    states.write_journal(home, journal)
+    release_writers(home, Path(evidence["receipt"]))
     journal.pop("pendingReconciliation")
     states.write_journal(home, journal)

@@ -110,6 +110,8 @@ maintenance, or writer in the affected roots. Older migrations without writer
 custody cannot use confirmed reconciliation. This first writer-custody
 contract supports Linux/WSL and native Windows profiles. Recheck the preview
 if custody, the selector, or any compared file changes.
+Use reconciliation-aware Manager and Worktrees front doors before confirming
+the operation, including the shell and hook copies used by retained sessions.
 
 The sweep copies bounded Worktrees tracking files and eligible attempt
 records when the selected copy still matches its baseline or a new destination
@@ -131,6 +133,9 @@ approval, `worktree-manager footprint reconcile --settle <fingerprint>
 --owner-session <session>` confirms this evidence without copying or replaying
 any data. If evidence does not match, leave the hold in place and investigate
 the receipt; do not remove the marker to continue.
+The durable `reconciliation-hold` blocks ordinary affected writers even after
+the temporary fence and maintenance end. It clears only after verification
+or a proven prepublication refusal. It is not the selector-recovery marker.
 
 ## Step 1 — Update Worktree Manager and legacy applications
 

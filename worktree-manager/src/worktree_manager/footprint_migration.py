@@ -319,8 +319,7 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
                 "step": "plan", "reason": "target-has-foreign-state", "count": len(foreign),
                 "paths": foreign[:_FOREIGN_SHOWN],
             })
-        if context.direction == BACKWARD:
-            refusals.extend(reconciliation.rollback_refusals(applied))
+        refusals.extend(reconciliation.migration_refusals(home, applied, rollback=context.direction == BACKWARD))
     write_fence = follow.describe_fence(home)
     if write_fence["state"] in {"unreadable", "invalid"}:
         refusals.append({"step": "drain", "reason": f"fence-{write_fence['state']}"})

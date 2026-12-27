@@ -185,6 +185,12 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${_aw_home:-}" ]; then
         AW_FENCED="$_aw_fence_id"
       fi
     fi
+    if [ "$_aw_follow_blocked" = 0 ] && { [ ! -x "$_aw_fdir" ] ||
+         [ -e "$_aw_fdir/reconciliation-hold" ] || [ -L "$_aw_fdir/reconciliation-hold" ]; }; then
+      printf '%s\n' "footprint migration reconciliation holds writers until the pending exchange is settled" >&2
+      AW_FENCED='?'
+      _aw_follow_blocked=1
+    fi
     _aw_fsel=$(_aw_follow_selector)
     # A failed rollback that left the selector unreadable holds callers until it is repaired.
     if [ -z "$_aw_fsel" ] && [ "$_aw_follow_blocked" = 0 ] && [ -e "$_aw_fdir/recovery" ]; then

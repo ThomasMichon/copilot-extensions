@@ -549,6 +549,10 @@ _fallback_resolve_root() {
             return 1
         fi
     fi
+    if [[ ! -x "$fdir" || -e "$fdir/reconciliation-hold" || -L "$fdir/reconciliation-hold" ]]; then
+        printf '%s\n' "footprint migration reconciliation holds writers until the pending exchange is settled" >&2
+        return 1
+    fi
     local fsel
     fsel="$(_fallback_follow_selector "$suite")"
     if [[ -z "$fsel" && -e "$fdir/recovery" ]]; then

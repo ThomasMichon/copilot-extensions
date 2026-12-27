@@ -302,6 +302,8 @@ def test_settlement_ignores_new_edits_to_already_indexed_exchanges(
     monkeypatch.setattr(reconciliation, "_publish", partial)
     result = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
     assert result["outcome"] == "failed" and result["applied"] == 1
+    with pytest.raises(follow.FenceRefused, match="reconciliation holds writers"):
+        follow.admit(home, timeout=0)
     first_baseline = journal(applied)["reconciled"][str(legacy / first)]
     write(selected / first, "newer selected edit\n")
     unsettled = _preview(home)
@@ -338,6 +340,14 @@ def test_unconfirmed_write_blocks_reconciliation_and_rollback(
     outcome = reconciliation.reconcile(home, before["fingerprint"], "fixture", enumerator=list)
     assert outcome["outcome"] == "failed"
     assert (selected / rel).read_text("utf-8") == "legacy edit\n"
+    assert not follow.fence_active(home) and follow.reconciliation_held(home)
+    with pytest.raises(follow.FenceRefused, match="reconciliation holds writers"):
+        follow.admit(home, timeout=0)
+    hold = follow.reconciliation_hold_path(home)
+    binding = hold.read_bytes()
+    hold.write_bytes(b"unrelated hold\n")
+    assert "admission hold does not match" in _preview(home)["settlementError"]
+    hold.write_bytes(binding)
     assert _preview(home)["reason"] == "reconciliation-unsettled"
     steps = FakeSteps(home)
     rollback = run(migration.rollback, home, steps)
@@ -355,5 +365,6 @@ def test_unconfirmed_write_blocks_reconciliation_and_rollback(
         home, unsettled["settlementFingerprint"], "fixture", enumerator=list, settle=True,
     )
     assert settled["outcome"] == "settled" and settled["confirmed"] == 1
+    follow.admit(home, timeout=0)
     assert (selected / rel).read_text("utf-8") == "legacy edit\n"
     assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"

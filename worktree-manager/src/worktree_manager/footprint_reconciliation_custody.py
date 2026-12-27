@@ -60,7 +60,7 @@ def capture(
             else:
                 owners.add((pid, birth))
     return {
-        "version": 1, "scope": _scope(), "complete": complete,
+        "version": 1, "admissionHold": 1, "scope": _scope(), "complete": complete,
         "writers": [{"pid": pid, "birth": birth} for pid, birth in sorted(owners)],
     }
 
@@ -70,6 +70,7 @@ def original_writers(custody: Any) -> list[dict[str, Any]] | None:
     scope = _scope()
     if (
         scope is None or not isinstance(custody, dict) or custody.get("version") != 1
+        or custody.get("admissionHold") != 1
         or custody.get("scope") != scope or custody.get("complete") is not True
         or not isinstance(custody.get("writers"), list)
     ):
@@ -99,12 +100,14 @@ def pending_runner(home: Path) -> bool:
     return not state or state.get("version") != 1 or state.get("status") != "finished"
 
 
-def rollback_refusals(applied: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if applied is None:
+def migration_refusals(home: Path, applied: dict[str, Any] | None, *, rollback: bool) -> list[dict[str, Any]]:
+    if rollback and applied is None:
         return [{"step": "plan", "reason": "no-applied-migration"}]
-    if "pendingReconciliation" in applied:
+    if applied is not None and "pendingReconciliation" in applied:
         return [{"step": "plan", "reason": "reconciliation-unsettled",
                  "receipt": applied["pendingReconciliation"]}]
+    if follow.reconciliation_held(home):
+        return [{"step": "plan", "reason": "unattributed-reconciliation-hold"}]
     return []
 
 

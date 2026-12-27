@@ -37,6 +37,8 @@ def _entry(pair: records.Pair) -> tuple[dict[str, Any], records.File | None]:
 
 
 def _refusal(home: Path, journal: dict[str, Any], *, fence: str | None) -> dict[str, Any] | None:
+    if follow.reconciliation_held(home) and "pendingReconciliation" not in journal:
+        return {"reason": "unattributed-reconciliation-hold"}
     if detached.runner_dir(home).is_symlink() or custody.pending_runner(home):
         return {"reason": "migration-runner-unsettled"}
     if fence is None:
@@ -161,6 +163,7 @@ def _apply(
     observations = {item["legacy"]: item for item in actual["findings"]}
     attempted = False
     try:
+        pending.hold_writers(home, path)
         for index, pair in enumerate(pairs):
             expected = observations[str(pair.legacy)]
             current, source = _entry(pair)
@@ -202,6 +205,7 @@ def _apply(
         receipt.update(state="completed", completedAt=states.utc_now())
     copying.write_json_private(path, receipt)
     if not attempted:
+        pending.release_writers(home, path)
         journal.pop("pendingReconciliation")
         states.write_journal(home, journal)
     return {
