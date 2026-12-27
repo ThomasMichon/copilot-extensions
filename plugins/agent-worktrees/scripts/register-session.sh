@@ -5,8 +5,8 @@
 # The Copilot CLI pipes {sessionId, cwd, ...} as a JSON payload on stdin.
 # COPILOT_AGENT_SESSION_ID is NOT reliably set in the sessionStart hook
 # environment, so the stdin payload is the authoritative source for the
-# session id. We forward it to the Python command (--stdin), which parses
-# it and resolves the worktree from cwd when WORKTREE_ID is absent.
+# session id and cwd. Ambient WORKTREE_ID is never trusted for registration
+# (mirrors hook_client.py).
 
 set -euo pipefail
 
@@ -22,7 +22,6 @@ if [[ "${1:-}" == "--await-context" ]]; then
 fi
 side_effect_only=0
 [[ "${1:-}" == "--side-effect-only" ]] && side_effect_only=1
-wt_id="${WORKTREE_ID:-}"
 payload=""
 if [[ ! -t 0 ]]; then
     payload="$(cat)"
@@ -141,7 +140,6 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 
 args=(-m agent_worktrees register-session --stdin --emit-context)
-[[ -n "$wt_id" ]] && args+=(--worktree-id "$wt_id")
 
 # Capture the registration context so a successful managed-worktree binding can
 # carry the payload-local command catalog in the same sessionStart result. The
@@ -150,9 +148,9 @@ args=(-m agent_worktrees register-session --stdin --emit-context)
 # argv[0], but not reliably both.
 registration_json=""
 if registration_json="$(printf '%s' "$payload" | PYTHONPATH="" "$PYTHON" "${args[@]}" 2>/dev/null)"; then
-    _log OK "registered session (wt=${wt_id:-<from-cwd>})"
+    _log OK "registered session (wt=<from-cwd>)"
 else
-    _log WARN "register-session failed (exit $?) wt=${wt_id:-<from-cwd>}"
+    _log WARN "register-session failed (exit $?) wt=<from-cwd>"
 fi
 
 catalog_json=""

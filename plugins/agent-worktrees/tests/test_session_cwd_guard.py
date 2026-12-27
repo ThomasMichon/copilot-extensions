@@ -1,0 +1,329 @@
+"""Tests for foreign-CWD session registration guards and exact reconciliation."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import __main__ as m
+from agent_worktrees import config as cfg
+from agent_worktrees import (
+    output, session_cwd_guard, session_projection, sessions, tracking,
+    tracking_lifecycle, tracking_session_registry,
+)
+from agent_worktrees.tracking import WorktreeRecord, load_record, save_record
+
+_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _save_record(
+    tracking_dir: Path,
+    wt_id: str,
+    wt_path: Path,
+    *,
+    repo: str = "test-project",
+    parent_session: str | None = None,
+) -> Path:
+    rec = WorktreeRecord(
+        worktree_id=wt_id,
+        branch=f"worktree/{wt_id}",
+        worktree_path=str(wt_path),
+        repo=repo,
+        machine="test",
+        platform=cfg.detect_platform(),
+        started_at="2026-06-01T10:00:00",
+        last_resumed_at="2026-06-01T10:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        sessions=[],
+        parent_session=parent_session,
+    )
+    path = tracking_dir / f"{wt_id}.yaml"
+    save_record(rec, path)
+    return path
+
+
+def _write_workspace(session_state_dir: Path, session_id: str, cwd: Path) -> Path:
+    sdir = session_state_dir / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    ws = sdir / "workspace.yaml"
+    ws.write_text(f"cwd: {cwd}\n", encoding="utf-8")
+    return ws
+
+
+def _register_args(**kw: Any) -> argparse.Namespace:
+    base: dict[str, Any] = {
+        "worktree_id": None,
+        "session_id": None,
+        "cwd": None,
+        "stdin": False,
+        "pid": None,
+        "pane": None,
+        "emit_context": False,
+        "handoff_token": None,
+        "handoff_candidate_token": None,
+    }
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _bind_args(**kw: Any) -> argparse.Namespace:
+    base: dict[str, Any] = {
+        "worktree_dir": None,
+        "worktree_id": None,
+        "session_id": None,
+        "pane": None,
+        "pid": None,
+        "handoff_token": None,
+    }
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+@pytest.fixture
+def workspace_env(
+    tmp_path: Path,
+    tmp_tracking_dir: Path,
+    tmp_session_state_dir: Path,
+    monkeypatch_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Path]:
+    monkeypatch.setattr("agent_worktrees.worktree_trust.ensure_record_trusted", lambda _record: False)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+    monkeypatch.setattr(m, "_spawn_status_updater", lambda _wt, _path: True)
+    orig_project_dir = cfg.project_dir
+    monkeypatch.setattr(
+        cfg, "project_dir",
+        lambda name=None: tmp_tracking_dir.parent if name in (None, "test-project") else orig_project_dir(name),
+    )
+    anchor = tmp_path / "repo"
+    wt_a = tmp_path / "repo.worktrees" / "wt-a"
+    wt_b = tmp_path / "repo.worktrees" / "wt-b"
+    scratch = tmp_path / "scratch"
+    home_dir = tmp_path / "home"
+    for directory in (anchor, wt_a, wt_b, scratch, home_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    _save_record(tmp_tracking_dir, "wt-a", wt_a)
+    _save_record(tmp_tracking_dir, "wt-b", wt_b)
+
+    def _load_with_anchor(*args: Any, **kwargs: Any) -> cfg.Config:
+        return cfg.Config(
+            srcroot=str(tmp_path),
+            machine="test",
+            platform=cfg.detect_platform(),
+            repo_name="test-project",
+            repos={
+                "test-project": cfg.RepoConfig(
+                    anchor=str(anchor),
+                    worktree_root=str(tmp_path / "repo.worktrees"),
+                )
+            },
+        )
+
+    monkeypatch.setattr(cfg, "load_config", _load_with_anchor)
+    monkeypatch.setattr(cfg, "load_project_config", lambda _p, **k: _load_with_anchor())
+    monkeypatch.setattr("agent_worktrees.config_authority.load_project_authority_config", lambda _p, **k: _load_with_anchor())
+    cfg.set_active_project("test-project")
+    return {
+        "anchor": anchor,
+        "wt_a": wt_a,
+        "wt_b": wt_b,
+        "scratch": scratch,
+        "home": home_dir,
+        "tracking": tmp_tracking_dir,
+        "session_state": tmp_session_state_dir,
+    }
+
+
+def test_hook_scripts_do_not_forward_ambient_worktree_id() -> None:
+    ps1 = (_PLUGIN_ROOT / "scripts" / "register-session.ps1").read_text(encoding="utf-8")
+    sh = (_PLUGIN_ROOT / "scripts" / "register-session.sh").read_text(encoding="utf-8")
+    assert "$env:WORKTREE_ID" not in ps1
+    assert "--worktree-id" not in ps1
+    assert "${WORKTREE_ID" not in sh
+    assert "--worktree-id" not in sh
+
+
+@pytest.mark.parametrize("foreign_key", ["wt_b", "anchor", "scratch"])
+def test_explicit_worktree_id_with_foreign_cwd_is_refused(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    foreign_key: str,
+) -> None:
+    payload = json.dumps({"sessionId": "sess-foreign", "cwd": str(workspace_env[foreign_key])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload))
+    rc = m.cmd_register_session(_register_args(worktree_id="wt-a", stdin=True, emit_context=True))
+    assert rc == 1
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {}
+    assert "refusing foreign-cwd explicit attribution" in out.err
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").sessions == []
+
+
+@pytest.mark.parametrize("foreign_key", ["wt_b", "anchor"])
+def test_env_binding_refuses_foreign_worktree_or_anchor_cwd(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    foreign_key: str,
+) -> None:
+    monkeypatch.setenv(m._SESSION_BIND_PROJECT, "test-project")
+    monkeypatch.setenv(m._SESSION_BIND_WORKTREE, "wt-a")
+    monkeypatch.setenv(m._SESSION_BIND_SESSION, "sess-bound")
+    monkeypatch.setattr(m, "_resolve_active_project", lambda project: (project, workspace_env["anchor"]))
+    payload = json.dumps({"sessionId": "sess-bound", "cwd": str(workspace_env[foreign_key])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload))
+
+    rc = m.cmd_register_session(_register_args(stdin=True))
+    assert rc == 1
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").sessions == []
+
+
+def test_env_binding_still_allows_home_cwd_bare_resume(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(m._SESSION_BIND_PROJECT, "test-project")
+    monkeypatch.setenv(m._SESSION_BIND_WORKTREE, "wt-a")
+    monkeypatch.setenv(m._SESSION_BIND_SESSION, "sess-home")
+    monkeypatch.setattr(m, "_resolve_active_project", lambda project: (project, workspace_env["anchor"]))
+    payload = json.dumps({"sessionId": "sess-home", "cwd": str(workspace_env["home"])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload))
+
+    assert m.cmd_register_session(_register_args(stdin=True)) == 0
+    rec = load_record(workspace_env["tracking"] / "wt-a.yaml")
+    assert rec.resolved_head_session == "sess-home"
+
+
+def test_mux_recovery_refuses_anchor_cwd(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = json.dumps({"sessionId": "sess-mux-anchor", "cwd": str(workspace_env["anchor"])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload))
+    monkeypatch.setattr(m, "_activate_project_for_path", lambda _cwd, *, force=False: "test-project")
+    monkeypatch.setattr(m, "_activate_project_for_worktree_id", lambda _wt: "test-project")
+    monkeypatch.setattr(
+        sessions,
+        "mux_binding_for_session",
+        lambda _sid: {"worktree_id": "wt-a", "session_name": "wt-wt-a", "pane_id": "%9", "copilot_pid": 300},
+    )
+
+    assert m.cmd_register_session(_register_args(stdin=True)) == 1
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").sessions == []
+
+
+def test_workspace_yaml_bound_to_wt_a_cannot_register_as_head_of_wt_b(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-shared", workspace_env["wt_a"])
+    payload_a = json.dumps({"sessionId": "sess-shared", "cwd": str(workspace_env["wt_a"])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload_a))
+    assert m.cmd_register_session(_register_args(stdin=True)) == 0
+
+    payload_b = json.dumps({"sessionId": "sess-shared", "cwd": str(workspace_env["wt_b"])})
+    monkeypatch.setattr(m.sys, "stdin", io.StringIO(payload_b))
+    assert m.cmd_register_session(_register_args(stdin=True)) == 1
+
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").resolved_head_session == "sess-shared"
+    assert load_record(workspace_env["tracking"] / "wt-b.yaml").sessions == []
+
+
+def test_bind_session_refuses_contradictory_worktree_dir_and_foreign_workspace(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors: list[tuple[str, int]] = []
+
+    def _capture_err(message: str, exit_code: int = 1) -> int:
+        errors.append((message, exit_code))
+        return exit_code
+
+    monkeypatch.setattr(output, "_json_error", _capture_err)
+
+    rc = m.cmd_bind_session(_bind_args(
+        worktree_id="wt-a",
+        worktree_dir=str(workspace_env["wt_b"]),
+        session_id="sess-conflict",
+    ))
+    assert rc == 3
+    assert errors and "refusing foreign-cwd env-binding attribution" in errors[-1][0]
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").sessions == []
+
+    _write_workspace(workspace_env["session_state"], "sess-anchor", workspace_env["anchor"])
+    rc2 = m.cmd_bind_session(_bind_args(
+        worktree_dir=str(workspace_env["wt_b"]),
+        session_id="sess-anchor",
+    ))
+    assert rc2 == 3
+    assert "recorded workspace cwd belongs to repository anchor" in errors[-1][0]
+    assert load_record(workspace_env["tracking"] / "wt-b.yaml").sessions == []
+
+
+def test_audit_and_exact_reconciliation_preserve_conversation_and_lineage(
+    workspace_env: dict[str, Path],
+) -> None:
+    ws_path = _write_workspace(workspace_env["session_state"], "sess-owned-by-a", workspace_env["wt_a"])
+    # Legitimate registration on wt-a and pre-existing foreign registration on wt-b.
+    tracking_session_registry.register_session("wt-a", "sess-owned-by-a")
+    tracking_session_registry.register_session("wt-b", "sess-owned-by-a")
+    # Legitimate sessionless parent-spawned PR vessel must never be flagged as a duplicate session.
+    vessel_path = workspace_env["wt_a"].parent / "wt-vessel"
+    vessel_path.mkdir(parents=True, exist_ok=True)
+    _save_record(workspace_env["tracking"], "wt-vessel", vessel_path, parent_session="sess-owned-by-a")
+
+    records = tracking.list_records(workspace_env["tracking"])
+    findings = session_cwd_guard.audit_foreign_session_registrations(
+        records, session_state_dir=workspace_env["session_state"],
+    )
+    assert len(findings) == 1
+    assert findings[0]["worktree_id"] == "wt-b"
+    assert findings[0]["session_id"] == "sess-owned-by-a"
+    assert findings[0]["is_head"] is True
+
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    result = session_cwd_guard.reconcile_foreign_session_registration(
+        wt_b_yaml, "sess-owned-by-a", session_state_dir=workspace_env["session_state"],
+    )
+    assert result["reconciled"] is True
+    assert result["prior_head"] == "sess-owned-by-a"
+    assert result["new_head"] is None
+
+    reloaded_b = load_record(wt_b_yaml)
+    assert reloaded_b.resolved_head_session is None
+    assert reloaded_b.head_session is None
+    assert not any(c.kind == "session" and c.is_live for c in reloaded_b.resources)
+    assert reloaded_b.replayed_head_transition is not None
+    assert reloaded_b.replayed_head_transition.reason == "foreign-cwd-reconcile"
+    # Cache repair and re-audit must never reassert the foreign session as head.
+    assert tracking_lifecycle.repair_head_cache(reloaded_b) is False
+    assert reloaded_b.resolved_head_session is None
+    assert session_cwd_guard.audit_foreign_session_registrations(
+        tracking.list_records(workspace_env["tracking"]),
+        session_state_dir=workspace_env["session_state"],
+    ) == []
+    # Conversation transcript/workspace and wt-a's legitimate ownership remain intact.
+    assert ws_path.is_file()
+    assert load_record(workspace_env["tracking"] / "wt-a.yaml").resolved_head_session == "sess-owned-by-a"
+    # Projection reflects wt-b relation concluded while preserving wt-a relation.
+    proj = session_projection.read("sess-owned-by-a")
+    if proj is not None:
+        wt_a_rels = [r for r in proj.get("relations", []) if r.get("worktree_id") == "wt-a"]
+        assert wt_a_rels
+
+    # Refusing reconciliation for the legitimate owner wt-a stays fail-closed.
+    with pytest.raises(ValueError, match="does not have a proven foreign workspace cwd"):
+        session_cwd_guard.reconcile_foreign_session_registration(
+            workspace_env["tracking"] / "wt-a.yaml",
+            "sess-owned-by-a",
+            session_state_dir=workspace_env["session_state"],
+        )

@@ -10,7 +10,7 @@ import sys
 from typing import Any, Callable, ContextManager, cast
 
 from . import activity, launch_native_observation, native_lifecycle_source, output, profile_assignment, sessions, tracking, worktree_identity, worktree_trust
-from . import config as cfg, hook_ipc, session_liveness, session_registration_context
+from . import config as cfg, hook_ipc, session_cwd_guard, session_liveness, session_registration_context
 from . import retained_record_writer, session_tracking_cli, status_monitor_runtime, status_updater_cli, tracking_session_registration_write as _session_register_write
 from .session_title import capture_session_title as _capture_session_title
 
@@ -366,10 +366,11 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             session_id, pid=pid, payload=payload, resident=resident_environment,
         )
     )
+    selector_kind: session_cwd_guard.SelectorKind = "explicit" if wt_id else "cwd"
     if not wt_id:
-        wt_id = _activate_hook_session_binding(
-            session_id, payload, resident=resident_environment, pid=pid,
-        )
+        wt_id = _activate_hook_session_binding(session_id, payload, resident=resident_environment, pid=pid)
+        if wt_id:
+            selector_kind = "env-binding"
 
     if not wt_id and cwd:
         _activate_project_for_path(cwd, force=True)
@@ -390,6 +391,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
 
         if not wt_id:
             mux_binding, wt_id = _recover_mux_binding(session_id, need_wt=True)
+            if wt_id:
+                selector_kind = "mux"
         if wt_id and (cfg.active_project() or _activate_project_for_worktree_id(wt_id) or True):
             non_interactive_prompt = not handoff_token_is_pending(wt_id, candidate_token)
     if non_interactive_prompt:
@@ -403,20 +406,28 @@ def cmd_register_session(args: argparse.Namespace) -> int:
         _ensure_status_monitor()
     if mux_binding is None and (not wt_id or not pane_id):
         mux_binding, recovered_wt = _recover_mux_binding(session_id, need_wt=not wt_id)
-        wt_id = wt_id or recovered_wt
+        if not wt_id and recovered_wt:
+            wt_id, selector_kind = recovered_wt, "mux"
     if not wt_id:
         if getattr(args, "emit_context", False):
             from . import session_projection
 
             report = session_projection.recovery_report(session_id, cwd=cwd)
             message = session_projection.render_recovery_context(report)
-            _emit_register_session_result(
-                args,
-                {"additionalContext": message} if message else {},
-            )
+            _emit_register_session_result(args, {"additionalContext": message} if message else {})
         return 0
     if not cfg.active_project():
         _activate_project_for_worktree_id(wt_id)
+    refusal = session_cwd_guard.check_registration_admission(
+        session_id=session_id, worktree_id=wt_id, cwd=cwd, selector_kind=selector_kind,
+    )
+    if refusal is not None:
+        if getattr(args, "emit_context", False):
+            sys.stderr.write(f"[agent-worktrees] {refusal}\n")
+            _emit_register_session_result(args, {})
+        else:
+            output.err(refusal)
+        return 1
     recovered_mux = (
         mux_binding
         if mux_binding
@@ -506,27 +517,17 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     launch_id = getattr(args, "launch_id", None) or (
         None if resident_environment else os.environ.get("WORKTREE_LAUNCH_ID")
     )
-    activity.log_event(
-        "session_started",
-        worktree_id=wt_id,
-        session_id=session_id,
-        launch_id=launch_id,
-    )
+    activity.log_event("session_started", worktree_id=wt_id, session_id=session_id, launch_id=launch_id)
     if candidate_associated:
         from . import handoff_diagnostics
 
         handoff_diagnostics.stamp_session_state_handoff(
-            session_id,
-            handoff_token=candidate_token,
-            predecessor_session_id=candidate_predecessor,
+            session_id, handoff_token=candidate_token, predecessor_session_id=candidate_predecessor,
         )
         activity.log_event(
             "handoff_successor_session_start_bound",
-            worktree_id=wt_id,
-            session_id=session_id,
-            handoff_token=candidate_token,
-            predecessor_session_id=candidate_predecessor,
-            launch_id=launch_id,
+            worktree_id=wt_id, session_id=session_id, handoff_token=candidate_token,
+            predecessor_session_id=candidate_predecessor, launch_id=launch_id,
         )
     _emit_handoff_claim_stages(wt_id, session_id, linked_handoff, launch_id=launch_id)
     record = None
@@ -537,15 +538,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     except Exception:
         record = None
     upd_path = cwd
-    if record is not None:
-        root = os.path.normcase(os.path.normpath(record.worktree_path))
-        candidate = os.path.normcase(os.path.normpath(cwd)) if cwd else ""
-        try:
-            inside = bool(candidate) and os.path.commonpath([candidate, root]) == root
-        except ValueError:
-            inside = False
-        if not inside:
-            upd_path = record.worktree_path
+    if record is not None and not session_cwd_guard.cwd_within(cwd, record.worktree_path):
+        upd_path = record.worktree_path
     if not retained_record_writer.active() and not _register_manager_owned_monitor_session(
         wt_id,
         upd_path,
@@ -589,22 +583,18 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
             exit_code=2,
         )
 
-    pane_id = (
-        getattr(args, "pane", None)
-        or os.environ.get("TMUX_PANE")
-        or os.environ.get("PSMUX_PANE")
-        or None
-    )
+    pane_id = getattr(args, "pane", None) or os.environ.get("TMUX_PANE") or os.environ.get("PSMUX_PANE") or None
     if isinstance(pane_id, str):
         pane_id = pane_id.strip() or None
 
-    wt_id = getattr(args, "worktree_id", None)
-    wdir = getattr(args, "worktree_dir", None) or os.getcwd()
+    explicit_wt_id = getattr(args, "worktree_id", None)
+    explicit_wdir = getattr(args, "worktree_dir", None)
+    wt_id = explicit_wt_id
+    wdir = explicit_wdir or os.getcwd()
     if wt_id:
         if not cfg.active_project() and not _activate_project_for_worktree_id(wt_id):
             return output._json_error(
-                f"could not find the adopted project that owns worktree '{wt_id}'",
-                exit_code=3,
+                f"could not find the adopted project that owns worktree '{wt_id}'", exit_code=3,
             )
         try:
             wt_id = worktree_identity._resolve_worktree_id(wt_id)
@@ -619,9 +609,14 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
     if not wt_id:
         return output._json_error(
             f"'{wdir}' is not inside a tracked worktree; pass --worktree-dir "
-            "pointing at the worktree checkout (or --worktree-id)",
-            exit_code=3,
+            "pointing at the worktree checkout (or --worktree-id)", exit_code=3,
         )
+    refusal = session_cwd_guard.check_registration_admission(
+        session_id=session_id, worktree_id=wt_id,
+        cwd=explicit_wdir if explicit_wt_id else None, selector_kind="env-binding",
+    )
+    if refusal is not None:
+        return output._json_error(refusal, exit_code=3)
 
     handoff_token = getattr(args, "handoff_token", None)
     candidate_before_ack = None
