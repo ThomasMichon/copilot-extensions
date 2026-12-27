@@ -39,6 +39,7 @@ no_ambient_git_identity = _identity_fixture
     ("primary", 2, None), ("secondary", 2, None), ("already-created", 1, None),
     ("foreign-tag", 1, "owner changed"), ("beyond-budget", 1, "beyond the retry budget"),
     ("forbidden", 1, "Resource not accessible"), ("no-delay", 1, "without a bounded reset"),
+    ("forbidden-quota-zero", 1, "Resource not accessible"),
     ("second-throttle", 2, "after .* backoff"), ("timeout", 1, None),
 ])
 def test_release_create_only_retries_an_explicit_bounded_throttle_on_same_owner(
@@ -62,8 +63,10 @@ def test_release_create_only_retries_an_explicit_bounded_throttle_on_same_owner(
                 raise subprocess.TimeoutExpired(args, options["timeout"])
             if sum("POST" in call for call in calls) == 2 and mode != "second-throttle":
                 return subprocess.CompletedProcess(args, 0, "HTTP/2 201\n\n", "")
-            if mode == "forbidden":
-                return subprocess.CompletedProcess(args, 1, "HTTP/2 403\n\n", "Resource not accessible")
+            if mode in {"forbidden", "forbidden-quota-zero"}:
+                headers = (f"X-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: {now + 5}\n"
+                           if mode == "forbidden-quota-zero" else "")
+                return subprocess.CompletedProcess(args, 1, f"HTTP/2 403\n{headers}\n", "Resource not accessible")
             if mode in {"secondary", "no-delay"}:
                 headers = "Retry-After: 7\n" if mode == "secondary" else ""
                 return subprocess.CompletedProcess(args, 1, f"HTTP/2 429\n{headers}\n", "secondary rate limit")
@@ -97,10 +100,33 @@ def test_release_create_only_retries_an_explicit_bounded_throttle_on_same_owner(
     assert len(posts) == writes
     if writes == 2:
         assert posts[0] == posts[1]
-    if mode in {"beyond-budget", "forbidden", "no-delay", "timeout"}:
+    if mode in {"beyond-budget", "forbidden", "forbidden-quota-zero", "no-delay", "timeout"}:
         assert not waits and len(calls) == 1
     else:
         assert waits == [7.5 if mode == "secondary" else 5.5]
+
+
+def test_release_creation_and_readiness_share_the_public_github_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory, _ = _publish_fixture(tmp_path, monkeypatch)
+    endpoint_calls: list[list[str]] = []
+    service = HostedRelease(directory)
+
+    def run(argv: list[str], *, env: dict[str, str], **options: Any) -> subprocess.CompletedProcess[Any]:
+        assert argv[0] == "gh" and env["GH_HOST"] == "github.com"
+        endpoint_calls.append(argv)
+        return service.gh(argv[1:], verification="--include" not in argv and argv[1] == "api",
+                          binary=not options["text"])
+
+    monkeypatch.setenv("GH_HOST", "unrelated.example.invalid")
+    monkeypatch.setattr(subprocess, "run", run)
+    readiness.prepare_artifacts(
+        directory, repository="example/plugins", candidate_commit=TREE, dev_head=DEV, repo=tmp_path,
+    )
+    assert any("POST" in call for call in endpoint_calls)
+    assert any("/git/ref/tags/" in " ".join(call) for call in endpoint_calls)
+    assert any("/releases/assets/" in " ".join(call) for call in endpoint_calls)
 
 
 def _pr_profile(jobs: dict[str, Any]) -> str:

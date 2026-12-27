@@ -114,8 +114,10 @@ def _throttle_delay(result: subprocess.CompletedProcess[str], now: float) -> tup
         if separator and key in {"retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"}:
             headers[key] = value.strip() if key not in headers else ""
     remaining = headers.get("x-ratelimit-remaining")
-    secondary = "secondary rate limit" in result.stderr.lower()
-    if status[1] != "429" and remaining != "0" and not secondary and "api rate limit" not in result.stderr.lower():
+    error = result.stderr.lower()
+    secondary = "secondary rate limit" in error
+    primary = "api rate limit exceeded" in error
+    if status[1] != "429" and not (primary or secondary):
         return None
     retry = headers.get("retry-after", "")
     if re.fullmatch(r"[0-9]{1,9}", retry):
