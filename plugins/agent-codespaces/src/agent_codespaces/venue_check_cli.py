@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import TYPE_CHECKING
 
 from . import venue_check
 from .codespace_config import CodespaceSource
 
+if TYPE_CHECKING:
+    from ssh_manager import ConnectionManager
 
-async def _connect_readonly(name: str):
+
+async def _connect_readonly(name: str) -> ConnectionManager:
     """Establish (or reuse) a plain SSH connection for a diagnostic probe.
 
     No relay, no port forwards, no exclusive worktree claim: `check`/`doctor`

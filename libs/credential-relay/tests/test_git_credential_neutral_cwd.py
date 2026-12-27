@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +53,7 @@ def test_run_directly_uses_neutral_cwd_and_strips_repo_git_env(
         )
 
     monkeypatch.chdir(repo_dir)
-    monkeypatch.setattr(gc.Path, "home", classmethod(lambda cls: neutral_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: neutral_home))
     monkeypatch.setenv("GIT_DIR", str(repo_dir / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(repo_dir))
     monkeypatch.setenv("GIT_COMMON_DIR", str(repo_dir / ".git"))
@@ -89,10 +91,37 @@ def test_neutral_cwd_falls_back_to_tempdir_when_home_is_a_git_repo(
     clean_tmp = tmp_path / "clean-tmp"
     clean_tmp.mkdir()
 
-    monkeypatch.setattr(gc.Path, "home", classmethod(lambda cls: git_home))
-    monkeypatch.setattr(gc.tempfile, "gettempdir", lambda: str(clean_tmp))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: git_home))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(clean_tmp))
 
     assert gc._neutral_git_cwd() == str(clean_tmp)
+
+
+def test_neutral_cwd_refuses_repository_scoped_home_and_temp_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git_home = tmp_path / "git-home"
+    git_home.mkdir()
+    (git_home / ".git").mkdir()
+    nested_tmp = git_home / "tmp"
+    nested_tmp.mkdir()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: git_home))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(nested_tmp))
+    # Simulate all filesystem candidates (including root) being inside a Git repo.
+    monkeypatch.setattr(gc, "_is_inside_git_repo", lambda _p: True)
+
+    assert gc._neutral_git_cwd() is None
+
+    async def unexpected_exec(*_args: str, **_kwargs: Any) -> _FakeProc:
+        raise AssertionError("must not invoke git when no neutral CWD is available")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_exec)
+    src = GitCredentialSource()
+    assert asyncio.run(src._run_directly("fill", "protocol=https\nhost=github.com\n")) is None
+
+    monkeypatch.setattr(gc, "_powershell", lambda: "powershell.exe")
+    assert asyncio.run(src._run_via_powershell("protocol=https\nhost=github.com\n")) is None
 
 
 def test_run_via_powershell_sets_neutral_location_and_cwd(
@@ -108,7 +137,7 @@ def test_run_via_powershell_sets_neutral_location_and_cwd(
         return _FakeProc(0, b"protocol=https\nhost=github.com\npassword=tok\n\n")
 
     monkeypatch.setattr(gc, "_powershell", lambda: "powershell.exe")
-    monkeypatch.setattr(gc.Path, "home", classmethod(lambda cls: neutral_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: neutral_home))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
     src = GitCredentialSource()
@@ -118,7 +147,9 @@ def test_run_via_powershell_sets_neutral_location_and_cwd(
     assert out is not None and "password=tok" in out
     assert captured["cwd"] == str(neutral_home)
     ps_cmd = captured["args"][3]
-    assert "Set-Location" in ps_cmd
+    assert "Split-Path -Parent" in ps_cmd
+    assert "if (-not $neutral) { exit 1 }" in ps_cmd
+    assert "Set-Location -LiteralPath $neutral" in ps_cmd
     assert "| git credential fill" in ps_cmd
 
 
@@ -134,7 +165,7 @@ def test_real_git_ignores_caller_repo_local_credential_helper(
     empty_global_cfg = neutral_home / "empty.gitconfig"
     empty_global_cfg.write_text("[credential]\n\thelper =\n", encoding="utf-8")
 
-    helper_script = tmp_path / "repo_helper.py"
+    helper_script = tmp_path / "repo helper.py"
     helper_script.write_text(
         "import sys\n"
         "if len(sys.argv) > 1 and sys.argv[1] == 'get':\n"
@@ -142,15 +173,22 @@ def test_real_git_ignores_caller_repo_local_credential_helper(
         "    print('password=repo-only-token')\n",
         encoding="utf-8",
     )
-    helper_cmd = f'!{Path(sys.executable).as_posix()} {helper_script.as_posix()}'
+    helper_cmd = (
+        f"!{shlex.quote(Path(sys.executable).as_posix())} "
+        f"{shlex.quote(helper_script.as_posix())}"
+    )
 
+    repo_selectors = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"}
     base_env = {
-        **os.environ,
+        key: value for key, value in os.environ.items()
+        if key.upper() not in repo_selectors
+    }
+    base_env.update({
         "GIT_CONFIG_GLOBAL": str(empty_global_cfg),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "GCM_INTERACTIVE": "never",
-    }
+    })
     subprocess.run(
         ["git", "init", str(repo_dir)],
         check=True, capture_output=True, text=True, env=base_env,
@@ -175,7 +213,7 @@ def test_real_git_ignores_caller_repo_local_credential_helper(
     # Subject: GitCredentialSource invoked while CWD is inside caller-repo must run
     # from the neutral directory and NOT inherit caller-repo's local credential.helper.
     monkeypatch.chdir(repo_dir)
-    monkeypatch.setattr(gc.Path, "home", classmethod(lambda cls: neutral_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: neutral_home))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global_cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_DIR", str(repo_dir / ".git"))

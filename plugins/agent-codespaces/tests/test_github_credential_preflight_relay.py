@@ -263,3 +263,75 @@ def test_emit_doctor_failure_includes_context(capsys: pytest.CaptureFixture[str]
     err = capsys.readouterr().err
     assert "(serving-relay)" in err
     assert "relay returned quit=1" in err
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_unterminated_serving_relay_response_on_premature_eof() -> None:
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            data = await reader.readuntil(b"\n\n")
+            action = data.decode().splitlines()[0].strip()
+            if action == "ping":
+                writer.write(b"pong\n\n")
+            elif action == "capabilities":
+                writer.write(b"capabilities=git-credential-username-cache\n\n")
+            elif action == "get":
+                # Premature EOF without blank-line terminator; password may be truncated.
+                writer.write(b"protocol=https\nhost=github.com\nusername=corp_user\npassword=trunc")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        result = await github_credential_preflight(
+            "corp_user", relay_port=port, gcm_accounts=[],
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert result.ok is False
+    assert result.reason_code == GITHUB_CREDENTIAL_UNAVAILABLE
+    assert result.context == "serving-relay"
+    assert "trunc" not in result.detail
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_oversized_unterminated_serving_relay_response() -> None:
+    from agent_codespaces._relay_credential_probe import MAX_RELAY_RESPONSE_BYTES
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            data = await reader.readuntil(b"\n\n")
+            action = data.decode().splitlines()[0].strip()
+            if action == "ping":
+                writer.write(b"pong\n\n")
+            elif action == "capabilities":
+                writer.write(b"capabilities=git-credential-username-cache\n\n")
+            elif action == "get":
+                payload = (
+                    b"protocol=https\nhost=github.com\nusername=corp_user\npassword="
+                    + (b"x" * (MAX_RELAY_RESPONSE_BYTES + 128))
+                )
+                writer.write(payload)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        result = await github_credential_preflight(
+            "corp_user", relay_port=port, gcm_accounts=[],
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert result.ok is False
+    assert result.reason_code == GITHUB_CREDENTIAL_UNAVAILABLE
+    assert result.context == "serving-relay"

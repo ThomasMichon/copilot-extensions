@@ -80,10 +80,18 @@ def serving_relay_remedy(
     )
 
 
+def _has_frame_terminator(buf: bytearray) -> bool:
+    return b"\n\n" in buf or b"\r\n\r\n" in buf
+
+
 async def relay_roundtrip(
     port: int, request_text: str, *, timeout: float,
 ) -> str:
-    """Send one bounded git-credential-protocol request to ``127.0.0.1:<port>``."""
+    """Send one bounded git-credential-protocol request to ``127.0.0.1:<port>``.
+
+    Raises ``OSError`` if the connection closes before the blank-line frame
+    terminator or exceeds :data:`MAX_RELAY_RESPONSE_BYTES` without terminating.
+    """
     deadline = time.monotonic() + max(0.1, timeout)
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection("127.0.0.1", port),
@@ -96,7 +104,7 @@ async def relay_roundtrip(
             timeout=max(0.05, deadline - time.monotonic()),
         )
         chunks = bytearray()
-        while b"\n\n" not in chunks and len(chunks) < MAX_RELAY_RESPONSE_BYTES:
+        while not _has_frame_terminator(chunks) and len(chunks) < MAX_RELAY_RESPONSE_BYTES:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError
@@ -107,6 +115,10 @@ async def relay_roundtrip(
             if not chunk:
                 break
             chunks.extend(chunk)
+        if not _has_frame_terminator(chunks):
+            raise OSError(
+                "credential relay response reached EOF or size limit without a blank-line terminator",
+            )
         return bytes(chunks).decode("utf-8", errors="replace")
     finally:
         writer.close()

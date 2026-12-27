@@ -87,12 +87,14 @@ def _is_inside_git_repo(directory: Path) -> bool:
 
 
 def _neutral_git_cwd() -> str | None:
-    """Return a neutral non-repository directory for ``git credential`` calls.
+    """Return a verified neutral non-repository directory for ``git credential``.
 
     Running ``git credential`` in a caller's repository directory lets
     repo-local ``.git/config`` and ``includeIf "gitdir:..."`` rules alter
     credential resolution during host preflight even though the standalone
-    serving relay runs from a neutral directory.
+    serving relay runs from a neutral directory. Returns ``None`` if no
+    verified non-repository directory can be found; callers must fail closed
+    rather than falling back to the ambient process CWD.
     """
     candidates: list[Path] = []
     try:
@@ -103,15 +105,15 @@ def _neutral_git_cwd() -> str | None:
         candidates.append(Path(tempfile.gettempdir()))
     except OSError:
         pass
+    roots: list[Path] = []
     for candidate in candidates:
+        if candidate.anchor:
+            root = Path(candidate.anchor)
+            if root not in roots:
+                roots.append(root)
+    for candidate in (*candidates, *roots):
         try:
             if candidate.is_dir() and not _is_inside_git_repo(candidate):
-                return str(candidate)
-        except OSError:
-            continue
-    for candidate in candidates:
-        try:
-            if candidate.is_dir():
                 return str(candidate)
         except OSError:
             continue
@@ -387,6 +389,13 @@ class GitCredentialSource:
         self, action: str, credential_input: str, *, timeout: float = 30.0,
     ) -> str | None:
         """Run git credential directly; a timed-out or cancelled helper is killed."""
+        neutral_cwd = _neutral_git_cwd()
+        if neutral_cwd is None:
+            log.error(
+                "No verified non-repository working directory available for git credential %s",
+                action,
+            )
+            return None
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -395,7 +404,7 @@ class GitCredentialSource:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=_SUBPROCESS_FLAGS,
-                cwd=_neutral_git_cwd(),
+                cwd=neutral_cwd,
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(
@@ -433,18 +442,34 @@ class GitCredentialSource:
             log.error("PowerShell not found for WSL credential proxy")
             return None
 
-        # Build PowerShell command with array piping from a neutral directory
+        neutral_cwd = _neutral_git_cwd()
+        if neutral_cwd is None:
+            log.error(
+                "No verified non-repository working directory available for PowerShell git credential fill",
+            )
+            return None
+
+        # Build PowerShell command with array piping from a verified non-repository Windows directory
         lines = [
             line for line in credential_input.strip().split("\n")
             if line.strip()
         ]
         ps_array = ",".join(f"'{line}'" for line in lines) + ",''"
         ps_cmd = (
-            "if ($env:USERPROFILE -and (Test-Path -LiteralPath $env:USERPROFILE) "
-            "-and -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.git'))) "
-            "{ Set-Location -LiteralPath $env:USERPROFILE } "
-            "elseif ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) "
-            "{ Set-Location -LiteralPath $env:TEMP }; "
+            "function _isGit([string]$p) { "
+            "$c = [System.IO.Path]::GetFullPath($p); "
+            "while ($c) { "
+            "if (Test-Path -LiteralPath (Join-Path $c '.git')) { return $true }; "
+            "$parent = Split-Path -Parent $c; "
+            "if (-not $parent -or $parent -eq $c) { break }; "
+            "$c = $parent "
+            "}; return $false }; "
+            "$root = if ($env:SystemRoot) { [System.IO.Path]::GetPathRoot($env:SystemRoot) } else { $null }; "
+            "$neutral = @($env:USERPROFILE, $env:TEMP, $env:SystemRoot, $root) | "
+            "Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) -and -not (_isGit $_) } | "
+            "Select-Object -First 1; "
+            "if (-not $neutral) { exit 1 }; "
+            "Set-Location -LiteralPath $neutral; "
             f"@({ps_array}) | git credential fill"
         )
 
@@ -455,7 +480,7 @@ class GitCredentialSource:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=_neutral_git_cwd(),
+                cwd=neutral_cwd,
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(
