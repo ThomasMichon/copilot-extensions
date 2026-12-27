@@ -267,7 +267,7 @@ class SessionHost:
         assert stdout is not None
         while True:
             if self._replay_window is not None:
-                await self._replay_window.available.wait()
+                await self._replay_window.wait_for_space(lambda: self.child_alive)
             line = await stdout.readline()
             if not line:
                 break

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from typing import Protocol
 
 from . import protocol as proto
@@ -78,6 +79,16 @@ class ReplayWindow:
         self._bytes -= size
         if self._frames < self._max_frames and self._bytes < self._high_water_bytes:
             self.available.set()
+
+    async def wait_for_space(self, child_alive: Callable[[], bool]) -> None:
+        while not self.available.is_set() and self._drain_timer is None:
+            # Process.wait() can itself be blocked by a paused child pipe.
+            if not child_alive():
+                self.begin_stop(asyncio.current_task())
+                break
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                await asyncio.wait_for(self.available.wait(), .10)
+        await self.available.wait()
 
     def begin_stop(self, reader: asyncio.Task[None] | None) -> None:
         if self._drain_timer is None and reader is not None and not reader.done():

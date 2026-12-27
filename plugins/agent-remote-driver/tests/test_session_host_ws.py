@@ -158,9 +158,10 @@ async def test_direct_host_replays_only_unacked_frames_and_drains_after_explicit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("natural_exit", [False, True])
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_direct_terminate_cannot_wait_forever_for_ack_of_a_full_window(
-    direct: Direct, disconnect: bool,
+async def test_direct_child_exit_cannot_wait_forever_for_ack_of_a_full_window(
+    direct: Direct, disconnect: bool, natural_exit: bool,
 ) -> None:
     child, host, _, support, facts = direct
     client = await connect_receiving_host(support, facts, transport="acp.v1")
@@ -169,7 +170,10 @@ async def test_direct_terminate_cannot_wait_forever_for_ack_of_a_full_window(
         child.stdout.feed_data(b"one\ntwo\nthree\n")
         assert await asyncio.wait_for(anext(client.frames()), 2) == (1, b"one\n")
         assert await asyncio.wait_for(anext(client.frames()), 2) == (2, b"two\n")
-        await client.terminate()
+        if natural_exit:
+            child.kill()
+        else:
+            await client.terminate()
         await asyncio.wait_for(child.done.wait(), 2)
         if disconnect:
             await client.close()
