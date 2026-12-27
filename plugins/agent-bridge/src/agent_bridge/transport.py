@@ -945,10 +945,12 @@ async def prepare_ssh_launch(
     # The local auth-relay port liveness is the early-warning signal -- if it is
     # down, remote auth cannot work.
     tracker.started(ConnectStage.TARGET_AUTH_ENV, f"host={target.host}")
+    manager = get_default_manager()
     hooks = plan_auth_hooks(
         _effective_auth_hooks(target.auth_hooks),
         tracker=tracker,
         port_alive=_check_port_alive,
+        explicit_remote_loopback=manager.platform.supports_control_master,
     )
     port_forwards = hooks.forwards
     auth_env = hooks.env
@@ -959,7 +961,6 @@ async def prepare_ssh_launch(
         merged.update(target.env)
         target.env = merged
 
-    manager = get_default_manager()
     await connect_with_auth_hooks(
         manager, target.host, SSHProfileSource(host_alias=target.host), hooks, tracker, connect_timeout,
     )

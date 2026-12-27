@@ -57,10 +57,27 @@ async def test_direct_mode_cannot_claim_forward_confirmation(
     manager = ConnectionManager(win_platform)
     with pytest.raises(ForwardConfirmationError):
         await manager.ensure_connected(
-            "test-host", source, ["-R 20417:127.0.0.1:20418"],
+            "test-host", source, ["-R 127.0.0.1:20417:127.0.0.1:20418"],
             confirm_session_remote_forwards=True,
         )
     assert not manager.list_connections()
+
+
+@pytest.mark.asyncio
+async def test_forward_confirmation_requires_an_explicit_listener_address(
+    unix_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = SSHConfig("test-host", effective_config=(("clearallforwardings", "no"),))
+    monkeypatch.setattr(source, "get_ssh_config", lambda: config)
+    manager = ConnectionManager(unix_platform)
+    start = AsyncMock()
+    monkeypatch.setattr(manager, "_connect_with_retry", start)
+    with pytest.raises(ForwardConfirmationError):
+        await manager.ensure_connected(
+            "test-host", source, ["-R 20417:127.0.0.1:20418"],
+            confirm_session_remote_forwards=True,
+        )
+    start.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -77,7 +94,7 @@ async def test_session_forwards_are_confirmed_before_the_master_is_published(
     terminate = AsyncMock()
     monkeypatch.setattr(manager, "_connect_with_retry", start)
     monkeypatch.setattr("ssh_manager.manager._terminate_process_tree", terminate)
-    forward = "-R 20417:127.0.0.1:20418"
+    forward = "-R 127.0.0.1:20417:127.0.0.1:20418"
     ready = asyncio.Event()
     ack_received = asyncio.Event()
 
@@ -99,7 +116,7 @@ async def test_session_forwards_are_confirmed_before_the_master_is_published(
         assert start_call.args[2] == []
         assert client_call.args == (
             "ssh", "-F", "none", "-S", str(start_call.args[1]), "-O", "forward",
-            "-R", "20417:127.0.0.1:20418", "--", "test-host",
+            "-R", "127.0.0.1:20417:127.0.0.1:20418", "--", "test-host",
         )
     finally:
         ack_received.set()
@@ -122,7 +139,7 @@ async def test_session_forwards_are_confirmed_before_the_master_is_published(
         with pytest.raises(ForwardConfirmationError):
             await manager.open_stdio_channel(
                 "test-host", "echo ok",
-                required_session_forwards=["-R 20419:127.0.0.1:20418"],
+                required_session_forwards=["-R 127.0.0.1:20419:127.0.0.1:20418"],
             )
         channel.assert_not_awaited()
         await manager.open_stdio_channel("test-host", "echo ok", required_session_forwards=[forward])

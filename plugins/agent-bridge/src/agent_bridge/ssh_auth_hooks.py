@@ -45,6 +45,7 @@ def plan_auth_hooks(
     *,
     tracker: ConnectTracker,
     port_alive: Callable[[int], bool],
+    explicit_remote_loopback: bool = False,
 ) -> AuthHookPlan:
     """Resolve ``hooks`` into forwards and env, recording stage TARGET_AUTH_ENV's outcome.
 
@@ -66,7 +67,8 @@ def plan_auth_hooks(
                     hook_name, local_port,
                 )
             else:
-                plan.forwards.append(f"-R {remote_port}:127.0.0.1:{local_port}")
+                listener = f"127.0.0.1:{remote_port}" if explicit_remote_loopback else str(remote_port)
+                plan.forwards.append(f"-R {listener}:127.0.0.1:{local_port}")
                 plan.forward_hooks.append(str(hook_name))
                 log.info(
                     "Auth hook '%s': forwarding remote:%d -> local:%d",

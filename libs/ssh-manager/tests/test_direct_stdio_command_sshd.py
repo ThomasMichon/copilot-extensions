@@ -155,7 +155,7 @@ async def test_confirmed_forward_serves_before_the_stdio_channel_opens(
         cleanup.push_async_callback(manager.disconnect_all)
         source = SSHProfileSource(host_alias="target", config_file=str(profile))
         remote_port = _free_port()
-        forwards = [f"-R {remote_port}:127.0.0.1:{local_port}"]
+        forwards = [f"-R 127.0.0.1:{remote_port}:127.0.0.1:{local_port}"]
         await manager.ensure_connected(
             "target", source, forwards, confirm_session_remote_forwards=True,
         )

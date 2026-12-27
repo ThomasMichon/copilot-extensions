@@ -93,11 +93,24 @@ async def test_ssh_launch_merges_hook_env_beneath_the_target_env(
         manager, remote_cmd, forwards = await prepare_ssh_launch(target)
 
     assert manager is connected
-    assert forwards == ["-R 7002:127.0.0.1:7002"]
+    assert forwards == ["-R 127.0.0.1:7002:127.0.0.1:7002"]
     assert connected.ensure_connected.await_args.kwargs["port_forwards"] == forwards
     assert connected.ensure_connected.await_args.kwargs["confirm_session_remote_forwards"]
     assert target.env == {"LC_GIT_CREDENTIAL_RELAY": expected}
     assert f"export LC_GIT_CREDENTIAL_RELAY={expected}" in remote_cmd
+
+
+@pytest.mark.asyncio
+async def test_direct_ssh_keeps_legacy_forward_arguments(
+    connected: MagicMock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connected.platform.supports_control_master = False
+    connected.open_stdio_channel = AsyncMock()
+    monkeypatch.setattr(transport, "get_default_manager", lambda: connected)
+    target = SpawnTarget(type="ssh", host="mesh-host", project="proj", cwd="/w", explicit_cwd=True)
+    await transport.spawn_ssh(target)
+    assert connected.ensure_connected.await_args.kwargs == {"port_forwards": ["-R 7002:127.0.0.1:7002"]}
+    assert not connected.open_stdio_channel.await_args.kwargs
 
 
 @pytest.mark.asyncio

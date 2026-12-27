@@ -137,7 +137,8 @@ the callback does not create another transport, retry policy or process owner.
 On multiplexed platforms, `ensure_connected(..., confirm_session_remote_forwards=True)`
 keeps profile-declared forwarding under its existing policy and separately
 requires an OpenSSH control reply for each explicit session-owned loopback
-reverse forward. The manager only publishes the connection after confirmation;
+reverse forward. The request names one exact loopback bind address. The
+manager only publishes the connection after confirmation;
 on failure it retires the uncommitted connection, not a pre-existing remote
 listener. Use `open_stdio_channel(..., required_session_forwards=forwards)` to
 refuse a replaced or unconfirmed connection at launch. A confirmed connection

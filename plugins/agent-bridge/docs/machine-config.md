@@ -449,7 +449,7 @@ available to remote agents. The relay server runs automatically as part
 of agent-bridge, so hooks only describe how to forward it over SSH.
 
 Classic SSH launches from a multiplexed Bridge (Linux, macOS or WSL) require
-confirmation of the session reverse forwards before opening the agent
+confirmation of the session IPv4 loopback forwards before opening the agent
 channel. If OpenSSH cannot confirm a required forward, the launch refuses at
 `TARGET_AUTH_ENV`. Profile-declared forwards retain their existing policy.
 The Bridge does not choose another remote port or change a native Windows

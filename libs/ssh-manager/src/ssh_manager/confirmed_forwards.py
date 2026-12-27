@@ -35,6 +35,8 @@ def session_forward_pairs(
             raise ValueError("Missing effective profile")
         plan_forwarding(config.host_alias, config.effective_config, forwards)
         flags = owned_forward_args(config.host_alias, (), forwards)
+        if any(not spec.startswith(("127.0.0.1:", "[::1]:")) for spec in flags[1::2]):
+            raise ValueError("An exact loopback listener address is required")
     except ValueError:
         raise ForwardConfirmationError() from None
     return list(zip(flags[::2], flags[1::2]))
