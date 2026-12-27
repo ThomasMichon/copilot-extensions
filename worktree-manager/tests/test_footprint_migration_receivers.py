@@ -2129,9 +2129,11 @@ def test_uncertain_post_switch_cleanup_leaves_rollback_discoverable(
     monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
     dispatch_profile(home)
     world = World(home)
+    world.start("agent-dispatch", "legacy")
     steps = world.steps(FakeFootprints(home, DISPATCH))
 
     def unsettled(context: migration.Context) -> Any:
+        context.restart_options["agent-dispatch"] = ["--fixture-option"]
         context.uncertain = "lifecycle-cleanup-unconfirmed"
         raise OwnedCleanupError(None)
 
@@ -2150,6 +2152,10 @@ def test_uncertain_post_switch_cleanup_leaves_rollback_discoverable(
     assert recorded is not None
     assert recorded["migrationId"] == result["migrationId"]
     assert recorded["state"] == "switched" and recorded["uncertainty"] == result["uncertain"]
+    assert states.owed_starts(home, forward=False, current="rollback") == ["agent-dispatch"]
+    assert states.owed_start_options(home, forward=False, current="rollback") == {
+        "agent-dispatch": ("--fixture-option",),
+    }
 
 
 def test_uncertain_deferred_restore_enters_a_recovery_hold(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

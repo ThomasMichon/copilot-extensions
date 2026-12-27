@@ -644,7 +644,8 @@ def _publish(context: Context) -> None:
     )
 
 
-def _record_restart_options(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+def _record_restarts(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+    journal["restart"] = owed
     opts = {app: list(v) for app, v in context.restart_options.items() if app in owed and v}
     if opts:
         journal["restartOptions"] = opts
@@ -665,16 +666,14 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
             field="shimRestoreError", prefix="", restart=owed,
         )
         if held is not None:
-            _record_restart_options(context, journal, owed)
+            _record_restarts(context, journal, owed)
             context.uncertain, context.recover_to = held
             return
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
-        owed = _quiesced(context)
-        journal["restart"] = owed
-        _record_restart_options(context, journal, owed)
+        _record_restarts(context, journal, _quiesced(context))
 
 
 def _switch_and_verify(
@@ -719,6 +718,7 @@ def _switch_and_verify(
     except Exception as error:
         if context.uncertain == "lifecycle-cleanup-unconfirmed":
             journal.update(state="switched", uncertainty=context.uncertain, error=str(error))
+            _record_restarts(context, journal, _quiesced(context))
             states.write_journal(home, journal)
             raise
         try:
@@ -726,6 +726,7 @@ def _switch_and_verify(
         except Exception as compensation:
             if context.uncertain == "lifecycle-cleanup-unconfirmed":
                 journal.update(state="switched", uncertainty=context.uncertain, compensationError=str(compensation))
+                _record_restarts(context, journal, _quiesced(context))
                 states.write_journal(home, journal)
                 raise
             # The incoming footprint may still be live: keep the selector and stay switched.
