@@ -33,7 +33,7 @@ def resident(tmp_path: Path) -> tuple[WorktreesRuntime, list[float]]:
 @pytest.mark.parametrize("explicit_null", [False, True])
 def test_passive_list_marks_an_unlabeled_overdue_roster(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
     resident: tuple[WorktreesRuntime, list[float]],
     explicit_null: bool,
 ) -> None:
@@ -58,7 +58,7 @@ def test_passive_list_marks_an_unlabeled_overdue_roster(
         assert worktrees_client.emit_current(Namespace(
             passive=True, tracking_status="all", all=True, include_other_platforms=True,
         )) == 0
-        result = json.loads(capsys.readouterr().out)
+        result = json.loads(capfd.readouterr().out)
         assert result["availability"]["status"] == "stale"
         assert [row["id"] for row in result["worktrees"]] == ["old"]
         assert reads == [True]
