@@ -1,0 +1,388 @@
+"""Focused tests for identity-pinned CLI/mux session retirement (``agent_worktrees.session_end``)."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import time
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from agent_worktrees import (
+    activity,
+    config as cfg,
+    locks,
+    managed_mux_registry,
+    psmux_restore_store,
+    reclaim,
+    session_end,
+    sessions,
+    tracking,
+)
+from agent_worktrees.mux_list_result import MuxObservationUnavailable
+
+pytestmark = pytest.mark.contract("agent_worktrees.session_end")
+
+
+def _seed_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    worktree_id: str = "wt-alpha",
+    session_id: str = "sess-alpha",
+    kind: tracking.WorktreeKind = "session",
+    last_session_id: str | None = None,
+    pending_handoff: bool = False,
+) -> Path:
+    track_dir = tmp_path / "tracking"
+    track_dir.mkdir(parents=True, exist_ok=True)
+    wt_dir = tmp_path / "checkouts" / worktree_id
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = tmp_path / "session-state"
+    (state_dir / session_id).mkdir(parents=True, exist_ok=True)
+
+    head = last_session_id or session_id
+    rec = tracking.WorktreeRecord(
+        worktree_id=worktree_id,
+        branch=f"worktree/{worktree_id}",
+        worktree_path=str(wt_dir),
+        repo="example",
+        machine="local",
+        platform="windows",
+        started_at="2026-12-27T00:00:00",
+        last_resumed_at="2026-12-27T00:00:00",
+        resume_count=0,
+        title=None,
+        completed_at=None,
+        status="active",
+        kind=kind,
+        head_session=head,
+        sessions=[
+            tracking.SessionEntry(
+                session_id=head,
+                started_at="2026-12-27T00:00:00",
+                state="active",
+            ),
+        ],
+    )
+    if pending_handoff:
+        rec.handoffs.append(
+            tracking.SessionHandoff(
+                ordinal=1,
+                token="tok-1",
+                predecessor=session_id,
+                state="pending",
+                opened_at="2026-12-27T00:01:00",
+            )
+        )
+    yaml_path = track_dir / f"{worktree_id}.yaml"
+    tracking.save_record(rec, yaml_path)
+
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: track_dir)
+    monkeypatch.setattr(cfg, "active_project", lambda: "example")
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(session_end, "_finalize_lock_for_record", lambda _rec: nullcontext())
+    monkeypatch.setattr(managed_mux_registry, "live_mapping_for_session", lambda _n: None)
+    monkeypatch.setattr(tracking, "stamp_mux_live", lambda *_a, **_kw: None)
+    monkeypatch.setattr(activity, "log_event", lambda *_a, **_kw: None)
+    return state_dir
+
+
+def _wire_live_mux(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    worktree_id: str = "wt-alpha",
+    session_id: str = "sess-alpha",
+    clients: int | None = 0,
+    pane_count: int = 1,
+    copilot_pid: int = 4242,
+    copilot_start: str = "birth-4242",
+    binding_present: bool = True,
+) -> dict[str, Any]:
+    mux_name = sessions.mux_session_name(worktree_id)
+    state: dict[str, Any] = {
+        "exists": True,
+        "clients": clients,
+        "alive": True,
+        "sent_keys": [],
+        "killed_panes": [],
+        "stop_intents": [],
+    }
+
+    def mux_status(wids: list[str], *, strict: bool = False) -> dict[str, sessions.MuxInfo]:
+        return {
+            w: sessions.MuxInfo(exists=state["exists"], clients=state["clients"], observed=True)
+            for w in wids
+        }
+
+    def binding_for(sid: str, **_kw: Any) -> dict[str, Any] | None:
+        if not binding_present or sid != session_id or not state["exists"]:
+            return None
+        return {
+            "worktree_id": worktree_id,
+            "session_name": mux_name,
+            "pane_id": "%1",
+            "pane_pid": 3000,
+            "copilot_pid": copilot_pid,
+            "copilot_start_time": copilot_start,
+            "session_incarnation": "$1:1700000000",
+        }
+
+    def list_panes(name: str, _mux_bin: str) -> list[dict[str, Any]]:
+        if name != mux_name or not state["exists"]:
+            return []
+        panes = [{
+            "session_name": mux_name,
+            "window_pane": "0.0",
+            "pane_id": "%1",
+            "pane_pid": 3000,
+            "session_incarnation": "$1:1700000000",
+        }]
+        for idx in range(1, pane_count):
+            panes.append({
+                "session_name": mux_name,
+                "window_pane": f"{idx}.0",
+                "pane_id": f"%{idx + 1}",
+                "pane_pid": 3000 + idx,
+                "session_incarnation": "$1:1700000000",
+            })
+        return panes
+
+    monkeypatch.setattr(sessions, "mux_status_many", mux_status)
+    monkeypatch.setattr(sessions, "mux_binding_for_session", binding_for)
+    monkeypatch.setattr(session_end, "_list_session_panes", list_panes)
+    monkeypatch.setattr(
+        locks,
+        "process_start_time",
+        lambda pid: copilot_start if (pid == copilot_pid and state["alive"]) else None,
+    )
+    monkeypatch.setattr(
+        psmux_restore_store,
+        "record_explicit_stop",
+        lambda wid, **kw: state["stop_intents"].append((wid, kw)),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    return state
+
+
+def test_graceful_end_targets_pinned_pane_records_stop_intent_and_cleans_exact_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    lock_file = state_dir / "sess-alpha" / "inuse.4242.lock"
+    lock_file.write_text("4242", encoding="utf-8")
+    state = _wire_live_mux(monkeypatch)
+
+    def fake_send(target: str, _mux_bin: str, keys: str) -> bool:
+        state["sent_keys"].append((target, keys))
+        if len(state["sent_keys"]) == 2:
+            state["exists"] = False
+            state["alive"] = False
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", fake_send)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("graceful must not kill-pane")),
+    )
+
+    result = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
+    assert result["ok"] is True
+    assert result["ended"] is True
+    assert result["method"] == "graceful"
+    assert result["pane_id"] == "%1"
+    assert len(state["sent_keys"]) == 2
+    assert all(target.endswith(":0.0") and keys == "C-c" for target, keys in state["sent_keys"])
+    assert state["stop_intents"] == [
+        ("wt-alpha", {"project": "example", "head_session_id": "sess-alpha", "strict": True}),
+    ]
+    assert not lock_file.exists()
+
+
+def test_graceful_timeout_does_not_silently_hard_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(
+        session_end, "_mux_send_keys_pinned", lambda t, _m, k: state["sent_keys"].append((t, k)) or True,
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("non-force must not hard-kill on timeout")),
+    )
+    clock = [100.0]
+
+    def fake_mono() -> float:
+        clock[0] += 2.0
+        return clock[0]
+
+    monkeypatch.setattr(time, "monotonic", fake_mono)
+    result = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=1.0)
+    assert result["ok"] is False
+    assert result["code"] == "native_end_unconfirmed"
+    assert len(state["sent_keys"]) == 3
+
+
+def test_force_hard_kills_pinned_sole_pane_after_eligibility_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+
+    def fake_kill(target: str, _mux_bin: str) -> bool:
+        state["killed_panes"].append(target)
+        state["exists"] = False
+        state["alive"] = False
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_kill_pane_pinned", fake_kill)
+    result = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert result["ok"] is True
+    assert result["method"] == "hard"
+    assert len(state["killed_panes"]) == 1
+    assert state["killed_panes"][0].endswith(":0.0")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("attached", "native_end_attached"),
+        ("unknown_clients", "native_end_attached"),
+        ("mismatch_binding", "expected_native_mismatch"),
+        ("successor_head", "expected_native_mismatch"),
+        ("system_kind", "native_end_custody_held"),
+        ("bridge_kind", "native_end_owner_unsupported"),
+        ("pending_handoff", "native_end_custody_held"),
+        ("shared_mux", "native_end_shared_mux"),
+        ("busy_subagent", "native_end_busy"),
+        ("busy_turn", "native_end_busy"),
+    ],
+)
+def test_force_never_bypasses_identity_custody_attachment_or_busyness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    force: bool,
+    scenario: str,
+    expected_code: str,
+) -> None:
+    state_dir = _seed_record(
+        tmp_path,
+        monkeypatch,
+        kind="system" if scenario == "system_kind" else ("bridge" if scenario == "bridge_kind" else "session"),
+        last_session_id="sess-successor" if scenario == "successor_head" else "sess-alpha",
+        pending_handoff=(scenario == "pending_handoff"),
+    )
+    if scenario == "busy_subagent":
+        (state_dir / "sess-alpha" / "events.jsonl").write_text(
+            json.dumps({"type": "session.start"}) + "\n"
+            + json.dumps({"type": "subagent.started", "agentId": "sub-1"}) + "\n",
+            encoding="utf-8",
+        )
+    elif scenario == "busy_turn":
+        (state_dir / "sess-alpha" / "events.jsonl").write_text(
+            json.dumps({"type": "session.start"}) + "\n"
+            + json.dumps({"type": "user.message", "data": {"content": "working"}}) + "\n",
+            encoding="utf-8",
+        )
+    state = _wire_live_mux(
+        monkeypatch,
+        clients=1 if scenario == "attached" else (None if scenario == "unknown_clients" else 0),
+        pane_count=2 if scenario == "shared_mux" else 1,
+        binding_present=(scenario != "mismatch_binding"),
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_send_keys_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("refused target must not receive keys")),
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("refused target must not be killed")),
+    )
+
+    result = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=force)
+    assert result["ok"] is False
+    assert result["code"] == expected_code
+    assert state["stop_intents"] == []
+
+
+def test_mid_grace_attachment_aborts_before_second_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+
+    def send_then_attach(target: str, _mux_bin: str, keys: str) -> bool:
+        state["sent_keys"].append((target, keys))
+        state["clients"] = 1  # Human attached after first Ctrl-C
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", send_then_attach)
+    result = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
+    assert result["ok"] is False
+    assert result["code"] == "native_end_attached"
+    assert len(state["sent_keys"]) == 1
+
+
+def test_dry_run_previews_live_and_already_gone_without_mutating_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_send_keys_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("dry-run must not send keys")),
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("dry-run must not kill pane")),
+    )
+
+    live_preview = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert live_preview["ok"] is True
+    assert live_preview["dry_run"] is True
+    assert live_preview["would_end"] is True
+    assert live_preview["already_gone"] is False
+    assert live_preview["method"] == "graceful"
+    assert state["stop_intents"] == []
+
+    # Already-gone mux + no bare bound Copilot -> no-op preview (would_end=False), no stop marker.
+    state["exists"] = False
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+    gone_preview = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert gone_preview["ok"] is True
+    assert gone_preview["dry_run"] is True
+    assert gone_preview["would_end"] is False
+    assert gone_preview["already_gone"] is True
+    assert gone_preview["method"] == "already_gone"
+    assert state["stop_intents"] == []
+
+    # Already-gone mux with a live bare Copilot refuses as unsupported.
+    monkeypatch.setattr(
+        reclaim,
+        "resolve_bound_copilots",
+        lambda **_kw: [{"pid": 9999, "homing": "bare"}],
+    )
+    bare_refused = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert bare_refused["ok"] is False
+    assert bare_refused["code"] == "native_end_owner_unsupported"
+
+    # Unavailable mux observation refuses cleanly.
+    monkeypatch.setattr(
+        sessions,
+        "mux_status_many",
+        Mock(side_effect=MuxObservationUnavailable("psmux unreachable")),
+    )
+    unavail = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
+    assert unavail["ok"] is False
+    assert unavail["code"] == "native_end_owner_unavailable"

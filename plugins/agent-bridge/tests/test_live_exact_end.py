@@ -1,0 +1,597 @@
+"""Exact local CLI/mux end & stop provider, client, fence, and CLI tests (#17558)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from agent_bridge import __main__ as cli
+from agent_bridge import live_exact_end as live_end
+from agent_bridge import live_exact_end_state as live_state
+from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
+from agent_bridge.db import Database
+from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState
+from agent_bridge.live_representation import LiveEventStore
+from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
+from agent_bridge.routes import health as health_routes
+from agent_bridge.routes import live_sessions as live_routes
+
+pytestmark = pytest.mark.contract(
+    "agent_bridge.live_exact_end",
+    "agent_bridge.live_exact_end_state",
+    "agent_bridge.client_live_exact_end",
+    "agent_bridge.bridge_end_cli",
+    "agent_bridge.bridge_stop_cli",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COPILOT_SESSION_STATE_DIR", str(tmp_path / "session-state"))
+    monkeypatch.setattr(live_end, "_observe_matching_standalone_hosts", lambda *_a: ([], True))
+    monkeypatch.setattr(live_end, "sync_resolver_locality", lambda *_a: "box-local")
+    live_state._ACTIVE_SUBAGENTS.clear()
+
+
+def _make_app(tmp_db: Database) -> FastAPI:
+    app = FastAPI()
+    app.state.db = tmp_db
+    app.state.live_event_store = LiveEventStore(telemetry_legacy=True)
+    app.state.live_delivery_state = LiveDeliveryState()
+    app.include_router(live_end.router)
+    app.include_router(live_routes.router)
+    app.include_router(health_routes.router)
+    return app
+
+
+def _register_live(
+    tmp_db: Database,
+    *,
+    session_id: str = "cli-native-1",
+    worktree_id: str = "wt-cli-1",
+    cwd: str = "/tmp/wt-cli-1",
+    machine: str = "box-local",
+    pid: int = 12345,
+    started_at: float = 1700000000.0,
+    turn_state: str | None = "idle",
+    status: str = "live",
+    venue: str | None = None,
+    age_seconds: float = 0.0,
+) -> None:
+    now = time.time() - age_seconds
+    res = tmp_db.register_live_session(
+        session_id,
+        machine=machine,
+        cwd=cwd,
+        worktree_id=worktree_id,
+        repo="example",
+        branch=f"worktree/{worktree_id}",
+        pid=pid,
+        role="worker",
+        now=now,
+        venue=venue,
+        process_started_at=started_at,
+    )
+    assert res == "live"
+    if turn_state is not None:
+        tmp_db.update_live_turn_state(session_id, turn_state=turn_state, last_activity_at=now)
+    if status != "live":
+        tmp_db.execute_write(
+            "UPDATE live_sessions SET status=?, updated_at=? WHERE session_id=?",
+            (status, now, session_id),
+        )
+
+
+def test_health_advertises_live_exact_end_and_stop_without_breaking_managed(
+    tmp_db: Database,
+) -> None:
+    with TestClient(_make_app(tmp_db)) as api:
+        resp = api.get("/health")
+    assert resp.status_code == 200
+    caps = resp.json()["capabilities"]
+    assert caps["managed_exact_end"] == 1
+    assert caps["managed_exact_stop_reader"] == 1
+    assert "managed_exact_stop" not in caps
+    assert caps["live_exact_end"] == 1
+    assert caps["live_exact_stop"] == 1
+
+
+def test_live_exact_end_releases_assignment_and_reservation_while_preserving_others(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = time.time()
+    _register_live(tmp_db, session_id="cli-native-1", worktree_id="wt-cli-1")
+    _register_live(tmp_db, session_id="cli-other", worktree_id="wt-other")
+    res_id = tmp_db.create_cli_mode_reservation("wt-cli-1", now=now)
+    assert res_id is not None
+    assert tmp_db.claim_cli_mode_reservation("wt-cli-1", "cli-native-1", now=now) is True
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_wt(**kw: Any) -> dict[str, Any]:
+        calls.append(kw)
+        return {
+            "ok": True,
+            "dry_run": kw["dry_run"],
+            "ended": not kw["dry_run"],
+            "already_gone": False,
+            "worktree_id": kw["worktree_id"],
+            "session_id": kw["session_id"],
+            "method": "graceful",
+        }
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", fake_wt)
+
+    with TestClient(_make_app(tmp_db)) as api:
+        resp = api.post(
+            "/api/v1/live-sessions/cli-native-1/end/exact",
+            json={"worktree_id": "wt-cli-1", "if_idle": True},
+        )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "session_id": "cli-native-1",
+        "native_session_id": "cli-native-1",
+        "worktree_id": "wt-cli-1",
+        "status": "ended",
+        "assignment_released": True,
+        "history_preserved": True,
+        "dry_run": False,
+        "would_end": None,
+        "already_gone": False,
+        "method": "graceful",
+    }
+    assert len(calls) == 1 and calls[0]["session_id"] == "cli-native-1"
+    row = live_state.get_live_session_exact(tmp_db, "cli-native-1")
+    assert row is not None and row["status"] == "taken-over"
+    assert tmp_db.get_cli_mode_reservation("wt-cli-1") is None
+    assignments = tmp_db.execute_read(
+        "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
+        ("wt-cli-1",),
+    )
+    assert assignments == []
+    # Unrelated session stays completely untouched.
+    other = live_state.get_live_session_exact(tmp_db, "cli-other")
+    assert other is not None and other["status"] == "live"
+
+
+def test_live_exact_stop_preserves_placement_assignment_and_reservation(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = time.time()
+    _register_live(tmp_db, session_id="cli-native-1", worktree_id="wt-cli-1")
+    res_id = tmp_db.create_cli_mode_reservation("wt-cli-1", now=now)
+    assert res_id is not None
+    assert tmp_db.claim_cli_mode_reservation("wt-cli-1", "cli-native-1", now=now) is True
+
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(return_value={
+            "ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful",
+        }),
+    )
+
+    with TestClient(_make_app(tmp_db)) as api:
+        resp = api.post(
+            "/api/v1/live-sessions/cli-native-1/stop/exact",
+            json={"worktree_id": "wt-cli-1"},
+        )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "session_id": "cli-native-1",
+        "native_session_id": "cli-native-1",
+        "worktree_id": "wt-cli-1",
+        "status": "stopped",
+        "host_reclaimed": False,
+        "history_preserved": True,
+        "dry_run": False,
+        "would_stop": None,
+        "already_gone": False,
+        "method": "graceful",
+    }
+    assert live_state.get_live_session_exact(tmp_db, "cli-native-1") is None
+    assignments = tmp_db.execute_read(
+        "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
+        ("wt-cli-1",),
+    )
+    assert [r["session_id"] for r in assignments] == ["cli-native-1"]
+    assert tmp_db.get_cli_mode_reservation("wt-cli-1") is not None
+
+
+def test_live_exact_end_clears_assignment_even_if_cli_deregistered_during_graceful_exit(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_live(tmp_db, session_id="cli-native-1", worktree_id="wt-cli-1")
+
+    async def exit_and_deregister(**_kw: Any) -> dict[str, Any]:
+        # Simulate CLI's own clean exit hook deregistering live_sessions mid-grace.
+        tmp_db.deregister_live_session("cli-native-1", pid=12345, process_started_at=1700000000.0)
+        return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", exit_and_deregister)
+
+    with TestClient(_make_app(tmp_db)) as api:
+        resp = api.post(
+            "/api/v1/live-sessions/cli-native-1/end/exact",
+            json={"worktree_id": "wt-cli-1", "if_idle": True},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["assignment_released"] is True
+    assert tmp_db.execute_read(
+        "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
+        ("wt-cli-1",),
+    ) == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_live_exact_end_refuses_busy_subagents_pending_input_stale_and_custody_even_with_force(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, force: bool,
+) -> None:
+    wt_mock = AsyncMock(side_effect=AssertionError("must refuse before invoking agent-worktrees"))
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", wt_mock)
+    app = _make_app(tmp_db)
+
+    with TestClient(app) as api:
+        # 1. Active running turn -> refused.
+        _register_live(tmp_db, session_id="s-running", worktree_id="wt-run", turn_state="running")
+        r = api.post(
+            "/api/v1/live-sessions/s-running/end/exact",
+            json={"worktree_id": "wt-run", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_busy"
+
+        # 2. Active background sub-agent tracked from ingested events -> refused; clears on completion.
+        _register_live(tmp_db, session_id="s-sub", worktree_id="wt-sub", turn_state="idle")
+        live_state.record_live_subagent_events(
+            "s-sub", [{"type": "subagent.started", "agentId": "bg-1"}],
+        )
+        r = api.post(
+            "/api/v1/live-sessions/s-sub/end/exact",
+            json={"worktree_id": "wt-sub", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_busy"
+        live_state.record_live_subagent_events(
+            "s-sub", [{"type": "subagent.completed", "agentId": "bg-1"}],
+        )
+
+        # 3. Pending native question in live_delivery_state -> refused (but muted alone is NOT busy).
+        _register_live(tmp_db, session_id="s-q", worktree_id="wt-q", turn_state="idle")
+        app.state.live_delivery_state.publish(
+            "s-q",
+            DeliveryStateObservation(
+                pid=12345,
+                process_started_at=1700000000.0,
+                generation="g1",
+                complete=True,
+                muted=False,
+                pending=["question"],
+            ),
+        )
+        r = api.post(
+            "/api/v1/live-sessions/s-q/end/exact",
+            json={"worktree_id": "wt-q", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_busy"
+
+        # 4. Wedged status -> refused even with force.
+        _register_live(tmp_db, session_id="s-wedged", worktree_id="wt-w", status="wedged")
+        r = api.post(
+            "/api/v1/live-sessions/s-wedged/end/exact",
+            json={"worktree_id": "wt-w", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_not_idle"
+
+        # 5. Active managed ACP worktree ownership -> custody refused even with force.
+        _register_live(tmp_db, session_id="s-own", worktree_id="wt-own", turn_state="idle")
+        tmp_db.create_session("managed-1", "m", None, "/tmp/wt-own", "local", "idle", time.time())
+        assert tmp_db.reserve_worktree_ownership("wt-own", "managed-1", now=time.time(), reclaim=True)
+        r = api.post(
+            "/api/v1/live-sessions/s-own/end/exact",
+            json={"worktree_id": "wt-own", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_custody_held"
+
+        # 6. Active unclaimed CLI-mode reservation -> custody refused even with force.
+        _register_live(tmp_db, session_id="s-res", worktree_id="wt-res", turn_state="idle")
+        assert tmp_db.create_cli_mode_reservation("wt-res", now=time.time()) is not None
+        r = api.post(
+            "/api/v1/live-sessions/s-res/end/exact",
+            json={"worktree_id": "wt-res", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_custody_held"
+
+        # 7. Queued pending inbox prompt under if_idle -> refused.
+        _register_live(tmp_db, session_id="s-pend", worktree_id="wt-pend", turn_state="idle")
+        tmp_db.enqueue_live_message("s-pend", sender="peer", body="hello", now=time.time())
+        r = api.post(
+            "/api/v1/live-sessions/s-pend/end/exact",
+            json={"worktree_id": "wt-pend", "if_idle": True, "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_pending_prompts"
+
+        # 8. In-flight delivered inbox prompt -> refused even without if_idle and even with force.
+        tmp_db.execute_write(
+            "UPDATE live_messages SET delivered_at=? WHERE session_id=?",
+            (time.time(), "s-pend"),
+        )
+        r = api.post(
+            "/api/v1/live-sessions/s-pend/end/exact",
+            json={"worktree_id": "wt-pend", "if_idle": False, "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_busy"
+
+        # 9. Remote venue -> refused.
+        _register_live(
+            tmp_db,
+            session_id="s-rem",
+            worktree_id="wt-rem",
+            turn_state="idle",
+            venue=json.dumps({"kind": "ssh", "target": "remote-box"}),
+        )
+        r = api.post(
+            "/api/v1/live-sessions/s-rem/end/exact",
+            json={"worktree_id": "wt-rem", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_owner_unsupported"
+
+        # 10. Mismatched worktree_id -> refused.
+        r = api.post(
+            "/api/v1/live-sessions/s-sub/end/exact",
+            json={"worktree_id": "wt-different", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "expected_native_mismatch"
+
+        # 11. Local transcript corroborating busy turn -> refused even when DB turn_state is idle.
+        _register_live(tmp_db, session_id="s-tx", worktree_id="wt-tx", turn_state="idle")
+        tx_dir = tmp_path / "session-state" / "s-tx"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        (tx_dir / "events.jsonl").write_text(
+            json.dumps({"type": "session.start"}) + "\n"
+            + json.dumps({"type": "assistant.turn_start"}) + "\n",
+            encoding="utf-8",
+        )
+        r = api.post(
+            "/api/v1/live-sessions/s-tx/end/exact",
+            json={"worktree_id": "wt-tx", "force": force},
+        )
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "native_end_busy"
+
+
+def test_live_exact_end_never_follows_retired_alias_and_checks_standalone_hosts(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_live(tmp_db, session_id="sess-successor", worktree_id="wt-alias", turn_state="idle")
+    tmp_db.execute_write(
+        "INSERT INTO live_session_aliases(alias_session_id, target_session_id, created_at) VALUES (?,?,?)",
+        ("sess-retired", "sess-successor", time.time()),
+    )
+    app = _make_app(tmp_db)
+    with TestClient(app) as api:
+        # Retired alias returns 404, leaving successor intact.
+        alias_resp = api.post(
+            "/api/v1/live-sessions/sess-retired/end/exact",
+            json={"worktree_id": "wt-alias"},
+        )
+        assert alias_resp.status_code == 404
+        succ = live_state.get_live_session_exact(tmp_db, "sess-successor")
+        assert succ is not None and succ["status"] == "live"
+
+        # Standalone Host still alive when mux reports already_gone -> refused as unsupported.
+        monkeypatch.setattr(
+            live_end, "_observe_matching_standalone_hosts", lambda *_a: ([(7777, "b7777")], True),
+        )
+        monkeypatch.setattr(
+            live_end,
+            "_invoke_worktrees_end_session",
+            AsyncMock(return_value={"ok": True, "dry_run": False, "ended": True, "already_gone": True, "method": "already_gone"}),
+        )
+        host_resp = api.post(
+            "/api/v1/live-sessions/sess-successor/end/exact",
+            json={"worktree_id": "wt-alias"},
+        )
+        assert host_resp.status_code == 409
+        assert host_resp.json()["detail"]["code"] == "native_end_owner_unsupported"
+
+
+def test_live_exact_end_fences_register_enqueue_reservation_and_poll_during_retirement(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_live(tmp_db, session_id="s-race", worktree_id="wt-race", turn_state="idle")
+    app = _make_app(tmp_db)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_wt(**_kw: Any) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", slow_wt)
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            ending = asyncio.create_task(
+                api.post(
+                    "/api/v1/live-sessions/s-race/end/exact",
+                    json={"worktree_id": "wt-race", "if_idle": True},
+                )
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2.0)
+                reg = await api.post(
+                    "/api/v1/live-sessions",
+                    json={"session_id": "s-race", "worktree_id": "wt-race"},
+                )
+                assert reg.status_code == 409
+                assert reg.json()["detail"]["code"] == "session_teardown_active"
+
+                msg = await api.post(
+                    "/api/v1/live-sessions/s-race/messages",
+                    json={"sender": "peer", "body": "late message"},
+                )
+                assert msg.status_code == 409
+                assert msg.json()["detail"]["code"] == "session_teardown_active"
+
+                res = await api.post(
+                    "/api/v1/live-sessions/cli-mode-reservations/wt-race",
+                    json={"worktree_id": "wt-race"},
+                )
+                assert res.status_code == 409
+                assert res.json()["detail"]["code"] == "session_teardown_active"
+
+                polled = await api.get("/api/v1/live-sessions/s-race/messages")
+                assert polled.status_code == 200
+                assert polled.json()["messages"] == []
+            finally:
+                release.set()
+            done = await asyncio.wait_for(ending, 2.0)
+            assert done.status_code == 200
+            assert done.json()["status"] == "ended"
+
+    asyncio.run(exercise())
+
+
+def test_cli_end_and_stop_bridge_support_cli_mux_dry_run_force_and_reject_retired_alias(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    _register_live(tmp_db, session_id="cli-native-1", worktree_id="wt-cli-1", turn_state="idle")
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(side_effect=lambda **kw: {
+            "ok": True,
+            "dry_run": kw["dry_run"],
+            "would_end": True if kw["dry_run"] else None,
+            "ended": not kw["dry_run"],
+            "already_gone": False,
+            "worktree_id": kw["worktree_id"],
+            "session_id": kw["session_id"],
+            "method": "hard" if kw["force"] else "graceful",
+        }),
+    )
+
+    client = BridgeClient("http://fixture", token="fixture")
+    app = _make_app(tmp_db)
+
+    with TestClient(app) as api:
+        def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+            if path == "/health":
+                return {
+                    "protocol_version": HTTP_PROTOCOL_VERSION,
+                    "min_protocol_version": 1,
+                    "capabilities": {
+                        "bridge_inventory": 2,
+                        "managed_exact_end": 1,
+                        "live_exact_end": 1,
+                        "live_exact_stop": 1,
+                    },
+                }
+            if path == "/api/v1/bridges":
+                return {
+                    "version": 1,
+                    "complete": True,
+                    "sources": {},
+                    "bridges": [{
+                        "handle": "wt-cli-1",
+                        "worktree_id": "wt-cli-1",
+                        "session_id": "cli-native-1",
+                        "registered_session_id": "cli-native-1",
+                        "managed_session_id": None,
+                        "identity_aliases": ["cli-retired-alias"],
+                        "status": "running",
+                        "hosting": "session_host",
+                        "control": "registered",
+                    }],
+                }
+            resp = api.request(method, path, json=body)
+            if resp.status_code >= 400:
+                raise BridgeClientError(resp.status_code, resp.json().get("detail"))
+            return resp.json()
+
+        monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+        monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+        monkeypatch.setattr(cli, "_PROJECT_ROUTED", False)
+        monkeypatch.setattr(client, "_request", request)
+        monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
+
+        # Retired alias is refused before any POST!
+        with pytest.raises(SystemExit) as bad_alias:
+            cli.main(["--json", "end", "--bridge", "--all-projects", "cli-retired-alias"])
+        assert bad_alias.value.code == 1
+        assert json.loads(capsys.readouterr().out)["reason"] == "expected_native_mismatch"
+
+        # --bridge --dry-run runs real read-only eligibility check (not generic DryRunPlan).
+        cli.main(["--json", "end", "--bridge", "--all-projects", "--if-idle", "--dry-run", "cli-native-1"])
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["status"] == "dry_run"
+        assert preview["dry_run"] is True
+        assert preview["would_end"] is True
+        assert preview["assignment_released"] is False
+        live_row = live_state.get_live_session_exact(tmp_db, "cli-native-1")
+        assert live_row is not None and live_row["status"] == "live"
+
+        # stop --bridge --dry-run parity on CLI/mux target.
+        cli.main(["--json", "stop", "--bridge", "--all-projects", "--dry-run", "cli-native-1"])
+        stop_preview = json.loads(capsys.readouterr().out)
+        assert stop_preview["status"] == "dry_run"
+        assert stop_preview["would_stop"] is True
+
+        # Actual end --bridge --all-projects --if-idle on hosting=session_host, control=registered.
+        cli.main(["--json", "end", "--bridge", "--all-projects", "--if-idle", "cli-native-1"])
+        ended = json.loads(capsys.readouterr().out)
+        assert ended["status"] == "ended"
+        assert ended["assignment_released"] is True
+        assert ended["method"] == "graceful"
+
+    # Legacy end --dry-run (without --bridge) keeps generic DryRunPlan unchanged.
+    cli.main(["end", "--dry-run", "legacy-1"])
+    legacy_plan = json.loads(capsys.readouterr().out)
+    assert legacy_plan["action"] == "agent-bridge end"
+    assert legacy_plan["target"] == "legacy-1"
+
+
+def test_client_live_exact_end_negotiates_capability_and_normalizes_post_attempt_drop() -> None:
+    client = BridgeClient("http://fixture", token="fixture")
+    calls: list[tuple[str, str]] = []
+
+    def request_no_cap(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        calls.append((method, path))
+        return {
+            "protocol_version": HTTP_PROTOCOL_VERSION,
+            "min_protocol_version": 1,
+            "capabilities": {"managed_exact_end": 1},
+        }
+
+    client._request = request_no_cap  # type: ignore[method-assign]
+    with pytest.raises(BridgeClientError) as no_cap:
+        client.end_live_exact("cli-native-1", "wt-cli-1")
+    assert no_cap.value.status == 426
+    assert calls == [("GET", "/health")]
+
+    def request_drop(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"live_exact_end": 1},
+            }
+        on_req = kwargs.get("_on_request")
+        if callable(on_req):
+            on_req()
+        raise BridgeConnectionError("connection reset after POST")
+
+    client._request = request_drop  # type: ignore[method-assign]
+    with pytest.raises(BridgeClientError) as dropped:
+        client.end_live_exact("cli-native-1", "wt-cli-1")
+    assert dropped.value.status == 502
+    assert dropped.value.detail["code"] == "native_end_unconfirmed"

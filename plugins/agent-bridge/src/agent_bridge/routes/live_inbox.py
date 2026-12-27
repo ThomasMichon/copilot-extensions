@@ -249,7 +249,11 @@ def enroll(
 @router.post("/poll", response_model=InboxPollResult)
 async def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
     from .live_startup_controls import startup_readiness
+    from ..live_exact_end_state import live_end_fence_active
     from ..message_contracts import project_offer
+
+    if live_end_fence_active(session_id):
+        return InboxPollResult(binding=body.binding, consumer=body.consumer, messages=[])
 
     def _run_poll() -> tuple[InboxPollResult, bool]:
         if _native_receiving(request, body):
@@ -305,6 +309,10 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
 
 @router.post("/begin", response_model=InboxBeginResult)
 def begin(session_id: str, body: InboxHandoffRequest, request: Request) -> InboxBeginResult:
+    from ..live_exact_end_state import live_end_fence_active
+
+    if live_end_fence_active(session_id):
+        return InboxBeginResult(begin=False)
     if _native_receiving(request, body):
         db = _serving_database(request)
         with _refusals():

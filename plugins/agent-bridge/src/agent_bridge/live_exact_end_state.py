@@ -1,0 +1,435 @@
+"""Retirement fences, non-alias DB retirement, custody checks, and busyness probes for live CLI/mux end."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+from fastapi import HTTPException
+
+from .db_live_session_aliases import (
+    PROCESS_START_TOLERANCE_SECONDS,
+    ensure_cli_placement_assignments_table,
+    preserve_cli_assignment_row_in_tx,
+)
+
+if TYPE_CHECKING:
+    from .db import Database
+
+_FENCE_LOCK = threading.Lock()
+_SESSION_FENCES: dict[str, int] = {}
+_WORKTREE_FENCES: dict[str, int] = {}
+
+_SUBAGENT_LOCK = threading.Lock()
+_ACTIVE_SUBAGENTS: dict[str, set[str]] = {}
+
+_TRANSCRIPT_TAIL_BYTES = 262_144
+_BUSY_EVENT_TYPES = frozenset({
+    "user.message",
+    "assistant.turn_start",
+    "assistant.message",
+    "assistant.reasoning",
+    "tool.execution_start",
+    "tool.execution_complete",
+    "permission.requested",
+})
+_SETTLED_EVENT_TYPES = frozenset({"assistant.turn_end", "assistant.idle", "session.idle"})
+_BOUNDARY_EVENT_TYPES = frozenset({"session.start", "session.resume", "session.handoff"})
+_INPUT_REQUESTED_TYPES = frozenset({"elicitation.requested", "user_input.requested"})
+_INPUT_COMPLETED_TYPES = frozenset({"elicitation.completed", "user_input.completed"})
+_INPUT_CLEARED_TYPES = frozenset({"session.shutdown", "session.error", "session.idle", "assistant.idle"})
+
+
+def live_end_fence_active(session_id: str | None) -> bool:
+    """Whether an exact CLI/mux retirement is fencing ``session_id``."""
+    if not session_id:
+        return False
+    with _FENCE_LOCK:
+        return _SESSION_FENCES.get(session_id, 0) > 0
+
+
+def live_end_worktree_fence_active(worktree_id: str | None) -> bool:
+    """Whether an exact CLI/mux retirement is fencing ``worktree_id``."""
+    if not worktree_id:
+        return False
+    with _FENCE_LOCK:
+        return _WORKTREE_FENCES.get(worktree_id, 0) > 0
+
+
+def raise_if_live_end_fenced(
+    *, session_id: str | None = None, worktree_id: str | None = None,
+) -> None:
+    """Reject mutations that race an in-flight exact CLI/mux retirement."""
+    if live_end_fence_active(session_id) or live_end_worktree_fence_active(worktree_id):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "session_teardown_active", "message": "Session teardown is in progress"},
+        )
+
+
+@contextlib.contextmanager
+def live_end_fence_scope(session_id: str, worktree_id: str) -> Iterator[None]:
+    """Fence registration, reservations, enqueue, and inbox delivery during exact retirement."""
+    with _FENCE_LOCK:
+        _SESSION_FENCES[session_id] = _SESSION_FENCES.get(session_id, 0) + 1
+        _WORKTREE_FENCES[worktree_id] = _WORKTREE_FENCES.get(worktree_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _FENCE_LOCK:
+            sc = _SESSION_FENCES.get(session_id, 1) - 1
+            if sc <= 0:
+                _SESSION_FENCES.pop(session_id, None)
+            else:
+                _SESSION_FENCES[session_id] = sc
+            wc = _WORKTREE_FENCES.get(worktree_id, 1) - 1
+            if wc <= 0:
+                _WORKTREE_FENCES.pop(worktree_id, None)
+            else:
+                _WORKTREE_FENCES[worktree_id] = wc
+
+
+def record_live_subagent_events(session_id: str, raw_events: list[dict[str, Any]]) -> None:
+    """Track active background sub-agents observed on represented SDK event batches."""
+    if not session_id or not raw_events:
+        return
+    with _SUBAGENT_LOCK:
+        active = _ACTIVE_SUBAGENTS.get(session_id)
+        for ev in raw_events:
+            etype = ev.get("type")
+            raw_data = ev.get("data")
+            data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+            sub_id = ev.get("agentId") or data.get("agentId")
+            call_id = data.get("toolCallId")
+            if etype == "subagent.started":
+                marker = str(sub_id or call_id or ev.get("id") or "")
+                if marker:
+                    if active is None:
+                        active = set()
+                        _ACTIVE_SUBAGENTS[session_id] = active
+                    active.add(marker)
+            elif etype in {"subagent.completed", "subagent.failed"} and active:
+                for key in (sub_id, call_id):
+                    if key:
+                        active.discard(str(key))
+                if not active:
+                    _ACTIVE_SUBAGENTS.pop(session_id, None)
+                    active = None
+            elif etype == "session.shutdown":
+                _ACTIVE_SUBAGENTS.pop(session_id, None)
+                active = None
+
+
+def active_live_subagents(session_id: str) -> list[str]:
+    """Return currently open sub-agent IDs tracked for ``session_id``."""
+    with _SUBAGENT_LOCK:
+        return sorted(_ACTIVE_SUBAGENTS.get(session_id, ()))
+
+
+def clear_live_subagents(session_id: str) -> None:
+    with _SUBAGENT_LOCK:
+        _ACTIVE_SUBAGENTS.pop(session_id, None)
+
+
+def get_live_session_exact(db: Database, session_id: str) -> dict[str, Any] | None:
+    """Read only the exact ``live_sessions`` row for ``session_id`` (never follows aliases)."""
+    rows = db.execute_read(
+        "SELECT * FROM live_sessions WHERE session_id=?",
+        (session_id,),
+    )
+    return dict(rows[0]) if rows else None
+
+
+def live_custody_and_inflight_check(
+    db: Database,
+    session_id: str,
+    worktree_id: str,
+    *,
+    now: float,
+) -> tuple[str | None, str | None, str | None]:
+    """Check Bridge custody, reservations, and in-flight inbox rows.
+
+    Returns ``(error_code, error_message, self_reservation_id)``.
+    None of these checks are ever bypassed by ``--force``.
+    """
+    ownership = db.get_worktree_ownership(worktree_id)
+    if ownership is not None:
+        owner_sid = ownership.get("session_id")
+        if isinstance(owner_sid, str) and owner_sid:
+            managed_row = db.get_session(owner_sid)
+            if managed_row is not None and managed_row.get("status") not in ("ended",):
+                return (
+                    "native_end_custody_held",
+                    f"Worktree {worktree_id} is owned by managed session {owner_sid}",
+                    None,
+                )
+
+    gates = db.execute_read(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='acquisition_launch_gates'",
+    )
+    if gates:
+        held_gate = db.execute_read(
+            "SELECT driver FROM acquisition_launch_gates WHERE worktree_id=? LIMIT 1",
+            (worktree_id,),
+        )
+        if held_gate:
+            return (
+                "native_end_custody_held",
+                f"Worktree {worktree_id} has an active acquisition launch gate ({held_gate[0]['driver']})",
+                None,
+            )
+
+    self_reservation_id: str | None = None
+    res = db.get_cli_mode_reservation(worktree_id)
+    if res is not None and float(res.get("expires_at") or 0.0) > now:
+        claimed_by = res.get("claimed_by_session_id")
+        if claimed_by != session_id:
+            return (
+                "native_end_custody_held",
+                f"Worktree {worktree_id} holds an active CLI-mode reservation",
+                None,
+            )
+        res_id = res.get("reservation_id")
+        if isinstance(res_id, str) and res_id:
+            self_reservation_id = res_id
+
+    custody_rows = db.execute_read(
+        "SELECT 1 FROM live_messages WHERE session_id=? "
+        "AND consumed_at IS NULL AND disposition_json IS NULL "
+        "AND (runtime_custody_json IS NOT NULL OR handoff_json IS NOT NULL "
+        "     OR producer_target_json IS NOT NULL) LIMIT 1",
+        (session_id,),
+    )
+    if custody_rows:
+        return (
+            "native_end_custody_held",
+            f"Session {session_id} has unreconciled retained inbox custody",
+            None,
+        )
+
+    inflight_rows = db.execute_read(
+        "SELECT 1 FROM live_messages WHERE session_id=? "
+        "AND consumed_at IS NULL AND disposition_json IS NULL "
+        "AND kind NOT LIKE 'control:%' "
+        "AND (delivered_at IS NOT NULL OR claimed_at IS NOT NULL) LIMIT 1",
+        (session_id,),
+    )
+    if inflight_rows:
+        return (
+            "native_end_busy",
+            f"Session {session_id} has in-flight delivered inbox input awaiting consumption",
+            None,
+        )
+
+    return None, None, self_reservation_id
+
+
+def count_exact_pending_live_messages(db: Database, session_id: str) -> int:
+    """Count exact-row undelivered/unconsumed non-control inbox messages without alias resolution."""
+    rows = db.execute_read(
+        "SELECT COUNT(*) AS n FROM live_messages "
+        "WHERE session_id=? AND consumed_at IS NULL AND disposition_json IS NULL "
+        "AND (delivered_at IS NULL OR consumption_tracked=1) "
+        "AND kind NOT LIKE 'control:%'",
+        (session_id,),
+    )
+    return int(rows[0]["n"]) if rows else 0
+
+
+def _session_state_dir() -> Path:
+    override = os.environ.get("COPILOT_SESSION_STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".copilot" / "session-state"
+
+
+def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
+    """Corroborate busyness from Copilot's local transcript tail (never proves idle alone)."""
+    root = state_dir if state_dir is not None else _session_state_dir()
+    events_path = root / session_id / "events.jsonl"
+    try:
+        if not events_path.is_file():
+            return None
+        size = events_path.stat().st_size
+        with events_path.open("rb") as handle:
+            if size > _TRANSCRIPT_TAIL_BYTES:
+                handle.seek(size - _TRANSCRIPT_TAIL_BYTES)
+                handle.readline()
+            raw_lines = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    events: list[dict[str, Any]] = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            events.append(parsed)
+    if not events:
+        return None
+    start = 0
+    for idx, ev in enumerate(events):
+        if ev.get("type") in _BOUNDARY_EVENT_TYPES:
+            start = idx
+    open_tools: set[str] = set()
+    open_subagents: set[str] = set()
+    pending_permissions: set[str] = set()
+    pending_inputs: set[str] = set()
+    busy = False
+    for ev in events[start:]:
+        etype = ev.get("type")
+        raw_data = ev.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        sub_id = ev.get("agentId") or data.get("agentId")
+        subagent = bool(sub_id or data.get("parentToolCallId"))
+        call_id = data.get("toolCallId")
+        req_id = data.get("requestId")
+        if etype == "subagent.started":
+            marker = str(sub_id or call_id or ev.get("id") or "")
+            if marker:
+                open_subagents.add(marker)
+        elif etype in {"subagent.completed", "subagent.failed"}:
+            for key in (sub_id, call_id):
+                if key:
+                    open_subagents.discard(str(key))
+        elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+            if data.get("toolName") == "ask_user" and not subagent:
+                pending_inputs.add(call_id)
+            else:
+                open_tools.add(call_id)
+        elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
+            open_tools.discard(call_id)
+            pending_inputs.discard(call_id)
+        elif etype == "permission.requested":
+            pending_permissions.add(str(req_id or ev.get("id") or "permission"))
+        elif etype == "permission.completed" and req_id:
+            pending_permissions.discard(str(req_id))
+        elif etype in _INPUT_REQUESTED_TYPES and not subagent:
+            pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
+        elif etype in _INPUT_COMPLETED_TYPES and not subagent:
+            for key in (req_id, call_id):
+                if key:
+                    pending_inputs.discard(str(key))
+        elif etype in _INPUT_CLEARED_TYPES:
+            if etype == "session.shutdown":
+                open_tools.clear()
+                open_subagents.clear()
+                pending_permissions.clear()
+                pending_inputs.clear()
+                busy = False
+                continue
+            pending_inputs.clear()
+        if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
+            if not subagent:
+                busy = etype in _BUSY_EVENT_TYPES
+    if open_subagents:
+        return "active background sub-agent in transcript"
+    if pending_permissions or pending_inputs:
+        return "unanswered permission or user input in transcript"
+    if open_tools:
+        return "in-flight tool call in transcript"
+    if busy:
+        return "active turn in transcript"
+    return None
+
+
+def retire_live_session_exact(
+    db: Database,
+    session_id: str,
+    *,
+    worktree_id: str,
+    pid: int | None,
+    process_started_at: float | None,
+    release_assignment: bool,
+    now: float,
+    release_reservation_id: str | None = None,
+) -> dict[str, Any]:
+    """Atomically commit exact live-session retirement without following aliases or touching successors."""
+    conn = db._get_conn()
+    with db._write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ensure_cli_placement_assignments_table(conn)
+            row = conn.execute(
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, "
+                "pid, process_started_at, registered_at, updated_at, status "
+                "FROM live_sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            dropped_messages = 0
+            registered_at: float | None = None
+            if row is not None:
+                registered_at = float(row["registered_at"]) if row["registered_at"] is not None else None
+                if row["worktree_id"] != worktree_id:
+                    conn.rollback()
+                    raise ValueError("expected_native_mismatch")
+                if pid is not None and row["pid"] is not None and int(row["pid"]) != pid:
+                    conn.rollback()
+                    raise ValueError("expected_native_mismatch")
+                if (
+                    process_started_at is not None
+                    and row["process_started_at"] is not None
+                    and abs(float(row["process_started_at"]) - process_started_at)
+                    >= PROCESS_START_TOLERANCE_SECONDS
+                ):
+                    conn.rollback()
+                    raise ValueError("expected_native_mismatch")
+                if release_assignment:
+                    # Transition exact row to terminal 'taken-over' so a late heartbeat
+                    # from the exiting CLI cannot resurrect it.
+                    conn.execute(
+                        "UPDATE live_sessions SET status='taken-over', updated_at=? "
+                        "WHERE session_id=?",
+                        (now, session_id),
+                    )
+                else:
+                    preserve_cli_assignment_row_in_tx(conn, row)
+                    conn.execute(
+                        "DELETE FROM live_sessions WHERE session_id=?",
+                        (session_id,),
+                    )
+                cur_msg = conn.execute(
+                    "DELETE FROM live_messages WHERE session_id=? "
+                    "AND delivered_at IS NULL AND consumed_at IS NULL "
+                    "AND disposition_json IS NULL AND runtime_custody_json IS NULL "
+                    "AND handoff_json IS NULL AND producer_target_json IS NULL "
+                    "AND kind != 'control:answer-question'",
+                    (session_id,),
+                )
+                dropped_messages = int(cur_msg.rowcount or 0)
+                conn.execute(
+                    "DELETE FROM live_session_aliases WHERE alias_session_id=? "
+                    "OR target_session_id=?",
+                    (session_id, session_id),
+                )
+            if release_assignment:
+                # Clear ONLY this exact session's placement assignment (never follow aliases).
+                conn.execute(
+                    "DELETE FROM cli_placement_assignments WHERE worktree_id=? AND session_id=?",
+                    (worktree_id, session_id),
+                )
+                if release_reservation_id is not None:
+                    conn.execute(
+                        "DELETE FROM cli_mode_reservations "
+                        "WHERE worktree_id=? AND reservation_id=? AND claimed_by_session_id=?",
+                        (worktree_id, release_reservation_id, session_id),
+                    )
+            conn.commit()
+            return {
+                "row_present": row is not None,
+                "dropped_messages": dropped_messages,
+                "registered_at": registered_at,
+                "assignment_released": release_assignment,
+            }
+        except Exception:
+            conn.rollback()
+            raise

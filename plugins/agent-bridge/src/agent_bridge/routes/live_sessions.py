@@ -77,6 +77,7 @@ from .live_session_shutdown import finish_live_session, router as shutdown_route
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
+from ..live_exact_end_state import live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events
 
 #: A running turn with no activity for longer than this reads as "stalled".
 _TURN_STALL_SECONDS = 90.0
@@ -246,6 +247,7 @@ async def register_live_session(
     from ..placement_locality import sync_resolver_locality
 
     _require_finite_start(body.process_started_at)
+    raise_if_live_end_fenced(session_id=body.session_id, worktree_id=body.worktree_id)
     db = _db(request)
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
@@ -314,6 +316,7 @@ async def create_cli_mode_reservation(
             status_code=400,
             detail="worktree_id path segment and body must match",
         )
+    raise_if_live_end_fenced(worktree_id=worktree_id)
     now = time.time()
     reservation_id = db.create_cli_mode_reservation(
         worktree_id, now=now, ttl_seconds=body.ttl_seconds,
@@ -605,6 +608,7 @@ async def ingest_live_events(
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented
+    record_live_subagent_events(session_id, raw)
     represented(db, session_id, raw)
     apply_live_turn_state(
         db, store, session_id, raw, now=time.time(), already_seen=already_seen
@@ -720,6 +724,7 @@ async def post_live_message(
     now = time.time()
     target = db.get_live_session(session_id)
     target_session_id = target["session_id"] if target is not None else session_id
+    raise_if_live_end_fenced(session_id=target_session_id, worktree_id=target.get("worktree_id") if target else None)
     message_kind = body.kind
     expected_session_id = body.expected_session_id
     if body.plugin_readiness is not None:
@@ -940,6 +945,8 @@ async def list_live_messages(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
+    if live_end_fence_active(target_session_id):
+        return LiveMessageListResponse(messages=[])
     rows = db.list_pending_live_messages(
         target_session_id, exact_native=exact_native, plugin_readiness=plugin_readiness,
     )

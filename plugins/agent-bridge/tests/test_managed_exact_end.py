@@ -726,13 +726,21 @@ def test_cli_end_bridge_resolves_submits_if_idle_and_refuses_cli_mux(
         monkeypatch.setattr(client, "_request", request)
         monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
 
-        # CLI/mux bridge without managed_session_id refused cleanly.
+        # CLI/mux bridge without managed_session_id and without control/registration refused cleanly.
         with pytest.raises(SystemExit) as refused_cli:
             cli.main(["--json", "--project", "example", "end", "--bridge", "native-cli-only"])
         assert refused_cli.value.code == 1
         err_payload = json.loads(capsys.readouterr().out)
         assert err_payload["reason"] == "bridge_end_unavailable"
         assert err_payload["native_session_id"] == "native-cli-only"
+        assert posts == []
+
+        # Managed bridge refuses --force with exit code 2 and sends no POST.
+        with pytest.raises(SystemExit) as refused_force:
+            cli.main(["--json", "--project", "example", "end", "--bridge", "--force", "native-original"])
+        assert refused_force.value.code == 2
+        force_payload = json.loads(capsys.readouterr().out)
+        assert force_payload["reason"] == "bridge_end_force_unsupported"
         assert posts == []
 
         # Managed bridge with --if-idle succeeds and releases assignment.
@@ -806,7 +814,6 @@ def test_cli_end_bridge_rejects_incompatible_flags_and_preserves_legacy_default(
         ["end", "--all-projects", "s1"],
         ["end", "--machine", "box", "s1"],
         ["end", "--namespace", "worktree", "s1"],
-        ["end", "--bridge", "--force", "s1"],
     ):
         with pytest.raises(SystemExit) as rejected:
             cli.main(bad_argv)

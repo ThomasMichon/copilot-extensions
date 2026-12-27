@@ -111,6 +111,9 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     rp.add_argument("--dry-run", action="store_true", help="Evaluate eligibility without launching")
     rp.add_argument("--resume-epoch", type=int, default=None, help="Explicit sleep/resume epoch integer")
     rp.add_argument("--json", action="store_true", help="Emit JSON output")
+    from . import session_end
+
+    session_end.add_parser(sub)
 
 
 def cmd_restore_mux(args: argparse.Namespace) -> int:
