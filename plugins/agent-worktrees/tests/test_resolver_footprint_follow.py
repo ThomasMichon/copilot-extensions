@@ -605,7 +605,7 @@ def test_hook_runtime_ignores_an_expired_or_orphaned_fence(home: Path) -> None:
 
 @pytest.mark.usefixtures("hook_env")
 def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadable_one(
-        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     runtime = _load("hook_runtime")
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_READ_PAUSE_S", 0.0, raising=False)
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 0.3)
@@ -626,6 +626,74 @@ def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadabl
     failing[0] = -1
     assert runtime._follow_fence(fence.parent) == "?"
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert "worktree-manager footprint migrate --status" in capsys.readouterr().err
+    failing[0] = 0
+    fence.rename(fence.with_name("quarantined-fence"))
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("record", [
+    b"damaged fence\n", b"1 1 fixture-owner\ndamaged trailing fields\n",
+    b"1 1\x00 fixture-owner\n", b"1 1 invalid-\xff\n",
+])
+def test_resolver_refuses_a_malformed_fence_with_status_guidance(
+    home: Path, shell: str, record: bytes,
+) -> None:
+    _publish(home, "new")
+    fence = _fence(home, os.getpid())
+    fence.write_bytes(record)
+    python, fenced, err, _ = _fenced_resolve(shell, home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "worktree-manager footprint migrate --status" in err
+
+
+def test_powershell_readers_refuse_a_link_to_an_expired_fence(home: Path) -> None:
+    _publish(home, "new")
+    fence = _fence(home, os.getpid(), expires=1)
+    target = fence.with_name("expired-fixture")
+    fence.rename(target)
+    try:
+        fence.symlink_to(target)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("fixture cannot create a symlink without Developer Mode")
+        raise
+    python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "worktree-manager footprint migrate --status" in err
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")
+def test_unchanged_posix_fence_samples_are_not_reparsed(tmp_path: Path) -> None:
+    resolver = (_SCRIPTS / "resolve-runtime.sh").read_text("utf-8")
+    function = resolver[resolver.index("_aw_fence_active() {"):resolver.index("_aw_follow_selector() {")]
+    script = function + r"""
+_aw_fdir=$1
+_aw_fence_cached_bytes=
+_aw_fence_record=
+awk() {
+    printf 'parse\n' >> "$_aw_fdir/parses"
+    command awk "$@"
+}
+printf '1 1 fixture-owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ -z "$_aw_fence_id" ] || exit 1
+done
+printf '1 1 fixture\000owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ "$_aw_fence_id" = '?' ] || exit 1
+done
+"""
+    result = subprocess.run(
+        [_executable("bash"), "-e", "-c", script, "--", str(tmp_path)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "parses").read_text("ascii").splitlines() == ["parse", "parse"]
 
 
 def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None:
@@ -638,8 +706,8 @@ def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None
     with open(fence, "r+b"):
         python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="1")
         assert (python, fenced) == ("", "?"), err
-        assert "footprint migration ? is copying state; retry shortly" in err
-        assert _native_runtime(home).stdout.startswith("fenced: footprint migration ? is copying state")
+        assert "worktree-manager footprint migrate --status" in err
+        assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
     assert _native_runtime(home).stdout.startswith("fenced: footprint migration m-1")
 
 

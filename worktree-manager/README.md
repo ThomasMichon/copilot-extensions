@@ -458,10 +458,10 @@ application installation or its configuration to the legacy installer/root.
 
 ## Footprint migration
 
-`worktree-manager footprint migrate --plan|--apply|--rollback|--status|--settle-launch` moves a user's
+`worktree-manager footprint migrate --plan|--apply|--rollback|--status|--settle-launch|--repair-fence` moves a user's
 durable state between the legacy per-app roots (`~/.<app>`) and the app
 footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
-0 = planned, applied, rolled back, detached, status read or launch settled;
+0 = planned, applied, rolled back, detached, status read, launch settled, repair previewed or completed;
 2 = refused; 3 = stopped before copying; 1 = failed.
 
 - `--plan` is read-only. It assesses the next move (apply from the legacy
@@ -477,6 +477,10 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   `startedAt`) to `~/.copilot-extensions/maintenance.json`, and on release
   they leave a `complete` notice there, unless another owner has entered
   maintenance in the meantime. Both records are private (`0600`) files.
+- `--repair-fence` is read-only unless the operator supplies the preview's
+  fingerprint with `--confirm-fence`. Confirmed repair quarantines a provably
+  orphaned fence and records a receipt without retrying migration or clearing a
+  separate recovery hold. See [orphan fence recovery](../docs/footprint-migration.md#recover-an-orphaned-write-fence).
 - Before copying, the drain waits up to `--drain-timeout` seconds (default
   120) for every process running from a root being migrated to exit. A Bridge
   or Index daemon running from a shared interpreter counts through the PIDs

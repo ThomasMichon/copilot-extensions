@@ -1,0 +1,9 @@
+{
+  "comment": "Keep damaged migration fences closed and give blocked writers a status command.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

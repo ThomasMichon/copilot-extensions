@@ -26,6 +26,7 @@ from worktree_manager import footprint_migration_state as states
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
     return isolate_home(tmp_path, monkeypatch)
 
 
@@ -324,6 +325,49 @@ def test_a_long_copy_keeps_renewing_the_fence(
     assert len(copied) * 700.0 > 2 * migration._FENCE_MARGIN_SECONDS, copied
     assert fenced == {"verify": True}
     assert selector(home) == "new\n"
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_copy_retries_io_until_its_fence_margin_and_journals_the_error(
+    home: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool,
+) -> None:
+    legacy_profile(home)
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(migration, "_FENCE_MARGIN_SECONDS", 45)
+    monkeypatch.setattr(time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    original_copy, original_replace = getattr(states, "copy_file"), follow._replace
+    boundary: list[float] = []
+    attempted: list[float] = []
+
+    def copy(*args: Any, **kwargs: Any) -> Any:
+        if not boundary:
+            fence = follow.read_fence(home)
+            assert fence is not None
+            boundary.append(fence["expiresAt"] - 5)
+            clock[0] += 31
+        return original_copy(*args, **kwargs)
+
+    def replace(src: str, dst: Path, attempts: int = 40) -> None:
+        if dst.name == "fence" and boundary:
+            attempted.append(clock[0])
+            if persistent or len(attempted) <= 6:
+                raise PermissionError("fixture renewal sharing violation")
+        original_replace(src, dst, attempts)
+
+    monkeypatch.setattr(states, "copy_file", copy)
+    monkeypatch.setattr(follow, "_replace", replace)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps)
+    recorded = journal(result)
+    assert "fixture renewal sharing violation" in recorded["fenceRenewalErrors"][0]
+    assert attempted[6] - attempted[0] > 1
+    if persistent:
+        assert result["outcome"] == "failed" and "renewal safety margin" in result["error"]
+        assert max(attempted) < boundary[0]
+        assert migration.read_selector(home) == "legacy" and "switch" not in steps.calls
+        assert recorded["state"] == "failed"
+    else:
+        assert result["outcome"] == "applied" and migration.read_selector(home) == "new"
 
 
 def test_a_fence_that_lapsed_during_the_copy_switches_nothing(

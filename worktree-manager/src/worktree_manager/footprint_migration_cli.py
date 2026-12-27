@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Any
 
 
 def parser() -> argparse.ArgumentParser:
@@ -27,6 +28,12 @@ def parser() -> argparse.ArgumentParser:
     ))
     mode.add_argument("--settle-launch", action="store_true", help=(
         "release an uncertain detached launch once no runner for it is running"
+    ))
+    mode.add_argument("--repair-fence", action="store_true", help=(
+        "preview quarantine of a provably orphaned migration fence"
+    ))
+    migrate.add_argument("--confirm-fence", help=(
+        "quarantine only the fence with this exact --repair-fence preview fingerprint"
     ))
     migrate.add_argument("--owner-session", help=(
         "session that owns the maintenance record (default: COPILOT_AGENT_SESSION_ID)"
@@ -65,6 +72,8 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
         command.error("--detach starts a runner; it cannot be one")
     if args.footprint is not None and (args.source or args.ref):
         command.error("--footprint is already prepared; --source and --ref prepare one")
+    if args.confirm_fence is not None and not args.repair_fence:
+        command.error("--confirm-fence applies to --repair-fence")
     return args
 
 
@@ -83,3 +92,24 @@ def runner_arguments(args: argparse.Namespace, owner: str) -> list[str]:
     if args.no_legacy_shims:
         arguments.append("--no-legacy-shims")
     return arguments
+
+
+def inspection(home: Path, args: argparse.Namespace) -> dict[str, Any] | None:
+    if args.repair_fence:
+        from .footprint_fence_repair import repair
+
+        return repair(home, args.confirm_fence, args.owner_session)
+    if args.status or args.settle_launch:
+        from . import footprint_migration_detach as detached
+
+        return detached.status(home) if args.status else detached.settle(home)
+    return None
+
+
+def exit_code(result: dict[str, Any]) -> int:
+    outcome = result.get("outcome")
+    if result.get("mode") in ("plan", "status") or outcome in (
+        "applied", "rolled-back", "detached", "launch-settled", "preview", "repaired",
+    ):
+        return 0
+    return {"refused": 2, "stopped-before-copy": 3}.get(str(outcome), 1)

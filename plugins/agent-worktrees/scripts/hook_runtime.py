@@ -760,21 +760,40 @@ def _follow_fence(folder: Path) -> str | None:
     A fence being replaced can be briefly unreadable on Windows; one that stays
     unreadable holds this caller (``?``) rather than reading as no fence.
     """
+    path = folder / "fence"
     for attempt in range(_FOLLOW_FENCE_READS):
         try:
-            parts = (folder / "fence").read_text("ascii").split()
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                return "?"
+            text = path.read_text("ascii")
+            if any(char not in "\t\r\n" and not " " <= char <= "~" for char in text):
+                return "?"
+            parts = text.split()
             break
-        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+        except FileNotFoundError:
             return None
+        except UnicodeError:
+            return "?"
         except OSError:
             if attempt + 1 >= _FOLLOW_FENCE_READS:
                 return "?"
             time.sleep(_FOLLOW_FENCE_READ_PAUSE_S)
-    if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+    max_pid = (1 << (32 if sys.platform == "win32" else 31)) - 1
+    if (len(parts) != 3 or len(parts[0]) > 10 or len(parts[1]) > 19
+            or not parts[0].isdigit() or not parts[1].isdigit()
+            or not 0 < (pid := int(parts[0])) <= max_pid
+            or (expires := int(parts[1])) > (1 << 63) - 1):
+        return "?"
+    if time.time() >= expires or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
         return None
-    if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
-        return None
-    return parts[2] if _follow_alive(int(parts[0])) else None
+    return parts[2] if _follow_alive(pid) else None
+
+
+def _warn_damaged_fence() -> None:
+    print("footprint migration write fence is unreadable or invalid; inspect with "
+          "'worktree-manager footprint migrate --status'", file=sys.stderr)
 
 
 def _follow_same(left: Path, right: Path) -> bool:
@@ -806,6 +825,8 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if fence is not None:
         if not leased:
             # Already a writer: parking would excuse it from the drain.
+            if fence == "?":
+                _warn_damaged_fence()
             return None
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
@@ -818,8 +839,10 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
         except OSError:
             pass
         try:
-            while _follow_fence(folder) is not None:
+            while (current := _follow_fence(folder)) is not None:
                 if time.monotonic() >= _follow_fence_deadline[0]:
+                    if current == "?":
+                        _warn_damaged_fence()
                     return None
                 time.sleep(0.25)
         finally:

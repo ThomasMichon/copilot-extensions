@@ -367,8 +367,8 @@ def _manager_daemon(launch: _Launch | None) -> bool:
     )
 
 
-_READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan"})
-_MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch"})
+_READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan", "--repair-fence"})
+_MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch", "--confirm-fence"})
 _SHELL_HOSTS = frozenset({"pwsh", "powershell", "bash", "sh", "dash", "zsh"})
 _PWSH_INLINE = frozenset({"-c", "-command", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
 _SHELL_VALUED = frozenset({
@@ -518,7 +518,7 @@ def _script_stem(token: str) -> str:
 
 
 def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> bool:
-    """Whether ``process`` is a read-only ``footprint migrate --status`` or ``--plan`` observer."""
+    """Whether ``process`` is a read-only ``footprint migrate`` observer."""
     parsed = _launch(process) if launch is None else launch
     if parsed is None or parsed.inline:
         return False
@@ -546,7 +546,7 @@ def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> 
         rest = trailing[2:]
     else:
         return False
-    flags = set(rest)
+    flags = {arg.partition("=")[0] for arg in rest}
     return bool(flags & _READ_ONLY_MIGRATION_MODES) and not (flags & _MUTATING_MIGRATION_MODES)
 
 
