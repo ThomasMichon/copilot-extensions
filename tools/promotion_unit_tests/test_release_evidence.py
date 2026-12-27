@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import zipfile
 from types import ModuleType, SimpleNamespace
 from typing import IO, Any
@@ -106,6 +107,85 @@ def test_only_bounded_hash_named_same_source_auxiliary_metadata_is_admitted(chan
     else:
         asset["state"] = "new"
     assert not evidence.supplementary_evidence_asset(asset, DEV)
+
+
+@pytest.mark.parametrize(("outcome", "retry"), [
+    ("timeout-complete", False), ("timeout-partial", True), ("rate-limit-partial", True),
+    ("long-rate-limit", False), ("denied", False), ("owner-changed", False), ("second-timeout", True),
+])
+def test_supplementary_upload_reconciles_before_bounded_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str, retry: bool,
+) -> None:
+    subjects = {"archive.zip": b"archive", "manifest.json": b"manifest"}
+    present: dict[str, dict[str, int]] = {"code": {"id": 1}}
+    tag = f"python-artifacts-{DEV}"
+    writes: list[list[str]] = []
+    delays: list[int] = []
+    downloads: list[tuple[str, int, str]] = []
+    release_reads: list[str] = []
+
+    def read_release(_repository: str, expected_tag: str) -> dict[str, int]:
+        release_reads.append(expected_tag)
+        new_owner = outcome == "owner-changed" and len(release_reads) > 1
+        return {"id": 8 if new_owner else 7}
+
+    def assets(
+        _repository: str, release: JsonObject, expected: dict[str, str],
+        *, pending_evidence: tuple[str, ...] = (),
+    ) -> dict[str, dict[str, int]]:
+        assert release["id"] == 7
+        assert expected == {"code": "0" * 64, **{
+            name: hashlib.sha256(raw).hexdigest() for name, raw in subjects.items()
+        }}
+        if pending_evidence:
+            assert pending_evidence == tuple(subjects)
+        return present.copy()
+
+    def upload(args: list[str], *, timeout: int) -> SimpleNamespace:
+        assert args[:5] == ["release", "upload", tag, "--repo", "example/plugins"] and timeout == 120
+        paths = [Path(path) for path in args[5:]]
+        assert all(path.read_bytes() == subjects[path.name] for path in paths)
+        writes.append([path.name for path in paths])
+        if len(writes) == 2 and outcome != "second-timeout":
+            present["manifest.json"] = {"id": 3}
+            return SimpleNamespace(returncode=0)
+        if outcome == "denied":
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403: Resource not accessible")
+        present["archive.zip"] = {"id": 2}
+        if outcome == "timeout-complete":
+            present["manifest.json"] = {"id": 3}
+        if "rate-limit" in outcome:
+            delay = 7 if outcome == "rate-limit-partial" else 60
+            return SimpleNamespace(returncode=1, stdout="", stderr=f"HTTP 429: limited\nRetry-After: {delay}")
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(readiness, "_expected", lambda *_: {"code": "0" * 64})
+    monkeypatch.setattr(readiness, "_read_release", read_release)
+    monkeypatch.setattr(readiness, "_assets", assets)
+    monkeypatch.setattr(publisher, "_tag_commit", lambda *_: DEV)
+    monkeypatch.setattr(publisher, "_gh", upload)
+    monkeypatch.setattr(publisher, "verify_asset_downloads", lambda _r, rows: downloads.extend(rows))
+    import time
+
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    def publish() -> JsonObject:
+        return evidence._publish_subjects(
+            tmp_path, subjects=subjects, repository="example/plugins", tag=tag, dev_sha=DEV, index={},
+        )
+
+    if outcome in {"owner-changed", "second-timeout", "long-rate-limit", "denied"}:
+        with pytest.raises((ValueError, subprocess.TimeoutExpired, PromotionArtifactError)):
+            publish()
+        assert not downloads
+    else:
+        assert publish().keys() == present.keys()
+        assert [row[1] for row in downloads] == [2, 3]
+    assert writes == [["archive.zip", "manifest.json"]] + ([["manifest.json"]] if retry else [])
+    expected_delays = [7] if outcome == "rate-limit-partial" else [5, 5] if outcome == "second-timeout" else (
+        [] if outcome in {"long-rate-limit", "denied"} else [5]
+    )
+    assert delays == expected_delays
 
 
 @pytest.mark.parametrize("change", ["none", "duplicate", "foreign-source", "bad-digest", "unknown", "too-many"])
