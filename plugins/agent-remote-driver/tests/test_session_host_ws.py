@@ -6,17 +6,24 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable
 import json
 from pathlib import Path
+import shutil
+import sys
 from types import SimpleNamespace
 from typing import Any, cast
 
+from agent_procutil import no_window_kwargs
 import pytest
 import pytest_asyncio
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.typing import Subprotocol
 
-from agent_remote_driver.session_host.client import SessionHostClient
+from agent_remote_driver.session_host.bundle import build_session_host_bundle
+from agent_remote_driver.session_host.client import HostConnection, SessionHostClient, connect_receiving_host
+from agent_remote_driver.session_host.front import ReplayWindow
 from agent_remote_driver.session_host.host import ChildProcess, SessionHost
+from agent_remote_driver.session_host.support import support_info
+from agent_remote_driver.session_host.ws_front import DirectWebSocket
 from agent_remote_driver.session_host.ws_transport import WebSocketTransport
 from agent_remote_driver.session_host import launcher
 from agent_remote_driver.session_host import ws_transport
@@ -54,6 +61,7 @@ class _Child:
 
 Broker = tuple[_Child, SessionHost, int, WebSocketTransport]
 Driver = tuple[_Child, SessionHost, int, list[HostEndpoint], DriverService, str]
+Direct = tuple[_Child, SessionHost, DirectWebSocket, dict[str, Any], dict[str, Any]]
 
 
 @pytest_asyncio.fixture
@@ -71,7 +79,7 @@ async def broker() -> AsyncIterator[Broker]:
         child.kill()
 
 
-def _connect(websocket: WebSocketTransport, **kwargs: Any) -> connect:
+def _connect(websocket: WebSocketTransport | DirectWebSocket, **kwargs: Any) -> connect:
     return connect(
         f"ws://127.0.0.1:{websocket.port}/acp",
         subprotocols=[Subprotocol("acp.v1"), Subprotocol("bearer." + websocket.nonce)],
@@ -85,6 +93,198 @@ async def _released(host: SessionHost) -> None:
             return
         await asyncio.sleep(0.005)
     pytest.fail("controller did not release its broker connection")
+
+
+@pytest_asyncio.fixture
+async def direct(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Direct]:
+    child = _Child()
+    host = SessionHost(
+        cast(ChildProcess, child), nonce="fixture-direct", lifetime_policy="acp",
+        replay_window=ReplayWindow(max_frames=2),
+    )
+    tcp = await host.serve()
+    websocket = DirectWebSocket(host, "fixture-direct")
+    websocket.max_message_bytes = 8192
+    await websocket.serve()
+    support = support_info(legacy=False, headed_available=False, lifetime_policies=("acp",))
+    facts = {"port": tcp, "nonce": websocket.nonce, "websocket": websocket.publication()}
+
+    async def deny_secondary(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Direct WebSocket attempted a secondary TCP connection")
+
+    monkeypatch.setattr(asyncio, "open_connection", deny_secondary)
+    try:
+        yield child, host, websocket, support, facts
+    finally:
+        await websocket.close()
+        await host.close()
+        child.kill()
+
+
+@pytest.mark.asyncio
+async def test_direct_host_replays_only_unacked_frames_and_drains_after_explicit_stop(
+    direct: Direct,
+) -> None:
+    child, host, _, support, facts = direct
+    first = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await first.attach()
+        child.stdout.feed_data(b"one\ntwo\nthree\n")
+        assert await asyncio.wait_for(anext(first.frames()), 2) == (1, b"one\n")
+        assert await asyncio.wait_for(anext(first.frames()), 2) == (2, b"two\n")
+        first_snapshot = await first.inspect()
+        assert first_snapshot["snapshot"]["max_seq"] == 2
+        assert first_snapshot["snapshot"]["frontend_ack"] == 0
+        await first.ack(1)
+        assert await asyncio.wait_for(anext(first.frames()), 2) == (3, b"three\n")
+        await first.detach(reapable=True)
+    finally:
+        await first.close()
+    await _released(host)
+    assert child.returncode is None
+    second = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        assert (await second.attach(last_acked=1)).max_seq == 3
+        assert await asyncio.wait_for(anext(second.frames()), 2) == (2, b"two\n")
+        assert await asyncio.wait_for(anext(second.frames()), 2) == (3, b"three\n")
+        await second.ack(3)
+        child.stdout.feed_data(b"final\n")
+        await second.terminate()
+        assert await asyncio.wait_for(anext(second.frames()), 2) == (4, b"final\n")
+        assert await asyncio.wait_for(anext(second.frames(), None), 2) is None
+        assert not second.child_alive
+    finally:
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_plain_front_shares_owner_and_releases_on_backpressured_disconnect(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, websocket, support, facts = direct
+    blocked, released = asyncio.Event(), asyncio.Event()
+
+    async def drain() -> None:
+        blocked.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            released.set()
+
+    monkeypatch.setattr(child, "drain", drain)
+    request = '{"jsonrpc":"2.0","id":8,"method":"session/prompt","params":{}}'
+    async with _connect(websocket) as plain:
+        await plain.send(request)
+        await asyncio.wait_for(blocked.wait(), 2)
+        async with _connect(websocket) as competitor:
+            with pytest.raises(ConnectionClosed) as closed:
+                await competitor.recv()
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == 1013
+        control = await connect_receiving_host(support, facts, transport="acp.v1")
+        try:
+            with pytest.raises(ConnectionError):
+                await control.attach()
+        finally:
+            await control.close()
+    await asyncio.wait_for(released.wait(), 2)
+    await _released(host)
+    assert child.writes == [request.encode() + b"\n"] and child.returncode is None
+
+
+@pytest.mark.asyncio
+async def test_selected_upgrade_refuses_old_evidence_bad_auth_and_oversize(direct: Direct) -> None:
+    child, host, websocket, support, facts = direct
+    with pytest.raises(ValueError, match="did not declare"):
+        await connect_receiving_host(
+            {**support, "websocket_host_control": [True]}, facts, transport="acp.v1",
+        )
+    wrong_nonce = "fixture-wrong"
+    wrong_state = {
+        **facts, "nonce": wrong_nonce,
+        "websocket": {**facts["websocket"], "nonce": wrong_nonce},
+    }
+    with pytest.raises(ConnectionError, match="upgrade refused"):
+        await connect_receiving_host(support, wrong_state, transport="acp.v1")
+    scheme = "bear" + "er."
+    async with connect(
+        facts["websocket"]["host_control_url"],
+        subprotocols=[Subprotocol("acp.v1"), Subprotocol(scheme + websocket.nonce)], proxy=None,
+    ) as malformed:
+        await malformed.send(protocol.MsgType.ATTACH.value + b"\0")
+        with pytest.raises(ConnectionClosed) as closed:
+            await malformed.recv()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1002
+    async with _connect(websocket) as plain:
+        await plain.send("x" * (websocket.max_message_bytes + 1))
+        with pytest.raises(ConnectionClosed) as closed:
+            await plain.recv()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1009
+    await _released(host)
+    assert not child.writes and child.returncode is None
+
+
+@pytest.mark.asyncio
+async def test_relocated_websocket_bundle_serves_and_stops_its_original_child(tmp_path: Path) -> None:
+    archive, _ = build_session_host_bundle(tmp_path / "build", websocket=True)
+    workdir = tmp_path / "receiver"
+    workdir.mkdir()
+    relocated = workdir / archive.name
+    shutil.copyfile(archive, relocated)
+    shutil.rmtree(archive.parent)
+    python = getattr(sys, "_base_executable", sys.executable)
+    argv = (python, "-I", "-S", str(relocated))
+    support_process = await asyncio.create_subprocess_exec(
+        *argv, "--support-json", cwd=workdir, stdout=asyncio.subprocess.PIPE, **no_window_kwargs(),
+    )
+    support_output, _ = await asyncio.wait_for(support_process.communicate(), 5)
+    assert support_process.returncode == 0
+    support = json.loads(support_output)
+    assert support["websocket_host_control"] == [1] and "tcp-frame" in support["transports"]
+    context = json.dumps({
+        "schema": "agent-bridge.receiving-policy", "version": 1, "marketplaceId": "fixture",
+    })
+    state = workdir / "host.json"
+    (workdir / ".git").mkdir()
+    process = await asyncio.create_subprocess_exec(
+        *argv, "--cwd", str(workdir), "--state-file", str(state), "--ws-port", "0",
+        "--repository-policy-context", context,
+        "--", python, "-I", "-S", "-u", "-c", "import sys\nfor line in sys.stdin: print(line, end='')",
+        cwd=workdir, **no_window_kwargs(),
+    )
+    client: HostConnection | None = None
+    try:
+        for _ in range(200):
+            if state.exists():
+                break
+            assert process.returncode is None, "Packaged Host exited before publishing state"
+            await asyncio.sleep(.025)
+        facts = json.loads(state.read_text(encoding="utf-8"))
+        older = {**support, "transports": ["tcp-frame"]}
+        compat = await connect_receiving_host(older, facts, transport="tcp-frame")
+        try:
+            assert (await compat.attach(nonce=facts["nonce"].encode())).child_pid == facts["child_pid"]
+            await compat.detach(reapable=False)
+            assert await asyncio.wait_for(anext(compat.frames(), None), 2) is None
+        finally:
+            await compat.close()
+        client = await connect_receiving_host(support, facts, transport="acp.v1")
+        hello = await client.attach()
+        assert hello.child_pid == facts["child_pid"]
+        request = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+        await client.write(request)
+        assert await asyncio.wait_for(anext(client.frames()), 2) == (1, request)
+        await client.ack(1)
+        assert (await client.inspect())["snapshot"]["child_pid"] == hello.child_pid
+        await client.terminate()
+        assert await asyncio.wait_for(anext(client.frames(), None), 2) is None
+        assert not client.child_alive
+        assert await asyncio.wait_for(process.wait(), 5) == 0
+    finally:
+        if client is not None:
+            await client.close()
+        if process.returncode is None:
+            process.kill()
+            await asyncio.wait_for(process.wait(), 5)
 
 
 async def _service_http(
@@ -386,14 +586,14 @@ async def test_ws_readiness_failure_closes_both_listeners_and_owned_child(
     async def spawn(*args: Any, **kwargs: Any) -> _Child:
         return child
 
-    serve_tcp, serve_ws = SessionHost.serve, WebSocketTransport.serve
+    serve_tcp, serve_ws = SessionHost.serve, DirectWebSocket.serve
 
     async def tcp(self: SessionHost, *args: Any, **kwargs: Any) -> int:
         port = await serve_tcp(self, *args, **kwargs)
         ports.append(port)
         return port
 
-    async def ws(self: WebSocketTransport, *args: Any, **kwargs: Any) -> int:
+    async def ws(self: DirectWebSocket, *args: Any, **kwargs: Any) -> int:
         port = await serve_ws(self, *args, **kwargs)
         ports.append(port)
         return port
@@ -406,7 +606,7 @@ async def test_ws_readiness_failure_closes_both_listeners_and_owned_child(
     monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *args: None)
     monkeypatch.setattr(launcher, "_write_host_state", failed_publish)
     monkeypatch.setattr(SessionHost, "serve", tcp)
-    monkeypatch.setattr(WebSocketTransport, "serve", ws)
+    monkeypatch.setattr(DirectWebSocket, "serve", ws)
     with pytest.raises(OSError, match="readiness publication failed"):
         await launcher.run_host(["inert-fixture"], state_file=tmp_path / "state.json", ws_port=0)
     assert child.returncode == 0 and len(ports) == 2

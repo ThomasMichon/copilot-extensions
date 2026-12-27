@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 import zipfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 import agent_procutil
@@ -44,6 +45,7 @@ _DRIVER_MODULES = (
     "session_host/entry.py",
     "session_host/boot_identity.py",
     "session_host/protocol.py",
+    "session_host/front.py",
     "session_host/client.py",
     "session_host/inspection.py",
     "session_host/host_auth.py",
@@ -65,6 +67,7 @@ _DRIVER_MODULES = (
     "session_host/receiver_policy.py",
     "session_host/child_io.py",
 )
+_WEBSOCKET_MODULES = ("ws_transport.py", "ws_front.py", "ws_client.py")
 _PROCUTIL_MODULES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_darwin_caller_owned.py", "_job_scopes.py",
     "_suspended_handoff.py", "_native_types.py",
@@ -148,9 +151,35 @@ def _legacy_sources() -> tuple[tuple[str, bytes], ...]:
     return tuple(sources)
 
 
-def _sources(legacy: bool) -> tuple[tuple[str, bytes], ...]:
+def _websocket_sources() -> tuple[tuple[str, bytes], ...]:
+    wheel = distribution("websockets")
+    files = tuple(
+        entry for entry in sorted(wheel.files or ())
+        if entry.parts[0] == "websockets" and entry.suffix == ".py"
+    )
+    licenses = tuple(
+        entry for entry in sorted(wheel.files or ())
+        if entry.parts[0].endswith(".dist-info") and entry.name in {"LICENSE", "LICENSE.txt"}
+    )
+    if not {"websockets/__init__.py", "websockets/asyncio/server.py"} <= set(map(str, files)) or not licenses:
+        raise RuntimeError("Installed WebSocket distribution has no portable package or license")
+    sources = []
+    for entry in files + licenses:
+        source = wheel.locate_file(entry)
+        if not isinstance(source, Path):
+            raise RuntimeError("WebSocket distribution must be installed as an ordinary wheel")
+        sources.append((entry.as_posix(), source.read_bytes()))
+    return tuple(sources) + tuple(
+        (f"agent_remote_driver/session_host/{name}", (_pkg_root() / "session_host" / name).read_bytes())
+        for name in _WEBSOCKET_MODULES
+    )
+
+
+def _sources(legacy: bool, websocket: bool) -> tuple[tuple[str, bytes], ...]:
     from agent_remote_driver.bridge_extension import extension_sources
 
+    if legacy and websocket:
+        raise ValueError("Legacy Session Host exports do not support WebSocket")
     module, function = (_LEGACY_MAIN if legacy else _MAIN).split(":")
     entrypoint = f"import sys\nfrom {module} import {function}\nsys.exit({function}())\n"
     return tuple(
@@ -159,14 +188,16 @@ def _sources(legacy: bool) -> tuple[tuple[str, bytes], ...]:
         ("agent_remote_driver/bridge_extension/" + name, content)
         for name, content in extension_sources()
     ) + _policy_sources() + (_legacy_sources() if legacy else ()) + (
+        _websocket_sources() if websocket else ()
+    ) + (
         ("__main__.py", entrypoint.encode("utf-8")),
     )
 
 
-def bundle_source_hash(*, legacy: bool = False) -> str:
+def _source_hash(sources: tuple[tuple[str, bytes], ...], legacy: bool) -> str:
     """A stable sha256 over the source, independent of archive representation."""
     h = hashlib.sha256()
-    for archive_rel, contents in _sources(legacy):
+    for archive_rel, contents in sources:
         h.update(archive_rel.encode("utf-8"))
         h.update(b"\0")
         h.update(contents)
@@ -175,15 +206,21 @@ def bundle_source_hash(*, legacy: bool = False) -> str:
     return h.hexdigest()
 
 
-def bundle_filename(source_hash: str | None = None, *, legacy: bool = False) -> str:
+def bundle_source_hash(*, legacy: bool = False, websocket: bool = False) -> str:
+    return _source_hash(_sources(legacy, websocket), legacy)
+
+
+def bundle_filename(
+    source_hash: str | None = None, *, legacy: bool = False, websocket: bool = False,
+) -> str:
     """The content-addressed bundle filename (the CS caches under this name)."""
-    sha = source_hash or bundle_source_hash(legacy=legacy)
+    sha = source_hash or bundle_source_hash(legacy=legacy, websocket=websocket)
     return f"session-host-{sha[:16]}.pyz"
 
 
 def build_session_host_bundle(
     dest_dir: str | os.PathLike[str] | None = None,
-    *, legacy: bool = False,
+    *, legacy: bool = False, websocket: bool = False,
 ) -> tuple[Path, str]:
     """Build (or reuse) the host-side Session Host zipapp.
 
@@ -191,7 +228,8 @@ def build_session_host_bundle(
     reused if already present, so repeated calls (every connect) are cheap and a
     reconnect can skip re-shipping when the CS already has this hash.
     """
-    sha = bundle_source_hash(legacy=legacy)
+    sources = _sources(legacy, websocket)
+    sha = _source_hash(sources, legacy)
     dest = (
         Path(dest_dir) if dest_dir
         else Path(tempfile.gettempdir()) / "agent-remote-driver-bundles"
@@ -206,7 +244,7 @@ def build_session_host_bundle(
         with tmp_out.open("wb") as stream:
             stream.write(b"#!/usr/bin/env python3\n")
             with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for archive_rel, contents in sorted(_sources(legacy)):
+                for archive_rel, contents in sorted(sources):
                     entry = zipfile.ZipInfo(archive_rel)
                     entry.create_system = 3
                     entry.compress_type = zipfile.ZIP_DEFLATED

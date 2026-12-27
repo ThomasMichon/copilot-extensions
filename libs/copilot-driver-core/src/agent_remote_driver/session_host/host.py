@@ -34,6 +34,7 @@ from . import host_auth
 from . import host_shutdown
 from . import osutil
 from . import protocol as proto
+from .front import Front, ReplayWindow, StreamFront as _Front
 from .host_custody import boot_id, process_start_ticks
 from .host_peer import _peer_uid
 
@@ -66,20 +67,6 @@ class ChildProcess(Protocol):
     async def wait(self) -> int: ...
 
 
-class _Front:
-    """State for the single currently-attached frontend."""
-
-    __slots__ = ("reader", "writer", "next_seq", "send_lock", "closed")
-
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                 next_seq: int) -> None:
-        self.reader = reader
-        self.writer = writer
-        self.next_seq = next_seq          # next frame seq owed to this front
-        self.send_lock = asyncio.Lock()
-        self.closed = False
-
-
 class _AcpFrontProtocol(asyncio.StreamReaderProtocol):
     def eof_received(self) -> bool:
         super().eof_received()
@@ -103,6 +90,7 @@ class SessionHost:
                  preference_receipt: dict[str, Any] | None = None,
                  lifetime_policy: str = "legacy",
                  v2_auth: host_auth.HostAuth | None = None,
+                 replay_window: ReplayWindow | None = None,
                  drain_complete: Callable[[], None] | None = None,
                  local_child_drain: Callable[[], Awaitable[None]] | None = None) -> None:
         if lifetime_policy not in {"legacy", "acp", "cli"}:
@@ -126,9 +114,10 @@ class SessionHost:
         self._v2_start_ticks = process_start_ticks(os.getpid()) if v2_auth else ""
         self._v2_boot_id = boot_id() if v2_auth else ""
         self._frames: dict[int, bytes] = {}
+        self._replay_window = replay_window
         self._max_seq = 0
         self._ack_cursor = 0
-        self._front: _Front | None = None
+        self._front: Front | None = None
         self._attachment_epoch = 0
         self._private_attachment: Any = None
         self._private_acp_boundary: AcpWireBoundary | None = None
@@ -276,12 +265,16 @@ class SessionHost:
         stdout = self._child.stdout
         assert stdout is not None
         while True:
+            if self._replay_window is not None:
+                await self._replay_window.available.wait()
             line = await stdout.readline()
             if not line:
                 break
             self._max_seq += 1
             self._last_child_frame_at = time.monotonic()
             self._frames[self._max_seq] = line
+            if self._replay_window is not None:
+                self._replay_window.record(len(line))
             if self._private_acp_boundary is not None:
                 self._private_acp_boundary.observe(line, to_child=False)
             # Observe (never gate) the agent->client frame for turn state.
@@ -354,7 +347,7 @@ class SessionHost:
             except (OSError, ConnectionError, asyncio.TimeoutError):
                 writer.transport.abort()
 
-    async def _flush_front(self, front: _Front) -> None:
+    async def _flush_front(self, front: Front) -> None:
         """Send every buffered frame the front is still owed, in order.
 
         Idempotent and re-entrant-safe: both the reader loop (new frame) and the
@@ -371,22 +364,19 @@ class SessionHost:
                     front.next_seq = seq + 1  # trimmed below ack; skip
                     continue
                 try:
-                    await proto.write_message(
-                        front.writer, proto.MsgType.FRAME,
-                        proto.pack_frame(seq, data),
-                    )
+                    await front.channel.send(proto.MsgType.FRAME, proto.pack_frame(seq, data))
                 except (OSError, ConnectionError):
                     front.closed = True
                     return
                 front.next_seq = seq + 1
 
-    async def _safe_send(self, front: _Front, mtype: proto.MsgType,
+    async def _safe_send(self, front: Front, mtype: proto.MsgType,
                          payload: bytes) -> None:
         async with front.send_lock:
             if front.closed:
                 return
             try:
-                await proto.write_message(front.writer, mtype, payload)
+                await front.channel.send(mtype, payload)
             except (OSError, ConnectionError):
                 front.closed = True
 
@@ -408,28 +398,34 @@ class SessionHost:
                 writer.close()
             return
         try:
-            first = await proto.read_message(reader)
+            await self._handle_front_v1(_Front(reader, writer))
         except proto.ProtocolError:
             log.warning("malformed frontend attachment; rejecting")
-            writer.close()
+
+    async def serve_upgraded_front(self, front: Front) -> None:
+        """Run a v1 front after its HTTP upgrade, never bypassing native custody."""
+        if self._v2_auth is None and self._private_attachment is None and self._lifetime_policy == "acp":
+            await self._handle_front_v1(front)
+
+    async def _handle_front_v1(self, front: Front) -> None:
+        first = await front.channel.receive()
+        if self._closing or not self._accepting:
             return
         if first is not None and first[0] == proto.MsgType.PING:
             from .inspection import CONTRACT, encode, request
 
             inspection_nonce = request(first[1], self._nonce)
             if inspection_nonce is not None:
-                await proto.write_message(writer, proto.MsgType.PONG, encode({
+                await front.channel.send(proto.MsgType.PONG, encode({
                     "contract": CONTRACT, "version": 1, "nonce": inspection_nonce,
                     **self._inspection_snapshot(),
                 }))
             return
         if first is None or first[0] != proto.MsgType.ATTACH:
             log.warning("frontend did not present ATTACH; rejecting")
-            writer.close()
             return
         if len(first[1]) < 8:
             log.warning("frontend presented a truncated ATTACH cursor; rejecting")
-            writer.close()
             return
         last_acked, nonce = proto.unpack_attach(first[1])
         # Connect-auth: a host launched with a nonce refuses any front that does
@@ -438,9 +434,8 @@ class SessionHost:
         # nonce configured) accepts all, preserving legacy behavior.
         if self._nonce and nonce.decode("utf-8", "replace") != self._nonce:
             log.warning("frontend presented an invalid connect nonce; rejecting")
-            writer.close()
             return
-        await self._admit_front(reader, writer, last_acked)
+        await self._admit_front(front, last_acked)
 
     def _inspection_snapshot(self) -> dict[str, Any]:
         return {
@@ -508,35 +503,31 @@ class SessionHost:
                 }))
             return
         if purpose == "attach" and last_acked is not None and self._accepting:
-            await self._admit_front(reader, writer, last_acked)
+            await self._admit_front(_Front(reader, writer), last_acked)
             return
         writer.close()
 
-    async def _admit_front(self, reader: asyncio.StreamReader,
-                           writer: asyncio.StreamWriter, last_acked: int) -> None:
+    async def _admit_front(self, front: Front, last_acked: int) -> None:
         # Only a validated attachment may displace the current front or change
         # child lifetime state. Keep this transition synchronous until publication.
         old = self._front
         if old is not None and not old.closed:
             if self._lifetime_policy != "legacy":
-                writer.close()
                 return
             old.closed = True
-            with _suppress_close(old.writer):
-                old.writer.close()
+            with contextlib.suppress(Exception):
+                old.close()
         if self._lifetime_policy != "legacy" and last_acked > self._max_seq:
-            writer.close()
             return
         self._cancel_reap_timer()
         self._graceful_detach = False
-        self._ack_cursor = max(self._ack_cursor, last_acked)
-        front = _Front(reader, writer, next_seq=last_acked + 1)
+        self._on_ack(last_acked)
+        front.next_seq = self._ack_cursor + 1
         self._front = front
         self._attachment_epoch += 1
         await self._serve_front(front)
 
-    async def _serve_front(self, front: _Front) -> None:
-        reader, writer = front.reader, front.writer
+    async def _serve_front(self, front: Front) -> None:
         try:
             await self._safe_send(
                 front, proto.MsgType.HELLO,
@@ -550,7 +541,7 @@ class SessionHost:
                 await self._safe_send(front, proto.MsgType.LIVENESS,
                                       proto.pack_liveness(False, self._child_exit or 0))
             while not self._closing and not front.closed:
-                msg = await proto.read_message(reader)
+                msg = await front.channel.receive()
                 if msg is None or front.closed or self._front is not front:
                     break  # front detached; child keeps running
                 mtype, payload = msg
@@ -582,8 +573,8 @@ class SessionHost:
             if self._front is front:
                 self._front = None
                 self._on_front_lost()
-            with _suppress_close(writer):
-                writer.close()
+            with contextlib.suppress(Exception):
+                front.close()
 
     def _on_ack(self, seq: int) -> None:
         if self._lifetime_policy != "legacy" and seq > self._max_seq:
@@ -591,7 +582,9 @@ class SessionHost:
         self._ack_cursor = max(self._ack_cursor, seq)
         # Trim durably-acked frames from the buffer.
         for s in [s for s in self._frames if s <= self._ack_cursor]:
-            del self._frames[s]
+            line = self._frames.pop(s)
+            if self._replay_window is not None:
+                self._replay_window.discard(len(line))
 
     async def _on_write(self, payload: bytes) -> None:
         # Observe (never gate) the client->agent frame for turn state, then relay
@@ -983,14 +976,3 @@ class SessionHost:
             if self._instance_guard is not None:
                 self._instance_guard.close()
                 self._instance_guard = None
-
-
-class _suppress_close:
-    def __init__(self, writer: asyncio.StreamWriter) -> None:
-        self._writer = writer
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *exc: object) -> bool:
-        return True  # swallow close-time errors

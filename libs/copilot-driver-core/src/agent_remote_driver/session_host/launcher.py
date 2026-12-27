@@ -620,10 +620,9 @@ async def run_host(
         env = {**(env or {}), "COPILOT_CONNECTION_TOKEN": sdk_token}
     if ws_port is not None and (lifetime_policy != "acp" or not 0 <= ws_port <= 65535):
         raise ValueError("WebSocket requires ACP lifetime and a valid loopback port")
-    # Resolve optional receiving support before creating a child. The compact
-    # TCP archive deliberately doesn't vendor third-party distributions.
     if ws_port is not None:
-        from .ws_transport import WebSocketTransport
+        from .front import ReplayWindow
+        from .ws_front import DirectWebSocket
     if startup_commit_pipe:
         prepare_private_startup_platform()
     if not startup_commit_pipe or sys.platform != "win32":
@@ -718,6 +717,7 @@ async def run_host(
                        active_reap_seconds=active_reap_seconds,
                        on_child_exit=_publish_child_exit,
                        preference_receipt=preference_receipt,
+                       replay_window=ReplayWindow() if ws_port is not None else None,
                        lifetime_policy=lifetime_policy,
                        local_child_drain=drain_owned_child if drain_local else None)
     websocket = None
@@ -728,7 +728,7 @@ async def run_host(
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:
-            websocket = WebSocketTransport(bound_port, nonce)
+            websocket = DirectWebSocket(host, nonce)
             await websocket.serve(ws_port)
         # The shared native observer is part of the compact receiving closure.
         birth_evidence = {}
@@ -771,10 +771,7 @@ async def run_host(
             **birth_evidence,
         })
         if websocket is not None:
-            state["websocket"] = {
-                "contract": "acp.v1", "url": f"ws://127.0.0.1:{websocket.port}/acp",
-                "nonce": websocket.nonce,
-            }
+            state["websocket"] = websocket.publication()
         if state_path is not None:
             _write_host_state(state_path, state)
             publish_locator = getattr(host, "publish_state_file", None)

@@ -61,6 +61,9 @@ class MsgType(bytes, enum.Enum):
     TERMINATED = b"X"  # v2 terminal ack: launch id, drain status, remaining, mac_t
 
 
+Message = tuple[MsgType | None, bytes]
+
+
 def pack_u64(n: int) -> bytes:
     return _U64.pack(n)
 
