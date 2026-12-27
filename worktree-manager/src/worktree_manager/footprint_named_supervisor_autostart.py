@@ -166,7 +166,20 @@ def _publish(
         os.fchmod(stream.fileno(), 0o644)
         os.fsync(stream.fileno())
         os.link(stream.name, fragment)
-    os.symlink(f"../{name}", link)
+        try:
+            os.symlink(f"../{name}", link)
+        except OSError:
+            # A concurrent enable, edit, or replacement is not ours to undo.
+            try:
+                if (
+                    not os.path.lexists(link)
+                    and os.path.samestat(os.fstat(stream.fileno()), fragment.lstat())
+                    and _read(fragment) == body
+                ):
+                    fragment.unlink()
+            except FileNotFoundError:
+                pass
+            raise
     backend._call("daemon-reload")
     effective = _show(backend, name)
     if (

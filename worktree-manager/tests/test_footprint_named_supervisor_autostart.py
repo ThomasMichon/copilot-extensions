@@ -187,6 +187,35 @@ def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup) -> No
     assert {argv[0] for argv in sd.calls} == {"is-active", "daemon-reload", "show"}
 
 
+def test_enable_link_failure_does_not_strand_the_owned_unit(
+    setup, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    link = sd.wants / selected.name
+    symlink = os.symlink
+
+    def fail_selected(source, target, *args, **kwargs):
+        if target == link:
+            assert selected.is_file()
+            raise OSError("injected failure publishing the selected enablement link")
+        return symlink(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as injected:
+        injected.setattr(os, "symlink", fail_selected)
+        reply = execute(migration.apply)
+    assert reply["outcome"] == "failed", reply
+    assert migration.read_selector(home) == "legacy"
+    assert (sd.wants / legacy.name).resolve(strict=True) == legacy
+    assert not selected.exists()
+
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "applied", reply
+    assert link.resolve(strict=True) == selected
+    assert not (sd.wants / legacy.name).exists()
+
+
 def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(setup) -> None:
     home, sd, rendered, execute = setup
     legacy = sd.legacy("older-payload")
