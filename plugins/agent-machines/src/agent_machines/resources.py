@@ -70,7 +70,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -244,6 +244,7 @@ class ResourceContext:
     platform: str
     runner: Runner = default_runner
     git_config_plan_sha256: str | None = None
+    machine: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1954,6 +1955,8 @@ def apply_resources(
     resource_types: frozenset[str] | None = None,
 ) -> list[ResourceResult]:
     """Apply every resolved resource (optionally filtered by ``only``)."""
+    if ctx.machine is None and machine:
+        ctx = replace(ctx, machine=machine)
     resolved, _ = resolve_resources(packages, machine, plat)
     overlapping = conflicting_git_config_files(resolved, ctx)
     results: list[ResourceResult] = []

@@ -95,7 +95,9 @@ class SelfUpdateResourceHandler(ResourceHandler):
             )
 
         if dry_run:
-            task = _self_update.query_task_state(resolved.id, runner=runner, home=ctx.home)
+            task = _self_update.query_task_state(
+                resolved.id, runner=runner, home=ctx.home, machine=ctx.machine,
+            )
             if task.unavailable:
                 return ResourceResult(
                     self.TYPE,
@@ -170,6 +172,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
             desired_present=desired_present,
             runner=runner,
             home=ctx.home,
+            machine=ctx.machine,
         )
         if reconcile.status == "deferred":
             return ResourceResult(

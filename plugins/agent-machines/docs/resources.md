@@ -538,7 +538,12 @@ scheduler pinned to an old version:
 - `restore --apply` treats Scheduled Task presence as ordinary machine drift:
   a newly opted-in tier is registered (or returns the same explicit
   elevate-and-retry instruction), and a newly opted-out tier is removed without
-  a separate install/uninstall step.
+  a separate install/uninstall step if the scheduler verifies an inactive,
+  owned definition for the selected machine.
+
+Restore uses the same machine selector as `self-update install` and
+`self-update status`. When restore registers a task or timer, the command it
+installs includes `--machine <machine>` for the selected machine.
 
 Linux queries and mutations use the explicit account manager and preserve
 unverified or busy registrations. Mutation may reload that entire user manager;
