@@ -90,16 +90,12 @@ class TranscriptFold:
                     try:
                         ev = json.loads(line)
                     except ValueError:
-                        # A malformed line at EOF may still be mid-flush; retain start offset and fail closed.
-                        if handle.tell() >= size:
-                            self._offset = line_start
-                            trailing_incomplete = True
-                            break
-                        self._offset = handle.tell()
-                        continue
-                    self._offset = handle.tell()
+                        self._offset = line_start
+                        return "malformed transcript record"
                     if not isinstance(ev, dict):
-                        continue
+                        self._offset = line_start
+                        return "malformed transcript record"
+                    self._offset = handle.tell()
                     self._saw_any = True
                     etype = ev.get("type")
                     raw_data = ev.get("data")

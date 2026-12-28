@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 from typing import Any
@@ -131,6 +132,35 @@ def _persist_unresolved_cleanup(
     _ensure_settlement_worker()
 
 
+def _signal_owned_posix_group(owned_pgid: int, leader_start: str) -> bool:
+    """Terminate an owned POSIX process group and confirm it is empty.
+
+    Uses ``kill_pinned_group`` while the leader is alive. If the leader has
+    already exited (``process_start_time(owned_pgid) is None``) while
+    descendants remain in ``owned_pgid``, the kernel guarantees ``owned_pgid``
+    cannot be reused while any member lives, so ``os.killpg(owned_pgid, SIGKILL)``
+    safely terminates surviving descendants without risking a reused PGID.
+    """
+    from .hosted_cleanup_pending import group_gone
+    from .procgroup import kill_pinned_group
+    from zdd.diagnostics import process_start_time
+
+    signaled = bool(kill_pinned_group(owned_pgid, leader_start))
+    if not signaled:
+        return False
+    if group_gone(owned_pgid, leader_start):
+        return True
+    # Leader exited (no birth token -> PID not reused by another process) but descendants
+    # still hold owned_pgid alive (so kernel cannot have reused the PGID).
+    if process_start_time(owned_pgid) is None:
+        getpgrp = getattr(os, "getpgrp", None)
+        killpg = getattr(os, "killpg", None)
+        if callable(getpgrp) and callable(killpg) and owned_pgid != getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                killpg(owned_pgid, getattr(signal, "SIGKILL", 9))
+    return bool(group_gone(owned_pgid, leader_start))
+
+
 def _posix_group_confirmed_gone(owned_pgid: int, leader_start: str | None) -> bool:
     """Return True only when the POSIX process group is positively confirmed empty."""
     if isinstance(leader_start, str) and leader_start:
@@ -195,10 +225,8 @@ def settle_unresolved_cleanups(
                 if isinstance(owned_pgid, int) and owned_pgid > 1:
                     if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                         if isinstance(leader_start, str) and leader_start:
-                            from .procgroup import kill_pinned_group
-
                             with contextlib.suppress(Exception):
-                                kill_pinned_group(owned_pgid, leader_start)
+                                _signal_owned_posix_group(owned_pgid, leader_start)
                         if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                             continue
                 if proc is not None and getattr(proc, "returncode", None) is None:
@@ -244,9 +272,6 @@ async def cleanup_end_subprocess(
     ``job_settled=True`` across retries once ``terminate_and_wait`` has already
     confirmed the Job empty and closed its handle.
     """
-    from .hosted_cleanup_pending import group_gone
-    from .procgroup import kill_pinned_group
-
     state = cleanup_state if cleanup_state is not None else {"job_settled": False}
     try:
         if sys.platform == "win32":
@@ -272,9 +297,7 @@ async def cleanup_end_subprocess(
                 if isinstance(leader_start, str) and leader_start:
                     cleaned = False
                     for attempt in range(3):
-                        signaled = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
-                        gone = bool(await asyncio.to_thread(group_gone, owned_pgid, leader_start)) if signaled else False
-                        if signaled and gone:
+                        if await asyncio.to_thread(_signal_owned_posix_group, owned_pgid, leader_start):
                             cleaned = True
                             break
                         if attempt < 2:

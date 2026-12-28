@@ -1490,3 +1490,16 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert not stop_path.exists()
     preserved = psmux_restore_store.load_last_live("wt-alpha", project="example")
     assert preserved is not None and preserved["head_session_id"] == "sess-observer-newer"
+
+    # 7. Malformed interior JSON record after session.idle fails closed without advancing past it!
+    state["clients"] = 0
+    events_path.write_text(
+        json.dumps({"type": "session.idle"})
+        + "\n{corrupt interior record\n"
+        + json.dumps({"type": "assistant.idle", "agentId": "sub-1"})
+        + "\n",
+        encoding="utf-8",
+    )
+    r_mal = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_mal["ok"] is False
+    assert r_mal["code"] == "native_end_busy"

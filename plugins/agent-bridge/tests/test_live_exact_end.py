@@ -1080,13 +1080,40 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     assert job_closed[0] is True
     assert pinned_calls == [(5555, "birth-5555")]
 
-    # 1b. Exited leader with surviving descendant (group_gone=False) must return False!
+    # 1b. Exited leader with surviving descendant (group_gone=False):
+    # - When process_start_time(5555) is None (leader exited, NOT reused) and os.killpg
+    #   terminates the surviving descendant, cleanup succeeds!
+    # - When group still refuses to exit after killpg, cleanup returns False.
     monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: False)
+    monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: None)
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.getpgrp", lambda: 1, raising=False)
+    killpg_hits: list[int] = []
+
+    def _surviving_killpg(pgid: int, _sig: int) -> None:
+        killpg_hits.append(pgid)
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.killpg", _surviving_killpg, raising=False)
     assert asyncio.run(
         live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
         )
     ) is False
+    assert 5555 in killpg_hits  # Safely signaled surviving descendants after leader exit!
+
+    # Now let killpg clear the surviving descendant so group_gone flips True on next check!
+    descendant_alive = [True]
+
+    def _clearing_killpg(pgid: int, _sig: int) -> None:
+        if pgid == 5555:
+            descendant_alive[0] = False
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.killpg", _clearing_killpg, raising=False)
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: not descendant_alive[0])
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(
+            exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
+        )
+    ) is True
     monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: True)
 
     # 1c. Still-running child whose wait() times out must return False (never report cleanup success).
@@ -1766,6 +1793,10 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
         "INSERT INTO live_session_aliases(alias_session_id, target_session_id, created_at) VALUES (?,?,?)",
         ("s-old-end", "s-cur-end", time.time()),
     )
+    # Undelivered exact_session=1 message on retired alias must be cleaned up on end without --if-idle
+    # even when the current row self-deregisters during graceful exit!
+    alias_msg_id = tmp_db.enqueue_live_message("s-old-end", sender="peer", body="stale-alias-msg", now=time.time())
+    tmp_db.execute_write("UPDATE live_messages SET exact_session=1 WHERE id=?", (alias_msg_id,))
 
     async def deregister_during_end(**_kw: Any) -> dict[str, Any]:
         tmp_db.deregister_live_session("s-cur-end", pid=12345, process_started_at=1700000000.0)
@@ -1776,14 +1807,24 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
 
     monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", deregister_during_end)
     with TestClient(_make_app(tmp_db)) as api:
-        ended = api.post("/api/v1/live-sessions/s-cur-end/end/exact", json={"worktree_id": "wt-aend", "if_idle": True})
+        ended = api.post("/api/v1/live-sessions/s-cur-end/end/exact", json={"worktree_id": "wt-aend"})
         assert ended.status_code == 200
+        assert tmp_db.execute_read("SELECT id FROM live_messages WHERE id=?", (alias_msg_id,)) == []
         late_alias_end = api.post(
             "/api/v1/live-sessions",
             json={"session_id": "s-old-end", "worktree_id": "wt-aend", "pid": 12345, "process_started_at": 1700000000.0},
         )
         assert late_alias_end.status_code == 409
         assert late_alias_end.json()["detail"]["reason"] == "taken-over"
+
+    # 4. Malformed interior JSON record in events.jsonl fails closed in transcript_busy_reason!
+    bad_tx = Path(tmp_db.db_path).parent / "state-bad-tx"
+    (bad_tx / "s-bad-tx").mkdir(parents=True)
+    (bad_tx / "s-bad-tx" / "events.jsonl").write_text(
+        json.dumps({"type": "session.idle"}) + "\n{bad json\n" + json.dumps({"type": "assistant.idle", "agentId": "sub"}) + "\n",
+        encoding="utf-8",
+    )
+    assert live_state.transcript_busy_reason("s-bad-tx", state_dir=bad_tx) == "malformed transcript record"
 
 
 def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_before_helper(

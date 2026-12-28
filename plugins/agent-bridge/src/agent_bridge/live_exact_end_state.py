@@ -607,7 +607,6 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         busy = False
         saw_any = False
         trailing_incomplete = False
-        size = events_path.stat().st_size
         with events_path.open("rb") as handle:
             while True:
                 raw_line = handle.readline()
@@ -622,12 +621,9 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                 try:
                     ev = json.loads(line)
                 except ValueError:
-                    if handle.tell() >= size:
-                        trailing_incomplete = True
-                        break
-                    continue
+                    return "malformed transcript record"
                 if not isinstance(ev, dict):
-                    continue
+                    return "malformed transcript record"
                 saw_any = True
                 etype = ev.get("type")
                 raw_data = ev.get("data")
@@ -771,20 +767,22 @@ def retire_live_session_exact(
                         "DELETE FROM live_sessions WHERE session_id=?",
                         (session_id,),
                     )
-                cur_msg = conn.execute(
-                    "DELETE FROM live_messages WHERE session_id=? "
-                    "AND delivered_at IS NULL AND consumed_at IS NULL "
-                    "AND disposition_json IS NULL AND runtime_custody_json IS NULL "
-                    "AND handoff_json IS NULL AND producer_target_json IS NULL "
-                    "AND kind != 'control:answer-question'",
-                    (session_id,),
-                )
-                dropped_messages = int(cur_msg.rowcount or 0)
-                conn.execute(
-                    "DELETE FROM live_session_aliases WHERE alias_session_id=? "
-                    "OR target_session_id=?",
-                    (session_id, session_id),
-                )
+            all_scope_ids = tuple(dict.fromkeys((session_id, *retired_aliases)))
+            scope_placeholders = ",".join("?" * len(all_scope_ids))
+            cur_msg = conn.execute(
+                f"DELETE FROM live_messages WHERE session_id IN ({scope_placeholders}) "
+                "AND delivered_at IS NULL AND consumed_at IS NULL "
+                "AND disposition_json IS NULL AND runtime_custody_json IS NULL "
+                "AND handoff_json IS NULL AND producer_target_json IS NULL "
+                "AND kind != 'control:answer-question'",
+                all_scope_ids,
+            )
+            dropped_messages = int(cur_msg.rowcount or 0)
+            conn.execute(
+                f"DELETE FROM live_session_aliases WHERE alias_session_id IN ({scope_placeholders}) "
+                f"OR target_session_id IN ({scope_placeholders})",
+                (*all_scope_ids, *all_scope_ids),
+            )
             if not release_assignment:
                 # Preserve exact stopped-incarnation evidence for current AND retired aliases
                 # so a delayed heartbeat from the stopped process cannot recreate it as live
