@@ -133,10 +133,11 @@ identities. Neither command proves another machine or cloud synchronization.
 Setup and verification refuse conflicting explicit file/legacy argv overrides.
 Resolve those deliberately, preserving the old configuration until the user
 chooses the source. Existing explicit nonempty `AGENT_WORKTREES_IDENTITY_KEY`
-still wins for normal reads; explicit `AGENT_WORKTREES_IDENTITY_VAULT_ARGV`
+still wins for normal reads; nonblank `AGENT_WORKTREES_IDENTITY_VAULT_ARGV`
 and its `AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` retain legacy ambient-selection
-semantics and take precedence over persisted setup. Without either explicit
-override, the persisted source is used. A selected source's failure never falls
+semantics and take precedence over persisted setup. Empty or whitespace-only
+argv is treated as unset; malformed nonblank argv still fails closed. Without
+either explicit override, the persisted source is used. A selected source's failure never falls
 back to a different legacy key. With no selected source, legacy OneDrive file
 discovery remains available.
 
