@@ -104,7 +104,7 @@ def test_optional_capture_import_failure_does_not_catch_native_body(
     monkeypatch.delenv("COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING", raising=False)
     primary = RuntimeError("native body failure")
     with pytest.raises(RuntimeError) as caught:
-        with guardian._diagnostic_capture(helper) as (destinations, warn):
+        with guardian._diagnostic_capture(helper, agent_procutil) as (destinations, warn):
             assert destinations == {}
             warn()
             raise primary

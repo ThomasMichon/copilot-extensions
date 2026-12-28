@@ -4846,6 +4846,9 @@ For retained Windows installers, console forwarding is best-effort even when
 archival is disabled. A failed relay is detached and reaped, and incomplete
 forwarding adds a fixed warning to the returned stderr. This warning does not
 replace the producer's exit, readiness, or publication receipt.
+The guardian signals captured child activity separately from forwarding, so
+relay loss does not expire the caller's quiet window while the child is still
+producing output. The absolute execution deadline still applies.
 `presentation-loss.json` and
 `COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING=1` distinguish that loss
 from capture failure and preserve the primary native result. These records do

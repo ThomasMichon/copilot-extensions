@@ -107,7 +107,9 @@ def test_windows_application_keeps_producer_result_after_receiptless_relay_exit(
     assert marker in sources[member]
     fault = sources[member].replace(marker, b'''
 def _copy(parent_pid):
-    if sys.stdin.buffer.read1(4096):
+    if first := sys.stdin.buffer.readline():
+        os.write(1, first)
+    if sys.stdin.buffer.readline():
         Path(os.environ["INSTALLER_TEST_RELAY_SIGNAL"]).touch()
         os._exit(1)
     return 0
@@ -125,13 +127,16 @@ def _copy(parent_pid):
     child_source = """
 import json, pathlib, sys, time
 gate, slot, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+print("started", flush=True)
 print("staged", flush=True)
 deadline = time.monotonic() + 8
 while not gate.exists():
     if time.monotonic() >= deadline:
         raise SystemExit(29)
     time.sleep(.01)
-time.sleep(.25)
+for _ in range(13):
+    print("still working", flush=True)
+    time.sleep(.2)
 if mode == "success":
     (slot / "install-success.json").write_text(json.dumps({"state": "installed", "version": slot.name}))
 raise SystemExit(23 if mode == "failed" else 0)
@@ -145,7 +150,7 @@ raise SystemExit(23 if mode == "failed" else 0)
         ):
             results.append(process.run_owned(
                 [sys.executable, "-I", "-B", "-c", child_source, str(signal), str(candidate), producer],
-                cwd=candidate, env=env, timeout=12, procutil=procutil,
+                cwd=candidate, env=env, timeout=2, procutil=procutil,
                 construction_fd=descriptor, runtime_root=fixture.root,
                 runtime_version=candidate.name, runtime_path=runtime_path, guardian_sources=sources,
                 output_fds={"stderr": output.fileno()},
