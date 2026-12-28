@@ -18,11 +18,11 @@ _PLUGIN = Path(__file__).resolve().parents[1]
 _POWERSHELL_DETACH = re.compile(r"Set-Location\b|\$ExecutionContext\.SessionState\.Path\.SetLocation\(")
 
 
-def _hooks() -> list[dict[str, object]]:
+def _hooks() -> list[tuple[str, dict[str, object]]]:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     return [
-        hook
-        for entries in hooks["hooks"].values()
+        (event, hook)
+        for event, entries in hooks["hooks"].items()
         for hook in entries
     ]
 
@@ -72,7 +72,20 @@ def _assert_powershell_dispatch_after_detach(
 
 def test_every_hook_leaves_payload_cwd_before_running_script() -> None:
     native_entry = (_PLUGIN / "scripts" / "pre-tool-hook.ps1").read_text("utf-8")
-    for hook in _hooks():
+    for event, hook in _hooks():
+        if "exec" in hook:
+            assert event in {"preToolUse", "postToolUse"}
+            assert hook["exec"] == "cmd" and hook["matcher"] == "powershell|pwsh"
+            assert hook["args"] == [
+                "/d", "/v:on", "/c",
+                f"cd /d !COPILOT_PLUGIN_ROOT! && scripts\\tool-hook.cmd {event} & exit /b 0",
+            ]
+            cmd = (_PLUGIN / "scripts" / "tool-hook.cmd").read_text("utf-8")
+            detach = cmd.index('cd /d "%USERPROFILE%" 2>nul || cd /d "%SystemDrive%\\" 2>nul')
+            assert detach < cmd.index('"%PY%" %PYARGS% -S')
+            assert detach < cmd.index('-File "%~dp0tool-hook-fallback.ps1"')
+            assert "powershell" not in hook and "bash" not in hook
+            continue
         powershell = str(hook["powershell"])
         bash = str(hook["bash"])
         _assert_powershell_dispatch_after_detach(powershell, native_entry=native_entry)
