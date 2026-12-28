@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify in monitor-agent-fleet that mux/cache presence proves neither alive nor busy on its own, fresh live/idle/turn/mux state comes from core agent-bridge and agent-worktrees services while fleet-steward-ledger tracks steward prose, consumer adapters carry only assertiveness overrides and venue-specific inventory, and stewards prompt workers directly and read their user-oriented responses directly through the selected messaging owner without requiring ping-backs.",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

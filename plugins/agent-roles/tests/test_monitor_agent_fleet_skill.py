@@ -19,10 +19,12 @@ def test_monitor_is_discoverable_without_activating_supervision() -> None:
     frontmatter = re.match(r"---\n(.*?)\n---\n", text, re.S)
     assert frontmatter is not None
     assert f"name: {SKILL.name}\n" in frontmatter.group(1)
-    description = frontmatter.group(1).split("description: >-", 1)[1]
+    desc_match = re.search(r"^description:\s*(.+)$", frontmatter.group(1), re.M)
+    assert desc_match is not None
+    description = desc_match.group(1).strip().strip("'\"")
     assert 0 < len(description) <= 1024
     assert len(text[frontmatter.end():].splitlines()) < 500
-    assert "task master" in description
+    assert "fleet-monitor" in description
     assert "Default to one **read-only** sweep" in text
     assert "**messages sent: none**" in text
     assert "does not authorize messages now" in text
@@ -953,5 +955,47 @@ def test_verified_merged_worktree_native_finalization_and_removal_guidance() -> 
     assert "--include-unused" in worktree_skill
     assert "--include-conversations" in worktree_skill
     assert "--force" in worktree_skill
+
+
+def test_alive_vs_busy_core_ownership_and_direct_prompt_read_protocol() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill = flat(SKILL / "SKILL.md")
+    readers = flat(SKILL / "references" / "fabric-readers.md")
+    steering = flat(SKILL / "references" / "steering.md")
+    ledger_ref = flat(SKILL / "references" / "hub-and-spoke-ledger.md")
+
+    for term in (
+        "Alive is not busy; read fresh state from core services.",
+        "Require current core-service liveness evidence separately from busy/idle turn state",
+        "Prompt directly and read responses directly — no ping-backs.",
+    ):
+        assert term in skill, term
+
+    for term in (
+        "fleet caches retain dormant/finalized rows and Worktrees retains failed mux panes",
+        "Require current core-service liveness evidence separately from busy/idle turn state",
+        "inspect the mux pane read-only for final status",
+        "Core-service ownership of runtime state:",
+        "Do not build parallel runtime state machines in `fleet-steward-ledger` or consumer adapters",
+    ):
+        assert term in readers, term
+
+    for term in (
+        "Direct prompt-and-read protocol (no worker ping-backs required).",
+        "read its user-oriented responses directly through the selected messaging owner (Bridge `result` / `read` for Bridge-backed targets, or native response/history access otherwise)",
+        "Inspect live turn state / mux status when `last_activity_at` does not advance",
+    ):
+        assert term in steering, term
+
+    for term in (
+        "The ledger tracks steward prose; core services own fresh runtime state.",
+        "All idle, turn, live, status, and mux readings come fresh from `agent-worktrees` and `agent-bridge`",
+        "requiring current core-service liveness evidence separately from busy state",
+        "Consumer adapters should carry only assertiveness overrides",
+    ):
+        assert term in ledger_ref, term
+
 
 
