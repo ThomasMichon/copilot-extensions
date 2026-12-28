@@ -453,24 +453,20 @@ def test_pending_installation_does_not_substitute_case_distinct_requested_root(
         def is_dir(self) -> bool:
             return True
 
-        def __eq__(self, other: object) -> bool:
-            return isinstance(other, PureWindowsPath) and str(self) == str(other)
-
-        def __hash__(self) -> int:
-            return hash(str(self))
-
     monkeypatch.setattr(targets, "Path", _FakePath)
     fake_requested = _FakePath(str(requested))
     fake_owner = _FakePath(str(recorded_owner))
     fake_target = _FakePath(str(target))
-    assert len({fake_requested, fake_owner}) == 2
+    # PureWindowsPath equality is case-insensitive, so a set would collapse these two
+    # entries; passing a tuple/collection preserves both distinct case-sensitive roots.
+    assert fake_requested == fake_owner
 
     # When only the differently-cased requested root is supported, reject the journal.
     with pytest.raises(ValueError, match="unsupported installation root"):
         targets.pending_installation(
             fake_requested,  # type: ignore[arg-type]
             [fake_target],  # type: ignore[list-item]
-            {fake_requested},  # type: ignore[arg-type]
+            (fake_requested,),  # type: ignore[arg-type]
             runtime._runtime_component("versioned_runtime_publication"),
             load_journal=lambda _p, _pub: (object(), fake_record),
             check_parents=lambda _p: None,
@@ -481,14 +477,14 @@ def test_pending_installation_does_not_substitute_case_distinct_requested_root(
     bound_root, records = targets.pending_installation(
         fake_requested,  # type: ignore[arg-type]
         [fake_target],  # type: ignore[list-item]
-        {fake_requested, fake_owner},  # type: ignore[arg-type]
+        (fake_requested, fake_owner),  # type: ignore[arg-type]
         runtime._runtime_component("versioned_runtime_publication"),
         load_journal=lambda _p, _pub: (object(), fake_record),
         check_parents=lambda _p: None,
     )
     assert str(bound_root) == str(recorded_owner)
     assert str(bound_root) != str(requested)
-    assert list(records) == [fake_target]
+    assert [str(p) for p in records] == [str(fake_target)]
 
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -53,7 +53,7 @@ def check_local_journal_bindings(
 
 
 def pending_installation(
-    requested: Path, targets: list[Path], supported: set[Path], publication: ModuleType, *,
+    requested: Path, targets: list[Path], supported: Collection[Path], publication: ModuleType, *,
     load_journal: Callable[[Path, ModuleType], tuple[Any, dict[str, Any]]],
     check_parents: Callable[[Path], None],
 ) -> tuple[Path, dict[Path, dict[str, Any]]]:

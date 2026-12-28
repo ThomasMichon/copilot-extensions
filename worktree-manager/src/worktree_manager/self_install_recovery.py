@@ -873,7 +873,7 @@ def settle_pending_manager_publication(
     runtime = installer.runtime
     publication = runtime._runtime_component("versioned_runtime_publication")
     home = Path(os.environ.get("USERPROFILE") or Path.home()).absolute()
-    supported = {root, home / ".worktree-manager", home / ".copilot-extensions" / "apps" / "worktree-manager"}
+    supported = (root, home / ".worktree-manager", home / ".copilot-extensions" / "apps" / "worktree-manager")
     with publication.target_leases(root, seed):
         bound_root, records = pending_installation(
             root, seed, supported, publication, load_journal=_load_journal, check_parents=check_provider_registry_parents,
