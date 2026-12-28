@@ -1,0 +1,9 @@
+{
+  "comment": "Keep the closeout replay observer aligned with the owning queue argument.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

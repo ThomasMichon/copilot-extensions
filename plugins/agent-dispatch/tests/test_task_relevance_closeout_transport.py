@@ -7,16 +7,23 @@ import subprocess
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agent_dispatch.assignment_workspace import AssignmentWorkspace, RelationshipWriter
 from agent_dispatch.coordinator import create_app
-from agent_dispatch.queue import Status
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
+from agent_dispatch.queue_records import SpawnReservation, Status, TaskError
 from agent_dispatch.task_scope import TASK_SCOPE_HEADER, mint_task_scope_token
+from tests import test_task_relevance_binding as bindings
 from tests import test_task_relevance_closeout_ack as acknowledgements
 from tests import test_task_relevance_closeout_readiness as readiness
-from tests.test_assignment_relationships import independent_readiness as independent_readiness
+from tests.test_assignment_relationships import GroundOwner, independent_readiness as independent_readiness, start_managed
+from tests.test_task_relevance import report
 
 managed_assignment = readiness.managed_assignment
 assignment = readiness.assignment
@@ -25,13 +32,13 @@ finalized = acknowledgements.finalized
 
 
 class BoundGroundOwner:
-    def __init__(self, owner: readiness.GroundOwner) -> None:
+    def __init__(self, owner: GroundOwner) -> None:
         self.owner = owner
 
     def bind_request(
-        self, _: dict, *, authority_guard: Callable[[], None] | None = None,
-    ) -> Callable:
-        def write(workspace: object, operation: str, payload: dict) -> dict:
+        self, _: dict[str, Any], *, authority_guard: Callable[[], None] | None = None,
+    ) -> RelationshipWriter:
+        def write(workspace: AssignmentWorkspace, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
             if authority_guard is not None:
                 authority_guard()
             return self.owner(workspace, operation, payload)
@@ -39,9 +46,9 @@ class BoundGroundOwner:
         return write
 
 
-def api(value: readiness.Ready, **options: object) -> TestClient:
-    if isinstance(value[0]._relationship_writer, readiness.GroundOwner):
-        value[0]._relationship_writer = BoundGroundOwner(value[1])
+def api(value: readiness.Ready, *, wake_is_active: Callable[[], bool] | None = None) -> TestClient:
+    if isinstance(value[0]._relationship_writer, GroundOwner):
+        value[0]._relationship_writer = cast(RelationshipWriter, BoundGroundOwner(value[1]))
     return TestClient(
         create_app(
             value[0],
@@ -49,7 +56,7 @@ def api(value: readiness.Ready, **options: object) -> TestClient:
             control_token="control",
             enable_mcp=False,
             verification_interval=0,
-            **options,
+            wake_is_active=wake_is_active,
         )
     )
 
@@ -58,22 +65,34 @@ def path(value: readiness.Ready, suffix: str = "") -> str:
     return f"/tasks/{value[3].id}/relevance-closeout{suffix}"
 
 
-def body(value: readiness.Ready) -> dict:
+def _task(queue: TaskQueue, task_id: str) -> Task:
+    task = queue.get(task_id)
+    assert task is not None
+    return task
+
+
+def _reservation(queue: TaskQueue, task_id: str) -> SpawnReservation:
+    reservation = queue.latest_reservation(task_id)
+    assert reservation is not None
+    return reservation
+
+
+def body(value: readiness.Ready) -> dict[str, Any]:
     return {
         "version": 1,
         "request_id": "closed-source",
         "worker_id": value[2].worker_id,
         "native_id": "native",
-        "expected_generation": value[0].get(value[3].id).generation,
+        "expected_generation": _task(value[0], value[3].id).generation,
     }
 
 
 def headers(value: readiness.Ready, **overrides: object) -> dict[str, str]:
-    arguments = {
+    arguments: dict[str, Any] = {
         "task_id": value[3].id,
         "worker_id": value[2].worker_id,
         "owner_session_id": "native",
-        "generation": value[0].get(value[3].id).generation,
+        "generation": _task(value[0], value[3].id).generation,
         "epoch": 0,
         **overrides,
     }
@@ -85,14 +104,14 @@ def test_original_owner_prepares_without_abandoning_or_releasing_native(
 ) -> None:
     client = api(ready)
     auth = headers(ready)
-    before = ready[0].get(ready[3].id)
+    before = _task(ready[0], ready[3].id)
     response = client.post(path(ready, "/prepare"), json=body(ready), headers=auth)
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["protocol"] == "task_relevance_closeout/v1"
     assert result["result"]["relationship"]["state"] == "closed"
     assert ready[0].get(ready[3].id) == before
-    assert not ready[0].latest_reservation(before.id).release_requested
+    assert not _reservation(ready[0], before.id).release_requested
     assert client.get(path(ready), headers=auth).json()["result"]["readiness"]
     assert client.get("/health", headers=auth).status_code == 403
 
@@ -105,20 +124,27 @@ def test_finish_and_lost_reply_replay_emit_terminal_hooks_once(
 
     client = api(finalized)
     auth, arguments = headers(finalized), body(finalized)
-    calls: list[tuple[dict, bool]] = []
-    events: list[dict] = []
+    calls: list[tuple[str, bool]] = []
+    events: list[dict[str, Any]] = []
+
+    def record_release(task: dict[str, object], *, cancel_pending: bool, queue: TaskQueue) -> None:
+        assert queue is finalized[0]
+        task_id = task["id"]
+        assert isinstance(task_id, str)
+        calls.append((task_id, cancel_pending))
+
     monkeypatch.setattr(
         handoff_claim_release,
         "release_if_handoff",
-        lambda task, *, cancel_pending: calls.append((task, cancel_pending)),
+        record_release,
     )
-    monkeypatch.setattr(client.app.state.bus, "publish", events.append)
+    monkeypatch.setattr(cast(FastAPI, client.app).state.bus, "publish", events.append)
     first = client.post(path(finalized, "/finish"), json=arguments, headers=auth)
     assert first.status_code == 200, first.text
     assert first.json()["result"]["status"] == Status.ABANDONED
     assert set(first.json()["result"]) == {"id", "status", "generation"}
 
-    def unexpected(*_: object) -> dict:
+    def unexpected(*_: object) -> dict[str, Any]:
         raise AssertionError("terminal retries must not reobserve the workspace")
 
     monkeypatch.setattr(pool_decline_observation, "observe", unexpected)
@@ -126,9 +152,9 @@ def test_finish_and_lost_reply_replay_emit_terminal_hooks_once(
     second = restarted.post(path(finalized, "/finish"), json=arguments, headers=auth)
     assert second.status_code == 200 and second.json() == first.json()
     assert restarted.get(path(finalized), headers=auth).json()["result"]["acknowledgement"]
-    assert len(calls) == 1 and calls[0][1] is True
+    assert calls == [(finalized[3].id, True)]
     assert [event["type"] for event in events] == ["task.abandoned"]
-    assert not finalized[0].latest_reservation(finalized[3].id).release_requested
+    assert not _reservation(finalized[0], finalized[3].id).release_requested
     for suffix in ("", "/payload"):
         assert restarted.get(f"/tasks/{finalized[3].id}{suffix}", headers=auth).status_code == 403
     assert (
@@ -143,7 +169,7 @@ def test_finish_and_lost_reply_replay_emit_terminal_hooks_once(
 
 @pytest.mark.parametrize("submitted", [False, True])
 def test_captured_owner_can_close_out_unassigned_or_submitted_work(
-    assignment: readiness.bindings.Assignment,
+    assignment: bindings.Assignment,
     independent_readiness: None,
     monkeypatch: pytest.MonkeyPatch,
     submitted: bool,
@@ -151,18 +177,18 @@ def test_captured_owner_can_close_out_unassigned_or_submitted_work(
     from agent_dispatch import pool_decline_observation, submission_readiness_observation
 
     queue, owner, workspace, task = assignment
-    readiness.start_managed(queue, workspace, task)
+    cast(Callable[[TaskQueue, AssignmentWorkspace, Task], None], start_managed)(queue, workspace, task)
     if submitted:
         queue.complete(task.id, workspace.worker_id, result={"done": True})
-        assert queue.get(task.id).status == Status.SUBMITTED
-    readiness.report(queue, task.id, scope=readiness.bindings._scope(queue, task.id))
+        assert _task(queue, task.id).status == Status.SUBMITTED
+    report(queue, task.id, scope=bindings._scope(queue, task.id))
     monkeypatch.setattr(submission_readiness_observation, "observe", lambda *_: {"ready": True})
     monkeypatch.setattr(
         pool_decline_observation,
         "observe",
         lambda *_: {"status": "finalized", "creation_nonce": workspace.creation_nonce},
     )
-    value = queue, owner, workspace, task, []
+    value: readiness.Ready = queue, owner, workspace, task, []
     auth, client = headers(value), api(value)
     readiness.prepare(queue, workspace, task)
     if not submitted:
@@ -195,7 +221,7 @@ def test_authority_is_rechecked_after_independent_owner_io(
     guard = Guard()
     queue, owner, workspace, task, _ = ready
     client, auth, arguments = api(ready), headers(ready), body(ready)
-    client.app.state.task_fencing_guard = guard
+    cast(FastAPI, client.app).state.task_fencing_guard = guard
     if boundary == "finalization":
         assert client.post(path(ready, "/prepare"), json=arguments, headers=auth).status_code == 200
     before_closes = sum(operation == "close" for operation, _ in owner.calls)
@@ -212,14 +238,14 @@ def test_authority_is_rechecked_after_independent_owner_io(
     if boundary == "readiness":
         observe = submission_readiness_observation.observe
 
-        def observe_readiness(*args: object) -> dict:
-            result = observe(*args)
+        def observe_readiness(request: dict[str, Any], allocation: dict[str, Any], claim_ref: str) -> dict[str, Any]:
+            result = observe(request, allocation, claim_ref)
             invalidate()
             return result
 
         monkeypatch.setattr(submission_readiness_observation, "observe", observe_readiness)
     elif boundary == "claim":
-        def before_reply(operation: str, _: dict) -> None:
+        def before_reply(operation: str, _: dict[str, Any]) -> None:
             if operation == "inspect":
                 invalidate()
 
@@ -230,7 +256,7 @@ def test_authority_is_rechecked_after_independent_owner_io(
 
         records: list[list[str]] = []
 
-        def capture(argv: list[str], **options: object) -> subprocess.CompletedProcess:
+        def capture(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             if "capabilities" in argv:
                 result = support()
             elif "record" in argv:
@@ -243,19 +269,22 @@ def test_authority_is_rechecked_after_independent_owner_io(
                 }}
             else:
                 operation = argv[argv.index("resource-relationship") + 1]
-                result = owner(workspace, operation, json.loads(options["input_text"]))
+                input_text = options["input_text"]
+                assert isinstance(input_text, str)
+                result = owner(workspace, operation, json.loads(input_text))
                 result["writer_identity"] = dict(WRITER_IDENTITY)
             return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
 
         monkeypatch.setattr(assignment_relationship_owner, "run_background_capture", capture)
+
+        def admit_request(_workspace: AssignmentWorkspace, _identity: dict[str, Any], original: dict[str, Any]) -> None:
+            queue._admit_original_relationship_request(original)
+
         queue._relationship_writer = assignment_relationship_owner.WorktreeRelationshipWriter(
-            ["selected"], admit_workspace=lambda *_: None,
-            admit_request=lambda _workspace, _identity, original: (
-                queue._admit_original_relationship_request(original)
-            ),
+            ["selected"], admit_workspace=lambda *_: None, admit_request=admit_request,
         )
     else:
-        def observe_finalized(*_: object) -> dict:
+        def observe_finalized(*_: object) -> dict[str, Any]:
             invalidate()
             return {"status": "finalized", "creation_nonce": workspace.creation_nonce}
 
@@ -267,8 +296,8 @@ def test_authority_is_rechecked_after_independent_owner_io(
         headers=auth,
     )
     assert response.status_code == (403 if invalidation == "epoch" else 401), response.text
-    assert queue.get(task.id).status == Status.STARTED
-    assert not queue.latest_reservation(task.id).release_requested
+    assert _task(queue, task.id).status == Status.STARTED
+    assert not _reservation(queue, task.id).release_requested
     assert sum(operation == "close" for operation, _ in owner.calls) == before_closes
     closeout = queue.relevance_snapshot(task.id)["closeout"]
     assert closeout.get("acknowledgement") is None
@@ -312,7 +341,8 @@ def test_opaque_writer_cannot_silently_drop_closeout_authority(
     result = response.json()["result"]["relationship"]
     assert result["state"] == "retained" and "request-bound closeout authority" in result["error"]
     assert sum(operation == "close" for operation, _ in ready[1].calls) == closes
-    assert ready[0].task_relationship(ready[3].id)["state"] == "bound"
+    relationship = ready[0].task_relationship(ready[3].id)
+    assert relationship is not None and relationship["state"] == "bound"
 
 
 @pytest.mark.parametrize(
@@ -327,14 +357,15 @@ def test_opaque_writer_cannot_silently_drop_closeout_authority(
 )
 def test_scoped_closeout_refuses_foreign_stale_or_expired_authority(
     ready: readiness.Ready,
-    change: dict,
+    change: dict[str, Any],
 ) -> None:
     response = api(ready).post(
         path(ready, "/prepare"), json=body(ready), headers=headers(ready, **change)
     )
     assert response.status_code in {401, 403}
     assert not ready[4]
-    assert ready[0].task_relationship(ready[3].id)["state"] == "bound"
+    relationship = ready[0].task_relationship(ready[3].id)
+    assert relationship is not None and relationship["state"] == "bound"
 
 
 @pytest.mark.parametrize(
@@ -407,7 +438,7 @@ def test_existing_trusted_bearers_can_use_the_conditional_provider(
 )
 def test_strict_wire_cannot_supply_proof_or_guess_a_version(
     ready: readiness.Ready,
-    change: dict,
+    change: dict[str, Any],
 ) -> None:
     response = api(ready).post(
         path(ready, "/prepare"),
@@ -424,10 +455,11 @@ def test_drain_and_superseded_epoch_preserve_custody(ready: readiness.Ready) -> 
             return epoch >= 1
 
     client = api(ready)
-    client.app.state.task_fencing_guard = Guard()
+    app = cast(FastAPI, client.app)
+    app.state.task_fencing_guard = Guard()
     assert client.get(path(ready), headers=headers(ready)).status_code == 403
-    client.app.state.task_fencing_guard = None
-    client.app.state.drain_gate.set_draining(True)
+    app.state.task_fencing_guard = None
+    app.state.drain_gate.set_draining(True)
     response = client.post(path(ready, "/prepare"), json=body(ready), headers=headers(ready))
     assert response.status_code == 409 and "draining" in response.text
     assert not ready[4]
@@ -447,9 +479,7 @@ def test_finish_does_not_treat_preparation_as_finalization(
 ) -> None:
     from agent_dispatch import pool_decline_observation
 
-    def blocked(*_: object) -> dict:
-        from agent_dispatch.queue import TaskError
-
+    def blocked(*_: object) -> dict[str, Any]:
         raise TaskError("workspace is not finalized")
 
     client, auth = api(ready), headers(ready)
@@ -457,7 +487,7 @@ def test_finish_does_not_treat_preparation_as_finalization(
     assert client.post(path(ready, "/prepare"), json=body(ready), headers=auth).status_code == 200
     response = client.post(path(ready, "/finish"), json=body(ready), headers=auth)
     assert response.status_code == 409 and "not finalized" in response.text
-    assert ready[0].get(ready[3].id).status == Status.STARTED
+    assert _task(ready[0], ready[3].id).status == Status.STARTED
 
 
 def test_passive_coordinator_refuses_closeout_before_observation(ready: readiness.Ready) -> None:
