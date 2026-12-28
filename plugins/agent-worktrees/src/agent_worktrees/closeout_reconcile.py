@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from contextlib import ExitStack
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -219,10 +220,22 @@ def target_worktree_is_proven_local(
     return target.worktree_id == parsed.worktree_id and target.repo == parsed.project
 
 
+def _claim_reserved_or_unverifiable(
+    record: tracking.WorktreeRecord,
+    claim: tracking_claims.ResourceClaim,
+) -> bool:
+    if claim.handoff_bundle:
+        return True
+    try:
+        return bool(tracking_claims.claim_handoff_reservation(record, claim))
+    except Exception:
+        return True
+
+
 def _worktree_positively_inactive(
     record: tracking.WorktreeRecord,
     *,
-    allow_missing_session_dir: bool = False,
+    verified_absent_session_ids: frozenset[str] = frozenset(),
 ) -> tuple[bool, str]:
     try:
         live = sessions.verify_worktree_active(record, strict=True)
@@ -234,15 +247,26 @@ def _worktree_positively_inactive(
         return False, "worktree has live mux shell"
     if live.probes_ok:
         return True, ""
-    if allow_missing_session_dir:
-        # When the registered session directory is positively absent, strict
-        # session-binding probes can degrade probes_ok; verify mux absence strictly.
-        try:
-            if sessions.has_mux_session(record.worktree_id, strict=True):
+    if not getattr(live, "mux_probe_ok", True):
+        return False, "mux presence probe unavailable"
+    if verified_absent_session_ids and record.sessions:
+        remaining = [
+            entry for entry in record.sessions
+            if entry.session_id not in verified_absent_session_ids
+        ]
+        if len(remaining) < len(record.sessions):
+            filtered = copy.copy(record)
+            filtered.sessions = remaining
+            try:
+                rechecked = sessions.verify_worktree_active(filtered, strict=True)
+            except Exception as exc:
+                return False, f"filtered liveness probe failed: {exc}"
+            if rechecked.active:
+                return False, "worktree has active session/mux process"
+            if getattr(rechecked, "mux_live", False):
                 return False, "worktree has live mux shell"
-            return True, ""
-        except Exception as exc:
-            return False, f"strict mux probe failed: {exc}"
+            if rechecked.probes_ok:
+                return True, ""
     return False, "liveness probes incomplete"
 
 
@@ -311,9 +335,12 @@ def _finalized_self_session_groups(
         return results
 
     for sid, claims in sorted(grouped.items()):
-        # Group-atomic safety: any opaque, producer-owned, reserved, or non-alias claim vetoes the whole group.
-        if any(c.metadata_opaque or c.has_producer or c.handoff_bundle for c in claims):
-            results.append((sid, claims, False, "group contains opaque, producer-owned, or reserved claim"))
+        # Group-atomic safety: any opaque, producer-owned, reserved/unverifiable, or non-alias claim vetoes the whole group.
+        if any(
+            c.metadata_opaque or c.has_producer or _claim_reserved_or_unverifiable(record, c)
+            for c in claims
+        ):
+            results.append((sid, claims, False, "group contains opaque, producer-owned, or reserved/unverifiable claim"))
             continue
         non_local = [
             c.ref for c in claims
@@ -325,8 +352,9 @@ def _finalized_self_session_groups(
             results.append((sid, claims, False, f"unproven machine alias in claim(s): {', '.join(non_local)}"))
             continue
         dir_absent = _session_dir_positively_absent(sid, session_state_dir=session_state_dir)
+        absent_ids = frozenset({sid}) if dir_absent else frozenset()
         wt_inactive, wt_reason = _worktree_positively_inactive(
-            record, allow_missing_session_dir=dir_absent,
+            record, verified_absent_session_ids=absent_ids,
         )
         if not wt_inactive:
             results.append((sid, claims, False, wt_reason))
@@ -464,7 +492,7 @@ def audit_closeout(
         for claim in rec.resources:
             if claim.kind != "worktree" or not (claim.is_live or claim.is_unsettled):
                 continue
-            if claim.metadata_opaque or claim.has_producer or claim.handoff_bundle:
+            if claim.metadata_opaque or claim.has_producer or _claim_reserved_or_unverifiable(rec, claim):
                 continue
             parsed = tracking.parse_claim_ref(claim.ref)
             if parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.project:
@@ -477,6 +505,8 @@ def audit_closeout(
             try:
                 child = tracking.load_record(child_path, copy_result=False)
             except Exception:
+                continue
+            if child.repo != parsed.project or child.worktree_id != parsed.worktree_id:
                 continue
             at_rest, reason = _child_positively_at_rest(child)
             if at_rest:
@@ -509,6 +539,8 @@ def audit_closeout(
                 try:
                     controller = tracking.load_record(ctrl_path, copy_result=False)
                 except Exception:
+                    continue
+                if controller.repo != parsed.project or controller.worktree_id != parsed.worktree_id:
                     continue
                 term_ok, reason = _controller_positively_terminal(controller, rec)
                 if term_ok:
@@ -566,11 +598,15 @@ def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
 
 def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
     return (
+        record.repo,
+        record.worktree_id,
+        record.worktree_path,
         record.status,
         record.creation_nonce,
         record.lifecycle_revision,
         record.controller_revision,
         record.follow_up,
+        tracking_claims.effective_open_follow_up_count(record),
         tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
         tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
         tuple((p.pr_id, p.state, p.pr_revision) for p in (record.prs or ())),
@@ -617,6 +653,8 @@ def _apply_finding(
             ]
             if len(to_release) != len(expected_refs):
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim group changed during observation"}
+            if any(_claim_reserved_or_unverifiable(rec, c) for c in to_release):
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim group has active or unverifiable handoff reservation"}
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
@@ -661,6 +699,8 @@ def _apply_finding(
         # Run slow liveness and git status probes outside record locks, then fence both records under locks.
         pre_parent = tracking.load_record(yaml_path)
         pre_child = tracking.load_record(child_path)
+        if pre_child.repo != parsed.project or pre_child.worktree_id != parsed.worktree_id:
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "child ledger identity mismatch"}
         at_rest, reason = _child_positively_at_rest(pre_child)
         if not at_rest:
             return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
@@ -674,12 +714,14 @@ def _apply_finding(
             except execution_spaces.ExecutionSpaceError as exc:
                 return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
             child = tracking.load_record(child_path)
+            if child.repo != parsed.project or child.worktree_id != parsed.worktree_id:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "child ledger identity mismatch"}
             if _record_fence(rec) != parent_fence or _record_fence(child) != child_fence:
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "parent or child record changed during observation"}
             target_claims = [
                 c for c in rec.resources
                 if c.kind == "worktree" and c.ref == finding.target_ref and (c.is_live or c.is_unsettled)
-                and not (c.metadata_opaque or c.has_producer or c.handoff_bundle)
+                and not (c.metadata_opaque or c.has_producer or _claim_reserved_or_unverifiable(rec, c))
             ]
             if not target_claims:
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim already settled"}
@@ -701,6 +743,8 @@ def _apply_finding(
             return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller record absent"}
         pre_child = tracking.load_record(yaml_path)
         pre_ctrl = tracking.load_record(ctrl_path)
+        if pre_ctrl.repo != parsed.project or pre_ctrl.worktree_id != parsed.worktree_id:
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller ledger identity mismatch"}
         term_ok, reason = _controller_positively_terminal(pre_ctrl, pre_child)
         if not term_ok:
             return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
@@ -716,6 +760,8 @@ def _apply_finding(
             if rec.controller_metadata_opaque:
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller metadata opaque"}
             controller = tracking.load_record(ctrl_path)
+            if controller.repo != parsed.project or controller.worktree_id != parsed.worktree_id:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller ledger identity mismatch"}
             if _record_fence(rec) != child_fence or _record_fence(controller) != ctrl_fence:
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "child or controller record changed during observation"}
             active_match = any(
