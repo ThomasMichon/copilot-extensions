@@ -1,6 +1,7 @@
 ---
 name: assembling-declarative-fleet
 description: 'Turnkey workflow to provision Linux fleet nodes, rootless Podman + Komodo + Fleet Gateway with signed-OCI reconciliation, and opt in workstations.'
+disable-model-invocation: true
 ---
 
 # Assembling a Declarative Fleet

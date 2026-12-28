@@ -1,6 +1,7 @@
 ---
 name: setting-up-pr-identity
 description: 'Configure and verify a shared agent-vault PR attribution key and local cache on a machine; separately confirms first-owner key initialization.'
+disable-model-invocation: true
 ---
 
 # Set up shared PR identity

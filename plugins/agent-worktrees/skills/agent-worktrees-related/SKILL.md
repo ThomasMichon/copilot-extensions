@@ -1,6 +1,7 @@
 ---
 name: agent-worktrees-related
 description: 'Manage a repo''s committed related-repos index (link/unlink, list, primary repo, locus, delegation target, and narrative docs).'
+disable-model-invocation: true
 ---
 
 # Agent Worktrees -- Related Repos

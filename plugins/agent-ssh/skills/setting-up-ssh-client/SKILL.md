@@ -1,6 +1,7 @@
 ---
 name: setting-up-ssh-client
 description: 'Configure outbound SSH over Microsoft Dev Tunnels as the real interactive user using dtssh (install, login, discover, reach dt-<host>).'
+disable-model-invocation: true
 ---
 
 # Setting Up an SSH Client (dtssh)

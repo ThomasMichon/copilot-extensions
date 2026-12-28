@@ -1,6 +1,7 @@
 ---
 name: agent-vault-setup
 description: 'Install, stamp, self-provision, update, inspect, troubleshoot, or uninstall the standalone agent-vault runtime, binstub, service, and vault-askpass.'
+disable-model-invocation: true
 ---
 
 # agent-vault Setup

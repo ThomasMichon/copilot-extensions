@@ -1,6 +1,7 @@
 ---
 name: create-setup-script
 description: 'Generate a tools/setup/setup.ps1 or setup.sh worktree initialization script (or machine-global override) for a repository.'
+disable-model-invocation: true
 ---
 
 # Create Setup Script

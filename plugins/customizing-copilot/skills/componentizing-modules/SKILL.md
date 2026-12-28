@@ -1,6 +1,7 @@
 ---
 name: componentizing-modules
 description: 'Split a single growing source or test module by responsibility while preserving caller/test contracts and shrink-only size baselines.'
+disable-model-invocation: true
 ---
 
 # Componentizing Modules

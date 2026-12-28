@@ -1,6 +1,7 @@
 ---
 name: registering-mcp-servers
 description: 'Register or diagnose an MCP server in Copilot CLI at agent, project, plugin, or user scope and verify tool availability.'
+disable-model-invocation: true
 ---
 
 # Registering MCP Servers

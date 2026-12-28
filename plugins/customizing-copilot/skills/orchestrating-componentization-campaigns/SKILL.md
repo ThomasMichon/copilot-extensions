@@ -1,6 +1,7 @@
 ---
 name: orchestrating-componentization-campaigns
 description: 'Coordinate an assigned multi-file module decomposition campaign across worktrees and reviews. Use componentizing-modules for a single module.'
+disable-model-invocation: true
 ---
 
 # Orchestrating Componentization Campaigns

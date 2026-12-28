@@ -1,6 +1,7 @@
 ---
 name: sharing-ssh-keys
 description: 'Handle SSH public/private keys for dtssh Dev Tunnel SSH, key placement across hosts, and private-key hygiene rules.'
+disable-model-invocation: true
 ---
 
 # SSH Keys for dtssh
