@@ -7,54 +7,86 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "readiness-isolation.json" },
     { file = "src/agent_vault/**/*.py" },
+
+{ file = "src/configuration_context/LICENSE" },
+{ file = "src/configuration_context/__init__.py" },
+{ file = "src/configuration_context/footprint.py" },
+{ file = "src/configuration_context/readiness.py" },
+{ file = "src/configuration_context/runtime.py" },
+{ file = "src/configuration_layers/LICENSE" },
+{ file = "src/configuration_layers/__init__.py" },
+{ file = "src/configuration_layers/service_federation.py" },
+{ file = "src/credential_relay/LICENSE" },
+{ file = "src/credential_relay/__init__.py" },
+{ file = "src/credential_relay/account_relay.py" },
+{ file = "src/credential_relay/http_auth.py" },
+{ file = "src/credential_relay/http_sources.py" },
+{ file = "src/credential_relay/readiness.py" },
+{ file = "src/credential_relay/registry.py" },
+{ file = "src/credential_relay/server.py" },
+{ file = "src/credential_relay/sources/__init__.py" },
+{ file = "src/credential_relay/sources/az_login.py" },
+{ file = "src/credential_relay/sources/gh_auth.py" },
+{ file = "src/credential_relay/sources/git_credential.py" },
+{ file = "src/credential_relay/sources/injected_token.py" },
+{ file = "src/credential_relay/token_gate.py" },
+{ file = "src/credential_relay/token_store.py" },
+{ file = "src/single_instance_lease/LICENSE" },
+{ file = "src/single_instance_lease/__init__.py" },
+{ file = "src/single_instance_lease/lease.py" },
+{ file = "src/single_instance_lease/operation.ps1" },
+{ file = "src/single_instance_lease/operation.py" },
+{ file = "src/single_instance_lease/operation.sh" },
+{ file = "src/single_instance_lease/reaper.py" },
+{ file = "src/single_instance_lease/supersession.py" },
+{ file = "src/update_driver/LICENSE" },
+{ file = "src/update_driver/__init__.py" },
+{ file = "src/update_driver/__main__.py" },
+{ file = "src/update_driver/_continuation.py" },
+{ file = "src/update_driver/_directory.py" },
+{ file = "src/update_driver/_explicit.py" },
+{ file = "src/update_driver/_invocation.py" },
+{ file = "src/update_driver/_runner.py" },
+{ file = "src/update_driver/_self_wait.py" },
+{ file = "src/update_driver/authority.py" },
+{ file = "src/update_driver/automatic_updates.py" },
+{ file = "src/update_driver/boot.py" },
+{ file = "src/update_driver/core.py" },
+{ file = "src/update_driver/directory.ps1" },
+{ file = "src/update_driver/disposition.py" },
+{ file = "src/update_driver/first_use.py" },
+{ file = "src/update_driver/foundation-source.sh" },
+{ file = "src/update_driver/foundation.ps1" },
+{ file = "src/update_driver/foundation.sh" },
+{ file = "src/update_driver/foundation_admission.py" },
+{ file = "src/update_driver/foundation_inputs.py" },
+{ file = "src/update_driver/foundation_linux.py" },
+{ file = "src/update_driver/foundation_state.py" },
+{ file = "src/update_driver/json-query.awk" },
+{ file = "src/update_driver/participant.ps1" },
+{ file = "src/update_driver/participant.py" },
+{ file = "src/update_driver/pending_updates.py" },
+{ file = "src/update_driver/recovery.py" },
+{ file = "src/update_driver/windows_broker.py" }
 ]
 exclude-newer = "7 days"
 
 [project]
-name = "agent-vault"
-version = "0.8.47-dev1"
-description = "Local KeePassXC-backed secret store for Copilot CLI agents."
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-configuration-layers",
-    "agent-procutil[retirement-custody]",
-    "agent-zdd",
-    "agent-single-instance-lease",
-    "agent-update-driver",
-    "psutil>=7.0",
-]
+"name" = "agent-vault"
+"version" = "0.8.48-dev1"
+"description" = "Local KeePassXC-backed secret store for Copilot CLI agents."
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["agent-procutil[retirement-custody]", "agent-zdd", "agent-procutil", "agent-zdd; sys_platform == 'win32'", "psutil>=7.0"]
+"optional-dependencies" = { "cache" = ["pycryptodomex>=3.23.0"], "kek" = ["pycryptodomex>=3.23.0"], "ssh" = ["pycryptodomex>=3.23.0"], "federated-relay" = ["agent-procutil>=0.1.0.dev7"], "dev" = ["pytest", "agent-procutil>=0.1.0.dev7", "pytest>=8.0", "pytest-asyncio>=0.24", "pycryptodomex>=3.23.0", "cryptography>=50.0.0; sys_platform != 'win32' or platform_machine != 'ARM64'"] }
+"scripts" = { "agent-vault" = "agent_vault.__main__:main", "docker-credential-agent-vault" = "agent_vault.registry_credential:main" }
+"entry-points" = { "agent_vault.extensions" = { "core-delegation" = "agent_vault.core_ext:register" } }
 
 [tool.uv.sources]
-agent-configuration-layers = { path = "libs/configuration-layers" }
-agent-update-driver = { path = "libs/update-driver" }
-agent-credential-relay = { path = "libs/credential-relay" }
-# `path` escapes this plugin's own root and resolves live to
-# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
-# manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-procutil = { path = "libs/agent-procutil" }
-# zero-downtime cutover primitives -- routing table + cutover orchestrator +
-# recovery breadcrumb (module ``zdd``). This is a `uv`-editable canonical
-# reference (vendor-pointer-generalization effort, Phase 1): `path`
-# escapes this plugin's own root and resolves live to `libs/zdd`, so this
-# `dev`-branch checkout has nothing to keep manually in sync -- only a
-# real `main`-branch release (tools/materialize_main.py) ever gets a real
-# local copy. It still lets a vault version bump drain-and-cut-over
-# instead of a hard restart, so the unlocked master secret survives
-# (#743).
-agent-zdd = { path = "libs/zdd" }
-# single-instance lease + supersession self-retire (module
-# ``single_instance_lease``). Guards "one active vault per host" and drives the
-# drained predecessor's self-retire during a cutover (#743). This is a
-# `uv`-editable canonical reference (vendor-pointer-generalization effort,
-# Phase 1): `path` escapes this plugin's own root and resolves live to
-# `libs/single-instance-lease`, so every consumer shares one canonical copy.
-agent-single-instance-lease = { path = "libs/single-instance-lease" }
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-zdd" = { "path" = "libs/zdd" }
 
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
@@ -63,20 +95,6 @@ fleet-manager = "standalone:fleet-manager"
 setup = []
 start = ["__source-start"]
 callback_timeout_seconds = { start = 360 }
-
-[project.optional-dependencies]
-"cache" = ["pycryptodomex>=3.23.0"]
-"kek" = ["pycryptodomex>=3.23.0"]
-"ssh" = ["pycryptodomex>=3.23.0"]
-"federated-relay" = ["agent-credential-relay"]
-"dev" = ["pytest", "agent-credential-relay[dev]", "pycryptodomex>=3.23.0", "cryptography>=50.0.0; sys_platform != 'win32' or platform_machine != 'ARM64'"]
-
-[project.scripts]
-agent-vault = "agent_vault.__main__:main"
-docker-credential-agent-vault = "agent_vault.registry_credential:main"
-
-[project.entry-points."agent_vault.extensions"]
-core-delegation = "agent_vault.core_ext:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -100,3 +118,11 @@ select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "S105", "S106"]  # asserts + fake tokens are expected in tests
+
+[tool.setuptools.package-data]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"credential_relay" = ["LICENSE"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+"update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
+
