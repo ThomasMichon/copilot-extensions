@@ -164,3 +164,7 @@ repo's git policy.
 
 Logging is usually the last task in a session. Sync delegation means the
 caller sees errors immediately and can retry, rather than silently blocking.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`process-backlog`](../../runbooks/process-backlog/RUNBOOK.md), [`session-sync-setup`](../../runbooks/session-sync-setup/RUNBOOK.md).

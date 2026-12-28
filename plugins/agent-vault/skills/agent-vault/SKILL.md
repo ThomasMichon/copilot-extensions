@@ -238,3 +238,7 @@ pwsh -File plugins\agent-vault\scripts\install.ps1 -Action status
 ```
 
 For architecture details, see `plugins/agent-vault/docs/architecture.md`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-vault-setup`](../../runbooks/agent-vault-setup/RUNBOOK.md).

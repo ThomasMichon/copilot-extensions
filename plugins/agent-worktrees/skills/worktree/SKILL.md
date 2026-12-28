@@ -6,8 +6,8 @@ description: 'Managed git worktree lifecycle via agent-worktrees: create, status
 # Worktree Skill
 
 Focused discovery entrypoints are
-[finalizing-worktrees](../finalizing-worktrees/SKILL.md) and
-[cleaning-worktrees](../cleaning-worktrees/SKILL.md).
+[finalizing-worktrees](../../runbooks/finalizing-worktrees/RUNBOOK.md) and
+[cleaning-worktrees](../../runbooks/cleaning-worktrees/RUNBOOK.md).
 They route here rather than copying the lifecycle procedures.
 Read [closeout versus reclamation](references/closeout-and-reclamation.md) when
 artifact retention or finalized-but-retained children affect the task; it
@@ -563,3 +563,7 @@ Copilot CLI session
 - [references/fleet-sweep.md](references/fleet-sweep.md) -- investigating a fleet-wide backlog of stale/`active` worktrees (claims release + session-content verification)
 - [references/leases.md](references/leases.md) -- the resource-lease primitive
 - [references/reference.md](references/reference.md) -- payload-command resolution, cross-machine inspection, finalization merge mechanics, session detection, titles
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-worktrees-related`](../../runbooks/agent-worktrees-related/RUNBOOK.md), [`agent-worktrees-repos`](../../runbooks/agent-worktrees-repos/RUNBOOK.md), [`agent-worktrees-wsl-provision`](../../runbooks/agent-worktrees-wsl-provision/RUNBOOK.md), [`cleaning-worktrees`](../../runbooks/cleaning-worktrees/RUNBOOK.md), [`create-setup-script`](../../runbooks/create-setup-script/RUNBOOK.md), [`finalizing-worktrees`](../../runbooks/finalizing-worktrees/RUNBOOK.md), [`git-collaboration`](../../runbooks/git-collaboration/RUNBOOK.md), [`resolving-state-home`](../../runbooks/resolving-state-home/RUNBOOK.md), [`service-lifecycle`](../../runbooks/service-lifecycle/RUNBOOK.md), [`setting-up-pr-identity`](../../runbooks/setting-up-pr-identity/RUNBOOK.md).

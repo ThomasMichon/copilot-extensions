@@ -67,8 +67,8 @@ progress monitoring (`agent-roles:monitor-agent-fleet`), live in the separate
 Task and coordination skills:
 [agent-dispatch](skills/agent-dispatch/SKILL.md),
 [pick-and-claim](skills/pick-and-claim/SKILL.md),
-[auditing-worktree-conclusions](skills/auditing-worktree-conclusions/SKILL.md),
-and [troubleshooting-agent-dispatch](skills/troubleshooting-agent-dispatch/SKILL.md).
+[auditing-worktree-conclusions](runbooks/auditing-worktree-conclusions/RUNBOOK.md),
+and [troubleshooting-agent-dispatch](runbooks/troubleshooting-agent-dispatch/RUNBOOK.md).
 
 Native `uninstall` removes named runtime slots, snapshots, selectors, generated
 helpers and service launchers while retaining task databases, supervisor

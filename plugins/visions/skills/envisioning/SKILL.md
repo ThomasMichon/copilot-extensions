@@ -404,3 +404,7 @@ expressed through the branch/leaf tree instead of sub-docs.
 - ❌ Letting a single vision README balloon with every feature/behavior inline
   when a component deserves its **own child (leaf) vision** — decompose into the
   branch/leaf tree and link, so agents load only the subtree their task needs.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`visions-setup`](../../runbooks/visions-setup/RUNBOOK.md).

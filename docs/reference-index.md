@@ -39,24 +39,24 @@ mechanics. Plugin-local guides and skills own their current commands.
 | Agent Worktrees | [Overview](../plugins/agent-worktrees/README.md), [getting started](../plugins/agent-worktrees/docs/getting-started.md), [architecture](../plugins/agent-worktrees/docs/architecture.md), [CLI](../plugins/agent-worktrees/docs/cli-reference.md), [configuration](../plugins/agent-worktrees/docs/config-reference.md) |
 | Pull requests | [Current extracted CLI](../plugins/agent-pull-requests/README.md) |
 | Agent Bridge | [Overview](../plugins/agent-bridge/README.md), [getting started](../plugins/agent-bridge/docs/getting-started.md), [architecture](../plugins/agent-bridge/docs/architecture.md), [machine configuration](../plugins/agent-bridge/docs/machine-config.md) |
-| Codespaces | [Overview/CLI/configuration](../plugins/agent-codespaces/README.md), [setup](../plugins/agent-codespaces/skills/codespaces-setup/SKILL.md), [lifecycle](../plugins/agent-codespaces/skills/codespaces-lifecycle/SKILL.md) |
+| Codespaces | [Overview/CLI/configuration](../plugins/agent-codespaces/README.md), [setup](../plugins/agent-codespaces/runbooks/codespaces-setup/RUNBOOK.md), [lifecycle](../plugins/agent-codespaces/skills/codespaces-lifecycle/SKILL.md) |
 | Containers | [Overview/CLI/configuration](../plugins/agent-containers/README.md), [fleet operation](../plugins/agent-containers/skills/containers-fleet/SKILL.md) |
 | SSH | [Overview](../plugins/agent-ssh/README.md) |
 | Remote driver | [Opt-in extension](../plugins/agent-remote-driver/README.md) |
-| Context handoff | [Overview](../plugins/context-handoff/README.md), [continuation workflow](../plugins/context-handoff/skills/context-handoff/SKILL.md), [setup](../plugins/context-handoff/skills/context-handoff-setup/SKILL.md) |
+| Context handoff | [Overview](../plugins/context-handoff/README.md), [continuation workflow](../plugins/context-handoff/skills/context-handoff/SKILL.md), [setup](../plugins/context-handoff/runbooks/context-handoff-setup/RUNBOOK.md) |
 | Task dispatch | [Queue/coordinator/CLI/MCP](../plugins/agent-dispatch/README.md) |
 
 ## Planning, evidence, and host integration
 
 | Component | References |
 |-----------|------------|
-| Efforts | [Overview](../plugins/efforts/README.md), [planning](../plugins/efforts/skills/planning-efforts/SKILL.md), [schema/lifecycle reference](../plugins/efforts/skills/planning-efforts/references/efforts.md), [backlog burndown charter and continuity](../plugins/efforts/skills/driving-backlog-burndown/SKILL.md), [repo setup](../plugins/efforts/skills/efforts-setup/SKILL.md) |
-| Visions | [Overview](../plugins/visions/README.md), [envisioning](../plugins/visions/skills/envisioning/SKILL.md), [repo setup](../plugins/visions/skills/visions-setup/SKILL.md) |
-| Logger | [Overview](../plugins/agent-logger/README.md), [one-session logging](../plugins/agent-logger/skills/log-session/SKILL.md), [backlog processing](../plugins/agent-logger/skills/process-backlog/SKILL.md), [session-sync setup](../plugins/agent-logger/skills/session-sync-setup/SKILL.md) |
+| Efforts | [Overview](../plugins/efforts/README.md), [planning](../plugins/efforts/skills/planning-efforts/SKILL.md), [schema/lifecycle reference](../plugins/efforts/skills/planning-efforts/references/efforts.md), [backlog burndown charter and continuity](../plugins/efforts/runbooks/driving-backlog-burndown/RUNBOOK.md), [repo setup](../plugins/efforts/runbooks/efforts-setup/RUNBOOK.md) |
+| Visions | [Overview](../plugins/visions/README.md), [envisioning](../plugins/visions/skills/envisioning/SKILL.md), [repo setup](../plugins/visions/runbooks/visions-setup/RUNBOOK.md) |
+| Logger | [Overview](../plugins/agent-logger/README.md), [one-session logging](../plugins/agent-logger/skills/log-session/SKILL.md), [backlog processing](../plugins/agent-logger/runbooks/process-backlog/RUNBOOK.md), [session-sync setup](../plugins/agent-logger/runbooks/session-sync-setup/RUNBOOK.md) |
 | Index | [Indexing/retrieval owner](../plugins/agent-index/README.md) |
 | MCP | [Transport/catalog/auth/materialization](../plugins/agent-mcp/README.md), [bridge workflow](../plugins/agent-mcp/skills/agent-mcp/SKILL.md) |
 | Machines | [Requirements reconciliation](../plugins/agent-machines/README.md) |
-| Vault | [Overview/CLI](../plugins/agent-vault/README.md), [day-to-day use](../plugins/agent-vault/skills/agent-vault/SKILL.md), [setup](../plugins/agent-vault/skills/agent-vault-setup/SKILL.md) |
+| Vault | [Overview/CLI](../plugins/agent-vault/README.md), [day-to-day use](../plugins/agent-vault/skills/agent-vault/SKILL.md), [setup](../plugins/agent-vault/runbooks/agent-vault-setup/RUNBOOK.md) |
 | Quota | [Session quota](../plugins/budget-guidance/README.md) |
 | WSL | [Windows/WSL setup guidance](../plugins/wsl-setup/README.md) |
 | Knowledge binding | [Optional private-state binding](../plugins/harness-knowledge/README.md) |
@@ -68,14 +68,14 @@ mechanics. Plugin-local guides and skills own their current commands.
 - [Customizing Copilot overview](../plugins/customizing-copilot/README.md).
 - [Authoring skills](../plugins/customizing-copilot/skills/authoring-skills/SKILL.md).
 - [Defining sub-agents](../plugins/customizing-copilot/skills/defining-subagents/SKILL.md).
-- [Registering MCP servers](../plugins/customizing-copilot/skills/registering-mcp-servers/SKILL.md).
+- [Registering MCP servers](../plugins/customizing-copilot/runbooks/registering-mcp-servers/RUNBOOK.md).
 - [Installing plugins](../plugins/customizing-copilot/skills/installing-plugins/SKILL.md).
-- [Building harnesses](../plugins/customizing-copilot/skills/building-harnesses/SKILL.md).
+- [Building harnesses](../plugins/customizing-copilot/runbooks/building-harnesses/RUNBOOK.md).
 - [Reviewing customizations](../plugins/customizing-copilot/skills/reviewing-customizations/SKILL.md).
-- [Authoring harness plugins](../plugins/customizing-copilot/skills/authoring-harness-plugins/SKILL.md).
-- [Diagnosing CLI startup](../plugins/customizing-copilot/skills/diagnosing-copilot-cli-startup/SKILL.md).
-- [Hoisting plugin agents](../plugins/customizing-copilot/skills/hoisting-plugin-agents/SKILL.md).
-- [Componentizing modules](../plugins/customizing-copilot/skills/componentizing-modules/SKILL.md).
+- [Authoring harness plugins](../plugins/customizing-copilot/runbooks/authoring-harness-plugins/RUNBOOK.md).
+- [Diagnosing CLI startup](../plugins/customizing-copilot/runbooks/diagnosing-copilot-cli-startup/RUNBOOK.md).
+- [Hoisting plugin agents](../plugins/customizing-copilot/runbooks/hoisting-plugin-agents/RUNBOOK.md).
+- [Componentizing modules](../plugins/customizing-copilot/runbooks/componentizing-modules/RUNBOOK.md).
 - [Evaluating guidance changes](../plugins/customizing-copilot/skills/evaluating-guidance-changes/SKILL.md).
 - [Toolkit harness overview](../plugins/copilot-extensions-harness/README.md),
   [optional maintainer procedures](../plugins/copilot-extensions-maintainer/README.md),

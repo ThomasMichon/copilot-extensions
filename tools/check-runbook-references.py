@@ -61,6 +61,8 @@ def load_known_skills() -> set[str]:
     skills: set[str] = set()
     for skill_md in PLUGINS_DIR.glob("*/skills/*/SKILL.md"):
         skills.add(skill_md.parent.name)
+    for runbook_md in PLUGINS_DIR.glob("*/runbooks/*/RUNBOOK.md"):
+        skills.add(runbook_md.parent.name)
     return skills
 
 
@@ -156,6 +158,23 @@ def main() -> int:
     if total:
         print(f"\n{total} broken reference(s). Fix the doc or the name it cites.")
         return 1
+
+    # Verify the shipped runbook index stays in sync with plugins/*/runbooks/.
+    import importlib.util
+
+    idx_script = Path(__file__).resolve().parent / "check_runbook_index.py"
+    if idx_script.is_file():
+        spec = importlib.util.spec_from_file_location("check_runbook_index", idx_script)
+        assert spec is not None and spec.loader is not None
+        idx_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(idx_mod)
+        idx_errors = idx_mod.check_repo(REPO)
+        if idx_errors:
+            for err in idx_errors:
+                print(f"[FAIL] {err}")
+            return 1
+        print(f"[OK]   runbook-index: {len(idx_mod.collect_runbooks(REPO))} runbooks in sync")
+
     print(f"\nAll references resolve ({len(plugins)} plugins, {len(skills)} skills known).")
     return 0
 
