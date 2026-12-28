@@ -1,6 +1,7 @@
 ---
 name: visions-setup
 description: 'Adopt or revise the visions/ system in a repo (scaffold README/TEMPLATE and bindings addendum). Use envisioning for daily vision authoring.'
+disable-model-invocation: true
 ---
 
 # Visions Setup

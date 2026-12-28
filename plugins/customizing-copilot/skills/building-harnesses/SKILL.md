@@ -1,6 +1,7 @@
 ---
 name: building-harnesses
 description: 'Build, extend, or audit an agent control harness using the control-harness runbook to select and verify only needed capabilities.'
+disable-model-invocation: true
 ---
 
 # Building Harnesses

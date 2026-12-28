@@ -1,6 +1,7 @@
 ---
 name: agent-worktrees-wsl-provision
 description: 'Provision an adopted Windows repository inside WSL (clone, install agent-worktrees, register WSL environment for Windows Terminal profiles).'
+disable-model-invocation: true
 ---
 
 # Agent Worktrees WSL Provision

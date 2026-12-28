@@ -1,6 +1,7 @@
 ---
 name: diagnosing-handoff-cutover
 description: 'Diagnose stranded handoff cutovers and mismatches between the head-session ledger and the resident status-monitor cutover roster.'
+disable-model-invocation: true
 ---
 
 # Diagnosing handoff cutover

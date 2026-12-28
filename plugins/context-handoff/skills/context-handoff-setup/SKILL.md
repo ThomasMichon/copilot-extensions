@@ -1,6 +1,7 @@
 ---
 name: context-handoff-setup
 description: 'Diagnose missing context-handoff plugin rules, extension tools, CLI fallback, or pressure reminders.'
+disable-model-invocation: true
 ---
 
 # Context Handoff Setup

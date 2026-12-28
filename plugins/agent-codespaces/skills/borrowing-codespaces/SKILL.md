@@ -1,6 +1,7 @@
 ---
 name: borrowing-codespaces
 description: 'Borrow/check in a GitHub CodeSpace for an effort to prevent agent collisions and handle slow startup waits. Not for local containers (use borrowing-containers).'
+disable-model-invocation: true
 ---
 
 # Borrowing CodeSpaces (advisory lease + startup tolerance)

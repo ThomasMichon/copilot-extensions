@@ -1,6 +1,7 @@
 ---
 name: git-collaboration
 description: 'Multi-agent git workflows on managed worktrees: advance onto merged PRs, share durable feature branches, ff-merge delegate slices, and raw-git safety.'
+disable-model-invocation: true
 ---
 
 # Git Collaboration

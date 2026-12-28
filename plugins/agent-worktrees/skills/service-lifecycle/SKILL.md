@@ -1,6 +1,7 @@
 ---
 name: service-lifecycle
 description: 'Design and audit service/tool lifecycle patterns: installers, layered config, deploy manifests, drift detection, and repo-is-source-not-runtime.'
+disable-model-invocation: true
 ---
 
 # Service Lifecycle

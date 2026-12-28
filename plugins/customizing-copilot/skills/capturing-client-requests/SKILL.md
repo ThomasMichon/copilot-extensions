@@ -1,6 +1,7 @@
 ---
 name: capturing-client-requests
 description: 'Capture and inspect a real Copilot CLI request locally through a temporary 127.0.0.1 fake provider for instruction/tool byte accounting (zero quota).'
+disable-model-invocation: true
 ---
 
 # Capturing Client Requests
