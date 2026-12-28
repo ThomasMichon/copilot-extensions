@@ -132,32 +132,40 @@ def _persist_unresolved_cleanup(
     _ensure_settlement_worker()
 
 
-def _signal_owned_posix_group(owned_pgid: int, leader_start: str) -> bool:
+def _signal_owned_posix_group(
+    owned_pgid: int, leader_start: str, *, leader_reaped: bool = False,
+) -> bool:
     """Terminate an owned POSIX process group and confirm it is empty.
 
-    Uses ``kill_pinned_group`` while the leader is alive. If the leader has
-    already exited (``process_start_time(owned_pgid) is None``) while
-    descendants remain in ``owned_pgid``, the kernel guarantees ``owned_pgid``
-    cannot be reused while any member lives, so ``os.killpg(owned_pgid, SIGKILL)``
-    safely terminates surviving descendants without risking a reused PGID.
+    Uses ``kill_pinned_group`` while the leader is alive. Only when we have
+    positively reaped our direct child (``leader_reaped=True``) AND
+    ``os.kill(owned_pgid, 0)`` raises ``ProcessLookupError`` (proving PID
+    ``owned_pgid`` is neither a live unreadable leader nor reused) while
+    ``group_gone`` is still ``False`` (kernel keeps a non-empty PGID from being
+    reused), send ``os.killpg(owned_pgid, SIGKILL)`` to surviving descendants.
     """
     from .hosted_cleanup_pending import group_gone
     from .procgroup import kill_pinned_group
-    from zdd.diagnostics import process_start_time
 
     signaled = bool(kill_pinned_group(owned_pgid, leader_start))
     if not signaled:
         return False
     if group_gone(owned_pgid, leader_start):
         return True
-    # Leader exited (no birth token -> PID not reused by another process) but descendants
-    # still hold owned_pgid alive (so kernel cannot have reused the PGID).
-    if process_start_time(owned_pgid) is None:
-        getpgrp = getattr(os, "getpgrp", None)
-        killpg = getattr(os, "killpg", None)
-        if callable(getpgrp) and callable(killpg) and owned_pgid != getpgrp():
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                killpg(owned_pgid, getattr(signal, "SIGKILL", 9))
+    if leader_reaped:
+        pid_absent = False
+        try:
+            os.kill(owned_pgid, 0)
+        except ProcessLookupError:
+            pid_absent = True
+        except OSError:
+            pid_absent = False
+        if pid_absent:
+            getpgrp = getattr(os, "getpgrp", None)
+            killpg = getattr(os, "killpg", None)
+            if callable(getpgrp) and callable(killpg) and owned_pgid != getpgrp():
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    killpg(owned_pgid, getattr(signal, "SIGKILL", 9))
     return bool(group_gone(owned_pgid, leader_start))
 
 
@@ -226,7 +234,13 @@ def settle_unresolved_cleanups(
                     if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                         if isinstance(leader_start, str) and leader_start:
                             with contextlib.suppress(Exception):
-                                _signal_owned_posix_group(owned_pgid, leader_start)
+                                _signal_owned_posix_group(
+                                    owned_pgid,
+                                    leader_start,
+                                    leader_reaped=(
+                                        proc is not None and getattr(proc, "returncode", None) is not None
+                                    ),
+                                )
                         if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                             continue
                 if proc is not None and getattr(proc, "returncode", None) is None:
@@ -297,7 +311,12 @@ async def cleanup_end_subprocess(
                 if isinstance(leader_start, str) and leader_start:
                     cleaned = False
                     for attempt in range(3):
-                        if await asyncio.to_thread(_signal_owned_posix_group, owned_pgid, leader_start):
+                        if await asyncio.to_thread(
+                            _signal_owned_posix_group,
+                            owned_pgid,
+                            leader_start,
+                            leader_reaped=(proc.returncode is not None),
+                        ):
                             cleaned = True
                             break
                         if attempt < 2:

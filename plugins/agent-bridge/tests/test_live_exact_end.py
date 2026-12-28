@@ -1081,11 +1081,11 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     assert pinned_calls == [(5555, "birth-5555")]
 
     # 1b. Exited leader with surviving descendant (group_gone=False):
-    # - When process_start_time(5555) is None (leader exited, NOT reused) and os.killpg
-    #   terminates the surviving descendant, cleanup succeeds!
-    # - When group still refuses to exit after killpg, cleanup returns False.
+    # - When leader is still live (or PID 5555 exists with unreadable identity -> os.kill(5555, 0)
+    #   does NOT raise ProcessLookupError), MUST NOT send unpinned os.killpg!
+    # - When leader is positively reaped (returncode is not None) AND os.kill(5555, 0) raises
+    #   ProcessLookupError (PID absent, not reused), os.killpg safely terminates surviving descendants!
     monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: False)
-    monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: None)
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.getpgrp", lambda: 1, raising=False)
     killpg_hits: list[int] = []
 
@@ -1093,12 +1093,27 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         killpg_hits.append(pgid)
 
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.killpg", _surviving_killpg, raising=False)
+    # Live / unreadable-identity leader (os.kill returns None -> PID exists): refuse to signal!
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.kill", lambda _pid, _sig: None)
+    unreadable_live = SimpleNamespace(pid=5555, returncode=None, kill=lambda: None)
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(
+            unreadable_live, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
+        )
+    ) is False
+    assert killpg_hits == []
+
+    # Reaped leader AND os.kill(5555, 0) -> ProcessLookupError (PID absent, PGID still pinned by child):
+    def _pid_absent(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError()
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.kill", _pid_absent)
     assert asyncio.run(
         live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
         )
     ) is False
-    assert 5555 in killpg_hits  # Safely signaled surviving descendants after leader exit!
+    assert 5555 in killpg_hits  # Safely signaled surviving descendants after confirmed leader exit!
 
     # Now let killpg clear the surviving descendant so group_gone flips True on next check!
     descendant_alive = [True]
