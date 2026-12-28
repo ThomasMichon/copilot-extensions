@@ -10,9 +10,11 @@ reconciled exclusively through
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from . import config as cfg
 from . import (
     execution_spaces,
     installer as inst,
+    obligations,
     output,
     ownership_stitcher as stitcher,
     ownership_transcript_sweep as sweep,
@@ -143,7 +146,17 @@ def _apply_owner_stitch(
     if parsed_owner is None or not parsed_owner.is_qualified or not parsed_owner.project:
         return {"applied": False, "reason": "target_owner_ref is not qualified"}
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    owner_yaml = cfg.project_dir(parsed_owner.project) / "worktrees" / f"{parsed_owner.worktree_id}.yaml"
+    if not owner_yaml.is_file() or sweep.is_reparse_or_symlink(owner_yaml):
+        return {"applied": False, "reason": f"owner record {parsed_owner.project}/{parsed_owner.worktree_id} is absent"}
+
+    ordered_locks = sorted(
+        {yaml_path.resolve(), owner_yaml.resolve()},
+        key=lambda p: os.path.normcase(str(p)),
+    )
+    with ExitStack() as stack:
+        for lock_path in ordered_locks:
+            stack.enter_context(tracking._RecordLock(lock_path, require_sidecar=True))
         record = tracking.load_record(yaml_path)
         try:
             execution_spaces.require_project_record_mutation(record)
@@ -165,11 +178,11 @@ def _apply_owner_stitch(
         ):
             return {"applied": False, "reason": "target worktree identity or relationship fields changed since audit"}
 
-        # Verify target owner still exists locally, is non-archived, and is session-bound
-        owner_yaml = cfg.project_dir(parsed_owner.project) / "worktrees" / f"{parsed_owner.worktree_id}.yaml"
-        if not owner_yaml.is_file() or sweep.is_reparse_or_symlink(owner_yaml):
-            return {"applied": False, "reason": f"owner record {parsed_owner.project}/{parsed_owner.worktree_id} is absent"}
         owner_rec = tracking.load_record(owner_yaml)
+        try:
+            execution_spaces.require_project_record_mutation(owner_rec)
+        except execution_spaces.ExecutionSpaceError as exc:
+            return {"applied": False, "reason": f"owner record not mutable: {exc}"}
         if owner_rec.status == "archived":
             return {"applied": False, "reason": f"owner record {owner_rec.worktree_id} is archived"}
         if stitcher.classify_worktree_ownership(owner_rec) != "session-bound":
@@ -202,10 +215,44 @@ def _apply_owner_stitch(
             detail=f"stitch owner_ref={target_owner_ref}",
             worktree_id=record.worktree_id,
         )
+        # Restore the owner's reciprocal outbound worktree claim when missing and child is active
+        child_machine = record.execution_machine or record.machine or parsed_owner.machine or ""
+        child_ref = tracking.format_claim_ref(child_machine, record.repo, record.worktree_id)
+        has_reciprocal = any(
+            c.kind == "worktree"
+            and (p := tracking.parse_claim_ref(c.ref)) is not None
+            and p.project == record.repo
+            and p.worktree_id == record.worktree_id
+            for c in (owner_rec.resources or ())
+        )
+        if not has_reciprocal and child_machine:
+            owner_bytes = owner_yaml.read_bytes()
+            _write_backup_and_audit(
+                owner_yaml,
+                owner_bytes,
+                action="restore-reciprocal-owner-claim",
+                detail=f"restore reciprocal worktree claim {child_ref} for stitched child {record.repo}/{record.worktree_id}",
+                worktree_id=owner_rec.worktree_id,
+            )
+            claim_state = (
+                obligations.RELEASED if record.status == "finalized" else obligations.ACTIVE
+            )
+            tracking.add_resource_claim(
+                owner_rec,
+                tracking.ResourceClaim(
+                    kind="worktree",
+                    ref=child_ref,
+                    created_at=tracking._now_iso(),
+                    state=claim_state,
+                    note="Restored reciprocal ownership claim via doctor --stitch-ownership",
+                ),
+                save=False,
+            )
+            tracking.save_record(owner_rec, owner_yaml)
+
         record.owner_ref = target_owner_ref
         if finding.target_session_id and not record.parent_session:
             record.parent_session = finding.target_session_id
-        # End any superseded incomplete parent-session controller before attaching owner-ref
         for relation in list(record.controllers or ()):
             if (
                 relation.state == "active"
@@ -331,22 +378,14 @@ def run_stitch_ownership(
                 actions.append(_apply_end_self_controller(finding, yaml_path=yaml_path))
             elif finding.kind == "duplicate-occupied-head" and finding.target_session_id:
                 try:
-                    pre_bytes = yaml_path.read_bytes()
+                    audit_dir = yaml_path.parent / finding.worktree_id / "ownership-stitch-audit"
                     res = session_cwd_guard.reconcile_foreign_session_registration(
                         yaml_path,
                         finding.target_session_id,
                         session_state_dir=state_dir,
+                        audit_backup_dir=audit_dir,
                     )
                     reconciled = bool(res.get("reconciled"))
-                    audit: dict[str, str] = {}
-                    if reconciled:
-                        audit = _write_backup_and_audit(
-                            yaml_path,
-                            pre_bytes,
-                            action=finding.kind,
-                            detail=f"reconcile duplicate occupied head session {finding.target_session_id}",
-                            worktree_id=finding.worktree_id,
-                        )
                     actions.append({
                         "worktree_id": finding.worktree_id,
                         "kind": finding.kind,
@@ -354,7 +393,7 @@ def run_stitch_ownership(
                         "session_id": finding.target_session_id,
                         "winning_worktree_id": finding.winning_worktree_id,
                         "result": res,
-                        **audit,
+                        **({"backup": res["backup"], "audit_log": res["audit_log"]} if "backup" in res else {}),
                     })
                 except ValueError as exc:
                     actions.append({

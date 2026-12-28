@@ -137,6 +137,9 @@ def _resolve_session_owning_worktree(
     candidates: dict[tuple[str, str], tracking.WorktreeRecord] = {}
     citations: list[EvidenceCitation] = []
 
+    if meta is not None and meta.had_read_errors:
+        return "ambiguous", None, "unreadable or invalid session metadata", citations
+
     if meta is not None and meta.binding_worktree_id:
         bound_rec: tracking.WorktreeRecord | None = None
         if meta.binding_project:
@@ -146,6 +149,17 @@ def _resolve_session_owning_worktree(
             if len(matches) == 1:
                 bound_rec = matches[0]
         if bound_rec is not None:
+            if (
+                meta.binding_creation_nonce
+                and bound_rec.creation_nonce
+                and meta.binding_creation_nonce != bound_rec.creation_nonce
+            ):
+                return (
+                    "ambiguous",
+                    None,
+                    f"worktree-binding.json creationNonce does not match current {bound_rec.repo}/{bound_rec.worktree_id}",
+                    citations,
+                )
             candidates[(bound_rec.repo, bound_rec.worktree_id)] = bound_rec
             citations.append(
                 EvidenceCitation(
@@ -456,7 +470,7 @@ def audit_ownership(
             if (
                 outcome == "worktree"
                 and owner_rec is not None
-                and owner_rec.worktree_id != rec.worktree_id
+                and (owner_rec.repo, owner_rec.worktree_id) != (rec.repo, rec.worktree_id)
                 and classify_worktree_ownership(owner_rec) == "session-bound"
             ):
                 owner_ref = _format_owner_ref(owner_rec, rec.parent_session)
@@ -538,8 +552,9 @@ def audit_ownership(
     if meta_errors:
         sweep_stats.read_errors.extend(meta_errors)
     for rec in need_transcript_sweep:
-        per_session = sweep_matches.get(rec.worktree_id, {})
+        per_session = sweep_matches.get((rec.repo, rec.worktree_id), {})
         corroborated_owners: dict[tuple[str, str], tuple[tracking.WorktreeRecord, str, list[EvidenceCitation]]] = {}
+        ambiguous_corroborated_cites: list[EvidenceCitation] = []
         advisory_cites: list[EvidenceCitation] = []
         opted_out_cites: list[EvidenceCitation] = []
 
@@ -557,20 +572,23 @@ def audit_ownership(
                 meta_cache=meta_cache,
                 read_errors=sweep_stats.read_errors,
             )
-            if (
-                tmatch.corroborated_creation
-                and outcome == "worktree"
-                and owner_rec is not None
-                and owner_rec.worktree_id != rec.worktree_id
-                and classify_worktree_ownership(owner_rec) == "session-bound"
-            ):
-                key = (owner_rec.repo, owner_rec.worktree_id)
-                existing = corroborated_owners.get(key)
-                combined = [*tmatch.citations, *owner_cites]
-                if existing is None:
-                    corroborated_owners[key] = (owner_rec, sid, combined)
+            if tmatch.corroborated_creation:
+                if (
+                    outcome == "worktree"
+                    and owner_rec is not None
+                    and (owner_rec.repo, owner_rec.worktree_id) != (rec.repo, rec.worktree_id)
+                    and classify_worktree_ownership(owner_rec) == "session-bound"
+                ):
+                    key = (owner_rec.repo, owner_rec.worktree_id)
+                    existing = corroborated_owners.get(key)
+                    combined = [*tmatch.citations, *owner_cites]
+                    if existing is None:
+                        corroborated_owners[key] = (owner_rec, sid, combined)
+                    else:
+                        existing[2].extend(combined)
                 else:
-                    existing[2].extend(combined)
+                    ambiguous_corroborated_cites.extend(tmatch.citations)
+                    ambiguous_corroborated_cites.extend(owner_cites)
             else:
                 advisory_cites.extend(tmatch.citations)
                 advisory_cites.extend(owner_cites)
@@ -587,6 +605,21 @@ def audit_ownership(
                     repairable=False,
                     detail="create invocation explicitly opted out of caller ownership (--no-owner/--system/--owner-ref)",
                     evidence=tuple(opted_out_cites[:8]),
+                    scan_complete=sweep_stats.complete,
+                )
+            )
+        elif ambiguous_corroborated_cites:
+            findings.append(
+                OwnershipFinding(
+                    worktree_id=rec.worktree_id,
+                    repo=rec.repo,
+                    status=rec.status,
+                    ownership_class="bare",
+                    kind="ambiguous-owner",
+                    severity="warning",
+                    repairable=False,
+                    detail="corroborated creation found in a session whose owning worktree is ambiguous, bare, or unreadable",
+                    evidence=tuple(ambiguous_corroborated_cites[:12]),
                     scan_complete=sweep_stats.complete,
                 )
             )
@@ -680,6 +713,29 @@ def audit_ownership(
                 )
             )
 
+    # Downgrade any transcript-corroborated repair candidate if later metadata reads made the sweep incomplete
+    if not sweep_stats.complete:
+        findings = [
+            OwnershipFinding(
+                worktree_id=f.worktree_id,
+                repo=f.repo,
+                status=f.status,
+                ownership_class=f.ownership_class,
+                kind="transcript-candidate-only",
+                severity="warning",
+                repairable=False,
+                target_owner_ref=f.target_owner_ref,
+                target_session_id=f.target_session_id,
+                winning_worktree_id=f.winning_worktree_id,
+                detail="candidate owner found in incomplete transcript/metadata sweep; auto-fix refused",
+                evidence=f.evidence,
+                scan_complete=False,
+            )
+            if f.kind == "transcript-corroborated-owner"
+            else f
+            for f in findings
+        ]
+
     # 4. Duplicate occupied head sessions across non-archived worktrees
     head_groups: dict[str, list[tracking.WorktreeRecord]] = {}
     for rec in all_records:
@@ -687,11 +743,11 @@ def audit_ownership(
         if head:
             head_groups.setdefault(head, []).append(rec)
 
-    selected_ids = {rec.worktree_id for rec in selected}
+    selected_keys = {(rec.repo, rec.worktree_id) for rec in selected}
     for sid, claimants in sorted(head_groups.items()):
         if len(claimants) < 2:
             continue
-        if not any(rec.worktree_id in selected_ids for rec in claimants):
+        if not any((rec.repo, rec.worktree_id) in selected_keys for rec in claimants):
             continue
         outcome, winner, desc, cites = _resolve_session_owning_worktree(
             sid,
@@ -700,16 +756,22 @@ def audit_ownership(
             by_session={},
             ownership=ownership,
             session_state_dir=state_dir,
+            meta_cache=meta_cache,
+            read_errors=meta_errors,
         )
         for rec in claimants:
-            if rec.worktree_id not in selected_ids:
+            if (rec.repo, rec.worktree_id) not in selected_keys:
                 continue
-            if outcome == "worktree" and winner is not None and winner.worktree_id == rec.worktree_id:
+            if (
+                outcome == "worktree"
+                and winner is not None
+                and (winner.repo, winner.worktree_id) == (rec.repo, rec.worktree_id)
+            ):
                 continue
             can_fix = bool(
                 outcome == "worktree"
                 and winner is not None
-                and winner.worktree_id != rec.worktree_id
+                and (winner.repo, winner.worktree_id) != (rec.repo, rec.worktree_id)
                 and rec.worktree_path
                 and _has_proven_foreign_workspace(rec, sid, ownership, state_dir)
             )
@@ -811,6 +873,12 @@ def resolve_session_owner_ref(
             return None
         owner_rec = tracking.load_record(owner_yaml)
         if owner_rec.status == "archived" or classify_worktree_ownership(owner_rec) != "session-bound":
+            return None
+        if (
+            meta.binding_creation_nonce
+            and owner_rec.creation_nonce
+            and meta.binding_creation_nonce != owner_rec.creation_nonce
+        ):
             return None
         owner_cfg = cfg.load_config(project=owner_project)
         machine = worktree_identity.reference_machine(

@@ -586,6 +586,33 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
                 tracking_lifecycle._next_lifecycle_revision(record, session_id)
                 tracking_lifecycle.repair_head_cache(record)
 
+        backup_meta: dict[str, str] = {}
+        raw_backup_dir = args.get("audit_backup_dir")
+        if isinstance(raw_backup_dir, str) and raw_backup_dir.strip():
+            from datetime import datetime, timezone
+            import hashlib
+            import json as _json
+
+            preimage = yaml_path.read_bytes()
+            now_utc = datetime.now(timezone.utc)
+            bdir = Path(raw_backup_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(preimage).hexdigest()
+            bpath = bdir / f"{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{digest[:12]}.yaml.bak"
+            bpath.write_bytes(preimage)
+            alog = bdir / "audit.jsonl"
+            with alog.open("a", encoding="utf-8") as handle:
+                handle.write(_json.dumps({
+                    "schema": "agent-worktrees.ownership-stitch.v1",
+                    "at": now_utc.isoformat(),
+                    "worktree_id": record.worktree_id,
+                    "action": "duplicate-occupied-head",
+                    "detail": f"reconcile duplicate occupied head session {session_id}",
+                    "backup": str(bpath),
+                    "original_sha256": digest,
+                }, sort_keys=True) + "\n")
+            backup_meta = {"backup": str(bpath), "audit_log": str(alog)}
+
         tracking.save_record(record, yaml_path)
         return {
             "ok": True,
@@ -598,6 +625,7 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
             "recorded_cwd": current_recorded_cwd,
             "reason": reason,
             "head_revision": record.head_revision,
+            **backup_meta,
         }
 
 
@@ -612,6 +640,7 @@ def reconcile_foreign_session_registration(
     *,
     new_head: str | None = None,
     session_state_dir: Path | None = None,
+    audit_backup_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Reconcile one proven foreign-CWD registration via ``tracking_write``.
 
@@ -724,6 +753,7 @@ def reconcile_foreign_session_registration(
             "expected_rep_cwd": rep_cwd,
             "restorable_predecessors": restorable_predecessors,
             "session_state_dir": str(session_state_dir) if session_state_dir is not None else None,
+            "audit_backup_dir": str(audit_backup_dir) if audit_backup_dir is not None else None,
         }
         result = tracking_write.dispatch(
             "session_reconcile_foreign",

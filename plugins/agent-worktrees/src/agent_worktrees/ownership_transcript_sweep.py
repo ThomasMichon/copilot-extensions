@@ -28,13 +28,15 @@ MAX_METADATA_BYTES = 128 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _ROTATED_EVENTS_RE = re.compile(r"^events\.(\d+)\.jsonl$")
 _SHELL_TOOLS = frozenset({"powershell", "pwsh", "bash", "sh", "shell", "cmd", "run_in_terminal"})
-_CREATE_STATEMENT_RE = re.compile(
-    r"^\s*(?:&\s+)?(?:['\"][^'\"]*(?:agent-worktrees|worktrees)[^'\"]*['\"]|agent-worktrees|[A-Za-z0-9._-]+)"
-    r"(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?:\s|$)",
+_AGENT_WORKTREES_EXEC_RE = re.compile(
+    r"^\s*(?:&\s+)?(?:"
+    r"['\"][^'\"]*(?:[/\\]|^)agent-worktrees(?:\.(?:ps1|sh|exe|cmd|bat))?['\"]"
+    r"|(?:\S*[/\\])?agent-worktrees(?:\.(?:ps1|sh|exe|cmd|bat))?"
+    r")(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?=$|\s|[;|&)])",
     re.IGNORECASE,
 )
-_NO_OWNER_OPT_RE = re.compile(r"(?:^|\s)--(?:no-owner|system)(?:\s|$)")
-_EXPLICIT_OWNER_OPT_RE = re.compile(r"(?:^|\s)--owner-ref(?:=|\s+)(['\"]?)(\S+)\1")
+_NO_OWNER_OPT_RE = re.compile(r"(?:^|\s)--(?:no-owner|system)(?=$|\s|[;|&)])")
+_EXPLICIT_OWNER_OPT_RE = re.compile(r"(?:^|\s)--owner-ref(?:=|\s+)(['\"]?)([^\s;|&)]+)\1")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -73,6 +75,8 @@ class SessionMetadata:
     binding_worktree_id: str | None = None
     binding_project: str | None = None
     binding_worktree_dir: str | None = None
+    binding_creation_nonce: str | None = None
+    had_read_errors: bool = False
 
 
 @dataclass
@@ -200,21 +204,20 @@ def read_session_metadata(
             cache[session_id] = None
         return None
 
+    local_errors: list[str] = []
     ws_cwd: str | None = None
     ws_branch: str | None = None
     ws_path = session_dir / "workspace.yaml"
     if ws_path.exists():
         ws_text, ws_err = _read_bounded_text(ws_path)
         if ws_err:
-            if read_errors is not None:
-                read_errors.append(f"{session_id}/{ws_err}")
+            local_errors.append(f"{session_id}/{ws_err}")
         elif ws_text is not None:
             try:
                 ws_data = yaml.safe_load(ws_text)
             except Exception as exc:
                 ws_data = None
-                if read_errors is not None:
-                    read_errors.append(f"{session_id}/workspace.yaml: parse error: {exc}")
+                local_errors.append(f"{session_id}/workspace.yaml: parse error: {exc}")
             if isinstance(ws_data, dict):
                 raw_cwd = ws_data.get("cwd")
                 if isinstance(raw_cwd, str) and raw_cwd.strip():
@@ -222,39 +225,48 @@ def read_session_metadata(
                 raw_branch = ws_data.get("branch")
                 if isinstance(raw_branch, str) and raw_branch.strip():
                     ws_branch = raw_branch.strip()
+            elif ws_data is not None:
+                local_errors.append(f"{session_id}/workspace.yaml: non-mapping root")
 
     bind_wt: str | None = None
     bind_proj: str | None = None
     bind_dir: str | None = None
+    bind_nonce: str | None = None
     bind_path = session_dir / "worktree-binding.json"
     if bind_path.exists():
         bind_text, bind_err = _read_bounded_text(bind_path)
         if bind_err:
-            if read_errors is not None:
-                read_errors.append(f"{session_id}/{bind_err}")
+            local_errors.append(f"{session_id}/{bind_err}")
         elif bind_text is not None:
             try:
                 raw_bind = json.loads(bind_text)
             except Exception as exc:
                 raw_bind = None
-                if read_errors is not None:
-                    read_errors.append(f"{session_id}/worktree-binding.json: parse error: {exc}")
+                local_errors.append(f"{session_id}/worktree-binding.json: parse error: {exc}")
             if isinstance(raw_bind, dict):
                 bound_sid = raw_bind.get("sessionId")
                 if isinstance(bound_sid, str) and bound_sid.strip() == session_id:
                     wt_id = raw_bind.get("worktreeId")
                     proj = raw_bind.get("project")
                     wt_dir = raw_bind.get("worktreeDir")
+                    nonce = raw_bind.get("creationNonce")
                     if isinstance(wt_id, str) and wt_id.strip():
                         bind_wt = wt_id.strip()
                     if isinstance(proj, str) and proj.strip():
                         bind_proj = proj.strip()
                     if isinstance(wt_dir, str) and wt_dir.strip():
                         bind_dir = wt_dir.strip()
-                elif read_errors is not None:
-                    read_errors.append(
+                    if isinstance(nonce, str) and nonce.strip():
+                        bind_nonce = nonce.strip()
+                else:
+                    local_errors.append(
                         f"{session_id}/worktree-binding.json: sessionId mismatch or absent"
                     )
+            elif raw_bind is not None:
+                local_errors.append(f"{session_id}/worktree-binding.json: non-object root")
+
+    if local_errors and read_errors is not None:
+        read_errors.extend(local_errors)
 
     result = SessionMetadata(
         session_id=session_id,
@@ -264,22 +276,42 @@ def read_session_metadata(
         binding_worktree_id=bind_wt,
         binding_project=bind_proj,
         binding_worktree_dir=bind_dir,
+        binding_creation_nonce=bind_nonce,
+        had_read_errors=bool(local_errors),
     )
     if cache is not None:
         cache[session_id] = result
     return result
 
 
-def _is_create_command(tool_name: str, cmd_text: str) -> bool:
-    """Conservatively require a supported shell tool executing a worktree ``create`` command."""
+def _is_create_command(
+    tool_name: str,
+    cmd_text: str,
+    *,
+    known_binstubs: frozenset[str] = frozenset(),
+) -> bool:
+    """Require a supported shell tool executing ``agent-worktrees`` or a known project binstub ``create``."""
     if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
         return False
+    binstub_re: re.Pattern[str] | None = None
+    if known_binstubs:
+        escaped = "|".join(re.escape(name) for name in sorted(known_binstubs) if name)
+        if escaped:
+            binstub_re = re.compile(
+                rf"^\s*(?:&\s+)?(?:['\"][^'\"]*(?:[/\\]|^)(?:{escaped})(?:\.(?:ps1|sh|exe|cmd|bat))?['\"]"
+                rf"|(?:\S*[/\\])?(?:{escaped})(?:\.(?:ps1|sh|exe|cmd|bat))?)"
+                r"(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?=$|\s|[;|&)])",
+                re.IGNORECASE,
+            )
     for raw_line in cmd_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("//"):
             continue
         for segment in re.split(r"(?:&&|\|\||;)", line):
-            if _CREATE_STATEMENT_RE.search(segment.strip()):
+            seg = segment.strip()
+            if _AGENT_WORKTREES_EXEC_RE.search(seg):
+                return True
+            if binstub_re is not None and binstub_re.search(seg):
                 return True
     return False
 
@@ -291,7 +323,6 @@ def _corroborates_creation_result(
     """Require structured JSON creation output matching exact allocation identity."""
     if not result_txt or rec.worktree_id not in result_txt:
         return "none"
-    # Extract the JSON object from command stdout (create --json may prefix stderr/progress lines).
     start = result_txt.find("{")
     end = result_txt.rfind("}")
     if start < 0 or end <= start:
@@ -305,7 +336,13 @@ def _corroborates_creation_result(
     wt_obj = parsed.get("worktree") if isinstance(parsed.get("worktree"), dict) else parsed
     if not isinstance(wt_obj, dict) or wt_obj.get("id") != rec.worktree_id:
         return "none"
-    if rec.creation_nonce and wt_obj.get("creation_nonce") == rec.creation_nonce:
+    res_repo = wt_obj.get("repo")
+    if isinstance(res_repo, str) and res_repo.strip() and rec.repo and res_repo.strip() != rec.repo:
+        return "none"
+    res_nonce = wt_obj.get("creation_nonce")
+    if isinstance(res_nonce, str) and res_nonce.strip() and rec.creation_nonce:
+        if res_nonce.strip() != rec.creation_nonce:
+            return "none"
         return "nonce"
     if (
         rec.branch and wt_obj.get("branch") == rec.branch
@@ -347,18 +384,23 @@ def sweep_events_for_targets(
     max_files_per_session: int = DEFAULT_MAX_FILES_PER_SESSION,
     max_bytes_per_file: int = DEFAULT_MAX_BYTES_PER_FILE,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
-) -> tuple[dict[str, dict[str, TranscriptMatch]], SweepStats]:
+) -> tuple[dict[tuple[str, str], dict[str, TranscriptMatch]], SweepStats]:
     """Bounded sweep of ``session-state/*/events*.jsonl`` for unowned bare worktrees."""
     stats = SweepStats()
-    matches: dict[str, dict[str, TranscriptMatch]] = {rec.worktree_id: {} for rec in targets}
+    matches: dict[tuple[str, str], dict[str, TranscriptMatch]] = {
+        (rec.repo, rec.worktree_id): {} for rec in targets
+    }
     if not targets:
         return matches, stats
     if not session_state_dir.is_dir() or is_reparse_or_symlink(session_state_dir):
         stats.read_errors.append("session-state root unavailable or unsafe")
         return matches, stats
 
-    target_by_id = {rec.worktree_id: rec for rec in targets}
-    needles = tuple(target_by_id.keys())
+    targets_by_id: dict[str, list[tracking.WorktreeRecord]] = {}
+    for rec in targets:
+        targets_by_id.setdefault(rec.worktree_id, []).append(rec)
+    needles = tuple(targets_by_id.keys())
+    known_binstubs = frozenset(rec.repo for rec in targets if rec.repo)
 
     try:
         raw_entries = sorted(session_state_dir.iterdir(), key=lambda p: p.name)
@@ -403,20 +445,27 @@ def sweep_events_for_targets(
                 stats.truncated = True
                 break
             stats.files_scanned += 1
-            stats.bytes_scanned += size
 
+            file_bytes = 0
             try:
-                with ef.open("r", encoding="utf-8", errors="replace") as handle:
-                    for line_no, line in enumerate(handle, 1):
-                        stripped = line.strip()
+                with ef.open("rb") as handle:
+                    line_no = 0
+                    while True:
+                        remaining_total = max_total_bytes - stats.bytes_scanned
+                        remaining_file = max_bytes_per_file - file_bytes
+                        allowance = min(remaining_total, remaining_file)
+                        raw_line = handle.readline(allowance + 1)
+                        if not raw_line:
+                            break
+                        if len(raw_line) > allowance:
+                            stats.bytes_scanned += allowance
+                            stats.truncated = True
+                            break
+                        file_bytes += len(raw_line)
+                        stats.bytes_scanned += len(raw_line)
+                        line_no += 1
+                        stripped = raw_line.decode("utf-8", errors="replace").strip()
                         if not stripped:
-                            continue
-                        is_start_hint = '"tool.execution_start"' in stripped and "create" in stripped
-                        hit_ids = [wt_id for wt_id in needles if wt_id in stripped]
-                        if not is_start_hint and not hit_ids:
-                            # Still validate malformed non-JSON lines so partially written logs fail closed.
-                            if not (stripped.startswith("{") and stripped.endswith("}")):
-                                stats.read_errors.append(f"{sid}/{ef.name}:{line_no}: malformed JSONL record")
                             continue
                         try:
                             event = json.loads(stripped)
@@ -437,93 +486,99 @@ def sweep_events_for_targets(
                             call_id = data.get("toolCallId")
                             tool_name = str(data.get("toolName") or "")
                             cmd_text = _command_text_from_args(data.get("arguments"))
-                            if isinstance(call_id, str) and call_id and _is_create_command(tool_name, cmd_text):
+                            if (
+                                isinstance(call_id, str)
+                                and call_id
+                                and _is_create_command(tool_name, cmd_text, known_binstubs=known_binstubs)
+                            ):
                                 pending_creates[call_id] = (tool_name, cmd_text, line_no, ef.name)
 
+                        hit_ids = [wt_id for wt_id in needles if wt_id in stripped]
                         if not hit_ids:
                             continue
 
                         for wt_id in hit_ids:
-                            rec = target_by_id[wt_id]
-                            entry = matches[wt_id].setdefault(sid, TranscriptMatch(session_id=sid))
-                            if ev_type == "tool.execution_complete":
-                                call_id = str(data.get("toolCallId") or "")
-                                ok = data.get("success") is True
-                                result_txt = _result_text(data)
-                                start_info = pending_creates.get(call_id)
-                                if start_info is not None and ok:
-                                    tool_name, cmd_text, start_line, start_file = start_info
-                                    opted_out = bool(
-                                        _NO_OWNER_OPT_RE.search(cmd_text)
-                                        or _EXPLICIT_OWNER_OPT_RE.search(cmd_text)
-                                    )
-                                    corr = _corroborates_creation_result(rec, result_txt)
-                                    if opted_out:
-                                        entry.disqualified_opt_out = True
-                                        entry.citations.append(
-                                            EvidenceCitation(
-                                                session_id=sid,
-                                                file=start_file,
-                                                line=start_line,
-                                                event_type="tool.execution_start",
-                                                tool_name=tool_name or None,
-                                                match_kind="creation-opt-out",
-                                                detail="create invocation passed --no-owner, --system, or explicit --owner-ref",
-                                            )
+                            for rec in targets_by_id[wt_id]:
+                                key = (rec.repo, rec.worktree_id)
+                                entry = matches[key].setdefault(sid, TranscriptMatch(session_id=sid))
+                                if ev_type == "tool.execution_complete":
+                                    call_id = str(data.get("toolCallId") or "")
+                                    ok = data.get("success") is True
+                                    result_txt = _result_text(data)
+                                    start_info = pending_creates.get(call_id)
+                                    if start_info is not None and ok:
+                                        tool_name, cmd_text, start_line, start_file = start_info
+                                        opted_out = bool(
+                                            _NO_OWNER_OPT_RE.search(cmd_text)
+                                            or _EXPLICIT_OWNER_OPT_RE.search(cmd_text)
                                         )
-                                    elif corr in ("nonce", "branch-path"):
-                                        entry.corroborated_creation = True
+                                        corr = _corroborates_creation_result(rec, result_txt)
+                                        if opted_out:
+                                            entry.disqualified_opt_out = True
+                                            entry.citations.append(
+                                                EvidenceCitation(
+                                                    session_id=sid,
+                                                    file=start_file,
+                                                    line=start_line,
+                                                    event_type="tool.execution_start",
+                                                    tool_name=tool_name or None,
+                                                    match_kind="creation-opt-out",
+                                                    detail="create invocation passed --no-owner, --system, or explicit --owner-ref",
+                                                )
+                                            )
+                                        elif corr in ("nonce", "branch-path"):
+                                            entry.corroborated_creation = True
+                                            entry.citations.append(
+                                                EvidenceCitation(
+                                                    session_id=sid,
+                                                    file=ef.name,
+                                                    line=line_no,
+                                                    event_type=ev_type,
+                                                    tool_name=tool_name or None,
+                                                    match_kind=(
+                                                        "creation-nonce-corroborated"
+                                                        if corr == "nonce"
+                                                        else "creation-branch-path-corroborated"
+                                                    ),
+                                                    detail=f"correlated create start ({start_file}:{start_line}) and completion for {rec.repo}/{wt_id}",
+                                                )
+                                            )
+                                        else:
+                                            entry.citations.append(
+                                                EvidenceCitation(
+                                                    session_id=sid,
+                                                    file=ef.name,
+                                                    line=line_no,
+                                                    event_type=ev_type,
+                                                    tool_name=tool_name or None,
+                                                    match_kind="creation-uncorroborated",
+                                                    detail=f"create completion mentioned {wt_id} without matching allocation proof",
+                                                )
+                                            )
+                                    elif len(entry.citations) < 4:
                                         entry.citations.append(
                                             EvidenceCitation(
                                                 session_id=sid,
                                                 file=ef.name,
                                                 line=line_no,
                                                 event_type=ev_type,
-                                                tool_name=tool_name or None,
-                                                match_kind=(
-                                                    "creation-nonce-corroborated"
-                                                    if corr == "nonce"
-                                                    else "creation-branch-path-corroborated"
-                                                ),
-                                                detail=f"correlated create start ({start_file}:{start_line}) and completion for {wt_id}",
+                                                tool_name=None,
+                                                match_kind="tool-result-mention",
+                                                detail=f"tool result referenced {wt_id}",
                                             )
                                         )
-                                    else:
-                                        entry.citations.append(
-                                            EvidenceCitation(
-                                                session_id=sid,
-                                                file=ef.name,
-                                                line=line_no,
-                                                event_type=ev_type,
-                                                tool_name=tool_name or None,
-                                                match_kind="creation-uncorroborated",
-                                                detail=f"create completion mentioned {wt_id} without nonce or branch+path corroboration",
-                                            )
-                                        )
-                                elif len(entry.citations) < 4:
+                                elif ev_type == "tool.execution_start" and len(entry.citations) < 4:
                                     entry.citations.append(
                                         EvidenceCitation(
                                             session_id=sid,
                                             file=ef.name,
                                             line=line_no,
                                             event_type=ev_type,
-                                            tool_name=None,
-                                            match_kind="tool-result-mention",
-                                            detail=f"tool result referenced {wt_id}",
+                                            tool_name=str(data.get("toolName") or "") or None,
+                                            match_kind="path-activity",
+                                            detail=f"tool invocation referenced {wt_id}",
                                         )
                                     )
-                            elif ev_type == "tool.execution_start" and len(entry.citations) < 4:
-                                entry.citations.append(
-                                    EvidenceCitation(
-                                        session_id=sid,
-                                        file=ef.name,
-                                        line=line_no,
-                                        event_type=ev_type,
-                                        tool_name=str(data.get("toolName") or "") or None,
-                                        match_kind="path-activity",
-                                        detail=f"tool invocation referenced {wt_id}",
-                                    )
-                                )
             except OSError as exc:
                 stats.read_errors.append(f"{sid}/{ef.name}: {exc}")
 
