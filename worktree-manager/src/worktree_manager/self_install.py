@@ -655,7 +655,7 @@ from .self_install_recovery import (
 )
 from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
 from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
-from .self_install_selector_recovery import is_unsettled_custody_error
+from .self_install_selector_recovery import is_settled_custody_error
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -1070,7 +1070,7 @@ def self_install(
                         transactional_activation=_transactional_activation,
                     )
             except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                if _raise_candidate_errors or is_unsettled_custody_error(error):
+                if _raise_candidate_errors or not is_settled_custody_error(error):
                     raise
                 return SelfInstallResult(version=version, action="error", root=str(r), slot=str(slot), reason=str(error))
     except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

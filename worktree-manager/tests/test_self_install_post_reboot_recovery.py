@@ -43,7 +43,7 @@ from worktree_manager import (
 from worktree_manager import (
     self_install_recovery as recovery,
 )
-from worktree_manager.self_install_selector_recovery import is_unsettled_custody_error
+from worktree_manager.self_install_selector_recovery import is_settled_custody_error
 
 si._runtime_installer()
 import versioned_runtime as runtime
@@ -314,21 +314,24 @@ def test_refreshed_route_fails_closed_and_retains_rollback_evidence(
     assert launcher.read_bytes() == b"@echo incoming\r\n"
 
 
-def test_is_unsettled_custody_error_classifies_settled_vs_unsettled() -> None:
-    assert not is_unsettled_custody_error(ValueError("Manager cutover routing changed; rollback evidence preserved"))
-    assert not is_unsettled_custody_error(OSError("permission denied"))
-    assert not is_unsettled_custody_error(RuntimeError("Constructed Manager did not acknowledge V2 startup (1)"))
-    assert not is_unsettled_custody_error(subprocess.CalledProcessError(1, ["setup"]))
+def test_is_settled_custody_error_allows_only_proven_settled_types() -> None:
+    assert is_settled_custody_error(ValueError("Manager cutover routing changed; rollback evidence preserved"))
+    assert is_settled_custody_error(ImportError("missing dependency"))
+    assert is_settled_custody_error(subprocess.CalledProcessError(1, ["setup"]))
 
-    assert is_unsettled_custody_error(TimeoutError("deadline expired"))
-    assert is_unsettled_custody_error(subprocess.TimeoutExpired(["setup"], 30))
-    assert is_unsettled_custody_error(subprocess.SubprocessError("unconfirmed child"))
-    assert is_unsettled_custody_error(ParticipantError("participant owner refused custody"))
-
-    class ApplicationStartupUncertain(RuntimeError):
-        pass
-
-    assert is_unsettled_custody_error(ApplicationStartupUncertain("uncertain"))
+    # Plain RuntimeError (including _retained_windows guardian settlement failures),
+    # OSError, timeouts, and custody errors must all fail closed.
+    assert not is_settled_custody_error(
+        RuntimeError("installer retention guardian did not confirm settlement (exit 1): "),
+    )
+    assert not is_settled_custody_error(
+        RuntimeError("installer retention guardian returned invalid completion"),
+    )
+    assert not is_settled_custody_error(OSError("broken pipe during settlement"))
+    assert not is_settled_custody_error(TimeoutError("deadline expired"))
+    assert not is_settled_custody_error(subprocess.TimeoutExpired(["setup"], 30))
+    assert not is_settled_custody_error(subprocess.SubprocessError("unconfirmed child"))
+    assert not is_settled_custody_error(ParticipantError("participant owner refused custody"))
 
 
 def _prepare_driver_queue(tmp_path: Path) -> Path:
@@ -437,8 +440,23 @@ def test_settled_self_install_failure_closes_participant_and_allows_update_conti
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows self_install installation-custody boundary")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(subprocess.TimeoutExpired(["uv", "sync"], 30), id="timeout_expired"),
+        pytest.param(
+            RuntimeError("installer retention guardian did not confirm settlement (exit 1): "),
+            id="guardian_unconfirmed_exit",
+        ),
+        pytest.param(
+            RuntimeError("installer retention guardian returned invalid completion"),
+            id="guardian_invalid_completion",
+        ),
+        pytest.param(OSError("broken pipe during settlement"), id="oserror_settlement"),
+    ],
+)
 def test_unsettled_self_install_failure_preserves_participant_custody_fence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception,
 ) -> None:
     queue_root = _prepare_driver_queue(tmp_path)
     root = tmp_path / "manager-root"
@@ -450,12 +468,12 @@ def test_unsettled_self_install_failure_preserves_participant_custody_fence(
     monkeypatch.setattr(si, "needs_install", lambda *args, **kwargs: True)
     monkeypatch.setattr(si, "current_version", lambda *args, **kwargs: _INCUMBENT)
 
-    def _timed_out_candidate(*_args: Any, **_kwargs: Any) -> Any:
-        raise subprocess.TimeoutExpired(["uv", "sync"], 30)
+    def _failing_candidate(*_args: Any, **_kwargs: Any) -> Any:
+        raise failure
 
     installer = SimpleNamespace(
         _installation_custody=_make_scoped_custody_factory(queue_root),
-        candidate=_timed_out_candidate,
+        candidate=_failing_candidate,
     )
     monkeypatch.setattr(si, "_runtime_installer", lambda: installer)
 

@@ -17,21 +17,11 @@ from ._windows_paths import extended_path_key, same_extended_path, strip_extende
 SELECTORS = ("current-version", "last-known-good")
 Disposition = Literal["commit", "rollback", "resume"]
 _GENERATION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}")
-_UNSETTLED_CUSTODY_ERROR_NAMES = frozenset({
-    "ParticipantError",
-    "ApplicationStartupUncertain",
-    "RetainedInputCleanupError",
-    "_OwnerDisconnected",
-})
 
 
-def is_unsettled_custody_error(error: BaseException) -> bool:
-    """True when *error* leaves execution cleanup unconfirmed and must keep custody fenced."""
-    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-        return True
-    if isinstance(error, subprocess.SubprocessError) and not isinstance(error, subprocess.CalledProcessError):
-        return True
-    return any(base.__name__ in _UNSETTLED_CUSTODY_ERROR_NAMES for base in type(error).__mro__)
+def is_settled_custody_error(error: BaseException) -> bool:
+    """True only for errors that cannot leave unsettled child-process custody behind."""
+    return isinstance(error, (ValueError, ImportError, subprocess.CalledProcessError))
 
 
 def _proven_incumbent_generation(
