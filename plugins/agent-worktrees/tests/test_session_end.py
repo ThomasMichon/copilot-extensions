@@ -80,6 +80,11 @@ def _seed_record(
         )
     yaml_path = track_dir / f"{worktree_id}.yaml"
     tracking.save_record(rec, yaml_path)
+    # Seed a confirmed quiescent transcript boundary by default for live-pane tests.
+    (state_dir / session_id / "events.jsonl").write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(cfg, "tracking_dir", lambda: track_dir)
     monkeypatch.setattr(cfg, "active_project", lambda: "example")
@@ -1303,4 +1308,28 @@ def test_expected_pid_mismatch_and_darwin_platform_refuse_before_stop_or_signal(
     mac = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
     assert mac["ok"] is False
     assert mac["code"] == "native_end_owner_unsupported"
+    assert state["stop_intents"] == []
+
+
+@pytest.mark.parametrize("mode", ["missing", "empty", "start_only"])
+def test_missing_empty_or_start_only_transcript_refuses_even_with_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    if mode == "missing":
+        events_path.unlink()
+    elif mode == "empty":
+        events_path.write_text("", encoding="utf-8")
+    else:
+        events_path.write_text(json.dumps({"type": "session.start"}) + "\n", encoding="utf-8")
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal without quiescence evidence")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_owner_unavailable"
     assert state["stop_intents"] == []

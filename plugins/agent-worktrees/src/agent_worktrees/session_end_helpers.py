@@ -42,6 +42,7 @@ class TranscriptFold:
         self._pending_inputs: set[str] = set()
         self._busy = False
         self._saw_any = False
+        self._saw_quiescent_boundary = False
 
     def _reset(self) -> None:
         self._open_tools.clear()
@@ -49,11 +50,14 @@ class TranscriptFold:
         self._pending_permissions.clear()
         self._pending_inputs.clear()
         self._busy = False
+        self._saw_quiescent_boundary = False
 
-    def refresh(self) -> str | None:
+    def refresh(self, *, require_quiescence: bool = False) -> str | None:
         try:
             if not self._path.is_file():
-                return "transcript unreadable" if self._saw_any else None
+                if self._saw_any:
+                    return "transcript unreadable"
+                return "no transcript evidence of quiescence" if require_quiescence else None
             size = self._path.stat().st_size
             if size < self._offset:
                 self._offset = 0
@@ -129,23 +133,29 @@ class TranscriptFold:
                     elif etype in _INPUT_CLEARED_TYPES and not subagent:
                         if etype == "session.shutdown":
                             self._reset()
+                            self._saw_quiescent_boundary = True
                             continue
                         self._pending_inputs.clear()
                         if etype in {"assistant.idle", "session.idle"}:
                             self._pending_permissions.clear()
+                            self._saw_quiescent_boundary = True
                     if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
                         if not subagent:
                             self._busy = etype in _BUSY_EVENT_TYPES
+                            if etype in _SETTLED_EVENT_TYPES:
+                                self._saw_quiescent_boundary = True
+                            elif etype in _BUSY_EVENT_TYPES:
+                                self._saw_quiescent_boundary = False
         except FileNotFoundError:
-            if not self._saw_any:
-                return None
-            return "transcript unreadable"
+            if self._saw_any:
+                return "transcript unreadable"
+            return "no transcript evidence of quiescence" if require_quiescence else None
         except OSError:
             return "transcript unreadable"
         if trailing_incomplete:
             return "incomplete trailing transcript record"
         if not self._saw_any:
-            return None
+            return "no transcript evidence of quiescence" if require_quiescence else None
         if self._open_subagents:
             return "active background sub-agent in transcript"
         if self._pending_permissions or self._pending_inputs:
@@ -154,6 +164,8 @@ class TranscriptFold:
             return "in-flight tool call in transcript"
         if self._busy:
             return "active turn in transcript"
+        if require_quiescence and not self._saw_quiescent_boundary:
+            return "no confirmed quiescent turn boundary in transcript"
         return None
 
 

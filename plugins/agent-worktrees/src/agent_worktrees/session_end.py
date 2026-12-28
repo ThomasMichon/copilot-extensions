@@ -638,13 +638,15 @@ def _end_locked(
             dry_run=dry_run,
         )
 
-    # Owning-boundary transcript busyness corroboration (NEVER bypassed by force).
+    # Owning-boundary transcript quiescence verification (NEVER bypassed by force).
     transcript_fold = TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
-    busy_reason = transcript_fold.refresh()
+    busy_reason = transcript_fold.refresh(require_quiescence=True)
     if busy_reason is not None:
         return _fail(
-            "native_end_busy",
-            f"Session {session_id} is busy ({busy_reason})",
+            "native_end_owner_unavailable"
+            if busy_reason in {"no transcript evidence of quiescence", "no confirmed quiescent turn boundary in transcript"}
+            else "native_end_busy",
+            f"Session {session_id} is not eligible ({busy_reason})",
             worktree_id=worktree_id,
             session_id=session_id,
             dry_run=dry_run,

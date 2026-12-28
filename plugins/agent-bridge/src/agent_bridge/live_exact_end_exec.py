@@ -142,14 +142,12 @@ def settle_unresolved_cleanups(
             if _UNRESOLVED_CLEANUPS.get(key) is not entry:
                 continue
             proc = entry.get("proc")
-            if proc is not None and getattr(proc, "returncode", None) is None:
-                continue
             owned_pgid = entry.get("owned_pgid")
             leader_start = entry.get("leader_start")
-            if sys.platform != "win32" and isinstance(owned_pgid, int) and owned_pgid > 1:
-                if not _posix_group_confirmed_gone(owned_pgid, leader_start):
-                    continue
-            elif sys.platform == "win32":
+            # On Windows, retry owned-Job termination BEFORE checking proc.returncode so a
+            # hung helper whose Job becomes terminable after retry exhaustion can be terminated
+            # and reaped instead of keeping fences and drain accounting held indefinitely.
+            if sys.platform == "win32":
                 if not entry.get("job_settled", False):
                     job = entry.get("job")
                     if job is None:
@@ -162,6 +160,14 @@ def settle_unresolved_cleanups(
                     except (TimeoutError, OSError, RuntimeError):
                         continue
                     entry["job_settled"] = True
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    continue
+            else:
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    continue
+                if isinstance(owned_pgid, int) and owned_pgid > 1:
+                    if not _posix_group_confirmed_gone(owned_pgid, leader_start):
+                        continue
             removed = _UNRESOLVED_CLEANUPS.pop(key, None)
             if removed is None:
                 continue

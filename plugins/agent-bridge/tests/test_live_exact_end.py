@@ -1258,6 +1258,46 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     assert race_mgr._active_acquisitions == 0
     assert live_state.live_end_fence_active("s-ser") is False
 
+    # 2d-c. Hung Windows helper (proc.returncode is None) whose Job becomes terminable after
+    # retry exhaustion: settle_unresolved_cleanups retries Job termination BEFORE checking
+    # proc.returncode, terminating the Job and releasing custody once the child exits!
+    hung_proc: Any = SimpleNamespace(pid=5560, returncode=None)
+    hung_mgr = SimpleNamespace(_active_acquisitions=1)
+    hung_fence = live_state.live_end_fence_scope("s-hung", "wt-hung")
+    hung_fence.__enter__()
+    hung_term_calls = [0]
+
+    class _LateTerminableJob:
+        def terminate_and_wait(self, _timeout: float) -> None:
+            hung_term_calls[0] += 1
+            if hung_term_calls[0] == 1:
+                raise TimeoutError("transient termination failure")
+            hung_proc.returncode = -9
+
+        def close(self) -> None:
+            pass
+
+    live_exec._UNRESOLVED_CLEANUPS[("s-hung", "wt-hung")] = {
+        "session_id": "s-hung",
+        "worktree_id": "wt-hung",
+        "proc": hung_proc,
+        "job": _LateTerminableJob(),
+        "job_settled": False,
+        "pid": 5560,
+        "owned_pgid": None,
+        "leader_start": None,
+        "fence_cm": hung_fence,
+        "manager": hung_mgr,
+        "lock": _th.Lock(),
+    }
+    assert live_exec.settle_unresolved_cleanups(session_id="s-hung") == 0
+    assert live_state.live_end_fence_active("s-hung") is True
+    assert hung_term_calls[0] == 1
+    assert live_exec.settle_unresolved_cleanups(session_id="s-hung") == 1
+    assert hung_term_calls[0] == 2
+    assert live_state.live_end_fence_active("s-hung") is False
+    assert hung_mgr._active_acquisitions == 0
+
     # 2e. Delayed spawn exceeding the single request deadline holds fence + drain count
     # IMMEDIATELY on timeout (zero gap) and releases cleanly on late completion or spawn error!
     spawn_started = asyncio.Event()
@@ -2041,10 +2081,18 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
 def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnation_to_helper(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_bridge.live_delivery_state import NativeProcess
     from agent_bridge.routes import worktrees as wt_routes
 
-    # 1. Both end and stop forward expected_pid and expected_started_at from Bridge's registered row.
+    # 1. Both end and stop resolve the native Copilot ancestor PID (distinct from extension host PID!)
+    # and forward the Copilot incarnation to worktrees while retaining registration PID for DB commit.
     seen_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "agent_bridge.live_delivery_state.local_copilot_process",
+        lambda pid, started: NativeProcess(receiver_started=started, pid=88001, started=1700004000.25)
+        if pid == 43210
+        else None,
+    )
 
     async def capture_helper(**kw: Any) -> dict[str, Any]:
         seen_kwargs.append(dict(kw))
@@ -2060,7 +2108,7 @@ def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnatio
         assert r.status_code == 409
         assert r.json()["detail"]["code"] == f"native_{verb}_mismatch" or r.json()["detail"]["code"] == "expected_native_mismatch"
     assert len(seen_kwargs) == 2
-    assert all(k["expected_pid"] == 43210 and k["expected_started_at"] == 1700004321.5 for k in seen_kwargs)
+    assert all(k["expected_pid"] == 88001 and k["expected_started_at"] == 1700004000.25 for k in seen_kwargs)
 
     # 2. Retirement acquires wt_routes._fresh_start_locks[worktree_id] so native resume cannot
     # race in the post-helper / pre-commit interval!

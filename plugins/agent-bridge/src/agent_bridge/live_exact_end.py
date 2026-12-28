@@ -466,9 +466,26 @@ async def _retire_live_exact_counted(
             if not dry_run:
                 from .live_exact_end_exec import settle_unresolved_cleanups
 
-                await asyncio.to_thread(
-                    settle_unresolved_cleanups, session_id=session_id, worktree_id=worktree_id,
-                )
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    raise _refuse(
+                        verb,
+                        "native_end_lifecycle_busy",
+                        f"Request deadline expired while previous cleanup for {session_id} is still settling",
+                    )
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            settle_unresolved_cleanups, session_id=session_id, worktree_id=worktree_id,
+                        ),
+                        timeout=rem,
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    raise _refuse(
+                        verb,
+                        "native_end_lifecycle_busy",
+                        f"Timed out waiting for previous cleanup settlement on {session_id}",
+                    ) from exc
             if live_end_fence_active(session_id) or live_end_worktree_fence_active(worktree_id):
                 raise _refuse(
                     verb,
@@ -635,6 +652,35 @@ async def _retire_live_exact_counted(
             if isinstance(row.get("process_started_at"), (int, float))
             else None
         )
+        # Registration PID/start identify the extension host, not necessarily Copilot itself;
+        # resolve the native Copilot ancestor process for the worktrees helper while keeping
+        # row_pid/row_started for the DB commit check.
+        helper_expected_pid: int | None = None
+        helper_expected_started: float | None = None
+        if row_pid is not None and row_started is not None:
+            from .live_delivery_state import local_copilot_process
+
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before resolving Copilot process for {session_id}",
+                )
+            try:
+                native_proc = await asyncio.wait_for(
+                    asyncio.to_thread(local_copilot_process, row_pid, row_started),
+                    timeout=rem,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Timed out resolving native Copilot process for {session_id}",
+                ) from exc
+            if native_proc is not None:
+                helper_expected_pid = int(native_proc.pid)
+                helper_expected_started = float(native_proc.started)
 
         # When standalone Host presence is live or unverified, run a read-only preflight
         # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.
@@ -653,8 +699,8 @@ async def _retire_live_exact_counted(
                 dry_run=True,
                 force=force,
                 timeout=rem,
-                expected_pid=row_pid,
-                expected_started_at=row_started,
+                expected_pid=helper_expected_pid,
+                expected_started_at=helper_expected_started,
             )
             if preflight.get("ok") is not True:
                 raw_code = str(preflight.get("code") or "native_end_unconfirmed")
@@ -717,8 +763,8 @@ async def _retire_live_exact_counted(
             force=force,
             timeout=rem,
             manager=manager,
-            expected_pid=row_pid,
-            expected_started_at=row_started,
+            expected_pid=helper_expected_pid,
+            expected_started_at=helper_expected_started,
         )
         if wt_result.get("ok") is not True:
             raw_code = str(wt_result.get("code") or "native_end_unconfirmed")
