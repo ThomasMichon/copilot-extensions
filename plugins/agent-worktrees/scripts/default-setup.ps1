@@ -114,23 +114,62 @@ if ($ExecutionDirectory) {
     $CopilotArgs = @('-C', $ExecutionDirectory) + $CopilotArgs
 }
 
+function Resolve-SetupInstallRoot {
+    if ($LaunchSeedNativeRoot -and [IO.Path]::IsPathRooted($LaunchSeedNativeRoot)) {
+        return $LaunchSeedNativeRoot
+    }
+    if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
+        return $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
+    }
+    if ($env:AGENT_RT_ROOT) {
+        return $env:AGENT_RT_ROOT
+    }
+    if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+        return $env:AGENT_WORKTREES_CONFIG_DIR
+    }
+    $_fpH = @(
+        (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+        (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($_fpH) {
+        . $_fpH
+        return Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+    }
+    $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
+    $_fpNew = $false
+    if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
+        try {
+            $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+            if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $_buf = New-Object byte[] 65; $_read = 0
+                    while ($_read -lt $_buf.Length) {
+                        $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
+                    }
+                } finally { $_fs.Dispose() }
+                if ($_read -le 64) {
+                    $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+                }
+            }
+        } catch { }
+    }
+    if ($_fpNew) {
+        return Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+    }
+    return Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+}
+
 function Write-AwSetupFailureTelemetry {
     param([string]$Reason = 'setup_script_failed', [string]$Stage = 'worktree_init')
+    $resolvedRoot = Resolve-SetupInstallRoot
     if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
-        Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $LaunchSeedNativeRoot
+        Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
         return
     }
     try {
-        $base = if ($LaunchSeedNativeRoot -and [IO.Path]::IsPathRooted($LaunchSeedNativeRoot)) {
-            $LaunchSeedNativeRoot
-        } elseif ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
-            $env:AGENT_WORKTREES_CONFIG_DIR
-        } elseif ($env:USERPROFILE) {
-            Join-Path $env:USERPROFILE '.agent-worktrees'
-        } else {
-            Join-Path $HOME '.agent-worktrees'
-        }
-        $configPath = Join-Path $base 'telemetry.json'
+        if (-not $resolvedRoot -or -not [IO.Path]::IsPathRooted($resolvedRoot)) { return }
+        $configPath = Join-Path $resolvedRoot 'telemetry.json'
         if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
         $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
         if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
@@ -157,45 +196,7 @@ function Write-AwSetupFailureTelemetry {
 
 function Get-SetupRuntimePython {
     if ($RuntimePython) { return $RuntimePython }
-    $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
-        $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
-    } elseif ($env:AGENT_RT_ROOT) {
-        $env:AGENT_RT_ROOT
-    } else {
-        $_fpH = @(
-            (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
-            (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
-        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if ($_fpH) {
-            . $_fpH
-            Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
-        } else {
-            $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
-            $_fpNew = $false
-            if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
-                try {
-                    $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
-                    if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
-                        $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
-                        try {
-                            $_buf = New-Object byte[] 65; $_read = 0
-                            while ($_read -lt $_buf.Length) {
-                                $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
-                            }
-                        } finally { $_fs.Dispose() }
-                        if ($_read -le 64) {
-                            $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
-                        }
-                    }
-                } catch { }
-            }
-            if ($_fpNew) {
-                Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
-            } else {
-                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
-            }
-        }
-    }
+    $runtimeRoot = Resolve-SetupInstallRoot
     $resolver = Join-Path $runtimeRoot 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver)) { return $null }
     $previousRoot = $env:AGENT_RT_ROOT
@@ -406,9 +407,11 @@ if ($SetupHook -and -not $Recovery) {
             & pwsh.exe -NoProfile -NoLogo -File $SetupHook -Machine $Machine
         }
         if ($LASTEXITCODE -ne 0) {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Warning "Setup hook exited with code $LASTEXITCODE; continuing to launch."
         }
     } else {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         Write-Warning "Setup hook not found: $SetupHook"
     }
 }

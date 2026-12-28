@@ -205,12 +205,12 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
             }
+            Stop-AwNativeSeedPhaseProcess -Process $process
             Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
             )
-            Stop-AwNativeSeedPhaseProcess -Process $process
             return $null
         }
         if (-not [Threading.Tasks.Task]::WaitAll(

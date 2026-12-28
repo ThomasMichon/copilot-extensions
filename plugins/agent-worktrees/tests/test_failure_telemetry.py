@@ -98,12 +98,27 @@ def test_retained_spool_records_v2_failures_without_touching_v1_receivers(
         failure_telemetry.note_failure_reason("marketplace_fetch_failed")
         return 1
 
-    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "reconcile"])
+    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "reconcile-plugins", "--apply"])
     assert consumer_telemetry.instrument(fail_marketplace)() == 1
 
-    # Preview flags on v2 verbs stay unobserved.
-    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "update", "--inventory"])
-    assert consumer_telemetry.instrument(lambda: 1)() == 1
+    # Successes must NOT consume the retained failure spool.
+    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "create"])
+    assert consumer_telemetry.instrument(lambda: 0)() == 0
+
+    # Read-only, planning, retired, and unrelated verbs stay unobserved.
+    for unobserved in (
+        ["update", "--inventory"],
+        ["update", "--request-status=req-1"],
+        ["update", "--recovery-status"],
+        ["update", "--auth-report"],
+        ["reconcile-plugins"],
+        ["reconcile-plugins", "--peek"],
+        ["reconcile-plugins", "--check-update"],
+        ["repair"],
+        ["reconcile"],
+        ["reconcile-marketplaces"],
+    ):
+        assert consumer_telemetry.classify(unobserved) is None, unobserved
 
     retained_rows = _read_jsonl(retained / failure_telemetry.RETAINED_FILENAME)
     assert [(r["stage"], r["outcome"], r["reason"]) for r in retained_rows] == [
@@ -112,13 +127,14 @@ def test_retained_spool_records_v2_failures_without_touching_v1_receivers(
     ]
     assert all(r["source_schema"] == "worktrees.lifecycle.v2" for r in retained_rows)
 
-    # Legacy v1 command receiver gets only v1 stage with downgraded reason="other".
+    # Legacy v1 command receiver gets only v1 stage records (failed create with downgraded reason="other" + successful create).
     if sys.platform.startswith("linux") or sys.platform == "win32":
         v1_rows = _read_jsonl(harness_root / "v1.jsonl")
-        assert len(v1_rows) == 1
+        assert len(v1_rows) == 2
         assert v1_rows[0]["source_schema"] == "worktrees.lifecycle.v1"
         assert v1_rows[0]["event"]["stage"] == "worktree_create"
         assert v1_rows[0]["event"]["reason"] == "other"
+        assert v1_rows[1]["event"]["outcome"] == "success"
 
 
 def test_v2_command_opt_in_emits_worktrees_lifecycle_v2(
@@ -146,17 +162,17 @@ def test_v2_command_opt_in_emits_worktrees_lifecycle_v2(
     }), encoding="utf-8")
     monkeypatch.setenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, consumer_telemetry.SOURCE_SCHEMA_V2)
 
-    def fail_rollback() -> int:
-        failure_telemetry.note_failure_reason("rollback_journal_error")
+    def fail_resume() -> int:
+        failure_telemetry.note_failure_reason("native_seed_timeout")
         return 1
 
-    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "repair"])
-    assert consumer_telemetry.instrument(fail_rollback)() == 1
+    monkeypatch.setattr(sys, "argv", ["agent-worktrees", "embody"])
+    assert consumer_telemetry.instrument(fail_resume)() == 1
     rows = _read_jsonl(harness_root / "v2.jsonl")
     assert len(rows) == 1
     assert rows[0]["source_schema"] == "worktrees.lifecycle.v2"
-    assert rows[0]["event"]["stage"] == "worktree_rollback"
-    assert rows[0]["event"]["reason"] == "rollback_journal_error"
+    assert rows[0]["event"]["stage"] == "worktree_resume"
+    assert rows[0]["event"]["reason"] == "native_seed_timeout"
 
 
 def test_daemon_failure_emission_respects_cooldown_and_fails_open(
@@ -182,6 +198,7 @@ def test_daemon_failure_emission_respects_cooldown_and_fails_open(
         "roster_publish", "project_cleanup_pending",
         cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
     ) is True
+    failure_telemetry.flush_daemon_writer(timeout=5.0)
 
     rows = _read_jsonl(retained / failure_telemetry.RETAINED_FILENAME)
     assert len(rows) == 2

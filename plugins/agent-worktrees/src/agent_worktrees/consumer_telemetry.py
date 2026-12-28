@@ -38,10 +38,7 @@ _VERBS: dict[str, tuple[str, str]] = {
     "lease": ("stage", "lease"),
     "embody": ("stage", "worktree_resume"),
     "update": ("stage", "worktree_update"),
-    "repair": ("stage", "worktree_rollback"),
-    "reconcile": ("stage", "marketplace_reconcile"),
     "reconcile-plugins": ("stage", "marketplace_reconcile"),
-    "reconcile-marketplaces": ("stage", "marketplace_reconcile"),
     "create-pr": ("pr", "create"),
     "pr-create": ("pr", "create"),
     "push-changes": ("pr", "push"),
@@ -49,7 +46,13 @@ _VERBS: dict[str, tuple[str, str]] = {
     "pr-merge": ("pr", "merge"),
     "finalize": ("pr", "merge"),
 }
-_V2_PREVIEW_FLAGS: frozenset[str] = frozenset({"--dry-run", "--inventory", "--check"})
+_UPDATE_READONLY_FLAGS: frozenset[str] = frozenset({
+    "--dry-run", "--inventory", "--check", "--request-status",
+    "--recovery-status", "--auth-report",
+})
+_RECONCILE_READONLY_FLAGS: frozenset[str] = frozenset({
+    "--dry-run", "--inventory", "--check", "--peek", "--check-update",
+})
 
 
 def active_source_schema() -> str:
@@ -230,12 +233,30 @@ def classify(argv: list[str]) -> tuple[str, str] | None:
     # An abbreviated --help prints usage and exits 0 like the full spelling.
     if "--help" in options or options & _PREVIEW_FLAGS.get(verb, frozenset()):
         return None
-    if verb in ("embody", "update", "repair", "reconcile", "reconcile-plugins", "reconcile-marketplaces"):
+    if verb == "embody":
         for token in rest:
             if token == "--":
                 break
-            if token in _V2_PREVIEW_FLAGS:
+            if token.split("=", 1)[0] == "--dry-run":
                 return None
+    elif verb == "update":
+        for token in rest:
+            if token == "--":
+                break
+            if token.split("=", 1)[0] in _UPDATE_READONLY_FLAGS:
+                return None
+    elif verb == "reconcile-plugins":
+        has_apply = False
+        for token in rest:
+            if token == "--":
+                break
+            flag = token.split("=", 1)[0]
+            if flag in _RECONCILE_READONLY_FLAGS:
+                return None
+            if flag == "--apply":
+                has_apply = True
+        if not has_apply:
+            return None
     if verb == "finalize" and "--abandon" in options:
         return ("pr", "abandon")
     return observed
@@ -362,7 +383,7 @@ def _offer(event: dict[str, Any], *, suppress_lifecycle: bool = False) -> None:
         from .config import install_dir
 
         root = install_dir()
-        if not suppress_lifecycle:
+        if not suppress_lifecycle and event.get("outcome") != "success":
             failure_telemetry.emit_retained_event(
                 event, config_path=root / failure_telemetry.CONFIG_FILENAME,
             )
