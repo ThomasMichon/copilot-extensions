@@ -633,6 +633,14 @@ base; already-provided base entries are not duplicated, and unmanaged local
 settings are preserved. Exact managed values are recorded in the local file so
 re-pointing can retire stale entries without deleting operator edits.
 
+When a knowledge marketplace points to the harness checkout's GitHub origin,
+composition can use a committed directory marketplace instead of registering
+the remote. The local catalog must be inside the checkout and uniquely match
+the remote marketplace name, using `manifestName` if set. A remote `ref` or
+`sha` prevents substitution. A remote `path` must match the local directory.
+Composition keeps operator settings and tool ownership in effect and only
+enables plugins that the local catalog lists unambiguously.
+
 The command is also the launcher's idempotent safety preflight. A stale,
 missing, unbound, or binding-mismatched **tracked harness pair** retires only
 marker-owned values that are still exact, preserves modified/operator values,

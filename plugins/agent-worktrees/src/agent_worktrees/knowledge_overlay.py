@@ -18,10 +18,14 @@ from plugin_resolve.conventions import (
 from plugin_resolve.marketplace import (
     Marketplace,
     load_marketplace,
-    marketplace_manifest_path,
 )
 
 from . import knowledge_plugin_committed as committed_settings
+from .knowledge_plugin_committed import (
+    has_valid_plugins_list as _has_valid_plugins_list,
+    is_local_marketplace as _is_local_marketplace,
+    same_json_value as same_json_value,
+)
 
 # A knowledge repo's own `<repo>-harness` plugin is a self-referential
 # maintenance surface for *that* repo (same convention as other named-repo
@@ -82,6 +86,7 @@ def _read_repo_settings_strict(
     native_local: dict[str, Any] | None = None,
     ignored_native_marketplaces: set[str] | None = None,
     ignored_native_enabled: set[str] | None = None,
+    literal_disables: set[str] | None = None,
 ) -> RepoPluginSettings:
     """Read all settings tiers without hiding malformed or unreadable sources."""
     enabled: dict[str, bool] = {}
@@ -116,6 +121,11 @@ def _read_repo_settings_strict(
                 if is_native_local and source in ignored_enabled:
                     continue
                 enabled[source] = bool(on)
+                if literal_disables is not None:
+                    if on is False:
+                        literal_disables.add(source)
+                    else:
+                        literal_disables.discard(source)
 
         raw_marketplaces = data.get("extraKnownMarketplaces")
         if raw_marketplaces is not None and not isinstance(
@@ -209,15 +219,6 @@ def _validate_marketplace_source(
             )
 
 
-def _is_local_marketplace(definition: dict[str, Any]) -> bool:
-    source = definition.get("source")
-    return bool(
-        isinstance(source, dict)
-        and isinstance(source.get("source"), str)
-        and source["source"].strip() in LOCAL_MARKETPLACE_SOURCE_KINDS
-    )
-
-
 def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> dict[str, Any]:
     """Copy a local marketplace definition and absolutize its directory path."""
     source = definition.get("source")
@@ -232,34 +233,6 @@ def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> 
     localized = dict(definition)
     localized["source"] = localized_source
     return localized
-
-
-def _has_valid_plugins_list(marketplace_dir: Path) -> bool:
-    """Confirm the manifest declares a valid JSON array of named plugin entries.
-
-    ``plugin_resolve.marketplace.load_marketplace()`` returns an empty catalog
-    when ``plugins`` is missing or non-list and silently skips malformed items;
-    require every entry to carry a nonempty string ``name`` so malformed
-    manifests fail closed instead of looking like confirmed absence.
-    """
-    manifest_path = marketplace_manifest_path(marketplace_dir)
-    if manifest_path is None:
-        return False
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    raw_plugins = data.get("plugins")
-    if not isinstance(raw_plugins, list):
-        return False
-    return all(
-        isinstance(item, dict)
-        and isinstance(item.get("name"), str)
-        and bool(item["name"].strip())
-        for item in raw_plugins
-    )
 
 
 def _harness_local_marketplace_catalog(
@@ -331,17 +304,6 @@ def _managed_marker(
                 "a string"
             )
     return marker
-
-
-def same_json_value(left: Any, right: Any) -> bool:
-    """Compare exact JSON values without equating booleans and numbers."""
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(same_json_value(left[key], right[key]) for key in left)
-    if isinstance(left, list):
-        return len(left) == len(right) and all(same_json_value(a, b) for a, b in zip(left, right))
-    return bool(left == right)
 
 
 def _retire_previous(current: dict[str, Any], previous: dict[str, Any]) -> None:
@@ -487,8 +449,9 @@ def _compose_locked(
     if not knowledge.is_dir():
         raise KnowledgePluginError(f"knowledge checkout does not exist: {knowledge}")
 
+    knowledge_disables: set[str] = set()
     knowledge_settings = _read_repo_settings_strict(
-        knowledge, source_name="knowledge source"
+        knowledge, source_name="knowledge source", literal_disables=knowledge_disables
     )
     output_path = harness / ".github" / "copilot" / "settings.local.json"
     existing = _load_json_object(output_path)
@@ -574,7 +537,39 @@ def _compose_locked(
     harness_committed_marketplaces = (
         committed_settings.read_harness_committed_marketplaces(harness)
     )
+    self_remotes, verified_aliases = committed_settings.self_marketplace_aliases(
+        harness, knowledge_settings.marketplaces, harness_committed_marketplaces,
+        harness_settings.marketplaces, ledger_owned_marketplaces,
+    )
+    tool = existing.get(KEY, {})
+    tool_marketplaces = tool.get("extraKnownMarketplaces", {})
+    tool_enabled = tool.get("enabledPlugins", {})
+    aliases: dict[str, str] = {}
+    alias_catalogs: dict[str, Marketplace] = {}
     for name, definition in sorted(desired_marketplaces.items()):
+        alias = verified_aliases.get(name)
+        if alias is not None:
+            destination, matched_catalog = alias
+            if (
+                name in marketplaces
+                or name in tool_marketplaces
+                or destination in tool_marketplaces
+                or (
+                    destination in marketplaces
+                    and not same_json_value(marketplaces[destination], harness_committed_marketplaces[destination])
+                )
+            ):
+                conflicting_marketplaces.append(name)
+            else:
+                aliases[name] = destination
+                alias_catalogs[destination] = matched_catalog
+                harness_owned_marketplaces.add(name)
+            continue
+        if name in self_remotes and _is_local_marketplace(harness_committed_marketplaces.get(name, {})):
+            # A proven self-remote with no verified alias must not fall through
+            # to implicit committed ownership (for example, when pinned).
+            conflicting_marketplaces.append(name)
+            continue
         if name in ledger_owned_marketplaces:
             # Ledger-owned local promoted-footprint override: always owned by
             # the harness checkout, never adopted into knowledge's marker, and
@@ -622,7 +617,7 @@ def _compose_locked(
     managed_enabled: dict[str, bool] = {}
     conflicting_enabled: list[str] = []
     excluded_enabled: list[str] = []
-    harness_catalog_cache: dict[str, Marketplace | None] = {}
+    harness_catalog_cache: dict[str, Marketplace | None] = dict(alias_catalogs)
     conflicting_names = set(conflicting_marketplaces)
     harness_committed_enabled = committed_settings.read_harness_committed_enabled(
         harness
@@ -638,6 +633,7 @@ def _compose_locked(
                 or on is not True
             ):
                 conflicting_enabled.append(source)
+    requests: dict[str, list[str]] = {}
     for source, on in sorted(knowledge_settings.enabled.items()):
         if not on:
             continue
@@ -649,6 +645,23 @@ def _compose_locked(
         if marketplace in conflicting_names:
             conflicting_enabled.append(source)
             continue
+        local_name = aliases.get(marketplace)
+        if local_name is not None:
+            target = f"{plugin}@{local_name}"
+            if (source in enabled and enabled[source] is not True) or source in tool_enabled or target in tool_enabled:
+                conflicting_enabled.append(source)
+                continue
+            if target in knowledge_disables:
+                continue
+            if local_name in conflicting_names:
+                conflicting_enabled.append(source)
+                continue
+        else:
+            target = source
+        requests.setdefault(target, []).append(source)
+
+    for source, origins in requests.items():
+        plugin, marketplace = split_source(source)
         catalog = _harness_local_marketplace_catalog(
             marketplace,
             harness,
@@ -657,14 +670,16 @@ def _compose_locked(
             ledger_owned_marketplaces,
             harness_catalog_cache,
         )
-        if catalog is not None and plugin not in catalog.plugins:
-            excluded_enabled.append(source)
+        if catalog is not None and (
+            plugin not in catalog.plugins or (marketplace in alias_catalogs and plugin in catalog.duplicates)
+        ):
+            excluded_enabled.extend(origins)
             continue
-        if source in enabled and not same_json_value(enabled[source], on):
-            conflicting_enabled.append(source)
+        if source in enabled and enabled[source] is not True:
+            conflicting_enabled.extend(origins)
             continue
         if marketplace in local_names and marketplace not in ledger_owned_marketplaces and not markerless_legacy and source in enabled:
-            conflicting_enabled.append(source)
+            conflicting_enabled.extend(origins)
             continue
         if source in harness_settings.enabled:
             if harness_settings.enabled[source] is True:
@@ -680,7 +695,7 @@ def _compose_locked(
                 enabled[source] = True
                 managed_enabled[source] = True
                 continue
-            conflicting_enabled.append(source)
+            conflicting_enabled.extend(origins)
             continue
         if source in proven_legacy_enabled:
             managed_enabled[source] = True
