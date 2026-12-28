@@ -32,7 +32,7 @@ class StrictOptions(TypedDict, total=False):
 
 def machine_layers(
     path: Path, *, project: str | None = None, fallback_project: str | None = None,
-    strict: bool = False,
+    strict: bool = False, validate_layer: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read shared global, project and drop-in layers through their native owners."""
     from . import config as cfg
@@ -43,14 +43,22 @@ def machine_layers(
         cfg.config_migrations.SCHEMA_CONFIG,
     )
     machine_raw = cfg._load_yaml_safe(path, **strict_sources)
+    if validate_layer is not None:
+        validate_layer(machine_raw)
     repo_name = (
         project or machine_raw.get("repo_name") or global_raw.get("repo_name")
         or fallback_project or cfg._project_name_safe()
     )
-    dropins = cfg._load_config_d(
-        path.parent / "config.d", project_name=str(repo_name or ""), warn=True,
-        **strict_sources,
-    )
+    if validate_layer is None:
+        dropins = cfg._load_config_d(
+            path.parent / "config.d", project_name=str(repo_name or ""), warn=True,
+            **strict_sources,
+        )
+    else:
+        dropins = dropin_value(
+            path.parent / "config.d", project_name=str(repo_name or ""), warn=True,
+            strict=strict, validate_layer=validate_layer,
+        )
     if dropins:
         machine_raw = cfg._deep_merge(dropins, machine_raw)
     return global_raw, machine_raw
@@ -206,6 +214,7 @@ def _load_yaml_safe_report(path: Path) -> AcquisitionReport[dict[str, Any]]:
 def dropin_value(
     config_d: Path, *, project_name: str = "", warn: bool = False,
     observations: list[SourceObservation] | None = None, strict: bool = False,
+    validate_layer: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     from . import config as cfg
     from .config_dropins import scan_config_dropin_registry, warn_config_dropin_findings
@@ -243,6 +252,8 @@ def dropin_value(
                     target=str(contribution.target) if contribution else None)
     merged: dict[str, Any] = {}
     for contribution in report.active_configs:
+        if validate_layer is not None:
+            validate_layer(contribution.raw_config)
         merged = cfg._deep_merge(merged, contribution.raw_config)
     return merged
 

@@ -12,13 +12,6 @@ from . import git_ops, output, pr_config, pr_publication_labels_cli, repos
 from .providers.base import ProviderError
 
 SCHEMA = "agent-worktrees.pr-author-capabilities"
-_PROJECTLESS_POLICY_STAGES = frozenset({
-    "config-yaml", "config-dropins", "config-dropin-entry", "inrepo-file",
-    "inrepo-yaml", "marketplace-config", "related-file", "related-candidate",
-    "control-plane-discovery", "control-plane-related-pr", "config-source-anchors",
-    "installation-context", "plugin-activation", "plugin-contribution", "plugin-directory",
-    "repository-registry",
-})
 
 
 def load_author_config(path: str | Path | None, repository: str, *,
@@ -157,9 +150,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
 
 
 def _projectless_capabilities(repository: str) -> dict[str, Any]:
-    from dropin_registry import ScanAuthority
-
-    from .config_acquisition import capture_config_observations
+    from . import pr_capability_policy
 
     try:
         entries = repos.list_repos(strict=True)
@@ -170,30 +161,16 @@ def _projectless_capabilities(repository: str) -> dict[str, Any]:
         raise ValueError("Author capability discovery needs a registered PR target or explicit --config")
     if len(matches) != 1:
         raise ValueError("Ambiguous registered PR target; pass an explicit project or --config")
-    name = matches[0].name
-    try:
-        with capture_config_observations() as observations:
-            config = cfg.load_config(
-                cfg.project_dir(name) / "config.yaml", project=name,
-                include_knowledge_preferences=False,
-                strict_inrepo_config=True,
-            )
-    except (OSError, ValueError) as exc:
-        raise ValueError("Registered PR target policy is unavailable or invalid") from exc
-    if any(
-        observation.authority is ScanAuthority.INDETERMINATE
-        and observation.stage in _PROJECTLESS_POLICY_STAGES
-        for observation in observations
-    ):
+    policy = pr_capability_policy.acquire(matches[0])
+    if policy is None:
         result = _advertisement(cfg.PRConfig(), repository)
         result["operations"] = dict.fromkeys(result["operations"], False)
         result["provider"] = None
         result["policy_evidence"] = "incomplete"
         return result
-    target = config.repos.get(name)
-    if target is None or target.pr.repository not in ("", repository):
+    if policy.repository not in ("", repository):
         raise ValueError("Registered project does not provide the requested PR binding")
-    return _advertisement(target.pr, repository)
+    return _advertisement(policy, repository)
 
 
 def cmd_capabilities(args: argparse.Namespace) -> int:

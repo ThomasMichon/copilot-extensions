@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -20,13 +19,12 @@ _ARGS = ["pr-author-capabilities", f"--repo={_TARGET}", "--json"]
 def test_projectless_capabilities_load_only_the_exact_registered_target(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
+    from agent_worktrees import pr_capability_policy
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "_ACTIVE_PROJECT", None)
     monkeypatch.setattr(cli, "_resolve_active_project", lambda _explicit: (None, None))
-    policy = config.RepoConfig(
-        anchor=str(tmp_path), worktree_root=str(tmp_path / "worktrees"),
-        pr=config.PRConfig(enabled=True, provider="gitea", repository=_TARGET),
-    )
+    policy = config.PRConfig(enabled=True, provider="gitea", repository=_TARGET)
     loaded: list[str] = []
 
     def registered(*, strict: bool) -> list[repos.RepoEntry]:
@@ -36,19 +34,12 @@ def test_projectless_capabilities_load_only_the_exact_registered_target(
             repos.RepoEntry(name="local-widget", remote=_REMOTE),
         ]
 
-    def load(path: Path | None = None, **kwargs: Any) -> config.Config:
-        name = kwargs["project"]
-        assert path == tmp_path / name / "config.yaml"
-        assert kwargs["strict_inrepo_config"] is True
-        loaded.append(name)
-        return config.Config(
-            srcroot=str(tmp_path), machine="test", platform="linux", repo_name=name,
-            repos={"local-widget": policy},
-        )
+    def load(entry: repos.RepoEntry) -> config.PRConfig:
+        loaded.append(entry.name)
+        return policy
 
     monkeypatch.setattr(repos, "list_repos", registered)
-    monkeypatch.setattr(config, "project_dir", lambda name: tmp_path / name)
-    monkeypatch.setattr(config, "load_config", load)
+    monkeypatch.setattr(pr_capability_policy, "acquire", load)
     assert cli.main(_ARGS) == 0
     payload = json.loads(capfd.readouterr().out)
     assert payload["repo"] == _TARGET and payload["provider"] == "gitea"
@@ -66,13 +57,15 @@ def test_projectless_capabilities_refuse_missing_or_ambiguous_bindings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
     count: int, detail: str,
 ) -> None:
+    from agent_worktrees import pr_capability_policy
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "_ACTIVE_PROJECT", None)
     monkeypatch.setattr(cli, "_resolve_active_project", lambda _explicit: (None, None))
     monkeypatch.setattr(repos, "list_repos", lambda *, strict: [
         repos.RepoEntry(name=f"widget-{i}", remote=_REMOTE) for i in range(count)
     ])
-    monkeypatch.setattr(config, "load_config", lambda *_a, **_kw: pytest.fail("ambiguous policy loaded"))
+    monkeypatch.setattr(pr_capability_policy, "acquire", lambda _entry: pytest.fail("ambiguous policy loaded"))
     assert cli.main(_ARGS) == 1
     payload = json.loads(capfd.readouterr().out)
     assert payload["repo"] == _TARGET and detail in payload["error"]
@@ -109,14 +102,18 @@ def layered_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Pat
     return state / "widget" / "config.yaml", overlay
 
 
+@pytest.mark.parametrize("override", [
+    "repos: [\n", "repos: []\n", "repos: {widget: false}\n",
+    "repos: {widget: {pr: {enabled: 'false'}}}\n",
+])
 def test_projectless_capabilities_do_not_advertise_fallthrough_from_broken_override(
-    layered_policy: tuple[Path, Path], capfd: pytest.CaptureFixture[str],
+    layered_policy: tuple[Path, Path], capfd: pytest.CaptureFixture[str], override: str,
 ) -> None:
     machine, _ = layered_policy
     assert cli.main(_ARGS) == 0
     assert json.loads(capfd.readouterr().out)["operations"]["qualified-create"] is True
 
-    machine.write_text("repos: [\n", "utf-8")
+    machine.write_text(override, "utf-8")
     assert cli.main(_ARGS) == 0
     refused = json.loads(capfd.readouterr().out)
     assert refused["policy_evidence"] == "incomplete"
@@ -146,6 +143,31 @@ def test_projectless_capabilities_keep_the_effective_control_plane_policy(
     assert cli.main(_ARGS) == 0
     refused = json.loads(capfd.readouterr().out)
     assert refused["policy_evidence"] == "incomplete" and not any(refused["operations"].values())
+
+
+def test_projectless_capabilities_never_acquire_an_unrelated_siblings_policy(
+    layered_policy: tuple[Path, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    machine, overlay = layered_policy
+    sibling = tmp_path / "sibling"
+    broken_policy = config.inrepo_config_path(sibling)
+    broken_policy.parent.mkdir(parents=True)
+    broken_policy.write_text("pr: [\n", "utf-8")
+    machine.write_text(json.dumps({"repos": {"sibling": {"anchor": str(sibling)}}}), "utf-8")
+    overlay.write_text("related: {widget: {pr: {enabled: true, provider: github}}}\n", "utf-8")
+    load = config._load_inrepo_config
+    acquired: list[Path] = []
+
+    def observe(anchor: str, *, strict: bool = False) -> dict[str, object]:
+        acquired.append(Path(anchor))
+        return load(anchor, strict=strict)
+
+    monkeypatch.setattr(config, "_load_inrepo_config", observe)
+    assert cli.main(_ARGS) == 0
+    response = json.loads(capfd.readouterr().out)
+    assert response["provider"] == "github" and response["operations"]["qualified-create"] is True
+    assert "policy_evidence" not in response and sibling not in acquired
 
 
 def test_explicit_unavailable_project_cannot_fall_back_to_target_only_discovery() -> None:

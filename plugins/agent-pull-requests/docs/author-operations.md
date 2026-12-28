@@ -27,8 +27,9 @@ credential workaround or silent switch to GitHub.
 
 The read-only native `author-capabilities --repo ... --json` probe also
 works outside an adopted checkout when the slug identifies one registered
-target. It loads that project's effective policy, including related control-plane
-overrides, and does not acquire a claimant. Missing or ambiguous bindings
+target. It loads only that repository's effective policy, including related
+control-plane overrides, and does not acquire a claimant or load sibling
+repository policies. Missing or ambiguous bindings
 report their reason. When policy inputs are observed to be incomplete, the
 probe reports `policy_evidence: "incomplete"` and advertises no operations
 instead of enabling them from a lower-priority layer. Author mutations still
