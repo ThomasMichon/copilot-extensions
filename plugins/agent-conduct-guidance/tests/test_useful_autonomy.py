@@ -68,7 +68,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "seek class-level pre-clearance only when Tier 1 scope is missing",
     "Managing your own PRs and branches you created never needs an approval prompt",
     "resolve understood in-scope conflicts",
-    "push/force-push",
+    "push/force-push your own branch",
     "re-request review, or reply to threads",
     "Mechanical rebases and conflict-only pushes are not new intent revisions",
     "caps bind intent-changing revisions",
