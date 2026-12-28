@@ -95,8 +95,11 @@ Dehydrate refuses, without writing a catalog entry, unless all hold:
    skip-worktree flag (`git ls-files -v`: a lowercase tag or `S`). Both Git
    status and `git worktree remove` trust those flags, so a hidden edit would
    otherwise be lost. This is checked again just before removal.
-7. Strict session liveness proves no live registered session, and no process
-   uses the checkout. Unknown liveness refuses.
+7. Strict liveness checks confirm that no registered or mux session is live
+   and no process uses the checkout. An observed live session returns
+   `live-session`. If a probe cannot confirm liveness and no live session was
+   observed, the refusal is `probes-unavailable`. Available probe details
+   appear in the error message and in the `observations` field of `--json`.
 8. The per-worktree config has no credential-bearing key (code
    `credential-config`). Parsed key names are matched case-insensitively:
    `http.extraheader` and `http.<url>.extraheader`, every `credential.*` and
@@ -277,9 +280,9 @@ exit follows. A project with retained work keeps the monitor's demand open; the
 attempt limit bounds it. Each one must show, again, strict session liveness with
 no active or mux-live session, no pending seed or staged launch, no entry
 lease, and then every `dehydrate()` gate, including no process with its CWD in
-the checkout. Transient refusals (`live-session`, `live-process`,
-`entry-pending`, `busy`, `pending-launch`, `checkout-in-use` and unavailable
-probes) keep the candidate for a later pass, up to 24 attempts. On Windows,
+the checkout. Transient refusals such as `live-session`, `probes-unavailable`,
+`live-process`, `entry-pending`, `busy`, `pending-launch` and `checkout-in-use`
+keep the candidate for a later pass, up to 24 attempts. On Windows,
 `checkout-in-use` means another process, such as a scanner or an indexer,
 holds a file open in the checkout. `dehydrate()` checks this immediately
 before removal, by renaming the checkout directory and back. Windows refuses
