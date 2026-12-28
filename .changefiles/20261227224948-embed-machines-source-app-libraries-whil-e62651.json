@@ -1,0 +1,17 @@
+{
+  "comment": "Embed Machines source-app libraries while preserving the canonical flat installation-context distribution",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
