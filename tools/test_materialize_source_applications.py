@@ -660,6 +660,39 @@ def emitted_containers(candidate: Path) -> Path:
 
 
 @pytest.fixture
+def emitted_remote_driver(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-remote-driver", packaged_assets=True)
+
+
+def test_remote_driver_relocation_preserves_connector_and_optional_sdk(
+    candidate: Path, emitted_remote_driver: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-driver"
+    emitted_remote_driver.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert "agent-copilot-driver-core[sdk]" not in project["optional-dependencies"]["sdk"]
+    assert any(item.startswith("github-copilot-sdk") for item in project["optional-dependencies"]["sdk"])
+    assert not any(item.startswith("github-copilot-sdk") for item in project["dependencies"])
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_remote_driver_app/_runtime_assets/extensions/agent-remote-driver/native-connector.json",
+            "agent_remote_driver_app/_runtime_assets/extensions/agent-remote-driver/core/native-connector.mjs",
+            "agent_remote_driver/bridge_extension/native-connector.mjs",
+            "agent_remote_driver/headed/acp-adapter.mjs",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+
+
+@pytest.fixture
 def emitted_dispatch(candidate: Path) -> Path:
     app = _materialized_plugin(candidate, "agent-dispatch", packaged_assets=True)
     service = candidate / "services/dispatch"
@@ -995,7 +1028,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
-    "emitted_dispatch", "emitted_pull_requests", "emitted_ssh",
+    "emitted_dispatch", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -1099,6 +1132,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
     ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
+    ("agent-remote-driver", "emitted_remote_driver", "QUALIFY_REMOTE_DRIVER_SOURCE_STAGE"),
     ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
@@ -1139,9 +1173,11 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     )
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
-    version_arg = "version" if name in {"agent-codespaces", "agent-containers"} else "--version"
+    entry_args = ("service", "--support-json") if name == "agent-remote-driver" else (
+        ("version",) if name in {"agent-codespaces", "agent-containers"} else ("--version",)
+    )
     launched = _run_entry(
-        slot / name, version_arg, executable=shell, shell="sh",
+        slot / name, *entry_args, executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
     )
     assert launched.returncode == 0, launched.stderr
@@ -1157,6 +1193,8 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert client_only.returncode == 0, client_only.stderr
+    elif name == "agent-remote-driver":
+        assert json.loads(launched.stdout)["contract"] == "copilot-driver.service.commands"
     else:
         assert name in launched.stdout
     if name == "agent-bridge":
@@ -1232,6 +1270,24 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert local.returncode == 0, local.stderr
+    if name == "agent-remote-driver":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; from pathlib import Path; from zipfile import ZipFile; "
+                "import agent_remote_driver_app as app; "
+                "from agent_remote_driver_app.connector import _assets; "
+                "from agent_remote_driver.session_host.bundle import build_session_host_bundle; "
+                "assert find_spec('copilot') is None; "
+                "assets = _assets(Path(app.__file__).parent / '_runtime_assets'); "
+                "assert assets['extensions/agent-remote-driver/native-connector.json']; "
+                "bundle, _ = build_session_host_bundle(Path('bundles')); archive = ZipFile(bundle); "
+                "assert archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+        assert not (app_root / "connector-marketplace").exists()
     if name == "agent-ssh":
         registry = home / "registry.json"
         registry.write_text(json.dumps({"transport": "direct", "machines": [

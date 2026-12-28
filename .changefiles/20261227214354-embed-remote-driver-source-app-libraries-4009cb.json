@@ -1,0 +1,17 @@
+{
+  "comment": "Embed Remote Driver source-app libraries while preserving connector and Session Host inputs",
+  "changes": [
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
