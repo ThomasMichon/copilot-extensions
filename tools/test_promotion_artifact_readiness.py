@@ -509,6 +509,36 @@ def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted
     assert set(server.assets) == {path.name for path in directory.iterdir()}
 
 
+@pytest.mark.parametrize(("effect", "error"), [
+    ("complete", None),
+    ("incomplete", "candidate artifact publication is incomplete"),
+    ("wrong bytes", "downloaded published asset digest mismatch"),
+])
+def test_upload_timeout_requires_complete_exact_raw_readback(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, effect: str, error: str | None,
+) -> None:
+    directory, server, kwargs = hosted
+
+    def upload_then_timeout(argv: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+        result = server.gh(argv, **options)
+        if argv[:2] != ["release", "upload"]:
+            return result
+        if effect == "incomplete":
+            del server.assets[artifacts.INDEX_NAME]
+        elif effect == "wrong bytes":
+            server.assets[artifacts.INDEX_NAME]["payload"] = b"wrong bytes"
+        raise subprocess.TimeoutExpired(argv, options["timeout"])
+
+    monkeypatch.setattr(publisher, "_gh", upload_then_timeout)
+    if error is None:
+        assert readiness.prepare_artifacts(directory, **kwargs) == server.tag
+        assert sum(bool(options.get("binary")) for _, options in server.calls) == len(server.assets)
+    else:
+        with pytest.raises(artifacts.PromotionArtifactError, match=error):
+            readiness.prepare_artifacts(directory, **kwargs)
+    assert sum(argv[:2] == ["release", "upload"] for argv in server.writes) == 1
+
+
 @pytest.mark.parametrize("failure", [
     "permission", "create", "tag-race", "upload", "download", "download-digest",
 ])
