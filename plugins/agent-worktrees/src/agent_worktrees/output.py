@@ -95,7 +95,7 @@ def _utf8_chunk_end(data: bytes, start: int, max_bytes: int) -> int:
     return end if end > start else limit
 
 
-def write_real_stdout(payload: str) -> None:
+def write_real_stdout(payload: str, *, read_only: bool = False) -> None:
     """Write *payload* once to the real stdout, never replaying on failure.
 
     :func:`capture_json_output` swaps ``sys.__stdout__`` for an in-memory
@@ -107,7 +107,9 @@ def write_real_stdout(payload: str) -> None:
     single writes that fail with ``OSError`` 22 on Windows console/SSH
     handles. Already-delivered bytes are never replayed; any write error
     reports clearly to stderr (including incomplete-output status when bytes
-    were already emitted) and exits non-zero.
+    were already emitted) and exits non-zero. The failure does not establish
+    the operation's outcome; opt in to direct retry guidance only for a
+    proven read-only command.
     """
     stream = sys.__stdout__
     if isinstance(stream, io.StringIO):
@@ -128,21 +130,19 @@ def write_real_stdout(payload: str) -> None:
                 )
             written += count
     except OSError as exc:
-        if written > 0:
-            print(
-                f"agent-worktrees: stdout write failed after {written} of {total} "
-                f"bytes ({exc}); emitted output is incomplete. This terminal's "
-                "stdout handle appears to be broken; close it and retry in a "
-                "fresh terminal.",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                f"agent-worktrees: could not write to stdout ({exc}). This "
-                "terminal's stdout handle appears to be broken; close it and "
-                "retry in a fresh terminal.",
-                file=sys.stderr,
-            )
+        detail = "; emitted output is incomplete" if written else ""
+        recovery = (
+            "Retry this read-only command in a fresh terminal."
+            if read_only else
+            "A known read-only command can be retried in a fresh terminal. "
+            "Otherwise, the operation may already have taken effect: inspect "
+            "or reconcile the original result or receipt before any retry."
+        )
+        print(
+            f"agent-worktrees: stdout write failed after {written} of {total} bytes "
+            f"({exc}){detail}. The stdout handle appears to be broken. {recovery}",
+            file=sys.stderr,
+        )
         raise SystemExit(1) from exc
 
 
@@ -168,13 +168,17 @@ def with_launch_trace_support(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "launch": decorated} if isinstance(nested, dict) else decorated
 
 
-def _json_output(data: dict[str, Any]) -> None:
+def _json_output(data: dict[str, Any], *, read_only: bool = False) -> None:
     """Write a versioned JSON envelope to the real stdout.
 
     Always writes to ``sys.__stdout__`` so it works inside
     :func:`stdout_to_stderr` blocks.
     """
-    write_real_stdout(json_output_text(with_launch_trace_support(data)))
+    text = json_output_text(with_launch_trace_support(data))
+    if read_only:
+        write_real_stdout(text, read_only=True)
+    else:
+        write_real_stdout(text)
 
 
 def _json_error(message: str, exit_code: int = 1) -> int:
