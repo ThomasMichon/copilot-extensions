@@ -1265,6 +1265,15 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     ok_unidx, reason_unidx = cr._worktree_positively_inactive(unindexed)
     assert ok_unidx is False
     assert "unindexed" in reason_unidx
+    # _record_fence MUST distinguish sessions=None from sessions=[]
+    indexed_empty = _write_record(
+        tdir,
+        worktree_id="wt-unindexed",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-unindexed",
+        status="finalized",
+    )
+    assert cr._record_fence(unindexed) != cr._record_fence(indexed_empty)
 
     # 3. Active/opaque hosted session MUST block _worktree_positively_inactive
     hosted_rec = _write_record(

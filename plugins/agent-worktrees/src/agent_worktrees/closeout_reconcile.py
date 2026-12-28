@@ -647,15 +647,19 @@ def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
 
 
 def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
-    sessions_key = tuple(
-        (
-            s.session_id, s.state, s.pid, s.started_at, s.ended_at, s.pane_id, s.relation_revision,
-            tuple(
-                (a.ordinal, a.started_at, a.start_source, a.ended_at, a.end_source, a.source_identity, a.end_reason, a.source_ambiguous)
-                for a in (s.activations or ())
-            ),
+    sessions_key = (
+        None
+        if record.sessions is None
+        else tuple(
+            (
+                s.session_id, s.state, s.pid, s.started_at, s.ended_at, s.pane_id, s.relation_revision,
+                tuple(
+                    (a.ordinal, a.started_at, a.start_source, a.ended_at, a.end_source, a.source_identity, a.end_reason, a.source_ambiguous)
+                    for a in (s.activations or ())
+                ),
+            )
+            for s in record.sessions
         )
-        for s in (record.sessions or ())
     )
     return (
         record.repo, record.worktree_id, record.worktree_path, record.status,
@@ -801,12 +805,9 @@ def _apply_finding(
             ]
             if not target_claims:
                 return _unapplied(finding, "claim already settled", rec.worktree_id)
-            from . import paired_claims, tracking_lookup
-
-            if finding.target_ref == paired_claims.paired_ref(rec) and not (
-                child.status == "finalized" and tracking_lookup.reciprocal_pair_subjects(rec, child)
-            ):
-                return _unapplied(finding, "paired knowledge worktree claim is not clearable", rec.worktree_id)
+            pair_ok_locked, pair_err_locked = _paired_claim_clearable(rec, finding.target_ref)
+            if not pair_ok_locked:
+                return _unapplied(finding, pair_err_locked, rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
