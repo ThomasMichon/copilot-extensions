@@ -97,7 +97,9 @@ class _SupervisorRefreshMixin:
         def _schedule_backoff() -> float:
             fails = sup._park_failures.get(att_id, 0) + 1
             sup._park_failures[att_id] = fails
-            backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            backoff = float(
+                min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            )
             sup._suspended_next_probe[att_id] = ts + backoff
             return backoff
 
@@ -203,6 +205,14 @@ class _SupervisorRefreshMixin:
                     now=ts,
                 )
                 return True
+            claim_token = sup._store.claim_refresh_sync(
+                task.id,
+                request_id=req.request_id,
+                owner=sup._supervisor_id,
+                now=ts,
+            )
+            if claim_token is None:
+                return True
             sync_res: dict[str, Any]
             effective_wt = worktree_id or req.worktree_id
             if effective_wt:
@@ -213,6 +223,7 @@ class _SupervisorRefreshMixin:
                         request_id=req.request_id,
                         hold_reason="refresh-sync-unsupported",
                         detail="workspace authority lacks sync_workspace capability",
+                        expected_sync_claim_token=claim_token,
                         now=ts,
                     )
                     return True
@@ -229,6 +240,7 @@ class _SupervisorRefreshMixin:
                         request_id=req.request_id,
                         hold_reason="refresh-sync-error",
                         detail=str(exc),
+                        expected_sync_claim_token=claim_token,
                         now=ts,
                     )
                     report.errors.append(f"refresh_sync:{task.id}:{exc}")
@@ -241,6 +253,7 @@ class _SupervisorRefreshMixin:
                         request_id=req.request_id,
                         hold_reason=f"refresh-sync-blocked:{reason}",
                         detail=detail,
+                        expected_sync_claim_token=claim_token,
                         now=ts,
                     )
                     return True
@@ -264,6 +277,7 @@ class _SupervisorRefreshMixin:
                 request_id=req.request_id,
                 sync_result=sync_res,
                 resume_message=resume_msg,
+                expected_sync_claim_token=claim_token,
                 now=ts,
             )
             if woke is not None:

@@ -658,6 +658,15 @@ def test_task_scoped_worker_can_acknowledge_suspend_for_update_and_not_ordinary_
     assert r_ok.json()["status"] == "suspended"
     assert r_ok.json()["monitor_kind"] == "update"
 
+    # Retry with the same task-scoped token after a lost HTTP response MUST still succeed (200)!
+    r_retry = client.post(
+        f"/tasks/{task_id}/suspend-for-update",
+        json={"worker_id": q_task.owner, "refresh_id": req.request_id, "reason": "ready"},
+        headers={TASK_SCOPE_HEADER: scoped_token},
+    )
+    assert r_retry.status_code == 200
+    assert r_retry.json()["refresh"]["phase"] == "awaiting_park"
+
     # Task-scoped token is rejected on ordinary /suspend (403).
     r_forbid = client.post(
         f"/tasks/{task_id}/suspend",
@@ -828,4 +837,52 @@ def test_start_resumed_task_atomically_completes_refresh_across_restart(tmp_path
     bridge.states[f"sid-{task_id}"] = "idle"
     sup.run_cycle(now=1016.0)
     assert store.get_refresh_request(task_id).phase == "completed"  # type: ignore[union-attr]
+    store.close()
+
+
+def test_overlapping_supervisors_claim_exclusive_sync_ownership_and_recover_after_lease_expiry(
+    tmp_path: Path,
+) -> None:
+    store, _sup1, bridge, _ws, task_id = _setup_started_task(tmp_path)
+    req = store.request_cooperative_refresh(task_id, request_id="req-overlap", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
+    store.mark_refresh_parked(task_id, request_id=req.request_id, now=1012.0)
+
+    # First supervisor acquires the crash-recoverable sync lease; overlapping second supervisor
+    # cannot acquire it while unexpired and cannot commit/hold with a wrong token.
+    tok1 = store.claim_refresh_sync(
+        task_id, request_id=req.request_id, owner="sup-A", lease_seconds=60.0, now=1013.0
+    )
+    assert tok1 is not None
+    assert (
+        store.claim_refresh_sync(
+            task_id, request_id=req.request_id, owner="sup-B", lease_seconds=60.0, now=1020.0
+        )
+        is None
+    )
+    assert (
+        store.hold_refresh_failure(
+            task_id,
+            request_id=req.request_id,
+            hold_reason="refresh-sync-blocked:stale",
+            detail="stale",
+            expected_sync_claim_token="wrong-token",
+            now=1021.0,
+        )
+        is None
+    )
+    # Second supervisor running a full cycle while sup-A holds the lease MUST NOT call sync!
+    ws_b = _FakeRefreshWorkspaces()
+    sup_b = SupervisorV2(
+        store=store, bridge=bridge, workspaces=ws_b, supervisor_id="sup-B", repo="owner/repo"
+    )
+    bridge.states[f"sid-{task_id}"] = "stopped"
+    sup_b.run_cycle(now=1030.0)
+    assert ws_b.sync_calls == []
+
+    # After sup-A's lease expires (1013 + 60 = 1073), sup-B recovers cleanly and completes sync!
+    rep_b = sup_b.run_cycle(now=1080.0)
+    assert ws_b.sync_calls == [(f"wt-{task_id}", "owner/repo")]
+    assert rep_b.refreshed_tasks == [task_id]
+    assert rep_b.resumed_tasks == [task_id]
     store.close()

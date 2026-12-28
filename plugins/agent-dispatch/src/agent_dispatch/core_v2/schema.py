@@ -367,9 +367,20 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 sync_result_json TEXT,
                 resume_inbox_id INTEGER,
                 hold_detail TEXT,
+                sync_claim_owner TEXT,
+                sync_claim_token TEXT,
+                sync_claim_expires_at REAL,
                 updated_at REAL NOT NULL
             )
             """
+        )
+        rr_cols = {
+            str(row["name"]) for row in conn.execute("PRAGMA table_info(v2_task_refresh_requests)")
+        }
+        _add_column_if_missing(conn, "v2_task_refresh_requests", "sync_claim_owner", "TEXT", rr_cols)
+        _add_column_if_missing(conn, "v2_task_refresh_requests", "sync_claim_token", "TEXT", rr_cols)
+        _add_column_if_missing(
+            conn, "v2_task_refresh_requests", "sync_claim_expires_at", "REAL", rr_cols
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_v2_task_refresh_phase "

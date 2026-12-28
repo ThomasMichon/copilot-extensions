@@ -541,6 +541,63 @@ class _StoreRefreshMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
+    def claim_refresh_sync(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        owner: str,
+        lease_seconds: float = 120.0,
+        now: float | None = None,
+    ) -> str | None:
+        """Atomically claim crash-recoverable exclusive ownership of workspace sync-and-wake."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        expires = ts + max(5.0, float(lease_seconds))
+        token = uuid.uuid4().hex
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if task is None or row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if (
+                    req.phase != "syncing_worktree"
+                    or task.status is not TaskStatusV2.SUSPENDED
+                    or task.monitor_kind != "update"
+                    or task.hold_reason is not None
+                    or task.attempt != req.attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                existing_token = row["sync_claim_token"]
+                existing_exp = row["sync_claim_expires_at"]
+                if (
+                    existing_token is not None
+                    and existing_exp is not None
+                    and float(existing_exp) > ts
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET sync_claim_owner = ?, "
+                    "sync_claim_token = ?, sync_claim_expires_at = ?, updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ? AND phase = 'syncing_worktree'",
+                    (owner, token, expires, ts, task_id, request_id),
+                )
+                store._conn.execute("COMMIT")
+                return token
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
     def complete_refresh_sync_and_wake(
         self,
         task_id: str,
@@ -548,6 +605,7 @@ class _StoreRefreshMixin:
         request_id: str,
         sync_result: Mapping[str, Any],
         resume_message: str,
+        expected_sync_claim_token: str | None = None,
         now: float | None = None,
     ) -> tuple[TaskRecordV2, RefreshRequestV2] | None:
         """Atomically record accepted sync, enqueue one resume message, clear monitor, and queue."""
@@ -575,6 +633,12 @@ class _StoreRefreshMixin:
                     or task.monitor_kind != "update"
                     or task.hold_reason is not None
                     or task.attempt != req.attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                if (
+                    expected_sync_claim_token is not None
+                    and str(row["sync_claim_token"] or "") != expected_sync_claim_token
                 ):
                     store._conn.execute("COMMIT")
                     return None
@@ -609,7 +673,8 @@ class _StoreRefreshMixin:
                 store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
                 store._conn.execute(
                     "UPDATE v2_task_refresh_requests SET phase = 'resuming', "
-                    "sync_result_json = ?, resume_inbox_id = ?, updated_at = ? "
+                    "sync_result_json = ?, resume_inbox_id = ?, sync_claim_owner = NULL, "
+                    "sync_claim_token = NULL, sync_claim_expires_at = NULL, updated_at = ? "
                     "WHERE task_id = ? AND request_id = ?",
                     (encoded_sync, resume_inbox_id, ts, task_id, request_id),
                 )
@@ -738,6 +803,7 @@ class _StoreRefreshMixin:
         request_id: str,
         hold_reason: str,
         detail: str,
+        expected_sync_claim_token: str | None = None,
         now: float | None = None,
     ) -> tuple[TaskRecordV2, RefreshRequestV2] | None:
         """Hold a suspended refresh task cleanly when workspace sync or retirement cannot verify."""
@@ -763,6 +829,12 @@ class _StoreRefreshMixin:
                 ):
                     store._conn.execute("COMMIT")
                     return None
+                if (
+                    expected_sync_claim_token is not None
+                    and str(row["sync_claim_token"] or "") != expected_sync_claim_token
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
                 att_row = store._conn.execute(
                     "SELECT id, bridge_session_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -783,7 +855,9 @@ class _StoreRefreshMixin:
                 )
                 store._conn.execute(
                     "UPDATE v2_task_refresh_requests SET phase = 'held', "
-                    "hold_detail = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                    "hold_detail = ?, sync_claim_owner = NULL, sync_claim_token = NULL, "
+                    "sync_claim_expires_at = NULL, updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ?",
                     (detail, ts, task_id, request_id),
                 )
                 store._audit(
