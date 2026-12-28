@@ -180,32 +180,53 @@ def enqueue_message(
         refusal = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
     except RuntimeCustodyError as exc:
         refusal = str(exc)
-    from ..live_exact_end_state import live_inbox_custody_guard, raise_if_live_end_fenced
+    from ..live_exact_end_state import (
+        live_inbox_custody_guard,
+        live_registration_guard,
+        raise_if_live_end_fenced,
+    )
 
-    live_row = db.get_live_session(session_id)
-    target_sid = str(live_row["session_id"]) if live_row is not None else session_id
-    target_wt = live_row.get("worktree_id") if live_row is not None else None
+    result: tuple[int | None, str | None] | None = None
     try:
-        with live_inbox_custody_guard(target_sid, timeout=5.0):
-            raise_if_live_end_fenced(
-                session_id=target_sid,
-                worktree_id=target_wt if isinstance(target_wt, str) else None,
+        for _ in range(3):
+            live_row = db.get_live_session(session_id)
+            target_sid = str(live_row["session_id"]) if live_row is not None else session_id
+            target_wt = (
+                str(live_row["worktree_id"])
+                if live_row is not None and isinstance(live_row.get("worktree_id"), str) and live_row.get("worktree_id")
+                else None
             )
-            with _refusals():
-                result = db.enqueue_live_message_if_fresh(
-                    session_id, sender=body.sender, body=body.body, now=now,
-                    reply_to=body.reply_to, kind=kind, delivery=body.delivery,
-                    expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
-                    report_duplicate=True, runtime_admission=admission,
-                    enrolled_inbox=True, inbox_refusal=refusal,
-                    exact_session=body.exact_session,
-                    message_version=body.message_version, message_requires=tuple(body.message_requires),
-                )
+            with live_inbox_custody_guard(target_sid, timeout=5.0):
+                with live_registration_guard(target_sid, target_wt, timeout=5.0):
+                    recheck = db.get_live_session(session_id)
+                    recheck_sid = str(recheck["session_id"]) if recheck is not None else session_id
+                    if recheck_sid != target_sid:
+                        # Same-process rollover changed canonical target between lookup and lock:
+                        # retry under the new canonical session's custody + registration guards.
+                        continue
+                    raise_if_live_end_fenced(session_id=target_sid, worktree_id=target_wt)
+                    with _refusals():
+                        result = db.enqueue_live_message_if_fresh(
+                            session_id if body.exact_session else target_sid,
+                            sender=body.sender, body=body.body, now=now,
+                            reply_to=body.reply_to, kind=kind, delivery=body.delivery,
+                            expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
+                            report_duplicate=True, runtime_admission=admission,
+                            enrolled_inbox=True, inbox_refusal=refusal,
+                            exact_session=body.exact_session,
+                            message_version=body.message_version, message_requires=tuple(body.message_requires),
+                        )
+                    break
     except TimeoutError as exc:
         raise HTTPException(
             status_code=503,
             detail={"code": "inbox_busy", "message": "Inbox custody guard is busy; retry shortly"},
         ) from exc
+    if result is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "session_rollover_conflict", "message": "Session rolled over repeatedly during enqueue"},
+        )
     message_id, reason = result
     if message_id is not None and reason is None:
         delivery_telemetry.committed(db, session_id, message_id, "admitted")

@@ -406,47 +406,66 @@ async def invoke_worktrees_end_session(
         )
     )
 
-    def _cleanup_late_spawn(done_spawn: asyncio.Task[tuple[asyncio.subprocess.Process, Any]]) -> None:
-        if done_spawn.cancelled() or done_spawn.exception() is not None:
-            return
-        late_proc, late_job = done_spawn.result()
-        late_pgid: int | None = None
-        late_birth: str | None = None
-        if sys.platform != "win32" and isinstance(getattr(late_proc, "pid", None), int) and late_proc.pid > 0:
-            with contextlib.suppress(Exception):
-                from zdd.diagnostics import process_start_time as _late_start
+    def _handoff_pending_spawn() -> None:
+        # Acquire replacement fence + drain count BEFORE caller exits its scope so
+        # there is zero gap while spawn_task is still pending or cleaning up.
+        pending_fence = live_end_fence_scope(session_id, worktree_id)
+        pending_fence.__enter__()
+        if manager is not None:
+            manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
 
-                late_pgid = int(late_proc.pid)
-                late_birth = _late_start(late_pgid)
-        schedule_deferred_cleanup(
-            session_id,
-            worktree_id,
-            late_proc,
-            late_job,
-            owned_pgid=late_pgid,
-            leader_start=late_birth,
-            manager=manager,
-            retry_interval=0.05,
-        )
+        def _cleanup_late_spawn(
+            done_spawn: asyncio.Task[tuple[asyncio.subprocess.Process, Any]],
+        ) -> None:
+            try:
+                if not done_spawn.cancelled() and done_spawn.exception() is None:
+                    late_proc, late_job = done_spawn.result()
+                    late_pgid: int | None = None
+                    late_birth: str | None = None
+                    if (
+                        sys.platform != "win32"
+                        and isinstance(getattr(late_proc, "pid", None), int)
+                        and late_proc.pid > 0
+                    ):
+                        with contextlib.suppress(Exception):
+                            from zdd.diagnostics import process_start_time as _late_start
 
-    try:
-        proc, job = await asyncio.wait_for(asyncio.shield(spawn_task), timeout=rem)
-    except (TimeoutError, asyncio.TimeoutError):
-        # Hold fence continuously via late-spawn cleanup hook if spawn finishes after timeout.
+                            late_pgid = int(late_proc.pid)
+                            late_birth = _late_start(late_pgid)
+                    # Enter deferred cleanup's own fence + drain count BEFORE releasing pending_fence.
+                    schedule_deferred_cleanup(
+                        session_id,
+                        worktree_id,
+                        late_proc,
+                        late_job,
+                        owned_pgid=late_pgid,
+                        leader_start=late_birth,
+                        manager=manager,
+                        retry_interval=0.05,
+                    )
+            finally:
+                if manager is not None:
+                    manager._active_acquisitions = max(
+                        0, getattr(manager, "_active_acquisitions", 1) - 1,
+                    )
+                pending_fence.__exit__(None, None, None)
+
         if spawn_task.done():
             _cleanup_late_spawn(spawn_task)
         else:
             spawn_task.add_done_callback(_cleanup_late_spawn)
+
+    try:
+        proc, job = await asyncio.wait_for(asyncio.shield(spawn_task), timeout=rem)
+    except (TimeoutError, asyncio.TimeoutError):
+        _handoff_pending_spawn()
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
             "error": "Timed out spawning local agent-worktrees end-session helper",
         }
     except asyncio.CancelledError:
-        if spawn_task.done():
-            _cleanup_late_spawn(spawn_task)
-        else:
-            spawn_task.add_done_callback(_cleanup_late_spawn)
+        _handoff_pending_spawn()
         raise
     except (OSError, RuntimeError) as exc:
         return {

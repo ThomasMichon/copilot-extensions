@@ -1206,11 +1206,13 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     ) is True
     assert single_job.calls == 1
 
-    # 2e. Delayed spawn exceeding the single request deadline times out and schedules late-spawn cleanup!
+    # 2e. Delayed spawn exceeding the single request deadline holds fence + drain count
+    # IMMEDIATELY on timeout (zero gap) and releases cleanly on late completion or spawn error!
     spawn_started = asyncio.Event()
     release_spawn = asyncio.Event()
     late_job = _SingleCloseJob()
     late_proc: Any = SimpleNamespace(pid=5558, returncode=0, kill=lambda: None)
+    spawn_mgr = SimpleNamespace(_active_acquisitions=0)
 
     async def slow_spawn(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
         spawn_started.set()
@@ -1225,16 +1227,50 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             dry_run=False,
             force=False,
             timeout=0.08,
+            manager=spawn_mgr,
             spawner=slow_spawn,
         )
         assert res_slow["ok"] is False
         assert res_slow["code"] == "native_end_unconfirmed"
+        # Fence and drain count MUST already be held while spawn_task is still pending!
+        assert live_state.live_end_fence_active("s-slowspawn") is True
+        assert spawn_mgr._active_acquisitions == 1
         release_spawn.set()
         for _ in range(50):
-            if late_job.closed:
+            if late_job.closed and not live_state.live_end_fence_active("s-slowspawn"):
                 break
             await asyncio.sleep(0.02)
         assert late_job.closed is True
+        assert live_state.live_end_fence_active("s-slowspawn") is False
+        assert spawn_mgr._active_acquisitions == 0
+
+        # If a slow spawn later fails with OSError, pending fence + drain count still release!
+        release_err = asyncio.Event()
+
+        async def slow_fail_spawn(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+            await release_err.wait()
+            raise OSError("spawn failed late")
+
+        res_err = await live_exec.invoke_worktrees_end_session(
+            project=None,
+            worktree_id="wt-slowerr",
+            session_id="s-slowerr",
+            dry_run=False,
+            force=False,
+            timeout=0.08,
+            manager=spawn_mgr,
+            spawner=slow_fail_spawn,
+        )
+        assert res_err["ok"] is False
+        assert live_state.live_end_fence_active("s-slowerr") is True
+        assert spawn_mgr._active_acquisitions == 1
+        release_err.set()
+        for _ in range(50):
+            if not live_state.live_end_fence_active("s-slowerr"):
+                break
+            await asyncio.sleep(0.02)
+        assert live_state.live_end_fence_active("s-slowerr") is False
+        assert spawn_mgr._active_acquisitions == 0
 
     asyncio.run(exercise_slow_spawn())
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
@@ -1896,6 +1932,14 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
             assert live_state.claim_live_controls_fenced(
                 tmp_db, "s-rpend-old", time.time(), 60.0,
             ) == []
+            # Enqueue under old alias while rolled-over successor is fenced must retry under
+            # successor's guard and refuse with 409 session_teardown_active!
+            r_enq_alias = api.post(
+                "/api/v1/live-sessions/s-rpend-old/messages",
+                json={"sender": "peer", "body": "late prompt after rollover"},
+            )
+            assert r_enq_alias.status_code == 409
+            assert r_enq_alias.json()["detail"]["code"] == "session_teardown_active"
         tmp_db.execute_write(
             "UPDATE live_messages SET claimed_at=? WHERE id=?", (time.time(), c_id),
         )
