@@ -943,3 +943,107 @@ def test_subagent_tracker_skips_unrelated_events_clears_on_shutdown_and_root_idl
     with events_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"type": "assistant.idle"}) + "\n")
     assert live_state.transcript_busy_reason("s-mem") is None
+
+
+def test_hosts_still_alive_fails_closed_when_birth_query_unavailable_and_distinguishes_exit_or_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psutil
+
+    # 1. Birth query fails (None) while PID is still running -> conservatively alive (True).
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.osutil.process_start_time", lambda _pid: None,
+    )
+
+    class _AliveProc:
+        def __init__(self, _pid: int) -> None:
+            pass
+
+        def is_running(self) -> bool:
+            return True
+
+        def status(self) -> str:
+            return psutil.STATUS_RUNNING
+
+    monkeypatch.setattr(psutil, "Process", _AliveProc)
+    assert live_end._hosts_still_alive([(9001, "birth-orig")]) is True
+
+    # 2. Birth query returns None and PID no longer exists -> confirmed exited (False).
+    def _missing_proc(pid: int) -> Any:
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(psutil, "Process", _missing_proc)
+    assert live_end._hosts_still_alive([(9001, "birth-orig")]) is False
+
+    # 3. Birth query returns a different token -> PID reused by newer process (False).
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.osutil.process_start_time", lambda _pid: "birth-new",
+    )
+    assert live_end._hosts_still_alive([(9001, "birth-orig")]) is False
+
+
+def test_cleanup_end_subprocess_signals_posix_group_even_after_launcher_exited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    killed_groups: list[tuple[int, int]] = []
+    monkeypatch.setattr("agent_bridge.live_exact_end.sys.platform", "linux")
+
+    def _record_killpg(pid: int, sig: int) -> bool:
+        killed_groups.append((pid, int(sig)))
+        return True
+
+    monkeypatch.setattr("agent_bridge.procgroup.safe_killpg", _record_killpg)
+    job_closed = [False]
+
+    class _FakeJob:
+        def close(self) -> None:
+            job_closed[0] = True
+
+    exited_proc = SimpleNamespace(pid=5555, returncode=0, kill=lambda: None)
+    asyncio.run(live_end._cleanup_end_subprocess(exited_proc, _FakeJob()))  # type: ignore[arg-type]
+    assert job_closed[0] is True
+    assert len(killed_groups) == 1 and killed_groups[0][0] == 5555
+
+
+def test_startup_readiness_waiter_refused_after_retirement_fence_activates(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_live(tmp_db, session_id="s-ready", worktree_id="wt-ready", turn_state="idle")
+    app = _make_app(tmp_db)
+    readiness_entered = asyncio.Event()
+    release_readiness = asyncio.Event()
+
+    async def slow_startup_message(*_a: Any, **_kw: Any) -> tuple[str, str | None]:
+        readiness_entered.set()
+        await release_readiness.wait()
+        return "startup:prompt:ready", "s-ready"
+
+    monkeypatch.setattr(
+        "agent_bridge.routes.live_startup_controls.startup_message", slow_startup_message,
+    )
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            send_task = asyncio.create_task(
+                api.post(
+                    "/api/v1/live-sessions/s-ready/messages",
+                    json={
+                        "sender": "peer",
+                        "body": "post-readiness prompt",
+                        "plugin_readiness": {"owner": "bridge", "plugins": []},
+                    },
+                )
+            )
+            await asyncio.wait_for(readiness_entered.wait(), 2.0)
+            with live_state.live_end_fence_scope("s-ready", "wt-ready"):
+                release_readiness.set()
+                resp = await asyncio.wait_for(send_task, 2.0)
+            assert resp.status_code == 409
+            assert resp.json()["detail"]["code"] == "session_teardown_active"
+            assert live_state.count_exact_pending_live_messages(tmp_db, "s-ready") == 0
+
+    asyncio.run(exercise())

@@ -97,97 +97,114 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
     return panes
 
 
+class _TranscriptFold:
+    """Incremental streaming transcript fold reusable across pre- and post-persist checks."""
+
+    def __init__(self, events_path: Path) -> None:
+        self._path = events_path
+        self._offset = 0
+        self._open_tools: set[str] = set()
+        self._open_subagents: set[str] = set()
+        self._pending_permissions: set[str] = set()
+        self._pending_inputs: set[str] = set()
+        self._busy = False
+        self._saw_any = False
+
+    def _reset(self) -> None:
+        self._open_tools.clear()
+        self._open_subagents.clear()
+        self._pending_permissions.clear()
+        self._pending_inputs.clear()
+        self._busy = False
+
+    def refresh(self) -> str | None:
+        try:
+            if not self._path.is_file():
+                return None
+            size = self._path.stat().st_size
+            if size < self._offset:
+                self._offset = 0
+                self._saw_any = False
+                self._reset()
+            with self._path.open("rb") as handle:
+                if self._offset:
+                    handle.seek(self._offset)
+                for raw_line in handle:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    self._saw_any = True
+                    etype = ev.get("type")
+                    raw_data = ev.get("data")
+                    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                    sub_id = ev.get("agentId") or data.get("agentId")
+                    subagent = bool(sub_id or data.get("parentToolCallId"))
+                    if etype in _BOUNDARY_EVENT_TYPES and not subagent:
+                        self._reset()
+                    call_id = data.get("toolCallId")
+                    req_id = data.get("requestId")
+                    if etype == "subagent.started":
+                        marker = str(sub_id or call_id or ev.get("id") or "")
+                        if marker:
+                            self._open_subagents.add(marker)
+                    elif etype in {"subagent.completed", "subagent.failed"}:
+                        for key in (sub_id, call_id):
+                            if key:
+                                self._open_subagents.discard(str(key))
+                    elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+                        if data.get("toolName") == "ask_user" and not subagent:
+                            self._pending_inputs.add(call_id)
+                        else:
+                            self._open_tools.add(call_id)
+                    elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
+                        self._open_tools.discard(call_id)
+                        self._pending_inputs.discard(call_id)
+                    elif etype == "permission.requested":
+                        self._pending_permissions.add(str(req_id or ev.get("id") or "permission"))
+                    elif etype == "permission.completed" and req_id:
+                        self._pending_permissions.discard(str(req_id))
+                    elif etype in _INPUT_REQUESTED_TYPES and not subagent:
+                        self._pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
+                    elif etype in _INPUT_COMPLETED_TYPES and not subagent:
+                        for key in (req_id, call_id):
+                            if key:
+                                self._pending_inputs.discard(str(key))
+                    elif etype in _INPUT_CLEARED_TYPES and not subagent:
+                        if etype == "session.shutdown":
+                            self._reset()
+                            continue
+                        self._pending_inputs.clear()
+                        if etype in {"assistant.idle", "session.idle"}:
+                            self._pending_permissions.clear()
+                    if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
+                        if not subagent:
+                            self._busy = etype in _BUSY_EVENT_TYPES
+                self._offset = handle.tell()
+        except OSError:
+            return None
+        if not self._saw_any:
+            return None
+        if self._open_subagents:
+            return "active background sub-agent in transcript"
+        if self._pending_permissions or self._pending_inputs:
+            return "unanswered permission or user input in transcript"
+        if self._open_tools:
+            return "in-flight tool call in transcript"
+        if self._busy:
+            return "active turn in transcript"
+        return None
+
+
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
     """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else sessions._session_state_dir()
-    events_path = root / session_id / "events.jsonl"
-    try:
-        if not events_path.is_file():
-            return None
-        open_tools: set[str] = set()
-        open_subagents: set[str] = set()
-        pending_permissions: set[str] = set()
-        pending_inputs: set[str] = set()
-        busy = False
-        saw_any = False
-        with events_path.open("rb") as handle:
-            for raw_line in handle:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                saw_any = True
-                etype = ev.get("type")
-                raw_data = ev.get("data")
-                data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-                sub_id = ev.get("agentId") or data.get("agentId")
-                subagent = bool(sub_id or data.get("parentToolCallId"))
-                if etype in _BOUNDARY_EVENT_TYPES and not subagent:
-                    open_tools.clear()
-                    open_subagents.clear()
-                    pending_permissions.clear()
-                    pending_inputs.clear()
-                    busy = False
-                call_id = data.get("toolCallId")
-                req_id = data.get("requestId")
-                if etype == "subagent.started":
-                    marker = str(sub_id or call_id or ev.get("id") or "")
-                    if marker:
-                        open_subagents.add(marker)
-                elif etype in {"subagent.completed", "subagent.failed"}:
-                    for key in (sub_id, call_id):
-                        if key:
-                            open_subagents.discard(str(key))
-                elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
-                    if data.get("toolName") == "ask_user" and not subagent:
-                        pending_inputs.add(call_id)
-                    else:
-                        open_tools.add(call_id)
-                elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
-                    open_tools.discard(call_id)
-                    pending_inputs.discard(call_id)
-                elif etype == "permission.requested":
-                    pending_permissions.add(str(req_id or ev.get("id") or "permission"))
-                elif etype == "permission.completed" and req_id:
-                    pending_permissions.discard(str(req_id))
-                elif etype in _INPUT_REQUESTED_TYPES and not subagent:
-                    pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
-                elif etype in _INPUT_COMPLETED_TYPES and not subagent:
-                    for key in (req_id, call_id):
-                        if key:
-                            pending_inputs.discard(str(key))
-                elif etype in _INPUT_CLEARED_TYPES and not subagent:
-                    if etype == "session.shutdown":
-                        open_tools.clear()
-                        open_subagents.clear()
-                        pending_permissions.clear()
-                        pending_inputs.clear()
-                        busy = False
-                        continue
-                    pending_inputs.clear()
-                    if etype in {"assistant.idle", "session.idle"}:
-                        pending_permissions.clear()
-                if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
-                    if not subagent:
-                        busy = etype in _BUSY_EVENT_TYPES
-    except OSError:
-        return None
-    if not saw_any:
-        return None
-    if open_subagents:
-        return "active background sub-agent in transcript"
-    if pending_permissions or pending_inputs:
-        return "unanswered permission or user input in transcript"
-    if open_tools:
-        return "in-flight tool call in transcript"
-    if busy:
-        return "active turn in transcript"
-    return None
+    return _TranscriptFold(root / session_id / "events.jsonl").refresh()
 
 
 def _mux_send_keys_pinned(target: str, mux_bin: str, keys: str) -> bool:
@@ -217,7 +234,14 @@ def _mux_kill_pane_pinned(target: str, mux_bin: str) -> bool:
 
 
 def _copilot_still_alive(pid: int, start_time: str) -> bool:
-    return locks.process_start_time(pid) == start_time
+    observed = locks.process_start_time(pid)
+    if observed == start_time:
+        return True
+    if observed is not None:
+        # Distinct birth token proves the original PID exited and was reused.
+        return False
+    # Unavailable birth token may indicate a failed query rather than exit: fail closed.
+    return bool(locks.pid_alive(pid))
 
 
 def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
@@ -673,7 +697,8 @@ def _end_locked(
         return _confirm_absent_without_mux()
 
     # Owning-boundary transcript busyness corroboration (NEVER bypassed by force).
-    busy_reason = transcript_busy_reason(session_id)
+    transcript_fold = _TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
+    busy_reason = transcript_fold.refresh()
     if busy_reason is not None:
         return _fail(
             "native_end_busy",
@@ -722,7 +747,8 @@ def _end_locked(
         )
     written_stop = _read_stop_marker_bytes(worktree_id, active_project)
 
-    # Revalidate live target AFTER record_explicit_stop (lock/fsync window) before signaling.
+    # Revalidate live target AND obligations AFTER record_explicit_stop (lock/fsync window)
+    # before signaling; roll back Stop intent on any pre-signal refusal.
     post_stop_pin, post_stop_err = _verify_live_pin(
         expected_pid=copilot_pid,
         expected_start=copilot_start,
@@ -738,6 +764,23 @@ def _end_locked(
             prior_live=prior_live,
         )
         return post_stop_err
+    if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):
+        post_busy = transcript_fold.refresh()
+        if post_busy is not None:
+            _restore_prior_stop_state(
+                worktree_id,
+                active_project,
+                prior_stop=prior_stop,
+                written_stop=written_stop,
+                prior_live=prior_live,
+            )
+            return _fail(
+                "native_end_busy",
+                f"Session {session_id} became busy before signaling ({post_busy})",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=False,
+            )
 
     def _confirmed_gone() -> bool:
         cur = _observe_mux()

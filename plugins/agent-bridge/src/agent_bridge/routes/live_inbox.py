@@ -180,16 +180,26 @@ def enqueue_message(
         refusal = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
     except RuntimeCustodyError as exc:
         refusal = str(exc)
-    with _refusals():
-        result = db.enqueue_live_message_if_fresh(
-            session_id, sender=body.sender, body=body.body, now=now,
-            reply_to=body.reply_to, kind=kind, delivery=body.delivery,
-            expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
-            report_duplicate=True, runtime_admission=admission,
-            enrolled_inbox=True, inbox_refusal=refusal,
-            exact_session=body.exact_session,
-            message_version=body.message_version, message_requires=tuple(body.message_requires),
+    from ..live_exact_end_state import live_inbox_custody_guard, raise_if_live_end_fenced
+
+    live_row = db.get_live_session(session_id)
+    target_sid = str(live_row["session_id"]) if live_row is not None else session_id
+    target_wt = live_row.get("worktree_id") if live_row is not None else None
+    with live_inbox_custody_guard(target_sid):
+        raise_if_live_end_fenced(
+            session_id=target_sid,
+            worktree_id=target_wt if isinstance(target_wt, str) else None,
         )
+        with _refusals():
+            result = db.enqueue_live_message_if_fresh(
+                session_id, sender=body.sender, body=body.body, now=now,
+                reply_to=body.reply_to, kind=kind, delivery=body.delivery,
+                expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
+                report_duplicate=True, runtime_admission=admission,
+                enrolled_inbox=True, inbox_refusal=refusal,
+                exact_session=body.exact_session,
+                message_version=body.message_version, message_requires=tuple(body.message_requires),
+            )
     message_id, reason = result
     if message_id is not None and reason is None:
         delivery_telemetry.committed(db, session_id, message_id, "admitted")

@@ -188,10 +188,24 @@ def _observe_matching_standalone_hosts(
 def _hosts_still_alive(hosts: list[tuple[int, str]]) -> bool:
     if not hosts:
         return False
+    import psutil
     from agent_remote_driver.session_host.osutil import process_start_time
 
     for pid, birth in hosts:
-        if process_start_time(pid) == birth:
+        observed = process_start_time(pid)
+        if observed == birth:
+            return True
+        if observed is not None:
+            # Distinct birth token proves the original PID exited and was reused.
+            continue
+        # Unavailable birth token may indicate an observation error, not exit: fail closed.
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except (psutil.AccessDenied, psutil.Error, OSError):
             return True
     return False
 
@@ -229,13 +243,17 @@ async def _cleanup_end_subprocess(
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        if proc.returncode is None:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int) and pid > 0:
-                if sys.platform == "win32":
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            if sys.platform == "win32":
+                if proc.returncode is None:
                     await asyncio.to_thread(kill_windows_process_tree, pid)
-                else:
-                    safe_killpg(pid, signal.SIGKILL)
+            else:
+                # On POSIX, descendants in the owned start_new_session process group can
+                # outlive the launcher while holding pipes open; signal the group even when
+                # proc.returncode is already set.
+                safe_killpg(pid, getattr(signal, "SIGKILL", 9))
+        if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
             with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):

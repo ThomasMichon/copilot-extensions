@@ -436,11 +436,18 @@ def test_revalidates_live_target_after_record_explicit_stop_before_signaling(
         "project": "example",
         "head_session_id": "sess-alpha",
     })
-    state = _wire_live_mux(monkeypatch)
+    # Capture the REAL record_explicit_stop BEFORE _wire_live_mux replaces it.
     real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+    observed_written = [False]
 
     def attach_during_stop_persist(wid: str, **kw: Any) -> None:
         real_record_stop(wid, **kw)
+        # Prove the real Stop marker was persisted and last_live was cleared before refusal.
+        assert stop_path.exists()
+        assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None
+        observed_written[0] = True
         state["clients"] = 1
 
     monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", attach_during_stop_persist)
@@ -458,11 +465,76 @@ def test_revalidates_live_target_after_record_explicit_stop_before_signaling(
     res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
     assert res["ok"] is False
     assert res["code"] == "native_end_attached"
+    assert observed_written[0] is True
     # Refused pre-signal retirement rolled back the Stop marker and restored last-live snapshot.
-    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
     assert not stop_path.exists()
     restored_live = psmux_restore_store.load_last_live("wt-alpha", project="example")
     assert restored_live is not None and restored_live["head_session_id"] == "sess-alpha"
+
+
+def test_post_persistence_busy_event_refuses_and_rolls_back_stop_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    _wire_live_mux(monkeypatch)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    def start_work_during_persist(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        assert stop_path.exists()
+        with events_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "subagent.started", "agentId": "late-sub"}) + "\n")
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", start_work_during_persist)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane after work started")),
+    )
+
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_busy"
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+
+def test_unreadable_birth_token_falls_back_to_conservative_pid_liveness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+
+    def kill_mux_but_pid_birth_unreadable(_target: str, _mux_bin: str) -> bool:
+        state["exists"] = False
+        # Birth query fails (returns None), while OS reports PID 4242 still alive!
+        monkeypatch.setattr(locks, "process_start_time", lambda _pid: None)
+        monkeypatch.setattr(locks, "pid_alive", lambda pid: pid == 4242)
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_kill_pane_pinned", kill_mux_but_pid_birth_unreadable)
+    clock = [100.0]
+
+    def adv() -> float:
+        clock[0] += 1.0
+        return clock[0]
+
+    monkeypatch.setattr(time, "monotonic", adv)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_unconfirmed"
 
 
 def test_lock_resolution_failure_refuses_before_stop_write_or_signal(
