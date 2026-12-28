@@ -564,6 +564,45 @@ def emitted_codespaces(candidate: Path) -> Path:
     return _emit_materialized_plugin(candidate, "agent-codespaces")
 
 
+@pytest.fixture
+def emitted_containers(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-containers")
+
+
+def test_containers_source_app_keeps_provider_role_optional_after_relocation(
+    candidate: Path, emitted_containers: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-containers"
+    emitted_containers.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_containers/metadata/consumer-telemetry-contract.json",
+            "plugin_activation/__init__.py",
+            "ssh_manager/__init__.py",
+            "venue_copilot/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+        assert any(name.endswith("/share/copilot-extensions/agent_containers/readiness-isolation.json")
+                   for name in names)
+        metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = archive.read(metadata).decode().splitlines()
+        assert {
+            "Requires-Dist: agent-repository-policy",
+            "Requires-Dist: agent-procutil",
+            'Requires-Dist: paramiko>=4.0.0; extra == "provider-exec"',
+        } <= set(requirements)
+        assert sum(row.startswith("Requires-Dist: paramiko") for row in requirements) == 1
+
+
 def test_codespaces_source_app_builds_with_venue_code_and_helper_assets(
     candidate: Path, emitted_codespaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -674,7 +713,9 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
         }
 
 
-@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces"])
+@pytest.mark.parametrize("emitter", [
+    "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
+])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
     candidate: Path, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
@@ -772,6 +813,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-index", "emitted_index", "QUALIFY_INDEX_SOURCE_STAGE"),
     ("agent-bridge", "emitted_bridge", "QUALIFY_BRIDGE_SOURCE_STAGE"),
     ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
+    ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -811,7 +853,7 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     )
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
-    version_arg = "version" if name == "agent-codespaces" else "--version"
+    version_arg = "version" if name in {"agent-codespaces", "agent-containers"} else "--version"
     launched = _run_entry(
         slot / name, version_arg, executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
@@ -854,6 +896,25 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert receiving.returncode == 0, receiving.stderr
+    if name == "agent-containers":
+        _write(home, "fixture-fleet.yaml", "fleets:\n  sample:\n    image: fixture\n")
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; from io import BytesIO; "
+                "from pathlib import Path; from zipfile import ZipFile; "
+                "from agent_containers.plugin_config import load_fragment; "
+                "from agent_containers.hosting_policy import require_portable_hosting; "
+                "from repository_policy.receiving import build_receiving_policy_archive; "
+                "fragment = load_fragment('fixture', Path('fixture-fleet.yaml')); "
+                "assert fragment.fleets == {'sample': {'image': 'fixture'}}; "
+                "assert callable(require_portable_hosting); assert find_spec('paramiko') is None; "
+                "_, payload = build_receiving_policy_archive(); archive = ZipFile(BytesIO(payload)); "
+                "assert archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 
