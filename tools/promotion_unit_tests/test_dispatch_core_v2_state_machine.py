@@ -712,11 +712,15 @@ def test_core_v2_cooperative_refresh_invariants(tmp_path: Path) -> None:
     assert store.get_task(task.id).status is Status.SUSPENDED
     assert store.get_task(task.id).monitor_kind == "update"
 
-    # Once Bridge confirms stopped, sync runs once and atomically wakes for capacity-gated resume.
+    # Within the 15s backoff window (109 + 15 = 124), supervisor defers probing.
     bridge.statuses[sid] = types_mod.BridgeSessionStatus(
         session_id=sid, state="stopped", pending_queue_count=0, quiescent=True,
     )
-    rep = sup.run_cycle(now=115.0)
+    sup.run_cycle(now=115.0)
+    assert workspaces.sync_calls == []
+
+    # After backoff elapses, Bridge confirms stopped, sync runs once, and task wakes for resume.
+    rep = sup.run_cycle(now=130.0)
     assert workspaces.sync_calls == [f"wt-{task.id}"]
     assert rep.refreshed_tasks == [task.id]
     assert rep.resumed_tasks == [task.id]

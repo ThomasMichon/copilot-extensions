@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import weakref
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -36,23 +38,35 @@ class SuspendForUpdateBody(BaseModel):
 
 
 def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> None:
-    """Register cooperative runtime/guidance refresh routes backed by ``TaskStoreV2``."""
+    """Register cooperative runtime/guidance refresh routes backed by a single coordinator-lifetime ``TaskStoreV2``."""
+    store_lock = threading.Lock()
+    store_holder: list[TaskStoreV2] = []
 
-    def _v2_store() -> TaskStoreV2:
-        return TaskStoreV2(queue.db_path)
+    def _get_store() -> TaskStoreV2:
+        with store_lock:
+            if not store_holder:
+                store_holder.append(TaskStoreV2(queue.db_path))
+            return store_holder[0]
+
+    def _close_store(holder: list[TaskStoreV2]) -> None:
+        if holder:
+            holder[0].close()
+            holder.clear()
+
+    weakref.finalize(app, _close_store, store_holder)
 
     @app.post("/tasks/{task_id}/refresh")
     def request_refresh(task_id: str, body: RefreshRequestBody) -> dict[str, Any]:
-        store = _v2_store()
+        v2_store = _get_store()
         try:
             if body.dry_run:
-                return store.preview_cooperative_refresh(
+                return v2_store.preview_cooperative_refresh(
                     task_id,
                     reason=body.reason,
                     grace_seconds=body.grace_seconds,
                     request_id=body.request_id,
                 )
-            req = store.request_cooperative_refresh(
+            req = v2_store.request_cooperative_refresh(
                 task_id,
                 reason=body.reason,
                 grace_seconds=body.grace_seconds,
@@ -63,19 +77,13 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except (TaskStoreError, LeaseOwnershipError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        finally:
-            store.close()
         result = req.to_dict()
         bus.publish({"type": "task.refresh_requested", **result})
         return result
 
     @app.get("/tasks/{task_id}/refresh")
     def get_refresh(task_id: str) -> dict[str, Any]:
-        store = _v2_store()
-        try:
-            req = store.get_refresh_request(task_id)
-        finally:
-            store.close()
+        req = _get_store().get_refresh_request(task_id)
         if req is None:
             raise HTTPException(status_code=404, detail=f"no refresh request for task {task_id!r}")
         return req.to_dict()
@@ -88,9 +96,8 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
         worker_id, _ = resolve_task_authority(
             request, queue, fencing_guard, task_id, body.worker_id
         )
-        store = _v2_store()
         try:
-            task, req = store.acknowledge_refresh_update(
+            task, req = _get_store().acknowledge_refresh_update(
                 task_id,
                 worker_id,
                 refresh_id=body.refresh_id,
@@ -102,8 +109,6 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except (TaskStoreError, LeaseOwnershipError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        finally:
-            store.close()
         payload: dict[str, Any] = {
             "task_id": task.id,
             "status": task.status.value,

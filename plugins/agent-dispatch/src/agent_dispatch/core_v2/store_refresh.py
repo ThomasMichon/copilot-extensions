@@ -372,27 +372,6 @@ class _StoreRefreshMixin:
                         f"Stale refresh_id {cleaned_refresh!r} for task {task_id!r} "
                         f"(active {req.request_id!r})"
                     )
-                if (
-                    req.phase == "awaiting_park"
-                    and task.status is TaskStatusV2.SUSPENDED
-                    and task.monitor_kind == "update"
-                ):
-                    store._conn.execute("COMMIT")
-                    return task, req
-                if req.phase not in {"nudge_pending", "nudge_sent"}:
-                    raise TaskStoreError(
-                        f"Refresh {cleaned_refresh!r} for task {task_id!r} cannot be "
-                        f"acknowledged from phase {req.phase!r}"
-                    )
-                if task.status is not TaskStatusV2.STARTED:
-                    raise TaskStoreError(
-                        f"Task {task_id!r} must be started to suspend for update "
-                        f"(got {task.status.value!r})"
-                    )
-                if task.hold_reason is not None:
-                    raise TaskStoreError(
-                        f"Task {task_id!r} is held ({task.hold_reason!r}); refusing update ack"
-                    )
                 if task.attempt != req.attempt or (
                     expected_attempt is not None and task.attempt != expected_attempt
                 ):
@@ -416,6 +395,27 @@ class _StoreRefreshMixin:
                 ):
                     raise LeaseOwnershipError(
                         f"Active attachment changed for task {task_id!r}; refusing update ack"
+                    )
+                if (
+                    req.phase == "awaiting_park"
+                    and task.status is TaskStatusV2.SUSPENDED
+                    and task.monitor_kind == "update"
+                ):
+                    store._conn.execute("COMMIT")
+                    return task, req
+                if req.phase not in {"nudge_pending", "nudge_sent"}:
+                    raise TaskStoreError(
+                        f"Refresh {cleaned_refresh!r} for task {task_id!r} cannot be "
+                        f"acknowledged from phase {req.phase!r}"
+                    )
+                if task.status is not TaskStatusV2.STARTED:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} must be started to suspend for update "
+                        f"(got {task.status.value!r})"
+                    )
+                if task.hold_reason is not None:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} is held ({task.hold_reason!r}); refusing update ack"
                     )
                 unconsumed_other = store._conn.execute(
                     "SELECT 1 FROM task_inbox "

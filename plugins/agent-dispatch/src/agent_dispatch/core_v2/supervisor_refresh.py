@@ -85,17 +85,33 @@ class _SupervisorRefreshMixin:
             or req.bridge_session_id != bridge_session_id
             or req.attempt != task.attempt
         ):
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe.pop(att_id, None)
             sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
             return True
+
+        next_retry = sup._suspended_next_probe.get(att_id, 0.0)
+        if ts < next_retry:
+            return True
+
+        def _schedule_backoff() -> float:
+            fails = sup._park_failures.get(att_id, 0) + 1
+            sup._park_failures[att_id] = fails
+            backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+            sup._suspended_next_probe[att_id] = ts + backoff
+            return backoff
 
         try:
             status = sup._bridge.get_session_status(bridge_session_id)
         except Exception as exc:
+            _schedule_backoff()
             log.debug("Refresh status probe deferred for %s: %s", task.id, exc)
             report.errors.append(f"refresh_probe:{task.id}:{exc}")
             return True
 
         if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe.pop(att_id, None)
             sup._store.cancel_refresh_request(task.id, reason="bridge_session_gone", now=ts)
             sup._store.reconcile_lost_suspended_attachment(
                 task.id,
@@ -107,10 +123,13 @@ class _SupervisorRefreshMixin:
 
         state = status.state.lower()
         if state == "stopping":
+            sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
             return True
 
         if req.phase == "awaiting_park":
             if state == "stopped":
+                sup._park_failures.pop(att_id, None)
+                sup._suspended_next_probe.pop(att_id, None)
                 updated = sup._store.mark_refresh_parked(
                     task.id, request_id=req.request_id, now=ts
                 )
@@ -121,9 +140,12 @@ class _SupervisorRefreshMixin:
             elif state in _LIVE_SESSION_STATES:
                 queue_state = sup._has_pending_receiver_work(bridge_session_id, status)
                 if queue_state is not False or not status.is_quiescent_for_suspend:
+                    _schedule_backoff()
                     return True
                 park_fn = getattr(sup._bridge, "park_session", None)
                 if not callable(park_fn):
+                    sup._park_failures.pop(att_id, None)
+                    sup._suspended_next_probe.pop(att_id, None)
                     sup._store.hold_refresh_failure(
                         task.id,
                         request_id=req.request_id,
@@ -140,9 +162,11 @@ class _SupervisorRefreshMixin:
                         if_quiescent=True,
                     )
                 except BridgeSessionBusyError as exc:
+                    _schedule_backoff()
                     log.info("Deferred refresh park for busy session %s (%s)", bridge_session_id, exc)
                     return True
                 except Exception as exc:
+                    _schedule_backoff()
                     log.warning("Refresh park failed for %s: %s", task.id, exc)
                     report.errors.append(f"refresh_park:{task.id}:{exc}")
                     return True
@@ -150,11 +174,15 @@ class _SupervisorRefreshMixin:
                 try:
                     post = sup._bridge.get_session_status(bridge_session_id)
                 except Exception as exc:
+                    _schedule_backoff()
                     report.errors.append(f"refresh_probe_post_park:{task.id}:{exc}")
                     return True
                 if post is None or post.state.lower() != "stopped":
+                    sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
                     return True
                 state = post.state.lower()
+                sup._park_failures.pop(att_id, None)
+                sup._suspended_next_probe.pop(att_id, None)
                 updated = sup._store.mark_refresh_parked(
                     task.id, request_id=req.request_id, now=ts
                 )

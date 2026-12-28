@@ -273,11 +273,20 @@ def test_duplicate_refresh_request_and_stale_acknowledgment_rejected(tmp_path: P
         store.acknowledge_refresh_update(
             task_id, "w", refresh_id="req-dup", expected_attachment_id=9999, now=1013.0
         )
-    # Idempotent replay of valid acknowledgment succeeds cleanly.
+    # Idempotent replay of valid acknowledgment succeeds cleanly, while stale bindings
+    # on an already-acknowledged task are still rejected!
     t1, r1 = store.acknowledge_refresh_update(task_id, "w", refresh_id="req-dup", now=1014.0)
     t2, r2 = store.acknowledge_refresh_update(task_id, "w", refresh_id="req-dup", now=1015.0)
     assert t1.status is TaskStatusV2.SUSPENDED and t2.status is TaskStatusV2.SUSPENDED
     assert r1.phase == r2.phase == "awaiting_park"
+    with pytest.raises(LeaseOwnershipError, match="Stale attempt"):
+        store.acknowledge_refresh_update(
+            task_id, "w", refresh_id="req-dup", expected_attempt=99, now=1016.0
+        )
+    with pytest.raises(LeaseOwnershipError, match="attachment changed"):
+        store.acknowledge_refresh_update(
+            task_id, "w", refresh_id="req-dup", expected_attachment_id=9999, now=1016.0
+        )
     store.close()
 
 
@@ -365,14 +374,20 @@ def test_bridge_409_busy_defers_and_404_lost_cancels_without_git_mutation(tmp_pa
 
     bridge.park_raise_busy = True
     sup.run_cycle(now=1012.0)
+    assert len(bridge.park_calls) == 1
     assert workspaces.sync_calls == []
     cur = store.get_refresh_request(task_id)
     assert cur is not None and cur.phase == "awaiting_park"
 
-    # Now simulate Bridge 404 (session gone) -> must NOT sync workspace, must cancel refresh.
+    # Immediate next cycle within backoff window MUST NOT hammer Bridge again!
+    sup.run_cycle(now=1013.0)
+    assert len(bridge.park_calls) == 1
+
+    # After backoff elapses (1012 + 15 = 1027), simulate Bridge 404 (session gone) ->
+    # must NOT sync workspace, must cancel refresh.
     bridge.park_raise_busy = False
     bridge.session_missing = True
-    sup.run_cycle(now=1015.0)
+    sup.run_cycle(now=1030.0)
     assert workspaces.sync_calls == []
     cur2 = store.get_refresh_request(task_id)
     assert cur2 is not None and cur2.phase == "cancelled"
