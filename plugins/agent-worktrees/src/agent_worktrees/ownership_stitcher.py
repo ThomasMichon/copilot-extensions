@@ -207,6 +207,24 @@ def _resolve_session_owning_worktree(
                     f"worktree-binding.json creationNonce does not match current {bound_rec.repo}/{bound_rec.worktree_id}",
                     citations,
                 )
+            if meta.binding_worktree_dir:
+                b_kind, b_proj, b_name, _b_path = ownership.owner_of(meta.binding_worktree_dir)
+                if b_kind == "anchor":
+                    return (
+                        "ambiguous",
+                        None,
+                        f"worktree-binding.json worktreeDir points into anchor '{b_name}' instead of {bound_rec.repo}/{bound_rec.worktree_id}",
+                        citations,
+                    )
+                if b_kind == "worktree" and (
+                    (b_proj and b_proj != bound_rec.repo) or b_name != bound_rec.worktree_id
+                ):
+                    return (
+                        "ambiguous",
+                        None,
+                        f"worktree-binding.json worktreeDir points to {b_proj or '?'}/{b_name} instead of {bound_rec.repo}/{bound_rec.worktree_id}",
+                        citations,
+                    )
             candidates[(bound_rec.repo, bound_rec.worktree_id)] = bound_rec
             citations.append(
                 EvidenceCitation(
@@ -328,7 +346,26 @@ def _conflicting_controller_relation(
         return "controller metadata is opaque"
     parsed_target = tracking.parse_claim_ref(target_owner_ref)
     eff_session = target_session_id or (parsed_target.session if parsed_target else None)
-    for relation in record.controllers or ():
+    relations_to_check = list(record.controllers or ())
+    if not relations_to_check and (record.caller_worktree or record.owner_ref):
+        try:
+            relations_to_check.extend(ctrl.derive_legacy_controller_relations(record))
+        except tracking.ControllerRelationError as exc:
+            return f"legacy controller metadata invalid: {exc}"
+    elif record.caller_worktree:
+        from pathlib import PureWindowsPath
+
+        caller_parsed = tracking.parse_claim_ref(record.caller_worktree)
+        if caller_parsed is not None and caller_parsed.worktree_id:
+            caller_ref_check = record.caller_worktree
+            if not caller_parsed.is_qualified and any(sep in caller_parsed.worktree_id for sep in ("\\", "/")):
+                caller_ref_check = PureWindowsPath(caller_parsed.worktree_id).name
+            if caller_ref_check and not ctrl._controller_refs_overlap(caller_ref_check, target_owner_ref):
+                return (
+                    f"legacy caller_worktree '{record.caller_worktree}' "
+                    f"conflicts with candidate owner '{target_owner_ref}'"
+                )
+    for relation in relations_to_check:
         if relation.controller_ref:
             if not ctrl._controller_refs_overlap(relation.controller_ref, target_owner_ref):
                 if (
@@ -895,6 +932,12 @@ def resolve_session_owner_ref(
     if len(candidates) != 1:
         return None
     owner_project, owner_wt_id = next(iter(candidates))
+    if meta.binding_worktree_dir:
+        b_kind, b_proj, b_name, _b_path = ownership.owner_of(meta.binding_worktree_dir)
+        if b_kind == "anchor":
+            return None
+        if b_kind == "worktree" and ((b_proj and b_proj != owner_project) or b_name != owner_wt_id):
+            return None
     try:
         owner_yaml = cfg.project_dir(owner_project) / "worktrees" / f"{owner_wt_id}.yaml"
         if not owner_yaml.is_file() or _is_reparse_or_symlink(owner_yaml):

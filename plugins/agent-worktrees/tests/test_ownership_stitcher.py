@@ -1550,3 +1550,69 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
         )
         assert d_meta is not None and d_meta.had_read_errors is True
         assert d_errs
+
+    # Contradictory binding worktreeDir (naming wt-o1 while pointing into wt-other-b) MUST be rejected
+    # in BOTH audit_ownership and resolve_session_owner_ref when workspace.yaml is absent.
+    wt_other_b = _write_record(
+        app_tdir,
+        worktree_id="wt-other-b",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-other-b",
+        sessions_list=[tracking.SessionEntry(session_id="sess-b-only", started_at="2026-12-01T00:00:00")],
+        head_session="sess-b-only",
+    )
+    child_bdir = _write_record(
+        app_tdir,
+        worktree_id="wt-bdir-child",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-bdir-child",
+        parent_session="sess-bad-bdir",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-bad-bdir",
+        binding={
+            "worktreeId": "wt-o1",
+            "project": "app",
+            "worktreeDir": str(isolated_env["wt_root"] / "wt-other-b"),
+        },
+    )
+    snap_bdir = _snapshot_for([owner_after, wt_other_b, child_bdir])
+    bdir_findings, _bs, _bst = stitcher.audit_ownership(
+        [owner_after, wt_other_b, child_bdir],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap_bdir,
+    )
+    bdir_f = next(f for f in bdir_findings if f.worktree_id == "wt-bdir-child")
+    assert bdir_f.kind == "ambiguous-owner"
+    assert bdir_f.repairable is False
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap_bdir)
+    assert stitcher.resolve_session_owner_ref(
+        "sess-bad-bdir",
+        invocation_cwd=isolated_env["home"],
+        session_state_dir=isolated_env["state_dir"],
+    ) is None
+
+    # Legacy caller_worktree conflict (no persisted controllers) MUST refuse stitching to a different owner
+    legacy_caller_child = _write_record(
+        app_tdir,
+        worktree_id="wt-legacy-caller",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-legacy-caller",
+        parent_session="sess-o1",
+    )
+    legacy_caller_child.caller_worktree = "wt-other-b"
+    tracking.save_record(legacy_caller_child, app_tdir / "wt-legacy-caller.yaml")
+    lc_findings, _lcs, _lcst = stitcher.audit_ownership(
+        [owner_after, wt_other_b, tracking.load_record(app_tdir / "wt-legacy-caller.yaml")],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([owner_after, wt_other_b, legacy_caller_child]),
+    )
+    lc_f = next(f for f in lc_findings if f.worktree_id == "wt-legacy-caller")
+    assert lc_f.kind == "ambiguous-owner"
+    assert lc_f.repairable is False
+
+    # Unquoted glob/caret shell expansions (--no-o?ner, --no-ow^ner) MUST classify as ambiguous
+    assert _sweep._parse_create_invocation("bash", "agent-worktrees -p app create --no-o?ner --json")[0] == "ambiguous"
+    assert _sweep._parse_create_invocation("cmd", "agent-worktrees -p app create --no-ow^ner --json")[0] == "ambiguous"
+    assert _sweep._parse_create_invocation("bash", 'agent-worktrees -p app create --no-"o"?ner --json')[0] == "ambiguous"

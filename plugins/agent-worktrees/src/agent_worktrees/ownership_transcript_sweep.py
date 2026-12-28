@@ -319,31 +319,36 @@ def read_session_metadata(
     return result
 
 
+_UNQUOTED_EXPANSION_CHARS = frozenset({"\\", "*", "?", "[", "]", "{", "}", "^"})
+
+
 def _unquote_shell_word(token: str) -> tuple[str, bool, bool, bool]:
     """Normalize POSIX quotes in one shell word.
 
     Returns ``(value, was_quoted, was_pure_single_quoted, has_ambiguous_syntax)``.
     Embedded quotes such as ``--no-'owner'`` normalize to ``--no-owner`` while
-    unmatched quotes or unquoted backslash escapes mark ``has_ambiguous_syntax``
-    so callers keep the invocation strictly report-only.
+    unmatched quotes, unquoted backslash/CMD caret escapes, or unquoted glob /
+    brace expansions (``*``, ``?``, ``[...]``, ``{...}``, ``^``) mark
+    ``has_ambiguous_syntax`` so callers keep the invocation strictly report-only.
     """
     if not token:
         return "", False, False, False
     if len(token) >= 2 and token[0] == "'" and token[-1] == "'" and "'" not in token[1:-1]:
         return token[1:-1], True, True, False
     if "'" not in token and '"' not in token:
-        return token, False, False, ("\\" in token)
+        has_ambig = any(ch in _UNQUOTED_EXPANSION_CHARS for ch in token) or token.startswith("~")
+        return token, False, False, has_ambig
 
     out: list[str] = []
     quote: str | None = None
     saw_quote = False
     ambiguous = False
-    for ch in token:
+    for idx, ch in enumerate(token):
         if quote is None:
             if ch in ("'", '"'):
                 quote = ch
                 saw_quote = True
-            elif ch == "\\":
+            elif ch in _UNQUOTED_EXPANSION_CHARS or (idx == 0 and ch == "~"):
                 ambiguous = True
                 out.append(ch)
             else:
