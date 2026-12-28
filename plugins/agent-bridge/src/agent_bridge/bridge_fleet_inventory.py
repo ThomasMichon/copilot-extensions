@@ -144,6 +144,7 @@ async def _observe_hosts(
     request: Any,
     hosts: list[str],
     *, deadline: float | None = None, coverage: CoverageRound | None = None,
+    activity_focus: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     from .bridge_declared_fleet import is_local_route
     from .remote_operations import RemoteOperationService, validate_host
@@ -155,6 +156,7 @@ async def _observe_hosts(
     admissions = _host_admissions(request.app.state)
     use_cooldown = admissions is not None and len(selected) > 1
     limit = asyncio.Semaphore(HOST_CONCURRENCY)
+    focus: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
 
     async def read(host: str) -> tuple[str, dict[str, Any]]:
         local_route = is_local_route(resolver, host)
@@ -185,10 +187,10 @@ async def _observe_hosts(
                         coverage.observe_answer(host)
                 if local_route:
                     result = await asyncio.wait_for(
-                        inventory(request, local_only=True), HOST_TIMEOUT
+                        inventory(request, local_only=True, **focus), HOST_TIMEOUT
                     )
                 else:
-                    result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
+                    result = await asyncio.wait_for(service.bridge_inventory(host, **focus), HOST_TIMEOUT)
                 validated = validate_report(result)
                 if coverage is not None:
                     coverage.observe_answer(host)
@@ -347,26 +349,30 @@ def _report(
 
 
 async def fleet_inventory(
-    request: Any, hosts: list[str], *, coverage: bool = False, **scope: Any,
+    request: Any, hosts: list[str], *, coverage: bool = False,
+    activity_focus: str | None = None, **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_fleet_coverage import CoverageRound
 
     if not hosts or len(hosts) > MAX_HOSTS:
         raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
     round_ = CoverageRound(request.app.state)
-    observations = await _observe_hosts(request, hosts, coverage=round_)
+    focus: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
+    observations = await _observe_hosts(request, hosts, coverage=round_, **focus)
     return _fleet_report(observations, round_, report_coverage=coverage, **scope)
 
 
 async def declared_fleet_inventory(
-    request: Any, excluded: list[str], *, coverage: bool = False, **scope: Any,
+    request: Any, excluded: list[str], *, coverage: bool = False,
+    activity_focus: str | None = None, **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_declared_fleet import declared_sources
     from .bridge_fleet_coverage import CoverageRound
 
     hosts, unavailable, providers = declared_sources(request.app.state, excluded)
     round_ = CoverageRound(request.app.state)
-    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT, coverage=round_)
+    focus: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
+    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT, coverage=round_, **focus)
     return _fleet_report(
         {**observations, **unavailable}, round_, providers=providers,
         report_coverage=coverage, **scope,

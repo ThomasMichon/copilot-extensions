@@ -53,10 +53,9 @@ def managed_turn_activity(
     ):
         return {}
     tracker = getattr(client, "_activity", None)
-    positive = bool(
-        getattr(tracker, "has_any_active", False) or q.active_subscriptions
-    )
-    known = q.subscriptions_known and getattr(tracker, "complete_waiter_history", False) is True
+    tracked_wait = getattr(tracker, "armed_waiting", None)
+    positive = tracked_wait is True or bool(q.active_subscriptions)
+    known = q.subscriptions_known and tracked_wait is False
     return {
         "turn_state": (
             "busy" if status == SessionStatus.RUNNING

@@ -58,6 +58,7 @@ def _generation(row: dict[str, Any]) -> tuple[Any, ...]:
 
 async def _mux_observations(
     state: Any, rows: dict[str, dict[str, Any]], worktrees: set[MuxKey],
+    *, focused: bool = False,
 ) -> dict[MuxKey, MuxActivity]:
     observer = getattr(state, "mux_activity_observer", None)
     if not isinstance(observer, LocalMuxActivityObserver):
@@ -73,7 +74,7 @@ async def _mux_observations(
     picks = set(registrations) | {key for key in worktrees if key[0] not in rows}
     if not picks:
         return {}
-    result = await observer.observe(picks, registrations=registrations)
+    result = await observer.observe(picks, registrations=registrations, focused=focused)
     if not registrations.keys() & result.keys():
         return result
     try:
@@ -91,13 +92,26 @@ async def _mux_observations(
 
 async def annotate_inventory_activity(
     state: Any, targets: list[dict[str, Any]], rows: dict[str, dict[str, Any]],
+    *, activity_focus: str | None = None,
 ) -> None:
     host = local_machine(getattr(state, "resolver", None))
     candidates = [
         (item, key) for item in targets
         if item.get("kind") == "worktree" and (key := _worktree_candidate(item, host)) is not None
     ]
-    observed = await _mux_observations(state, rows, {key for _, key in candidates})
+    if activity_focus is not None:
+        aliases = {
+            item["session"].get("acp_session_id")
+            for item in targets if item.get("kind") == "managed" and item.get("handle") == activity_focus
+        }
+        candidates = [(item, key) for item, key in candidates if activity_focus in key or key[0] in aliases]
+        subjects = {
+            sid: raw for sid, raw in rows.items()
+            if sid == activity_focus or sid in aliases or raw.get("worktree_id") == activity_focus
+        }
+    else:
+        subjects = rows
+    observed = await _mux_observations(state, subjects, {key for _, key in candidates}, focused=activity_focus is not None)
     for item, key in candidates:
         if key[0] not in rows and (activity := observed.get(key)) is not None:
             item["mux_activity"] = {"session_id": key[0], **activity.activity()}
@@ -119,7 +133,7 @@ async def read_live_infos(
     to_info: Callable[[dict[str, Any], int | None], LiveSessionInfo],
 ) -> list[LiveSessionInfo]:
     depths = registry_inbox_depths(state.db, rows)
-    mux = await _mux_observations(state, {row["session_id"]: row for row in rows}, set())
+    mux = await _mux_observations(state, {row["session_id"]: row for row in rows}, set(), focused=len(rows) == 1)
     watchers = _watchers(state.db) if rows else set()
     now = time.time()
     infos = []

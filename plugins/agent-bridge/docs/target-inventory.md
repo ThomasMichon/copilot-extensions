@@ -189,10 +189,13 @@ keep legacy terminal history without qualifying it as a current observation.
 `waiting` is independent of the turn: `true` means an exact armed background
 obligation or status subscription, `false` requires a complete managed
 observer and no remaining waiters, and `null` means coverage is unknown. An
-idle mux or elapsed timer is never proof of a waiter or its absence.
+idle mux, elapsed timer, or launch-like prose from another tool is never
+proof of a waiter or its absence.
 
 The serving host shares one bounded mux batch across list, fleet, show and
-live reads. It uses the selected Worktrees owner without provisioning, reads
+live reads. An exact show prioritizes that conversation before the batch cap;
+coverage-only federation samples do not start turn reads. The batch uses the
+selected Worktrees owner without provisioning, reads
 metadata from exact live pane/process bindings, and checks those bindings
 again after the transcript read. A small freshness window and failure backoff
 limit repeat work; an unavailable or older owner leaves the mux evidence

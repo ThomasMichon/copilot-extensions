@@ -213,11 +213,113 @@ def test_managed_controller_reports_independent_waits_only_for_exact_attached_se
     idle = managed_turn_activity(session, SessionStatus.IDLE, q, stopping=False)
     assert (idle["turn_state"], idle["turn_state_source"], idle["waiting"]) == ("idle", "managed", False)
     assert idle["last_activity_at"].endswith("Z")
-    tracker.background_shells["review-watch"] = "tool"
+    tracker.scan_settled_tool(
+        "tool", ["Agent started in background with agent_id: review-watch."], None,
+        tool_title="task", raw_input={"timeout": 0}, tool_status="completed",
+    )
     assert managed_turn_activity(session, SessionStatus.IDLE, q, stopping=False)["waiting"] is True
+    tracker.scan_settled_tool(
+        "read", ["agent_id: review-watch\nstatus: completed"],
+        {"agent_id": "review-watch", "status": "completed"},
+        tool_title="read_agent", raw_input={"agent_id": "review-watch"}, tool_status="completed",
+    )
+    assert managed_turn_activity(session, SessionStatus.IDLE, q, stopping=False)["waiting"] is False
     assert managed_turn_activity(session, SessionStatus.RUNNING, q, stopping=True) == {}
     client.acp_session_id = "replaced"
     assert managed_turn_activity(session, SessionStatus.RUNNING, q, stopping=False) == {}
+
+
+def test_teardown_prose_does_not_establish_public_waiting() -> None:
+    tracker = SessionActivityTracker(lambda *_: None)
+    tracker.complete_waiter_history = True
+    tracker.scan_settled_tool(
+        "view", ["Agent started in background with agent_id: example."], None,
+        tool_title="view", raw_input={"path": "docs.txt"}, tool_status="completed",
+    )
+    assert tracker.has_any_active  # Preserve conservative teardown behavior.
+    assert tracker.armed_waiting is None
+
+
+def _roster_app(
+    monkeypatch: pytest.MonkeyPatch, read: Callable[[list[dict[str, Any]]], object],
+    *, count: int,
+) -> FastAPI:
+    from agent_bridge import target_inventory
+    from agent_bridge.protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
+    from agent_bridge.worktree_native_resume import router
+
+    app = FastAPI()
+    app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"), agents={})
+    app.state.session_manager = SimpleNamespace(list_sessions=lambda: [])
+    app.state.mux_activity_observer = _observer(read)
+    app.include_router(router)
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "protocol_version": HTTP_PROTOCOL_VERSION, "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
+            "capabilities": {"bridge_inventory": 3},
+        }
+
+    async def catalog(
+        _request: Any, *, turn_observations: bool, activity_focus: str | None = None, **_options: Any,
+    ) -> dict[str, Any]:
+        targets = []
+        for index in range(count):
+            target = workspace(f"tree-{index:02d}")
+            target["worktree"].update(session_lock_live=True, live_session_ids=[f"native-{index:02d}"])
+            target["observation"] = {"observation_valid": True}
+            targets.append(target)
+        if turn_observations:
+            await annotate_inventory_activity(app.state, targets, {}, activity_focus=activity_focus)
+        return {"targets": targets, "sources": sources(), "freshness_sample_offset_s": 0.0}
+
+    monkeypatch.setattr(target_inventory, "inventory", catalog)
+    return app
+
+
+def test_cold_exact_show_probes_selected_conversation_even_past_batch_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.client import BridgeClient
+
+    calls = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append([row["session_id"] for row in batch])
+        return _owner_rows(batch)
+
+    app = _roster_app(monkeypatch, read, count=25)
+    with TestClient(app) as http:
+        client = BridgeClient("http://testserver", "fixture")
+
+        def request(method: str, path: str, **kwargs: Any) -> Any:
+            return http.request(method, path, params=kwargs.get("params")).raise_for_status().json()
+
+        monkeypatch.setattr(client, "_request", request)
+        roster = client.list_bridges(project="demo", local_only=True)
+        last = next(row for row in roster["bridges"] if row["worktree_id"] == "tree-24")
+        assert last["turn_state"] is None and len(calls[0]) == 24
+        app.state.mux_activity_observer = _observer(read)  # Cold exact reader.
+        shown = client.resolve_bridge("tree-24", project="demo", local_only=True)["bridge"]
+        assert (shown["session_id"], shown["turn_state"]) == ("native-24", "idle")
+        assert calls[1:] == [["native-24"]]
+
+
+@pytest.mark.asyncio
+async def test_periodic_coverage_does_not_schedule_caller_only_mux_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.bridge_inventory import inventory
+    from agent_bridge.federation_freshness_publisher import _observe
+
+    calls = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append(batch)
+        return _owner_rows(batch)
+
+    app = _roster_app(monkeypatch, read, count=1)
+    await _observe(app, 1)
+    assert calls == []
+    report = await inventory(SimpleNamespace(app=app), local_only=True)
+    assert report["bridges"][0]["turn_state"] == "idle" and len(calls) == 1
 
 
 def test_fleet_uses_instants_and_does_not_borrow_a_replaced_identity() -> None:

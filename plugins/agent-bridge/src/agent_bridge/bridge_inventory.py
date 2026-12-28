@@ -729,26 +729,28 @@ def project_bridges(
 
 
 async def inventory(
-    request: Any, *, local_only: bool = False, transport_free: bool = False, **scope: Any,
+    request: Any, *, local_only: bool = False, transport_free: bool = False,
+    activity_focus: str | None = None, **scope: Any,
 ) -> dict[str, Any]:
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
     from .routes.sessions import _session_info
 
+    turn_scope: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
     if scope.get("include_archived") is True:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=local_only, include_archived=True,
-            archive_project=scope.get("project"), turn_observations=True,
+            archive_project=scope.get("project"), turn_observations=not transport_free, **turn_scope,
         )
     elif local_only:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=True, source_freshness=True,
-            transport_free=transport_free, turn_observations=True,
+            transport_free=transport_free, turn_observations=not transport_free, **turn_scope,
         )
     else:
         catalog = await target_inventory.inventory(
-            request, refresh=False, source_freshness=True, turn_observations=True,
+            request, refresh=False, source_freshness=True, turn_observations=not transport_free, **turn_scope,
         )
     targets = list(catalog["targets"])
     known = {item["handle"] for item in targets if item.get("kind") == "managed"}

@@ -171,9 +171,13 @@ async def read_observation(
     if operation == "bridge.inventory":
         from .client import BridgeClientError
 
+        focus = payload.get("activity_focus")
+        if focus is not None and (not isinstance(focus, str) or not focus.strip() or len(focus) > 256):
+            raise RemoteBridgeError(400, "invalid_bridge_selector", "invalid exact activity selector")
+        options: dict[str, Any] = {"activity_focus": focus} if isinstance(focus, str) else {}
         try:
             return await asyncio.to_thread(
-                client_factory().list_bridges, all_projects=True, local_only=True
+                client_factory().list_bridges, all_projects=True, local_only=True, **options,
             )
         except BridgeClientError as error:
             raise RemoteBridgeError(
@@ -197,10 +201,15 @@ class ResultTransport(Protocol):
 
 
 class RemoteObservationMixin:
-    async def bridge_inventory(self: ResultTransport, host: str) -> dict[str, Any]:
+    async def bridge_inventory(
+        self: ResultTransport, host: str, *, activity_focus: str | None = None,
+    ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
 
-        response = await self._request(host, {"operation": "bridge.inventory"}, timeout=15.0)
+        payload = {"operation": "bridge.inventory"}
+        if activity_focus is not None:
+            payload["activity_focus"] = activity_focus
+        response = await self._request(host, payload, timeout=15.0)
         return validate_report(response.get("result"))
 
     async def result_snapshot(

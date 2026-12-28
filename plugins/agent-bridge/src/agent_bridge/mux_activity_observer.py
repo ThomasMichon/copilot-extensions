@@ -231,7 +231,7 @@ class LocalMuxActivityObserver:
             self._cache.popitem(last=False)
 
     async def observe(
-        self, keys: set[MuxKey], *, registrations: dict[MuxKey, MuxPin],
+        self, keys: set[MuxKey], *, registrations: dict[MuxKey, MuxPin], focused: bool = False,
     ) -> dict[MuxKey, MuxActivity]:
         now = self._clock()
         if not keys or now < self._retry_after:
@@ -242,12 +242,16 @@ class LocalMuxActivityObserver:
             return entry if entry is not None and entry.expires_at > at and (pin is None or entry.pin == pin) else None
 
         missing = {key for key in keys if fresh(key, now) is None}
-        for key in sorted(missing):
-            if len(self._pending) >= _MAX_CACHE:
-                break
+        for key in sorted(missing, reverse=focused):
+            if key not in self._pending and len(self._pending) >= _MAX_CACHE:
+                if not focused:
+                    break
+                self._pending.popitem(last=True)
             pin = registrations.get(key)
             if pin is not None or key not in self._pending:
                 self._pending[key] = pin
+            if focused:
+                self._pending.move_to_end(key, last=False)
         if missing:
             if self._flight is None or self._flight.done():
                 self._flight = asyncio.create_task(self._refresh())

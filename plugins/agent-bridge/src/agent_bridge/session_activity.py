@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from .armed_wait_evidence import Waiter, attributable_launches, attributable_settlement, could_arm_waiter
 from .session_status import SessionStatus
 
 log = logging.getLogger("agent-bridge")
@@ -274,6 +275,7 @@ class SessionActivityTracker:
         self.pending_tool_starts: dict[str, tuple[str, Any]] = {}
         self.native_turn_active: bool = False
         self.complete_waiter_history = False
+        self._attributable_waiters: set[Waiter] = set()
 
     def clear(self) -> None:
         self.background_tasks.clear()
@@ -283,6 +285,7 @@ class SessionActivityTracker:
         self.pending_tool_starts.clear()
         self.native_turn_active = False
         self.complete_waiter_history = False
+        self._attributable_waiters.clear()
 
     def restore_from_events(self, events: Any, *, expected_launch_id: str | None = None) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
@@ -406,6 +409,23 @@ class SessionActivityTracker:
     def has_any_active(self) -> bool:
         return bool(self.background_tasks or self.background_shells or self.active_schedules)
 
+    def _waiters(self) -> set[Waiter]:
+        return {
+            (kind, ident, call)
+            for kind, entries in (
+                ("task", self.background_tasks), ("shell", self.background_shells),
+                ("schedule", self.active_schedules),
+            )
+            for ident, call in entries.items()
+        }
+
+    @property
+    def armed_waiting(self) -> bool | None:
+        current = self._waiters()
+        if self._attributable_waiters & current:
+            return True
+        return False if self.complete_waiter_history and not current else None
+
     def scan_settled_tool(
         self,
         tool_call_id: str,
@@ -424,11 +444,27 @@ class SessionActivityTracker:
         failed = bool(
             tool_status and tool_status.lower() in {"failed", "error", "cancelled", "canceled"}
         )
+        previous = self._waiters()
         self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
         self._scan_shells(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
         self._scan_schedules(
             tool_call_id, text, tool_title=tool_title, raw_input=raw_input, raw_output=raw_output, failed=failed,
         )
+        tool = _tool_token(tool_title)
+        current = self._waiters()
+        launches = attributable_launches(
+            tool, tool_call_id, args=raw_input, result=raw_output, text=text,
+        ) & current if tool_status == "completed" else set()
+        self._attributable_waiters.update(launches)
+        if (
+            (current - previous - self._attributable_waiters)
+            or (not launches and could_arm_waiter(tool, raw_input))
+            or any(not attributable_settlement(
+                waiter, tool, args=raw_input, result=raw_output,
+            ) for waiter in previous - current)
+        ):
+            self.complete_waiter_history = False
+        self._attributable_waiters.intersection_update(current)
 
     def _scan_subagents(
         self,
