@@ -589,6 +589,72 @@ def emitted_dispatch(candidate: Path) -> Path:
     return candidate / "apps/agent-dispatch"
 
 
+@pytest.fixture
+def emitted_pull_requests(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = _materialized_plugin(candidate, "agent-pull-requests")
+    service = candidate / "services/pr"
+    shutil.copytree(ROOT / "services/pr", service, ignore=shutil.ignore_patterns("tests"))
+    fleet = candidate / "fleet-manager"
+    shutil.copytree(ROOT / "fleet-manager", fleet, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=ROOT / "fleet-manager", dest_consumer_dir=fleet, canonical_root=ROOT,
+    )
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for component in ("fleet-manager", "pr-service"):
+        for asset in injected_resources(component, ROOT).values():
+            target = candidate / asset.relative_to(ROOT)
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(asset, target)
+    legacy = _seal(app), _seal(service), _seal(fleet)
+    report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(service), _seal(fleet)) == legacy
+    return candidate / "apps/agent-pull-requests"
+
+
+def test_pull_requests_relocates_without_rewriting_the_service_sibling(
+    candidate: Path, emitted_pull_requests: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-pull-requests-service"
+    carried = service / "libs/agent-pull-requests"
+    assert (service / "libs/fleet-manager/src/fleet_manager/__init__.py").is_file()
+    assert not (carried / "src/pr_filters").exists()
+    opted_in_service = _tree(service)
+    opted_in = tmp_path / "opted-in"
+    (candidate / "apps").rename(opted_in)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(applications, "_EMBEDDED_SOURCE_APPS",
+                          applications._EMBEDDED_SOURCE_APPS - {"agent-pull-requests"})
+        report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == opted_in_service
+
+    relocated = tmp_path / "relocated-pull-requests"
+    (opted_in / emitted_pull_requests.name).rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "pr-filters", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["optional-dependencies"]["fleet"] == []
+    assert "agent-pr-filters" in project["dependencies"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_pull_requests/metadata/consumer-telemetry-contract.json",
+            "work_coalescing_singleton/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "pr_filters/", "zdd/", "fleet_manager/")) for name in names)
+
+
 def test_dispatch_source_app_relocates_without_rewriting_the_service_sibling(
     candidate: Path, emitted_dispatch: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -784,7 +850,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
-    "emitted_dispatch",
+    "emitted_dispatch", "emitted_pull_requests",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -795,7 +861,9 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
         import source_application_embedding
 
         monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
-        monkeypatch.setattr(source_application_embedding, "_retained_source_closure", lambda *_args: set())
+        retained = source_application_embedding._retained_source_closure
+        monkeypatch.setattr(source_application_embedding, "_retained_source_closure",
+                            lambda *args: retained(*args) - {"agent-procutil", "agent-zdd"})
     emitted: Path = request.getfixturevalue(emitter)
     relocated = tmp_path / emitted.name
     emitted.rename(relocated)
@@ -885,6 +953,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
+    ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1004,6 +1073,19 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert client.returncode == 0, client.stderr
+    if name == "agent-pull-requests":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; "
+                "from agent_pull_requests.github_contract import parse_repo_slug; "
+                "from agent_pull_requests.standalone_worktree import canonical_provider_authority; "
+                "assert parse_repo_slug('example/project') == ('example', 'project'); "
+                "assert canonical_provider_authority('github', 'https://api.github.com') == 'https://github.com'; "
+                "assert all(find_spec(p) is None for p in ('agent_pull_requests_service', 'fleet_manager'))"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

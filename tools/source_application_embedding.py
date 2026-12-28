@@ -29,6 +29,7 @@ _APPLICATION_METADATA_OWNERS = {
     "agent-codespaces": ("agent-repository-policy",),
     "agent-containers": ("agent-repository-policy",),
 }
+_APPLICATION_NOTICE_GAPS = {"agent-pull-requests": ("agent-pr-filters",)}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
@@ -226,7 +227,10 @@ def _project(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def _retained_source_closure(libraries: dict[str, Path], application: str) -> set[str]:
-    pending = [_INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ())]
+    pending = [
+        _INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ()),
+        *_APPLICATION_NOTICE_GAPS.get(application, ()),
+    ]
     retained: set[str] = set()
     while pending:
         name = pending.pop()
