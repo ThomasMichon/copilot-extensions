@@ -23,6 +23,40 @@ _SUBMENU_GROUPS: dict[str, int] = {
 class PickerScreenHydrationMixin:
     """Wire dehydration capability probing, submenu verbs and execution into PickerScreen."""
 
+    def _hydration_cap_key(self, rec: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            rec.get("source_kind", "machine-ssh"),
+            rec.get("source_id"),
+            rec.get("machine"),
+            rec.get("env"),
+        )
+
+    def _hydration_caps_for(self, rec: dict[str, Any]) -> dict[str, Any] | None:
+        direct = rec.get("_hydration_capabilities")
+        if isinstance(direct, dict):
+            return direct
+        eng: Any = self
+        store = getattr(eng, "_hydration_caps_by_source", None)
+        if isinstance(store, dict):
+            saved = store.get(self._hydration_cap_key(rec))
+            if isinstance(saved, dict):
+                return saved
+        return hydration_controls.cached_capabilities(
+            is_local=SubMenuScreen.record_is_local(rec, eng),
+            machine=rec.get("machine"),
+            env=rec.get("env"),
+            source_id=rec.get("source_id"),
+        )
+
+    def _store_hydration_caps(self, rec: dict[str, Any], caps: dict[str, Any]) -> None:
+        eng: Any = self
+        store = getattr(eng, "_hydration_caps_by_source", None)
+        if not isinstance(store, dict):
+            store = {}
+            eng._hydration_caps_by_source = store
+        store[self._hydration_cap_key(rec)] = dict(caps)
+        rec["_hydration_capabilities"] = dict(caps)
+
     def _open_submenu(self) -> None:
         super()._open_submenu()  # type: ignore[misc]
         eng: Any = self
@@ -54,14 +88,14 @@ class PickerScreenHydrationMixin:
                 or getattr(eng, "_setup_epoch", None) != setup_epoch
             ):
                 return
-            rec["_hydration_capabilities"] = caps
+            self._store_hydration_caps(rec, caps)
             eng._refresh_wt_submenu(rec, screen=menu)
 
         eng._run_bg("Hydration capabilities", _probe, _done, quiet=True)
 
     def _wt_submenu_verbs(self, rec: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
         acts, ext = super()._wt_submenu_verbs(rec)  # type: ignore[misc]
-        extra = hydration_controls.hydration_menu_verbs(rec, rec.get("_hydration_capabilities"))
+        extra = hydration_controls.hydration_menu_verbs(rec, self._hydration_caps_for(rec))
         if not extra:
             return acts, ext
         merged = list(acts)
@@ -69,6 +103,53 @@ class PickerScreenHydrationMixin:
             if verb not in merged:
                 merged.append(verb)
         return sorted(merged, key=lambda action: _SUBMENU_GROUPS.get(action, 3)), ext
+
+    def _resume_decision(
+        self,
+        rec: dict[str, Any],
+        no_mux: bool = False,
+        ahp: bool = False,
+        seed_prompt: str = "",
+    ) -> dict[str, Any]:
+        decision: dict[str, Any] = super()._resume_decision(  # type: ignore[misc]
+            rec, no_mux=no_mux, ahp=ahp, seed_prompt=seed_prompt,
+        )
+        refused = hydration_controls.check_dehydrated_entry(self, rec, "Resume")
+        if refused and not decision.get("deferred"):
+            return {
+                **decision,
+                "deferred": True,
+                "reason": refused,
+                "refusal_code": "hydration-unsupported",
+            }
+        return decision
+
+    def _decide(self, decision: dict[str, Any], *, surface: str = "picker-action") -> bool:
+        eng: Any = self
+        if (
+            isinstance(decision, dict)
+            and not decision.get("deferred")
+            and decision.get("action") in ("resume", "open", "restore")
+        ):
+            wt_id = decision.get("worktree_id")
+            if isinstance(wt_id, str) and wt_id:
+                match = next(
+                    (
+                        row for row in (getattr(eng, "data", None) or ())
+                        if isinstance(row, dict)
+                        and ((row.get("raw") or {}).get("id") == wt_id or row.get("id") == wt_id)
+                        and row.get("machine") == decision.get("machine")
+                        and row.get("env") == decision.get("env")
+                    ),
+                    None,
+                )
+                if match is not None:
+                    refused = hydration_controls.check_dehydrated_entry(self, match, "Resume")
+                    if refused:
+                        eng.debug = refused
+                        eng.refresh()
+                        return False
+        return bool(super()._decide(decision, surface=surface))  # type: ignore[misc]
 
     def _wt_submenu_dispatch(
         self,

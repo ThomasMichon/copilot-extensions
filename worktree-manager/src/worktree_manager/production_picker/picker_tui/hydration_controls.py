@@ -30,6 +30,21 @@ HYDRATION_OPS = frozenset({
 _CAP_TTL_SECS = 60.0
 _CAP_LOCK = threading.Lock()
 _CAP_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_TRUSTED_CLI_TOKENS = frozenset({
+    "dehydrate",
+    "rehydrate",
+    "hydration",
+    "--capabilities",
+    "--json",
+    "--reconcile",
+    "--hold",
+    "--clear-hold",
+    "--reason",
+    "--policy",
+    "--set-mode",
+    "manual",
+    "automatic",
+})
 
 
 def clear_capability_cache() -> None:
@@ -92,7 +107,7 @@ def _remote_hydration_argv(
         return None
     project = data_ssh._project()
     quoted = " ".join(
-        token if token.startswith("-") or token in {"dehydrate", "rehydrate", "hydration", "manual", "automatic"}
+        token if token in _TRUSTED_CLI_TOKENS
         else data_ssh._remote_arg(source.shell, token)
         for token in args
     )
@@ -124,6 +139,28 @@ def _run_provider_json(
             "error": f"remote source is unavailable: {target}",
         }
     return _ssh_json(argv, timeout=timeout, preserve_failure_detail=True)
+
+
+def cached_capabilities(
+    *,
+    project: str | None = None,
+    is_local: bool = True,
+    machine: str | None = None,
+    env: str | None = None,
+    source_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return non-expired cached hydration capabilities without performing any I/O."""
+    try:
+        proj = project or context.project()
+    except RuntimeError:
+        return None
+    cache_key = (proj, "local" if is_local else (source_id or f"{machine}:{env}"))
+    now = time.monotonic()
+    with _CAP_LOCK:
+        cached = _CAP_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _CAP_TTL_SECS:
+            return dict(cached[1])
+    return None
 
 
 def discover_capabilities(
@@ -242,11 +279,13 @@ def hydration_menu_verbs(
 
 def hydration_result_ok(op: str, res: Mapping[str, Any]) -> bool:
     """Map one hydration CLI JSON response onto DONE/FAILED."""
-    if res.get("complete") is not True:
-        return False
-    if op == "reconcile_hydration" and res.get("state") == "hold":
-        return False
-    return True
+    if op == "reconcile_hydration":
+        if res.get("complete") is False or res.get("error") or res.get("state") == "hold":
+            return False
+        if res.get("state") in ("hydrated", "dehydrated"):
+            return True
+        return res.get("complete") is True
+    return res.get("complete") is True
 
 
 def run_hydration_op(
@@ -296,7 +335,7 @@ def run_hydration_op(
         cleaned = " ".join((reason or "").split())
         if not wt_id or not cleaned:
             return {"complete": False, "code": "invalid-reason", "error": "dehydration hold requires a non-empty reason"}
-        args = ["hydration", "--hold", wt_id, "--reason", cleaned, "--json"]
+        args = ["hydration", "--hold", wt_id, f"--reason={cleaned}", "--json"]
     elif op == "clear_dehydration_hold":
         if not wt_id:
             return {"complete": False, "code": "invalid-id", "error": "no worktree id"}
@@ -443,21 +482,39 @@ def format_policy_notice(result: Mapping[str, Any], target_label: str) -> str:
 
 
 def check_dehydrated_entry(engine: Any, rec: Mapping[str, Any], verb: str) -> str | None:
-    """Return an actionable refusal when resuming a dehydrated row on an older provider."""
+    """Return an actionable refusal when resuming a dehydrated row without confirmed support.
+
+    Never performs synchronous subprocess or SSH I/O on the Textual event thread:
+    consults engine-stored or cached capabilities only, returning a fast pending
+    refusal while capability discovery is still in flight in real_ops mode.
+    """
     if verb not in ("Open", "Resume", "Launch in new window") or not rec.get("dehydrated"):
         return None
+    target = rec.get("machine_env") or rec.get("machine") or "this host"
     caps = rec.get("_hydration_capabilities")
-    if isinstance(caps, Mapping) and caps.get("probed") and not caps.get("entry_hydration"):
-        target = rec.get("machine_env") or rec.get("machine") or "this host"
-        return (
-            f"The executing agent-worktrees provider on {target} does not support "
-            "rehydrating dehydrated checkouts; update agent-worktrees before resuming."
-        )
-    if caps is None and getattr(engine, "real_ops", False):
+    if not isinstance(caps, Mapping) and hasattr(engine, "_hydration_caps_for"):
+        caps = engine._hydration_caps_for(rec)
+    if not isinstance(caps, Mapping):
         from .engine_dialogs import SubMenuScreen
 
-        return unsupported_dehydrated_entry_reason(
-            rec, is_local=SubMenuScreen.record_is_local(rec, engine),
+        is_local = SubMenuScreen.record_is_local(rec, engine)
+        caps = cached_capabilities(
+            is_local=is_local,
+            machine=cast(str | None, rec.get("machine")),
+            env=cast(str | None, rec.get("env")),
+            source_id=cast(str | None, rec.get("source_id")),
+        )
+    if isinstance(caps, Mapping) and caps.get("probed"):
+        if not caps.get("entry_hydration"):
+            return (
+                f"The executing agent-worktrees provider on {target} does not support "
+                "rehydrating dehydrated checkouts; update agent-worktrees before resuming."
+            )
+        return None
+    if getattr(engine, "real_ops", False):
+        return (
+            f"Provider hydration capabilities are still loading for {target}; "
+            "wait a moment and retry Resume."
         )
     return None
 

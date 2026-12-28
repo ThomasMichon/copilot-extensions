@@ -293,7 +293,8 @@ def test_run_hydration_op_local_remote_and_hold_refusal_diagnostics(
                 "hold": {"reason": "keeping build cache"},
             }
         if args[:2] == ["hydration", "--hold"]:
-            return {"complete": True, "held": True, "hold": {"reason": args[4]}}
+            reason_arg = next((a.split("=", 1)[1] for a in args if a.startswith("--reason=")), "")
+            return {"complete": True, "held": True, "hold": {"reason": reason_arg}}
         if args[:2] == ["hydration", "--set-mode"]:
             return {"complete": True, "mode": args[2], "key": "checkout_dehydration.mode"}
         return {"complete": True, "state": "hydrated"}
@@ -311,7 +312,47 @@ def test_run_hydration_op_local_remote_and_hold_refusal_diagnostics(
         "hold_dehydration", "wt-1", project="sample", is_local=True, reason="  local   repro  ",
     )
     assert hydration_controls.hydration_result_ok("hold_dehydration", held) is True
-    assert ["hydration", "--hold", "wt-1", "--reason", "local repro", "--json"] in calls
+    assert ["hydration", "--hold", "wt-1", "--reason=local repro", "--json"] in calls
+
+    # Stable reconciliation results without 'complete' succeed; hold/error results fail.
+    assert hydration_controls.hydration_result_ok(
+        "reconcile_hydration", {"schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA, "state": "hydrated"},
+    ) is True
+    assert hydration_controls.hydration_result_ok(
+        "reconcile_hydration", {"schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA, "state": "dehydrated"},
+    ) is True
+    assert hydration_controls.hydration_result_ok(
+        "reconcile_hydration", {"schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA, "state": "hold"},
+    ) is False
+    assert hydration_controls.hydration_result_ok(
+        "reconcile_hydration", {"complete": False, "code": "error", "error": "boom"},
+    ) is False
+
+    # Remote SSH argv quotes leading-dash hold reasons to prevent command injection.
+    from worktree_manager.production_picker.picker_tui import data_ssh
+
+    fake_source = SimpleNamespace(
+        source_kind=data_ssh.SOURCE_KIND_MACHINE_SSH,
+        local=False,
+        ready=True,
+        alias="remote-host",
+        shell="posix",
+    )
+    monkeypatch.setattr(data_ssh, "_find_source", lambda *_a, **_k: fake_source)
+    monkeypatch.setattr(data_ssh, "_project", lambda: "sample")
+    captured_inner: list[str] = []
+
+    def _wrap(_shell: str, alias: str, inner: str) -> list[str]:
+        captured_inner.append(inner)
+        return ["ssh", alias, inner]
+
+    monkeypatch.setattr(data_ssh, "_wrap_remote", _wrap)
+    argv = hydration_controls._remote_hydration_argv(
+        "remote-host", "Linux",
+        ["hydration", "--hold", "wt-1", "--reason=- keep cache; printf INJECTED", "--json"],
+    )
+    assert argv is not None and len(captured_inner) == 1
+    assert "'--reason=- keep cache; printf INJECTED'" in captured_inner[0]
 
     mode_res = hydration_controls.run_hydration_op(
         "set_hydration_mode", None, project="sample", is_local=True, mode="automatic",
@@ -476,3 +517,127 @@ def test_real_git_end_to_end_dehydrate_rehydrate_projection_and_byte_savings(
     restored_norm = derive.norm(restored_raw, "fixture", "Win")
     assert restored_norm["state_display"] == "WIP"
     assert restored_norm["dehydrated"] is False
+
+
+def test_review_regressions_nonblocking_remote_probe_liveness_order_and_modal_resume_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers review findings: non-blocking check_dehydrated_entry, capability retention
+    across liveness replacement, and local Resume gating before launch confirmation."""
+    from worktree_manager.production_picker.picker_tui.engine import PickerScreen
+
+    hydration_controls.clear_capability_cache()
+    # 1. check_dehydrated_entry must NEVER run synchronous discover_capabilities on UI thread.
+    def _must_not_probe(**_kw: Any) -> dict[str, Any]:
+        raise AssertionError("check_dehydrated_entry must not probe synchronously on UI thread")
+
+    monkeypatch.setattr(hydration_controls, "discover_capabilities", _must_not_probe)
+    remote_dehyd = derive.norm(
+        _raw_row(hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"}),
+        "remote-box", "Linux",
+    )
+    pending = hydration_controls.check_dehydrated_entry(
+        SimpleNamespace(real_ops=True, src=SimpleNamespace(LOCAL=("cloud4", "Win"))),
+        remote_dehyd,
+        "Resume",
+    )
+    assert pending is not None and "still loading" in pending
+
+    # 2. Capabilities stored on the engine survive rec.clear(); rec.update(refreshed)
+    # when capability discovery finishes BEFORE liveness refinement.
+    phase5 = _phase5_caps()
+
+    class _Base:
+        def __init__(self) -> None:
+            self.real_ops = True
+            self.src = SimpleNamespace(LOCAL=("cloud4", "Win"))
+            self.data: list[dict[str, Any]] = []
+            self.debug = ""
+            self.decided: list[dict[str, Any]] = []
+
+        def refresh(self) -> None:
+            return None
+
+        def _wt_submenu_verbs(self, rec: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+            return (["Resume", "Refresh", "View details"], {})
+
+        def _resume_decision(
+            self, rec: dict[str, Any], no_mux: bool = False, ahp: bool = False, seed_prompt: str = "",
+        ) -> dict[str, Any]:
+            return {
+                "action": "resume",
+                "worktree_id": rec["id"],
+                "machine": rec["machine"],
+                "env": rec["env"],
+                "is_local": True,
+                "seed_prompt": seed_prompt,
+            }
+
+        def _decide(self, decision: dict[str, Any], *, surface: str = "picker-action") -> bool:
+            self.decided.append(decision)
+            return True
+
+    from worktree_manager.production_picker.picker_tui.hydration_mixin import PickerScreenHydrationMixin
+
+    class _Engine(PickerScreenHydrationMixin, _Base):
+        pass
+
+    eng = _Engine()
+    hydrated_row = derive.norm(_raw_row(state="wip", cleanup_bucket="wip"), "cloud4", "Win")
+    # Order A: capabilities arrive first, then liveness replaces rec contents in place.
+    eng._store_hydration_caps(hydrated_row, phase5)
+    refreshed = derive.norm(_raw_row(state="wip", cleanup_bucket="wip"), "cloud4", "Win")
+    hydrated_row.clear()
+    hydrated_row.update(refreshed)
+    assert "_hydration_capabilities" not in hydrated_row
+    verbs_after_liveness, _ = eng._wt_submenu_verbs(hydrated_row)
+    assert "Dehydrate" in verbs_after_liveness
+    assert "Hold dehydration" in verbs_after_liveness
+    assert "Dehydration policy…" in verbs_after_liveness
+
+    # Order B: liveness runs first, then capabilities arrive.
+    eng2 = _Engine()
+    hydrated_row2 = derive.norm(_raw_row(state="wip", cleanup_bucket="wip"), "cloud4", "Win")
+    assert "Dehydrate" not in eng2._wt_submenu_verbs(hydrated_row2)[0]
+    eng2._store_hydration_caps(hydrated_row2, phase5)
+    assert "Dehydrate" in eng2._wt_submenu_verbs(hydrated_row2)[0]
+
+    # 3. Local Resume through SubMenuScreen._confirm_prompt_resume is gated BEFORE
+    # launch confirmation when the executing provider lacks entry_hydration.
+    old_provider = hydration_controls.parse_capabilities({"ok": False, "error": "unknown"})
+    dehyd_local = derive.norm(
+        _raw_row(hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"}),
+        "cloud4", "Win",
+    )
+    eng3 = _Engine()
+    eng3.data = [dehyd_local]
+    eng3._store_hydration_caps(dehyd_local, old_provider)
+    decision = eng3._resume_decision(dehyd_local)
+    assert decision["deferred"] is True
+    assert decision["refusal_code"] == "hydration-unsupported"
+    assert "does not support rehydrating dehydrated checkouts" in decision["reason"]
+
+    # Also test actual SubMenuScreen._confirm_prompt_resume passes the refusal into confirm_before_effect.
+    from worktree_manager.production_picker import context as picker_context
+    from worktree_manager.production_picker.picker_tui import actions_prompt
+
+    captured_confirm: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        actions_prompt, "confirm_before_effect",
+        lambda _scr, _proj, dec, **kw: captured_confirm.append({"decision": dec, **kw}),
+    )
+    monkeypatch.setattr(picker_context, "project", lambda: "sample")
+    submenu: Any = SubMenuScreen(dehyd_local, ["Resume", "Refresh", "View details"], engine=eng3)
+    submenu._prompt_rec = {"primary": SimpleNamespace(text="", seed_store=SimpleNamespace())}
+    assert submenu._confirm_prompt_resume("") is True
+    assert len(captured_confirm) == 1
+    assert captured_confirm[0]["refusal"] is not None
+    assert "does not support rehydrating dehydrated checkouts" in captured_confirm[0]["refusal"]
+    # Direct _decide on an un-deferred decision also blocks cleanly.
+    assert eng3._decide({
+        "action": "resume", "worktree_id": dehyd_local["id"], "machine": "cloud4", "env": "Win",
+    }) is False
+    assert eng3.decided == []
+    assert "does not support rehydrating dehydrated checkouts" in eng3.debug
+    # Sanity check PickerScreen inherits our mixin ahead of WorktreeActionsMixin.
+    assert PickerScreenHydrationMixin in PickerScreen.__mro__
