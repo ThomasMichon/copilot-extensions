@@ -203,6 +203,7 @@ def _parse_venue(raw: Any) -> LiveSessionVenue | None:
 def _to_info(row: dict[str, Any], depth: int | None = None) -> LiveSessionInfo:
     from ..dispatch_cli_origin import inspect
 
+    live = row.get("status") == "live"
     return LiveSessionInfo(
         session_id=row["session_id"],
         machine=row.get("machine"),
@@ -216,8 +217,8 @@ def _to_info(row: dict[str, Any], depth: int | None = None) -> LiveSessionInfo:
         dispatch_origin=inspect(row),
         status=row.get("status") or "live",
         turn_state=row.get("turn_state"),
-        turn_state_source="registry",
-        undelivered_inbox_depth=depth,
+        turn_state_source="registry" if live else None,
+        undelivered_inbox_depth=depth if live else None,
         last_activity_at=row.get("last_activity_at"),
         last_turn_completed_at=row.get("last_turn_completed_at"),
         liveness=_live_liveness(row),

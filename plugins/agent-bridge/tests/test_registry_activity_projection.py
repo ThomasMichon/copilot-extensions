@@ -68,6 +68,30 @@ def test_unregistered_legacy_or_ambiguous_inventory_does_not_infer_a_turn() -> N
     assert conflict and merged["turn_state"] is None and merged["undelivered_inbox_depth"] is None
 
 
+@pytest.mark.parametrize("status", ["expired", "taken-over"])
+def test_terminal_registry_rows_retain_history_without_qualifying_current_activity(
+    tmp_db: Database, status: str,
+) -> None:
+    now = time.time()
+    tmp_db.register_live_session(
+        "terminal", machine="host-a", cwd="/test", worktree_id=None, repo=None,
+        branch=None, pid=None, role=None, now=now,
+    )
+    tmp_db.update_live_turn_state("terminal", turn_state="running", last_activity_at=now)
+    tmp_db.execute_write("UPDATE live_sessions SET status=? WHERE session_id='terminal'", (status,))
+    app = FastAPI()
+    app.state.db = tmp_db
+    app.include_router(live_sessions.router)
+    with TestClient(app) as client:
+        exact = client.get("/api/v1/live-sessions/terminal").json()
+        roster = client.get("/api/v1/live-sessions?include_dead=true").json()["live_sessions"]
+        (listed,) = roster
+    for row in (exact, listed):
+        assert row["turn_state"] == "running" and row["last_activity_at"] == now
+        assert row["turn_state_source"] is None and row["undelivered_inbox_depth"] is None
+        assert "turn=unknown" in _live_session_summary_line(row)
+
+
 def test_read_failure_is_not_an_empty_inbox(tmp_db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bridge.registry_inbox_counts import registry_inbox_depths
 

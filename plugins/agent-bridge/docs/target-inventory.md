@@ -181,8 +181,9 @@ are `null` (`unknown` in human output), even for a live mux process.
 `undelivered_inbox_depth` counts unresolved ordinary inputs not yet delivered
 in the existing inbox. An observed empty inbox is `0`; an unavailable read or
 registration is `null`. `live-sessions` list and exact registration reads
-carry the same fields and marker. No extra turn observer or mux inspection
-is involved.
+carry the same fields and marker for live registrations. Terminal rows can
+still expose legacy history, without qualifying it as a current observation.
+No extra turn observer or mux inspection is involved.
 
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or
