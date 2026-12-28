@@ -75,51 +75,82 @@ def test_native_post_tool_hook_keeps_payload_content_only(tmp_path: Path, native
                 for path in payload.rglob("*") if path.is_file()} == before
 
 
-def test_native_guard_keeps_payload_content_only(tmp_path: Path) -> None:
-    shell = shutil.which("pwsh" if os.name == "nt" else "bash")
-    if not shell:
-        pytest.skip("Native hook shell unavailable")
+def test_mention_guard_extension_keeps_payload_content_only(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node, "extension hygiene requires Node"
     guard = PLUGIN.parent / "copilot-extensions-maintainer"
     payload = tmp_path / "payload space's [literal]"
-    scripts = payload / "scripts"
-    scripts.mkdir(parents=True)
+    extension = Path("extensions") / guard.name
+    staged = payload / extension
+    staged.mkdir(parents=True)
     shutil.copyfile(guard / "plugin.json", payload / "plugin.json")
-    for source in (guard / "scripts").glob("*.py"):
-        shutil.copyfile(source, scripts / source.name)
-    witness = tmp_path / "import-observed"
-    with (scripts / "pretool_killswitch.py").open("a", encoding="utf-8") as stream:
-        stream.write(
-            "\nfrom pathlib import Path as _WitnessPath\n"
-            "import os as _witness_os\nimport sys as _witness_sys\n"
-            "_WitnessPath(_witness_os.environ['HOOK_HYGIENE_WITNESS']).write_text("
-            "str(_witness_sys.dont_write_bytecode), encoding='utf-8')\n"
-        )
-    before = {path.relative_to(payload): path.read_bytes()
-              for path in payload.rglob("*") if path.is_file()}
+    for name in ("extension.mjs", "mention-guard.mjs"):
+        shutil.copyfile(guard / extension / name, staged / name)
+    (staged / "sdk-compat.mjs").write_text(
+        """
+export async function loadExtensionSdk() {
+    return {
+        approveAll: () => ({kind: "approved"}),
+        async joinSession({hooks: {onPreToolUse}}) {
+            const commands = [
+                "git status",
+                'gh pr comment 1 --body "@copilot review"',
+                "gh pr comment 1 --body-file missing-body.txt",
+            ];
+            const decisions = [];
+            for (const command of commands) {
+                decisions.push(await onPreToolUse({
+                    toolName: "bash", workingDirectory: process.cwd(), toolArgs: {command},
+                }));
+            }
+            process.stdout.write(JSON.stringify(decisions));
+        },
+    };
+}
+""",
+        encoding="utf-8",
+    )
     state = tmp_path / "pretool.json"
     state.write_text('{"active": false}', encoding="utf-8")
-    hook = json.loads((guard / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"][0]
-    command = (
-        [shell, "-NoLogo", "-NoProfile", "-Command", hook["powershell"]]
-        if os.name == "nt" else [shell, "-c", hook["bash"]]
-    )
+    workspace = tmp_path / "workspace"
+    settings = workspace / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({
+        "enabledPlugins": {"copilot-extensions-maintainer@fixture": True},
+    }), encoding="utf-8")
+    git_dir = workspace / ".git"
+    repository = json.loads((payload / "plugin.json").read_text(encoding="utf-8"))["repository"]
     environment = {
-        **os.environ, "COPILOT_PLUGIN_ROOT": str(payload),
-        "PRETOOL_KILLSWITCH_STATE_FILE": str(state),
-        "HOOK_HYGIENE_WITNESS": str(witness),
-        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
+        **os.environ, "PRETOOL_KILLSWITCH_STATE_FILE": str(state),
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
     }
-    for name in ("COPILOT_EXTENSIONS_CONTEXT", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+    for name in ("COPILOT_PLUGIN_ROOT", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PROJECT_DIR",
+                 "NODE_OPTIONS", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+                 "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
         environment.pop(name, None)
+    subprocess.run(
+        ["git", "init", "-q", "--template="], cwd=workspace, env=environment,
+        check=True, capture_output=True, timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    with (git_dir / "config").open("a", encoding="utf-8") as stream:
+        stream.write(f'\n[remote "origin"]\nurl = {repository}\n')
+
+    before = {path.relative_to(payload): path.read_bytes()
+              for path in payload.rglob("*") if path.is_file()}
     for _ in range(2):
-        witness.unlink(missing_ok=True)
         result = subprocess.run(
-            command, input=json.dumps({"toolName": "view", "cwd": str(tmp_path)}),
-            env=environment, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+            [node, str(staged / "extension.mjs")], stdin=subprocess.DEVNULL,
+            env=environment, cwd=workspace, capture_output=True, text=True, encoding="utf-8",
             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert result.stdout == "" and result.stderr == ""
-        assert witness.read_text(encoding="utf-8") == "True"
+        assert result.stderr == ""
+        safe, mention, unscannable = json.loads(result.stdout)
+        assert safe == {}
+        assert mention["permissionDecision"] == unscannable["permissionDecision"] == "deny"
+        assert "an @copilot mention" in mention["permissionDecisionReason"]
+        assert "fully inspect" in unscannable["permissionDecisionReason"]
         assert {path.relative_to(payload): path.read_bytes()
                 for path in payload.rglob("*") if path.is_file()} == before
