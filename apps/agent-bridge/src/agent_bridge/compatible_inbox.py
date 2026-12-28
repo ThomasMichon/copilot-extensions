@@ -20,6 +20,19 @@ if TYPE_CHECKING:
 BINDING = "compatible-inbox-v1"
 DeliveryBlocker = Literal["native_control_admission", "prior_native_input"]
 
+_POLL_INPUT = (
+    " FROM live_messages AS offered WHERE session_id=? AND consumed_at IS NULL "
+    "AND kind NOT LIKE 'control:%' AND delivered_at IS NULL "
+    "AND disposition_json IS NULL AND (("
+    "handoff_started_at IS NULL AND outcome IS NOT 'unknown' "
+    "AND (claimed_at IS NULL OR handoff_json IS NOT NULL)) "
+    "OR (handoff_started_at IS NOT NULL AND handoff_json IS NOT NULL "
+    "AND delivery!='interrupt' AND id IN (SELECT value FROM json_each(?)))) "
+    "AND (NOT ? OR delivery!='interrupt' OR NOT EXISTS ("
+    "SELECT 1 FROM live_messages WHERE session_id=offered.session_id AND id!=offered.id "
+    f"AND {INTERRUPT_PREDICATE}))"
+)
+
 
 def receiver_identity(document: dict[str, Any]) -> dict[str, Any]:
     """Keep advisory process diagnostics separate from native receiver identity."""
@@ -295,16 +308,11 @@ def poll(
             "AND outcome IS NULL AND disposition_json IS NULL LIMIT 1",
             (consumer.session_id,),
         ).fetchone() is not None
+        # Do not repeatedly fill a one-message poll with an interrupt that begin
+        # must refuse. The begin transaction still rechecks the original fence.
         has_message = has_control or rconn.execute(
-            "SELECT 1 FROM live_messages WHERE session_id=? AND consumed_at IS NULL "
-            "AND kind NOT LIKE 'control:%' AND delivered_at IS NULL "
-            "AND disposition_json IS NULL AND (("
-            "handoff_started_at IS NULL AND outcome IS NOT 'unknown' "
-            "AND (claimed_at IS NULL OR handoff_json IS NOT NULL)) "
-            "OR (handoff_started_at IS NOT NULL AND handoff_json IS NOT NULL "
-            "AND delivery!='interrupt' "
-            "AND id IN (SELECT value FROM json_each(?)))) LIMIT 1",
-            (consumer.session_id, encode(sorted(set(eff_reattempt or [])))),
+            "SELECT 1" + _POLL_INPUT + " LIMIT 1",
+            (consumer.session_id, encode(sorted(set(eff_reattempt or []))), consumer.message_base == 1),
         ).fetchone() is not None
         if not has_message:
             return []
@@ -319,16 +327,9 @@ def poll(
         if consumer.message_base != 1 or not retained_attempts.available(conn):
             reattempt = None
         rows = conn.execute(
-            "SELECT * FROM live_messages WHERE session_id=? AND consumed_at IS NULL "
-            "AND kind NOT LIKE 'control:%' AND delivered_at IS NULL "
-            "AND disposition_json IS NULL AND (("
-            "handoff_started_at IS NULL AND outcome IS NOT 'unknown' "
-            "AND (claimed_at IS NULL OR handoff_json IS NOT NULL)) "
-            "OR (handoff_started_at IS NOT NULL AND handoff_json IS NOT NULL "
-            "AND delivery!='interrupt' "
-            "AND id IN (SELECT value FROM json_each(?)))) "
-            "ORDER BY id LIMIT ?",
-            (consumer.session_id, encode(sorted(set(reattempt or []))), limit or 100),
+            "SELECT *" + _POLL_INPUT + " ORDER BY id LIMIT ?",
+            (consumer.session_id, encode(sorted(set(reattempt or []))),
+             consumer.message_base == 1, limit or 100),
         ).fetchall()
         result = []
         for row in rows:
