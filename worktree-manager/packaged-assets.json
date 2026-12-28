@@ -463,6 +463,7 @@
         "release_controller_contract.py",
         "release_controller_shell.py",
         "release_helper_loaders.py",
+        "retained_actor_presentation.py",
         "reuse_promotion_artifacts.py",
         "runtime_application_project.py",
         "runtime_feed_configuration.py",
