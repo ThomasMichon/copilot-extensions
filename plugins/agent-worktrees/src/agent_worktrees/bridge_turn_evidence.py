@@ -39,6 +39,9 @@ def identity(project: object, machine: object, worktree: object, native: object)
 def owner_identity(
     row: dict[str, Any], project: object, worktree: object, native: object,
 ) -> Identity | None:
+    machine_context = row.get("machine_context")
+    if isinstance(machine_context, dict) and machine_context.get("status") == "unavailable":
+        return None
     try:
         machine = execution_machine_from_fields(row)
     except WorktreeMachineIdentityError:
@@ -46,7 +49,25 @@ def owner_identity(
     return identity(project, machine, worktree, native)
 
 
-def _worktree_identity(row: dict[str, Any], project: str | None) -> Identity | None:
+def _reporting_machine(context: object) -> str | None:
+    from . import worktrees_reporting
+    from .worktrees_projection_index import ProjectionError
+
+    if isinstance(context, dict):
+        try:
+            worktrees_reporting.validate(context)
+        except ProjectionError:
+            return None
+        machine = context.get("execution_machine")
+        if context["status"] == "resolved" and isinstance(machine, str):
+            return machine
+    return None
+
+
+def _worktree_identity(
+    row: dict[str, Any], project: str | None,
+    reported_machines: dict[str, str | None] | None = None,
+) -> Identity | None:
     repo = row.get("repo")
     if project is not None and repo is not None and repo != project:
         return None
@@ -55,7 +76,11 @@ def _worktree_identity(row: dict[str, Any], project: str | None) -> Identity | N
         from .list_inventory import annotate_row
 
         native = annotate_row(dict(row))["head_session_id"]
-    return owner_identity(row, project if project is not None else repo, row.get("id"), native)
+    owner = project if project is not None else repo
+    machine_row = row
+    if reported_machines and isinstance(owner, str) and owner in reported_machines:
+        machine_row = {"machine": reported_machines[owner], "machine_context": row.get("machine_context")}
+    return owner_identity(machine_row, owner, row.get("id"), native)
 
 
 def _utc_stamp(value: object) -> str | None:
@@ -198,6 +223,7 @@ def annotate_list(
     rows: list[dict[str, Any]], args: Namespace, *, current: bool = True,
     deadline: float | None = None, project: str | None = None,
     advisory_projects: set[str] | None = None,
+    reporting_contexts: dict[str, object] | None = None,
 ) -> None:
     # Older Bridge owners read Worktrees with these modes during inventory discovery.
     if any(
@@ -205,9 +231,13 @@ def annotate_list(
         for flag in ("passive", "cache_only", "mux_details", "stream", "follow")
     ):
         return
+    reported_machines = {
+        owner: _reporting_machine(context)
+        for owner, context in (reporting_contexts or {}).items() if context is not None
+    }
     annotate(
         [
-            (row, _worktree_identity(row, project) if current and (
+            (row, _worktree_identity(row, project, reported_machines) if current and (
                 not advisory_projects or str(row.get("repo")) not in advisory_projects
             ) else None)
             for row in rows

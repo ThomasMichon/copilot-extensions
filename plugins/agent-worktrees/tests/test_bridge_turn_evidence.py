@@ -15,13 +15,19 @@ from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 from agent_worktrees import (
     _peer_launch, bridge_turn_evidence as turns, config, list_views_cli as fleet,
-    list_cache, peer_launch_adapter, session_tracking_cli, tracking, worktrees_client,
-    worktrees_projection,
+    list_cache, list_inventory, peer_launch_adapter, session_tracking_cli, tracking,
+    worktrees_client, worktrees_projection, worktrees_reporting,
 )
 from worktree_identity import WorktreeMachineIdentity
 
 _STAMP = "2026-12-27T21:56:01.125Z"
 _FIELDS = ("turn_state", "last_activity_at", "undelivered_inbox_depth", "turn_state_source")
+_REPORTER = {
+    "version": 1, "status": "resolved", "hostname": "lab-wsl",
+    "machine": "lab", "environment": "wsl", "execution_machine": "lab-wsl",
+}
+_FAILED_REPORTER = {"version": 1, "status": "unavailable"}
+_FAILED_MACHINE = {"status": "unavailable", "reason": "invalid-machine-registry"}
 
 
 def _roster_row(machine: str, environment: str, native: str) -> dict[str, Any]:
@@ -149,9 +155,9 @@ def test_fleet_evidence_rejects_unavailable_hosts_duplicates_and_foreign_identit
 def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
-    source = _roster_row("lab-wsl", "wsl", "head")
+    source = worktrees_reporting.publication_row(_roster_row("lab-wsl", "wsl", "head"))
     monkeypatch.setattr(worktrees_client, "read_current", lambda *_a, **_kw: {
-        "worktrees": [source],
+        "worktrees": [source], "reporting_context": _REPORTER,
     })
     monkeypatch.setattr(config, "project_name", lambda: "example")
     monkeypatch.setattr(list_cache, "cache_key", lambda *_a, **_kw: "not-cached")
@@ -162,6 +168,7 @@ def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
     assert worktrees_client.emit_current(Namespace(tracking_status="all", json=True)) == 0
     emitted = json.loads(capfd.readouterr().out)["worktrees"][0]
     assert _fields(emitted) == ("idle", _STAMP, 0, "registration")
+    assert "machine" not in emitted
     wid, encoded = worktrees_projection._encode_row(emitted)
     assert wid == "same-wt" and _fields(json.loads(encoded)) == _fields(emitted)
     for flag in ("passive", "mux_details", "cache_only"):
@@ -169,6 +176,43 @@ def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
         assert not set(_FIELDS).intersection(json.loads(capfd.readouterr().out)["worktrees"][0])
     assert len(calls) == 1
     assert "turn_state" not in source
+
+
+def test_cross_project_view_qualifies_identity_by_each_projects_reporter(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(list_inventory, "discover_worktree_projects", lambda: ["example", "other"])
+    source = _roster_row("lab-wsl", "wsl", "head")
+
+    def read(request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        if request["project"] == "example":
+            return {"worktrees": [worktrees_reporting.publication_row(source)], "reporting_context": _REPORTER}
+        return {
+            "worktrees": [{**source, "repo": "other"}], "reporting_context": _FAILED_REPORTER,
+        }
+
+    monkeypatch.setattr(worktrees_client, "read_current", read)
+    _fake_peer(monkeypatch, {"version": 1, "sources": {}, "bridges": [
+        _bridge_row("lab-wsl", "head"),
+        _bridge_row("lab-wsl", "head", project="other", turn_state="busy"),
+    ]})
+    assert list_inventory.cmd_list_all_projects(Namespace(all_projects=True, json=True)) == 0
+    by_repo = {row["repo"]: row for row in json.loads(capfd.readouterr().out)["worktrees"]}
+    assert _fields(by_repo["example"]) == ("idle", _STAMP, 0, "registration")
+    assert _fields(by_repo["other"]) == (None, None, None, None)
+
+
+def test_explicitly_unavailable_machine_context_never_joins_fallback_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _roster_row("lab-wsl", "wsl", "head")
+    row["machine_context"] = _FAILED_MACHINE
+    calls = _fake_peer(monkeypatch, {
+        "version": 1, "sources": {}, "bridges": [_bridge_row("lab-wsl", "head")],
+    })
+    turns.annotate_list([row], Namespace())
+    assert not set(_FIELDS).intersection(row)
+    assert calls == []
 
 
 def test_current_view_preserves_legacy_shape_when_bridge_has_no_turn_fields(
@@ -193,25 +237,33 @@ def test_session_view_uses_each_native_id_and_refuses_conflicting_ownership(
             worktree_id=wid, repo="example", branch=wid, worktree_path=f"/{wid}",
             machine="lab-wsl", platform="wsl", status="active", started_at=_STAMP,
             last_resumed_at=_STAMP, resume_count=0, title=None, completed_at=None,
-        ) for wid in ("same-wt", "other-wt")
+        ) for wid in ("same-wt", "other-wt", "fallback-wt")
     ]
+    monkeypatch.setattr(tracking.WorktreeRecord, "machine_fields", property(
+        lambda record: {"machine": "lab-wsl", **(
+            {"machine_context": _FAILED_MACHINE} if record.worktree_id == "fallback-wt" else {}
+        )},
+    ))
     monkeypatch.setattr(config, "tracking_dir", lambda: None)
     monkeypatch.setattr(tracking, "list_records", lambda _path: records)
     monkeypatch.setattr(sessions, "list_worktree_sessions", lambda record: (
         [{"id": "prior"}, {"id": "head", "is_head": True}, {"id": "collision"}]
-        if record.worktree_id == "same-wt" else [{"id": "collision"}]
+        if record.worktree_id == "same-wt" else
+        [{"id": "collision"}] if record.worktree_id == "other-wt" else [{"id": "fallback"}]
     ))
     monkeypatch.setattr(profile_assignment, "assignment_for_session", lambda *_a: None)
     calls = _fake_peer(monkeypatch, {"version": 1, "sources": {}, "bridges": [
         _bridge_row("lab-wsl", "head", turn_state="autopilot_stopped", undelivered_inbox_depth=2),
         _bridge_row("lab-wsl", "prior", turn_state="input_required", turn_state_source="managed"),
         _bridge_row("lab-wsl", "collision", turn_state="busy"),
+        _bridge_row("lab-wsl", "fallback", worktree_id="fallback-wt", turn_state="busy"),
     ]})
     assert session_tracking_cli.cmd_list_sessions(Namespace()) == 0
     by_id = {row["id"]: row for row in json.loads(capfd.readouterr().out)["sessions"]}
     assert _fields(by_id["head"]) == ("autopilot_stopped", _STAMP, 2, "registration")
     assert _fields(by_id["prior"]) == ("input_required", _STAMP, 0, "managed")
     assert _fields(by_id["collision"]) == (None, None, None, None)
+    assert _fields(by_id["fallback"]) == (None, None, None, None)
     assert len(calls) == 1
 
 

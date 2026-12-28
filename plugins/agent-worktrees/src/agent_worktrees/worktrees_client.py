@@ -530,6 +530,7 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     bridge_turn_evidence.annotate_list(
         filtered_rows, args, project=request["project"],
         current=result.get("availability") is None, deadline=deadline_at,
+        reporting_contexts={request["project"]: result.get("reporting_context")},
     )
     inventory_selection = list_inventory.describe_inventory_selection(args)
     emitted = dict(result)

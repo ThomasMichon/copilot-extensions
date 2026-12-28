@@ -193,7 +193,8 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
   bounded, best-effort Bridge read, matches the exact Worktrees head by
   project, execution machine, worktree, and native session, and does not
   start Bridge. Unavailable hosts, advisory rosters and ambiguous matches
-  do not acquire a turn state from liveness or from another session.
+  do not acquire a turn state from liveness or from another session. An
+  explicitly unavailable machine identity cannot join via a hostname fallback.
 
 Coverage is explicit, never inferred:
 
