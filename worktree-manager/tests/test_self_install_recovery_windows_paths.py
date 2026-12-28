@@ -1,0 +1,223 @@
+"""Tests for Windows extended-length (``\\?\\``) path normalization in Manager rollback recovery."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+import pytest
+
+from worktree_manager import self_install as si
+from worktree_manager import self_install_recovery as recovery
+from worktree_manager import self_install_recovery_targets as targets
+from worktree_manager._windows_paths import same_extended_path, strip_extended_path
+
+si._runtime_installer()
+import runtime_uninstall as removal  # noqa: E402
+import versioned_runtime as runtime  # noqa: E402
+
+
+def _as_extended_windows(path: Path) -> str:
+    text = str(path.resolve())
+    if text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
+def _as_plain_windows(path: Path) -> str:
+    return str(strip_extended_path(path.resolve()))
+
+
+def test_same_extended_path_normalizes_canonical_windows_prefixes() -> None:
+    plain = PureWindowsPath(r"C:\Users\alice\.local\bin\worktree-manager.cmd")
+    extended = PureWindowsPath(r"\\?\C:\Users\alice\.local\bin\worktree-manager.cmd")
+    assert same_extended_path(str(extended), plain)
+    assert same_extended_path(str(plain), extended)
+    assert same_extended_path(str(extended), extended)
+    assert same_extended_path(r"\\?\c:\users\ALICE\.local\bin\worktree-manager.cmd", plain)
+    assert same_extended_path("//?/C:/Users/alice/.local/bin/worktree-manager.cmd", plain)
+
+    unc_plain = PureWindowsPath(r"\\server\share\apps\worktree-manager")
+    unc_ext = PureWindowsPath(r"\\?\UNC\server\share\apps\worktree-manager")
+    assert same_extended_path(str(unc_ext), unc_plain)
+    assert same_extended_path(str(unc_plain), unc_ext)
+    assert same_extended_path(r"\\?\unc\server\share\apps\worktree-manager", unc_plain)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        (r"\\?\C:\Users\alice\..\bob\.local\bin\wm.cmd", PureWindowsPath(r"C:\Users\bob\.local\bin\wm.cmd")),
+        (r"\\?\D:\Users\alice\.local\bin\wm.cmd", PureWindowsPath(r"C:\Users\alice\.local\bin\wm.cmd")),
+        (r"\\?\C:\Users\alice\.local\bin\other.cmd", PureWindowsPath(r"C:\Users\alice\.local\bin\wm.cmd")),
+        (r"\\?\C:relative\wm.cmd", PureWindowsPath(r"C:relative\wm.cmd")),
+        (r"\\?\GLOBALROOT\Device\HarddiskVolume1\wm.cmd", PureWindowsPath(r"C:\wm.cmd")),
+        (r"\\?\Volume{1234}\wm.cmd", PureWindowsPath(r"C:\wm.cmd")),
+        (r"\\?\UNC\\server\share\wm.cmd", PureWindowsPath(r"\\server\share\wm.cmd")),
+        ("", PureWindowsPath(r"C:\Users\alice\.local\bin\wm.cmd")),
+        (None, PureWindowsPath(r"C:\Users\alice\.local\bin\wm.cmd")),
+        (123, PureWindowsPath(r"C:\Users\alice\.local\bin\wm.cmd")),
+        ("C:\\Users\\alice\x00\\wm.cmd", PureWindowsPath(r"C:\Users\alice\wm.cmd")),
+    ],
+)
+def test_same_extended_path_stays_fail_closed_for_non_equivalent_windows_paths(
+    recorded: object,
+    expected: PureWindowsPath,
+) -> None:
+    assert not same_extended_path(recorded, expected)
+
+
+def test_same_extended_path_preserves_exact_posix_identity() -> None:
+    posix_target = PurePosixPath("/home/alice/.local/bin/worktree-manager")
+    assert same_extended_path("/home/alice/.local/bin/worktree-manager", posix_target)
+    assert not same_extended_path(r"\\?\/home/alice/.local/bin/worktree-manager", posix_target)
+    assert strip_extended_path(posix_target) == posix_target
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length rollback journal paths")
+def test_load_journal_and_retire_backup_accept_extended_length_windows_paths(
+    tmp_path: Path,
+) -> None:
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    root = tmp_path / "root"
+    bin_dir = tmp_path / "bin"
+    root.mkdir()
+    bin_dir.mkdir()
+    launcher = bin_dir / "worktree-manager.cmd"
+    launcher.write_text("@echo off\r\n", encoding="utf-8")
+
+    original = publication.state_path(launcher)
+    assert original is not None
+    backup = bin_dir / f".{launcher.name}.{'a' * 32}.rollback"
+    os.link(launcher, backup)
+
+    extended_target = _as_extended_windows(launcher)
+    plain_target = Path(_as_plain_windows(launcher))
+    extended_root = _as_extended_windows(root)
+    plain_root = Path(_as_plain_windows(root))
+
+    record: dict[str, Any] = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": extended_target,
+        "backup": backup.name,
+        "original": asdict(original),
+        "root": extended_root,
+        "generation": "0.20.80-dev1",
+    }
+    recovery._write_journal(plain_target, record, publication)
+
+    # Journal records \\?\ target while caller passes plain Path.
+    state, loaded = recovery._load_journal(plain_target, publication)
+    assert state is not None
+    assert loaded["target"] == extended_target
+
+    # Reverse direction: caller passes \\?\ Path while journal records plain target.
+    recovery._journal(plain_target).unlink()
+    record["target"] = str(plain_target)
+    record["root"] = str(plain_root)
+    recovery._write_journal(plain_target, record, publication)
+    state_rev, loaded_rev = recovery._load_journal(Path(extended_target), publication)
+    assert state_rev is not None
+    assert loaded_rev["target"] == str(plain_target)
+
+    # Mismatched target still fails closed even with \\?\ prefix.
+    recovery._journal(plain_target).unlink()
+    bad_record = {**record, "target": _as_extended_windows(bin_dir / "other.cmd")}
+    recovery._write_journal(plain_target, bad_record, publication)
+    with pytest.raises(ValueError, match="Invalid Manager frontdoor rollback record"):
+        recovery._load_journal(plain_target, publication)
+
+    # _retire_backup accepts \\?\ root against plain root, and rejects another installation root.
+    recovery._journal(plain_target).unlink()
+    record["target"] = extended_target
+    record["root"] = extended_root
+    recovery._write_journal(plain_target, record, publication)
+    other_root = tmp_path / "other-root"
+    other_root.mkdir()
+    with pytest.raises(ValueError, match="belongs to another installation"):
+        recovery._retire_backup(plain_target, publication, root=other_root, settled=True)
+
+    recovery._retire_backup(plain_target, publication, root=plain_root, settled=True)
+    assert not recovery._journal(plain_target).exists()
+    assert not backup.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length rollback journal paths")
+def test_pending_installation_local_bindings_and_frontdoor_proof_accept_extended_root(
+    tmp_path: Path,
+) -> None:
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    root = tmp_path / "apps" / "worktree-manager"
+    shared_bin = tmp_path / "local-bin"
+    local_bin_dir = root / "bin"
+    local_bin_dir.mkdir(parents=True)
+    shared_bin.mkdir(parents=True)
+    plain_root = Path(_as_plain_windows(root))
+    extended_root = _as_extended_windows(root)
+
+    shared_launcher = shared_bin / "worktree-manager.cmd"
+    local_launcher = local_bin_dir / "worktree-manager.cmd"
+    shared_launcher.write_text("@echo off\r\n", encoding="utf-8")
+    local_launcher.write_text("@echo off\r\n", encoding="utf-8")
+
+    shared_record: dict[str, Any] = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": _as_extended_windows(shared_launcher),
+        "backup": None,
+        "original": None,
+        "root": extended_root,
+        "generation": "0.20.80-dev1",
+    }
+    local_record: dict[str, Any] = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": _as_plain_windows(local_launcher),
+        "backup": None,
+        "original": None,
+        "root": str(plain_root),
+        "generation": "0.20.80-dev1",
+    }
+    recovery._write_journal(shared_launcher, shared_record, publication)
+    recovery._write_journal(local_launcher, local_record, publication)
+
+    bound_root, records = targets.pending_installation(
+        plain_root,
+        [shared_launcher, local_launcher],
+        {plain_root},
+        publication,
+        load_journal=recovery._load_journal,
+        check_parents=recovery.check_provider_registry_parents,
+    )
+    assert bound_root == plain_root
+    assert set(records) == {shared_launcher, local_launcher}
+
+    targets.check_local_journal_bindings(
+        plain_root,
+        {shared_launcher: records[shared_launcher]},
+        records,
+        [local_launcher],
+        recovery._transaction_binding,
+    )
+
+    # Frontdoor proof with \\?\ root matches plain root and still rejects a different root.
+    proof_path = plain_root / removal.FRONTDOOR_PROOF
+    proof_doc = {
+        "schema": removal.FRONTDOOR_SCHEMA,
+        "version": 1,
+        "root": extended_root,
+        "generation": "0.20.80-dev1",
+        "frontdoors": {},
+    }
+    proof_path.write_text(json.dumps(proof_doc), encoding="utf-8")
+    _state, proof = removal._read_frontdoor_proof(plain_root, publication)
+    assert proof["root"] == extended_root
+
+    other_root = tmp_path / "apps" / "other-manager"
+    other_root.mkdir(parents=True)
+    (other_root / removal.FRONTDOOR_PROOF).write_text(json.dumps(proof_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid Manager frontdoor publication proof"):
+        removal._read_frontdoor_proof(other_root, publication)
