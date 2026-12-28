@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -518,11 +519,20 @@ def _execute(args: argparse.Namespace) -> int:
                 or request.spec.project != str(args.root.resolve())
             ):
                 raise RuntimeError("Native installation changed after driver admission")
+        elif request.spec.backend == "source-recovery":
+            argv = request.spec.argv
+            if (
+                len(argv) != 3 or argv[0] != "install"
+                or not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) for oid in argv[1:])
+                or args.action not in {"install", "update", "repair"}
+                or any(getattr(args, option, False) for option in ("remove_config", "check_removal", "remove_runtime"))
+            ):
+                raise RuntimeError("Execution owner (source-recovery) does not authorize this native Worktrees action")
         elif request.spec.backend not in {
             "manager", "engine", "engine-stage-update", "engine-reconcile-plugins",
             "engine-launch-update",
         }:
-            raise RuntimeError("Execution owner does not authorize native Worktrees installation")
+            raise RuntimeError(f"Execution owner does not authorize native Worktrees installation (backend={request.spec.backend!r})")
         owner.assert_owned()
         if not _selected_snapshot_current(args):
             print("::agent-worktrees-driver-reselect::", file=sys.stderr, flush=True)

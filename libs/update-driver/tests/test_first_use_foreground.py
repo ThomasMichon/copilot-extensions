@@ -10,9 +10,11 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import ModuleType, SimpleNamespace
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any, Callable
+from unittest.mock import Mock
 
 import pytest
 from _pytest.capture import CaptureManager
@@ -35,6 +37,16 @@ pytestmark = pytest.mark.skipif(
     os.name != "nt" and sys.platform != "linux",
     reason="the existing fixed provision receiver supports Windows and Linux only",
 )
+
+
+def native_installer(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    entry = Path(__file__).resolve().parents[2] / "installer-engine" / "installer_driver.py"
+    module_spec = importlib.util.spec_from_file_location("_foreground_native_authorization", entry)
+    assert module_spec is not None and module_spec.loader is not None
+    driver = importlib.util.module_from_spec(module_spec)
+    monkeypatch.syspath_prepend(str(entry.parent))
+    module_spec.loader.exec_module(driver)
+    return driver
 
 
 def command(payload: Path, installation: Path, project: Path, root: Path) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -125,12 +137,7 @@ def test_foreground_receiver_retains_native_installer_authorization(
     spec, runner = first_use._prepare(
         payload, installation, project, root=root, foreground=True, client_only=client_only,
     )
-    entry = Path(__file__).resolve().parents[2] / "installer-engine" / "installer_driver.py"
-    module_spec = importlib.util.spec_from_file_location("_foreground_native_authorization", entry)
-    assert module_spec is not None and module_spec.loader is not None
-    driver = importlib.util.module_from_spec(module_spec)
-    monkeypatch.syspath_prepend(str(entry.parent))
-    module_spec.loader.exec_module(driver)
+    driver = native_installer(monkeypatch)
     args = argparse.Namespace(
         payload=payload, root=installation, shell=Path(sys.executable), plugin="agent-vault",
         action="provision", options=["NoService"] if client_only else [],
@@ -155,6 +162,86 @@ def test_foreground_receiver_retains_native_installer_authorization(
     )
     assert [row.id for row in status(root=root)] == [request.id]
     assert not installation.exists()
+
+
+@pytest.mark.parametrize(("action", "plugin"), [
+    ("install", "agent-vault"), ("update", "agent-vault"),
+    ("init", "agent-containers"), ("provision", "agent-vault"),
+])
+def test_source_recovery_runs_native_plugin_installation(
+    area: Path, monkeypatch: pytest.MonkeyPatch, action: str, plugin: str,
+) -> None:
+    driver = native_installer(monkeypatch)
+    spawn = Mock(return_value=SimpleNamespace(wait=lambda: 0))
+    monkeypatch.setattr(driver.subprocess, "Popen", spawn)
+    args = argparse.Namespace(
+        payload=area / "payload", root=area / "runtime", shell=Path(sys.executable),
+        plugin=plugin, action=action, options=[], check_native=False, remove_broker=False,
+    )
+    root = area / "queue"
+    request = core.enqueue(
+        RequestSpec("source-recovery", ("install", "a" * 40, "b" * 40)),
+        runner=TrustedRunner((sys.executable, "-c", "pass"), str(area)), root=root,
+    )
+
+    def execute(transaction: core.Transaction) -> int:
+        for key, value in transaction.participant_env().items():
+            monkeypatch.setenv(key, value)
+        return int(driver.execute(args))
+
+    assert drain(root=root, executor=execute) == 0
+    result = status(request.id, root=root)
+    assert result.state == "completed" and not result.unresolved
+    spawn.assert_called_once()
+    assert ["-Action", action] == spawn.call_args.args[0][-4:-2]
+
+
+@pytest.mark.parametrize(("backend", "argv", "overrides"), [
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"action": "uninstall"}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"action": "restore"}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"remove_broker": True}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"options": ["Purge"]}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"cell_context": "install.json"}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"retained_runtime": "record.json"}),
+    ("source-recovery", ("install", "a" * 40), {}),
+    ("source-recovery", ("install", "a" * 40, "g" * 40), {}),
+    ("source-recovery", ("preview", "a" * 40, "b" * 40), {}),
+    ("unrelated", ("install", "a" * 40, "b" * 40), {}),
+])
+def test_native_plugin_refuses_unowned_actions_before_execution(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+    backend: str, argv: tuple[str, ...], overrides: dict[str, Any],
+) -> None:
+    driver = native_installer(monkeypatch)
+    spawn, remove = Mock(), Mock()
+    monkeypatch.setattr(driver.subprocess, "Popen", spawn)
+    monkeypatch.setattr(driver, "admit_broker_removal", remove)
+    args = argparse.Namespace(**{
+        "payload": area / "payload", "root": area / "runtime", "shell": Path(sys.executable),
+        "plugin": "agent-dispatch", "action": "install", "options": [],
+        "check_native": False, "remove_broker": False, **overrides,
+    })
+    root = area / "queue"
+    core.enqueue(
+        RequestSpec(backend, argv),
+        runner=TrustedRunner((sys.executable, "-c", "pass"), str(area)), root=root,
+    )
+    message = (
+        r"\(source-recovery\) does not authorize this native plugin action"
+        if backend == "source-recovery" else r"native plugin installation \(backend='unrelated'\)"
+    )
+
+    def execute(transaction: core.Transaction) -> int:
+        for key, value in transaction.participant_env().items():
+            monkeypatch.setenv(key, value)
+        with pytest.raises(RuntimeError, match=message):
+            driver.execute(args)
+        return 0
+
+    with pytest.raises(RuntimeError, match="unclosed participants"):
+        drain(root=root, executor=execute)
+    spawn.assert_not_called()
+    remove.assert_not_called()
 
 
 @pytest.mark.parametrize("required", [None, "copilot-extensions.first-use-execution/2/foreground-finite-v1", "invalid"])

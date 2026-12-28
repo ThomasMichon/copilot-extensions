@@ -946,6 +946,70 @@ def test_native_participant_checks_exact_admitted_installation(adapter: ModuleTy
     assert _status(request.id).state == ("completed" if changed is None else "interrupted")
 
 
+@pytest.mark.parametrize(("action", "oid_length"), [("install", 40), ("update", 40), ("repair", 40), ("repair", 64)])
+def test_source_recovery_runs_native_worktrees_installation(
+    adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, oid_length: int,
+) -> None:
+    args = _arguments(tmp_path, action=action)
+    spawn = Mock(return_value=SimpleNamespace(wait=lambda: 0))
+    monkeypatch.setattr(adapter.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(adapter.subprocess, "Popen", spawn)
+    request = core.enqueue(
+        core.RequestSpec("source-recovery", ("install", "a" * oid_length, "b" * oid_length)),
+        runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)),
+    )
+
+    def execute(transaction: core.Transaction) -> int:
+        monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
+        return int(adapter._execute(args))
+
+    assert core.drain(executor=execute) == 0
+    result = _status(request.id)
+    assert result.state == "completed" and not result.unresolved
+    spawn.assert_called_once()
+    assert ["-Action", action] == spawn.call_args.args[0][-4:-2]
+
+
+@pytest.mark.parametrize(("backend", "argv", "overrides"), [
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"action": "uninstall"}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"remove_config": True}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"check_removal": True}),
+    ("source-recovery", ("install", "a" * 40, "b" * 40), {"remove_runtime": True}),
+    ("source-recovery", ("install", "a" * 40), {}),
+    ("source-recovery", ("install", "A" * 40, "b" * 40), {}),
+    ("source-recovery", ("install", "a" * 40, "b" * 41), {}),
+    ("source-recovery", ("preview", "a" * 40, "b" * 40), {}),
+    ("unrelated", ("install", "a" * 40, "b" * 40), {}),
+])
+def test_native_worktrees_refuses_unowned_actions_before_execution(
+    adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    backend: str, argv: tuple[str, ...], overrides: dict[str, Any],
+) -> None:
+    spawn, uninstall = Mock(), Mock()
+    monkeypatch.setattr(adapter.subprocess, "Popen", spawn)
+    monkeypatch.setattr(adapter, "_uninstall_runtime", uninstall)
+    args = _arguments(tmp_path, **overrides)
+    core.enqueue(
+        core.RequestSpec(backend, argv),
+        runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)),
+    )
+    message = (
+        r"\(source-recovery\) does not authorize this native Worktrees action"
+        if backend == "source-recovery" else r"native Worktrees installation \(backend='unrelated'\)"
+    )
+
+    def execute(transaction: core.Transaction) -> int:
+        monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
+        with pytest.raises(RuntimeError, match=message):
+            adapter._execute(args)
+        return 0
+
+    with pytest.raises(RuntimeError, match="unclosed participants"):
+        core.drain(executor=execute)
+    spawn.assert_not_called()
+    uninstall.assert_not_called()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows native installation")
 def test_missing_custody_refuses_before_native_execution(adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     spawn = Mock()
