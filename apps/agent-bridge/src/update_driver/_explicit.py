@@ -59,10 +59,17 @@ def run_explicit(
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
             if db.execute("SELECT 1 FROM requests WHERE state='running' LIMIT 1").fetchone() is not None:
-                raise core.InterruptedError("installation queue has unsettled running work; recovery required")
+                raise core.InterruptedError(
+                    f"installation queue has unsettled running work; recovery required; {core._QUEUE_FENCE_GUIDANCE}"
+                )
+            if core._has_fence(db, root):
+                raise core.InterruptedError(
+                    "installation queue fenced by unsettled prior work; explicit positive settlement required; "
+                    f"{core._QUEUE_FENCE_GUIDANCE}"
+                )
             if db.execute(
                 "SELECT 1 FROM requests WHERE state='pending' LIMIT 1",
-            ).fetchone() is not None or core._has_fence(db, root):
+            ).fetchone() is not None:
                 raise core.StateError("request-local execution requires an idle, unfenced queue; nothing replayed")
             core._upgrade_schema(db, root, lock)
             db.commit()
