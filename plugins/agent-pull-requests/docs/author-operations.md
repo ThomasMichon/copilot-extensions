@@ -28,7 +28,8 @@ credential workaround or silent switch to GitHub.
 The read-only native `author-capabilities --repo ... --json` probe also
 works outside an adopted checkout when the slug identifies one registered
 target. It loads that project's policy; it does not acquire a claimant.
-Missing or ambiguous bindings report their reason. Author mutations still
+Missing or ambiguous bindings report their reason, and unreadable or malformed
+policy does not fall back to a lower-priority layer. Author mutations still
 require their existing claimant and operation checks.
 
 ## One-shot status when a federated read times out

@@ -150,6 +150,10 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
 
 
 def _projectless_capabilities(repository: str) -> dict[str, Any]:
+    from dropin_registry import ScanAuthority
+
+    from .config_acquisition import capture_config_observations
+
     try:
         entries = repos.list_repos(strict=True)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -160,7 +164,24 @@ def _projectless_capabilities(repository: str) -> dict[str, Any]:
     if len(matches) != 1:
         raise ValueError("Ambiguous registered PR target; pass an explicit project or --config")
     name = matches[0].name
-    config = cfg.load_project_config(name)
+    try:
+        with capture_config_observations() as observations:
+            config = cfg.load_config(
+                cfg.project_dir(name) / "config.yaml", project=name,
+                include_control_plane_related_pr=False, include_knowledge_preferences=False,
+                strict_inrepo_config=True,
+            )
+    except (OSError, ValueError) as exc:
+        raise ValueError("Registered PR target policy is unavailable or invalid") from exc
+    if any(
+        observation.authority is ScanAuthority.INDETERMINATE
+        and observation.stage in (
+            "config-yaml", "config-dropins", "config-dropin-entry",
+            "inrepo-file", "inrepo-yaml", "marketplace-config",
+        )
+        for observation in observations
+    ):
+        raise ValueError("Registered PR target policy is unavailable or invalid")
     target = config.repos.get(name)
     if target is None or target.pr.repository not in ("", repository):
         raise ValueError("Registered project does not provide the requested PR binding")
