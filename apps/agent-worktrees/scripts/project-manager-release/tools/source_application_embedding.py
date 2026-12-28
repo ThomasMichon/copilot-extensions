@@ -34,6 +34,7 @@ _APPLICATION_METADATA_OWNERS = {
 }
 _APPLICATION_NOTICE_GAPS = {"agent-pull-requests": ("agent-pr-filters",)}
 _APPLICATION_FLAT_OWNERS = {"agent-machines": ("agent-installation-context",)}
+_APPLICATION_OPTIONAL_OWNERS = {"agent-mcp": ("agent-copilot-driver-core",)}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
@@ -235,6 +236,7 @@ def _retained_source_closure(libraries: dict[str, Path], application: str) -> se
         _INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ()),
         *_APPLICATION_NOTICE_GAPS.get(application, ()),
         *_APPLICATION_FLAT_OWNERS.get(application, ()),
+        *_APPLICATION_OPTIONAL_OWNERS.get(application, ()),
     ]
     retained: set[str] = set()
     while pending:

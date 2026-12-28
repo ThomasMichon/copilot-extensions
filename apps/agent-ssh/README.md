@@ -795,15 +795,15 @@ plugins/agent-ssh/
 
 - **Core CLI / contract:** `skills/agent-ssh/SKILL.md` and
   `docs/transport-provider-contract.md`.
-- **dtssh host/client setup:** `skills/setting-up-ssh-host/SKILL.md` and
-  `skills/setting-up-ssh-client/SKILL.md`.
-- **Key handling:** `skills/sharing-ssh-keys/SKILL.md`.
+- **dtssh host/client setup:** `runbooks/setting-up-ssh-host/RUNBOOK.md` and
+  `runbooks/setting-up-ssh-client/RUNBOOK.md`.
+- **Key handling:** `runbooks/sharing-ssh-keys/RUNBOOK.md`.
 - **Per-machine driver setup:** `agent-ssh setup [--apply] [--interactive]` and
   `agent-ssh status` run the `machines.yaml` `ssh.driver` module's setup/status
   entrypoints; unattended runs never prompt and report `auth_requests` (the input
   to an operator auth queue) instead. See `docs/transport-provider-contract.md`
   § *Driver setup and status*.
-- **Failures:** start with `skills/troubleshooting-devtunnel-ssh/SKILL.md`.
+- **Failures:** start with `runbooks/troubleshooting-devtunnel-ssh/RUNBOOK.md`.
 
 ## Writing a transport
 

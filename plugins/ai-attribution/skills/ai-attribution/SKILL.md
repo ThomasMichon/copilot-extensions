@@ -173,3 +173,7 @@ signature profile may supply presentation defaults and tightening, not exemption
 Unknown, malformed, or unauthorized keys are ignored with diagnostics, and safe
 generic policy remains active. See `docs/configuration.md` in the plugin payload
 for the exact grammar and precedence.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`ai-attribution-setup`](../../runbooks/ai-attribution-setup/RUNBOOK.md).

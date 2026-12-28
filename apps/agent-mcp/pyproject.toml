@@ -10,63 +10,80 @@ cache-keys = [
     { file = "src/agent_mcp/**/*.js" },
     { file = "src/agent_mcp/**/*.json" },
     { file = "src/agent_mcp/**/*.py" },
+
+{ file = "src/configuration_context/LICENSE" },
+{ file = "src/configuration_context/__init__.py" },
+{ file = "src/configuration_context/footprint.py" },
+{ file = "src/configuration_context/readiness.py" },
+{ file = "src/configuration_context/runtime.py" },
+{ file = "src/configuration_layers/LICENSE" },
+{ file = "src/configuration_layers/__init__.py" },
+{ file = "src/configuration_layers/service_federation.py" },
+{ file = "src/credential_relay/LICENSE" },
+{ file = "src/credential_relay/__init__.py" },
+{ file = "src/credential_relay/account_relay.py" },
+{ file = "src/credential_relay/http_auth.py" },
+{ file = "src/credential_relay/http_sources.py" },
+{ file = "src/credential_relay/readiness.py" },
+{ file = "src/credential_relay/registry.py" },
+{ file = "src/credential_relay/server.py" },
+{ file = "src/credential_relay/sources/__init__.py" },
+{ file = "src/credential_relay/sources/az_login.py" },
+{ file = "src/credential_relay/sources/gh_auth.py" },
+{ file = "src/credential_relay/sources/git_credential.py" },
+{ file = "src/credential_relay/sources/injected_token.py" },
+{ file = "src/credential_relay/token_gate.py" },
+{ file = "src/credential_relay/token_store.py" },
+{ file = "src/update_driver/LICENSE" },
+{ file = "src/update_driver/__init__.py" },
+{ file = "src/update_driver/__main__.py" },
+{ file = "src/update_driver/_continuation.py" },
+{ file = "src/update_driver/_directory.py" },
+{ file = "src/update_driver/_explicit.py" },
+{ file = "src/update_driver/_invocation.py" },
+{ file = "src/update_driver/_runner.py" },
+{ file = "src/update_driver/_self_wait.py" },
+{ file = "src/update_driver/authority.py" },
+{ file = "src/update_driver/automatic_updates.py" },
+{ file = "src/update_driver/boot.py" },
+{ file = "src/update_driver/core.py" },
+{ file = "src/update_driver/directory.ps1" },
+{ file = "src/update_driver/disposition.py" },
+{ file = "src/update_driver/first_use.py" },
+{ file = "src/update_driver/foundation-source.sh" },
+{ file = "src/update_driver/foundation.ps1" },
+{ file = "src/update_driver/foundation.sh" },
+{ file = "src/update_driver/foundation_admission.py" },
+{ file = "src/update_driver/foundation_inputs.py" },
+{ file = "src/update_driver/foundation_linux.py" },
+{ file = "src/update_driver/foundation_state.py" },
+{ file = "src/update_driver/json-query.awk" },
+{ file = "src/update_driver/participant.ps1" },
+{ file = "src/update_driver/participant.py" },
+{ file = "src/update_driver/pending_updates.py" },
+{ file = "src/update_driver/recovery.py" },
+{ file = "src/update_driver/windows_broker.py" }
 ]
 exclude-newer = "7 days"
 
 [project]
-name = "agent-mcp"
-version = "0.7.19-dev1"
-description = "MCP swiss-army bridge -- wrap an upstream MCP server and apply auth + a decorator stack (filter, rename, defer, code-mode, storage, transform, gate, input_gate)"
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-configuration-layers",
-    "agent-update-driver",
-    "pyyaml>=6.0.3",
-    "agent-credential-relay",
-    "agent-procutil[retirement-custody]",
-    "agent-single-instance-lease",
-    "agent-zdd",
-]
+"name" = "agent-mcp"
+"version" = "0.7.20-dev1"
+"description" = "MCP swiss-army bridge -- wrap an upstream MCP server and apply auth + a decorator stack (filter, rename, defer, code-mode, storage, transform, gate, input_gate)"
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["agent-procutil", "agent-single-instance-lease", "agent-zdd; sys_platform == 'win32'", "pyyaml>=6.0.3", "agent-procutil>=0.1.0.dev7", "agent-procutil[retirement-custody]", "agent-zdd"]
+"scripts" = { "agent-mcp" = "agent_mcp.__main__:console_entry" }
+"optional-dependencies" = { "headed" = ["agent-copilot-driver-core"], "dev" = ["agent-copilot-driver-core", "pytest>=9.2.0", "pytest-asyncio>=1.5.0", "tomli>=2 ; python_version < '3.11'"] }
 
 [tool.uv.sources]
-agent-configuration-layers = { path = "libs/configuration-layers" }
-agent-update-driver = { path = "libs/update-driver" }
-# credential-relay framework + host-credential sources (module ``credential_relay``).
-# The injectors reuse the az_login / gh_auth / git_credential token-acquisition
-# logic from this lib. This is a `uv`-editable canonical reference
-# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
-# plugin's own root and resolves live to `libs/credential-relay`, so this
-# `dev`-branch checkout has nothing to keep manually in sync -- only a real
-# `main`-branch release (tools/materialize_main.py) ever gets a real local
-# copy.
-agent-credential-relay = { path = "libs/credential-relay" }
-# `path` escapes this plugin's own root and resolves live to
-# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
-# manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-procutil = { path = "libs/agent-procutil" }
-# single-instance lease (module ``single_instance_lease``). The serve
-# session-host acquires it so at most one warm multiplexer host runs per
-# AGENT_MCP_HOME, making it safe for the thin forwarders to race-spawn it on
-# demand (#744). This is a `uv`-editable canonical reference
-# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
-# plugin's own root and resolves live to `libs/single-instance-lease`, so
-# every consumer shares one canonical copy.
-agent-single-instance-lease = { path = "libs/single-instance-lease" }
-# zero-downtime cutover primitive (module ``zdd``). Vendored per plugin;
-# byte-identical src across copies (see docs/patterns/graceful-daemon-cutover.md).
-# Drives the `serve --passive` / `cutover` control-plane handoff so a version
-# update never leaves callers with no live daemon to reach.
-agent-zdd = { path = "libs/zdd" }
-agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
-
-[project.scripts]
-agent-mcp = "agent_mcp.__main__:console_entry"
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-single-instance-lease" = { "path" = "libs/single-instance-lease" }
+"agent-zdd" = { "path" = "libs/zdd" }
+"agent-copilot-driver-core" = { "path" = "libs/copilot-driver-core" }
+"agent-repository-policy" = { "path" = "libs/repository-policy" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -76,24 +93,15 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "agent_mcp" = ["incoming-contract.json", "owner_section.cs"]
-# The code-mode decorator ships a Node harness alongside the Python package.
 "agent_mcp.decorators" = ["*.js"]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"credential_relay" = ["LICENSE"]
+"update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
 
 [tool.ruff]
 target-version = "py310"
 line-length = 99
-
-[project.optional-dependencies]
-headed = ["agent-copilot-driver-core"]
-dev = [
-    "agent-copilot-driver-core",
-    "pytest>=9.2.0",
-    "pytest-asyncio>=1.5.0",
-    # tomllib is stdlib on 3.11+; tomli backports it for 3.10 (this plugin's
-    # requires-python floor). Only needed by
-    # tests/test_shutdown_exit.py's packaging-level console-script assertion.
-    "tomli>=2 ; python_version < '3.11'",
-]
 
 [tool.ruff.lint]
 # S603/S607: subprocess calls to az/gh/git and the wrapped stdio child are intentional.
@@ -107,3 +115,4 @@ select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 markers = ["guard: bounded source and structural contract checks"]
+
