@@ -219,27 +219,48 @@ def target_worktree_is_proven_local(
     return target.worktree_id == parsed.worktree_id and target.repo == parsed.project
 
 
-def _worktree_positively_inactive(record: tracking.WorktreeRecord) -> tuple[bool, str]:
+def _worktree_positively_inactive(
+    record: tracking.WorktreeRecord,
+    *,
+    allow_missing_session_dir: bool = False,
+) -> tuple[bool, str]:
     try:
         live = sessions.verify_worktree_active(record, strict=True)
     except Exception as exc:
         return False, f"liveness probe failed: {exc}"
-    if not live.probes_ok:
-        return False, "liveness probes incomplete"
     if live.active:
         return False, "worktree has active session/mux process"
-    return True, ""
+    if getattr(live, "mux_live", False):
+        return False, "worktree has live mux shell"
+    if live.probes_ok:
+        return True, ""
+    if allow_missing_session_dir:
+        # When the registered session directory is positively absent, strict
+        # session-binding probes can degrade probes_ok; verify mux absence strictly.
+        try:
+            if sessions.has_mux_session(record.worktree_id, strict=True):
+                return False, "worktree has live mux shell"
+            return True, ""
+        except Exception as exc:
+            return False, f"strict mux probe failed: {exc}"
+    return False, "liveness probes incomplete"
 
 
-def _session_positively_inactive(session_id: str) -> tuple[bool, str]:
+def _session_positively_inactive(
+    session_id: str,
+    *,
+    dir_absent: bool = False,
+) -> tuple[bool, str]:
     try:
-        state = session_liveness.session_liveness(session_id)
+        verdict = session_liveness.session_liveness(session_id)
     except Exception as exc:
         return False, f"session liveness check failed: {exc}"
-    status = str(getattr(state, "state", "") or "").strip().lower()
-    if status in ("live", "active", "running", "unknown", "error"):
-        return False, f"session {session_id} liveness is {status!r}"
-    return True, ""
+    status = str(verdict if isinstance(verdict, str) else getattr(verdict, "state", "") or "").strip().lower()
+    if status == "dead":
+        return True, ""
+    if status == "unknown" and dir_absent:
+        return True, ""
+    return False, f"session {session_id} liveness is {status or 'unknown'!r}"
 
 
 def _session_dir_positively_absent(
@@ -289,7 +310,6 @@ def _finalized_self_session_groups(
     if not grouped:
         return results
 
-    wt_inactive, wt_reason = _worktree_positively_inactive(record)
     for sid, claims in sorted(grouped.items()):
         # Group-atomic safety: any opaque, producer-owned, reserved, or non-alias claim vetoes the whole group.
         if any(c.metadata_opaque or c.has_producer or c.handoff_bundle for c in claims):
@@ -304,10 +324,14 @@ def _finalized_self_session_groups(
         if non_local:
             results.append((sid, claims, False, f"unproven machine alias in claim(s): {', '.join(non_local)}"))
             continue
+        dir_absent = _session_dir_positively_absent(sid, session_state_dir=session_state_dir)
+        wt_inactive, wt_reason = _worktree_positively_inactive(
+            record, allow_missing_session_dir=dir_absent,
+        )
         if not wt_inactive:
             results.append((sid, claims, False, wt_reason))
             continue
-        sess_inactive, sess_reason = _session_positively_inactive(sid)
+        sess_inactive, sess_reason = _session_positively_inactive(sid, dir_absent=dir_absent)
         if not sess_inactive:
             results.append((sid, claims, False, sess_reason))
             continue
@@ -318,7 +342,6 @@ def _finalized_self_session_groups(
             session_lease.session_expired(sid, session_lease.ttl_for(record, c.state), now=now) is True
             for c in claims
         )
-        dir_absent = _session_dir_positively_absent(sid, session_state_dir=session_state_dir)
         if concluded and entry is not None:
             results.append((sid, claims, True, f"finalized self-session {sid} is {entry.state} and inactive"))
         elif all_expired:
@@ -339,8 +362,8 @@ def _child_positively_at_rest(
         return False, "child has open follow-up(s)"
     if any(h.state == "pending" for h in (child.handoffs or ())):
         return False, "child has pending handoff(s)"
-    if any(c.is_unsettled and c.kind != "session" for c in (child.resources or ())):
-        return False, "child holds unsettled non-session claim(s)"
+    if any((c.is_live or c.is_unsettled) and c.kind != "session" for c in (child.resources or ())):
+        return False, "child holds held/unsettled non-session claim(s)"
     if any(p.state not in ("merged", "closed", "abandoned") for p in (child.prs or ())):
         return False, "child has non-terminal tracked PR(s)"
     inactive, reason = _worktree_positively_inactive(child)
@@ -364,11 +387,17 @@ def _controller_positively_terminal(
     if any(h.state == "pending" for h in (controller.handoffs or ())):
         return False, "controller has pending handoff(s)"
     for claim in controller.resources or ():
-        if claim.kind != "worktree" or not claim.is_unsettled:
+        if claim.kind != "worktree" or not (claim.is_live or claim.is_unsettled):
             continue
         parsed = tracking.parse_claim_ref(claim.ref)
-        if parsed is not None and parsed.project == child.repo and parsed.worktree_id == child.worktree_id:
-            return False, "controller still holds an active outbound claim on this child"
+        if parsed is None or parsed.worktree_id != child.worktree_id:
+            continue
+        same_project = (
+            parsed.project == child.repo
+            or (parsed.project is None and controller.repo == child.repo)
+        )
+        if same_project:
+            return False, "controller still holds a live outbound claim on this child"
     inactive, reason = _worktree_positively_inactive(controller)
     if not inactive:
         return False, reason
@@ -431,9 +460,9 @@ def audit_closeout(
                     )
                 )
 
-        # 3. Settled local child worktree claims
+        # 3. Settled local child worktree claims (include held at-rest claims too)
         for claim in rec.resources:
-            if claim.kind != "worktree" or not claim.is_unsettled:
+            if claim.kind != "worktree" or not (claim.is_live or claim.is_unsettled):
                 continue
             if claim.metadata_opaque or claim.has_producer or claim.handoff_bundle:
                 continue
@@ -535,6 +564,19 @@ def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
         stack.enter_context(tracking._RecordLock(lock_target, require_sidecar=True))
 
 
+def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
+    return (
+        record.status,
+        record.creation_nonce,
+        record.lifecycle_revision,
+        record.controller_revision,
+        record.follow_up,
+        tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
+        tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
+        tuple((p.pr_id, p.state, p.pr_revision) for p in (record.prs or ())),
+    )
+
+
 def _apply_finding(
     finding: CloseoutFinding,
     *,
@@ -543,40 +585,52 @@ def _apply_finding(
     now: float | None = None,
 ) -> dict[str, Any]:
     if finding.kind == "finalized-self-session-claims" and finding.session_id:
+        # Run slow mux/process/session probes outside the record lock, then fence under the lock.
+        pre = tracking.load_record(yaml_path)
+        pre_fence = _record_fence(pre)
+        pre_groups = {
+            sid: (claims, repairable, reason)
+            for sid, claims, repairable, reason in _finalized_self_session_groups(
+                pre, session_state_dir=session_state_dir, now=now,
+            )
+        }
+        pre_group = pre_groups.get(finding.session_id)
+        if pre_group is None or not pre_group[1]:
+            return {
+                "worktree_id": finding.worktree_id,
+                "kind": finding.kind,
+                "applied": False,
+                "reason": pre_group[2] if pre_group is not None else "self-session claim group no longer qualifies",
+            }
+        expected_refs = tuple(c.ref for c in pre_group[0])
         with tracking._RecordLock(yaml_path, require_sidecar=True):
             rec = tracking.load_record(yaml_path)
             try:
                 execution_spaces.require_project_record_mutation(rec)
             except execution_spaces.ExecutionSpaceError as exc:
                 return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
-            groups = {
-                sid: (claims, repairable, reason)
-                for sid, claims, repairable, reason in _finalized_self_session_groups(
-                    rec, session_state_dir=session_state_dir, now=now,
-                )
-            }
-            group = groups.get(finding.session_id)
-            if group is None or not group[1]:
-                return {
-                    "worktree_id": finding.worktree_id,
-                    "kind": finding.kind,
-                    "applied": False,
-                    "reason": group[2] if group is not None else "self-session claim group no longer qualifies",
-                }
+            if _record_fence(rec) != pre_fence:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "record changed during observation"}
+            to_release = [
+                c for c in rec.resources
+                if c.kind == "session" and (c.is_live or c.is_unsettled) and c.ref in expected_refs
+            ]
+            if len(to_release) != len(expected_refs):
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim group changed during observation"}
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
-                detail=f"release {len(group[0])} finalized self-session claim(s) for {finding.session_id}",
+                detail=f"release {len(to_release)} finalized self-session claim(s) for {finding.session_id}",
                 worktree_id=rec.worktree_id,
             )
-            for claim in group[0]:
+            for claim in to_release:
                 claim.state = obligations.RELEASED
             tracking.save_record(rec, yaml_path)
             return {
                 "worktree_id": rec.worktree_id,
                 "kind": finding.kind,
                 "applied": True,
-                "released_count": len(group[0]),
+                "released_count": len(to_release),
                 **audit,
             }
 
@@ -604,6 +658,14 @@ def _apply_finding(
         child_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
         if parsed is None or child_path is None or not child_path.is_file() or _is_reparse_or_symlink(child_path):
             return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "child record absent"}
+        # Run slow liveness and git status probes outside record locks, then fence both records under locks.
+        pre_parent = tracking.load_record(yaml_path)
+        pre_child = tracking.load_record(child_path)
+        at_rest, reason = _child_positively_at_rest(pre_child)
+        if not at_rest:
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+        parent_fence = _record_fence(pre_parent)
+        child_fence = _record_fence(pre_child)
         with ExitStack() as stack:
             _lock_ordered(stack, yaml_path, child_path)
             rec = tracking.load_record(yaml_path)
@@ -612,12 +674,11 @@ def _apply_finding(
             except execution_spaces.ExecutionSpaceError as exc:
                 return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
             child = tracking.load_record(child_path)
-            at_rest, reason = _child_positively_at_rest(child)
-            if not at_rest:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+            if _record_fence(rec) != parent_fence or _record_fence(child) != child_fence:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "parent or child record changed during observation"}
             target_claims = [
                 c for c in rec.resources
-                if c.kind == "worktree" and c.ref == finding.target_ref and c.is_unsettled
+                if c.kind == "worktree" and c.ref == finding.target_ref and (c.is_live or c.is_unsettled)
                 and not (c.metadata_opaque or c.has_producer or c.handoff_bundle)
             ]
             if not target_claims:
@@ -638,6 +699,13 @@ def _apply_finding(
         ctrl_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
         if parsed is None or ctrl_path is None or not ctrl_path.is_file() or _is_reparse_or_symlink(ctrl_path):
             return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller record absent"}
+        pre_child = tracking.load_record(yaml_path)
+        pre_ctrl = tracking.load_record(ctrl_path)
+        term_ok, reason = _controller_positively_terminal(pre_ctrl, pre_child)
+        if not term_ok:
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+        child_fence = _record_fence(pre_child)
+        ctrl_fence = _record_fence(pre_ctrl)
         with ExitStack() as stack:
             _lock_ordered(stack, yaml_path, ctrl_path)
             rec = tracking.load_record(yaml_path)
@@ -648,9 +716,8 @@ def _apply_finding(
             if rec.controller_metadata_opaque:
                 return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller metadata opaque"}
             controller = tracking.load_record(ctrl_path)
-            term_ok, reason = _controller_positively_terminal(controller, rec)
-            if not term_ok:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+            if _record_fence(rec) != child_fence or _record_fence(controller) != ctrl_fence:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "child or controller record changed during observation"}
             active_match = any(
                 r.state == "active" and r.controller_ref == finding.target_ref
                 for r in (rec.controllers or ())

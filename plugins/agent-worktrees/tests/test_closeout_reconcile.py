@@ -91,12 +91,17 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
     monkeypatch.setattr(
         sessions,
         "verify_worktree_active",
-        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False),
+        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False, mux_live=False),
+    )
+    monkeypatch.setattr(
+        sessions,
+        "has_mux_session",
+        lambda _wid, strict=True: False,
     )
     monkeypatch.setattr(
         session_liveness,
         "session_liveness",
-        lambda _sid: SimpleNamespace(state="dead"),
+        lambda _sid: "dead",
     )
     monkeypatch.setattr(git_ops, "is_clean", lambda cwd=None: True)
     return {"home": home, "state_dir": state_dir, "wt_root": wt_root}
@@ -377,3 +382,117 @@ def test_doctor_closeout_cli_validation(capfd: pytest.CaptureFixture[str]) -> No
     conflict = root.parse_args(["doctor", "--reconcile-closeout", "--gc-sessions", "--json"])
     assert doctor_dispatch.dispatch_targeted(conflict) == 1
     assert "gc-sessions" in json.loads(capfd.readouterr().out)["error"]
+
+
+def test_mux_live_string_liveness_unqualified_child_and_at_rest_claim_hardening(
+    env_setup: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = env_setup["home"] / ".app" / "worktrees"
+    rec = _write_record(
+        tdir,
+        worktree_id="wt-mux-live",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-mux-live",
+        status="finalized",
+        sessions_list=[
+            tracking.SessionEntry(session_id="sess-m1", started_at="2026-12-01T00:00:00", state="concluded"),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-mux-live#sess-m1",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    # 1. mux_live=True with active=False MUST veto release
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False, mux_live=True),
+    )
+    assert cr.run_closeout_reconcile(records=[rec], apply=True, session_state_dir=env_setup["state_dir"])["applied_count"] == 0
+
+    # 2. String verdict "live" from session_liveness MUST veto release
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False, mux_live=False),
+    )
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "live")
+    assert cr.run_closeout_reconcile(records=[rec], apply=True, session_state_dir=env_setup["state_dir"])["applied_count"] == 0
+
+    # 3. Unqualified legacy outbound worktree claim on finalized controller MUST veto ending controller relation
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "dead")
+    ctrl_with_unqual = _write_record(
+        tdir,
+        worktree_id="wt-ctrl-unqual",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-ctrl-unqual",
+        status="finalized",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="wt-child-unqual",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.AT_REST,
+            )
+        ],
+    )
+    child_unqual = _write_record(
+        tdir,
+        worktree_id="wt-child-unqual",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-child-unqual",
+        status="active",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="worktree",
+                source="owner-ref",
+                controller_ref="alias-host/app/wt-ctrl-unqual",
+                state="active",
+                relation_revision=1,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    res_unqual = cr.run_closeout_reconcile(
+        records=[ctrl_with_unqual, child_unqual],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_unqual["applied_count"] == 0
+    assert tracking.load_record(tdir / "wt-child-unqual.yaml").controllers[0].state == "active"
+
+    # 4. Held at-rest qualified child worktree claim IS settled once child is finalized & clean
+    child_done = _write_record(
+        tdir,
+        worktree_id="wt-atrest-child",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-atrest-child",
+        status="finalized",
+    )
+    parent_atrest = _write_record(
+        tdir,
+        worktree_id="wt-atrest-parent",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-atrest-parent",
+        status="finalized",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="alias-host/app/wt-atrest-child",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.AT_REST,
+            )
+        ],
+    )
+    res_atrest = cr.run_closeout_reconcile(
+        records=[parent_atrest, child_done],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_atrest["applied_count"] == 1
+    assert tracking.load_record(tdir / "wt-atrest-parent.yaml").resources[0].state == obligations.RELEASED
