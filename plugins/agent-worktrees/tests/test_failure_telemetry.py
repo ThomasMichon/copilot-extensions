@@ -295,7 +295,7 @@ def test_emit_retained_event_bounds_stalled_filesystem_and_prevents_thread_accum
     release = threading.Event()
     calls = [0]
 
-    def _stalled_lookup(_cfg=None):
+    def _stalled_lookup(_cfg: Path | None = None) -> Path | None:
         calls[0] += 1
         release.wait(timeout=5.0)
         return None
