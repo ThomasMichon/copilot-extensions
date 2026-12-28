@@ -30,12 +30,19 @@ creation reconciliation; older backends that declare the v1 contract without
 attempt requires the caller to opt in with `--allow-absent-head`, preventing an
 older frontend from committing an outcome it cannot validate.
 
-If an `absent-head` receipt is already persisted and `agent-worktrees` is later
-rolled back to a prior version whose `retired()` predates `absent-head`, that
-older backend will refuse idempotent **reconciliation replay** of that receipt
-until `agent-worktrees` is re-upgraded (ordinary finalization on a rolled-back
-backend continues to depend on its standard landing, branch-history, and
-live-PR gates rather than the newer `retired()` check).
+Before any `absent-head` receipt is committed, rolling back either plugin is
+safe because older backends omit `"absent-head"` from
+`creation_reconciliation_outcomes` and newer backends refuse without
+`--allow-absent-head`. Once an `absent-head` receipt is committed on an
+unfinalized worktree, rolling `agent-worktrees` back to a prior version that
+predates `absent-head` is **not supported while that worktree remains active**:
+a rolled-back backend's `retired()` rejects idempotent replay of the persisted
+receipt, and its older `heal_numberless_active_pr()` (which lacked the
+`abandoned`/`retired()` exclusion) can copy a terminal sibling's PR number,
+URL, and state onto the retired attempt during `reconcile`/`finalize`, which
+also invalidates the receipt after re-upgrade. Finalize the worktree before
+rolling back, or re-upgrade `agent-worktrees` before running `reconcile` or
+`finalize` on a worktree holding an `absent-head` receipt.
 
 ## Eligibility and checks
 
