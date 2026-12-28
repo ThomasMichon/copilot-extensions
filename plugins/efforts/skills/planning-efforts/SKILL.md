@@ -20,7 +20,7 @@ extra sections). The full reference is
 [`assets/TEMPLATE.md`](assets/TEMPLATE.md).
 
 For a scoped backlog recovery with measurable count/age targets and ongoing
-original-owner supervision, use [driving-backlog-burndown](../driving-backlog-burndown/SKILL.md)
+original-owner supervision, use [driving-backlog-burndown](../../runbooks/driving-backlog-burndown/RUNBOOK.md)
 after establishing this canonical effort. It adds a charter and operating
 loop without replacing this skill's placement or completion lifecycle.
 
@@ -456,3 +456,7 @@ change that realizes it.
   recording an in-flight PR in the commit that opens it, or thrashing a PR per checkbox.
 - ❌ Stopping after opening or pushing a PR instead of driving it through review
   and merge before moving on.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`driving-backlog-burndown`](../../runbooks/driving-backlog-burndown/RUNBOOK.md), [`efforts-setup`](../../runbooks/efforts-setup/RUNBOOK.md).

@@ -105,3 +105,7 @@ at `AGENT_INDEX_ENGINE_LOG_LEVEL` (default `warning`; `info` adds every request)
 `deploy --recover`; do not hand-edit markers or manifests to pick a generation.
 
 Architecture details live in `plugins/agent-index/docs/architecture.md`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`setting-up-agent-index`](../../runbooks/setting-up-agent-index/RUNBOOK.md).

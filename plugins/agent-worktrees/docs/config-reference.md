@@ -150,7 +150,7 @@ The field tables in this reference cover global/project `config.yaml`,
 canonical in-repo `config.yaml`, legacy `.agent-worktrees/config.yaml` and
 `.agent-worktrees.yaml`, marketplace config overlays, and `config.d` pointers.
 Additional human-authored registries retain their dedicated schemas:
-[`repos.yaml`](../skills/agent-worktrees-repos/SKILL.md),
+[`repos.yaml`](../runbooks/agent-worktrees-repos/RUNBOOK.md),
 [`projects.yaml`](../src/agent_worktrees/projects_registry.py),
 [`related.yaml`](../src/agent_worktrees/related.py),
 [`machines.yaml`](../src/agent_worktrees/machine_identity.py), and

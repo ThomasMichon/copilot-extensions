@@ -786,3 +786,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
      that has no owner at all (e.g. an anchor-repo session with no worktree
      to hold it), is this worktree's own unresolved obligation -- name it
      explicitly, never drop it as "someone else's."
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`context-handoff-setup`](../../runbooks/context-handoff-setup/RUNBOOK.md), [`diagnosing-handoff-cutover`](../../runbooks/diagnosing-handoff-cutover/RUNBOOK.md).

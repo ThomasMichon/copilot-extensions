@@ -453,7 +453,7 @@ def test_owner_version_fallback_is_safe_and_well_formed(
 
 def test_related_skill_distinguishes_conduct_count_from_list_enumeration() -> None:
     skill = (
-        _PLUGIN / "skills" / "agent-worktrees-related" / "SKILL.md"
+        _PLUGIN / "runbooks" / "agent-worktrees-related" / "RUNBOOK.md"
     ).read_text(encoding="utf-8")
     normalized = " ".join(skill.split())
     assert "conduct output itself shows the directional-entry count" in normalized

@@ -192,8 +192,8 @@ is a review artifact + issues/effort, exactly like any other derived delta.
   derive-the-delta/generativity-check flow this skill specializes; its
   [`references/visions.md`](../envisioning/references/visions.md) is authoritative
   for the schema, the detail ceiling, and the positive/negative-intent asymmetry.
-- [`visions-setup`](../visions-setup/SKILL.md) and its
-  [vision-adherence-runbook](../visions-setup/references/vision-adherence-runbook.md)
+- [`visions-setup`](../../runbooks/visions-setup/RUNBOOK.md) and its
+  [vision-adherence-runbook](../../runbooks/visions-setup/references/vision-adherence-runbook.md)
   — wiring the "reconcile every change to the vision" habit, incl. binding
   invariants as design contracts down the guidance chain.
 - The efforts plugin's

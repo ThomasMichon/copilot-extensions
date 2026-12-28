@@ -134,5 +134,5 @@ Ordinary Bridge ACP launches now inherit native update policy instead of
 adding an unconditional opt-out. Explicit caller opt-outs still work.
 Isolated acquisition, test and sandbox pins remain independent.
 
-See [the operator skill](../skills/controlling-copilot-updates/SKILL.md) and
+See [the operator skill](../runbooks/controlling-copilot-updates/RUNBOOK.md) and
 [requirement configuration](configuration.md) for the other ownership boundary.

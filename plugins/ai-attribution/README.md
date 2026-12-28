@@ -145,7 +145,7 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
 | `scripts/write-session-guidance.*` | Cross-platform hook wrappers for the exact-session writer. |
 | `scripts/write_session_guidance.py` | Validates session identity and atomically writes the session guidance file. |
 | `skills/ai-attribution/SKILL.md` | Source of truth for the detailed on-demand publication workflow. |
-| `skills/ai-attribution-setup/SKILL.md` | Fallback validation and operator-policy setup workflow. |
+| `runbooks/ai-attribution-setup/RUNBOOK.md` | Fallback validation and operator-policy setup workflow. |
 | `docs/configuration.md` | Config grammar, keys, precedence, authority boundary, ownership inference, and failure behavior. |
 | `examples/*.conf` | Generic operator and target-repository config examples. |
 | `tests/test_emit_policy.py` | Hook behavior, safety, exact-output, size, and parity tests. |
