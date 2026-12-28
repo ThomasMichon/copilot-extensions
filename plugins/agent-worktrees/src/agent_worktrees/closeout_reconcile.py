@@ -156,6 +156,30 @@ def is_proven_local_machine_alias(
     norm = machine.strip().casefold()
     if not norm:
         return False
+    # Check registered machine identities first so a physical hostname or
+    # record.machine matching another registered execution space (for example a
+    # Windows host entry observed from WSL) can never bypass registry boundaries.
+    try:
+        from machine_transport import find_machine_entry
+
+        receiving = execution_spaces.project_record_config(record)
+        entries = execution_spaces.registry_for_config(receiving)
+        if entries:
+            try:
+                matched = find_machine_entry(entries, machine, reject_ambiguous=True)
+            except ValueError:
+                return False
+            if matched is not None:
+                try:
+                    return bool(
+                        execution_spaces.require_owner_identity(
+                            machine, receiving, canonical_ref=False,
+                        )
+                    )
+                except (execution_spaces.ExecutionSpaceError, ValueError):
+                    return False
+    except Exception:
+        pass
     if record.execution_machine and norm == record.execution_machine.casefold():
         return True
     if record.machine and norm == record.machine.casefold():
@@ -170,17 +194,6 @@ def is_proven_local_machine_alias(
             }
             if norm in local_names:
                 return True
-    except Exception:
-        pass
-    try:
-        from machine_transport import find_machine_entry
-
-        receiving = execution_spaces.project_record_config(record)
-        entries = execution_spaces.registry_for_config(receiving)
-        if find_machine_entry(entries, machine, reject_ambiguous=True) is not None:
-            return bool(
-                execution_spaces.require_owner_identity(machine, receiving, canonical_ref=False)
-            )
     except Exception:
         pass
     return False
@@ -499,6 +512,25 @@ def _controller_positively_terminal(
     return True, f"controller {controller.repo}/{controller.worktree_id} is {controller.status} and inactive"
 
 
+def _eligible_cached_terminal_pr_claims(
+    record: tracking.WorktreeRecord,
+) -> list[tracking_claims.ResourceClaim]:
+    """Return live, unprotected PR claims backed by provider-confirmed terminal PRs."""
+    terminal_ids = terminal_claim_reconcile._terminal_pr_identities(record)
+    if not terminal_ids:
+        return []
+    return [
+        c for c in record.resources
+        if c.kind == "pr"
+        and c.is_live
+        and not c.metadata_opaque
+        and not c.has_producer
+        and not _claim_reserved_or_unverifiable(record, c)
+        and tracking_claims.decanonicalize_ref(c.ref, expected_kinds=frozenset({"pr"}))
+        .strip().rstrip("/").lower() in terminal_ids
+    ]
+
+
 def audit_closeout(
     records: Iterable[tracking.WorktreeRecord],
     *,
@@ -532,28 +564,20 @@ def audit_closeout(
                 )
             )
 
-        # 2. Cached terminal PR claims (provider-confirmed only)
-        terminal_ids = terminal_claim_reconcile._terminal_pr_identities(rec)
-        if terminal_ids:
-            stale_prs = [
-                c.ref for c in rec.resources
-                if c.kind == "pr"
-                and c.is_live
-                and tracking_claims.decanonicalize_ref(c.ref, expected_kinds=frozenset({"pr"}))
-                .strip().rstrip("/").lower() in terminal_ids
-            ]
-            if stale_prs:
-                findings.append(
-                    CloseoutFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        kind="cached-terminal-pr-claims",
-                        repairable=True,
-                        detail=f"{len(stale_prs)} live PR claim(s) backed by provider-confirmed terminal PR(s)",
-                        claim_refs=tuple(stale_prs),
-                    )
+        # 2. Cached terminal PR claims (provider-confirmed and unprotected only)
+        stale_prs = [c.ref for c in _eligible_cached_terminal_pr_claims(rec)]
+        if stale_prs:
+            findings.append(
+                CloseoutFinding(
+                    worktree_id=rec.worktree_id,
+                    repo=rec.repo,
+                    status=rec.status,
+                    kind="cached-terminal-pr-claims",
+                    repairable=True,
+                    detail=f"{len(stale_prs)} live PR claim(s) backed by provider-confirmed terminal PR(s)",
+                    claim_refs=tuple(stale_prs),
                 )
+            )
 
         # 3. Settled local child worktree claims (include held at-rest claims too)
         for claim in rec.resources:
@@ -665,45 +689,28 @@ def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
 
 
 def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
+    sessions_key = tuple(
+        (
+            s.session_id, s.state, s.pid, s.started_at, s.ended_at, s.pane_id, s.relation_revision,
+            tuple(
+                (a.ordinal, a.started_at, a.start_source, a.ended_at, a.end_source, a.source_identity, a.end_reason, a.source_ambiguous)
+                for a in (s.activations or ())
+            ),
+        )
+        for s in (record.sessions or ())
+    )
     return (
-        record.repo,
-        record.worktree_id,
-        record.worktree_path,
-        record.status,
-        record.creation_nonce,
-        record.lifecycle_revision,
-        record.controller_revision,
-        record.follow_up,
-        tracking_claims.effective_open_follow_up_count(record),
-        tuple(
-            (
-                s.session_id,
-                s.state,
-                s.pid,
-                s.started_at,
-                s.ended_at,
-                s.pane_id,
-                s.relation_revision,
-                tuple(
-                    (
-                        a.ordinal,
-                        a.started_at,
-                        a.start_source,
-                        a.ended_at,
-                        a.end_source,
-                        a.source_identity,
-                        a.end_reason,
-                        a.source_ambiguous,
-                    )
-                    for a in (s.activations or ())
-                ),
-            )
-            for s in (record.sessions or ())
-        ),
+        record.repo, record.worktree_id, record.worktree_path, record.status,
+        record.creation_nonce, record.lifecycle_revision, record.controller_revision,
+        record.follow_up, tracking_claims.effective_open_follow_up_count(record), sessions_key,
         tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
         tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
         tuple((p.pr_id, p.state, p.pr_revision, bool(getattr(p, "provider_confirmed_terminal", False))) for p in (record.prs or ())),
     )
+
+
+def _unapplied(finding: CloseoutFinding, reason: str, wid: str | None = None) -> dict[str, Any]:
+    return {"worktree_id": wid or finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
 
 
 def _apply_finding(
@@ -725,29 +732,24 @@ def _apply_finding(
         }
         pre_group = pre_groups.get(finding.session_id)
         if pre_group is None or not pre_group[1]:
-            return {
-                "worktree_id": finding.worktree_id,
-                "kind": finding.kind,
-                "applied": False,
-                "reason": pre_group[2] if pre_group is not None else "self-session claim group no longer qualifies",
-            }
+            return _unapplied(finding, pre_group[2] if pre_group is not None else "self-session claim group no longer qualifies")
         expected_refs = tuple(c.ref for c in pre_group[0])
         with tracking._RecordLock(yaml_path, require_sidecar=True):
             rec = tracking.load_record(yaml_path)
             try:
                 execution_spaces.require_project_record_mutation(rec)
             except execution_spaces.ExecutionSpaceError as exc:
-                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+                return _unapplied(finding, str(exc))
             if _record_fence(rec) != pre_fence:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "record changed during observation"}
+                return _unapplied(finding, "record changed during observation", rec.worktree_id)
             to_release = [
                 c for c in rec.resources
                 if c.kind == "session" and (c.is_live or c.is_unsettled) and c.ref in expected_refs
             ]
             if len(to_release) != len(expected_refs):
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim group changed during observation"}
+                return _unapplied(finding, "claim group changed during observation", rec.worktree_id)
             if any(_claim_reserved_or_unverifiable(rec, c) for c in to_release):
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim group has active or unverifiable handoff reservation"}
+                return _unapplied(finding, "claim group has active or unverifiable handoff reservation", rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
@@ -757,13 +759,7 @@ def _apply_finding(
             for claim in to_release:
                 claim.state = obligations.RELEASED
             tracking.save_record(rec, yaml_path)
-            return {
-                "worktree_id": rec.worktree_id,
-                "kind": finding.kind,
-                "applied": True,
-                "released_count": len(to_release),
-                **audit,
-            }
+            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "released_count": len(to_release), **audit}
 
     if finding.kind == "cached-terminal-pr-claims":
         with tracking._RecordLock(yaml_path, require_sidecar=True):
@@ -771,11 +767,21 @@ def _apply_finding(
             try:
                 execution_spaces.require_project_record_mutation(rec)
             except execution_spaces.ExecutionSpaceError as exc:
-                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+                return _unapplied(finding, str(exc))
+            eligible = _eligible_cached_terminal_pr_claims(rec)
+            if not eligible:
+                return _unapplied(finding, "no eligible terminal PR claims remained", rec.worktree_id)
             original = yaml_path.read_bytes()
-            released = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
+            released: list[str] = []
+            for claim in eligible:
+                try:
+                    settled = tracking.settle_resource_claim(rec, claim.ref, obligations.RELEASED, save=False)
+                except ValueError:
+                    continue
+                if settled is not None:
+                    released.append(claim.ref)
             if not released:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "no terminal PR claims remained"}
+                return _unapplied(finding, "no terminal PR claims remained", rec.worktree_id)
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
                 detail=f"release cached terminal PR claim(s): {', '.join(released)}",
@@ -788,36 +794,34 @@ def _apply_finding(
         parsed = tracking.parse_claim_ref(finding.target_ref)
         child_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
         if parsed is None or child_path is None or not child_path.is_file() or _is_reparse_or_symlink(child_path):
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "child record absent"}
-        # Run slow liveness and git status probes outside record locks, then fence both records under locks.
+            return _unapplied(finding, "child record absent")
         pre_parent = tracking.load_record(yaml_path)
         pre_child = tracking.load_record(child_path)
         if pre_child.repo != parsed.project or pre_child.worktree_id != parsed.worktree_id:
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "child ledger identity mismatch"}
+            return _unapplied(finding, "child ledger identity mismatch")
         at_rest, reason = _child_positively_at_rest(pre_child)
         if not at_rest:
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
-        parent_fence = _record_fence(pre_parent)
-        child_fence = _record_fence(pre_child)
+            return _unapplied(finding, reason)
+        parent_fence, child_fence = _record_fence(pre_parent), _record_fence(pre_child)
         with ExitStack() as stack:
             _lock_ordered(stack, yaml_path, child_path)
             rec = tracking.load_record(yaml_path)
             try:
                 execution_spaces.require_project_record_mutation(rec)
             except execution_spaces.ExecutionSpaceError as exc:
-                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+                return _unapplied(finding, str(exc))
             child = tracking.load_record(child_path)
             if child.repo != parsed.project or child.worktree_id != parsed.worktree_id:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "child ledger identity mismatch"}
+                return _unapplied(finding, "child ledger identity mismatch", rec.worktree_id)
             if _record_fence(rec) != parent_fence or _record_fence(child) != child_fence:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "parent or child record changed during observation"}
+                return _unapplied(finding, "parent or child record changed during observation", rec.worktree_id)
             target_claims = [
                 c for c in rec.resources
                 if c.kind == "worktree" and c.ref == finding.target_ref and (c.is_live or c.is_unsettled)
                 and not (c.metadata_opaque or c.has_producer or _claim_reserved_or_unverifiable(rec, c))
             ]
             if not target_claims:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim already settled"}
+                return _unapplied(finding, "claim already settled", rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
@@ -833,52 +837,42 @@ def _apply_finding(
         parsed = tracking.parse_claim_ref(finding.target_ref)
         ctrl_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
         if parsed is None or ctrl_path is None or not ctrl_path.is_file() or _is_reparse_or_symlink(ctrl_path):
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller record absent"}
+            return _unapplied(finding, "controller record absent")
         pre_child = tracking.load_record(yaml_path)
         pre_ctrl = tracking.load_record(ctrl_path)
         if pre_ctrl.repo != parsed.project or pre_ctrl.worktree_id != parsed.worktree_id:
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller ledger identity mismatch"}
+            return _unapplied(finding, "controller ledger identity mismatch")
         term_ok, reason = _controller_positively_terminal(pre_ctrl, pre_child)
         if not term_ok:
-            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
-        child_fence = _record_fence(pre_child)
-        ctrl_fence = _record_fence(pre_ctrl)
+            return _unapplied(finding, reason)
+        child_fence, ctrl_fence = _record_fence(pre_child), _record_fence(pre_ctrl)
         with ExitStack() as stack:
             _lock_ordered(stack, yaml_path, ctrl_path)
             rec = tracking.load_record(yaml_path)
             try:
                 execution_spaces.require_project_record_mutation(rec)
             except execution_spaces.ExecutionSpaceError as exc:
-                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+                return _unapplied(finding, str(exc))
             if rec.controller_metadata_opaque:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller metadata opaque"}
+                return _unapplied(finding, "controller metadata opaque", rec.worktree_id)
             controller = tracking.load_record(ctrl_path)
             if controller.repo != parsed.project or controller.worktree_id != parsed.worktree_id:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller ledger identity mismatch"}
+                return _unapplied(finding, "controller ledger identity mismatch", rec.worktree_id)
             if _record_fence(rec) != child_fence or _record_fence(controller) != ctrl_fence:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "child or controller record changed during observation"}
-            active_match = any(
-                r.state == "active" and r.controller_ref == finding.target_ref
-                for r in (rec.controllers or ())
-            )
-            if not active_match:
-                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller relation already ended"}
+                return _unapplied(finding, "child or controller record changed during observation", rec.worktree_id)
+            if not any(r.state == "active" and r.controller_ref == finding.target_ref for r in (rec.controllers or ())):
+                return _unapplied(finding, "controller relation already ended", rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
                 detail=f"end terminal controller relation {finding.target_ref}",
                 worktree_id=rec.worktree_id,
             )
-            ctrl.end_controller_relation(
-                rec,
-                controller_ref=finding.target_ref,
-                controller_session_id=finding.session_id,
-                save=False,
-            )
+            ctrl.end_controller_relation(rec, controller_ref=finding.target_ref, controller_session_id=finding.session_id, save=False)
             tracking.save_record(rec, yaml_path)
             return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
 
-    return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "unsupported finding"}
+    return _unapplied(finding, "unsupported finding")
 
 
 def _load_all_local_records(project_hint: str | None) -> list[tracking.WorktreeRecord]:

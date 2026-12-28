@@ -696,3 +696,132 @@ def test_absent_dir_live_pid_unconfirmed_merged_pr_rebind_fence_and_multiple_abs
     )
     assert res_conf["applied_count"] == 1
     assert tracking.load_record(tdir / "wt-parent-unconf.yaml").resources[0].state == obligations.RELEASED
+
+
+def test_registered_windows_vs_wsl_execution_space_and_protected_cached_pr_claims(
+    env_setup: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = env_setup["home"] / ".app" / "worktrees"
+
+    # 1. Registered Windows execution space sharing the WSL guest's physical hostname
+    #    MUST NOT be classified as a local alias from WSL.
+    wsl_rec = _write_record(
+        tdir,
+        worktree_id="wt-wsl",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-wsl",
+        machine="example-host",
+        status="finalized",
+    )
+    entries = {
+        "example-host": cfg.MachineEntry(key="example-host", display_name="example-host", execution_platform="windows"),
+        "example-host-wsl": cfg.MachineEntry(key="example-host-wsl", display_name="example-host-wsl", execution_platform="wsl"),
+    }
+    monkeypatch.setattr(
+        record_reporting,
+        "current_context",
+        lambda _proj=None: SimpleNamespace(
+            machine="example-host-wsl",
+            execution_machine="example-host-wsl",
+            hostname="example-host",
+            environment="wsl",
+            unavailable=False,
+        ),
+    )
+    monkeypatch.setattr(execution_spaces, "project_record_config", lambda _rec: SimpleNamespace(machine="example-host-wsl"))
+    monkeypatch.setattr(execution_spaces, "registry_for_config", lambda _cfg: entries)
+
+    def _require_owner(machine: str, _receiving: Any, *, canonical_ref: bool = False) -> str:
+        if machine == "example-host-wsl":
+            return "example-host-wsl"
+        raise execution_spaces.ExecutionSpaceError(f"foreign execution space: {machine}")
+
+    monkeypatch.setattr(execution_spaces, "require_owner_identity", _require_owner)
+    assert cr.is_proven_local_machine_alias("example-host", wsl_rec) is False
+    assert cr.is_proven_local_machine_alias("example-host-wsl", wsl_rec) is True
+
+    # 2. Protected (producer-owned and opaque) cached terminal PR claims MUST be preserved
+    #    without aborting --fix, while an eligible terminal PR claim in the same record settles.
+    rec_prs = _write_record(
+        tdir,
+        worktree_id="wt-mixed-prs",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-mixed-prs",
+        status="active",
+        prs=[
+            tracking.PRRecord(
+                pr_id="pr-101",
+                number=101,
+                url="https://github.com/example/repo/pull/101",
+                branch="pr/101",
+                state="merged",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=True,
+            ),
+            tracking.PRRecord(
+                pr_id="pr-102",
+                number=102,
+                url="https://github.com/example/repo/pull/102",
+                branch="pr/102",
+                state="closed",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=True,
+            ),
+            tracking.PRRecord(
+                pr_id="pr-103",
+                number=103,
+                url="https://github.com/example/repo/pull/103",
+                branch="pr/103",
+                state="closed",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=True,
+            ),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/101",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/102",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/103",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+                metadata_opaque=True,
+            ),
+        ],
+    )
+    # Mark PR #102's claim as producer-owned on disk (as written by a producer transaction)
+    import yaml as _yaml
+
+    mixed_path = tdir / "wt-mixed-prs.yaml"
+    raw_doc = _yaml.safe_load(mixed_path.read_text(encoding="utf-8"))
+    for res_entry in raw_doc["resources"]:
+        if res_entry["ref"] == "https://github.com/example/repo/pull/102":
+            res_entry["producer"] = {"plugin": "external-plugin", "version": "1.0.0", "token": "tok-102"}
+    mixed_path.write_text(_yaml.safe_dump(raw_doc, sort_keys=False), encoding="utf-8")
+    rec_prs = tracking.load_record(mixed_path)
+    assert any(c.ref.endswith("/102") and c.has_producer for c in rec_prs.resources)
+    res_prs = cr.run_closeout_reconcile(
+        records=[rec_prs],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_prs["applied_count"] == 1
+    reloaded_prs = tracking.load_record(tdir / "wt-mixed-prs.yaml")
+    states = {c.ref: c.state for c in reloaded_prs.resources}
+    assert states["https://github.com/example/repo/pull/101"] == obligations.RELEASED
+    assert states["https://github.com/example/repo/pull/102"] == obligations.ACTIVE
+    assert states["https://github.com/example/repo/pull/103"] == obligations.ACTIVE
