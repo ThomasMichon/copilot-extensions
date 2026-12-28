@@ -1,0 +1,9 @@
+{
+  "comment": "Report Windows Copilot App Execution Aliases before starting an owned process",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

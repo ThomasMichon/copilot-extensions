@@ -9,6 +9,10 @@ Use the exact Agent Machines executable from the current session's command
 catalog. The commands below abbreviate that executable as `agent-machines`.
 `--copilot PATH`, before the operation, selects a particular native front door.
 It otherwise uses the current execution environment's `copilot`.
+On Windows, if that selection is an App Execution Alias, the command refuses
+before launching it. Pass `--copilot PATH` with the installed Copilot package
+executable instead of the alias. The command does not switch to another
+installation or bypass owned process containment.
 
 ## Inspect before changing
 
