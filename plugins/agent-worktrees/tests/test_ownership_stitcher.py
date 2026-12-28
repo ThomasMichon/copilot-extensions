@@ -1150,3 +1150,235 @@ def test_lock_time_owner_nonce_pair_machine_and_conflicting_controller_refusals(
     assert res_pair["applied"] is False
     assert "reciprocal pair" in res_pair["reason"]
     assert tracking.load_record(know_tdir / "wt-p1-k.yaml").owner_ref is None
+
+
+def test_session_reassignment_reciprocal_subject_rejected_owner_state_and_shell_optout_edge_cases(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import obligations, worktree_ops_cli
+
+    app_tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_a = _write_record(
+        app_tdir,
+        worktree_id="wt-sa",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-sa",
+        creation_nonce="nonce-sa",
+        sessions_list=[tracking.SessionEntry(session_id="sess-mv", started_at="2026-12-01T00:00:00")],
+        head_session="sess-mv",
+    )
+    owner_b = _write_record(
+        app_tdir,
+        worktree_id="wt-sb",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-sb",
+        creation_nonce="nonce-sb",
+        sessions_list=[tracking.SessionEntry(session_id="sess-b0", started_at="2026-12-01T00:00:00")],
+        head_session="sess-b0",
+    )
+    child_mv = _write_record(
+        app_tdir,
+        worktree_id="wt-mv-child",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-mv-child",
+        parent_session="sess-mv",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-mv",
+        cwd=isolated_env["wt_root"] / "wt-sa",
+        binding={"worktreeId": "wt-sa", "project": "app"},
+    )
+    snap = _snapshot_for([owner_a, owner_b, child_mv])
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
+
+    # 1. Session reassignment from wt-sa to wt-sb after audit MUST fail revalidation under lock
+    mv_findings, _s, _st = stitcher.audit_ownership(
+        [owner_a, owner_b, child_mv],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    mv_finding = next(f for f in mv_findings if f.worktree_id == "wt-mv-child")
+    assert mv_finding.repairable is True
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-mv",
+        cwd=isolated_env["wt_root"] / "wt-sb",
+        binding={"worktreeId": "wt-sb", "project": "app"},
+    )
+    res_mv = ownership_doctor._apply_owner_stitch(
+        mv_finding,
+        yaml_path=app_tdir / "wt-mv-child.yaml",
+        audited_rec=child_mv,
+        session_state_dir=isolated_env["state_dir"],
+        all_records=[owner_a, owner_b, child_mv],
+    )
+    assert res_mv["applied"] is False
+    assert "no longer resolves" in res_mv["reason"]
+    assert tracking.load_record(app_tdir / "wt-mv-child.yaml").owner_ref is None
+
+    # 2. Foreign-machine or session-qualified claim on owner MUST NOT suppress restoring canonical reciprocal claim
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-mv",
+        cwd=isolated_env["wt_root"] / "wt-sa",
+        binding={"worktreeId": "wt-sa", "project": "app"},
+    )
+    owner_sa_disk = tracking.load_record(app_tdir / "wt-sa.yaml")
+    owner_sa_disk.resources.append(
+        tracking.ResourceClaim(
+            kind="worktree",
+            ref="other-host/app/wt-mv-child#sess-mv",
+            created_at="2026-12-01T00:00:00",
+            state=obligations.ACTIVE,
+        )
+    )
+    tracking.save_record(owner_sa_disk, app_tdir / "wt-sa.yaml")
+    res_recip = ownership_doctor._apply_owner_stitch(
+        mv_finding,
+        yaml_path=app_tdir / "wt-mv-child.yaml",
+        audited_rec=child_mv,
+        session_state_dir=isolated_env["state_dir"],
+        all_records=[tracking.load_record(app_tdir / "wt-sa.yaml"), owner_b, child_mv],
+    )
+    assert res_recip["applied"] is True
+    owner_after = tracking.load_record(app_tdir / "wt-sa.yaml")
+    expected_child_ref = f"{owner_a.execution_machine}/app/wt-mv-child"
+    assert any(
+        c.kind == "worktree" and c.ref == expected_child_ref
+        for c in owner_after.resources
+    )
+
+    # 3. Owner in finalizing state (add_resource_claim raises ValueError) returns applied=False without aborting run
+    owner_fin = _write_record(
+        app_tdir,
+        worktree_id="wt-fin-owner",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-fin-owner",
+        status="finalizing",
+        sessions_list=[tracking.SessionEntry(session_id="sess-fin", started_at="2026-12-01T00:00:00")],
+        head_session="sess-fin",
+    )
+    child_fin = _write_record(
+        app_tdir,
+        worktree_id="wt-fin-child",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-fin-child",
+        parent_session="sess-fin",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-fin",
+        cwd=isolated_env["wt_root"] / "wt-fin-owner",
+        binding={"worktreeId": "wt-fin-owner", "project": "app"},
+    )
+    snap2 = _snapshot_for([owner_fin, child_fin])
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap2)
+    fin_report = ownership_doctor.run_stitch_ownership(
+        records=[owner_fin, child_fin],
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert fin_report["applied_count"] == 0
+    assert len(fin_report["actions"]) == 1
+    assert fin_report["actions"][0]["applied"] is False
+    assert "reciprocal claim refused" in fin_report["actions"][0]["reason"]
+    assert tracking.load_record(app_tdir / "wt-fin-child.yaml").owner_ref is None
+
+    # 4. Embedded-quote opt-out (--no-'owner') and substring opt-out isolation (wt-child vs wt-child-k)
+    child_short = _write_record(
+        app_tdir,
+        worktree_id="wt-child",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-child",
+        creation_nonce="nonce-short",
+    )
+    child_long = _write_record(
+        app_tdir,
+        worktree_id="wt-child-k",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-child-k",
+        creation_nonce="nonce-long",
+    )
+    child_quoted_opt = _write_record(
+        app_tdir,
+        worktree_id="wt-qopt",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-qopt",
+        creation_nonce="nonce-qopt",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-b0",
+        cwd=isolated_env["wt_root"] / "wt-sb",
+        binding={"worktreeId": "wt-sb", "project": "app"},
+        events={
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "q1", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --json"}},
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "q1", "success": True, "result": {"content": '{"id":"wt-child","creation_nonce":"nonce-short"}'}},
+                },
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "q2", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --no-owner --json"}},
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "q2", "success": True, "result": {"content": '{"id":"wt-child-k","creation_nonce":"nonce-long"}'}},
+                },
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "q3", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --no-'owner' --json"}},
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "q3", "success": True, "result": {"content": '{"id":"wt-qopt","creation_nonce":"nonce-qopt"}'}},
+                },
+            ]
+        },
+    )
+    opt_records = [owner_b, child_short, child_long, child_quoted_opt]
+    opt_snap = _snapshot_for(opt_records)
+    opt_findings, _os, opt_stats = stitcher.audit_ownership(
+        opt_records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=opt_snap,
+    )
+    assert opt_stats.complete is True
+    by_opt = {f.worktree_id: f for f in opt_findings}
+    assert by_opt["wt-child"].kind == "transcript-corroborated-owner"
+    assert by_opt["wt-child"].repairable is True
+    assert by_opt["wt-child-k"].repairable is False
+    assert by_opt["wt-qopt"].repairable is False
+
+    # 5. _resolve_owner_ref() with neutral _INVOCATION_CWD while process CWD is a singleton anchor
+    #    must pass captured invocation CWD to _resolve_anchor_owner_ref and use session fallback.
+    anchor_dir = isolated_env["anchor_root"] / "singleton-app"
+    anchor_dir.mkdir(parents=True, exist_ok=True)
+    neutral_dir = isolated_env["home"]
+    snap_anc = _snapshot_for([owner_b], anchors=[("singleton-app", anchor_dir)])
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap_anc)
+    monkeypatch.setattr(worktree_ops_cli._core(), "_INVOCATION_CWD", neutral_dir)
+    monkeypatch.chdir(anchor_dir)
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "sess-b0")
+    monkeypatch.setattr(cfg, "project_name", lambda: "singleton-app")
+    monkeypatch.setattr(cfg, "load_config", lambda project=None: SimpleNamespace(machine="host-a", repo_name=project or "singleton-app"))
+    monkeypatch.setattr(worktree_ops_cli, "_infer_worktree_id_from_cwd", lambda _c: None)
+    monkeypatch.setattr(worktree_identity, "reference_machine", lambda *_a, **_kw: "host-a")
+    from agent_worktrees import create_destination, repos as _repos
+    monkeypatch.setattr(create_destination, "_cwd_project", lambda _p: None)
+    monkeypatch.setattr(
+        _repos,
+        "find_repo",
+        lambda name: SimpleNamespace(repo_class="singleton", local_path=lambda: str(anchor_dir)) if name == "singleton-app" else None,
+    )
+    from agent_worktrees import sessions as _sessions
+    monkeypatch.setattr(_sessions, "_session_state_dir", lambda: isolated_env["state_dir"])
+    resolved = worktree_ops_cli._resolve_owner_ref()
+    assert resolved == "host-a/app/wt-sb#sess-b0"

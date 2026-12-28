@@ -139,6 +139,8 @@ def _apply_owner_stitch(
     *,
     yaml_path: Path,
     audited_rec: tracking.WorktreeRecord,
+    session_state_dir: Path | None = None,
+    all_records: list[tracking.WorktreeRecord] | None = None,
 ) -> dict[str, Any]:
     target_owner_ref = finding.target_owner_ref
     if not target_owner_ref:
@@ -208,6 +210,50 @@ def _apply_owner_stitch(
             if not record_reporting.same_reporter(record, owner_rec):
                 return {"applied": False, "reason": "reciprocal harness belongs to a different execution space"}
 
+        if finding.kind in ("parent-session-missing-owner", "transcript-corroborated-owner"):
+            if not finding.target_session_id:
+                return {"applied": False, "reason": "missing target_session_id for session-derived repair"}
+            recheck_records: list[tracking.WorktreeRecord] = []
+            for item in (all_records or []):
+                if (item.repo, item.worktree_id) == (owner_rec.repo, owner_rec.worktree_id):
+                    recheck_records.append(owner_rec)
+                elif (item.repo, item.worktree_id) == (record.repo, record.worktree_id):
+                    recheck_records.append(record)
+                elif item.yaml_path and Path(item.yaml_path).is_file():
+                    try:
+                        recheck_records.append(tracking.load_record(Path(item.yaml_path)))
+                    except Exception:
+                        recheck_records.append(item)
+                else:
+                    recheck_records.append(item)
+            if not any((r.repo, r.worktree_id) == (owner_rec.repo, owner_rec.worktree_id) for r in recheck_records):
+                recheck_records.append(owner_rec)
+            if not any((r.repo, r.worktree_id) == (record.repo, record.worktree_id) for r in recheck_records):
+                recheck_records.append(record)
+            by_key, by_id, by_session = stitcher._index_local_records(recheck_records)
+            recheck_ownership = session_cwd_guard.build_ownership_snapshot(owner_rec.repo or None)
+            recheck_errors: list[str] = []
+            outcome, resolved_owner, desc, _cites = stitcher._resolve_session_owning_worktree(
+                finding.target_session_id,
+                by_key=by_key,
+                by_id=by_id,
+                by_session=by_session,
+                ownership=recheck_ownership,
+                session_state_dir=session_state_dir,
+                meta_cache=None,
+                read_errors=recheck_errors,
+            )
+            if (
+                recheck_errors
+                or outcome != "worktree"
+                or resolved_owner is None
+                or (resolved_owner.repo, resolved_owner.worktree_id) != (owner_rec.repo, owner_rec.worktree_id)
+            ):
+                return {
+                    "applied": False,
+                    "reason": f"session {finding.target_session_id} no longer resolves uniquely to {owner_rec.repo}/{owner_rec.worktree_id} ({desc})",
+                }
+
         conflict = stitcher._conflicting_controller_relation(
             record,
             target_owner_ref=target_owner_ref,
@@ -216,7 +262,8 @@ def _apply_owner_stitch(
         if conflict is not None:
             return {"applied": False, "reason": conflict}
 
-        # Prepare and validate the child mutation in-memory BEFORE persisting either record.
+        # Prepare and validate BOTH child and reciprocal owner mutations in-memory
+        # BEFORE writing any backups or saving either record.
         record.owner_ref = target_owner_ref
         if finding.target_session_id and not record.parent_session:
             record.parent_session = finding.target_session_id
@@ -255,6 +302,42 @@ def _apply_owner_stitch(
         except tracking.ControllerRelationError as exc:
             return {"applied": False, "reason": f"child controller mutation refused: {exc}"}
 
+        # Validate reciprocal outbound worktree claim on the owner in-memory before any disk write
+        child_machine = parsed_owner.machine or record.execution_machine or record.machine or ""
+        child_ref = tracking.format_claim_ref(child_machine, record.repo, record.worktree_id)
+        has_reciprocal = any(
+            c.kind == "worktree"
+            and not c.metadata_opaque
+            and not c.has_producer
+            and (p := tracking.parse_claim_ref(c.ref)) is not None
+            and p.is_qualified
+            and not p.session
+            and p.machine == child_machine
+            and p.project == record.repo
+            and p.worktree_id == record.worktree_id
+            for c in (owner_rec.resources or ())
+        )
+        need_owner_save = False
+        if not has_reciprocal and child_machine:
+            claim_state = (
+                obligations.RELEASED if record.status == "finalized" else obligations.ACTIVE
+            )
+            try:
+                tracking.add_resource_claim(
+                    owner_rec,
+                    tracking.ResourceClaim(
+                        kind="worktree",
+                        ref=child_ref,
+                        created_at=tracking._now_iso(),
+                        state=claim_state,
+                        note="Restored reciprocal ownership claim via doctor --stitch-ownership",
+                    ),
+                    save=False,
+                )
+            except ValueError as exc:
+                return {"applied": False, "reason": f"owner reciprocal claim refused: {exc}"}
+            need_owner_save = True
+
         original_bytes = yaml_path.read_bytes()
         audit = _write_backup_and_audit(
             yaml_path,
@@ -263,17 +346,7 @@ def _apply_owner_stitch(
             detail=f"stitch owner_ref={target_owner_ref}",
             worktree_id=record.worktree_id,
         )
-        # Restore the owner's reciprocal outbound worktree claim when missing
-        child_machine = record.execution_machine or record.machine or parsed_owner.machine or ""
-        child_ref = tracking.format_claim_ref(child_machine, record.repo, record.worktree_id)
-        has_reciprocal = any(
-            c.kind == "worktree"
-            and (p := tracking.parse_claim_ref(c.ref)) is not None
-            and p.project == record.repo
-            and p.worktree_id == record.worktree_id
-            for c in (owner_rec.resources or ())
-        )
-        if not has_reciprocal and child_machine:
+        if need_owner_save:
             owner_bytes = owner_yaml.read_bytes()
             _write_backup_and_audit(
                 owner_yaml,
@@ -281,20 +354,6 @@ def _apply_owner_stitch(
                 action="restore-reciprocal-owner-claim",
                 detail=f"restore reciprocal worktree claim {child_ref} for stitched child {record.repo}/{record.worktree_id}",
                 worktree_id=owner_rec.worktree_id,
-            )
-            claim_state = (
-                obligations.RELEASED if record.status == "finalized" else obligations.ACTIVE
-            )
-            tracking.add_resource_claim(
-                owner_rec,
-                tracking.ResourceClaim(
-                    kind="worktree",
-                    ref=child_ref,
-                    created_at=tracking._now_iso(),
-                    state=claim_state,
-                    note="Restored reciprocal ownership claim via doctor --stitch-ownership",
-                ),
-                save=False,
             )
             tracking.save_record(owner_rec, owner_yaml)
 
@@ -394,7 +453,11 @@ def run_stitch_ownership(
             ):
                 actions.append(
                     _apply_owner_stitch(
-                        finding, yaml_path=yaml_path, audited_rec=rec,
+                        finding,
+                        yaml_path=yaml_path,
+                        audited_rec=rec,
+                        session_state_dir=state_dir,
+                        all_records=loaded,
                     )
                 )
             elif finding.kind == "self-referential-parent-session":

@@ -279,11 +279,42 @@ def read_session_metadata(
     return result
 
 
-def _strip_matching_quotes(token: str) -> tuple[str, bool, bool]:
-    """Return ``(value, was_quoted, was_single_quoted)`` preserving quote provenance."""
-    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
-        return token[1:-1], True, token[0] == "'"
-    return token, False, False
+def _unquote_shell_word(token: str) -> tuple[str, bool, bool, bool]:
+    """Normalize POSIX quotes in one shell word.
+
+    Returns ``(value, was_quoted, was_pure_single_quoted, has_ambiguous_syntax)``.
+    Embedded quotes such as ``--no-'owner'`` normalize to ``--no-owner`` while
+    unmatched quotes or unquoted backslash escapes mark ``has_ambiguous_syntax``
+    so callers keep the invocation strictly report-only.
+    """
+    if not token:
+        return "", False, False, False
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'" and "'" not in token[1:-1]:
+        return token[1:-1], True, True, False
+    if "'" not in token and '"' not in token:
+        return token, False, False, ("\\" in token)
+
+    out: list[str] = []
+    quote: str | None = None
+    saw_quote = False
+    ambiguous = False
+    for ch in token:
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+                saw_quote = True
+            elif ch == "\\":
+                ambiguous = True
+                out.append(ch)
+            else:
+                out.append(ch)
+        elif ch == quote:
+            quote = None
+        else:
+            out.append(ch)
+    if quote is not None:
+        ambiguous = True
+    return "".join(out), saw_quote, False, ambiguous
 
 
 def _invocation_cwd_from_args(args: Any) -> str | None:
@@ -305,11 +336,12 @@ def _parse_create_invocation(
 
     Uses non-POSIX ``shlex`` so quoted literals (e.g. ``';'`` in
     ``printf '%s\\n' ';' 'agent-worktrees' 'create'``) retain their quotes and
-    are never mistaken for shell operators or executed commands. Only a single,
-    unchained ``agent-worktrees``/binstub ``create`` command with no directory
-    changes, multi-line scripting, or command substitution qualifies as
-    ``"clean"``; chained or multi-line scripts containing ``create`` return
-    ``"ambiguous"`` so callers keep them strictly report-only.
+    are never mistaken for shell operators or executed commands, while embedded
+    quoted options (e.g. ``--no-'owner'``) still normalize to ``--no-owner``.
+    Only a single, unchained ``agent-worktrees``/binstub ``create`` command
+    with no directory changes, multi-line scripting, ambiguous quoting, or
+    command substitution qualifies as ``"clean"``; ambiguous scripts containing
+    ``create`` return ``"ambiguous"`` so callers keep them strictly report-only.
     """
     if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
         return "none", False
@@ -338,7 +370,7 @@ def _parse_create_invocation(
         segments: list[list[str]] = []
         current: list[str] = []
         for raw_tok in raw_tokens:
-            val, was_quoted, was_single = _strip_matching_quotes(raw_tok)
+            val, was_quoted, was_single, has_ambiguous = _unquote_shell_word(raw_tok)
             if not was_single and ("$(" in raw_tok or "`" in raw_tok):
                 has_subshell = True
             is_unquoted_op = (not was_quoted) and bool(raw_tok) and raw_tok[0] in ";|&"
@@ -351,6 +383,10 @@ def _parse_create_invocation(
                     segments.append(current)
                     current = []
                 continue
+            # Windows paths in the executable position (index 0) legitimately use backslashes;
+            # backslash escapes inside later arguments remain ambiguous.
+            if has_ambiguous and len(current) > 0:
+                has_subshell = True
             current.append(val)
         if current:
             segments.append(current)
@@ -571,7 +607,7 @@ def sweep_events_for_targets(
                                 parse_kind, opted_out = _parse_create_invocation(
                                     tool_name, cmd_text, known_binstubs=known_binstubs,
                                 )
-                                if parse_kind in ("clean", "ambiguous"):
+                                if parse_kind != "none":
                                     pending_creates[call_id] = (
                                         tool_name,
                                         parse_kind,
@@ -597,7 +633,7 @@ def sweep_events_for_targets(
                                     if start_info is not None and ok:
                                         tool_name, parse_kind, opted_out, inv_cwd, start_line, start_file = start_info
                                         corr = _corroborates_creation_result(rec, result_txt)
-                                        if opted_out:
+                                        if opted_out and corr in ("nonce", "branch-path"):
                                             match_entry.disqualified_opt_out = True
                                             match_entry.citations.append(
                                                 EvidenceCitation(

@@ -545,7 +545,9 @@ def _resolve_owner_ref() -> str | None:
     caller_id = _infer_worktree_id_from_cwd(config)
     if not caller_id:
         from .ownership_stitcher import resolve_session_owner_ref
-        return _resolve_anchor_owner_ref(config) or resolve_session_owner_ref(os.environ.get("COPILOT_AGENT_SESSION_ID") or None, invocation_cwd=cwd)
+        return _resolve_anchor_owner_ref(config, cwd=cwd) or resolve_session_owner_ref(
+            os.environ.get("COPILOT_AGENT_SESSION_ID") or None, invocation_cwd=cwd,
+        )
     try:
         project = cfg.project_name()
     except Exception:
