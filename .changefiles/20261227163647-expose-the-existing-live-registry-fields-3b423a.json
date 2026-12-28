@@ -1,0 +1,9 @@
+{
+  "comment": "Expose the existing live registry fields and undelivered inbox depth in Bridge inventory",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -41,6 +41,7 @@ from ..models import (
     SendMessageResult,
 )
 from ..events import EventLog
+from ..registry_inbox_counts import registry_inbox_depths
 from ..live_controls import (
     CLAIMED_CONTROL_GRACE_SECONDS,
     CONTROL_MAX_AGE_SECONDS,
@@ -199,7 +200,7 @@ def _parse_venue(raw: Any) -> LiveSessionVenue | None:
         return None
 
 
-def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
+def _to_info(row: dict[str, Any], depth: int | None = None) -> LiveSessionInfo:
     from ..dispatch_cli_origin import inspect
 
     return LiveSessionInfo(
@@ -215,6 +216,8 @@ def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
         dispatch_origin=inspect(row),
         status=row.get("status") or "live",
         turn_state=row.get("turn_state"),
+        turn_state_source="registry",
+        undelivered_inbox_depth=depth,
         last_activity_at=row.get("last_activity_at"),
         last_turn_completed_at=row.get("last_turn_completed_at"),
         liveness=_live_liveness(row),
@@ -381,7 +384,8 @@ async def list_live_sessions(
     """
     db = _db(request)
     rows = db.list_live_sessions(worktree_id=worktree_id, include_dead=include_dead)
-    return LiveSessionListResponse(live_sessions=[_to_info(r) for r in rows])
+    depths = registry_inbox_depths(db, rows)
+    return LiveSessionListResponse(live_sessions=[_to_info(r, depths.get(r["session_id"])) for r in rows])
 
 
 @router.get("/resolve", response_model=LiveSessionInfo)
@@ -406,7 +410,7 @@ async def resolve_live_session(handle: str, request: Request, qualified_peer: bo
         raise HTTPException(
             status_code=404, detail="no live session for handle"
         )
-    return _to_info(row)
+    return _to_info(row, registry_inbox_depths(_db(request), [row]).get(row["session_id"]))
 
 
 @router.get("/result-target", response_model=LiveResultTarget)
@@ -429,7 +433,7 @@ async def get_live_session(session_id: str, request: Request) -> LiveSessionInfo
     row = db.get_live_session(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    return _to_info(row)
+    return _to_info(row, registry_inbox_depths(db, [row]).get(row["session_id"]))
 
 
 @router.get(
