@@ -998,15 +998,21 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
     assert cfg_calls[0] == 2
     assert target_other.worktree_id == "wt-xproj-target"
 
-    # 4. Probe-budget check: 3 repairable self-session groups on one record call verify_worktree_active linearly
+    # 4. Probe-budget check: 3 repairable self-session groups on one record run O(1) worktree probes
+    #    and O(N) session probes (not quadratic O(N^2)) across audit + batched apply.
     probe_calls = [0]
+    sess_probe_calls = [0]
 
     def _counting_probe(rec: tracking.WorktreeRecord, strict: bool = True) -> Any:
         probe_calls[0] += 1
         return SimpleNamespace(probes_ok=True, active=False, mux_live=False, mux_probe_ok=True)
 
+    def _counting_sess_probe(_sid: str) -> str:
+        sess_probe_calls[0] += 1
+        return "dead"
+
     monkeypatch.setattr(sessions, "verify_worktree_active", _counting_probe)
-    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "dead")
+    monkeypatch.setattr(session_liveness, "session_liveness", _counting_sess_probe)
     rec_budget = _write_record(
         tdir,
         worktree_id="wt-budget",
@@ -1033,8 +1039,10 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
         session_state_dir=env_setup["state_dir"],
     )
     assert res_budget["applied_count"] == 3
-    # 1 audit probe + 3 per-finding revalidation probes = 4 (linear, not quadratic 12+)
-    assert probe_calls[0] == 4
+    # 1 audit worktree probe + 1 batched apply worktree probe = 2 (O(1), not O(N))
+    assert probe_calls[0] == 2
+    # Bounded linear session probes across audit + batched apply (never quadratic)
+    assert sess_probe_calls[0] <= 12
 
     # 5. Lock TimeoutError on one finding records an unapplied action and continues to apply remaining findings
     rec_busy = _write_record(
@@ -1435,3 +1443,10 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     )
     assert res_pair_arch["applied_count"] == 0
     assert not (tdir / "wt-p-arch" / "closeout-reconcile-audit" / "audit.jsonl").exists()
+    # Legacy-hostname alias for the same paired sibling MUST ALSO fail paired clearability
+    from agent_worktrees import closeout_locality
+
+    alias_ok, _alias_err = closeout_locality.paired_claim_clearable(
+        reloaded_hp, "legacy-hostname/knowledge/wt-p-arch-k",
+    )
+    assert alias_ok is False

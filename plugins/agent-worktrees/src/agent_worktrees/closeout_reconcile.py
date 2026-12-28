@@ -32,9 +32,6 @@ from collections.abc import Iterable
 from contextlib import ExitStack
 import copy
 from dataclasses import dataclass
-from datetime import datetime, timezone
-import hashlib
-import json
 import os
 from pathlib import Path
 import stat
@@ -617,27 +614,9 @@ def _write_backup_and_audit(
     detail: str,
     worktree_id: str,
 ) -> dict[str, str]:
-    now = datetime.now(timezone.utc)
-    stamp = now.strftime("%Y%m%dT%H%M%SZ")
-    digest = hashlib.sha256(original_bytes).hexdigest()[:12]
-    audit_dir = yaml_path.parent / worktree_id / "closeout-reconcile-audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = audit_dir / f"{stamp}-{digest}.yaml.bak"
-    tracking._atomic_write(backup_path, original_bytes)
-    entry = {
-        "schema": SCHEMA,
-        "at": now.isoformat(),
-        "worktree_id": worktree_id,
-        "action": action,
-        "detail": detail,
-        "backup": str(backup_path),
-        "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
-    }
-    audit_log = audit_dir / "audit.jsonl"
-    fd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True) + "\n")
-    return {"backup": str(backup_path), "audit_log": str(audit_log)}
+    return closeout_locality.write_backup_and_audit(
+        yaml_path, original_bytes, schema=SCHEMA, action=action, detail=detail, worktree_id=worktree_id,
+    )
 
 
 def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
@@ -664,6 +643,7 @@ def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
     return (
         record.repo, record.worktree_id, record.worktree_path, record.status,
         record.creation_nonce, record.lifecycle_revision, record.controller_revision,
+        record.pair_id, record.pair_role, record.pair_ref, record.pair_kind,
         record.follow_up, tracking_claims.effective_open_follow_up_count(record), sessions_key,
         getattr(record, "session_backend", None),
         getattr(record, "execution_leg", None),
@@ -687,52 +667,9 @@ def _apply_finding(
     now: float | None = None,
 ) -> dict[str, Any]:
     if finding.kind == "finalized-self-session-claims" and finding.session_id:
-        # Run slow config/mux/process/session probes outside the record lock, then fence under the lock.
-        pre = tracking.load_record(yaml_path)
-        try:
-            receiving_cfg = execution_spaces.project_record_config(pre)
-        except execution_spaces.ExecutionSpaceError as exc:
-            return _unapplied(finding, str(exc))
-        pre_fence = _record_fence(pre)
-        pre_groups = {
-            sid: (claims, repairable, reason)
-            for sid, claims, repairable, reason in _finalized_self_session_groups(
-                pre,
-                session_state_dir=session_state_dir,
-                now=now,
-                target_session_id=finding.session_id,
-            )
-        }
-        pre_group = pre_groups.get(finding.session_id)
-        if pre_group is None or not pre_group[1]:
-            return _unapplied(finding, pre_group[2] if pre_group is not None else "self-session claim group no longer qualifies")
-        expected_refs = tuple(c.ref for c in pre_group[0])
-        with tracking._RecordLock(yaml_path, require_sidecar=True):
-            rec = tracking.load_record(yaml_path)
-            if _record_fence(rec) != pre_fence:
-                return _unapplied(finding, "record changed during observation", rec.worktree_id)
-            try:
-                execution_spaces.require_record_mutation(rec, receiving_cfg)
-            except execution_spaces.ExecutionSpaceError as exc:
-                return _unapplied(finding, str(exc))
-            to_release = [
-                c for c in rec.resources
-                if c.kind == "session" and (c.is_live or c.is_unsettled) and c.ref in expected_refs
-            ]
-            if len(to_release) != len(expected_refs):
-                return _unapplied(finding, "claim group changed during observation", rec.worktree_id)
-            if any(_claim_reserved_or_unverifiable(rec, c) for c in to_release):
-                return _unapplied(finding, "claim group has active or unverifiable handoff reservation", rec.worktree_id)
-            original = yaml_path.read_bytes()
-            audit = _write_backup_and_audit(
-                yaml_path, original, action=finding.kind,
-                detail=f"release {len(to_release)} finalized self-session claim(s) for {finding.session_id}",
-                worktree_id=rec.worktree_id,
-            )
-            for claim in to_release:
-                claim.state = obligations.RELEASED
-            tracking.save_record(rec, yaml_path)
-            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "released_count": len(to_release), **audit}
+        return _apply_self_session_batch(
+            [finding], yaml_path=yaml_path, session_state_dir=session_state_dir, now=now,
+        )[0]
 
     if finding.kind == "cached-terminal-pr-claims":
         pre = tracking.load_record(yaml_path)
@@ -805,9 +742,6 @@ def _apply_finding(
             ]
             if not target_claims:
                 return _unapplied(finding, "claim already settled", rec.worktree_id)
-            pair_ok_locked, pair_err_locked = _paired_claim_clearable(rec, finding.target_ref)
-            if not pair_ok_locked:
-                return _unapplied(finding, pair_err_locked, rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
@@ -882,6 +816,80 @@ def _apply_finding(
     return _unapplied(finding, "unsupported finding")
 
 
+def _apply_self_session_batch(
+    batch: list[CloseoutFinding],
+    *,
+    yaml_path: Path,
+    session_state_dir: Path,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Revalidate and settle all repairable self-session groups on one record in one O(N) pass."""
+    pre = tracking.load_record(yaml_path)
+    try:
+        receiving_cfg = execution_spaces.project_record_config(pre)
+    except execution_spaces.ExecutionSpaceError as exc:
+        return [_unapplied(f, str(exc)) for f in batch]
+    pre_fence = _record_fence(pre)
+    pre_groups = {
+        sid: (claims, repairable, reason)
+        for sid, claims, repairable, reason in _finalized_self_session_groups(
+            pre, session_state_dir=session_state_dir, now=now,
+        )
+    }
+    qualified: list[tuple[CloseoutFinding, tuple[str, ...]]] = []
+    results: list[dict[str, Any]] = []
+    for finding in batch:
+        grp = pre_groups.get(finding.session_id or "")
+        if grp is None or not grp[1]:
+            results.append(_unapplied(finding, grp[2] if grp is not None else "self-session claim group no longer qualifies"))
+        else:
+            qualified.append((finding, tuple(c.ref for c in grp[0])))
+    if not qualified:
+        return results
+    with tracking._RecordLock(yaml_path, require_sidecar=True):
+        rec = tracking.load_record(yaml_path)
+        if _record_fence(rec) != pre_fence:
+            return results + [_unapplied(f, "record changed during observation", rec.worktree_id) for f, _ in qualified]
+        try:
+            execution_spaces.require_record_mutation(rec, receiving_cfg)
+        except execution_spaces.ExecutionSpaceError as exc:
+            return results + [_unapplied(f, str(exc)) for f, _ in qualified]
+        to_apply: list[tuple[CloseoutFinding, list[tracking_claims.ResourceClaim]]] = []
+        for finding, expected_refs in qualified:
+            group_claims = [
+                c for c in rec.resources
+                if c.kind == "session" and (c.is_live or c.is_unsettled) and c.ref in expected_refs
+            ]
+            if len(group_claims) != len(expected_refs):
+                results.append(_unapplied(finding, "claim group changed during observation", rec.worktree_id))
+            elif any(_claim_reserved_or_unverifiable(rec, c) for c in group_claims):
+                results.append(_unapplied(finding, "claim group has active or unverifiable handoff reservation", rec.worktree_id))
+            else:
+                to_apply.append((finding, group_claims))
+        if not to_apply:
+            return results
+        original = yaml_path.read_bytes()
+        sids_desc = ", ".join(f.session_id or "" for f, _ in to_apply)
+        total_claims = sum(len(gc) for _, gc in to_apply)
+        audit = _write_backup_and_audit(
+            yaml_path, original, action="finalized-self-session-claims",
+            detail=f"release {total_claims} finalized self-session claim(s) for {sids_desc}",
+            worktree_id=rec.worktree_id,
+        )
+        for finding, group_claims in to_apply:
+            for claim in group_claims:
+                claim.state = obligations.RELEASED
+            results.append({
+                "worktree_id": rec.worktree_id,
+                "kind": finding.kind,
+                "applied": True,
+                "released_count": len(group_claims),
+                **audit,
+            })
+        tracking.save_record(rec, yaml_path)
+    return results
+
+
 def run_closeout_reconcile(
     *,
     project: str | None = None,
@@ -898,17 +906,30 @@ def run_closeout_reconcile(
 
     actions: list[dict[str, Any]] = []
     if apply:
+        self_batches: dict[tuple[str, str], list[CloseoutFinding]] = {}
+        other_findings: list[CloseoutFinding] = []
         for finding in findings:
             if not finding.repairable:
                 continue
+            if finding.kind == "finalized-self-session-claims" and finding.session_id:
+                self_batches.setdefault((finding.repo, finding.worktree_id), []).append(finding)
+            else:
+                other_findings.append(finding)
+        for key, batch in self_batches.items():
+            rec = by_key.get(key)
+            if rec is None or not rec.yaml_path:
+                actions.extend(_unapplied(f, "tracking record path unavailable") for f in batch)
+                continue
+            try:
+                actions.extend(
+                    _apply_self_session_batch(batch, yaml_path=Path(rec.yaml_path), session_state_dir=state_dir, now=now)
+                )
+            except TimeoutError as exc:
+                actions.extend(_unapplied(f, f"record lock timeout: {exc}") for f in batch)
+        for finding in other_findings:
             rec = by_key.get((finding.repo, finding.worktree_id))
             if rec is None or not rec.yaml_path:
-                actions.append({
-                    "worktree_id": finding.worktree_id,
-                    "kind": finding.kind,
-                    "applied": False,
-                    "reason": "tracking record path unavailable",
-                })
+                actions.append(_unapplied(finding, "tracking record path unavailable"))
                 continue
             try:
                 actions.append(

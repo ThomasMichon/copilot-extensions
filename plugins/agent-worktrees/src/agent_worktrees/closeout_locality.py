@@ -8,6 +8,10 @@ across ``cleanup_disposition`` and ``cross_machine_claim_count``.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -244,15 +248,35 @@ def is_proven_local_self_session_claim(
 
 
 def paired_claim_clearable(record: tracking.WorktreeRecord, claim_ref: str) -> tuple[bool, str]:
-    """Check whether ``claim_ref`` satisfies ``paired_claims.require_clearable``."""
+    """Check whether ``claim_ref`` satisfies ``paired_claims.require_clearable``.
+
+    Compares by target ``(project, worktree_id)`` as well as exact raw ref so
+    legacy-hostname aliases for the paired sibling cannot bypass clearability.
+    """
     from . import paired_claims
 
-    if claim_ref != paired_claims.paired_ref(record):
+    pair_ref = paired_claims.paired_ref(record)
+    if not pair_ref:
         return True, ""
-    try:
-        paired_claims.require_clearable(record, claim_ref)
-    except ValueError as exc:
-        return False, str(exc)
+    same_target = claim_ref == pair_ref
+    if not same_target:
+        p_claim = tracking.parse_claim_ref(claim_ref)
+        p_pair = tracking.parse_claim_ref(pair_ref)
+        if (
+            p_claim is not None
+            and p_pair is not None
+            and p_claim.project == p_pair.project
+            and p_claim.worktree_id == p_pair.worktree_id
+        ):
+            same_target = True
+    if not same_target:
+        return True, ""
+    if not paired_claims.sibling_finalized(record):
+        return (
+            False,
+            f"paired knowledge worktree {pair_ref} must be finalized before its "
+            "worktree claim can be settled, released, removed, or transferred",
+        )
     return True, ""
 
 
@@ -288,3 +312,35 @@ def load_all_local_records(project_hint: str | None) -> list[tracking.WorktreeRe
         except Exception:
             continue
     return records
+
+
+def write_backup_and_audit(
+    yaml_path: Path,
+    original_bytes: bytes,
+    *,
+    schema: str,
+    action: str,
+    detail: str,
+    worktree_id: str,
+) -> dict[str, str]:
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    digest = hashlib.sha256(original_bytes).hexdigest()[:12]
+    audit_dir = yaml_path.parent / worktree_id / "closeout-reconcile-audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = audit_dir / f"{stamp}-{digest}.yaml.bak"
+    tracking._atomic_write(backup_path, original_bytes)
+    entry = {
+        "schema": schema,
+        "at": now.isoformat(),
+        "worktree_id": worktree_id,
+        "action": action,
+        "detail": detail,
+        "backup": str(backup_path),
+        "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
+    }
+    audit_log = audit_dir / "audit.jsonl"
+    fd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    return {"backup": str(backup_path), "audit_log": str(audit_log)}
