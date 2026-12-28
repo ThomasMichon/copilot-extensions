@@ -246,6 +246,7 @@ class _RetentionScope:
 
 
 _DIAGNOSTICS_WARNED = False
+_PRESENTATION_WARNING = "WARNING: installer output forwarding was incomplete.\n"
 
 
 class ChildLaunchError(RuntimeError):
@@ -613,7 +614,7 @@ def _retained_windows(
                     if on_output is not None else None,
                     {"stderr": output_fds["stderr"]} if output_fds and "stderr" in output_fds else None,
                     input_bytes=packet.encode("utf-8"),
-                    presentation_best_effort=diagnostics_path is not None,
+                    presentation_best_effort=True,
                 )
                 capture.wait(
                     timeout, startup_timeout=timeout + 30,
@@ -665,15 +666,14 @@ def _retained_windows(
             raise RuntimeError("installer retention guardian returned invalid completion")
         if outcome["launch_error"] is not None:
             raise ChildLaunchError(f"Installer child could not start: {outcome['launch_error']}")
+        stderr = outcome["stderr"] if capture is None else capture.with_presentation_notice(outcome["stderr"], _PRESENTATION_WARNING)
         if timeout_error is not None or outcome["timed_out"] or (
             execution_deadline is not None and time.monotonic() >= execution_deadline
         ):
             raise ChildTimeoutExpired(
-                argv, timeout, output=outcome["stdout"], stderr=outcome["stderr"],
+                argv, timeout, output=outcome["stdout"], stderr=stderr,
             ) from timeout_error
-        result = subprocess.CompletedProcess(
-            argv, outcome["returncode"], outcome["stdout"], outcome["stderr"],
-        )
+        result = subprocess.CompletedProcess(argv, outcome["returncode"], outcome["stdout"], stderr)
         result.check_returncode()
         return result
     finally:
@@ -841,7 +841,7 @@ def _run_guardian_child(
                 process, procutil, None,
                 {name: sys.stderr.fileno() for name in ("stdout", "stderr")} if streaming else None,
                 archive_fds=archive_fds,
-                presentation_best_effort=getattr(args, "diagnostics_path", None) is not None,
+                presentation_best_effort=True,
             )
             try:
                 capture.wait(
@@ -887,8 +887,8 @@ def _run_guardian_child(
                 warn()
     timed_out = timed_out or (deadline is not None and time.monotonic() >= deadline)
     return {
-        "returncode": process.returncode, "stdout": stdout,
-        "stderr": stderr, "timed_out": timed_out, "launch_error": None,
+        "returncode": process.returncode, "stdout": stdout, "timed_out": timed_out, "launch_error": None,
+        "stderr": stderr if capture is None else capture.with_presentation_notice(stderr, _PRESENTATION_WARNING),
     }
 
 

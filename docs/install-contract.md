@@ -4842,6 +4842,10 @@ budget, and cannot turn an already-exited child's success into a timeout.
 Storage failure retains the original direct-presentation path where possible;
 a lost range is reported rather than overtaken by later output.
 Indefinitely blocked or slow parents can still lose optional live presentation.
+For retained Windows installers, console forwarding is best-effort even when
+archival is disabled. A failed relay is detached and reaped, and incomplete
+forwarding adds a fixed warning to the returned stderr. This warning does not
+replace the producer's exit, readiness, or publication receipt.
 `presentation-loss.json` and
 `COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING=1` distinguish that loss
 from capture failure and preserve the primary native result. These records do

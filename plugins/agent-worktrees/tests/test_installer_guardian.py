@@ -124,6 +124,7 @@ def test_guardian_checks_archive_status_only_for_requested_archives(
         wait=lambda *_args, **_kwargs: None,
         finish=lambda _: ("child output", "child error"),
         deliver=lambda: events.append("delivered"),
+        with_presentation_notice=lambda text, _notice: text,
     )
     if archive_failed is not None:
         capture.archive_failed = archive_failed

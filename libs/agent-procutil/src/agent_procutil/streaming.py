@@ -297,6 +297,12 @@ class SyncProcessOutput:
         self.presentation_incomplete = True
         self._relay_failed = True
 
+    def with_presentation_notice(self, stderr: str, notice: str) -> str:
+        if not self.presentation_incomplete or notice in stderr:
+            return stderr
+        separator = "\n" if stderr and not stderr.endswith("\n") else ""
+        return stderr + separator + notice
+
     def _finish_presentation(self, deadline: float) -> None:
         from ._output_relay import OutputRelayCleanupError
 
