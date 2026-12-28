@@ -1,0 +1,9 @@
+{
+  "comment": "Separate session status presentation from Bridge service startup",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
