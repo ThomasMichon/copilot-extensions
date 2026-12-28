@@ -529,7 +529,7 @@ def emitted_index(candidate: Path) -> Path:
     return candidate / "apps/agent-index"
 
 
-def _emit_materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
+def _materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
     from materialize_launch_wrapper_assets import materialize_into
     from materialize_main import materialize_uv_editable_ref_into
 
@@ -547,6 +547,11 @@ def _emit_materialized_plugin(candidate: Path, name: str, *, packaged_assets: bo
         target = candidate / "libs" / entry.name / "pyproject.toml"
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(entry / "pyproject.toml", target)
+    return app
+
+
+def _emit_materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
+    app = _materialized_plugin(candidate, name, packaged_assets=packaged_assets)
     legacy = _seal(app)
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
@@ -567,6 +572,70 @@ def emitted_codespaces(candidate: Path) -> Path:
 @pytest.fixture
 def emitted_containers(candidate: Path) -> Path:
     return _emit_materialized_plugin(candidate, "agent-containers")
+
+
+@pytest.fixture
+def emitted_dispatch(candidate: Path) -> Path:
+    app = _materialized_plugin(candidate, "agent-dispatch", packaged_assets=True)
+    service = candidate / "services/dispatch"
+    shutil.copytree(ROOT / "services/dispatch", service, ignore=shutil.ignore_patterns("tests"))
+    sibling = candidate / "plugins/agent-pull-requests/pyproject.toml"
+    sibling.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "plugins/agent-pull-requests/pyproject.toml", sibling)
+    legacy = _seal(app), _seal(service)
+    report = applications.materialize(candidate)
+    assert len(report) == 3 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(service)) == legacy
+    return candidate / "apps/agent-dispatch"
+
+
+def test_dispatch_source_app_relocates_without_rewriting_the_service_sibling(
+    candidate: Path, emitted_dispatch: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-dispatch-service"
+    carried = service / "libs/agent-dispatch"
+    source = candidate / "plugins/agent-dispatch"
+    assert (carried / "src/agent_dispatch/client.py").read_bytes() == (
+        source / "src/agent_dispatch/client.py"
+    ).read_bytes()
+    carried_sources = tomllib.loads((carried / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["sources"]
+    assert (carried / carried_sources["agent-configuration-layers"]["path"]
+            / "src/configuration_layers/__init__.py").is_file()
+    assert not (carried / "src/configuration_layers").exists()
+
+    opted_in_service = _tree(service)
+    opted_in = tmp_path / "opted-in"
+    (candidate / "apps").rename(opted_in)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(applications, "_EMBEDDED_SOURCE_APPS",
+                          applications._EMBEDDED_SOURCE_APPS - {"agent-dispatch"})
+        report = applications.materialize(candidate)
+    assert len(report) == 3 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == opted_in_service
+
+    relocated = tmp_path / "relocated-dispatch"
+    (opted_in / emitted_dispatch.name).rename(relocated)
+    original = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    optional = tomllib.loads(
+        (relocated / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["optional-dependencies"]
+    assert optional["replay"] == []
+    assert optional["mcp"] == original["optional-dependencies"]["mcp"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_dispatch/identities/goal-driven.identity.md",
+            "agent_dispatch/service_launchers/bootstrap-capture.exe",
+            "configuration_layers/__init__.py",
+            "repository_policy/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
 
 
 def test_containers_source_app_keeps_provider_role_optional_after_relocation(
@@ -715,6 +784,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
+    "emitted_dispatch",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -814,6 +884,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-bridge", "emitted_bridge", "QUALIFY_BRIDGE_SOURCE_STAGE"),
     ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
+    ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -915,6 +986,24 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert local.returncode == 0, local.stderr
+    if name == "agent-dispatch":
+        client = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; "
+                "from httpx import MockTransport, Response; "
+                "from agent_dispatch.client import DispatchClient; "
+                "assert find_spec('agent_dispatch_service') is None; "
+                "assert find_spec('mcp') is None\n"
+                "def reply(request):\n"
+                "    assert request.method == 'GET' and request.url.path == '/tasks'\n"
+                "    assert request.url.params['repo'] == 'fixture'\n"
+                "    return Response(200, json=[{'id': 'fixture-task'}])\n"
+                "with DispatchClient('http://127.0.0.1', transport=MockTransport(reply)) as client:\n"
+                "    assert client.list(repo='fixture') == [{'id': 'fixture-task'}]\n"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert client.returncode == 0, client.stderr
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 
