@@ -78,7 +78,9 @@ function Invoke-WorktreeTerminalLaunch {
         [Parameter(Mandatory)][string]$Executable,
         [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments,
         [string[]]$QueryArguments = @(),
-        [string]$Package = ''
+        [string]$Package = '',
+        [switch]$HasObjectInput,
+        [AllowEmptyCollection()][object[]]$ObjectInput = @()
     )
 
     # Native failures remain exit results, matching the previous child shell.
@@ -86,8 +88,13 @@ function Invoke-WorktreeTerminalLaunch {
 
     $inherited = $env:CE_TERMINAL_LAUNCH
     Remove-Item Env:CE_TERMINAL_LAUNCH -ErrorAction SilentlyContinue
-    if ([Console]::IsInputRedirected -and -not $inherited) {
-        & $Executable @Arguments
+    if (($HasObjectInput -or [Console]::IsInputRedirected) -and -not $inherited) {
+        if ($HasObjectInput) {
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $ObjectInput | & $Executable @Arguments
+        } else {
+            & $Executable @Arguments
+        }
         return
     }
     try {
@@ -109,7 +116,12 @@ function Invoke-WorktreeTerminalLaunch {
         if ($inherited -or -not $supported) {
             try {
                 if ($supported) { $env:CE_TERMINAL_LAUNCH = $inherited }
-                & $Executable @Arguments
+                if ($HasObjectInput) {
+                    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+                    $ObjectInput | & $Executable @Arguments
+                } else {
+                    & $Executable @Arguments
+                }
             } finally { Remove-Item Env:CE_TERMINAL_LAUNCH -ErrorAction SilentlyContinue }
             return
         }

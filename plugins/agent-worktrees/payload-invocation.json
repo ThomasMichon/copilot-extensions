@@ -13,6 +13,7 @@
   "noSelfProvisionEnv": "AGENT_WORKTREES_NO_SELFPROVISION",
   "payloadRootEnv": "AGENT_WORKTREES_PAYLOAD_ROOT",
   "bootTraceLogFile": "logs/activity.jsonl",
+  "powershellPipelineInput": true,
   "purpose": "Manage worktrees and project lifecycle",
   "payloadDispatcher": {
     "posix": "scripts/invoke-payload-runtime.sh",
