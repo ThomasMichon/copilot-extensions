@@ -221,3 +221,98 @@ def test_pending_installation_local_bindings_and_frontdoor_proof_accept_extended
     (other_root / removal.FRONTDOOR_PROOF).write_text(json.dumps(proof_doc), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid Manager frontdoor publication proof"):
         removal._read_frontdoor_proof(other_root, publication)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length rollback journal paths")
+def test_retire_backup_unsettled_replacement_resolves_selector_disposition_with_extended_root(
+    tmp_path: Path,
+) -> None:
+    """Interrupted replacement recovery with settled=False must resolve selector
+    disposition when the journal carries \\?\\ paths and recovery passes plain paths."""
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    root = tmp_path / "apps" / "worktree-manager"
+    bin_dir = tmp_path / "local-bin"
+    root.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    plain_root = Path(_as_plain_windows(root))
+    extended_root = _as_extended_windows(root)
+
+    (plain_root / "current-version").write_bytes(b"0.20.79-dev1\n")
+    (plain_root / "last-known-good").write_bytes(b"0.20.79-dev1\n")
+    selectors_before = {
+        name: asdict(publication.state_path(plain_root / name))
+        for name in ("current-version", "last-known-good")
+    }
+
+    launcher = bin_dir / "worktree-manager.cmd"
+    launcher.write_bytes(b"@echo old\r\n")
+    plain_target = Path(_as_plain_windows(launcher))
+    original = publication.state_path(plain_target)
+    assert original is not None
+    backup = bin_dir / f".{launcher.name}.{'b' * 32}.rollback"
+    os.link(plain_target, backup)
+
+    # Simulate an interrupted replacement: launcher now holds new content while
+    # selectors still point to the prior generation.
+    plain_target.unlink()
+    plain_target.write_bytes(b"@echo new\r\n")
+    replacement = publication.state_path(plain_target)
+    assert replacement is not None
+
+    record: dict[str, Any] = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": _as_extended_windows(plain_target),
+        "backup": backup.name,
+        "original": asdict(original),
+        "replacement": asdict(replacement),
+        "root": extended_root,
+        "generation": "0.20.80-dev1",
+        "selectors": selectors_before,
+    }
+    recovery._write_journal(plain_target, record, publication)
+
+    # Unsettled recovery with plain_root must recognize the extended root in
+    # selector_disposition(), roll back to the original backup, and retire the journal.
+    recovery._retire_backup(plain_target, publication, root=plain_root, settled=False)
+    assert plain_target.read_bytes() == b"@echo old\r\n"
+    assert not recovery._journal(plain_target).exists()
+    assert not backup.exists()
+
+    # Committed-selector path (commit_only=True, as used by committed-proof restoration)
+    # also accepts mixed-prefix roots and still rejects mismatched roots.
+    plain_target.write_bytes(b"@echo committed\r\n")
+    committed_state = publication.state_path(plain_target)
+    assert committed_state is not None
+    (plain_root / "current-version").write_bytes(b"0.20.80-dev1\n")
+    (plain_root / "last-known-good").write_bytes(b"0.20.80-dev1\n")
+    committed_record = {
+        **record,
+        "replacement": asdict(committed_state),
+    }
+    from worktree_manager.self_install_selector_recovery import selector_disposition
+
+    assert (
+        selector_disposition(
+            plain_target,
+            plain_root,
+            committed_record,
+            publication,
+            unpublished=False,
+            resume_cutover=lambda *_: False,
+            commit_only=True,
+        )
+        == "commit"
+    )
+    other_root = tmp_path / "apps" / "other-manager"
+    other_root.mkdir(parents=True)
+    with pytest.raises(ValueError, match="no attributable selector outcome"):
+        selector_disposition(
+            plain_target,
+            other_root,
+            committed_record,
+            publication,
+            unpublished=False,
+            resume_cutover=lambda *_: False,
+            commit_only=True,
+        )
+

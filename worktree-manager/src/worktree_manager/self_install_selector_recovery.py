@@ -10,6 +10,8 @@ from types import ModuleType
 from typing import Any, Literal
 import uuid
 
+from ._windows_paths import same_extended_path, strip_extended_path
+
 SELECTORS = ("current-version", "last-known-good")
 Disposition = Literal["commit", "rollback", "resume"]
 
@@ -24,7 +26,7 @@ def selector_disposition(
 ) -> Disposition:
     selectors, generation = record.get("selectors"), record.get("generation")
     if (
-        root is None or record.get("root") != str(root) or not isinstance(generation, str)
+        root is None or not same_extended_path(record.get("root"), root) or not isinstance(generation, str)
         or not isinstance(selectors, dict) or set(selectors) != set(SELECTORS)
         or "replacement" not in record
     ):
@@ -76,15 +78,19 @@ def _recover_selector_receipts(
     publication: ModuleType, resume_cutover: Callable[[], bool], *, commit_only: bool,
 ) -> Disposition:
     bound, entries = publication.read_context(workspace / "context.json")
-    paths = {name: root / name for name in SELECTORS}
-    if bound != root or set(entries) != set(paths.values()):
+    if strip_extended_path(bound) != strip_extended_path(root):
+        raise ValueError("Manager selector recovery context changed")
+    paths = {name: bound / name for name in SELECTORS}
+    if set(entries) != set(paths.values()):
         raise ValueError("Manager selector recovery context changed")
     for name, target in paths.items():
         backup, state = entries[target]
         original = before[name]
         if (state is None) != (original is None) or (
-            original is not None and (backup != workspace / f"before.{SELECTORS.index(name)}"
-                                      or state.digest != original.digest or state.size != original.size)
+            original is not None and (
+                strip_extended_path(backup) != strip_extended_path(workspace / f"before.{SELECTORS.index(name)}")
+                or state.digest != original.digest or state.size != original.size
+            )
         ):
             raise ValueError("Manager selector preimage differs from its rollback context")
     receipts = sorted(path for path in workspace.glob("*.jsonl") if re.fullmatch(
@@ -94,7 +100,7 @@ def _recover_selector_receipts(
         raise ValueError("Manager selector outcome is ambiguous; retained receipt scope is unavailable")
     forward: dict[Path, list[Any]] = {}
     proofs = publication._proofs(
-        receipts, root, entries, [[str(path), digest] for path in paths.values()],
+        receipts, bound, entries, [[str(path), digest] for path in paths.values()],
         recovery_only=True, selector_proofs=forward,
     )
     for path in receipts:
@@ -102,7 +108,7 @@ def _recover_selector_receipts(
             continue
         records = publication._read_json(path, lines=True, recovery_only=True)
         if records[-1].get("kind") == "finish" and records[-1].get("outcome") == "success":
-            written = publication.read_receipt(path, root, set(entries))
+            written = publication.read_receipt(path, bound, set(entries))
             if all(current[name] is not None and current[name].digest == digest
                    and current[name] in written.get(target, ()) for name, target in paths.items()):
                 return "commit"
@@ -123,6 +129,6 @@ def _recover_selector_receipts(
     if resume_cutover():
         return "resume"
     output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
-    if publication._recover_uncontested_locked(root, entries, proofs, output, baseline, selector_proofs=forward):
+    if publication._recover_uncontested_locked(bound, entries, proofs, output, baseline, selector_proofs=forward):
         raise ValueError("Manager selector outcome changed during recovery")
     return "rollback"
