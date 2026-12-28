@@ -21,7 +21,7 @@ import uuid
 
 from ._windows_paths import extended_path_key, same_extended_path
 from .self_install_frontdoor_files import open_transaction_stage
-from .self_install_selector_recovery import Disposition, SELECTORS, selector_disposition
+from .self_install_selector_recovery import Disposition, SELECTORS, same_incumbent_route, selector_disposition
 
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
@@ -399,7 +399,10 @@ def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publica
         ):
             return False
         raise _UnreadyCutover(endpoint if active is not None and current != before else None, table, current)
-    if current != before or _route_state(root, publication) != current:
+    if (
+        current != before
+        and not same_incumbent_route(root, generation, record, publication, table, current, _route_state)
+    ) or _route_state(root, publication) != current:
         raise ValueError("Manager cutover routing changed; rollback evidence preserved")
     return False
 

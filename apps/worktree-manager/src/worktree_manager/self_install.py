@@ -655,6 +655,7 @@ from .self_install_recovery import (
 )
 from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
 from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
+from .self_install_selector_recovery import check_settled_custody_error
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -1024,58 +1025,59 @@ def self_install(
             ("application", _application), ("native_wheel_inputs", _native_wheel_inputs),
         ) if value is not None}
         with ExitStack() as custody:
+            custody_entered = False
             if os.name == "nt" and os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") != "1":
                 if custody.enter_context(installer._installation_custody()) is None:
                     raise RuntimeError("Manager construction requires live installation custody")
-            if application_slot is not None:
-                script = application_slot / "install.py"
-                spec = importlib.util.spec_from_file_location("_manager_application_install", script)
-                if spec is None or spec.loader is None:
-                    raise RuntimeError("Manager application install entry is unavailable")
-                application = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = application
-                spec.loader.exec_module(application)
-                record = application._application(application_slot)
-                if record["name"] != "worktree-manager":
-                    raise RuntimeError("Running application is not Manager")
-                reused = installer.runtime.is_complete(r, slot.name)
-                _, unchanged = custody.enter_context(application._qualified(slot, record))
-                if stage_only:
-                    return cast(SelfInstallResult, installer.stage_application(r, slot, version, unchanged))
+                custody_entered = True
+            try:
+                with ExitStack() as resources:
+                    if application_slot is not None:
+                        script = application_slot / "install.py"
+                        spec = importlib.util.spec_from_file_location("_manager_application_install", script)
+                        if spec is None or spec.loader is None:
+                            raise RuntimeError("Manager application install entry is unavailable")
+                        application = importlib.util.module_from_spec(spec)
+                        sys.modules[spec.name] = application
+                        spec.loader.exec_module(application)
+                        record = application._application(application_slot)
+                        if record["name"] != "worktree-manager":
+                            raise RuntimeError("Running application is not Manager")
+                        reused = installer.runtime.is_complete(r, slot.name)
+                        _, unchanged = resources.enter_context(application._qualified(slot, record))
+                        if stage_only:
+                            return cast(SelfInstallResult, installer.stage_application(r, slot, version, unchanged))
 
-                def before_publish() -> dict[Path, bytes | None] | None:
-                    unchanged()
-                    return _before_publish() if _before_publish is not None else None
+                        def before_publish() -> dict[Path, bytes | None] | None:
+                            unchanged()
+                            return _before_publish() if _before_publish is not None else None
 
-                return _complete_slot(
-                    slot, slot, version, r, previous=previous,
-                    was_current=was_current, reused=reused, before_publish=before_publish,
-                    after_activate=_after_activate or (
-                        lambda selected: installer._activate_after_bootstrap_update(
-                            r, selected, start_if_missing=True,
+                        return _complete_slot(
+                            slot, slot, version, r, previous=previous,
+                            was_current=was_current, reused=reused, before_publish=before_publish,
+                            after_activate=_after_activate or (
+                                lambda selected: installer._activate_after_bootstrap_update(r, selected, start_if_missing=True)
+                            ),
+                            transactional_activation=True,
                         )
-                    ),
-                    transactional_activation=True,
-                )
-            ready = custody.enter_context(installer.candidate(pd, r, assemble=_copy_payload, **candidate_options))
-            slot = ready.slot
-            if stage_only:
-                installer.verify_stage_readiness(r, ready, wheel_inputs=_wheel_inputs)
-                return SelfInstallResult(
-                    version=version, action="staged", root=str(r), slot=str(slot), marker=slot.name,
-                )
-            return _complete_candidate(
-                ready, pd, r, previous=previous,
-                was_current=was_current or ((_wheel_inputs is not None or _native_wheel_inputs is not None) and previous == slot.name),
-                before_publish=_before_publish, after_activate=_after_activate,
-                transactional_activation=_transactional_activation,
-            )
+                    ready = resources.enter_context(installer.candidate(pd, r, assemble=_copy_payload, **candidate_options))
+                    slot = ready.slot
+                    if stage_only:
+                        installer.verify_stage_readiness(r, ready, wheel_inputs=_wheel_inputs)
+                        return SelfInstallResult(version=version, action="staged", root=str(r), slot=str(slot), marker=slot.name)
+                    return _complete_candidate(
+                        ready, pd, r, previous=previous,
+                        was_current=was_current or ((_wheel_inputs is not None or _native_wheel_inputs is not None) and previous == slot.name),
+                        before_publish=_before_publish, after_activate=_after_activate,
+                        transactional_activation=_transactional_activation,
+                    )
+            except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                check_settled_custody_error(error, custody_entered=custody_entered, raise_errors=_raise_candidate_errors)
+                return SelfInstallResult(version=version, action="error", root=str(r), slot=str(slot), reason=str(error))
     except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        if _raise_candidate_errors:
+        if _raise_candidate_errors or any(base.__name__ == "ParticipantError" for base in type(error).__mro__):
             raise
-        return SelfInstallResult(
-            version=version, action="error", root=str(r), slot=str(slot), reason=str(error),
-        )
+        return SelfInstallResult(version=version, action="error", root=str(r), slot=str(slot), reason=str(error))
 
 
 @dataclass(frozen=True)
