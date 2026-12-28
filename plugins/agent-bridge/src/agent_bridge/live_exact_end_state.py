@@ -144,6 +144,59 @@ def live_registration_guard(session_id: str | None, worktree_id: str | None) -> 
         yield
 
 
+def _ensure_stopped_incarnations_table(conn: Any) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS live_stopped_incarnations ("
+        "session_id TEXT PRIMARY KEY, pid INTEGER, process_started_at REAL, stopped_at REAL NOT NULL)"
+    )
+
+
+def _matches_stopped_incarnation(
+    stopped_pid: object,
+    stopped_started: object,
+    new_pid: object,
+    new_started: object,
+) -> bool:
+    """True when a registration cannot prove a distinct process incarnation from a stopped one."""
+    if isinstance(new_pid, int) and isinstance(stopped_pid, int) and new_pid != stopped_pid:
+        return False
+    if (
+        isinstance(new_started, (int, float))
+        and isinstance(stopped_started, (int, float))
+        and abs(float(new_started) - float(stopped_started)) >= PROCESS_START_TOLERANCE_SECONDS
+    ):
+        return False
+    return True
+
+
+def _check_and_clear_stopped_incarnation(
+    db: Database, session_id: str, new_pid: object, new_started: object,
+) -> bool:
+    """Return True if ``(new_pid, new_started)`` matches an exact-stopped incarnation (reject)."""
+    has_table = db.execute_read(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_stopped_incarnations'",
+    )
+    if not has_table:
+        return False
+    rows = db.execute_read(
+        "SELECT pid, process_started_at FROM live_stopped_incarnations WHERE session_id=?",
+        (session_id,),
+    )
+    if not rows:
+        return False
+    stopped = rows[0]
+    if _matches_stopped_incarnation(
+        stopped["pid"], stopped["process_started_at"], new_pid, new_started,
+    ):
+        return True
+    # Confirmed genuinely new resumed process incarnation: clear stale stopped marker.
+    db.execute_write(
+        "DELETE FROM live_stopped_incarnations WHERE session_id=?",
+        (session_id,),
+    )
+    return False
+
+
 def register_live_session_fenced(
     db: Database, session_id: str, **kwargs: Any,
 ) -> str:
@@ -154,6 +207,8 @@ def register_live_session_fenced(
     new_started = kwargs.get("process_started_at")
     with live_registration_guard(session_id, wt_str):
         raise_if_live_end_fenced(session_id=session_id, worktree_id=wt_str)
+        if _check_and_clear_stopped_incarnation(db, session_id, new_pid, new_started):
+            return "taken-over"
         prior = get_live_session_exact(db, session_id)
         status = db.register_live_session(session_id, **kwargs)
         if status == "live" and prior is not None:
@@ -534,7 +589,27 @@ def retire_live_session_exact(
                     "OR target_session_id=?",
                     (session_id, session_id),
                 )
-            elif release_assignment:
+            if not release_assignment:
+                # Preserve exact stopped-incarnation evidence so a delayed heartbeat from
+                # the stopped process cannot recreate it as live after the fence lifts,
+                # while still allowing a genuinely new resumed incarnation to register.
+                _ensure_stopped_incarnations_table(conn)
+                stopped_pid = (
+                    int(row["pid"])
+                    if row is not None and row["pid"] is not None
+                    else pid
+                )
+                stopped_started = (
+                    float(row["process_started_at"])
+                    if row is not None and row["process_started_at"] is not None
+                    else process_started_at
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO live_stopped_incarnations "
+                    "(session_id, pid, process_started_at, stopped_at) VALUES (?, ?, ?, ?)",
+                    (session_id, stopped_pid, stopped_started, now),
+                )
+            elif row is None:
                 # If the CLI deregistered itself during graceful exit, record an explicit
                 # terminal 'taken-over' tombstone so a delayed heartbeat/registration cannot
                 # resurrect the ended session or recreate its released placement assignment.

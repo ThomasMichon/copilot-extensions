@@ -185,26 +185,54 @@ def test_live_exact_stop_preserves_placement_assignment_and_reservation(
             "/api/v1/live-sessions/cli-native-1/stop/exact",
             json={"worktree_id": "wt-cli-1"},
         )
-    assert resp.status_code == 200
-    assert resp.json() == {
-        "session_id": "cli-native-1",
-        "native_session_id": "cli-native-1",
-        "worktree_id": "wt-cli-1",
-        "status": "stopped",
-        "host_reclaimed": False,
-        "history_preserved": True,
-        "dry_run": False,
-        "would_stop": None,
-        "already_gone": False,
-        "method": "graceful",
-    }
-    assert live_state.get_live_session_exact(tmp_db, "cli-native-1") is None
-    assignments = tmp_db.execute_read(
-        "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
-        ("wt-cli-1",),
-    )
-    assert [r["session_id"] for r in assignments] == ["cli-native-1"]
-    assert tmp_db.get_cli_mode_reservation("wt-cli-1") is not None
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "session_id": "cli-native-1",
+            "native_session_id": "cli-native-1",
+            "worktree_id": "wt-cli-1",
+            "status": "stopped",
+            "host_reclaimed": False,
+            "history_preserved": True,
+            "dry_run": False,
+            "would_stop": None,
+            "already_gone": False,
+            "method": "graceful",
+        }
+        assert live_state.get_live_session_exact(tmp_db, "cli-native-1") is None
+        assignments = tmp_db.execute_read(
+            "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
+            ("wt-cli-1",),
+        )
+        assert [r["session_id"] for r in assignments] == ["cli-native-1"]
+        assert tmp_db.get_cli_mode_reservation("wt-cli-1") is not None
+
+        # Delayed registration from the SAME stopped incarnation is rejected (409 taken-over).
+        late_same = api.post(
+            "/api/v1/live-sessions",
+            json={
+                "session_id": "cli-native-1",
+                "worktree_id": "wt-cli-1",
+                "pid": 12345,
+                "process_started_at": 1700000000.0,
+            },
+        )
+        assert late_same.status_code == 409
+        assert late_same.json()["detail"]["reason"] == "taken-over"
+        assert live_state.get_live_session_exact(tmp_db, "cli-native-1") is None
+
+        # A genuinely new resumed process incarnation is allowed to resume normally.
+        resumed = api.post(
+            "/api/v1/live-sessions",
+            json={
+                "session_id": "cli-native-1",
+                "worktree_id": "wt-cli-1",
+                "pid": 99999,
+                "process_started_at": 1700000900.0,
+            },
+        )
+        assert resumed.status_code == 200
+        resumed_row = live_state.get_live_session_exact(tmp_db, "cli-native-1")
+        assert resumed_row is not None and resumed_row["status"] == "live" and resumed_row["pid"] == 99999
 
 
 def test_live_exact_end_clears_assignment_even_if_cli_deregistered_during_graceful_exit(
