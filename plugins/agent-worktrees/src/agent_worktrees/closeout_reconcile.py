@@ -46,7 +46,6 @@ from . import (
     execution_spaces,
     git_ops,
     git_repository_environment,
-    installer as inst,
     obligations,
     output,
     session_lease,
@@ -61,7 +60,9 @@ from .closeout_locality import (
     clear_locality_cache as clear_locality_cache,
     is_proven_local_machine_alias as is_proven_local_machine_alias,
     is_reparse_or_symlink as _is_reparse_or_symlink,
+    load_all_local_records as _load_all_local_records,
     local_record_path as _local_record_path,
+    paired_claim_clearable as _paired_claim_clearable,
     safe_token as _safe_token,
     target_worktree_is_proven_local as target_worktree_is_proven_local,
 )
@@ -178,10 +179,19 @@ def _worktree_positively_inactive(
     leg = tracking.derive_execution_leg(record)
     if leg is not None and leg.state in {"active", "unknown"}:
         return False, f"worktree has {leg.state} hosted session"
+    absent_ids = verified_absent_session_ids
+    if not absent_ids and session_state_dir is not None and record.sessions:
+        absent_ids, _ = _verified_absent_inactive_sessions(
+            record, session_state_dir=session_state_dir,
+        )
     for entry in record.sessions:
-        pid_dead, pid_reason = _recorded_pid_positively_dead(entry)
-        if not pid_dead:
-            return False, pid_reason
+        if entry.session_id in absent_ids:
+            continue
+        sess_ok, sess_reason = _session_positively_inactive(
+            entry.session_id, dir_absent=False, entry=entry,
+        )
+        if not sess_ok:
+            return False, sess_reason
     try:
         live = sessions.verify_worktree_active(record, strict=True)
     except Exception as exc:
@@ -194,11 +204,6 @@ def _worktree_positively_inactive(
         return True, ""
     if not getattr(live, "mux_probe_ok", True):
         return False, "mux presence probe unavailable"
-    absent_ids = verified_absent_session_ids
-    if not absent_ids and session_state_dir is not None and record.sessions:
-        absent_ids, _ = _verified_absent_inactive_sessions(
-            record, session_state_dir=session_state_dir,
-        )
     if absent_ids and record.sessions:
         remaining = [
             entry for entry in record.sessions
@@ -551,6 +556,9 @@ def audit_closeout(
                 continue
             if child.repo != parsed.project or child.worktree_id != parsed.worktree_id:
                 continue
+            pair_ok, _pair_err = _paired_claim_clearable(rec, claim.ref)
+            if not pair_ok:
+                continue
             at_rest, reason = _child_positively_at_rest(child, session_state_dir=state_dir)
             if at_rest:
                 findings.append(
@@ -763,6 +771,9 @@ def _apply_finding(
             return _unapplied(finding, "child ledger identity mismatch")
         if not target_worktree_is_proven_local(parsed, pre_parent, use_cache=False):
             return _unapplied(finding, "child target is no longer proven local")
+        pair_ok, pair_err = _paired_claim_clearable(pre_parent, finding.target_ref)
+        if not pair_ok:
+            return _unapplied(finding, pair_err)
         try:
             receiving_cfg = execution_spaces.project_record_config(pre_parent)
         except execution_spaces.ExecutionSpaceError as exc:
@@ -790,6 +801,12 @@ def _apply_finding(
             ]
             if not target_claims:
                 return _unapplied(finding, "claim already settled", rec.worktree_id)
+            from . import paired_claims, tracking_lookup
+
+            if finding.target_ref == paired_claims.paired_ref(rec) and not (
+                child.status == "finalized" and tracking_lookup.reciprocal_pair_subjects(rec, child)
+            ):
+                return _unapplied(finding, "paired knowledge worktree claim is not clearable", rec.worktree_id)
             original = yaml_path.read_bytes()
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
@@ -862,37 +879,6 @@ def _apply_finding(
         return {"worktree_id": saved_rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
 
     return _unapplied(finding, "unsupported finding")
-
-
-def _load_all_local_records(project_hint: str | None) -> list[tracking.WorktreeRecord]:
-    seen: set[str] = set()
-    records: list[tracking.WorktreeRecord] = []
-    project_names: list[str] = []
-    if project_hint:
-        project_names.append(project_hint)
-    try:
-        reg = inst.read_projects_registry()
-        for name in sorted((reg.get("projects") or {}).keys()):
-            if isinstance(name, str) and cfg._PROJECT_NAME_RE.fullmatch(name) and name not in project_names:
-                project_names.append(name)
-    except Exception:
-        pass
-    for proj in project_names:
-        try:
-            tdir = cfg.project_dir(proj) / "worktrees"
-        except Exception:
-            continue
-        if not tdir.is_dir():
-            continue
-        key = str(tdir.resolve())
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            records.extend(tracking.list_records(tdir))
-        except Exception:
-            continue
-    return records
 
 
 def run_closeout_reconcile(

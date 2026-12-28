@@ -241,3 +241,50 @@ def is_proven_local_self_session_claim(
     if record.session_entry(parsed.session) is None:
         return False
     return is_proven_local_machine_alias(parsed.machine, record)
+
+
+def paired_claim_clearable(record: tracking.WorktreeRecord, claim_ref: str) -> tuple[bool, str]:
+    """Check whether ``claim_ref`` satisfies ``paired_claims.require_clearable``."""
+    from . import paired_claims
+
+    if claim_ref != paired_claims.paired_ref(record):
+        return True, ""
+    try:
+        paired_claims.require_clearable(record, claim_ref)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def load_all_local_records(project_hint: str | None) -> list[tracking.WorktreeRecord]:
+    """Load non-duplicate tracking records across all registered local projects."""
+    from . import installer as inst
+
+    seen: set[str] = set()
+    records: list[tracking.WorktreeRecord] = []
+    project_names: list[str] = []
+    if project_hint:
+        project_names.append(project_hint)
+    try:
+        reg = inst.read_projects_registry()
+        for name in sorted((reg.get("projects") or {}).keys()):
+            if isinstance(name, str) and cfg._PROJECT_NAME_RE.fullmatch(name) and name not in project_names:
+                project_names.append(name)
+    except Exception:
+        pass
+    for proj in project_names:
+        try:
+            tdir = cfg.project_dir(proj) / "worktrees"
+        except Exception:
+            continue
+        if not tdir.is_dir():
+            continue
+        key = str(tdir.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            records.extend(tracking.list_records(tdir))
+        except Exception:
+            continue
+    return records

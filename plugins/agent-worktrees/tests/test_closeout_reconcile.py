@@ -1364,3 +1364,65 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     )
     assert res_dup["applied_count"] == 0
     assert all(c.state == obligations.ACTIVE for c in tracking.load_record(tdir / "wt-dup-pr.yaml").resources)
+
+    # 6. Registered session with live lock, foreign workspace CWD, and pid=None MUST veto inactivity
+    foreign_cwd_child = _write_record(
+        tdir,
+        worktree_id="wt-live-foreign-cwd",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-live-foreign-cwd",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-foreign-live", started_at="2026-12-01T00:00:00", pid=None)],
+    )
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False, mux_live=False, mux_probe_ok=True),
+    )
+    monkeypatch.setattr(
+        session_liveness,
+        "session_liveness",
+        lambda sid: "live" if sid == "sess-foreign-live" else "dead",
+    )
+    ok_fc, reason_fc = cr._worktree_positively_inactive(foreign_cwd_child, session_state_dir=env_setup["state_dir"])
+    assert ok_fc is False
+    assert "live" in reason_fc
+
+    # 7. Archived/non-reciprocal paired sibling MUST NOT emit repairable claim or write audit entry
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "dead")
+    know_tdir = env_setup["home"] / ".knowledge" / "worktrees"
+    arch_sib = _write_record(
+        know_tdir,
+        worktree_id="wt-p-arch-k",
+        repo="knowledge",
+        worktree_path=env_setup["wt_root"] / "wt-p-arch-k",
+        status="archived",
+    )
+    harness_p = _write_record(
+        tdir,
+        worktree_id="wt-p-arch",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-p-arch",
+        status="active",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="alias-host/knowledge/wt-p-arch-k",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    harness_p.pair_id = "pair-arch"
+    harness_p.pair_role = "harness"
+    harness_p.pair_kind = "worktree"
+    harness_p.pair_ref = "alias-host/knowledge/wt-p-arch-k"
+    tracking.save_record(harness_p, tdir / "wt-p-arch.yaml")
+    reloaded_hp = tracking.load_record(tdir / "wt-p-arch.yaml")
+    res_pair_arch = cr.run_closeout_reconcile(
+        records=[reloaded_hp, arch_sib],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_pair_arch["applied_count"] == 0
+    assert not (tdir / "wt-p-arch" / "closeout-reconcile-audit" / "audit.jsonl").exists()
