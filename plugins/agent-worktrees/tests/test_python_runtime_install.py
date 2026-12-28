@@ -181,6 +181,112 @@ def test_cli_preserves_settled_refusal_as_a_nonzero_result(driver: ModuleType, t
     assert json.loads(path.read_text()) == result
 
 
+@pytest.mark.parametrize("mode", [
+    "plain", "profile", "refused", "wrong-source", "managed", "foreign", "implicit-incumbent", "policy-reread",
+])
+def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
+    driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    root, payload, home = (tmp_path / name for name in ("runtime", "payload", "home"))
+    for directory in (root, payload, home):
+        directory.mkdir()
+    (tmp_path / "marketplace.json").write_text(json.dumps({
+        "name": "fixture", "plugins": [{"name": "agent-worktrees", "source": "payload"}],
+    }), encoding="utf-8")
+    for name in (
+        "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
+        "COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    governance = driver.governance_types
+    args = {
+        "legacy_root": root, "payload_root": payload, "plugin_id": "agent-worktrees",
+        "durable_home": home / ".copilot-extensions", "project_root": None,
+    }
+    helper = governance._installation_context()
+    state = helper.resolve_runtime_deployment(**args)
+    owner = helper._deployment_owner(state, args)
+    if mode == "foreign":
+        owner["runtimeRoot"] = str(tmp_path / "other")
+    if mode != "plain":
+        profile_settings: dict[str, Any] = {"allowSourceFallback": False}
+        if mode == "implicit-incumbent":
+            (root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+        else:
+            profile_settings["backend"] = "cpu"
+        (root / helper.RUNTIME_DEPLOYMENT_FILE).write_text(json.dumps({
+            "schema": helper.RUNTIME_DEPLOYMENT_SCHEMA, "version": 1, "owner": owner,
+            "managed": mode == "managed", "runtimeProfiles": profile_settings,
+        }), encoding="utf-8")
+
+    if mode == "policy-reread":
+        with monkeypatch.context() as patch:
+            patch.setattr(governance.importlib.util, "spec_from_file_location", Mock(
+                side_effect=AssertionError("Repeated installation-context code load"),
+            ))
+            selected = governance.ordinary_profile_route(root, payload)
+            assert selected is not None
+            assert governance.ordinary_profile_route(root, payload) == selected
+            policy_path = root / helper.RUNTIME_DEPLOYMENT_FILE
+            updated = json.loads(policy_path.read_text(encoding="utf-8"))
+            updated["runtimeProfiles"]["allowSourceFallback"] = True
+            policy_path.write_text(json.dumps(updated), encoding="utf-8")
+            actual = governance.ordinary_profile_route(root, payload)
+            assert actual is not None and actual[0] == selected[0]
+            assert actual[1]["selection"]["allowSourceFallback"] is True
+            assert actual[1]["policyId"] != selected[1]["policyId"]
+        return
+
+    source = object()
+    pin = {"runtime_version": "2.0.0", "runtime_source": {"fixture": "selected-origin"}}
+    monkeypatch.setattr(driver.runtime_source, "payload_package_version", lambda *_: "2.0.0")
+    monkeypatch.setattr(driver.runtime_source, "read_source_identity", lambda *_, **__: source)
+    monkeypatch.setattr(driver.runtime_source, "manifest_fields", lambda value: pin if value is source else {})
+    refusal = driver.install_driver.refusal_result(
+        "2.0.0", driver.InstallationRefused("candidate rolled back"), committed=False,
+    )
+    calls = []
+
+    def retained(**kwargs: Any) -> dict[str, Any]:
+        calls.append("retained")
+        assert kwargs["installation"] == args
+        assert kwargs["policy"]["owner"] == owner
+        assert kwargs["policy"]["selection"]["allowSourceFallback"] is False
+        assert kwargs["expected_source_identity"] == pin
+        assert kwargs["recover_adopted_manager"] is True
+        return refusal if mode == "refused" else {"profile": True}
+
+    def plain(*_args: object, **_kwargs: object) -> dict[str, bool]:
+        calls.append("plain")
+        assert mode in {"plain", "managed", "foreign"}
+        if mode != "plain":
+            driver.Governance(root, payload)
+        return {"plain": True}
+
+    monkeypatch.setitem(sys.modules, "runtime_install_admission", SimpleNamespace(install_ordinary_profile=retained))
+    monkeypatch.setattr(driver, "install", plain)
+    result = tmp_path / "result.json"
+    argv = [
+        "--root", str(root), "--plugin", str(payload), "--payload", str(payload),
+        "--uv", str(tmp_path / "uv"), "--base-python", sys.executable, "--result", str(result),
+        "--expected-source-identity", json.dumps({} if mode == "wrong-source" else pin),
+        "--recover-adopted-manager",
+    ]
+    if mode in {"wrong-source", "managed", "foreign", "implicit-incumbent"}:
+        message = "explicit CPU backend" if mode == "implicit-incumbent" else None
+        with pytest.raises(driver.InstallationRefused, match=message):
+            driver.main(argv)
+        assert not result.exists()
+        assert calls == ([] if mode in {"wrong-source", "implicit-incumbent"} else ["plain"])
+    else:
+        assert driver.main(argv) == (1 if mode == "refused" else 0)
+        assert calls == (["plain"] if mode == "plain" else ["retained"])
+        expected = refusal if mode == "refused" else {mode: True}
+        assert json.loads(result.read_text(encoding="utf-8")) == expected
+
+
 def test_application_preparation_uses_wheel_assets_without_rewriting_wheel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1134,9 +1240,9 @@ def test_semantic_admission_requires_live_parent_before_toolkit_or_source_reads(
         admission.semantic_owner({"version": 1, "verifier": guard.identity})
 
 
-@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("failure", [None, "seed", "policy-before", "policy-during", "policy-live"])
 def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
-    driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoked: bool,
+    driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1145,6 +1251,9 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
     active: list[str] = []
     checks: list[bool] = []
     deny: list[bool] = []
+    policy = {"policyId": "owner"}
+    acquired_policy = {"policyId": "changed"} if failure == "policy-during" else policy
+    installation = {"payload_root": tmp_path, "legacy_root": tmp_path / "runtime"}
     identity = SimpleNamespace(plugin="agent-worktrees", source_commit="a" * 40)
     acquired = SimpleNamespace(
         checkout=tmp_path, commit=identity.source_commit,
@@ -1152,11 +1261,12 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
     )
     origin = SimpleNamespace(
         acquired=acquired, identity=identity, payload=tmp_path,
-        record=lambda: {"original": True}, policy=lambda: {"policyId": "owner"},
+        record=lambda: {"original": True}, policy=lambda: acquired_policy,
     )
 
     @contextmanager
     def retain_origin(**arguments: object) -> Iterator[SimpleNamespace]:
+        assert failure != "policy-before", "drifted policy reached source acquisition"
         active.append("origin")
         try:
             yield origin
@@ -1185,6 +1295,9 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         retain_origin_tooling=retain_seed,
     ))
     monkeypatch.setitem(sys.modules, "installer_engine", driver.engine)
+    monkeypatch.setattr(admission, "ordinary_profile_route", lambda *_: (
+        None if failure == "policy-before" or (failure == "policy-live" and deny) else (installation, policy)
+    ))
     monkeypatch.setattr(admission.verification, "require_source_contract", lambda payload: None)
     monkeypatch.setattr(driver.engine, "_package_roots", lambda payload: ())
     monkeypatch.setattr(driver.engine, "_procutil", lambda frozen: None)
@@ -1196,7 +1309,8 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         assert request["checkout"] == str(tmp_path)
         assert request["origin"] == {"original": True}
         assert request["verifier"] == verifier.identity
-        if revoked:
+        assert request["recover_adopted_manager"] is True
+        if failure in {"seed", "policy-live"}:
             deny.append(True)
         verifier.check()
         Path(request["result"]).write_text('{"settled": true}', encoding="utf-8")
@@ -1210,14 +1324,23 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
         max_bytes: int = 1024
 
     arguments = {
-        "installation": {"payload_root": tmp_path}, "uv": tmp_path / "uv",
+        "installation": installation, "uv": tmp_path / "uv",
         "base_python": Path(sys.executable), "deadline": time.monotonic() + 15,
         "seed_limits": Limits(), "acquisition_limits": Limits(), "wheel_limits": Limits(),
         "max_subject_bytes": 1024, "max_lock_bytes": 1024, "max_snapshot_bytes": 1024,
-        "wait_timeout": 10, "child_timeout": 10,
+        "wait_timeout": 10, "child_timeout": 10, "expected_policy": policy,
+        "recover_adopted_manager": True,
     }
-    if revoked:
+    if failure in {"policy-before", "policy-during"}:
+        with pytest.raises(admission.InstallationRefused, match="policy changed"):
+            admission.run(**arguments)
+        assert not checks and not active
+        return
+    if failure == "seed":
         with pytest.raises(ValueError, match="seed revoked"):
+            admission.run(**arguments)
+    elif failure == "policy-live":
+        with pytest.raises(admission.InstallationRefused, match="policy changed"):
             admission.run(**arguments)
     else:
         assert admission.run(**arguments) == {"settled": True}
@@ -1871,12 +1994,15 @@ def test_async_predecessor_admission_retains_slot_without_old_wire_contract(
     assert driver._monitor_slot(tmp_path, predecessor) == "legacy"
 
 
-@pytest.mark.parametrize("failure_point", ["before", "current", "both"])
-@pytest.mark.parametrize("monitor_scope,committed", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(("failure_point", "monitor_scope", "committed"), [
+    (point, monitor_scope, committed)
+    for point in ("before", "current", "both")
+    for monitor_scope, committed in ((False, False), (True, False), (True, True))
+] + [("manifest", False, False)])
 def test_publication_failure_retains_custody_through_observed_outcome(
     driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str, monitor_scope: bool, committed: bool,
 ) -> None:
-    from agent_worktrees import config as cfg, status_monitor_cutover as cutover
+    from agent_worktrees import config as cfg, runtime_deployment as deployment, status_monitor_cutover as cutover
 
     root = tmp_path / "runtime"
     _slot(driver, root, "1.0.0")
@@ -1884,10 +2010,13 @@ def test_publication_failure_retains_custody_through_observed_outcome(
     _slot(driver, root, "0.9.0")
     driver.runtime.activate(root, "1.0.0", link_free=True)
     snapshot = driver._selector_snapshot(root)
+    incumbent_manifest = b'{"incumbent": true}\n'
+    deployment.publish(root, incumbent_manifest)
     events: list[str] = []
     failure = OSError("publication storage failure")
     activate = driver.runtime.activate
     restore = driver._restore_selectors
+    publish = deployment.publish
 
     class Governance:
         def __init__(self, requested: Path, payload: Path) -> None:
@@ -1924,7 +2053,7 @@ def test_publication_failure_retains_custody_through_observed_outcome(
 
     def fail_publication(*args: object, **kwargs: object) -> Path:
         assert_custody()
-        if "publication-failed" in events:
+        if failure_point == "manifest" or "publication-failed" in events:
             return cast(Path, activate(*args, **kwargs))
         events.append("publication-failed")
         if failure_point == "current":
@@ -1932,6 +2061,15 @@ def test_publication_failure_retains_custody_through_observed_outcome(
         elif failure_point == "both":
             activate(*args, **kwargs)
         raise failure
+
+    def fail_manifest(target: Path, content: bytes) -> None:
+        if failure_point == "manifest" and "publication-failed" not in events:
+            assert_custody()
+            assert driver.runtime.current_version(root) == "2.0.0"
+            events.append("publication-failed")
+            publish(target, content)
+            raise failure
+        publish(target, content)
 
     def settle(*_args: object) -> bool:
         assert_custody()
@@ -1954,6 +2092,7 @@ def test_publication_failure_retains_custody_through_observed_outcome(
     monkeypatch.setattr(driver, "_candidate_serving", lambda *_args: False)
     monkeypatch.setattr(driver, "_settle_monitor", settle)
     monkeypatch.setattr(driver.runtime, "activate", fail_publication)
+    monkeypatch.setattr(deployment, "publish", fail_manifest)
     monkeypatch.setattr(driver, "_restore_selectors", retry_restore)
     monkeypatch.setattr(driver.time, "sleep", lambda _duration: None)
     with pytest.raises(OSError) as raised:
@@ -1971,6 +2110,7 @@ def test_publication_failure_retains_custody_through_observed_outcome(
     else:
         assert events.count("restore") == 2
         assert driver._selector_snapshot(root) == snapshot
+        assert deployment.read_manifest(root) == incumbent_manifest
     for version in ("0.9.0", "1.0.0", "2.0.0"):
         with driver.runtime._kernel_lease(root, version, kind="retention", shared=False, timeout=0):
             pass

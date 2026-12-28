@@ -73,6 +73,84 @@ def _toolkit(tmp_path: Path) -> Path:
     return toolkit
 
 
+@pytest.mark.parametrize("materialized", [False, True], ids=["packaged", "materialized"])
+def test_admission_imports_and_uses_retained_process_owner_in_each_toolkit(
+    tmp_path: Path, materialized: bool,
+) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    plugins = repo / "plugins"
+    declared = {
+        manifest.parent / "scripts/_runtime_admission"
+        for manifest in plugins.glob("*/payload-invocation.json")
+        if json.loads(manifest.read_text(encoding="utf-8")).get("runtimeAdmissionToolkit") is True
+    }
+    packaged = {manifest.parent for manifest in plugins.glob("*/scripts/_runtime_admission/toolkit.json")}
+    assert declared and declared == packaged
+
+    payload = tmp_path / "retained-source"
+    source = payload / "libs/agent-procutil"
+    package = source / "src/agent_procutil"
+    package.mkdir(parents=True)
+    (payload / "pyproject.toml").write_text(
+        '[project]\nname = "fixture"\n[tool.uv.sources]\n'
+        'agent-procutil = {path = "libs/agent-procutil"}\n',
+        encoding="utf-8",
+    )
+    (source / "pyproject.toml").write_text('[project]\nname = "agent-procutil"\n', encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    script = """
+import sys
+import time
+from pathlib import Path
+
+scripts, toolkit, payload = (Path(value).resolve() for value in sys.argv[1:])
+sys.path.insert(0, str(scripts))
+import runtime_install_admission as admission
+sys.path.insert(0, str(toolkit.parent))
+admission._activate()
+import installer_engine
+import runtime_source_authentication
+
+assert Path(installer_engine.__file__).is_relative_to(toolkit)
+assert Path(runtime_source_authentication.__file__).is_relative_to(toolkit)
+
+class StopBeforeAcquisition(Exception):
+    pass
+
+def refuse_acquisition(**kwargs):
+    raise StopBeforeAcquisition
+
+runtime_source_authentication.retain_installation_origin = refuse_acquisition
+try:
+    admission.run(
+        installation={}, uv=payload / "uv", base_python=Path(sys.executable),
+        deadline=time.monotonic() + 10,
+        seed_limits=None, acquisition_limits=None, wheel_limits=None,
+        max_subject_bytes=1024, max_lock_bytes=1024, max_snapshot_bytes=1024,
+        wait_timeout=10, child_timeout=10,
+    )
+except StopBeforeAcquisition:
+    pass
+else:
+    raise AssertionError("Admission must reach the invocation's acquisition owner")
+
+prior_owner = sys.modules.get("agent_procutil")
+owner = admission._frozen_process_owner(installer_engine, payload)
+assert Path(owner.__file__).resolve() == payload / "libs/agent-procutil/src/agent_procutil/__init__.py"
+assert owner is not prior_owner and sys.modules.get("agent_procutil") is prior_owner
+"""
+    scripts = plugins / "agent-worktrees/scripts"
+    for toolkit in sorted(packaged):
+        if materialized:
+            toolkit = _toolkit(tmp_path / toolkit.parent.parent.name)
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", script, str(scripts), str(toolkit), str(payload)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        )
+        assert result.returncode == 0, f"{toolkit}: {result.stdout}{result.stderr}"
+
+
 def _origin_fixture_environment(profile: Path, manager: Path, tmp_path: Path) -> dict[str, str]:
     scratch = tmp_path / "process-tmp"
     scratch.mkdir()
