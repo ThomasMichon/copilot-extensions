@@ -43,7 +43,7 @@ ROW_FIELDS = frozenset("""
 id branch path repo machine platform machine_identity_version environment execution_machine
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_session_id head_yielded execution_leg
-turn_state last_activity_at undelivered_inbox_depth turn_state_source
+turn_state last_activity_at liveness registered_at updated_at undelivered_inbox_depth turn_state_source
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
 picker_hidden agent_bound bound_agent dispatch_attempt active_effort charter follow_up paused startup_policy recovery_candidate startup_pending_auth
 sparse_mode sparse_paths
@@ -73,6 +73,7 @@ _INT_FIELDS = frozenset("""
 resume_count session_count controller_revision ahead behind dirty mux_clients
 turn_count pr_count claims_link_count machine_identity_version undelivered_inbox_depth
 """.split())
+_NUMBER_FIELDS = frozenset({"registered_at", "updated_at"})
 _OBJECT_FIELDS = frozenset("""
 execution_leg dispatch_attempt active_effort charter reciprocal_relation
 current_profile_assignment closure pr fact_provenance mux_last_known claims_assets claims_projection
@@ -152,12 +153,14 @@ def _encode_row(row: dict[str, Any]) -> tuple[str, str]:
         raise ProjectionError(str(exc)) from exc
     for field, value in row.items():
         expected = (
-            bool if field in _BOOL_FIELDS else
-            int if field in _INT_FIELDS else
-            dict if field in _OBJECT_FIELDS else
-            list if field in _ARRAY_FIELDS else str
+            (bool,) if field in _BOOL_FIELDS else
+            (int,) if field in _INT_FIELDS else
+            (int, float) if field in _NUMBER_FIELDS
+            or (field == "last_activity_at" and row.get("turn_state_source") == "registry") else
+            (dict,) if field in _OBJECT_FIELDS else
+            (list,) if field in _ARRAY_FIELDS else (str,)
         )
-        if value is not None and type(value) is not expected:
+        if value is not None and type(value) not in expected:
             raise ProjectionError(f"invalid current row field type: {field}")
     _bounded(row)
     payload = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":"))

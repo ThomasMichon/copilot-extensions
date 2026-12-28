@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,7 +22,8 @@ _STATES = frozenset({"busy", "idle", "input_required", "autopilot_stopped", "err
 _SOURCES = frozenset({"registration", "managed", "mux"})
 _UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)")
 _UNKNOWN = dict.fromkeys(
-    ("turn_state", "last_activity_at", "undelivered_inbox_depth", "turn_state_source"),
+    ("turn_state", "last_activity_at", "liveness", "registered_at", "updated_at",
+     "undelivered_inbox_depth", "turn_state_source"),
 )
 
 
@@ -93,15 +95,38 @@ def _utc_stamp(value: object) -> str | None:
     return value if stamp.utcoffset() == timedelta(0) else None
 
 
-def _turn_fields(row: dict[str, Any]) -> dict[str, object]:
+def _epoch_seconds(value: object) -> int | float | None:
+    if type(value) is int and -(2**63) <= value < 2**63:
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
+
+
+def _turn_fields(row: dict[str, Any]) -> dict[str, object] | None:
     source = row.get("turn_state_source")
     state = row.get("turn_state")
     depth = row.get("undelivered_inbox_depth")
-    known = isinstance(source, str) and source in _SOURCES and isinstance(state, str) and state in _STATES
+    known_depth = depth if type(depth) is int and 0 <= depth < 2**63 else None
+    if source == "registry":
+        liveness = row.get("liveness")
+        return {
+            "turn_state": state if state in ("running", "idle") else None,
+            "last_activity_at": _epoch_seconds(row.get("last_activity_at")),
+            "liveness": liveness if isinstance(liveness, str) and liveness.strip() else None,
+            "registered_at": _epoch_seconds(row.get("registered_at")),
+            "updated_at": _epoch_seconds(row.get("updated_at")),
+            "undelivered_inbox_depth": known_depth,
+            "turn_state_source": source,
+        }
+    if not isinstance(source, str) or source not in _SOURCES:
+        return None
+    known = isinstance(state, str) and state in _STATES
     return {
+        **_UNKNOWN,
         "turn_state": state if known else None,
         "last_activity_at": _utc_stamp(row.get("last_activity_at")),
-        "undelivered_inbox_depth": depth if type(depth) is int and depth >= 0 else None,
+        "undelivered_inbox_depth": known_depth,
         "turn_state_source": source if known else None,
     }
 
@@ -126,7 +151,6 @@ def _index(report: object, *, fleet: bool) -> dict[Identity, dict[str, object] |
         evidence = hosts.get(host) if isinstance(hosts, dict) and isinstance(host, str) else None
         if (
             key in result or row.get("control_reason") == "identity_ambiguous"
-            or _UNKNOWN.keys().isdisjoint(row)
             or (fleet and not (isinstance(evidence, dict) and evidence.get("availability") == "available"))
         ):
             result[key] = None

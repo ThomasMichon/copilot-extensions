@@ -152,6 +152,71 @@ def test_fleet_evidence_rejects_unavailable_hosts_duplicates_and_foreign_identit
     assert [_fields(row) for row in rows] == [(None, None, None, None)] * len(rows)
 
 
+def test_fleet_preserves_native_registry_fields_from_the_delivered_bridge_shape(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = ("running", "no-turn", "unregistered", "older", "unavailable", "malformed")
+    monkeypatch.setattr(config, "load_config", lambda: None)
+    monkeypatch.setattr(config, "project_name", lambda: "example")
+    monkeypatch.setattr(fleet, "_fleet_targets", lambda _cfg: [
+        (name, "wsl", name, "bash", False) for name in cases
+    ])
+
+    def host(name: str) -> dict[str, Any]:
+        record = _roster_row(f"{name}-wsl", "wsl", f"{name}-head")
+        return {
+            "machine": name, "env": "wsl", "reachable": True,
+            fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "reporting_context": {"version": 1, "status": "unavailable"} if name == "unavailable"
+            else {**_REPORTER, "machine": name, "execution_machine": f"{name}-wsl"},
+            "projection": {
+                "quality": "current", "roster_count": 1, "selected_count": 1,
+                "freshness": {"refreshed_age_s": 1, "bound_s": 120},
+            },
+            "worktrees": [worktrees_reporting.publication_row({**record, "status": "active"})],
+        }
+
+    monkeypatch.setattr(fleet, "_probe_targets", lambda *_a, **_kw: [host(name) for name in cases])
+    observed = {
+        "turn_state": "running", "turn_state_source": "registry",
+        "last_activity_at": 1798419265.125, "liveness": "active",
+        "registered_at": 1798419200, "updated_at": 1798419265.25, "undelivered_inbox_depth": 0,
+    }
+    unknown = dict.fromkeys(observed)
+    evidence = {
+        "running": observed, "no-turn": {**observed, "turn_state": None, "last_activity_at": None},
+        "unregistered": unknown,
+        "older": {key: value for key, value in observed.items() if key != "turn_state_source"},
+        "unavailable": observed,
+        "malformed": {"turn_state_source": "registry", "turn_state": "busy", "liveness": False,
+                      "last_activity_at": True, "registered_at": float("inf"),
+                      "updated_at": _STAMP, "undelivered_inbox_depth": False},
+    }
+    calls = _fake_peer(monkeypatch, {
+        "version": 1, "complete": True,
+        "sources": {"hosts": {f"{name}-wsl": {"availability": "available"} for name in cases}},
+        "bridges": [
+            {
+                "machine": f"{name}-wsl", "project": "example", "worktree_id": "same-wt",
+                "session_id": f"{name}-head", "route": {"host": f"{name}-wsl"},
+                "live": True, "status": "running", **evidence[name],
+            }
+            for name in cases
+        ],
+    })
+    assert fleet.run_fleet(["--json", "--refresh"]) == 0
+    by_host = {row["machine"]: row["worktrees"][0] for row in json.loads(capsys.readouterr().out)["hosts"]}
+    assert len(calls) == 1
+    assert {key: by_host["running"][key] for key in observed} == observed
+    assert {key: by_host["no-turn"][key] for key in observed} == evidence["no-turn"]
+    for name in ("unregistered", "older", "unavailable"):
+        assert {key: by_host[name][key] for key in observed} == unknown
+    assert {key: by_host["malformed"][key] for key in observed} == {**unknown, "turn_state_source": "registry"}
+    wid, encoded = worktrees_projection._encode_row(by_host["running"])
+    assert wid == "same-wt" and {key: json.loads(encoded)[key] for key in observed} == observed
+    assert all(row["status"] == "active" for row in by_host.values())
+
+
 def test_current_list_does_not_reenter_bridge_for_reciprocal_reads(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:

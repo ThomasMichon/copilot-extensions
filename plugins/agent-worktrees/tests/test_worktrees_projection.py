@@ -228,7 +228,7 @@ def test_total_row_byte_bound_is_not_just_a_field_size_bound(tmp_path: Path) -> 
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
     row = _row()
     scalar_fields = projection.ROW_FIELDS - (
-        projection._BOOL_FIELDS | projection._INT_FIELDS |
+        projection._BOOL_FIELDS | projection._INT_FIELDS | projection._NUMBER_FIELDS |
         projection._OBJECT_FIELDS | projection._ARRAY_FIELDS | {"id"}
     )
     row.update({field: "x" * projection.MAX_TEXT_BYTES for field in scalar_fields})
