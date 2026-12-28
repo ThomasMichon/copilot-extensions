@@ -620,6 +620,7 @@ def test_absent_dir_live_pid_unconfirmed_merged_pr_rebind_fence_and_multiple_abs
         out = real_groups(record, **kwargs)
         # Simulate a same-source session rebind changing entry.pid on disk without touching lifecycle_revision
         on_disk = tracking.load_record(tdir / "wt-rebind-race.yaml")
+        assert on_disk.sessions is not None
         on_disk.sessions[0].pid = 99999
         tracking.save_record(on_disk, tdir / "wt-rebind-race.yaml")
         return out

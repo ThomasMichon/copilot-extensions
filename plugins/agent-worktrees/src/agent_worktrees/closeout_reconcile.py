@@ -310,21 +310,39 @@ def _session_positively_inactive(
     return False, f"session {session_id} liveness is {status or 'unknown'!r}"
 
 
+def _session_state_dir_readable(session_state_dir: Path) -> bool:
+    """Bounded O(1) readability probe for ``session_state_dir`` without full enumeration."""
+    if not session_state_dir.is_dir() or _is_reparse_or_symlink(session_state_dir):
+        return False
+    try:
+        with os.scandir(session_state_dir) as entries:
+            next(entries, None)
+    except OSError:
+        return False
+    return True
+
+
 def _session_dir_positively_absent(
     session_id: str,
     *,
     session_state_dir: Path,
+    state_dir_readable: bool | None = None,
 ) -> bool:
     if not _safe_token(session_id):
         return False
-    if not session_state_dir.is_dir() or _is_reparse_or_symlink(session_state_dir):
-        return False
-    try:
-        os.listdir(session_state_dir)
-    except OSError:
+    if state_dir_readable is None:
+        if not _session_state_dir_readable(session_state_dir):
+            return False
+    elif not state_dir_readable:
         return False
     target = session_state_dir / session_id
-    return not target.exists() and not target.is_symlink()
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _finalized_self_session_groups(
@@ -357,13 +375,16 @@ def _finalized_self_session_groups(
     if not grouped:
         return results
 
+    state_dir_readable = _session_state_dir_readable(session_state_dir)
     absent_dirs: dict[str, bool] = {}
     proven_absent_inactive: set[str] = set()
     for reg in record.sessions or ():
         if not reg.session_id:
             continue
         is_absent = _session_dir_positively_absent(
-            reg.session_id, session_state_dir=session_state_dir,
+            reg.session_id,
+            session_state_dir=session_state_dir,
+            state_dir_readable=state_dir_readable,
         )
         absent_dirs[reg.session_id] = is_absent
         if is_absent:
@@ -392,10 +413,7 @@ def _finalized_self_session_groups(
             results.append((sid, claims, False, f"unproven machine alias in claim(s): {', '.join(non_local)}"))
             continue
         entry = record.session_entry(sid)
-        dir_absent = absent_dirs.get(
-            sid,
-            _session_dir_positively_absent(sid, session_state_dir=session_state_dir),
-        )
+        dir_absent = absent_dirs.get(sid, False)
         sess_inactive, sess_reason = _session_positively_inactive(
             sid, dir_absent=dir_absent, entry=entry,
         )
@@ -623,7 +641,7 @@ def _write_backup_and_audit(
     audit_dir = yaml_path.parent / worktree_id / "closeout-reconcile-audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     backup_path = audit_dir / f"{stamp}-{digest}.yaml.bak"
-    backup_path.write_bytes(original_bytes)
+    tracking._atomic_write(backup_path, original_bytes)
     entry = {
         "schema": SCHEMA,
         "at": now.isoformat(),
@@ -634,7 +652,8 @@ def _write_backup_and_audit(
         "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
     }
     audit_log = audit_dir / "audit.jsonl"
-    with audit_log.open("a", encoding="utf-8") as handle:
+    fd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
     return {"backup": str(backup_path), "audit_log": str(audit_log)}
 
