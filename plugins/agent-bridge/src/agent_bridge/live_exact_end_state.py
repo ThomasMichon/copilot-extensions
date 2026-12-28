@@ -169,32 +169,27 @@ def _matches_stopped_incarnation(
     return True
 
 
-def _check_and_clear_stopped_incarnation(
+def _stopped_incarnation_status(
     db: Database, session_id: str, new_pid: object, new_started: object,
-) -> bool:
-    """Return True if ``(new_pid, new_started)`` matches an exact-stopped incarnation (reject)."""
+) -> tuple[bool, bool]:
+    """Return ``(rejected, has_marker)`` without mutating ``live_stopped_incarnations``."""
     has_table = db.execute_read(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_stopped_incarnations'",
     )
     if not has_table:
-        return False
+        return False, False
     rows = db.execute_read(
         "SELECT pid, process_started_at FROM live_stopped_incarnations WHERE session_id=?",
         (session_id,),
     )
     if not rows:
-        return False
+        return False, False
     stopped = rows[0]
     if _matches_stopped_incarnation(
         stopped["pid"], stopped["process_started_at"], new_pid, new_started,
     ):
-        return True
-    # Confirmed genuinely new resumed process incarnation: clear stale stopped marker.
-    db.execute_write(
-        "DELETE FROM live_stopped_incarnations WHERE session_id=?",
-        (session_id,),
-    )
-    return False
+        return True, True
+    return False, True
 
 
 def register_live_session_fenced(
@@ -207,23 +202,32 @@ def register_live_session_fenced(
     new_started = kwargs.get("process_started_at")
     with live_registration_guard(session_id, wt_str):
         raise_if_live_end_fenced(session_id=session_id, worktree_id=wt_str)
-        if _check_and_clear_stopped_incarnation(db, session_id, new_pid, new_started):
+        rejected, has_stopped_marker = _stopped_incarnation_status(
+            db, session_id, new_pid, new_started,
+        )
+        if rejected:
             return "taken-over"
         prior = get_live_session_exact(db, session_id)
         status = db.register_live_session(session_id, **kwargs)
-        if status == "live" and prior is not None:
-            prior_pid = prior.get("pid")
-            prior_started = prior.get("process_started_at")
-            incarnation_changed = (
-                (isinstance(new_pid, int) and isinstance(prior_pid, int) and new_pid != prior_pid)
-                or (
-                    isinstance(new_started, (int, float))
-                    and isinstance(prior_started, (int, float))
-                    and abs(float(new_started) - float(prior_started)) >= PROCESS_START_TOLERANCE_SECONDS
+        if status == "live":
+            if has_stopped_marker:
+                db.execute_write(
+                    "DELETE FROM live_stopped_incarnations WHERE session_id=?",
+                    (session_id,),
                 )
-            )
-            if incarnation_changed:
-                clear_live_subagents(session_id)
+            if prior is not None:
+                prior_pid = prior.get("pid")
+                prior_started = prior.get("process_started_at")
+                incarnation_changed = (
+                    (isinstance(new_pid, int) and isinstance(prior_pid, int) and new_pid != prior_pid)
+                    or (
+                        isinstance(new_started, (int, float))
+                        and isinstance(prior_started, (int, float))
+                        and abs(float(new_started) - float(prior_started)) >= PROCESS_START_TOLERANCE_SECONDS
+                    )
+                )
+                if incarnation_changed:
+                    clear_live_subagents(session_id)
         return status
 
 

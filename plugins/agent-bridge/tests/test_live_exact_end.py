@@ -220,6 +220,34 @@ def test_live_exact_stop_preserves_placement_assignment_and_reservation(
         assert late_same.json()["detail"]["reason"] == "taken-over"
         assert live_state.get_live_session_exact(tmp_db, "cli-native-1") is None
 
+        # A rejected distinct-PID resume (e.g. worktree reserved by ACP) must NOT erase
+        # the stopped-incarnation marker so the original stopped PID still cannot revive later.
+        tmp_db.create_session("acp-temp", "temp", None, "/tmp/wt-cli-1", "local", "idle", time.time())
+        assert tmp_db.reserve_worktree_ownership("wt-cli-1", "acp-temp", now=time.time(), reclaim=True)
+        rejected_resume = api.post(
+            "/api/v1/live-sessions",
+            json={
+                "session_id": "cli-native-1",
+                "worktree_id": "wt-cli-1",
+                "pid": 88888,
+                "process_started_at": 1700000800.0,
+            },
+        )
+        assert rejected_resume.status_code == 409
+        assert rejected_resume.json()["detail"]["reason"] == "reserved"
+        tmp_db.release_worktree_ownership(worktree_id="wt-cli-1", session_id="acp-temp")
+        late_after_rejected = api.post(
+            "/api/v1/live-sessions",
+            json={
+                "session_id": "cli-native-1",
+                "worktree_id": "wt-cli-1",
+                "pid": 12345,
+                "process_started_at": 1700000000.0,
+            },
+        )
+        assert late_after_rejected.status_code == 409
+        assert late_after_rejected.json()["detail"]["reason"] == "taken-over"
+
         # A genuinely new resumed process incarnation is allowed to resume normally.
         resumed = api.post(
             "/api/v1/live-sessions",

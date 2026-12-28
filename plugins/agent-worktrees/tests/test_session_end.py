@@ -926,3 +926,34 @@ def test_pane_replacement_during_post_persist_custody_reload_refuses_and_rolls_b
     assert replaced[0] is True
     assert not stop_path.exists()
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+
+def test_linked_tmux_window_shared_with_another_session_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    _seed_record(tmp_path, monkeypatch)
+    mux_name = sessions.mux_session_name("wt-alpha")
+    real_list_panes = session_end._list_session_panes
+    _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(session_end, "_list_session_panes", real_list_panes)
+
+    fake_stdout = (
+        f"{mux_name}\t0.0\t%1\t3000\t$1:1700000000\n"
+        "other-attached-session\t2.0\t%1\t3000\t$2:1700000010\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_stdout, stderr=""),
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane linked into another session")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_shared_mux"
+    assert res["linked_sessions"] == ["other-attached-session"]

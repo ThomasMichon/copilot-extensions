@@ -65,11 +65,14 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
     if result.returncode != 0:
         return None
     panes: list[dict[str, Any]] = []
+    pane_sessions: dict[str, set[str]] = {}
     for line in result.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) != 5:
             continue
         found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts
+        if found_session and pane_id:
+            pane_sessions.setdefault(pane_id, set()).add(found_session)
         if found_session != session_name:
             continue
         obj_id, _, created = incarnation.rpartition(":")
@@ -86,6 +89,9 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
             "pane_pid": pane_pid,
             "session_incarnation": incarnation,
         })
+    for pane in panes:
+        others = sorted(pane_sessions.get(pane["pane_id"], set()) - {session_name})
+        pane["linked_sessions"] = others
     return panes
 
 
@@ -499,6 +505,16 @@ def _end_locked(
                 extra={"pane_count": len(panes)},
             )
         sole = panes[0]
+        linked_sessions = sole.get("linked_sessions")
+        if isinstance(linked_sessions, list) and linked_sessions:
+            return None, _fail(
+                "native_end_shared_mux",
+                f"Mux pane {sole['pane_id']} is linked into another session ({', '.join(linked_sessions)})",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=dry_run,
+                extra={"linked_sessions": linked_sessions},
+            )
         if (
             sole["pane_id"] != binding.get("pane_id")
             or sole["pane_pid"] != binding.get("pane_pid")
