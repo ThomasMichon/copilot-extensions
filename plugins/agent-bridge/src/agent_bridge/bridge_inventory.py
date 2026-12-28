@@ -7,7 +7,8 @@ import posixpath
 from typing import Any
 
 from .bridge_native_activity import (
-    native_activity, observed_native_sessions, recorded_native_sessions, unlisted_live_candidate,
+    native_activity, observed_native_sessions, recorded_native_sessions, registered_observation,
+    unlisted_live_candidate,
     workspace_native_identities,
 )
 
@@ -509,6 +510,10 @@ def _project(
         "live": is_live,
         "active": active,
         "activity_reason": activity_reason,
+        **registered_observation(
+            registration.get("turn_observation")
+            if is_live is True and not ambiguous and native else None,
+        ),
         "hosting": hosting,
         "hosting_reason": hosting_reason,
         "transport": transport,

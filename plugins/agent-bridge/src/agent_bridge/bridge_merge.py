@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .bridge_native_activity import registered_observation
+
 
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     """Prefer positive current evidence without turning history into ownership."""
@@ -155,6 +157,22 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             else "native_identity_unconfirmed" if ambiguous or native is None
             else next(iter(unknown_reasons), "native_process_unconfirmed")
         )
+    turn_rows = [
+        registered_observation(row) for row in ordered
+        if native and not ambiguous and row.get("live") is True
+        and row.get("session_id") == row.get("registered_session_id") == native
+    ]
+    turn = registered_observation(None)
+    states = {
+        (row["turn_state"], row["last_activity_at"]) for row in turn_rows if row["turn_state"] is not None
+    }
+    if len(states) == 1:
+        turn["turn_state"], turn["last_activity_at"] = states.pop()
+        turn["turn_state_source"] = "registration"
+    depths = {row["undelivered_inbox_depth"] for row in turn_rows if row["undelivered_inbox_depth"] is not None}
+    if len(depths) == 1:
+        turn["undelivered_inbox_depth"] = depths.pop()
+    merged.update(turn)
     routes = []
     for row in ordered:
         route = row.get("route")

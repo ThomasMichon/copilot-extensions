@@ -488,6 +488,9 @@ class LiveEventStore:
     """
 
     def __init__(self, *, telemetry_legacy: bool = True) -> None:
+        from .registered_turn import RegisteredTurns
+
+        self.registered_turns = RegisteredTurns()
         self._telemetry_legacy = telemetry_legacy
         self._logs: dict[str, EventLog] = {}
         # Per-session dedup of already-ingested SDK event ids (the set gives O(1)

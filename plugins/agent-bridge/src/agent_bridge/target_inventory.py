@@ -383,6 +383,7 @@ async def inventory(
     from .inventory_freshness import Snapshot
     from .live_delivery_state import OBSERVATION_TTL
     from .routes import worktrees
+    from .registered_turn_views import observed_infos
     from .routes.live_sessions import _to_info
     from .routes.sessions import _session_info
 
@@ -501,11 +502,12 @@ async def inventory(
                 )
         else:
             observed_processes = set()
-        for row in registrations:
+        live_store = getattr(request.app.state, "live_event_store", None)
+        for live_info in observed_infos(manager.db, registrations, live_store, _to_info):
             targets.append({
-                "kind": "live", "handle": row["session_id"], "sources": ["extension"],
-                "registration": _to_info(row).model_dump(mode="json"),
-                **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
+                "kind": "live", "handle": live_info.session_id, "sources": ["extension"],
+                "registration": live_info.model_dump(mode="json"),
+                **({"native_process_observed": True} if live_info.session_id in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}
     except sqlite3.Error as exc:

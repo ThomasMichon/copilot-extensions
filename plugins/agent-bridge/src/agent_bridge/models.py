@@ -30,6 +30,7 @@ from .live_message_models import (  # noqa: F401 -- re-exported public models
     SendMessageResult as SendMessageResult,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
+from .registered_turn import RegisteredTurnInfo
 from .preference_models import AcpDefaults, PreferencePolicyFields, SessionModes
 from .session_start_models import StartSessionRequest  # noqa: F401 -- public model re-export
 from .execution_identity_models import ExecutionSpaceConfigFields
@@ -491,6 +492,7 @@ class LiveSessionInfo(BaseModel):
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
     last_activity_at: float | None = None
+    turn_observation: RegisteredTurnInfo | None = None
     #: Timestamp of the most recent observed root ``assistant.turn_end``,
     #: tracked separately from inbound-message ``last_activity_at``.
     last_turn_completed_at: float | None = None

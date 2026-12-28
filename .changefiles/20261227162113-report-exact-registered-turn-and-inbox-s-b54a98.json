@@ -1,0 +1,9 @@
+{
+  "comment": "Report exact registered turn and inbox state separately from liveness",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

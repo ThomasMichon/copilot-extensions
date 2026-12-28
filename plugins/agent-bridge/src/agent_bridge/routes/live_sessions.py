@@ -52,6 +52,7 @@ from ..live_controls import (
 )
 from .. import live_backfill as _backfill
 from ..live_message_receipts import admission_evidence, record_consumption
+from ..registered_turn_views import observed_infos
 from ..plugin_readiness import (
     READINESS_CONTROL, PluginReadinessError, PluginReadinessRequest,
     PluginReadinessResult, wait_plugin_readiness,
@@ -225,6 +226,9 @@ def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
         updated_at=row["updated_at"],
     )
 
+def _observed_infos(request: Request, rows: list[dict[str, Any]]) -> list[LiveSessionInfo]:
+    return observed_infos(_db(request), rows, getattr(request.app.state, "live_event_store", None), _to_info)
+
 
 def _require_finite_start(started: float | None) -> None:
     """A process start time must be finite: NaN never compares as different from
@@ -381,7 +385,7 @@ async def list_live_sessions(
     """
     db = _db(request)
     rows = db.list_live_sessions(worktree_id=worktree_id, include_dead=include_dead)
-    return LiveSessionListResponse(live_sessions=[_to_info(r) for r in rows])
+    return LiveSessionListResponse(live_sessions=_observed_infos(request, rows))
 
 
 @router.get("/resolve", response_model=LiveSessionInfo)
@@ -406,7 +410,7 @@ async def resolve_live_session(handle: str, request: Request, qualified_peer: bo
         raise HTTPException(
             status_code=404, detail="no live session for handle"
         )
-    return _to_info(row)
+    return _observed_infos(request, [row])[0]
 
 
 @router.get("/result-target", response_model=LiveResultTarget)
@@ -429,7 +433,7 @@ async def get_live_session(session_id: str, request: Request) -> LiveSessionInfo
     row = db.get_live_session(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    return _to_info(row)
+    return _observed_infos(request, [row])[0]
 
 
 @router.get(
@@ -599,6 +603,8 @@ async def ingest_live_events(
     )
     ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
     record_consumption(db, ingress_session_id, raw)
+    if session_id == ingress_session_id and (not replay or accepted):
+        store.registered_turns.capture(registration, raw, now=time.time(), already_seen=already_seen)
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
         apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)

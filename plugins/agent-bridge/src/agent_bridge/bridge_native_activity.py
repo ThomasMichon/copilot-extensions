@@ -4,6 +4,26 @@ from __future__ import annotations
 
 from typing import Any
 
+TURN_OBSERVATION_FIELDS = (
+    "turn_state", "turn_state_source", "last_activity_at", "undelivered_inbox_depth",
+)
+
+
+def registered_observation(value: object) -> dict[str, Any]:
+    projected: dict[str, Any] = dict.fromkeys(TURN_OBSERVATION_FIELDS)
+    if isinstance(value, dict):
+        if (
+            value.get("turn_state_source") == "registration"
+            and value.get("turn_state") in ("busy", "idle")
+            and isinstance(value.get("last_activity_at"), str)
+        ):
+            for field in TURN_OBSERVATION_FIELDS[:3]:
+                projected[field] = value.get(field)
+        depth = value.get("undelivered_inbox_depth")
+        if type(depth) is int and depth >= 0:
+            projected["undelivered_inbox_depth"] = depth
+    return projected
+
 
 def recorded_native_sessions(metadata: dict[str, Any]) -> set[str]:
     identities = metadata.get("live_session_ids")

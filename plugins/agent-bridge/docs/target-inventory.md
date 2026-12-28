@@ -170,6 +170,21 @@ published native identity is `native_identity_unconfirmed`; its `worktree_id`
 is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
+`list --fleet --json` and `show --json` also expose `turn_state`,
+`turn_state_source`, `last_activity_at` (UTC ISO-8601), and
+`undelivered_inbox_depth`. Process presence (`live`, `active`, `status`) is
+not turn activity. This view reports `busy` or `idle` only from positive
+events on the exact current live registration. Without that evidence,
+including on an older server or after restart before evidence arrives,
+the turn is `null` (`unknown` in human output). SDK acceptance alone does
+not establish a turn. This read does not inspect mux panes.
+
+The depth counts unresolved ordinary input not yet SDK-accepted. An observed
+empty registered inbox is `0`; missing, stale, or conflicting evidence is
+`null`. A nonempty inbox signals attention, not authority to resend. The
+`live-sessions` list and exact registration reads carry the same four fields
+under `turn_observation`, leaving the legacy wire fields unchanged.
+
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or
 guessing an SSH alias. Missing, not-ready and unsupported provider routes are
