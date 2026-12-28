@@ -399,10 +399,23 @@ def read_recovery(
     """Read the exact original selection without touching current query admission."""
     _check_store(store, selection)
     # Snapshot replay metadata under a short read lock, then read and hash archives
-    # outside the shared replay lock.
+    # outside the shared replay lock. Retry within a small bound only if replay
+    # metadata actually rotated concurrently while reading archives.
     snapshot = _snapshot_batch_document(store, expires_at=expires_at, checkpoint=checkpoint)
+    generations: list[list[RecoveryRecord]] = []
+    for attempt in range(3):
+        try:
+            generations, _digests, _retry_tail = _load_and_validate_archives(store, snapshot)
+            break
+        except ValueError:
+            if attempt == 2:
+                raise
+            latest = _snapshot_batch_document(store, expires_at=expires_at, checkpoint=checkpoint)
+            if latest == snapshot:
+                raise
+            snapshot = latest
+    store.check_current(expires_at, checkpoint)
     rows: list[RecoveryRecord] = snapshot[STATE_FIELD].get("recoveries", [])
-    generations, _digests, _retry_tail = _load_and_validate_archives(store, snapshot)
     all_archived = [row for gen in generations for row in gen]
     found: RecoveryRecord | None = None
     for row in (*rows, *all_archived):

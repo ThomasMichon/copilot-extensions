@@ -418,6 +418,73 @@ def test_multi_generation_archive_rejects_missing_tampered_partial_overlap_and_m
     assert lock_states == [False, False]
 
 
+def test_read_recovery_retries_on_concurrent_rotation_and_rechecks_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.]
+    store = _store(tmp_path, clock)
+    store.provision()
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+
+    s1 = _pending(store, recovery_id="1" * 32)
+    r1 = _recover(store, s1)
+    clock[0] = 1010.
+    s2 = _pending(store, recovery_id="2" * 32)
+    r2 = recovery.recover(
+        store, s2, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+
+    # 1. Simulate a concurrent rotation happening AFTER read_recovery snapshots v2
+    # replay metadata and BEFORE archive validation reads disk: gen 2 is published
+    # and watch-replay.json advances to v3. read_recovery MUST resnapshot and succeed.
+    clock[0] = 1020.
+    s3 = _pending(store, recovery_id="3" * 32)
+    orig_load = recovery._load_and_validate_archives
+    rotated = [False]
+
+    def rotate_before_first_load(st: ReplayStore, doc: dict[str, Any]) -> Any:
+        if not rotated[0]:
+            rotated[0] = True
+            recovery.recover(
+                store, s3, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
+                archive_full_history=True,
+            )
+        return orig_load(st, doc)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_load_and_validate_archives", rotate_before_first_load)
+        assert recovery.read_recovery(store, s1, expires_at=EXPIRES) == r1
+        assert recovery.read_recovery(store, s2, expires_at=EXPIRES) == r2
+    assert rotated[0] is True
+
+    # 2. Caller authority / deadline MUST be rechecked after archive validation.
+    withdrawn = [False]
+
+    def checkpoint() -> None:
+        if withdrawn[0]:
+            raise PermissionError("caller withdrawn during archive validation")
+
+    def withdraw_during_load(st: ReplayStore, doc: dict[str, Any]) -> Any:
+        res = orig_load(st, doc)
+        withdrawn[0] = True
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_load_and_validate_archives", withdraw_during_load)
+        with pytest.raises(PermissionError, match="caller withdrawn"):
+            recovery.read_recovery(store, s1, expires_at=EXPIRES, checkpoint=checkpoint)
+
+    def expire_during_load(st: ReplayStore, doc: dict[str, Any]) -> Any:
+        res = orig_load(st, doc)
+        clock[0] = EXPIRES
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_load_and_validate_archives", expire_during_load)
+        with pytest.raises(ReplayCallerExpired):
+            recovery.read_recovery(store, s1, expires_at=EXPIRES)
+
+
 @pytest.mark.parametrize("failure", ["withdrawn", "backwards"])
 def test_commit_rechecks_current_lifecycle_and_clock_without_clearing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
