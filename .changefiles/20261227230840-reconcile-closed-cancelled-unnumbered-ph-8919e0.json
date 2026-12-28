@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile closed/cancelled unnumbered phase=publishing attempts with absent remote heads via absent-head outcome",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

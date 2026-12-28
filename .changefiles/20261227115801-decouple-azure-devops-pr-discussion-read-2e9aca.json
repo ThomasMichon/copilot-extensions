@@ -1,9 +1,0 @@
-{
-  "comment": "Decouple Azure DevOps PR discussion reads and guarded thread replies/resolution from unrelated incomplete VoteUpdate records while keeping observation and approval snapshots fail-closed.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

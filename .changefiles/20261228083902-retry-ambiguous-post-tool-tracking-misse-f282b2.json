@@ -1,9 +1,0 @@
-{
-  "comment": "Retry ambiguous post-tool tracking misses without discarding successful callback-local reuse.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Detach PowerShell pre-tool hooks from the payload before reading input or checking resident handover.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

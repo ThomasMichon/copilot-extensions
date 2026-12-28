@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile potentially mutating Worktrees commands before retrying failed stdout delivery.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Keep exact dedup lookup tests aligned with the detail-only task obligation projection.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

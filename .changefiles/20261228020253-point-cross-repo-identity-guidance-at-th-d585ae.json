@@ -1,9 +1,0 @@
-{
-  "comment": "Point cross-repo identity guidance at the packaged repository registry runbook.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

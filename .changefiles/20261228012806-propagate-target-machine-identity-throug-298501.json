@@ -1,9 +1,0 @@
-{
-  "comment": "Propagate target machine identity through ResourceContext into self-update restore reconciliation",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Exercise the selected registry fixture fragment under extended Windows paths without changing loader behavior.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

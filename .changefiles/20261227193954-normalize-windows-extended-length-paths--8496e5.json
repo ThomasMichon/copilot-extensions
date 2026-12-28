@@ -1,9 +1,0 @@
-{
-  "comment": "Normalize Windows extended-length (\\\\?\\\\) paths when validating Manager frontdoor rollback journals and ownership proofs.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

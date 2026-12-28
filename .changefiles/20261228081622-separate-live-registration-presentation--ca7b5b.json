@@ -1,9 +1,0 @@
-{
-  "comment": "Separate live registration presentation from session routes",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Stop forwarding ambient WORKTREE_ID in sessionStart hook scripts, enforce foreign-CWD session registration and bind-session guards, and add exact ledger-backed reconciliation for foreign-CWD registrations.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

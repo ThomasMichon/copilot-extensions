@@ -1,9 +1,0 @@
-{
-  "comment": "Use an unaliased plugin directory in the installer helper publication test.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

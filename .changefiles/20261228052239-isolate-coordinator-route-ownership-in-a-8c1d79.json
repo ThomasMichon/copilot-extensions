@@ -1,9 +1,0 @@
-{
-  "comment": "Isolate coordinator route ownership in admission-startup tests.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}
