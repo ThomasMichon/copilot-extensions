@@ -170,13 +170,12 @@ def _worktree_positively_inactive(
     leg = tracking.derive_execution_leg(record)
     if leg is not None and leg.state in {"active", "unknown"}:
         return False, f"worktree has {leg.state} hosted session"
-    if not record.sessions:
-        state_dir = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
-        unreg_live, unreg_reason = closeout_locality.has_unregistered_live_session(
-            record, session_state_dir=state_dir, scan_cache=live_scan_cache,
-        )
-        if unreg_live:
-            return False, unreg_reason
+    state_dir = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
+    unreg_live, unreg_reason = closeout_locality.has_unregistered_live_session(
+        record, session_state_dir=state_dir, scan_cache=live_scan_cache,
+    )
+    if unreg_live:
+        return False, unreg_reason
     absent_ids = verified_absent_session_ids
     if not absent_ids and session_state_dir is not None and record.sessions:
         absent_ids, _ = _verified_absent_inactive_sessions(
@@ -304,6 +303,7 @@ def _finalized_self_session_groups(
     session_state_dir: Path,
     now: float | None = None,
     target_session_id: str | None = None,
+    live_scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
 ) -> list[tuple[str, list[tracking_claims.ResourceClaim], bool, str]]:
     """Return ``(session_id, claims, repairable, reason)`` for finalized self-session groups."""
     if record.status != "finalized":
@@ -336,7 +336,10 @@ def _finalized_self_session_groups(
     )
     # Run the whole-worktree liveness probe ONCE for all groups on this record.
     wt_inactive, wt_reason = _worktree_positively_inactive(
-        record, verified_absent_session_ids=verified_absent_ids,
+        record,
+        verified_absent_session_ids=verified_absent_ids,
+        session_state_dir=session_state_dir,
+        live_scan_cache=live_scan_cache,
     )
 
     for sid, claims in sorted(grouped.items()):
@@ -510,7 +513,7 @@ def audit_closeout(
     for rec in selected:
         # 1. Finalized self-session claim groups
         for sid, claims, repairable, reason in _finalized_self_session_groups(
-            rec, session_state_dir=state_dir, now=now,
+            rec, session_state_dir=state_dir, now=now, live_scan_cache=live_scan_cache,
         ):
             findings.append(
                 CloseoutFinding(

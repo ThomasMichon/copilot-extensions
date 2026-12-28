@@ -1486,6 +1486,15 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     )
     assert ok_unreg is False
     assert "unregistered live session" in reason_unreg
+    # Dead registered session + live unregistered session MUST STILL veto inactivity
+    bare_live_wt.sessions = [
+        tracking.SessionEntry(session_id="sess-dead-old", started_at="2026-12-01T00:00:00", state="concluded"),
+    ]
+    ok_unreg2, reason_unreg2 = cr._worktree_positively_inactive(
+        bare_live_wt, session_state_dir=env_setup["state_dir"],
+    )
+    assert ok_unreg2 is False
+    assert "unregistered live session" in reason_unreg2
 
     # 9. checkout_strictly_clean detects untracked files even when status.showUntrackedFiles=no
     real_git_wt = env_setup["wt_root"] / "wt-git-untracked"

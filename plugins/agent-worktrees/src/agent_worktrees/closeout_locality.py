@@ -349,6 +349,12 @@ def write_backup_and_audit(
 _MAX_LIVE_SCAN_SESSIONS = 1024
 
 
+def _norm_checkout_path(raw: str) -> str:
+    from . import sessions
+
+    return os.path.normcase(sessions._normalize_path(raw).replace("\\", "/")).rstrip("/")
+
+
 def scan_live_session_bindings(
     session_state_dir: Path,
 ) -> tuple[bool, set[str], set[str]]:
@@ -361,7 +367,7 @@ def scan_live_session_bindings(
     """
     import yaml
 
-    from . import session_liveness, sessions
+    from . import session_liveness
 
     if not session_state_dir.is_dir() or is_reparse_or_symlink(session_state_dir):
         return False, set(), set()
@@ -405,7 +411,7 @@ def scan_live_session_bindings(
                     except Exception:
                         return False, live_cwds, live_wt_ids
                     if isinstance(data, dict) and isinstance(data.get("cwd"), str) and data["cwd"].strip():
-                        live_cwds.add(sessions._normalize_path(data["cwd"].strip()))
+                        live_cwds.add(_norm_checkout_path(data["cwd"].strip()))
                 bind = sdir / "worktree-binding.json"
                 if bind.exists() or bind.is_symlink():
                     if is_reparse_or_symlink(bind):
@@ -420,7 +426,7 @@ def scan_live_session_bindings(
                             live_wt_ids.add(wt_id.strip())
                         wt_dir = bdata.get("worktreeDir")
                         if isinstance(wt_dir, str) and wt_dir.strip():
-                            live_cwds.add(sessions._normalize_path(wt_dir.strip()))
+                            live_cwds.add(_norm_checkout_path(wt_dir.strip()))
     except OSError:
         return False, live_cwds, live_wt_ids
     return True, live_cwds, live_wt_ids
@@ -433,8 +439,6 @@ def has_unregistered_live_session(
     scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
 ) -> tuple[bool, str]:
     """True iff an unregistered live session may be running in ``record``."""
-    from . import sessions
-
     cached = scan_cache.get(session_state_dir) if scan_cache is not None else None
     if cached is None:
         cached = scan_live_session_bindings(session_state_dir)
@@ -446,10 +450,9 @@ def has_unregistered_live_session(
     if record.worktree_id in live_wt_ids:
         return True, f"unregistered live session bound to worktree {record.worktree_id}"
     if record.worktree_path:
-        norm_wt = sessions._normalize_path(record.worktree_path)
-        prefix = norm_wt.rstrip("/\\")
+        norm_wt = _norm_checkout_path(record.worktree_path)
         for cwd in live_cwds:
-            if cwd == norm_wt or cwd.startswith(prefix + "/") or cwd.startswith(prefix + "\\"):
+            if cwd == norm_wt or cwd.startswith(norm_wt + "/"):
                 return True, f"unregistered live session active in checkout {record.worktree_path}"
     return False, ""
 
@@ -461,7 +464,7 @@ def checkout_strictly_clean(cwd: str) -> tuple[bool, str]:
     try:
         with git_repository_environment.repository_identity_scope():
             res = git_ops.git(
-                "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
                 cwd=cwd, check=False,
             )
     except Exception as exc:
