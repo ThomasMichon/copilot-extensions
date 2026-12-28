@@ -13,6 +13,7 @@ from plugin_resolve.marketplace import Marketplace, load_marketplace, marketplac
 from plugin_resolve.target import github_repository_slug
 
 _GITHUB_SLUG = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_UNSET = object()
 
 
 def read_harness_committed_marketplaces(repo_dir: Path) -> dict[str, dict[str, object]]:
@@ -174,12 +175,48 @@ def _local_catalog(harness: Path, path: str, expected_name: str) -> Marketplace 
     return None
 
 
+def _has_remote_marketplace(repo_dir: Path) -> bool:
+    for rel in SETTINGS_RELS:
+        path = repo_dir.joinpath(*rel)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("extraKnownMarketplaces")
+        if not isinstance(raw, dict):
+            continue
+        for definition in raw.values():
+            if isinstance(definition, dict):
+                source = definition.get("source")
+                if isinstance(source, dict) and _remote_slug(source) is not None:
+                    return True
+    return False
+
+
+def prepare_checkout_origin(harness_path: str | Path, knowledge_path: str | Path) -> str | None:
+    """Resolve the harness GitHub origin outside any shared overlay lock."""
+    harness = Path(harness_path).resolve()
+    knowledge = Path(knowledge_path).resolve()
+    if not harness.is_dir() or not knowledge.is_dir():
+        return None
+    committed = read_harness_committed_marketplaces(harness)
+    if not any(is_local_marketplace(definition) for definition in committed.values()):
+        return None
+    if not _has_remote_marketplace(knowledge):
+        return None
+    return _checkout_origin_slug(harness)
+
+
 def self_marketplace_aliases(
     harness: Path,
     knowledge: dict[str, dict[str, object]],
     committed: dict[str, dict[str, object]],
     effective: dict[str, dict[str, object]],
     ledger_owned: set[str],
+    *,
+    origin_slug: object = _UNSET,
 ) -> tuple[set[str], dict[str, tuple[str, Marketplace]]]:
     """Return proven self-remotes and their uniquely verified local aliases."""
     local = {name: definition for name, definition in committed.items() if is_local_marketplace(definition)}
@@ -189,7 +226,12 @@ def self_marketplace_aliases(
         name: source for name, definition in knowledge.items()
         if isinstance(source := definition.get("source"), dict) and _remote_slug(source) is not None
     }
-    if not remote or (origin := _checkout_origin_slug(harness)) is None:
+    if not remote:
+        return set(), {}
+    origin = _checkout_origin_slug(harness) if origin_slug is _UNSET else (
+        origin_slug if isinstance(origin_slug, str) else None
+    )
+    if origin is None:
         return set(), {}
     own = {name: source for name, source in remote.items() if _remote_slug(source) == origin}
     aliases: dict[str, tuple[str, Marketplace]] = {}

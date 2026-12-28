@@ -22,10 +22,13 @@ from plugin_resolve.marketplace import (
 
 from . import knowledge_plugin_committed as committed_settings
 from .knowledge_plugin_committed import (
+    _UNSET as _ORIGIN_UNSET,
     has_valid_plugins_list as _has_valid_plugins_list,
-    is_local_marketplace as _is_local_marketplace,
+    prepare_checkout_origin as prepare_checkout_origin,
     same_json_value as same_json_value,
 )
+
+_is_local_marketplace = committed_settings.is_local_marketplace
 
 # A knowledge repo's own `<repo>-harness` plugin is a self-referential
 # maintenance surface for *that* repo (same convention as other named-repo
@@ -87,6 +90,7 @@ def _read_repo_settings_strict(
     ignored_native_marketplaces: set[str] | None = None,
     ignored_native_enabled: set[str] | None = None,
     literal_disables: set[str] | None = None,
+    local_disables: set[str] | None = None,
 ) -> RepoPluginSettings:
     """Read all settings tiers without hiding malformed or unreadable sources."""
     enabled: dict[str, bool] = {}
@@ -95,6 +99,7 @@ def _read_repo_settings_strict(
     ignored_enabled = ignored_native_enabled or set()
     for rel in SETTINGS_RELS:
         path = repo_dir.joinpath(*rel)
+        is_local_tier = rel[-1] == "settings.local.json"
         is_native_local = rel == (".github", "copilot", "settings.local.json")
         if is_native_local and native_local is not None:
             data = native_local
@@ -126,6 +131,11 @@ def _read_repo_settings_strict(
                         literal_disables.add(source)
                     else:
                         literal_disables.discard(source)
+                if local_disables is not None and is_local_tier:
+                    if on is not True:
+                        local_disables.add(source)
+                    else:
+                        local_disables.discard(source)
 
         raw_marketplaces = data.get("extraKnownMarketplaces")
         if raw_marketplaces is not None and not isinstance(
@@ -160,6 +170,7 @@ def _read_harness_settings(
     *,
     ignored_native_marketplaces: set[str],
     ignored_native_enabled: set[str],
+    local_disables: set[str] | None = None,
 ) -> RepoPluginSettings:
     """Read every harness tier while excluding generated overlay ownership.
 
@@ -175,6 +186,7 @@ def _read_harness_settings(
         native_local=native_local,
         ignored_native_marketplaces=ignored_native_marketplaces,
         ignored_native_enabled=ignored_native_enabled,
+        local_disables=local_disables,
     )
 
 
@@ -421,6 +433,7 @@ def _compose_locked(
     pair_id: str | None = None,
     pair_kind: str | None = None,
     legacy_knowledge_path: str | Path | None = None,
+    origin_slug: object = _ORIGIN_UNSET,
 ) -> dict[str, Any]:
     """Compose knowledge plugin settings into the harness's local overlay.
 
@@ -524,11 +537,13 @@ def _compose_locked(
         "extraKnownMarketplaces": marketplaces,
         "enabledPlugins": enabled,
     }
+    harness_local_disables: set[str] = set()
     harness_settings = _read_harness_settings(
         harness,
         native_local,
         ignored_native_marketplaces=proven_legacy_names,
         ignored_native_enabled=proven_legacy_enabled,
+        local_disables=harness_local_disables,
     )
 
     candidates: dict[str, dict[str, Any]] = {}
@@ -540,6 +555,7 @@ def _compose_locked(
     self_remotes, verified_aliases = committed_settings.self_marketplace_aliases(
         harness, knowledge_settings.marketplaces, harness_committed_marketplaces,
         harness_settings.marketplaces, ledger_owned_marketplaces,
+        origin_slug=origin_slug,
     )
     tool = existing.get(KEY, {})
     tool_marketplaces = tool.get("extraKnownMarketplaces", {})
@@ -552,6 +568,7 @@ def _compose_locked(
             destination, matched_catalog = alias
             if (
                 name in marketplaces
+                or (name != destination and name in harness_settings.marketplaces)
                 or name in tool_marketplaces
                 or destination in tool_marketplaces
                 or (
@@ -648,7 +665,17 @@ def _compose_locked(
         local_name = aliases.get(marketplace)
         if local_name is not None:
             target = f"{plugin}@{local_name}"
-            if (source in enabled and enabled[source] is not True) or source in tool_enabled or target in tool_enabled:
+            source_opted_out = (
+                (source in enabled and enabled[source] is not True)
+                or (
+                    harness_settings.enabled.get(source) is False
+                    and (
+                        source in harness_local_disables
+                        or harness_committed_enabled.get(source) is not False
+                    )
+                )
+            )
+            if source_opted_out or source in tool_enabled or target in tool_enabled:
                 conflicting_enabled.append(source)
                 continue
             if target in knowledge_disables:
@@ -687,6 +714,7 @@ def _compose_locked(
             if (
                 harness_committed_enabled.get(source) is False
                 and source not in enabled
+                and source not in harness_local_disables
             ):
                 # An explicit harness-*committed* `false` marks an opt-in
                 # plugin. A local/operator `false` still wins as a deliberate

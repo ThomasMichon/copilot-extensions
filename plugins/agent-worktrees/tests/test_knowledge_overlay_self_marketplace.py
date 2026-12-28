@@ -376,3 +376,76 @@ def test_probes_origin_once_for_two_remotes(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(knowledge_plugin_committed, "_checkout_origin_slug", count_probe)
     knowledge_plugins.compose(harness, knowledge)
     assert calls == [harness.resolve()]
+
+
+def test_git_origin_probe_runs_before_overlay_lock_is_acquired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    harness, knowledge = _pair(tmp_path)
+    events: list[str] = []
+    real_probe = knowledge_plugin_committed._checkout_origin_slug
+    real_tx = knowledge_plugins._overlay_transaction
+
+    def trace_probe(path: Path) -> str | None:
+        events.append("probe")
+        return real_probe(path)
+
+    @contextmanager
+    def trace_tx(path: Path, *, timeout: float = 30.0) -> Iterator[None]:
+        events.append("lock-enter")
+        with real_tx(path, timeout=timeout):
+            yield
+        events.append("lock-exit")
+
+    monkeypatch.setattr(knowledge_plugin_committed, "_checkout_origin_slug", trace_probe)
+    monkeypatch.setattr(knowledge_plugins, "_overlay_transaction", trace_tx)
+    summary = knowledge_plugins.compose(harness, knowledge)
+    _assert_rewritten(harness, summary)
+    assert events == ["probe", "lock-enter", "lock-exit"]
+
+
+def test_claude_local_source_marketplace_override_conflicts(tmp_path: Path) -> None:
+    harness, knowledge = _pair(tmp_path)
+    _write(harness / ".claude" / "settings.local.json", {
+        "extraKnownMarketplaces": {
+            REMOTE: {"source": {"source": "github", "repo": "operator/other"}},
+        },
+    })
+    summary = knowledge_plugins.compose(harness, knowledge)
+    overlay = _read_overlay(harness)
+    assert overlay.get("extraKnownMarketplaces", {}) == {}
+    assert overlay.get("enabledPlugins", {}) == {}
+    assert summary["conflicts"] == {"marketplaces": [REMOTE], "enabled_plugins": [REMOTE_PLUGIN]}
+
+
+@pytest.mark.parametrize("committed_source_false", [False, True])
+def test_claude_local_source_key_opt_out_conflicts_and_blocks_rewrite(
+    tmp_path: Path, committed_source_false: bool,
+) -> None:
+    harness, knowledge = _pair(tmp_path)
+    if committed_source_false:
+        _write(_settings(harness), {
+            "extraKnownMarketplaces": {LOCAL: _local_marketplace()},
+            "enabledPlugins": {LOCAL_PLUGIN: False, REMOTE_PLUGIN: False},
+        })
+    _write(harness / ".claude" / "settings.local.json", {
+        "enabledPlugins": {REMOTE_PLUGIN: False},
+    })
+    summary = knowledge_plugins.compose(harness, knowledge)
+    overlay = _read_overlay(harness)
+    assert overlay.get("enabledPlugins", {}) == {}
+    assert overlay[KNOWLEDGE_RECEIPT]["enabledPlugins"] == {}
+    assert summary["conflicts"]["enabled_plugins"] == [REMOTE_PLUGIN]
+
+
+def test_committed_only_source_key_opt_in_default_remains_overridable(tmp_path: Path) -> None:
+    harness, knowledge = _pair(tmp_path)
+    _write(_settings(harness), {
+        "extraKnownMarketplaces": {LOCAL: _local_marketplace()},
+        "enabledPlugins": {LOCAL_PLUGIN: False, REMOTE_PLUGIN: False},
+    })
+    summary = knowledge_plugins.compose(harness, knowledge)
+    _assert_rewritten(harness, summary)
