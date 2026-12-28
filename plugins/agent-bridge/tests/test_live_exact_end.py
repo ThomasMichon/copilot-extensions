@@ -60,8 +60,8 @@ def _register_live(
     worktree_id: str = "wt-cli-1",
     cwd: str = "/tmp/wt-cli-1",
     machine: str = "box-local",
-    pid: int = 12345,
-    started_at: float = 1700000000.0,
+    pid: int | None = 12345,
+    started_at: float | None = 1700000000.0,
     turn_state: str | None = "idle",
     status: str = "live",
     venue: str | None = None,
@@ -2127,6 +2127,20 @@ def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnatio
     assert len(seen_kwargs) == 1
     assert seen_kwargs[0]["absent_only"] is True
     assert seen_kwargs[0]["expected_pid"] is None
+
+    # 1b-2. Missing pid OR missing process_started_at ALSO enforces absent_only=True!
+    for sid_m, wid_m, p_m, s_m in (
+        ("s-nopid", "wt-np", None, 1700009999.0),
+        ("s-nostart", "wt-ns", 43210, None),
+    ):
+        seen_kwargs.clear()
+        _register_live(tmp_db, session_id=sid_m, worktree_id=wid_m, pid=p_m, started_at=s_m, turn_state="idle")
+        with TestClient(_make_app(tmp_db)) as api:
+            r_m = api.post(f"/api/v1/live-sessions/{sid_m}/end/exact", json={"worktree_id": wid_m, "force": True})
+        assert r_m.status_code == 409
+        assert len(seen_kwargs) == 1
+        assert seen_kwargs[0]["absent_only"] is True
+        assert seen_kwargs[0]["expected_pid"] is None
 
     # 1c. POSIX unresolved entry retries kill_pinned_group BEFORE checking proc.returncode!
     from types import SimpleNamespace

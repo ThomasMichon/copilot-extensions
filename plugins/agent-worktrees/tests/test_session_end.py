@@ -1381,3 +1381,51 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert r_reset["code"] == "native_end_busy"
     assert not stop_path.exists()
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+    # 3. Microsecond birth-time check rejects a reused same PID with a 0.5s newer birth time.
+    import psutil  # type: ignore[import-untyped]
+    from agent_worktrees.session_end_helpers import verify_expected_incarnation
+
+    class _ReusedProc:
+        def __init__(self, _pid: int) -> None:
+            pass
+
+        def create_time(self) -> float:
+            return 1700000000.500000
+
+    monkeypatch.setattr(psutil, "Process", _ReusedProc)
+    assert verify_expected_incarnation(
+        4242, expected_pid=4242, expected_started_at=1700000000.000000,
+    ) is not None
+    assert verify_expected_incarnation(
+        4242, expected_pid=4242, expected_started_at=1700000000.500001,
+    ) is None
+
+    # 4. A sub-agent starting DURING the final _verify_live_pin probe aborts before first signal
+    # and rolls back Stop intent & restores last_live!
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", real_record_stop)
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_panes = session_end._list_session_panes
+    pin_calls = [0]
+
+    def inject_busy_on_post_stop_pin(name: str, mux_bin: str) -> list[dict[str, Any]] | None:
+        pin_calls[0] += 1
+        if pin_calls[0] == 2:
+            with events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "subagent.started", "agentId": "sub-pin-race"}) + "\n")
+        return real_panes(name, mux_bin)
+
+    monkeypatch.setattr(session_end, "_list_session_panes", inject_busy_on_post_stop_pin)
+    r_pin_race = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_pin_race["ok"] is False
+    assert r_pin_race["code"] == "native_end_busy"
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None

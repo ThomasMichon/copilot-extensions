@@ -14,7 +14,7 @@ from typing import Any
 
 from agent_procutil import no_window_kwargs
 
-from . import config as cfg, psmux_restore_store, tracking
+from . import config as cfg, locks, psmux_restore_store, tracking
 
 _BUSY_EVENT_TYPES = frozenset({
     "user.message",
@@ -323,7 +323,7 @@ def verify_expected_incarnation(
             observed_create = float(psutil.Process(copilot_pid).create_time())
         except Exception as exc:
             return f"Could not verify Copilot process start time for PID {copilot_pid}: {exc}"
-        if abs(observed_create - expected_started_at) >= 2.0:
+        if abs(observed_create - expected_started_at) >= 1e-4:
             return (
                 f"Live Copilot process PID {copilot_pid} start time does not match "
                 "registered process incarnation"
@@ -412,3 +412,11 @@ def finite_timeout(value: str) -> float:
     if not math.isfinite(parsed) or parsed < 0.0:
         raise argparse.ArgumentTypeError("timeout must be a finite non-negative number")
     return parsed
+
+
+def copilot_still_alive(pid: int, expected_start: str) -> bool:
+    """Identity-pinned liveness check using OS process birth token (fail-closed if unreadable)."""
+    current = locks.process_start_time(pid)
+    if current is not None:
+        return current == expected_start
+    return bool(locks.pid_alive(pid))

@@ -21,6 +21,7 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
+    copilot_still_alive as _copilot_still_alive,
     finalize_lock_for_record,
     finite_timeout as _finite_timeout,
     list_session_panes,
@@ -89,17 +90,6 @@ def _mux_kill_pane_pinned(target: str, mux_bin: str) -> bool:
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
-
-
-def _copilot_still_alive(pid: int, start_time: str) -> bool:
-    observed = locks.process_start_time(pid)
-    if observed == start_time:
-        return True
-    if observed is not None:
-        # Distinct birth token proves the original PID exited and was reused.
-        return False
-    # Unavailable birth token may indicate a failed query rather than exit: fail closed.
-    return bool(locks.pid_alive(pid))
 
 
 def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
@@ -741,6 +731,20 @@ def _end_locked(
             prior_live=prior_live,
         )
         return post_stop_err
+    if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):
+        # Fast incremental transcript check after _verify_live_pin probes, immediately
+        # before the first signal/kill so work starting during pin probes still aborts.
+        final_busy = transcript_fold.refresh()
+        if final_busy is not None:
+            restore_prior_stop_state(
+                worktree_id, active_project,
+                prior_stop=prior_stop, attempt_token=attempt_token, prior_live=prior_live,
+            )
+            return _fail(
+                "native_end_busy",
+                f"Session {session_id} became busy during final pin verification ({final_busy})",
+                worktree_id=worktree_id, session_id=session_id, dry_run=False,
+            )
 
     def _confirmed_gone() -> bool:
         cur = _observe_mux()

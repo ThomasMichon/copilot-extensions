@@ -688,6 +688,10 @@ async def _retire_live_exact_counted(
                 # Registered extension-host/Copilot process could not be verified alive:
                 # allow confirmed-absence cleanup ONLY, never signaling a replacement pane!
                 helper_absent_only = True
+        else:
+            # Missing PID or process_started_at prevents verifying live process identity:
+            # allow confirmed-absence cleanup ONLY, never signaling a replacement pane.
+            helper_absent_only = True
 
         # When standalone Host presence is live or unverified, run a read-only preflight
         # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.
