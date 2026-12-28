@@ -1,6 +1,6 @@
 # Native event entry; uncertain input is evaluated only by the selected resident.
-# The hooks.json entry passes -Raw after it has already checked the resident
-# handover proof; a direct invocation reads the event and checks it here.
+# The hooks.json entry leaves stdin to this script so it detaches before
+# reading the event or checking handover. Older wrappers may still pass -Raw.
 param([string]$Raw)
 $script:rawBound = $PSBoundParameters.ContainsKey('Raw')
 $ErrorActionPreference = 'Stop'
