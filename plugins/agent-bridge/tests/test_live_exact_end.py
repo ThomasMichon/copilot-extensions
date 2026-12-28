@@ -1221,3 +1221,61 @@ def test_live_exact_end_is_counted_in_session_manager_drain_accounting(
             assert after["drained"] is True
 
     asyncio.run(exercise())
+
+
+def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_and_stop(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Exact stop refuses when a queued undelivered inbox prompt exists and preserves it.
+    _register_live(tmp_db, session_id="s-qstop", worktree_id="wt-qstop", turn_state="idle")
+    tmp_db.enqueue_live_message("s-qstop", sender="peer", body="preserve me", now=time.time())
+    wt_mock = AsyncMock(side_effect=AssertionError("stop must refuse before calling worktrees"))
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", wt_mock)
+    with TestClient(_make_app(tmp_db)) as api:
+        r = api.post("/api/v1/live-sessions/s-qstop/stop/exact", json={"worktree_id": "wt-qstop"})
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "native_stop_pending_prompts"
+    assert live_state.count_exact_pending_live_messages(tmp_db, "s-qstop") == 1
+
+    # 2. Retired alias stays rejected after exact stop (same incarnation).
+    _register_live(tmp_db, session_id="s-cur-stop", worktree_id="wt-astop", turn_state="idle")
+    tmp_db.execute_write(
+        "INSERT INTO live_session_aliases(alias_session_id, target_session_id, created_at) VALUES (?,?,?)",
+        ("s-old-stop", "s-cur-stop", time.time()),
+    )
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(return_value={"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}),
+    )
+    with TestClient(_make_app(tmp_db)) as api:
+        stopped = api.post("/api/v1/live-sessions/s-cur-stop/stop/exact", json={"worktree_id": "wt-astop"})
+        assert stopped.status_code == 200
+        late_alias_stop = api.post(
+            "/api/v1/live-sessions",
+            json={"session_id": "s-old-stop", "worktree_id": "wt-astop", "pid": 12345, "process_started_at": 1700000000.0},
+        )
+        assert late_alias_stop.status_code == 409
+        assert late_alias_stop.json()["detail"]["reason"] == "taken-over"
+
+    # 3. Retired alias stays rejected after exact end even when CLI deregistered during graceful exit.
+    _register_live(tmp_db, session_id="s-cur-end", worktree_id="wt-aend", turn_state="idle")
+    tmp_db.execute_write(
+        "INSERT INTO live_session_aliases(alias_session_id, target_session_id, created_at) VALUES (?,?,?)",
+        ("s-old-end", "s-cur-end", time.time()),
+    )
+
+    async def deregister_during_end(**_kw: Any) -> dict[str, Any]:
+        tmp_db.deregister_live_session("s-cur-end", pid=12345, process_started_at=1700000000.0)
+        return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", deregister_during_end)
+    with TestClient(_make_app(tmp_db)) as api:
+        ended = api.post("/api/v1/live-sessions/s-cur-end/end/exact", json={"worktree_id": "wt-aend", "if_idle": True})
+        assert ended.status_code == 200
+        late_alias_end = api.post(
+            "/api/v1/live-sessions",
+            json={"session_id": "s-old-end", "worktree_id": "wt-aend", "pid": 12345, "process_started_at": 1700000000.0},
+        )
+        assert late_alias_end.status_code == 409
+        assert late_alias_end.json()["detail"]["reason"] == "taken-over"

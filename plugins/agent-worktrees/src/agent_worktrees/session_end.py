@@ -21,7 +21,6 @@ from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
     restore_prior_stop_state,
-    snapshot_restore_state,
 )
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -589,9 +588,9 @@ def _end_locked(
         }
 
     # Generation-scoped Stop intent recorded ONLY after all checks pass under lock.
-    # Snapshot prior recovery state and stamp a unique attempt_token inside record_explicit_stop's
-    # lock so pre-signal rollback can never undo a newer concurrent Stop writer.
-    prior_stop, prior_live = snapshot_restore_state(worktree_id, active_project)
+    # Capture prior marker + last_live INSIDE record_explicit_stop's lock critical section
+    # and stamp a unique attempt_token so pre-signal rollback can never erase a concurrent Stop.
+    prior_state: dict[str, Any] = {}
     attempt_token = secrets.token_hex(16)
     try:
         psmux_restore_store.record_explicit_stop(
@@ -600,6 +599,7 @@ def _end_locked(
             head_session_id=session_id,
             strict=True,
             attempt_token=attempt_token,
+            prior_out=prior_state,
         )
     except Exception as exc:
         return _fail(
@@ -609,6 +609,8 @@ def _end_locked(
             session_id=session_id,
             dry_run=False,
         )
+    prior_stop = prior_state.get("prior_stop") if isinstance(prior_state.get("prior_stop"), bytes) else None
+    prior_live = prior_state.get("prior_live") if isinstance(prior_state.get("prior_live"), dict) else None
 
     # Revalidate custody, transcript obligations, and THEN live pane identity
     # immediately before signaling; roll back Stop intent on any pre-signal refusal.

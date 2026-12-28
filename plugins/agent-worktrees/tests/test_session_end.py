@@ -998,3 +998,42 @@ def test_rollback_preserves_newer_concurrent_stop_marker_written_after_ours(
     stored = json.loads(stop_path.read_text(encoding="utf-8"))
     assert stored["head_session_id"] == "sess-newer"
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None
+
+
+def test_rollback_preserves_concurrent_stop_written_just_before_our_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    def concurrent_stop_before_ours_then_attach(wid: str, **kw: Any) -> None:
+        # Another Stop writer commits and clears last_live right BEFORE our writer enters its lock.
+        real_record_stop(
+            wid, project=kw.get("project"), head_session_id="sess-concurrent", strict=True,
+        )
+        real_record_stop(wid, **kw)
+        state["clients"] = 1
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", concurrent_stop_before_ours_then_attach)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill attached pane")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_attached"
+    # Because prior_out was captured inside record_explicit_stop's lock, rollback restores
+    # the concurrent Stop marker and keeps last_live cleared (never re-enabling auto-restore).
+    assert stop_path.exists()
+    stored = json.loads(stop_path.read_text(encoding="utf-8"))
+    assert stored["head_session_id"] == "sess-concurrent"
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None

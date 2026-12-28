@@ -534,6 +534,7 @@ def retire_live_session_exact(
     release_assignment: bool,
     now: float,
     release_reservation_id: str | None = None,
+    known_aliases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Atomically commit exact live-session retirement without following aliases or touching successors."""
     conn = db._get_conn()
@@ -541,6 +542,20 @@ def retire_live_session_exact(
         conn.execute("BEGIN IMMEDIATE")
         try:
             ensure_cli_placement_assignments_table(conn)
+            alias_rows = conn.execute(
+                "SELECT alias_session_id FROM live_session_aliases WHERE target_session_id=?",
+                (session_id,),
+            ).fetchall()
+            retired_aliases = sorted(
+                {
+                    *(a for a in known_aliases if isinstance(a, str) and a and a != session_id),
+                    *(
+                        str(r["alias_session_id"])
+                        for r in alias_rows
+                        if r["alias_session_id"] and str(r["alias_session_id"]) != session_id
+                    ),
+                }
+            )
             row = conn.execute(
                 "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, "
                 "pid, process_started_at, registered_at, updated_at, status "
@@ -594,9 +609,9 @@ def retire_live_session_exact(
                     (session_id, session_id),
                 )
             if not release_assignment:
-                # Preserve exact stopped-incarnation evidence so a delayed heartbeat from
-                # the stopped process cannot recreate it as live after the fence lifts,
-                # while still allowing a genuinely new resumed incarnation to register.
+                # Preserve exact stopped-incarnation evidence for current AND retired aliases
+                # so a delayed heartbeat from the stopped process cannot recreate it as live
+                # under any prior alias after the fence lifts.
                 _ensure_stopped_incarnations_table(conn)
                 stopped_pid = (
                     int(row["pid"])
@@ -608,27 +623,31 @@ def retire_live_session_exact(
                     if row is not None and row["process_started_at"] is not None
                     else process_started_at
                 )
-                conn.execute(
-                    "INSERT OR REPLACE INTO live_stopped_incarnations "
-                    "(session_id, pid, process_started_at, stopped_at) VALUES (?, ?, ?, ?)",
-                    (session_id, stopped_pid, stopped_started, now),
-                )
-            elif row is None:
-                # If the CLI deregistered itself during graceful exit, record an explicit
-                # terminal 'taken-over' tombstone so a delayed heartbeat/registration cannot
+                for sid in (session_id, *retired_aliases):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO live_stopped_incarnations "
+                        "(session_id, pid, process_started_at, stopped_at) VALUES (?, ?, ?, ?)",
+                        (sid, stopped_pid, stopped_started, now),
+                    )
+            else:
+                # Preserve terminal 'taken-over' tombstones for current (if already deregistered
+                # during graceful exit) and every retired alias so delayed heartbeats cannot
                 # resurrect the ended session or recreate its released placement assignment.
-                conn.execute(
-                    "INSERT OR IGNORE INTO live_sessions "
-                    "(session_id, worktree_id, status, registered_at, updated_at) "
-                    "VALUES (?, ?, 'taken-over', ?, ?)",
-                    (session_id, worktree_id, now, now),
+                tombstone_ids = (
+                    (session_id, *retired_aliases) if row is None else tuple(retired_aliases)
                 )
-            if release_assignment:
-                # Clear ONLY this exact session's placement assignment (never follow aliases).
-                conn.execute(
-                    "DELETE FROM cli_placement_assignments WHERE worktree_id=? AND session_id=?",
-                    (worktree_id, session_id),
-                )
+                for sid in tombstone_ids:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO live_sessions "
+                        "(session_id, worktree_id, status, registered_at, updated_at) "
+                        "VALUES (?, ?, 'taken-over', ?, ?)",
+                        (sid, worktree_id, now, now),
+                    )
+                for sid in (session_id, *retired_aliases):
+                    conn.execute(
+                        "DELETE FROM cli_placement_assignments WHERE worktree_id=? AND session_id=?",
+                        (worktree_id, sid),
+                    )
                 if release_reservation_id is not None:
                     conn.execute(
                         "DELETE FROM cli_mode_reservations "

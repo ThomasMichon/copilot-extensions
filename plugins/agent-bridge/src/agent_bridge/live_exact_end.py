@@ -460,6 +460,7 @@ async def _check_busy_and_idle(
                 "native_end_not_idle",
                 f"Session {session_id} has not confirmed an idle turn boundary (turn_state={turn_state!r})",
             )
+    if if_idle or verb == "stop":
         if count_exact_pending_live_messages(db, session_id) > 0:
             raise _refuse(
                 verb,
@@ -532,14 +533,18 @@ async def _retire_live_exact_counted(
                 f"Session {session_id} or worktree {worktree_id} retirement is already in progress",
             ) from exc
 
+        known_aliases: tuple[str, ...] = ()
         if not dry_run:
             stack.enter_context(live_end_fence_scope(session_id, worktree_id))
             # Drain any already-admitted registration write before reading the retirement snapshot.
-            def _read_after_reg_drain() -> dict[str, Any] | None:
+            def _read_after_reg_drain() -> tuple[dict[str, Any] | None, tuple[str, ...]]:
                 with live_registration_guard(session_id, worktree_id):
-                    return get_live_session_exact(db, session_id)
+                    return (
+                        get_live_session_exact(db, session_id),
+                        tuple(db.live_session_aliases_to(session_id)),
+                    )
 
-            row = await asyncio.to_thread(_read_after_reg_drain)
+            row, known_aliases = await asyncio.to_thread(_read_after_reg_drain)
         else:
             row = get_live_session_exact(db, session_id)
 
@@ -767,6 +772,7 @@ async def _retire_live_exact_counted(
                 release_assignment=(verb == "end"),
                 now=time.time(),
                 release_reservation_id=self_reservation_id if verb == "end" else None,
+                known_aliases=known_aliases,
             )
         except ValueError as exc:
             raise _refuse(verb, str(exc), f"Live registration changed during {verb}") from exc

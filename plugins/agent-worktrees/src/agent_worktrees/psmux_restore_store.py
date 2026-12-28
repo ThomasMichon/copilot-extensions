@@ -242,6 +242,7 @@ def record_explicit_stop(
     head_session_id: str | None = None,
     strict: bool = False,
     attempt_token: str | None = None,
+    prior_out: dict[str, Any] | None = None,
 ) -> None:
     """Record durable operator Stop intent separate from observed mux absence."""
     try:
@@ -249,6 +250,12 @@ def record_explicit_stop(
         target = _stop_marker_path(effective_project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
         with tracking._RecordLock(target, require_sidecar=True):
+            if prior_out is not None:
+                try:
+                    prior_out["prior_stop"] = target.read_bytes()
+                except OSError:
+                    prior_out["prior_stop"] = None
+                prior_out["prior_live"] = load_last_live(worktree_id, project=effective_project)
             payload: dict[str, Any] = {
                 "version": 1, "worktree_id": worktree_id, "project": effective_project,
                 "head_session_id": head_session_id, "stopped_at": time.time(),
@@ -267,7 +274,7 @@ def record_explicit_stop(
                     os.unlink(tmp)
                 except OSError:
                     pass
-        clear_last_live(worktree_id, project=effective_project)
+            clear_last_live(worktree_id, project=effective_project)
     except Exception:
         if strict:
             raise
