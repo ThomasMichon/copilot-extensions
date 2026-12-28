@@ -66,7 +66,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "not narrowest past run",
     "reuse bounded retries after reviewed fixes",
     "seek class-level pre-clearance only when Tier 1 scope is missing",
-    "An authorized author managing its own PRs and branches it created never needs an approval prompt",
+    "Within the current charter and authorized publication scope, an authorized author managing its own PRs and branches it created never needs an approval prompt",
     "resolve understood in-scope conflicts",
     "push/force-push its own branch",
     "re-request review, or reply to threads",
