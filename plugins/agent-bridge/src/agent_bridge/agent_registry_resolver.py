@@ -64,7 +64,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         self._last_incomplete_namespaces: list[str] = []
         self._provider_scan_ts: float = 0.0
         self._provider_scan_ttl: float = 10.0
-        self._provider_refresh_task: asyncio.Task[DiscoveryResult] | None = None
+        self._provider_refresh_state: Any = None
         self._provider_entries: dict[str, ProviderManifest] = {}
         self._provider_manifests: dict[str, ProviderManifest] = {}
         self._provider_namespaces: set[str] = set()

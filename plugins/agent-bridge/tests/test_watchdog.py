@@ -1036,4 +1036,67 @@ def test_concurrent_expired_ttl_resolve_async_coalesces_single_scan_across_cance
     calls, projects = asyncio.run(exercise())
     assert calls == 1
     assert projects == ["demo", "demo"]
-    assert resolver._provider_refresh_task is None
+    assert resolver._provider_refresh_state is not None
+    assert resolver._provider_refresh_state.task is None
+
+
+def test_hung_provider_scan_abandons_after_timeout_recovers_and_rejects_late_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung provider scan times out cleanly for waiters, releases its slot so a
+    subsequent caller recovers with a fresh scan, and discards any late report."""
+    import asyncio
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.agent_registry_discovery import DiscoveryResult
+    from agent_bridge.agent_registry_resolver import AgentResolver
+
+    resolver = AgentResolver({"demo": AgentConfig(name="demo", project="demo", cwd=".")}, {})
+    resolver._provider_scan_ts = 0.0
+    resolver._provider_scan_ttl = 60.0
+    resolver._provider_refresh_timeout = 0.1  # type: ignore[attr-defined]
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    applied_reports: list[object] = []
+    scan_number = 0
+
+    def scan(*, force: bool = False) -> tuple[object, int]:
+        nonlocal scan_number
+        scan_number += 1
+        current = scan_number
+        if current == 1:
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+            return ("stale-report-1", 0)
+        return ("fresh-report-2", 0)
+
+    def apply_report(report: object, _gen: int) -> DiscoveryResult:
+        applied_reports.append(report)
+        resolver._provider_scan_ts = time.monotonic()
+        return DiscoveryResult(ok=True)
+
+    monkeypatch.setattr(resolver, "_scan_provider_report", scan)
+    monkeypatch.setattr(resolver, "_apply_provider_report", apply_report)
+
+    async def exercise() -> tuple[DiscoveryResult, DiscoveryResult, str | None]:
+        # First refresh hangs and returns a bounded failure after _provider_refresh_timeout.
+        first_result = await resolver.refresh_provider_resolvers_async()
+        assert first_started.is_set()
+        assert first_result.ok is False and first_result.raised is True
+        assert resolver._provider_refresh_state.task is None
+
+        # Second caller recovers immediately while the first scan is still blocked.
+        second_result = await resolver.refresh_provider_resolvers_async()
+        target = await resolver.resolve_async("demo")
+
+        # Unblock the abandoned first scan and let its late callback run; its report must be rejected.
+        release_first.set()
+        await asyncio.sleep(0.05)
+        return first_result, second_result, target.project
+
+    first_res, second_res, project = asyncio.run(exercise())
+    assert first_res == DiscoveryResult(ok=False, raised=True)
+    assert second_res == DiscoveryResult(ok=True)
+    assert project == "demo"
+    assert applied_reports == ["fresh-report-2"]
