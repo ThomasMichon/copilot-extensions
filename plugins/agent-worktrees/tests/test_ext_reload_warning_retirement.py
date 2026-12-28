@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import platform
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,6 +18,7 @@ from agent_worktrees import installer
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN.parents[1]))
 from tools import preview_release
+import accumulate_bumps
 import changefile
 
 RETIRED_ASSETS = (
@@ -60,7 +63,7 @@ def test_warning_payload_and_hook_are_removed() -> None:
 
 
 def test_installer_retires_previously_deployed_assets(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     assets = repo / "plugins" / "agent-worktrees" / "bin"
@@ -84,7 +87,7 @@ def test_installer_retires_previously_deployed_assets(
         (deployed / name).write_text("stale\n", encoding="utf-8")
 
     monkeypatch.setattr(installer, "install_dir", lambda: install)
-    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
 
     assert installer.deploy_wrappers(repo)
     for name in RETIRED_ASSETS:
@@ -92,7 +95,7 @@ def test_installer_retires_previously_deployed_assets(
 
 
 def test_locked_retired_asset_warns_without_failing_update(
-    tmp_path: Path, monkeypatch, capsys,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     assets = repo / "plugins" / "agent-worktrees" / "bin"
@@ -117,13 +120,13 @@ def test_locked_retired_asset_warns_without_failing_update(
 
     original_unlink = Path.unlink
 
-    def unlink(path: Path, *args, **kwargs) -> None:
+    def unlink(path: Path, *args: Any, **kwargs: Any) -> None:
         if path == locked:
             raise PermissionError("temporarily locked")
         original_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(installer, "install_dir", lambda: install)
-    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(Path, "unlink", unlink)
 
     assert installer.deploy_wrappers(repo)
@@ -133,17 +136,25 @@ def test_locked_retired_asset_warns_without_failing_update(
 
 @pytest.mark.parametrize("system", ["Linux", "Windows"])
 def test_packaged_preview_deploy_wrappers_uses_only_packaged_assets(
-    tmp_path: Path, monkeypatch, system: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str,
 ) -> None:
-    source_plugins = tmp_path / "source" / "plugins"
+    source_root = tmp_path / "source"
+    source_plugins = source_root / "plugins"
     source_plugin = source_plugins / "agent-worktrees"
     source_plugin.mkdir(parents=True)
     for name in ("plugin.json", _WRAPPER_MANIFEST):
         shutil.copy2(PLUGIN / name, source_plugin / name)
+    wrappers = json.loads((source_plugin / _WRAPPER_MANIFEST).read_text("utf-8"))
+    canonical_bin = source_root / "worktree-manager" / "bin"
+    canonical_bin.mkdir(parents=True)
+    for name in wrappers["files"]:
+        shutil.copy2(PLUGIN.parents[1] / "worktree-manager" / "bin" / name, canonical_bin / name)
+
+    monkeypatch.setattr(preview_release, "REPO", source_root)
     monkeypatch.setattr(preview_release, "PLUGINS_DIR", source_plugins)
-    monkeypatch.setattr(changefile, "CHANGEFILES_DIR", tmp_path / ".changefiles")
+    monkeypatch.setattr(accumulate_bumps, "PLUGINS_DIR", source_plugins)
+    monkeypatch.setattr(changefile, "CHANGEFILES_DIR", source_root / ".changefiles")
     preview = preview_release.build("agent-worktrees", tmp_path / "work")
-    wrappers = json.loads((PLUGIN / _WRAPPER_MANIFEST).read_text("utf-8"))
     for name in wrappers["files"]:
         assert (preview / "bin" / name).read_bytes() == (
             PLUGIN.parents[1] / "worktree-manager" / "bin" / name
@@ -155,7 +166,7 @@ def test_packaged_preview_deploy_wrappers_uses_only_packaged_assets(
 
     install = tmp_path / "install"
     monkeypatch.setattr(installer, "install_dir", lambda: install)
-    monkeypatch.setattr(installer.platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "system", lambda: system)
 
     assert not (packaged_root / "worktree-manager").exists()
     assert installer.deploy_wrappers(packaged_root)
@@ -184,7 +195,7 @@ def test_packaged_preview_deploy_wrappers_uses_only_packaged_assets(
 
 
 def test_live_checkout_deploy_wrappers_falls_back_to_canonical_assets(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     plugin = repo / "plugins" / "agent-worktrees"
@@ -201,7 +212,7 @@ def test_live_checkout_deploy_wrappers_falls_back_to_canonical_assets(
 
     install = tmp_path / "install"
     monkeypatch.setattr(installer, "install_dir", lambda: install)
-    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
 
     assert not (plugin / "bin").exists()
     assert installer.deploy_wrappers(repo)

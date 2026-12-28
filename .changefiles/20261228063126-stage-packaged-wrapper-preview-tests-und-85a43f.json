@@ -1,0 +1,9 @@
+{
+  "comment": "Stage packaged wrapper preview tests under one canonical source root.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
