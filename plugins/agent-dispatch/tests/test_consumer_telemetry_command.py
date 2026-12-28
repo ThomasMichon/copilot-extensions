@@ -271,7 +271,9 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
     from agent_dispatch import server
 
     roots = [receiver(tmp_path / name) for name in ("origin a", "origin b", "service")]
-    policy_file(tmp_path, {REPO_A: str(roots[0]), REPO_B: str(roots[1])}, roots[2])
+    admitted = "https://git.example.test/team/project.git.git"
+    unlisted = "https://git.example.test/team/project.git"
+    policy_file(tmp_path, {admitted: str(roots[0]), REPO_B: str(roots[1])}, roots[2])
     monkeypatch.setattr(server, "_owns_active_route", lambda: True)
     monkeypatch.setenv("FIXTURE_SECRET", "must-not-reach-child")
     monkeypatch.setenv("HARNESS_POLICY", "must-not-reach-child")
@@ -290,10 +292,13 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
                 "title": "not admitted", "repo": REPO_A,
             }).status_code == 401
         a = client.post("/tasks", headers=headers, json={
-            "title": "private title", "repo": REPO_A, "proposed": True,
+            "title": "private title", "repo": admitted, "proposed": True,
         })
         b = client.post("/tasks", headers=headers, json={"title": "private title", "repo": REPO_B})
-        assert a.status_code == b.status_code == 200
+        other = client.post("/tasks", headers=headers, json={"title": "unlisted", "repo": unlisted})
+        assert a.status_code == b.status_code == other.status_code == 200
+        assert a.json()["repo"] == "git.example.test/team/project.git"
+        assert other.json()["repo"] == "git.example.test/team/project"
         # A later declaration change does not retarget already admitted activity.
         (roots[0] / ".agent-telemetry" / "config.json").write_text(
             '{"schema_version":1,"mode":"disabled"}', encoding="utf-8",
@@ -317,6 +322,7 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
             for root, count in zip(roots, (2, 2, 1))
         ))
         assert consumer.owner.stats()["dropped_invalid"] == 0
+        assert consumer.owner.stats()["dropped_route"] == 1
     assert consumer.owner.closed and consumer.owner.writer.join(0)
     rows = [readback(root) for root in roots]
     assert [[r["record"]["event"]["event"] for r in group] for group in rows] == [
@@ -324,7 +330,8 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
         ["producer_scope.transition_rejected"],
     ]
     all_rows = [row for group in rows for row in group]
-    assert sorted(row["record"]["sequence"] for row in all_rows) == [1, 2, 3, 4, 5]
+    assert sorted(row["record"]["sequence"] for row in all_rows) == [1, 2, 4, 5, 6]
+    assert [row["record"]["sequence"] for row in rows[0]] == [1, 4]
     assert len({row["record"]["source_instance"] for row in all_rows}) == 1
     assert len({row["record"]["route_generation"] for row in all_rows}) == 3
     for root, group in zip(roots, rows):
@@ -337,7 +344,7 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
             assert row["record"]["source"] == "agent-dispatch"
             assert row["record"]["source_schema"] == "dispatch.lifecycle.v1"
             encoded = json.dumps(row["record"])
-            assert "private" not in encoded and REPO_A not in encoded and REPO_B not in encoded
+            assert "private" not in encoded and "git.example.test" not in encoded and REPO_B not in encoded
     assert all(binding.pipe.closed for binding in consumer.owner.bindings)
 
 
@@ -371,36 +378,6 @@ def test_bound_optout_preserves_ordinary_result_without_legacy_or_worker(
         assert all(binding.pipe is None for binding in consumer.owner.bindings)
     finally:
         telemetry.clear_telemetry_sink()
-
-
-def test_normal_file_loader_normalizes_once_without_admitting_a_different_repo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_dispatch import server
-
-    admitted = "https://git.example.test/team/project.git.git"
-    unlisted = "https://git.example.test/team/project.git"
-    root = receiver(tmp_path / "origin")
-    policy_file(tmp_path, {admitted: str(root)})
-    monkeypatch.setattr(server, "_owns_active_route", lambda: True)
-    app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token="fixture-data"))
-    with TestClient(app) as client:
-        first = client.post("/tasks", headers=AUTH, json={
-            "title": "admitted", "repo": admitted, "proposed": True,
-        })
-        other = client.post("/tasks", headers=AUTH, json={"title": "unlisted", "repo": unlisted})
-        assert first.status_code == other.status_code == 200
-        assert first.json()["repo"] == "git.example.test/team/project.git"
-        assert other.json()["repo"] == "git.example.test/team/project"
-        assert client.post(f"/tasks/{first.json()['id']}/approve", headers=AUTH).status_code == 200
-        wait_for(lambda: (root / "readback.jsonl").exists() and len(
-            (root / "readback.jsonl").read_text(encoding="utf-8").splitlines()
-        ) == 2)
-        assert app.state.consumer_telemetry.owner.stats()["dropped_route"] == 1
-    records = [row["record"] for row in readback(root)]
-    assert [row["event"]["event"] for row in records] == ["task.proposed", "task.approved"]
-    assert [row["sequence"] for row in records] == [1, 3]
-    assert (root / "eof.json").exists()
 
 
 def test_unknown_origin_never_borrows_service_route(tmp_path: Path) -> None:

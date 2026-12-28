@@ -1,0 +1,9 @@
+{
+  "comment": "Exercise consumer telemetry repository normalization in existing coordinator integration",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    }
+  ]
+}
