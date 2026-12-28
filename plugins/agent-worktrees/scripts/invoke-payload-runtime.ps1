@@ -23,6 +23,8 @@ trap {
 
 $env:PYTHONUTF8 = '1'
 $forwardArgs = @($args)
+$hasPipelineInput = $MyInvocation.ExpectingInput -and $MyInvocation.Line
+$pipelineInput = if ($hasPipelineInput) { @(Get-Variable input -ValueOnly) } else { @() }
 
 $payloadRoot = [Environment]::GetEnvironmentVariable(
     'AGENT_WORKTREES_PAYLOAD_ROOT',
@@ -583,7 +585,13 @@ function Invoke-AgentWorktreesRuntime([string]$Python) {
                 '-I', '-B', '-X', 'utf8', $probeEntry,
                 '--plugin', 'agent-worktrees', '--module', 'agent_worktrees', '--'
             ) + $forwardArgs)
-            & $Python @probeArguments
+            if ($hasPipelineInput) {
+                $OutputEncoding = [Text.UTF8Encoding]::new($false)
+                $PSNativeCommandUseErrorActionPreference = $false
+                $pipelineInput | & $Python @probeArguments
+            } else {
+                & $Python @probeArguments
+            }
             Exit-WorktreesEntry $LASTEXITCODE native-command-failed
         }
         $cacheArguments = @('-B')
@@ -622,10 +630,23 @@ print(json.dumps(arguments, ensure_ascii=True))
         }
         $nativeArguments = ConvertTo-WorktreesNativeArguments $nativeArguments
         $terminalHost = Join-Path $payloadRoot 'bin\terminal-launch.ps1'
-        if (Test-Path -LiteralPath $terminalHost -PathType Leaf) {
+        $hasTerminalHost = Test-Path -LiteralPath $terminalHost -PathType Leaf
+        if ($hasPipelineInput -and (-not $env:CE_TERMINAL_LAUNCH -or -not $hasTerminalHost)) {
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $PSNativeCommandUseErrorActionPreference = $false
+            $pipelineInput | & $Python @nativeArguments
+        } elseif ($hasTerminalHost) {
             . $terminalHost
+            $terminalArgs = @{}
+            if ($hasPipelineInput) {
+                if (-not (Get-Command Invoke-WorktreeTerminalLaunch).Parameters.ContainsKey('HasObjectInput')) {
+                    [Console]::Error.WriteLine('[agent-worktrees] terminal launch host cannot forward PowerShell input.')
+                    Exit-WorktreesEntry 126 entrypoint-unavailable
+                }
+                $terminalArgs = @{ HasObjectInput = $true; ObjectInput = @($pipelineInput) }
+            }
             Invoke-WorktreeTerminalLaunch -Executable $Python -Arguments $nativeArguments `
-                -QueryArguments @('-I', '-B', '-m', 'agent_worktrees', '--version') -Package agent_worktrees
+                -QueryArguments @('-I', '-B', '-m', 'agent_worktrees', '--version') -Package agent_worktrees @terminalArgs
         } else {
             & $Python @nativeArguments
         }

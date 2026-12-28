@@ -1,0 +1,13 @@
+{
+  "comment": "Preserve PowerShell pipeline input through Worktrees payload launchers",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
