@@ -654,6 +654,44 @@ def _update_transcript_bg_shells(
             open_bg_shells.discard(m.group(1))
 
 
+def _update_transcript_schedules(
+    open_schedules: set[str],
+    tool_call_id: str,
+    tool_name: str,
+    tool_args: Any,
+    result_raw: Any,
+    *,
+    failed: bool,
+) -> None:
+    from . import session_activity as sa
+
+    if failed or not sa._is_schedule_tool(tool_name, tool_args):
+        return
+    action = str(tool_args.get("action") or "").strip().lower() if isinstance(tool_args, dict) else ""
+    if isinstance(result_raw, str):
+        text = result_raw
+    elif isinstance(result_raw, dict):
+        text = "\n".join(
+            result_raw[k]
+            for k in ("content", "detailedContent", "output", "text", "stdout")
+            if isinstance(result_raw.get(k), str) and result_raw[k]
+        )
+    else:
+        text = ""
+    if action in {"create", "wakeup"}:
+        sched_id = sa._extract_schedule_id(text, tool_args, result_raw) or tool_call_id
+        open_schedules.add(sched_id)
+    elif action == "stop":
+        stop_id = sa._extract_schedule_id(text, tool_args, result_raw)
+        if stop_id is not None:
+            open_schedules.discard(stop_id)
+    elif action == "list":
+        listed = sa._parse_schedule_list_ids(text, result_raw)
+        if listed is not None:
+            open_schedules.clear()
+            open_schedules.update(listed)
+
+
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
     """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else _session_state_dir()
@@ -664,6 +702,7 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         open_tools: set[str] = set()
         tool_meta: dict[str, tuple[str, Any]] = {}
         open_bg_shells: set[str] = set()
+        open_schedules: set[str] = set()
         open_subagents: set[str] = set()
         pending_permissions: set[str] = set()
         pending_inputs: set[str] = set()
@@ -697,6 +736,7 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                     open_tools.clear()
                     tool_meta.clear()
                     open_bg_shells.clear()
+                    open_schedules.clear()
                     open_subagents.clear()
                     pending_permissions.clear()
                     pending_inputs.clear()
@@ -734,6 +774,14 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         data.get("result") if "result" in data else data.get("output"),
                         failed=(data.get("success") is False),
                     )
+                    _update_transcript_schedules(
+                        open_schedules,
+                        call_id,
+                        t_name,
+                        t_args,
+                        data.get("result") if "result" in data else data.get("output"),
+                        failed=(data.get("success") is False),
+                    )
                 elif etype in {"user.message", "system.notification"} and not subagent:
                     msg_val = data.get("content") or data.get("message") or ""
                     if isinstance(msg_val, str) and msg_val:
@@ -754,6 +802,7 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         open_tools.clear()
                         tool_meta.clear()
                         open_bg_shells.clear()
+                        open_schedules.clear()
                         open_subagents.clear()
                         pending_permissions.clear()
                         pending_inputs.clear()
@@ -777,6 +826,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         return "active background sub-agent in transcript"
     if open_bg_shells:
         return "active background shell in transcript"
+    if open_schedules:
+        return "active scheduled prompt in transcript"
     if pending_permissions or pending_inputs:
         return "unanswered permission or user input in transcript"
     if open_tools:

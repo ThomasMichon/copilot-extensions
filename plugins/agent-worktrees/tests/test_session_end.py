@@ -1527,3 +1527,68 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     events_path.write_text("\n".join(json.dumps(e) for e in bg_events) + "\n", encoding="utf-8")
     r_bg_done = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
     assert r_bg_done["ok"] is True and r_bg_done["would_end"] is True
+
+    # 9. Armed manage_schedule blocks across session.idle even with --force until stopped/cleared!
+    sc_events = [
+        {"type": "session.start"},
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-1", "toolName": "manage_schedule", "arguments": {"action": "create", "interval": "5m", "prompt": "poll"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-1", "success": True, "result": {"content": "Created schedule id: 42"}}},
+        {"type": "session.idle"},
+    ]
+    events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    r_sc = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_sc["ok"] is False and r_sc["code"] == "native_end_busy"
+    sc_events.extend([
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-2", "toolName": "manage_schedule", "arguments": {"action": "list"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-2", "success": True, "result": {"content": "No active schedules."}}},
+        {"type": "session.idle"},
+    ])
+    events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    r_sc_done = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert r_sc_done["ok"] is True and r_sc_done["would_end"] is True
+
+    # 10. Absent mux + empty resolve_bound_copilots still refuses if expected_pid is alive!
+    state["exists"] = False
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+
+    class _AliveDetachedProc:
+        def __init__(self, _pid: int) -> None:
+            pass
+
+        def is_running(self) -> bool:
+            return True
+
+        def status(self) -> str:
+            return "running"
+
+        def create_time(self) -> float:
+            return 1700005555.0
+
+    monkeypatch.setattr(psutil, "Process", _AliveDetachedProc)
+    r_alive = session_end.end_exact_cli_session(
+        "wt-alpha", "sess-alpha", expected_pid=4242, expected_started_at=1700005555.0,
+    )
+    assert r_alive["ok"] is False and r_alive["code"] == "native_end_owner_unsupported"
+
+    # 11. Failure deleting last_live inside record_explicit_stop rolls back the Stop marker!
+    stop_path.unlink(missing_ok=True)
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    live_path = psmux_restore_store._live_snapshot_path("example", "wt-alpha")
+    real_unlink = Path.unlink
+
+    def fail_live_unlink(self_path: Path, missing_ok: bool = False) -> None:
+        if self_path == live_path:
+            raise PermissionError("sharing violation on live snapshot")
+        real_unlink(self_path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_live_unlink)
+    with pytest.raises(PermissionError):
+        psmux_restore_store.record_explicit_stop(
+            "wt-alpha", project="example", head_session_id="sess-alpha", strict=True, attempt_token="tok-fail",
+        )
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert not stop_path.exists()

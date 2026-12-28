@@ -22,6 +22,7 @@ from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
     copilot_still_alive as _copilot_still_alive,
+    expected_incarnation_still_alive,
     finalize_lock_for_record,
     finite_timeout as _finite_timeout,
     list_session_panes,
@@ -363,9 +364,14 @@ def _end_locked(
             return _fail(
                 "native_end_owner_unsupported",
                 f"Session {session_id} is live outside a local mux session",
-                worktree_id=worktree_id,
-                session_id=session_id,
-                dry_run=dry_run,
+                worktree_id=worktree_id, session_id=session_id, dry_run=dry_run,
+            )
+        inc_alive, inc_reason = expected_incarnation_still_alive(expected_pid, expected_started_at)
+        if inc_alive:
+            return _fail(
+                "native_end_owner_unsupported",
+                inc_reason or f"Pinned process PID {expected_pid} is still alive",
+                worktree_id=worktree_id, session_id=session_id, dry_run=dry_run,
             )
         # Confirmed absent: dry-run stays strictly read-only; for a real request targeting
         # this worktree's current head with a retained last-live snapshot, persist generation-

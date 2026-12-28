@@ -286,11 +286,12 @@ def record_explicit_stop(
             # Acquire live-snapshot lock inside the Stop lock (matching rollback's Stop->live
             # lock order) so save_last_live cannot interleave between capture and deletion.
             with tracking._RecordLock(live_target, require_sidecar=True):
+                try:
+                    prior_stop_bytes: bytes | None = target.read_bytes()
+                except OSError:
+                    prior_stop_bytes = None
                 if prior_out is not None:
-                    try:
-                        prior_out["prior_stop"] = target.read_bytes()
-                    except OSError:
-                        prior_out["prior_stop"] = None
+                    prior_out["prior_stop"] = prior_stop_bytes
                     prior_out["prior_live"] = load_last_live(worktree_id, project=effective_project)
                 payload: dict[str, Any] = {
                     "version": 1, "worktree_id": worktree_id, "project": effective_project,
@@ -310,7 +311,43 @@ def record_explicit_stop(
                         os.unlink(tmp)
                     except OSError:
                         pass
-                live_target.unlink(missing_ok=True)
+                try:
+                    live_target.unlink(missing_ok=True)
+                except Exception:
+                    # Roll back the Stop marker we just wrote (while still holding the Stop lock)
+                    # so a live-snapshot deletion failure never leaves stale Stop intent behind.
+                    should_revert = True
+                    if attempt_token is not None:
+                        try:
+                            cur_stop = json.loads(target.read_text(encoding="utf-8"))
+                            should_revert = (
+                                isinstance(cur_stop, dict)
+                                and cur_stop.get("attempt_token") == attempt_token
+                            )
+                        except (OSError, ValueError):
+                            should_revert = False
+                    if should_revert:
+                        if prior_stop_bytes is None:
+                            try:
+                                target.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        else:
+                            rfd, rtmp = tempfile.mkstemp(
+                                prefix=".stop-revert-", suffix=".tmp", dir=str(target.parent),
+                            )
+                            try:
+                                with os.fdopen(rfd, "wb") as rhandle:
+                                    rhandle.write(prior_stop_bytes)
+                                    rhandle.flush()
+                                    os.fsync(rhandle.fileno())
+                                os.replace(rtmp, target)
+                            except OSError:
+                                try:
+                                    os.unlink(rtmp)
+                                except OSError:
+                                    pass
+                    raise
     except Exception:
         if strict:
             raise

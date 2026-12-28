@@ -51,6 +51,60 @@ _BG_SHELL_NOTIFY_DONE_RE = re.compile(
     r"\(shellId:\s*([A-Za-z0-9][\w.-]*)\)\s+has\s+(?:completed|exited|failed|stopped|been\s+stopped)",
     re.IGNORECASE,
 )
+_SCHEDULE_ID_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"""['"]id['"]\s*:\s*(\d+)"""),
+    re.compile(r"\bschedule\s+(?:id\s*[:=#]?\s*|#)(\d+)\b", re.IGNORECASE),
+    re.compile(r"\bid\s*[:=#]\s*(\d+)\b", re.IGNORECASE),
+)
+_NO_ACTIVE_SCHEDULES_FULL_RE = re.compile(
+    r"^(?:no\s+active\s+schedules\.?|active\s+schedules\s*:\s*(?:none|0|\[\])\.?|\[\s*\])$",
+    re.IGNORECASE,
+)
+
+
+def _update_schedules(
+    open_schedules: set[str],
+    tool_call_id: str,
+    tool_name: str,
+    tool_args: Any,
+    result_raw: Any,
+    *,
+    failed: bool,
+) -> None:
+    if failed or _tool_token(tool_name) != "manage_schedule":
+        return
+    if not isinstance(tool_args, dict):
+        return
+    action = str(tool_args.get("action") or "").strip().lower()
+    text = _extract_result_text(result_raw)
+
+    def _find_id() -> str | None:
+        raw_id = tool_args.get("id")
+        if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool) and str(raw_id).strip():
+            return str(raw_id).strip()
+        for pat in _SCHEDULE_ID_RES:
+            m = pat.search(text)
+            if m:
+                return m.group(1)
+        return None
+
+    if action in {"create", "wakeup"}:
+        open_schedules.add(_find_id() or tool_call_id)
+    elif action == "stop":
+        sid = _find_id()
+        if sid is not None:
+            open_schedules.discard(sid)
+    elif action == "list":
+        stripped = text.strip()
+        if stripped and _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped):
+            open_schedules.clear()
+        elif stripped:
+            found: set[str] = set()
+            for pat in _SCHEDULE_ID_RES:
+                found.update(pat.findall(stripped))
+            if found:
+                open_schedules.clear()
+                open_schedules.update(found)
 
 
 def _extract_result_text(raw: Any) -> str:
@@ -135,6 +189,7 @@ class TranscriptFold:
         self._open_tools: set[str] = set()
         self._tool_meta: dict[str, tuple[str, Any]] = {}
         self._open_bg_shells: set[str] = set()
+        self._open_schedules: set[str] = set()
         self._open_subagents: set[str] = set()
         self._pending_permissions: set[str] = set()
         self._pending_inputs: set[str] = set()
@@ -146,6 +201,7 @@ class TranscriptFold:
         self._open_tools.clear()
         self._tool_meta.clear()
         self._open_bg_shells.clear()
+        self._open_schedules.clear()
         self._open_subagents.clear()
         self._pending_permissions.clear()
         self._pending_inputs.clear()
@@ -234,6 +290,14 @@ class TranscriptFold:
                             data.get("result") if "result" in data else data.get("output"),
                             failed=(data.get("success") is False),
                         )
+                        _update_schedules(
+                            self._open_schedules,
+                            call_id,
+                            t_name,
+                            t_args,
+                            data.get("result") if "result" in data else data.get("output"),
+                            failed=(data.get("success") is False),
+                        )
                     elif etype in {"user.message", "system.notification"} and not subagent:
                         msg_text = _extract_result_text(data.get("content") or data.get("message") or "")
                         for m in _BG_SHELL_NOTIFY_DONE_RE.finditer(msg_text):
@@ -278,6 +342,8 @@ class TranscriptFold:
             return "active background sub-agent in transcript"
         if self._open_bg_shells:
             return "active background shell in transcript"
+        if self._open_schedules:
+            return "active scheduled prompt in transcript"
         if self._pending_permissions or self._pending_inputs:
             return "unanswered permission or user input in transcript"
         if self._open_tools:
@@ -534,3 +600,26 @@ def copilot_still_alive(pid: int, expected_start: str) -> bool:
     if current is not None:
         return current == expected_start
     return bool(locks.pid_alive(pid))
+
+
+def expected_incarnation_still_alive(
+    expected_pid: int | None, expected_started_at: float | None,
+) -> tuple[bool, str | None]:
+    """Check OS-level liveness of caller-supplied expected PID/start before declaring absence."""
+    if expected_pid is None:
+        return False, None
+    try:
+        import psutil
+
+        proc = psutil.Process(expected_pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False, None
+        if expected_started_at is not None:
+            observed = float(proc.create_time())
+            if abs(observed - expected_started_at) >= 1e-4:
+                return False, None
+        return True, f"Pinned Copilot process PID {expected_pid} is still running without a mux"
+    except Exception as exc:
+        if type(exc).__name__ == "NoSuchProcess":
+            return False, None
+        return True, f"Could not confirm exit of pinned process PID {expected_pid}: {exc}"

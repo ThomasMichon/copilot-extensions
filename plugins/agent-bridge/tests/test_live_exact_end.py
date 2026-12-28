@@ -1860,6 +1860,24 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
     bg_path.write_text("\n".join(json.dumps(e) for e in bg_events) + "\n", encoding="utf-8")
     assert live_state.transcript_busy_reason("s-bgshell", state_dir=bad_tx) is None
 
+    # 6. Armed manage_schedule prompt blocks across session.idle until stopped!
+    (bad_tx / "s-sched").mkdir(parents=True)
+    sc_path = bad_tx / "s-sched" / "events.jsonl"
+    sc_events = [
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-1", "toolName": "manage_schedule", "arguments": {"action": "create", "interval": "5m", "prompt": "check"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-1", "success": True, "result": {"content": "Created schedule id: 7"}}},
+        {"type": "session.idle"},
+    ]
+    sc_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    assert live_state.transcript_busy_reason("s-sched", state_dir=bad_tx) == "active scheduled prompt in transcript"
+    sc_events.extend([
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-2", "toolName": "manage_schedule", "arguments": {"action": "stop", "id": 7}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-2", "success": True, "result": {"content": "Stopped schedule 7"}}},
+        {"type": "session.idle"},
+    ])
+    sc_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    assert live_state.transcript_busy_reason("s-sched", state_dir=bad_tx) is None
+
 
 def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_before_helper(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
