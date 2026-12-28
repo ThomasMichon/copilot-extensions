@@ -1183,6 +1183,15 @@ def test_absent_head_cli_parser_handler_and_pr_status_capability_negotiation(
     assert out_opt["remote_branch_absent"] is True
     assert out_opt["state"] == "abandoned"
 
+    # Prior-reader rollback regression check: persisted absent-head receipt stays
+    # abandoned with intact proof; a prior retired() accepting only unknown/pushed-only
+    # refuses replay conservatively rather than losing evidence.
+    persisted = tracking.load_record(path).prs[0]
+    assert persisted.state == "abandoned"
+    assert persisted.creation["recovery_outcome"] == "absent-head"
+    assert persisted.creation["recovery_outcome"] not in ("unknown", "pushed-only")
+    assert reconcile.retired(persisted) is True
+
 
 @pytest.mark.parametrize("failure_mode", [
     "remote-head-still-present",

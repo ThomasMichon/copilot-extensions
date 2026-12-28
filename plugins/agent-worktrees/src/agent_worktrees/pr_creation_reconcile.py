@@ -409,9 +409,17 @@ def _verify_remote_and_provider(
     if pushed_only:
         is_closed_or_cancelled = pr.state in ("closed", "cancelled")
         expected_sha = _pushed_only_expected_sha(pr)
+        allowed_local_shas = {
+            sha for sha in (expected_sha, pr.creation.get("push_head", "").strip().lower())
+            if _is_hex_sha(sha)
+        }
         if local.returncode == 0:
             local_tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{pr.branch}^{{commit}}", check=False)
-            if local_tip.returncode != 0 or str(local_tip.stdout).strip().lower() != expected_sha:
+            local_sha = str(local_tip.stdout).strip().lower()
+            valid_local = (
+                local_sha in allowed_local_shas if is_closed_or_cancelled else local_sha == expected_sha
+            )
+            if local_tip.returncode != 0 or not valid_local:
                 raise ValueError(
                     "Local PR branch differs from the recorded pushed commit; reconciliation refused."
                 )
