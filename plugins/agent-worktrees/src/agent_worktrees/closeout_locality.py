@@ -344,3 +344,130 @@ def write_backup_and_audit(
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
     return {"backup": str(backup_path), "audit_log": str(audit_log)}
+
+
+_MAX_LIVE_SCAN_SESSIONS = 1024
+
+
+def scan_live_session_bindings(
+    session_state_dir: Path,
+) -> tuple[bool, set[str], set[str]]:
+    """Bounded single-pass scan of active ``inuse.*.lock`` sessions in ``session_state_dir``.
+
+    Returns ``(complete, live_normalized_cwds, live_worktree_ids)``. Only reads
+    metadata for directories that actually carry an ``inuse.*.lock`` file, and
+    returns ``complete=False`` if the root is unreadable/unsafe or exceeds the
+    bounded session cap so callers fail closed.
+    """
+    import yaml
+
+    from . import session_liveness, sessions
+
+    if not session_state_dir.is_dir() or is_reparse_or_symlink(session_state_dir):
+        return False, set(), set()
+    live_cwds: set[str] = set()
+    live_wt_ids: set[str] = set()
+    count = 0
+    try:
+        with os.scandir(session_state_dir) as root_it:
+            for entry in root_it:
+                count += 1
+                if count > _MAX_LIVE_SCAN_SESSIONS:
+                    return False, live_cwds, live_wt_ids
+                sid = entry.name
+                if not safe_token(sid):
+                    continue
+                sdir = Path(entry.path)
+                if is_reparse_or_symlink(sdir) or not sdir.is_dir():
+                    continue
+                try:
+                    has_lock = any(
+                        child.name.startswith("inuse.") and child.name.endswith(".lock")
+                        for child in os.scandir(sdir)
+                    )
+                except OSError:
+                    return False, live_cwds, live_wt_ids
+                if not has_lock:
+                    continue
+                try:
+                    lv = session_liveness.session_liveness(sid)
+                except Exception:
+                    return False, live_cwds, live_wt_ids
+                lv_str = str(lv if isinstance(lv, str) else getattr(lv, "state", "") or "").strip().lower()
+                if lv_str == "dead":
+                    continue
+                ws = sdir / "workspace.yaml"
+                if ws.exists() or ws.is_symlink():
+                    if is_reparse_or_symlink(ws):
+                        return False, live_cwds, live_wt_ids
+                    try:
+                        data = yaml.safe_load(ws.read_text(encoding="utf-8", errors="replace"))
+                    except Exception:
+                        return False, live_cwds, live_wt_ids
+                    if isinstance(data, dict) and isinstance(data.get("cwd"), str) and data["cwd"].strip():
+                        live_cwds.add(sessions._normalize_path(data["cwd"].strip()))
+                bind = sdir / "worktree-binding.json"
+                if bind.exists() or bind.is_symlink():
+                    if is_reparse_or_symlink(bind):
+                        return False, live_cwds, live_wt_ids
+                    try:
+                        bdata = json.loads(bind.read_text(encoding="utf-8", errors="replace"))
+                    except Exception:
+                        return False, live_cwds, live_wt_ids
+                    if isinstance(bdata, dict):
+                        wt_id = bdata.get("worktreeId")
+                        if isinstance(wt_id, str) and wt_id.strip():
+                            live_wt_ids.add(wt_id.strip())
+                        wt_dir = bdata.get("worktreeDir")
+                        if isinstance(wt_dir, str) and wt_dir.strip():
+                            live_cwds.add(sessions._normalize_path(wt_dir.strip()))
+    except OSError:
+        return False, live_cwds, live_wt_ids
+    return True, live_cwds, live_wt_ids
+
+
+def has_unregistered_live_session(
+    record: tracking.WorktreeRecord,
+    *,
+    session_state_dir: Path,
+    scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
+) -> tuple[bool, str]:
+    """True iff an unregistered live session may be running in ``record``."""
+    from . import sessions
+
+    cached = scan_cache.get(session_state_dir) if scan_cache is not None else None
+    if cached is None:
+        cached = scan_live_session_bindings(session_state_dir)
+        if scan_cache is not None:
+            scan_cache[session_state_dir] = cached
+    complete, live_cwds, live_wt_ids = cached
+    if not complete:
+        return True, "cannot verify absence of unregistered live sessions"
+    if record.worktree_id in live_wt_ids:
+        return True, f"unregistered live session bound to worktree {record.worktree_id}"
+    if record.worktree_path:
+        norm_wt = sessions._normalize_path(record.worktree_path)
+        prefix = norm_wt.rstrip("/\\")
+        for cwd in live_cwds:
+            if cwd == norm_wt or cwd.startswith(prefix + "/") or cwd.startswith(prefix + "\\"):
+                return True, f"unregistered live session active in checkout {record.worktree_path}"
+    return False, ""
+
+
+def checkout_strictly_clean(cwd: str) -> tuple[bool, str]:
+    """Verify checkout cleanliness overriding ``status.showUntrackedFiles`` and submodule ignores."""
+    from . import git_ops, git_repository_environment
+
+    try:
+        with git_repository_environment.repository_identity_scope():
+            res = git_ops.git(
+                "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                cwd=cwd, check=False,
+            )
+    except Exception as exc:
+        return False, f"cannot verify child checkout cleanliness: {exc}"
+    if res.returncode != 0:
+        return False, "cannot verify child checkout cleanliness"
+    if (res.stdout or "").strip():
+        return False, "child checkout has uncommitted/untracked changes"
+    return True, ""

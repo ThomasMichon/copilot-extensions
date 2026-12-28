@@ -109,6 +109,13 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
         lambda _sid: "dead",
     )
     monkeypatch.setattr(git_ops, "is_clean", lambda cwd=None: True)
+    from agent_worktrees import closeout_locality
+
+    monkeypatch.setattr(
+        closeout_locality,
+        "checkout_strictly_clean",
+        lambda cwd: (bool(git_ops.is_clean(cwd=cwd)), "" if git_ops.is_clean(cwd=cwd) else "child checkout has uncommitted/untracked changes"),
+    )
     return {"home": home, "state_dir": state_dir, "wt_root": wt_root}
 
 
@@ -1124,7 +1131,10 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
         sessions=[],
     )
     tracking.save_record(file_child, tdir / "wt-regular-file.yaml")
-    ok_file, reason_file = cr._child_positively_at_rest(tracking.load_record(tdir / "wt-regular-file.yaml"))
+    ok_file, reason_file = cr._child_positively_at_rest(
+        tracking.load_record(tdir / "wt-regular-file.yaml"),
+        session_state_dir=env_setup["state_dir"],
+    )
     assert ok_file is False
     assert "not a regular directory" in reason_file
 
@@ -1450,3 +1460,41 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
         reloaded_hp, "legacy-hostname/knowledge/wt-p-arch-k",
     )
     assert alias_ok is False
+
+    # 8. Empty session registry (sessions=[]) with a live unregistered inuse.*.lock session MUST veto inactivity
+    bare_live_wt = _write_record(
+        tdir,
+        worktree_id="wt-bare-live-unreg",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-bare-live-unreg",
+        status="finalized",
+    )
+    unreg_sdir = env_setup["state_dir"] / "sess-unreg-99"
+    unreg_sdir.mkdir(parents=True, exist_ok=True)
+    (unreg_sdir / "inuse.99999.lock").write_text("", encoding="utf-8")
+    (unreg_sdir / "workspace.yaml").write_text(
+        f"id: sess-unreg-99\ncwd: {env_setup['wt_root'] / 'wt-bare-live-unreg'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        session_liveness,
+        "session_liveness",
+        lambda sid: "live" if sid == "sess-unreg-99" else "dead",
+    )
+    ok_unreg, reason_unreg = cr._worktree_positively_inactive(
+        bare_live_wt, session_state_dir=env_setup["state_dir"],
+    )
+    assert ok_unreg is False
+    assert "unregistered live session" in reason_unreg
+
+    # 9. checkout_strictly_clean detects untracked files even when status.showUntrackedFiles=no
+    real_git_wt = env_setup["wt_root"] / "wt-git-untracked"
+    real_git_wt.mkdir(parents=True, exist_ok=True)
+    git_ops.git("init", cwd=str(real_git_wt))
+    git_ops.git("config", "status.showUntrackedFiles", "no", cwd=str(real_git_wt))
+    (real_git_wt / "surviving_work.txt").write_text("do not lose\n", encoding="utf-8")
+    # Unpatch checkout_strictly_clean to exercise the real git --untracked-files=normal probe
+    monkeypatch.undo()
+    ok_clean, reason_clean = closeout_locality.checkout_strictly_clean(str(real_git_wt))
+    assert ok_clean is False
+    assert "uncommitted/untracked" in reason_clean

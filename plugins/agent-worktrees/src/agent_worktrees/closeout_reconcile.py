@@ -41,8 +41,6 @@ from . import config as cfg
 from . import (
     closeout_locality,
     execution_spaces,
-    git_ops,
-    git_repository_environment,
     obligations,
     output,
     session_lease,
@@ -92,14 +90,9 @@ class CloseoutFinding:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "worktree_id": self.worktree_id,
-            "repo": self.repo,
-            "status": self.status,
-            "kind": self.kind,
-            "repairable": self.repairable,
-            "detail": self.detail,
-            "target_ref": self.target_ref,
-            "session_id": self.session_id,
+            "worktree_id": self.worktree_id, "repo": self.repo, "status": self.status,
+            "kind": self.kind, "repairable": self.repairable, "detail": self.detail,
+            "target_ref": self.target_ref, "session_id": self.session_id,
             "claim_refs": list(self.claim_refs),
         }
 
@@ -165,6 +158,7 @@ def _worktree_positively_inactive(
     *,
     verified_absent_session_ids: frozenset[str] = frozenset(),
     session_state_dir: Path | None = None,
+    live_scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
 ) -> tuple[bool, str]:
     if record.sessions is None:
         return False, "session registry is unindexed (sessions=None)"
@@ -176,6 +170,13 @@ def _worktree_positively_inactive(
     leg = tracking.derive_execution_leg(record)
     if leg is not None and leg.state in {"active", "unknown"}:
         return False, f"worktree has {leg.state} hosted session"
+    if not record.sessions:
+        state_dir = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
+        unreg_live, unreg_reason = closeout_locality.has_unregistered_live_session(
+            record, session_state_dir=state_dir, scan_cache=live_scan_cache,
+        )
+        if unreg_live:
+            return False, unreg_reason
     absent_ids = verified_absent_session_ids
     if not absent_ids and session_state_dir is not None and record.sessions:
         absent_ids, _ = _verified_absent_inactive_sessions(
@@ -387,6 +388,7 @@ def _child_positively_at_rest(
     child: tracking.WorktreeRecord,
     *,
     session_state_dir: Path | None = None,
+    live_scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
 ) -> tuple[bool, str]:
     if child.status not in ("finalized", "archived"):
         return False, f"child status is {child.status!r}, not finalized/archived"
@@ -409,7 +411,9 @@ def _child_positively_at_rest(
         if st == "merged" and getattr(pr, "provider_confirmed_terminal", False):
             continue
         return False, "child has non-terminal or unconfirmed tracked PR(s)"
-    inactive, reason = _worktree_positively_inactive(child, session_state_dir=session_state_dir)
+    inactive, reason = _worktree_positively_inactive(
+        child, session_state_dir=session_state_dir, live_scan_cache=live_scan_cache,
+    )
     if not inactive:
         return False, reason
     if child.worktree_path:
@@ -427,12 +431,9 @@ def _child_positively_at_rest(
                 or not stat.S_ISDIR(wt_info.st_mode)
             ):
                 return False, "child checkout path is not a regular directory"
-            try:
-                with git_repository_environment.repository_identity_scope():
-                    if not git_ops.is_clean(cwd=child.worktree_path):
-                        return False, "child checkout has uncommitted/untracked changes"
-            except Exception as exc:
-                return False, f"cannot verify child checkout cleanliness: {exc}"
+            clean_ok, clean_reason = closeout_locality.checkout_strictly_clean(child.worktree_path)
+            if not clean_ok:
+                return False, clean_reason
     return True, f"child {child.repo}/{child.worktree_id} is {child.status}, clean, and inactive"
 
 
@@ -441,6 +442,7 @@ def _controller_positively_terminal(
     child: tracking.WorktreeRecord,
     *,
     session_state_dir: Path | None = None,
+    live_scan_cache: dict[Path, tuple[bool, set[str], set[str]]] | None = None,
 ) -> tuple[bool, str]:
     if controller.status not in ("finalized", "archived"):
         return False, f"controller status is {controller.status!r}"
@@ -458,7 +460,9 @@ def _controller_positively_terminal(
         )
         if same_project:
             return False, "controller still holds a live outbound claim on this child"
-    inactive, reason = _worktree_positively_inactive(controller, session_state_dir=session_state_dir)
+    inactive, reason = _worktree_positively_inactive(
+        controller, session_state_dir=session_state_dir, live_scan_cache=live_scan_cache,
+    )
     if not inactive:
         return False, reason
     return True, f"controller {controller.repo}/{controller.worktree_id} is {controller.status} and inactive"
@@ -501,6 +505,7 @@ def audit_closeout(
         if rec.status != "archived" and (worktree_id is None or rec.worktree_id == worktree_id)
     ]
     findings: list[CloseoutFinding] = []
+    live_scan_cache: dict[Path, tuple[bool, set[str], set[str]]] = {}
 
     for rec in selected:
         # 1. Finalized self-session claim groups
@@ -556,7 +561,9 @@ def audit_closeout(
             pair_ok, _pair_err = _paired_claim_clearable(rec, claim.ref)
             if not pair_ok:
                 continue
-            at_rest, reason = _child_positively_at_rest(child, session_state_dir=state_dir)
+            at_rest, reason = _child_positively_at_rest(
+                child, session_state_dir=state_dir, live_scan_cache=live_scan_cache,
+            )
             if at_rest:
                 findings.append(
                     CloseoutFinding(
@@ -588,7 +595,9 @@ def audit_closeout(
                     continue
                 if controller.repo != parsed.project or controller.worktree_id != parsed.worktree_id:
                     continue
-                term_ok, reason = _controller_positively_terminal(controller, rec, session_state_dir=state_dir)
+                term_ok, reason = _controller_positively_terminal(
+                    controller, rec, session_state_dir=state_dir, live_scan_cache=live_scan_cache,
+                )
                 if term_ok:
                     findings.append(
                         CloseoutFinding(
@@ -607,12 +616,7 @@ def audit_closeout(
 
 
 def _write_backup_and_audit(
-    yaml_path: Path,
-    original_bytes: bytes,
-    *,
-    action: str,
-    detail: str,
-    worktree_id: str,
+    yaml_path: Path, original_bytes: bytes, *, action: str, detail: str, worktree_id: str,
 ) -> dict[str, str]:
     return closeout_locality.write_backup_and_audit(
         yaml_path, original_bytes, schema=SCHEMA, action=action, detail=detail, worktree_id=worktree_id,
@@ -645,10 +649,8 @@ def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
         record.creation_nonce, record.lifecycle_revision, record.controller_revision,
         record.pair_id, record.pair_role, record.pair_ref, record.pair_kind,
         record.follow_up, tracking_claims.effective_open_follow_up_count(record), sessions_key,
-        getattr(record, "session_backend", None),
-        getattr(record, "execution_leg", None),
-        bool(getattr(record, "session_backend_opaque", False)),
-        bool(getattr(record, "execution_leg_opaque", False)),
+        getattr(record, "session_backend", None), getattr(record, "execution_leg", None),
+        bool(getattr(record, "session_backend_opaque", False)), bool(getattr(record, "execution_leg_opaque", False)),
         tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
         tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
         tuple((p.pr_id, p.state, p.pr_revision, bool(getattr(p, "provider_confirmed_terminal", False))) for p in (record.prs or ())),
