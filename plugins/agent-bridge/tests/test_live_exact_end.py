@@ -2108,7 +2108,70 @@ def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnatio
         assert r.status_code == 409
         assert r.json()["detail"]["code"] == f"native_{verb}_mismatch" or r.json()["detail"]["code"] == "expected_native_mismatch"
     assert len(seen_kwargs) == 2
-    assert all(k["expected_pid"] == 88001 and k["expected_started_at"] == 1700004000.25 for k in seen_kwargs)
+    assert all(
+        k["expected_pid"] == 88001
+        and k["expected_started_at"] == 1700004000.25
+        and k["absent_only"] is False
+        for k in seen_kwargs
+    )
+
+    # 1b. Stale registration (local_copilot_process returns None) passes absent_only=True so a
+    # same-ID resumed replacement process is NEVER signaled or killed!
+    seen_kwargs.clear()
+    _register_live(
+        tmp_db, session_id="s-stale-reg", worktree_id="wt-sr", pid=99991, started_at=1700009999.0, turn_state="idle",
+    )
+    with TestClient(_make_app(tmp_db)) as api:
+        r_sr = api.post("/api/v1/live-sessions/s-stale-reg/end/exact", json={"worktree_id": "wt-sr", "force": True})
+    assert r_sr.status_code == 409
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["absent_only"] is True
+    assert seen_kwargs[0]["expected_pid"] is None
+
+    # 1c. POSIX unresolved entry retries kill_pinned_group BEFORE checking proc.returncode!
+    from types import SimpleNamespace
+    from agent_bridge import live_exact_end_exec as live_exec
+    import threading as _th
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
+    posix_proc: Any = SimpleNamespace(pid=7788, returncode=None)
+    posix_mgr = SimpleNamespace(_active_acquisitions=1)
+    posix_fence = live_state.live_end_fence_scope("s-posix-hung", "wt-ph")
+    posix_fence.__enter__()
+    kill_calls = [0]
+    gone_flag = [False]
+
+    def retry_kill_group(_pgid: int, _birth: str) -> bool:
+        kill_calls[0] += 1
+        if kill_calls[0] >= 2:
+            gone_flag[0] = True
+            posix_proc.returncode = -9
+            return True
+        return False
+
+    monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", retry_kill_group)
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _p, _b: gone_flag[0])
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.release", lambda *_a, **_kw: True)
+    live_exec._UNRESOLVED_CLEANUPS[("s-posix-hung", "wt-ph")] = {
+        "session_id": "s-posix-hung",
+        "worktree_id": "wt-ph",
+        "proc": posix_proc,
+        "job": None,
+        "job_settled": False,
+        "pid": 7788,
+        "owned_pgid": 7788,
+        "leader_start": "birth-7788",
+        "fence_cm": posix_fence,
+        "manager": posix_mgr,
+        "lock": _th.Lock(),
+    }
+    assert live_exec.settle_unresolved_cleanups(session_id="s-posix-hung") == 0
+    assert kill_calls[0] == 1
+    assert live_state.live_end_fence_active("s-posix-hung") is True
+    assert live_exec.settle_unresolved_cleanups(session_id="s-posix-hung") == 1
+    assert kill_calls[0] == 2
+    assert live_state.live_end_fence_active("s-posix-hung") is False
+    assert posix_mgr._active_acquisitions == 0
 
     # 2. Retirement acquires wt_routes._fresh_start_locks[worktree_id] so native resume cannot
     # race in the post-helper / pre-commit interval!

@@ -248,6 +248,7 @@ async def _invoke_worktrees_end_session(
     manager: Any = None,
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
+    absent_only: bool = False,
 ) -> dict[str, Any]:
     return await _invoke_worktrees_end_session_impl(
         project=project,
@@ -260,6 +261,7 @@ async def _invoke_worktrees_end_session(
         spawner=spawn_in_kill_on_close_job,
         expected_pid=expected_pid,
         expected_started_at=expected_started_at,
+        absent_only=absent_only,
     )
 
 
@@ -657,6 +659,7 @@ async def _retire_live_exact_counted(
         # row_pid/row_started for the DB commit check.
         helper_expected_pid: int | None = None
         helper_expected_started: float | None = None
+        helper_absent_only = False
         if row_pid is not None and row_started is not None:
             from .live_delivery_state import local_copilot_process
 
@@ -681,6 +684,10 @@ async def _retire_live_exact_counted(
             if native_proc is not None:
                 helper_expected_pid = int(native_proc.pid)
                 helper_expected_started = float(native_proc.started)
+            else:
+                # Registered extension-host/Copilot process could not be verified alive:
+                # allow confirmed-absence cleanup ONLY, never signaling a replacement pane!
+                helper_absent_only = True
 
         # When standalone Host presence is live or unverified, run a read-only preflight
         # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.
@@ -701,6 +708,7 @@ async def _retire_live_exact_counted(
                 timeout=rem,
                 expected_pid=helper_expected_pid,
                 expected_started_at=helper_expected_started,
+                absent_only=helper_absent_only,
             )
             if preflight.get("ok") is not True:
                 raw_code = str(preflight.get("code") or "native_end_unconfirmed")
@@ -765,6 +773,7 @@ async def _retire_live_exact_counted(
             manager=manager,
             expected_pid=helper_expected_pid,
             expected_started_at=helper_expected_started,
+            absent_only=helper_absent_only,
         )
         if wt_result.get("ok") is not True:
             raw_code = str(wt_result.get("code") or "native_end_unconfirmed")

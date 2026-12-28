@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,8 +35,9 @@ _INPUT_CLEARED_TYPES = frozenset({"session.shutdown", "session.error", "session.
 class TranscriptFold:
     """Incremental streaming transcript fold that never skips split/partial trailing records."""
 
-    def __init__(self, events_path: Path) -> None:
+    def __init__(self, events_path: Path, *, require_quiescence: bool = False) -> None:
         self._path = events_path
+        self._require_quiescence = require_quiescence
         self._offset = 0
         self._open_tools: set[str] = set()
         self._open_subagents: set[str] = set()
@@ -52,12 +55,15 @@ class TranscriptFold:
         self._busy = False
         self._saw_quiescent_boundary = False
 
-    def refresh(self, *, require_quiescence: bool = False) -> str | None:
+    def refresh(self, *, require_quiescence: bool | None = None) -> str | None:
+        must_be_quiescent = (
+            self._require_quiescence if require_quiescence is None else require_quiescence
+        )
         try:
             if not self._path.is_file():
                 if self._saw_any:
                     return "transcript unreadable"
-                return "no transcript evidence of quiescence" if require_quiescence else None
+                return "no transcript evidence of quiescence" if must_be_quiescent else None
             size = self._path.stat().st_size
             if size < self._offset:
                 self._offset = 0
@@ -149,13 +155,13 @@ class TranscriptFold:
         except FileNotFoundError:
             if self._saw_any:
                 return "transcript unreadable"
-            return "no transcript evidence of quiescence" if require_quiescence else None
+            return "no transcript evidence of quiescence" if must_be_quiescent else None
         except OSError:
             return "transcript unreadable"
         if trailing_incomplete:
             return "incomplete trailing transcript record"
         if not self._saw_any:
-            return "no transcript evidence of quiescence" if require_quiescence else None
+            return "no transcript evidence of quiescence" if must_be_quiescent else None
         if self._open_subagents:
             return "active background sub-agent in transcript"
         if self._pending_permissions or self._pending_inputs:
@@ -164,7 +170,7 @@ class TranscriptFold:
             return "in-flight tool call in transcript"
         if self._busy:
             return "active turn in transcript"
-        if require_quiescence and not self._saw_quiescent_boundary:
+        if must_be_quiescent and not self._saw_quiescent_boundary:
             return "no confirmed quiescent turn boundary in transcript"
         return None
 
@@ -378,3 +384,31 @@ def list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]] 
         )
         pane["linked_sessions"] = others
     return panes
+
+
+def finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
+    """Resolve the owning worktree repository's ``FinalizeLock``, or ``None`` if unavailable."""
+    from . import finalize
+
+    try:
+        config = cfg.load_config(project=record.repo) if record.repo else cfg.load_config()
+        repo = tracking._repo_for_record(config, record)
+        if repo is not None and getattr(repo, "worktree_root", None):
+            return finalize.FinalizeLock(
+                Path(repo.worktree_root) / ".finalize.lock",
+                timeout=10,
+                stale_after=3600,
+            )
+    except Exception:
+        return None
+    return None
+
+
+def finite_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("timeout must be a finite non-negative number")
+    return parsed

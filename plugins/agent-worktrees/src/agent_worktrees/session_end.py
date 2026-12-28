@@ -21,6 +21,8 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
+    finalize_lock_for_record,
+    finite_timeout as _finite_timeout,
     list_session_panes,
     query_psmux_client_version,
     resolve_psmux_pane_target,
@@ -101,21 +103,7 @@ def _copilot_still_alive(pid: int, start_time: str) -> bool:
 
 
 def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
-    """Resolve the owning worktree repository's ``FinalizeLock``, or ``None`` if unavailable."""
-    from . import finalize
-
-    try:
-        config = cfg.load_config(project=record.repo) if record.repo else cfg.load_config()
-        repo = tracking._repo_for_record(config, record)
-        if repo is not None and getattr(repo, "worktree_root", None):
-            return finalize.FinalizeLock(
-                Path(repo.worktree_root) / ".finalize.lock",
-                timeout=10,
-                stale_after=3600,
-            )
-    except Exception:
-        return None
-    return None
+    return finalize_lock_for_record(record)
 
 
 def end_exact_cli_session(
@@ -128,6 +116,7 @@ def end_exact_cli_session(
     mux: str | None = None,
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
+    absent_only: bool = False,
 ) -> dict[str, Any]:
     """Retire one exact detached local CLI/mux session while preserving workspace and history.
 
@@ -232,6 +221,7 @@ def end_exact_cli_session(
                 mux=mux,
                 expected_pid=expected_pid,
                 expected_started_at=expected_started_at,
+                absent_only=absent_only,
             )
     except TimeoutError:
         return _fail(
@@ -254,6 +244,7 @@ def _end_locked(
     mux: str | None,
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
+    absent_only: bool = False,
 ) -> dict[str, Any]:
     def _load_and_check_record_custody() -> tuple[tracking.WorktreeRecord | None, dict[str, Any] | None]:
         """Reload worktree tracking record (under _RecordLock for mutations) and verify custody."""
@@ -479,6 +470,14 @@ def _end_locked(
 
     if not info.exists:
         return _confirm_absent_without_mux()
+    if absent_only:
+        return _fail(
+            "expected_native_mismatch",
+            f"Registered process incarnation for {session_id} could not be verified; refusing to signal live mux",
+            worktree_id=worktree_id,
+            session_id=session_id,
+            dry_run=dry_run,
+        )
 
     def _verify_live_pin(
         expected_pid: int | None = None,
@@ -639,8 +638,11 @@ def _end_locked(
         )
 
     # Owning-boundary transcript quiescence verification (NEVER bypassed by force).
-    transcript_fold = TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
-    busy_reason = transcript_fold.refresh(require_quiescence=True)
+    transcript_fold = TranscriptFold(
+        sessions._session_state_dir() / session_id / "events.jsonl",
+        require_quiescence=True,
+    )
+    busy_reason = transcript_fold.refresh()
     if busy_reason is not None:
         return _fail(
             "native_end_owner_unavailable"
@@ -942,16 +944,6 @@ def _end_locked(
     }
 
 
-def _finite_timeout(value: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"invalid timeout {value!r}") from exc
-    if not math.isfinite(parsed) or parsed < 0.0:
-        raise argparse.ArgumentTypeError("timeout must be a finite non-negative number")
-    return parsed
-
-
 def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser(
         "end-session",
@@ -964,6 +956,7 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--settle-timeout", type=_finite_timeout, default=6.0, help="Seconds to wait for graceful Ctrl-C quit (default: 6.0)")
     p.add_argument("--expected-pid", type=int, default=None, help="Expected live Copilot PID to pin before signaling")
     p.add_argument("--expected-started-at", type=_finite_timeout, default=None, help="Expected live Copilot process create_time epoch seconds")
+    p.add_argument("--absent-only", action="store_true", help="Confirm absence only; refuse if a live mux session is present")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
 
 
@@ -983,6 +976,7 @@ def cmd_end_session(args: argparse.Namespace) -> int:
             settle_timeout=float(getattr(args, "settle_timeout", 6.0)),
             expected_pid=getattr(args, "expected_pid", None),
             expected_started_at=getattr(args, "expected_started_at", None),
+            absent_only=bool(getattr(args, "absent_only", False)),
         )
     if as_json:
         output._json_output(payload)

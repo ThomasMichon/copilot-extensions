@@ -163,11 +163,20 @@ def settle_unresolved_cleanups(
                 if proc is not None and getattr(proc, "returncode", None) is None:
                     continue
             else:
-                if proc is not None and getattr(proc, "returncode", None) is None:
-                    continue
+                # On POSIX, retry identity-pinned group termination BEFORE checking
+                # proc.returncode so a hung helper whose group becomes terminable after
+                # deferred retry exhaustion/cancellation does not keep fences held forever.
                 if isinstance(owned_pgid, int) and owned_pgid > 1:
                     if not _posix_group_confirmed_gone(owned_pgid, leader_start):
-                        continue
+                        if isinstance(leader_start, str) and leader_start:
+                            from .procgroup import kill_pinned_group
+
+                            with contextlib.suppress(Exception):
+                                kill_pinned_group(owned_pgid, leader_start)
+                        if not _posix_group_confirmed_gone(owned_pgid, leader_start):
+                            continue
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    continue
             removed = _UNRESOLVED_CLEANUPS.pop(key, None)
             if removed is None:
                 continue
@@ -351,6 +360,7 @@ async def invoke_worktrees_end_session(
     spawner: Any = None,
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
+    absent_only: bool = False,
 ) -> dict[str, Any]:
     """Run local ``agent-worktrees end-session`` under one single absolute deadline."""
     from .session_lifecycle_cli import (
@@ -397,6 +407,8 @@ async def invoke_worktrees_end_session(
         argv += ["--expected-pid", str(expected_pid)]
     if isinstance(expected_started_at, (int, float)):
         argv += ["--expected-started-at", f"{float(expected_started_at):.6f}"]
+    if absent_only:
+        argv.append("--absent-only")
     if dry_run:
         argv.append("--dry-run")
     if force:

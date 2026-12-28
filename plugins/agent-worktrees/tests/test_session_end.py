@@ -1333,3 +1333,51 @@ def test_missing_empty_or_start_only_transcript_refuses_even_with_force(
     assert res["ok"] is False
     assert res["code"] == "native_end_owner_unavailable"
     assert state["stop_intents"] == []
+
+
+def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persist_refuses_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane on absent-only or transcript reset")),
+    )
+    # 1. absent_only=True refuses live replacement pane with expected_native_mismatch without Stop write.
+    r_abs = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True, absent_only=True)
+    assert r_abs["ok"] is False
+    assert r_abs["code"] == "expected_native_mismatch"
+    assert state["stop_intents"] == []
+    # Confirmed absent mux still succeeds cleanly under absent_only=True.
+    state["exists"] = False
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+    r_gone = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True, absent_only=True)
+    assert r_gone["ok"] is True and r_gone["already_gone"] is True
+
+    # 2. A session.resume boundary appended during Stop persistence clears quiescence,
+    # refuses pre-signal, and rolls back Stop intent & restores last_live!
+    state["exists"] = True
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    def append_resume_during_persist(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        assert stop_path.exists()
+        with events_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "session.resume"}) + "\n")
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", append_resume_during_persist)
+    r_reset = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_reset["ok"] is False
+    assert r_reset["code"] == "native_end_busy"
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
