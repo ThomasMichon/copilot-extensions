@@ -189,6 +189,7 @@ def target_worktree_is_proven_local(
         id(execution_spaces.registry_for_config),
         id(execution_spaces.require_owner_identity),
         id(record_reporting.current_context),
+        id(record_reporting.require_current_subject),
     )
     if use_cache:
         cached = _TARGET_LOCALITY_CACHE.get(cache_key)
@@ -198,8 +199,18 @@ def target_worktree_is_proven_local(
         target = tracking.load_record(path, copy_result=False)
     except Exception:
         return False
+    subject_ok = False
+    reg_info = _project_registry_cached(target, use_cache=use_cache)
+    if reg_info is not None:
+        receiving, _entries = reg_info
+        try:
+            record_reporting.require_current_subject(target, receiving)
+            subject_ok = True
+        except (execution_spaces.ExecutionSpaceError, ValueError, OSError, RuntimeError):
+            subject_ok = False
     result = bool(
-        target.worktree_id == parsed.worktree_id
+        subject_ok
+        and target.worktree_id == parsed.worktree_id
         and target.repo == parsed.project
         and is_proven_local_machine_alias(parsed.machine, target, use_cache=use_cache)
         and record_reporting.same_reporter(holding_record, target)
@@ -208,3 +219,25 @@ def target_worktree_is_proven_local(
         _TARGET_LOCALITY_CACHE.clear()
     _TARGET_LOCALITY_CACHE[cache_key] = (now, result)
     return result
+
+
+def is_proven_local_self_session_claim(
+    record: tracking.WorktreeRecord,
+    claim: tracking_claims.ResourceClaim,
+    *,
+    is_reserved: Any = None,
+) -> bool:
+    """True iff ``claim`` is an unprotected, non-reserved local self-session claim on ``record``."""
+    if claim.kind != "session" or claim.metadata_opaque or claim.has_producer:
+        return False
+    if callable(is_reserved) and is_reserved(record, claim):
+        return False
+    parsed = tracking.parse_claim_ref(claim.ref)
+    if (
+        parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.session
+        or parsed.project != record.repo or parsed.worktree_id != record.worktree_id
+    ):
+        return False
+    if record.session_entry(parsed.session) is None:
+        return False
+    return is_proven_local_machine_alias(parsed.machine, record)

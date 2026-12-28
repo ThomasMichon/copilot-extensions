@@ -81,6 +81,7 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
     monkeypatch.setattr(execution_spaces, "registry_for_config", lambda _cfg: {})
     monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda _rec, _cfg=None: None)
     monkeypatch.setattr(execution_spaces, "require_project_record_mutation", lambda _rec: None)
+    monkeypatch.setattr(record_reporting, "require_current_subject", lambda _rec, _cfg=None: None)
     monkeypatch.setattr(
         record_reporting,
         "current_context",
@@ -1112,6 +1113,7 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
         title=None,
         completed_at="2026-12-02T00:00:00",
         status="finalized",
+        sessions=[],
     )
     tracking.save_record(file_child, tdir / "wt-regular-file.yaml")
     ok_file, reason_file = cr._child_positively_at_rest(tracking.load_record(tdir / "wt-regular-file.yaml"))
@@ -1213,3 +1215,152 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
     )
     assert res_ls["applied_count"] == 1
     assert cfg_called_in_lock[0] is False
+
+
+def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_guards(
+    env_setup: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = env_setup["home"] / ".app" / "worktrees"
+    cr.clear_locality_cache()
+
+    # 1. Target checkout outside receiving namespace (require_current_subject raises) MUST fail locality check
+    target_bad_ns = _write_record(
+        tdir,
+        worktree_id="wt-bad-ns",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-bad-ns",
+        status="finalized",
+    )
+    holder_ns = _write_record(
+        tdir,
+        worktree_id="wt-holder-ns",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-holder-ns",
+        status="active",
+    )
+    parsed_ns = tracking.parse_claim_ref("alias-host/app/wt-bad-ns")
+    assert parsed_ns is not None
+    monkeypatch.setattr(
+        record_reporting,
+        "require_current_subject",
+        lambda _rec, _cfg=None: (_ for _ in ()).throw(
+            execution_spaces.ExecutionSpaceError("record conflicts with receiving worktree namespace")
+        ),
+    )
+    assert cr.target_worktree_is_proven_local(parsed_ns, holder_ns, use_cache=False) is False
+    monkeypatch.setattr(record_reporting, "require_current_subject", lambda _rec, _cfg=None: None)
+    assert cr.target_worktree_is_proven_local(parsed_ns, holder_ns, use_cache=False) is True
+    assert target_bad_ns.worktree_id == "wt-bad-ns"
+
+    # 2. Unindexed sessions (sessions=None) MUST be rejected by _worktree_positively_inactive
+    unindexed = _write_record(
+        tdir,
+        worktree_id="wt-unindexed",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-unindexed",
+        status="finalized",
+    )
+    unindexed.sessions = None
+    ok_unidx, reason_unidx = cr._worktree_positively_inactive(unindexed)
+    assert ok_unidx is False
+    assert "unindexed" in reason_unidx
+
+    # 3. Active/opaque hosted session MUST block _worktree_positively_inactive
+    hosted_rec = _write_record(
+        tdir,
+        worktree_id="wt-hosted",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-hosted",
+        status="finalized",
+    )
+    hosted_rec.session_backend_opaque = True
+    ok_host, reason_host = cr._worktree_positively_inactive(hosted_rec)
+    assert ok_host is False
+    assert "hosted" in reason_host
+
+    # 4. Foreign held session claim on finalized child MUST keep child blocked (not at rest)
+    child_foreign_sess = _write_record(
+        tdir,
+        worktree_id="wt-foreign-sess-child",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-foreign-sess-child",
+        status="finalized",
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="remote-box/app/other#live-session",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    ok_fs, reason_fs = cr._child_positively_at_rest(child_foreign_sess)
+    assert ok_fs is False
+    assert "non-self or protected" in reason_fs
+
+    # 5. Duplicate PR claim refs (protected + eligible OR two eligible duplicates) MUST be excluded
+    dup_rec = _write_record(
+        tdir,
+        worktree_id="wt-dup-pr",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-dup-pr",
+        status="active",
+        prs=[
+            tracking.PRRecord(
+                pr_id="pr-201",
+                number=201,
+                url="https://github.com/example/repo/pull/201",
+                branch="pr/201",
+                state="closed",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=True,
+            ),
+            tracking.PRRecord(
+                pr_id="pr-202",
+                number=202,
+                url="https://github.com/example/repo/pull/202",
+                branch="pr/202",
+                state="closed",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=True,
+            ),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/201",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+                metadata_opaque=True,
+            ),
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/201",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/202",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="pr",
+                ref="https://github.com/example/repo/pull/202",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+        ],
+    )
+    assert cr._eligible_cached_terminal_pr_claims(dup_rec) == []
+    res_dup = cr.run_closeout_reconcile(
+        records=[dup_rec],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_dup["applied_count"] == 0
+    assert all(c.state == obligations.ACTIVE for c in tracking.load_record(tdir / "wt-dup-pr.yaml").resources)

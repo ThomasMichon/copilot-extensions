@@ -168,7 +168,17 @@ def _worktree_positively_inactive(
     verified_absent_session_ids: frozenset[str] = frozenset(),
     session_state_dir: Path | None = None,
 ) -> tuple[bool, str]:
-    for entry in record.sessions or ():
+    if record.sessions is None:
+        return False, "session registry is unindexed (sessions=None)"
+    if (
+        getattr(record, "session_backend_opaque", False)
+        or getattr(record, "execution_leg_opaque", False)
+    ):
+        return False, "worktree has opaque hosted session metadata"
+    leg = tracking.derive_execution_leg(record)
+    if leg is not None and leg.state in {"active", "unknown"}:
+        return False, f"worktree has {leg.state} hosted session"
+    for entry in record.sessions:
         pid_dead, pid_reason = _recorded_pid_positively_dead(entry)
         if not pid_dead:
             return False, pid_reason
@@ -382,8 +392,14 @@ def _child_positively_at_rest(
         return False, "child has open follow-up(s)"
     if any(h.state == "pending" for h in (child.handoffs or ())):
         return False, "child has pending handoff(s)"
-    if any((c.is_live or c.is_unsettled) and c.kind != "session" for c in (child.resources or ())):
-        return False, "child holds held/unsettled non-session claim(s)"
+    if any(
+        (c.is_live or c.is_unsettled)
+        and not closeout_locality.is_proven_local_self_session_claim(
+            child, c, is_reserved=_claim_reserved_or_unverifiable,
+        )
+        for c in (child.resources or ())
+    ):
+        return False, "child holds held/unsettled non-self or protected claim(s)"
     for pr in child.prs or ():
         st = (pr.state or "").strip().lower()
         if st in ("closed", "abandoned"):
@@ -449,14 +465,18 @@ def _controller_positively_terminal(
 def _eligible_cached_terminal_pr_claims(
     record: tracking.WorktreeRecord,
 ) -> list[tracking_claims.ResourceClaim]:
-    """Return live, unprotected PR claims backed by provider-confirmed terminal PRs."""
+    """Return unambiguous, live, unprotected PR claims backed by provider-confirmed terminal PRs."""
     terminal_ids = terminal_claim_reconcile._terminal_pr_identities(record)
     if not terminal_ids:
         return []
+    ref_counts: dict[str, int] = {}
+    for c in record.resources:
+        ref_counts[c.ref] = ref_counts.get(c.ref, 0) + 1
     return [
         c for c in record.resources
         if c.kind == "pr"
         and c.is_live
+        and ref_counts.get(c.ref, 0) == 1
         and not c.metadata_opaque
         and not c.has_producer
         and not _claim_reserved_or_unverifiable(record, c)
@@ -633,6 +653,10 @@ def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
         record.repo, record.worktree_id, record.worktree_path, record.status,
         record.creation_nonce, record.lifecycle_revision, record.controller_revision,
         record.follow_up, tracking_claims.effective_open_follow_up_count(record), sessions_key,
+        getattr(record, "session_backend", None),
+        getattr(record, "execution_leg", None),
+        bool(getattr(record, "session_backend_opaque", False)),
+        bool(getattr(record, "execution_leg_opaque", False)),
         tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
         tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
         tuple((p.pr_id, p.state, p.pr_revision, bool(getattr(p, "provider_confirmed_terminal", False))) for p in (record.prs or ())),
@@ -718,14 +742,8 @@ def _apply_finding(
             original = yaml_path.read_bytes()
             released: list[str] = []
             for claim in eligible:
-                try:
-                    settled = tracking.settle_resource_claim(rec, claim.ref, obligations.RELEASED, save=False)
-                except ValueError:
-                    continue
-                if settled is not None:
-                    released.append(claim.ref)
-            if not released:
-                return _unapplied(finding, "no terminal PR claims remained", rec.worktree_id)
+                claim.state = obligations.RELEASED
+                released.append(claim.ref)
             audit = _write_backup_and_audit(
                 yaml_path, original, action=finding.kind,
                 detail=f"release cached terminal PR claim(s): {', '.join(released)}",
