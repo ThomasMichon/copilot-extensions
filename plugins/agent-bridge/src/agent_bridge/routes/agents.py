@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, HTTPException, Request
 
+from .. import anomaly_telemetry
 from ..agent_registry_common import parse_worktree_capability
 
 if TYPE_CHECKING:
@@ -48,6 +49,7 @@ async def list_agents(
     resolver = getattr(request.app.state, "resolver", None)
     if resolver is None:
         if require_complete:
+            anomaly_telemetry.emit("http", "http_503", "roster_unavailable", kind="error", http_status=503, retryable=True)
             raise HTTPException(status_code=503, detail="agent roster not yet available")
         # The pre-3b, byte-for-byte resolver-absent shape -- never widen
         # this to the 4-key payload below; an old client's own assumptions
@@ -100,6 +102,7 @@ async def list_agents(
     remote_catalog = getattr(resolver, "remote_acp_catalog", None)
     remote_incomplete = bool(remote_catalog is not None and remote_catalog.errors)
     if require_complete and (not snapshot.complete or remote_incomplete):
+        anomaly_telemetry.emit("http", "http_503", "roster_incomplete", kind="error", http_status=503, retryable=True)
         raise HTTPException(status_code=503, detail="agent roster incomplete")
     return {
         "agents": snapshot.rows,

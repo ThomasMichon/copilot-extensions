@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
+from .. import anomaly_telemetry
 from ..prompt_models import (
     PendingPrompt,
     PendingQueueResponse,
@@ -64,6 +65,7 @@ async def accept_managed_message(
         except ValueError as exc:
             raise _managed_reject_http_error(session_id, exc) from exc
         except sqlite3.Error as exc:
+            anomaly_telemetry.emit("send", "send_failed", "write_unconfirmed", kind="error", http_status=503, retryable=True)
             raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
     session = manager._sessions.get(session_id)
 
@@ -157,6 +159,7 @@ async def submit_native_send(
     except KeyError as exc:
         raise HTTPException(404, detail={"code": "native_session_unavailable"}) from exc
     except DaemonDrainingError as exc:
+        anomaly_telemetry.emit("http", "http_503", "draining", kind="error", http_status=503, retryable=True)
         raise HTTPException(503, detail={"code": "draining"}) from exc
     except AcquisitionRefused as exc:
         raise HTTPException(409, detail={"code": exc.code}) from exc

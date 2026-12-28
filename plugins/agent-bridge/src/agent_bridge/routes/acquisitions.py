@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
+from .. import anomaly_telemetry
 from ..acquisition_cli import ACQUISITION_PROTOCOL_VERSION
 from ..acquisition_contract import AcquisitionRefused, AcquisitionRequest, AcquisitionResult
 from ..acquisition_runtime import AcquisitionRuntime
@@ -55,6 +56,7 @@ async def acquire_session(body: RequestEnvelope, request: Request) -> Acquisitio
         })
     state = request.app.state
     if not getattr(state, "ready", True) or state.session_manager.is_draining:
+        anomaly_telemetry.emit("acquisition", "acquisition_failed", "acquisition_not_ready", kind="error", http_status=503, retryable=True)
         raise HTTPException(503, detail={"code": "acquisition_not_ready"})
     runtime = getattr(state, "acquisition_runtime", None)
     if runtime is None:
@@ -65,6 +67,7 @@ async def acquire_session(body: RequestEnvelope, request: Request) -> Acquisitio
     try:
         return await runtime.acquire(req)
     except AcquisitionRefused as exc:
+        anomaly_telemetry.emit("acquisition", "acquisition_failed", "acquisition_refused", kind="error", http_status=409, retryable=False)
         raise HTTPException(409, detail={
             "code": exc.code, "message": str(exc), "delivery_id": req.delivery_id,
             **({"effect": exc.effect} if exc.effect is not None else {}),
@@ -72,6 +75,7 @@ async def acquire_session(body: RequestEnvelope, request: Request) -> Acquisitio
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
             raise
+        anomaly_telemetry.emit("acquisition", "acquisition_failed", "launch_gate_held", kind="error", http_status=409, retryable=True)
         raise HTTPException(409, detail={"code": "launch_gate_held"}) from exc
     except Exception as exc:
         from ..placement_admission import PlacementAdmissionError

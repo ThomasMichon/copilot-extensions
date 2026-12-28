@@ -33,12 +33,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from . import anomaly_telemetry
 from .agent_registry_resolver import AgentResolver
 from .agent_roster_cadence import DEFAULT_IDLE_AFTER, _CadenceMixin
 from .agent_roster_discovery import _DiscoveryMixin
 from .reader_ownership import ProviderReaderOwnership
 from .remote_acp_catalog import reconcile_remote_rows
-
 log = logging.getLogger("agent-bridge")
 
 #: Multiplier applied to the cache's own refresh interval to derive a
@@ -338,6 +338,7 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
             return
         exc = task.exception()
         if exc is not None:
+            anomaly_telemetry.emit("roster", "roster_stale", "refresh_loop_crashed", kind="error")
             log.error(
                 "Agent roster cache background refresh loop crashed; "
                 "restarting",
@@ -428,6 +429,7 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
             started = self._cycle_started_at
             if started is None or (time.monotonic() - started) <= self._watchdog_timeout:
                 continue
+            anomaly_telemetry.emit("roster", "roster_stale", "watchdog_restart", stale_seconds=int(time.monotonic() - started))
             log.error(
                 "Agent roster cache refresh cycle has been running for "
                 "%.0fs (> %.0fs) -- force-restarting the background loop",
