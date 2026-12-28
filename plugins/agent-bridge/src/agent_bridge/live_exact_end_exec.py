@@ -29,8 +29,9 @@ def _persist_unresolved_cleanup(
     owned_pgid: int | None,
     leader_start: str | None,
     fence_cm: Any = None,
+    manager: Any = None,
 ) -> None:
-    """Transfer unresolved helper cleanup to durable lifecycle ownership."""
+    """Transfer unresolved helper cleanup (fence + drain count) to durable lifecycle ownership."""
     pid = getattr(proc, "pid", None)
     _UNRESOLVED_CLEANUPS[(session_id, worktree_id)] = {
         "session_id": session_id,
@@ -41,6 +42,7 @@ def _persist_unresolved_cleanup(
         "owned_pgid": owned_pgid,
         "leader_start": leader_start,
         "fence_cm": fence_cm,
+        "manager": manager,
     }
     if (
         sys.platform != "win32"
@@ -103,8 +105,13 @@ def settle_unresolved_cleanups(
             job = entry.get("job")
             if job is None:
                 continue
-            with contextlib.suppress(Exception):
-                job.close()
+            terminate_wait = getattr(job, "terminate_and_wait", None)
+            if not callable(terminate_wait):
+                continue
+            try:
+                terminate_wait(0.05)
+            except (TimeoutError, OSError, RuntimeError):
+                continue
         removed = _UNRESOLVED_CLEANUPS.pop(key, None)
         if removed is None:
             continue
@@ -119,6 +126,9 @@ def settle_unresolved_cleanups(
                 from . import hosted_cleanup_pending
 
                 hosted_cleanup_pending.release(sid, f"live-end-{owned_pgid}")
+        mgr = removed.get("manager")
+        if mgr is not None:
+            mgr._active_acquisitions = max(0, getattr(mgr, "_active_acquisitions", 1) - 1)
         fence_cm = removed.get("fence_cm")
         if fence_cm is not None:
             with contextlib.suppress(Exception):
@@ -138,20 +148,30 @@ async def cleanup_end_subprocess(
     """Terminate and reap an owned ``end-session`` subprocess tree.
 
     Returns ``True`` only when both the process group (on POSIX) / Job Object
-    (on Windows) and the direct child process are positively confirmed exited.
+    (on Windows, confirmed empty via ``terminate_and_wait``) and the direct
+    child process are positively confirmed exited.
     """
     from .hosted_cleanup_pending import group_gone
     from .procgroup import kill_pinned_group
 
     try:
-        if job is not None:
-            with contextlib.suppress(Exception):
-                job.close()
         if sys.platform == "win32":
             if job is None:
                 # Without kill-on-close Job containment we cannot prove descendants exited.
                 return False
+            terminate_wait = getattr(job, "terminate_and_wait", None)
+            if not callable(terminate_wait):
+                return False
+            try:
+                # terminate_and_wait terminates the Job, confirms zero active processes,
+                # and closes the handle; on timeout/error it retains the handle for retry.
+                await asyncio.to_thread(terminate_wait, max(0.05, grace))
+            except (TimeoutError, OSError, RuntimeError):
+                return False
         else:
+            if job is not None:
+                with contextlib.suppress(Exception):
+                    job.close()
             if isinstance(owned_pgid, int) and owned_pgid > 1:
                 if isinstance(leader_start, str) and leader_start:
                     cleaned = False
@@ -238,14 +258,15 @@ def schedule_deferred_cleanup(
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
                 fence_cm=fence_cm,
+                manager=manager,
             )
-        if job is not None and resolved_flag[0]:
+            return
+        if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
         if manager is not None:
             manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
-        if resolved_flag[0]:
-            fence_cm.__exit__(None, None, None)
+        fence_cm.__exit__(None, None, None)
 
     task = asyncio.create_task(_runner())
     _DEFERRED_CLEANUP_TASKS.add(task)

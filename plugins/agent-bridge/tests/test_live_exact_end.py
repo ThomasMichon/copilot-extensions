@@ -1147,6 +1147,33 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     assert job_fail["ok"] is False
     assert job_fail["code"] == "native_end_owner_unavailable"
     assert saw_require_job == [True]
+
+    # 2c. On Windows, an exited leader with an unsettled descendant (job.terminate_and_wait times out)
+    # returns False and retains the Job handle until terminate_and_wait succeeds!
+    job_wait_calls = [0]
+
+    class _SettlingJob:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def terminate_and_wait(self, _timeout: float) -> None:
+            job_wait_calls[0] += 1
+            if job_wait_calls[0] == 1:
+                raise TimeoutError("descendant still running in job")
+            self.closed = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    win_job = _SettlingJob()
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(exited_proc, win_job, grace=0.05)  # type: ignore[arg-type]
+    ) is False
+    assert win_job.closed is False  # Handle retained for retry!
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(exited_proc, win_job, grace=0.05)  # type: ignore[arg-type]
+    ) is True
+    assert win_job.closed is True
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
     # 3. When kill_pinned_group returns False, do NOT kill the leader alone and keep the fence held
@@ -1175,14 +1202,14 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
 
     async def exercise_deferred() -> None:
         ok = await live_exec.cleanup_end_subprocess(
-            live_proc, _FakeJob(), owned_pgid=6666, leader_start="birth-6666",  # type: ignore[arg-type]
+            live_proc, _FakeJob(), owned_pgid=6666, leader_start="birth-6666",
         )
         assert ok is False
         assert leader_killed[0] is False
         live_exec.schedule_deferred_cleanup(
             "s-def",
             "wt-def",
-            live_proc,  # type: ignore[arg-type]
+            live_proc,
             _FakeJob(),
             owned_pgid=6666,
             leader_start="birth-6666",
@@ -1198,8 +1225,9 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert live_state.live_end_fence_active("s-def") is False
         assert leader_killed[0] is True
 
-        # 4. Retry exhaustion transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held,
-        # and once the helper and group later exit, settle_unresolved_cleanups releases the fence!
+        # 4. Retry exhaustion transfers ownership (fence + drain count) to _UNRESOLVED_CLEANUPS,
+        # blocks a new end/stop helper and keeps SessionManager.drain() reporting drained=False
+        # until the helper and group later exit!
         monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", lambda _p, _b: False)
         monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.hold", lambda *_a, **_kw: None)
         released_nonces: list[tuple[str, str]] = []
@@ -1209,6 +1237,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             return True
 
         monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.release", _record_release)
+        fake_mgr = SimpleNamespace(_active_acquisitions=0)
         exhaust_proc: Any = SimpleNamespace(pid=7777, returncode=None, kill=lambda: None, wait=hang_wait)
         live_exec.schedule_deferred_cleanup(
             "s-exh",
@@ -1217,6 +1246,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             _FakeJob(),
             owned_pgid=7777,
             leader_start="birth-7777",
+            manager=fake_mgr,
             retry_interval=0.01,
             max_attempts=1,
         )
@@ -1226,10 +1256,12 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             await asyncio.sleep(0.02)
         assert ("s-exh", "wt-exh") in live_exec._UNRESOLVED_CLEANUPS
         assert live_state.live_end_fence_active("s-exh") is True
-        # Now simulate the helper exiting later: live_end_fence_active settles and releases the fence!
+        assert fake_mgr._active_acquisitions == 1  # Drain accounting stays active while unresolved!
+        # Now simulate the helper exiting later: live_end_fence_active settles and releases fence + drain count!
         exhaust_proc.returncode = -9
         assert live_state.live_end_fence_active("s-exh") is False
         assert ("s-exh", "wt-exh") not in live_exec._UNRESOLVED_CLEANUPS
+        assert fake_mgr._active_acquisitions == 0
         assert released_nonces == [("s-exh", "live-end-7777")]
 
         # 5. Task cancellation also transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held!
@@ -1242,6 +1274,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             _FakeJob(),
             owned_pgid=8888,
             leader_start="birth-8888",
+            manager=fake_mgr,
             retry_interval=5.0,
             max_attempts=10,
         )
@@ -1253,9 +1286,11 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             await t_can
         assert ("s-can", "wt-can") in live_exec._UNRESOLVED_CLEANUPS
         assert live_state.live_end_fence_active("s-can") is True
-        live_exec._UNRESOLVED_CLEANUPS.pop(("s-can", "wt-can"), None)
-        live_state._SESSION_FENCES.pop("s-can", None)
-        live_state._WORKTREE_FENCES.pop("wt-can", None)
+        assert fake_mgr._active_acquisitions == 1
+        # Simulate eventual helper exit -> settles and releases fence & drain count.
+        cancel_proc.returncode = -9
+        assert live_state.live_end_fence_active("s-can") is False
+        assert fake_mgr._active_acquisitions == 0
 
     asyncio.run(exercise_deferred())
 
@@ -1505,6 +1540,18 @@ def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_befor
         )
     assert r.status_code == 409
     assert r.json()["detail"]["code"] == "native_end_busy"
+
+    # 3b. A subsequent end/stop request while an existing cleanup fence is held refuses
+    # with native_end_lifecycle_busy without spawning a second helper!
+    _register_live(tmp_db, session_id="s-fenced-retry", worktree_id="wt-fr", turn_state="idle")
+    with TestClient(_make_app(tmp_db)) as api:
+        with live_state.live_end_fence_scope("s-fenced-retry", "wt-fr"):
+            r_retry = api.post(
+                "/api/v1/live-sessions/s-fenced-retry/end/exact",
+                json={"worktree_id": "wt-fr", "force": True},
+            )
+    assert r_retry.status_code == 409
+    assert r_retry.json()["detail"]["code"] == "native_end_lifecycle_busy"
 
     # 3. A busy event ingested DURING the final transcript scan is caught synchronously before helper!
     _register_live(tmp_db, session_id="s-txrace", worktree_id="wt-txrace", turn_state="idle")

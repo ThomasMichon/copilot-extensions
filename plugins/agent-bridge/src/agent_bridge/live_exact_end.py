@@ -21,7 +21,9 @@ from .live_exact_end_state import (
     count_exact_pending_live_messages,
     get_live_session_exact,
     live_custody_and_inflight_check,
+    live_end_fence_active,
     live_end_fence_scope,
+    live_end_worktree_fence_active,
     live_inbox_custody_guard,
     live_registration_guard,
     retire_live_session_exact,
@@ -451,6 +453,13 @@ async def _retire_live_exact_counted(
                 "native_end_lifecycle_busy",
                 f"Session {session_id} or worktree {worktree_id} retirement is already in progress",
             ) from exc
+
+        if live_end_fence_active(session_id) or live_end_worktree_fence_active(worktree_id):
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Previous retirement cleanup for {session_id} or {worktree_id} is still settling",
+            )
 
         known_aliases: tuple[str, ...] = ()
         if not dry_run:
