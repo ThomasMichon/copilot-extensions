@@ -34,7 +34,9 @@ class _SupervisorRefreshMixin:
         req = sup._store.get_refresh_request(task.id)
         if req is None or req.phase not in ACTIVE_REFRESH_PHASES:
             return
-        if req.attachment_id != att_id or req.attempt != task.attempt:
+        if req.attachment_id != att_id or (
+            req.phase != "resuming" and req.attempt != task.attempt
+        ) or (req.phase == "resuming" and task.attempt < req.attempt):
             sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
             return
         pending_ids = {entry.id for entry in sup._store.peek_unconsumed_inbox(task.id)}

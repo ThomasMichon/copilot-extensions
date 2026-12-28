@@ -68,12 +68,14 @@ class SuspendClientMixin:
         grace_seconds: float = 300.0,
         request_id: str | None = None,
         sender: str = "operator",
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Request a Pass-1 cooperative runtime & guidance refresh for ``task_id``."""
+        """Request (or preview with ``dry_run=True``) a Pass-1 cooperative refresh for ``task_id``."""
         payload: dict[str, object] = {
             "reason": reason,
             "grace_seconds": grace_seconds,
             "sender": sender,
+            "dry_run": dry_run,
         }
         if request_id is not None:
             payload["request_id"] = request_id

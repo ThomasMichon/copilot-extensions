@@ -103,6 +103,73 @@ class _StoreRefreshMixin:
         req = self.get_refresh_request(task_id)
         return req is not None and req.phase in ACTIVE_REFRESH_PHASES
 
+    def preview_cooperative_refresh(
+        self,
+        task_id: str,
+        *,
+        reason: str = "runtime/guidance refresh",
+        grace_seconds: float = DEFAULT_REFRESH_GRACE_SECONDS,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Side-effect-free dry-run preview validating whether Pass-1 refresh can be admitted."""
+        if not math.isfinite(grace_seconds) or grace_seconds <= 0:
+            raise TaskStoreError("grace_seconds must be a positive finite number")
+        cleaned_reason = reason.strip() or "runtime/guidance refresh"
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            task = store._select_task(task_id)
+            if task is None:
+                raise KeyError(f"Task {task_id!r} not found")
+            if not is_core_v2_managed_task(store._conn, task_id):
+                raise TaskStoreError(
+                    f"Task {task_id!r} is not V2-managed or retains legacy custody; "
+                    "refusing cooperative refresh"
+                )
+            existing_row = store._conn.execute(
+                "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if existing_row is not None:
+                existing = _row_to_refresh(existing_row)
+                if request_id is not None and existing.request_id == request_id:
+                    return {"dry_run": True, "would_request": False, "idempotent_replay": True, **existing.to_dict()}
+                if existing.phase in ACTIVE_REFRESH_PHASES:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} already has an active refresh "
+                        f"{existing.request_id!r} (phase={existing.phase!r})"
+                    )
+            if task.status is not TaskStatusV2.STARTED:
+                raise TaskStoreError(
+                    f"Task {task_id!r} must be started for cooperative refresh "
+                    f"(got {task.status.value!r})"
+                )
+            if task.hold_reason is not None:
+                raise TaskStoreError(
+                    f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
+                )
+            att_row = store._conn.execute(
+                "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if att_row is None or not str(att_row["bridge_session_id"] or "").strip():
+                raise TaskStoreError(
+                    f"Task {task_id!r} has no active bridge session attachment"
+                )
+            return {
+                "dry_run": True,
+                "would_request": True,
+                "task_id": task_id,
+                "request_id": (request_id or "").strip() or None,
+                "attachment_id": int(att_row["id"]),
+                "bridge_session_id": str(att_row["bridge_session_id"]),
+                "worktree_id": str(att_row["worktree_id"]) if att_row["worktree_id"] is not None else None,
+                "attempt": task.attempt,
+                "pass_num": 1,
+                "reason": cleaned_reason,
+                "grace_seconds": float(grace_seconds),
+            }
+
     def request_cooperative_refresh(
         self,
         task_id: str,
@@ -360,6 +427,19 @@ class _StoreRefreshMixin:
                         f"Task {task_id!r} has unconsumed non-refresh inbox work; "
                         "handle pending steering before suspending for update"
                     )
+                clear_pending_nudge = False
+                if task.pending_delivery_key is not None:
+                    if (
+                        req.nudge_inbox_id is not None
+                        and task.pending_delivery_inbox_ids
+                        and set(task.pending_delivery_inbox_ids) <= {req.nudge_inbox_id}
+                    ):
+                        clear_pending_nudge = True
+                    else:
+                        raise TaskStoreError(
+                            f"Task {task_id!r} has unrelated in-flight delivery "
+                            f"{task.pending_delivery_key!r}; wait for it to settle before suspend"
+                        )
                 if req.nudge_inbox_id is not None:
                     store._conn.execute(
                         "UPDATE task_inbox SET consumed_at = COALESCE(consumed_at, ?), "
@@ -367,11 +447,17 @@ class _StoreRefreshMixin:
                         "WHERE id = ?",
                         (ts, worker or "worker", req.nudge_inbox_id),
                     )
+                clear_delivery_sql = (
+                    ", pending_delivery_key = NULL, pending_delivery_prompt = NULL, "
+                    "pending_delivery_inbox_ids = NULL, pending_launch_attempted = 0"
+                    if clear_pending_nudge
+                    else ""
+                )
                 store._conn.execute(
                     "UPDATE tasks SET status = 'suspended', lease_until = NULL, "
                     "suspended_at = ?, suspend_reason = 'update', parked_at = NULL, "
-                    "monitor_kind = 'update', monitor_not_before = NULL, "
-                    "updated_at = ? WHERE id = ?",
+                    "monitor_kind = 'update', monitor_not_before = NULL"
+                    f"{clear_delivery_sql}, updated_at = ? WHERE id = ?",
                     (ts, ts, task_id),
                 )
                 store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
@@ -668,8 +754,31 @@ class _StoreRefreshMixin:
                 if task is None or row is None:
                     store._conn.execute("COMMIT")
                     return None
+                req = _row_to_refresh(row)
+                if (
+                    req.phase not in {"awaiting_park", "syncing_worktree"}
+                    or task.status is not TaskStatusV2.SUSPENDED
+                    or task.monitor_kind != "update"
+                    or task.attempt != req.attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                att_row = store._conn.execute(
+                    "SELECT id, bridge_session_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    att_row is None
+                    or int(att_row["id"]) != req.attachment_id
+                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                # Preserve any pre-existing operator hold reason rather than overwriting it.
                 store._conn.execute(
-                    "UPDATE tasks SET hold_reason = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET hold_reason = COALESCE(hold_reason, ?), updated_at = ? "
+                    "WHERE id = ?",
                     (hold_reason, ts, task_id),
                 )
                 store._conn.execute(

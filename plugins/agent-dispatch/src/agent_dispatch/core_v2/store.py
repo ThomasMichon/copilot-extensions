@@ -684,6 +684,8 @@ class TaskStoreV2(
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
                     "      )"
+                    "      OR EXISTS (SELECT 1 FROM v2_task_refresh_requests rr "
+                    "WHERE rr.task_id = other.id AND rr.phase IN ('nudge_pending','nudge_sent','awaiting_park','syncing_worktree','resuming'))"
                     f"{or_active_legacy_reservation_sql(self._conn, 'other')}"
                     "    )"
                     ")) "

@@ -529,6 +529,29 @@ class _StoreRoundsMixin:
                         worker=worker,
                         note="resume_start",
                     )
+                # Atomically settle any matching cooperative refresh awaiting this resume so
+                # a crash right after start_resumed_task() commits cannot strand or cancel it.
+                rr = store._conn.execute(
+                    "SELECT request_id, resume_inbox_id FROM v2_task_refresh_requests "
+                    "WHERE task_id = ? AND phase = 'resuming'",
+                    (task_id,),
+                ).fetchone()
+                if rr is not None and (
+                    rr["resume_inbox_id"] is None or int(rr["resume_inbox_id"]) in ids
+                ):
+                    store._conn.execute(
+                        "UPDATE v2_task_refresh_requests SET phase = 'completed', "
+                        "attempt = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                        (task.attempt, ts, task_id, str(rr["request_id"])),
+                    )
+                    store._audit(
+                        task_id,
+                        ts=ts,
+                        from_status=TaskStatusV2.STARTED.value,
+                        to_status=TaskStatusV2.STARTED.value,
+                        worker="agent-dispatch-refresh",
+                        note=f"refresh_completed:{rr['request_id']}",
+                    )
                 store._sync_legacy_task_fields_locked(
                     task_id,
                     owner_session_id=att.bridge_session_id,

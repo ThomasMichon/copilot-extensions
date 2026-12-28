@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .core_v2.models import LeaseOwnershipError, TaskStoreError
@@ -12,6 +12,7 @@ from .core_v2.store import TaskStoreV2
 from .core_v2.store_refresh import DEFAULT_REFRESH_GRACE_SECONDS
 from .events import EventBus
 from .queue import TaskQueue
+from .task_authority import resolve_task_authority
 
 
 class RefreshRequestBody(BaseModel):
@@ -21,6 +22,7 @@ class RefreshRequestBody(BaseModel):
     grace_seconds: float = Field(default=DEFAULT_REFRESH_GRACE_SECONDS, gt=0, le=86400)
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
     sender: str = Field(default="operator", min_length=1, max_length=128)
+    dry_run: bool = False
 
 
 class SuspendForUpdateBody(BaseModel):
@@ -43,6 +45,13 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
     def request_refresh(task_id: str, body: RefreshRequestBody) -> dict[str, Any]:
         store = _v2_store()
         try:
+            if body.dry_run:
+                return store.preview_cooperative_refresh(
+                    task_id,
+                    reason=body.reason,
+                    grace_seconds=body.grace_seconds,
+                    request_id=body.request_id,
+                )
             req = store.request_cooperative_refresh(
                 task_id,
                 reason=body.reason,
@@ -72,12 +81,18 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
         return req.to_dict()
 
     @app.post("/tasks/{task_id}/suspend-for-update")
-    def suspend_for_update(task_id: str, body: SuspendForUpdateBody) -> dict[str, Any]:
+    def suspend_for_update(
+        task_id: str, body: SuspendForUpdateBody, request: Request
+    ) -> dict[str, Any]:
+        fencing_guard = getattr(request.app.state, "task_fencing_guard", None)
+        worker_id, _ = resolve_task_authority(
+            request, queue, fencing_guard, task_id, body.worker_id
+        )
         store = _v2_store()
         try:
             task, req = store.acknowledge_refresh_update(
                 task_id,
-                body.worker_id,
+                worker_id,
                 refresh_id=body.refresh_id,
                 reason=body.reason,
                 expected_attempt=body.expected_attempt,

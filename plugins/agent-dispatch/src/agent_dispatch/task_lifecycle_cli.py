@@ -331,6 +331,7 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
                 grace_seconds=args.grace_seconds,
                 request_id=args.request_id,
                 sender=sender,
+                dry_run=bool(getattr(args, "dry_run", False)),
             )
         )
 

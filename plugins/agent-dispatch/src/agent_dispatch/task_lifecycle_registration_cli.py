@@ -198,6 +198,11 @@ def register_task_lifecycle_commands(sub: Any) -> None:
         action="store_true",
         help="read current refresh request state instead of creating a new request",
     )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate refresh eligibility and preview the request without mutating state",
+    )
     p.set_defaults(func=_core()._cmd_refresh)
 
     p = sub.add_parser(

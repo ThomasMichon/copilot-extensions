@@ -623,3 +623,106 @@ def test_supervisor_defers_follow_up_delivery_for_overrides_until_idle_verificat
     row = store.get_task(task.id)
     assert row is not None and row.status is Status.STARTED
     assert row.pending_delivery_key is None
+
+
+def test_core_v2_cooperative_refresh_invariants(tmp_path: Path) -> None:
+    """Promotion-gated invariants for MonitorKind.UPDATE, park-before-sync, steering barrier,
+    exclusive-key claim blocking, and capacity-gated atomic resume."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+    sync_mod = _mod("agent_dispatch.core_v2.bridge_sync")
+    monitors_mod = _mod("agent_dispatch.monitors")
+    Status = store_mod.TaskStatusV2
+
+    assert monitors_mod.MonitorKind.UPDATE.value == "update"
+    assert monitors_mod.is_resolved(monitors_mod.UpdateMonitor(refresh_id="p1"), now=1e12) is False
+
+    class _SyncWorkspaces:
+        def __init__(self) -> None:
+            self.sync_calls: list[str] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, dedup_key)
+            return f"wt-{task_id}"
+
+        def sync_workspace(self, worktree_id: str, *, repo: str | None = None) -> dict[str, Any]:
+            _ = repo
+            self.sync_calls.append(worktree_id)
+            return {"ok": True, "updated": True, "reason": "updated", "detail": "", "paired": True}
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    store = store_mod.TaskStoreV2(tmp_path / "refresh.db")
+    bridge = _FakeBridge()
+    workspaces = _SyncWorkspaces()
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-refresh-gate",
+        repo="org/repo",
+        max_concurrent=1,
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    task = store.create_task(
+        repo="org/repo", prompt="Review PR", exclusive_key="pr:42", now=100.0
+    ).task
+    sup.run_cycle(now=101.0)
+    att = store.active_attachment(task.id)
+    assert att is not None
+    sid = att.bridge_session_id
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+
+    req = store.request_cooperative_refresh(task.id, request_id="promo-r1", grace_seconds=60.0, now=105.0)
+    sup.run_cycle(now=106.0)
+    # Auto-suspend must stay suppressed while refresh nudge is outstanding.
+    assert store.get_task(task.id).status is Status.STARTED
+    assert store.get_refresh_request(task.id).phase == "nudge_sent"
+
+    store.acknowledge_refresh_update(task.id, "worker", refresh_id=req.request_id, now=108.0)
+    # Park-before-sync: busy 409 must block workspace sync.
+    bridge.park_raises_busy = True
+    sup.run_cycle(now=109.0)
+    assert workspaces.sync_calls == []
+    assert store.get_refresh_request(task.id).phase == "awaiting_park"
+
+    # Exclusive key must block V2 claim_next() while parked for sync, and concurrent steer
+    # must stay retained without waking prematurely out of monitor_kind='update'.
+    bridge.park_raises_busy = False
+    store.mark_refresh_parked(task.id, request_id=req.request_id, now=110.0)
+    store.create_task(repo="org/repo", prompt="Competing PR work", exclusive_key="pr:42", now=110.5)
+    assert store.claim_next("sup-other", repo="org/repo", now=111.0) is None
+    with store._lock:
+        store._conn.execute("BEGIN IMMEDIATE")
+        sync_mod.enqueue_core_v2_inbox_and_wake(
+            store._conn, task.id, body="Steer while parked", kind="steer",
+            sender="observer", ts=111.5, wake_suspended=True,
+        )
+        store._conn.execute("COMMIT")
+    assert store.get_task(task.id).status is Status.SUSPENDED
+    assert store.get_task(task.id).monitor_kind == "update"
+
+    # Once Bridge confirms stopped, sync runs once and atomically wakes for capacity-gated resume.
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="stopped", pending_queue_count=0, quiescent=True,
+    )
+    rep = sup.run_cycle(now=115.0)
+    assert workspaces.sync_calls == [f"wt-{task.id}"]
+    assert rep.refreshed_tasks == [task.id]
+    assert rep.resumed_tasks == [task.id]
+    final_task = store.get_task(task.id)
+    assert final_task is not None and final_task.status is Status.STARTED
+    assert final_task.monitor_kind is None
+    assert store.get_refresh_request(task.id).phase == "completed"
+    assert "Steer while parked" in bridge.send_calls[-1][1]
+    store.close()

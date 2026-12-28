@@ -305,13 +305,15 @@ def test_steer_during_park_sync_retained_without_premature_wake_and_exclusive_he
     store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
     store.mark_refresh_parked(task_id, request_id=req.request_id, now=1012.0)
 
-    # Exclusive key must remain held while parked for workspace sync.
+    # Exclusive key must remain held while parked for workspace sync -- BOTH in the
+    # shared helper AND in TaskStoreV2.claim_next() V2 admission itself!
     other_id = store.create_task(
         repo="owner/repo", prompt="other", exclusive_key="pr-review:123", now=1012.5
     ).task.id
     with store._lock:
         holder = conflicting_core_v2_exclusive_holder(store._conn, other_id, "pr-review:123")
     assert holder == task_id
+    assert store.claim_next("sup-other", repo="owner/repo", now=1012.6) is None
 
     # Ordinary steer arriving during syncing_worktree must be retained without waking prematurely.
     with store._lock:
@@ -422,18 +424,11 @@ def test_worktree_sync_refusals_hold_cleanly_without_fallback_or_discard(
     store.close()
 
 
-def test_worktree_sync_genuinely_unpaired_falls_back_to_single_sync() -> None:
+def test_worktree_sync_genuinely_unpaired_succeeds_on_initial_invocation_and_pair_unavailable_fails_closed() -> None:
     calls: list[list[str]] = []
 
-    def fake_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
+    def fake_unpaired_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
-        if "--paired" in argv:
-            return subprocess.CompletedProcess(
-                list(argv),
-                1,
-                json.dumps({"ok": False, "reason": "pair-unavailable", "detail": "paired checkout is unavailable"}),
-                "",
-            )
         return subprocess.CompletedProcess(
             list(argv),
             0,
@@ -443,7 +438,7 @@ def test_worktree_sync_genuinely_unpaired_falls_back_to_single_sync() -> None:
 
     adapter = WorktreesWorkspaceAuthority(
         launch_prefix=["agent-worktrees"],
-        runner=fake_runner,
+        runner=fake_unpaired_runner,
         default_project="demo",
         project_map={"owner/repo": "demo"},
     )
@@ -451,7 +446,32 @@ def test_worktree_sync_genuinely_unpaired_falls_back_to_single_sync() -> None:
     assert res["ok"] is True
     assert res["paired"] is False
     assert res["updated"] is True
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert "--paired" in calls[0]
+
+    # A configured pair returning pair-unavailable (missing sibling / broken binding) MUST
+    # fail closed on the initial call and never retry without --paired.
+    pair_calls: list[list[str]] = []
+
+    def fake_broken_pair_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
+        pair_calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            list(argv),
+            1,
+            json.dumps({"ok": False, "reason": "pair-unavailable", "detail": "paired checkout is unavailable"}),
+            "",
+        )
+
+    adapter2 = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=fake_broken_pair_runner,
+        default_project="demo",
+        project_map={"owner/repo": "demo"},
+    )
+    res2 = adapter2.sync_workspace("wt-broken-pair", repo="owner/repo")
+    assert res2["ok"] is False
+    assert res2["reason"] == "pair-unavailable"
+    assert len(pair_calls) == 1
 
 
 def test_supervisor_restart_across_park_sync_resume_is_idempotent(tmp_path: Path) -> None:
@@ -541,4 +561,256 @@ def test_coordinator_http_refresh_and_suspend_for_update_routes(tmp_path: Path) 
 
     # Unknown task returns 404.
     assert client.post("/tasks/nonexistent/refresh", json={}).status_code == 404
+    store.close()
+
+
+def test_refresh_dry_run_is_side_effect_free(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch.coordinator import create_app
+
+    db_path = tmp_path / "dry.db"
+    queue = TaskQueue(db_path)
+    app = create_app(queue)
+    client = TestClient(app)
+
+    store = TaskStoreV2(db_path)
+    sup = SupervisorV2(
+        store=store, bridge=_FakeRefreshBridge(), workspaces=_FakeRefreshWorkspaces(),
+        supervisor_id="sup-dry", repo="owner/repo",
+    )
+    task_id = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    sup.run_cycle(now=1001.0)
+
+    r_dry = client.post(
+        f"/tasks/{task_id}/refresh",
+        json={"reason": "preview upgrade", "grace_seconds": 60.0, "dry_run": True},
+    )
+    assert r_dry.status_code == 200
+    body = r_dry.json()
+    assert body["dry_run"] is True and body["would_request"] is True
+    assert store.get_refresh_request(task_id) is None
+    assert store.peek_unconsumed_inbox(task_id) == []
+    store.close()
+
+
+def test_task_scoped_worker_can_acknowledge_suspend_for_update_and_not_ordinary_suspend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch.client import DispatchError
+    from agent_dispatch.coordinator import create_app
+    from agent_dispatch.task_scope import TASK_SCOPE_HEADER, mint_task_scope_token
+    from agent_dispatch.task_worker_cli import TaskWorker, run_task_worker
+
+    db_path = tmp_path / "scoped.db"
+    queue = TaskQueue(db_path)
+    app = create_app(queue, token="shared-secret", control_token="control-secret")
+    client = TestClient(app)
+
+    store = TaskStoreV2(db_path)
+    bridge = _FakeRefreshBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, workspaces=_FakeRefreshWorkspaces(),
+        supervisor_id="sup-scoped", repo="owner/repo",
+    )
+    task_id = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    sup.run_cycle(now=1001.0)
+    req = store.request_cooperative_refresh(task_id, request_id="scoped-r1", now=1002.0)
+
+    # Mint a genuine task-scoped token for this task/owner/session/generation/epoch.
+    q_task = queue.get(task_id)
+    assert q_task is not None
+    epoch = app.state.task_fencing_guard.current_epoch()
+    scoped_token = mint_task_scope_token(
+        "control-secret",
+        task_id=task_id,
+        worker_id=q_task.owner or "sup-scoped",
+        owner_session_id=q_task.owner_session_id or f"sid-{task_id}",
+        generation=q_task.generation,
+        epoch=epoch,
+    )
+
+    # Task-scoped token is accepted on /suspend-for-update for the exact task/owner.
+    r_ok = client.post(
+        f"/tasks/{task_id}/suspend-for-update",
+        json={"worker_id": q_task.owner, "refresh_id": req.request_id, "reason": "ready"},
+        headers={TASK_SCOPE_HEADER: scoped_token},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "suspended"
+    assert r_ok.json()["monitor_kind"] == "update"
+
+    # Task-scoped token is rejected on ordinary /suspend (403).
+    r_forbid = client.post(
+        f"/tasks/{task_id}/suspend",
+        json={"worker_id": q_task.owner, "reason": "ordinary"},
+        headers={TASK_SCOPE_HEADER: scoped_token},
+    )
+    assert r_forbid.status_code == 403
+
+    # Task-worker CLI allows `suspend --for-update` and rejects ordinary `suspend` (403).
+    worker = TaskWorker(
+        token=scoped_token,
+        task_id=task_id,
+        url="http://127.0.0.1:8765",
+        worker_id=q_task.owner or "sup-scoped",
+    )
+    with pytest.raises(DispatchError, match="only use suspend --for-update"):
+        run_task_worker(
+            argparse.Namespace(
+                command="suspend", task_id=task_id, worker_id=worker.worker_id,
+                reason="nope", for_update=False, refresh_id=None,
+                no_cooldown=False, cooldown_seconds=None,
+            ),
+            worker,
+        )
+
+    called: list[tuple[str, str]] = []
+
+    class _DummyClient:
+        def __enter__(self) -> _DummyClient:
+            return self
+        def __exit__(self, *_a: object) -> None:
+            return None
+        def suspend_for_update(self, tid: str, wid: str, *, refresh_id: str, reason: str) -> dict[str, Any]:
+            called.append((tid, refresh_id))
+            return {"task_id": tid, "status": "suspended", "monitor_kind": "update"}
+
+    monkeypatch.setattr(TaskWorker, "client", lambda _self: _DummyClient())
+    rc = run_task_worker(
+        argparse.Namespace(
+            command="suspend", task_id=task_id, worker_id=worker.worker_id,
+            reason="ready", for_update=True, refresh_id="scoped-r1",
+            no_cooldown=False, cooldown_seconds=None,
+        ),
+        worker,
+    )
+    assert rc == 0
+    assert called == [(task_id, "scoped-r1")]
+    store.close()
+
+
+def test_matching_nudge_pending_delivery_settled_on_ack_and_unrelated_rejected(tmp_path: Path) -> None:
+    store, sup, bridge, _ws, task_id = _setup_started_task(tmp_path)
+    req = store.request_cooperative_refresh(task_id, request_id="req-nudge-crash", now=1010.0)
+    assert req.nudge_inbox_id is not None
+    # Simulate lost reply after Bridge accepted nudge: pending_delivery_* still on task row.
+    store.record_pending_delivery(
+        task_id,
+        "sup-refresh",
+        expected_attempt=1,
+        delivery_key=f"dispatch-steer:{task_id}:{req.nudge_inbox_id}-{req.nudge_inbox_id}",
+        delivery_prompt="old nudge prompt",
+        inbox_ids=[req.nudge_inbox_id],
+        mark_launch_attempted=False,
+        now=1011.0,
+    )
+    task_ack, _ = store.acknowledge_refresh_update(
+        task_id, "w", refresh_id=req.request_id, now=1012.0
+    )
+    assert task_ack.pending_delivery_key is None
+    assert task_ack.pending_delivery_inbox_ids == ()
+
+    # Subsequent park + sync + resume must deliver the NEW resume prompt, not the old nudge!
+    bridge.states[f"sid-{task_id}"] = "stopped"
+    rep = sup.run_cycle(now=1015.0)
+    assert rep.resumed_tasks == [task_id]
+    assert "refresh completed" in bridge.sent_prompts[-1][2].lower()
+    assert "old nudge prompt" not in bridge.sent_prompts[-1][2].lower()
+
+    # Unrelated pending_delivery_* on a fresh refresh must be rejected rather than silently cleared.
+    req2 = store.request_cooperative_refresh(task_id, request_id="req-unrelated", now=1020.0)
+    cur2 = store.get_task(task_id)
+    assert cur2 is not None
+    store.record_pending_delivery(
+        task_id,
+        "sup-refresh",
+        expected_attempt=cur2.attempt,
+        delivery_key="dispatch-steer:unrelated:999",
+        delivery_prompt="unrelated steer",
+        inbox_ids=[999999],
+        mark_launch_attempted=False,
+        now=1021.0,
+    )
+    with pytest.raises(TaskStoreError, match="unrelated in-flight delivery"):
+        store.acknowledge_refresh_update(task_id, "w", refresh_id=req2.request_id, now=1022.0)
+    store.close()
+
+
+def test_late_sync_failure_cannot_clobber_settled_task_and_preserves_operator_hold(
+    tmp_path: Path,
+) -> None:
+    store, _sup, _bridge, _ws, task_id = _setup_started_task(tmp_path)
+    req = store.request_cooperative_refresh(task_id, request_id="req-late", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
+    store.mark_refresh_parked(task_id, request_id=req.request_id, now=1012.0)
+
+    # Pre-existing operator hold must not be overwritten by a sync failure hold.
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET hold_reason = 'operator-manual-hold' WHERE id = ?",
+            (task_id,),
+        )
+        store._conn.commit()
+    res = store.hold_refresh_failure(
+        task_id, request_id=req.request_id,
+        hold_reason="refresh-sync-blocked:dirty", detail="dirty", now=1013.0,
+    )
+    assert res is not None
+    assert res[0].hold_reason == "operator-manual-hold"
+
+    # Once task is abandoned/concluded, a late hold_refresh_failure MUST be a no-op.
+    store.abandon_task(task_id, note="cancelled", now=1014.0)
+    late = store.hold_refresh_failure(
+        task_id, request_id=req.request_id,
+        hold_reason="refresh-sync-blocked:late", detail="late error", now=1015.0,
+    )
+    assert late is None
+    after = store.get_task(task_id)
+    assert after is not None and after.status is TaskStatusV2.ABANDONED
+    assert after.hold_reason == "operator-manual-hold"
+    store.close()
+
+
+def test_start_resumed_task_atomically_completes_refresh_across_restart(tmp_path: Path) -> None:
+    store, sup, bridge, _ws, task_id = _setup_started_task(tmp_path)
+    req = store.request_cooperative_refresh(task_id, request_id="req-atomic-resume", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
+    store.mark_refresh_parked(task_id, request_id=req.request_id, now=1012.0)
+    woke = store.complete_refresh_sync_and_wake(
+        task_id,
+        request_id=req.request_id,
+        sync_result={"ok": True, "reason": "updated"},
+        resume_message="Resumed after refresh",
+        now=1013.0,
+    )
+    assert woke is not None
+    assert woke[1].phase == "resuming"
+
+    # Claim + start_resumed_task increments task.attempt from 1 -> 2 and atomically completes refresh.
+    claimed = store.claim_next("sup-restart", repo="owner/repo", now=1014.0)
+    assert claimed is not None and claimed.attempt == 2
+    att = store.active_attachment(task_id)
+    assert att is not None
+    inbox_ids = [e.id for e in store.peek_unconsumed_inbox(task_id)]
+    store.start_resumed_task(
+        task_id,
+        "sup-restart",
+        expected_attempt=claimed.attempt,
+        expected_attachment_id=att.id,
+        consumed_inbox_ids=inbox_ids,
+        now=1015.0,
+    )
+    settled_req = store.get_refresh_request(task_id)
+    assert settled_req is not None
+    assert settled_req.phase == "completed"
+    assert settled_req.attempt == 2
+
+    # A restarted supervisor running its next cycle must NOT cancel the completed refresh!
+    bridge.states[f"sid-{task_id}"] = "idle"
+    sup.run_cycle(now=1016.0)
+    assert store.get_refresh_request(task_id).phase == "completed"  # type: ignore[union-attr]
     store.close()
