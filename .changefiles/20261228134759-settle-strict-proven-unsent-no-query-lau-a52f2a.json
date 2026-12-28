@@ -1,0 +1,9 @@
+{
+  "comment": "Settle strict proven-unsent no-query-launched GitHub snapshot batches without leaving pending admission fences",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

@@ -59,8 +59,7 @@ def test_native_read_admission_refusal_does_not_send(
         assert rest["error"] == "local-admission-deferred"
         assert all(result["read_deferral"] == decision for result in (batch, inventory, rest))
     else:
-        assert batch["stop_reason"] == "credential-or-transport-unavailable"
-        assert inventory["error"] == "no-query-launched"
+        assert batch["stop_reason"] == inventory["error"] == "no-query-launched"
         assert rest["error"] == "read_unavailable"
         assert all("read_deferral" not in result for result in (batch, inventory, rest))
     for envelope in (batch, inventory):
