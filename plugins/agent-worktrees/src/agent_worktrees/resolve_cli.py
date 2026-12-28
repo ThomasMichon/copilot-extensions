@@ -820,7 +820,10 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
                 "Previous launch-prompt handoff is unconfirmed; the seed is retained "
                 "but will not be automatically submitted twice.", exit_code=3,
             )
-    if retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id):
+    if (
+        (retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id))
+        and os.environ.get("AGENT_WORKTREES_DEFER_RETAINED_WARNING") != "1"
+    ):
         print(RETAINED_HANDOFF_WARNING, file=sys.stderr)
     if not getattr(state.args, "dry_run", False):
         try:
@@ -899,28 +902,27 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         from . import permissions, worktree_trust
 
         try:
-            worktree_trust.prepare_for_launch(
-                record, config, defer_projections=getattr(state.args, "defer_projections", False),
-            )
+            with step("Preparing launch trust and overlays", worktree_id=worktree_id):
+                worktree_trust.prepare_for_launch(
+                    record, config, defer_projections=getattr(state.args, "defer_projections", False),
+                )
         except (permissions.FolderTrustError, ExecutionSpaceError, local_cache_refresh.ToolRosterAdmissionError) as exc:
             return output._json_error(str(exc), exit_code=3)
-    if seed_pending:
-        launch_cmd = deferred_command(
-            launch_cmd, yaml_path, seed_id=cast("LaunchSeed", staged_seed).seed_id,
-            prepare_native=not getattr(state.args, "dry_run", False),
-            environment=env,
-            mux=False,
-        )
-    else:
-        launch_cmd = deferred_command(
-            launch_cmd, yaml_path, admission_only=True,
-            prepare_native=not getattr(state.args, "dry_run", False),
-            preserve_seed_id=staged_seed.seed_id if staged_seed else None,
-            native_resume_session=native_resume,
-            correlation=native_resume_correlation(yaml_path, record, state.args),
-            environment=env,
-            mux=False,
-        )
+    with step("Preparing native launch wrapper", worktree_id=worktree_id):
+        if seed_pending:
+            launch_cmd = deferred_command(
+                launch_cmd, yaml_path, seed_id=cast("LaunchSeed", staged_seed).seed_id,
+                prepare_native=not getattr(state.args, "dry_run", False), environment=env, mux=False,
+            )
+        else:
+            launch_cmd = deferred_command(
+                launch_cmd, yaml_path, admission_only=True,
+                prepare_native=not getattr(state.args, "dry_run", False),
+                preserve_seed_id=staged_seed.seed_id if staged_seed else None,
+                native_resume_session=native_resume,
+                correlation=native_resume_correlation(yaml_path, record, state.args),
+                environment=env, mux=False,
+            )
 
     launch = {
         "action": "exec",

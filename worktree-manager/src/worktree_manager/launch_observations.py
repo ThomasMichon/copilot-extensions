@@ -76,7 +76,12 @@ def embody(
     return ok, payload
 
 
-def resolve_for(req: Any, *, defer_projections: bool = False) -> tuple[object | None, int]:
+def resolve_for(
+    req: Any,
+    *,
+    defer_projections: bool = False,
+    defer_retained_warning: bool = False,
+) -> tuple[object | None, int]:
     from . import engine_client
     from .seed_launch import require_supported_seed
 
@@ -103,6 +108,7 @@ def resolve_for(req: Any, *, defer_projections: bool = False) -> tuple[object | 
                 copilot_args=getattr(req, "copilot_args", ()) or None,
                 launch_attempt_id=attempt_id,
                 defer_projections=defer_projections,
+                **({"defer_retained_warning": True} if defer_retained_warning else {}),
             )
         except engine_client.EngineError:
             observe(attempt_id, "unknown", required=False, code="engine-error")

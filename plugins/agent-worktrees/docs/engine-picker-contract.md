@@ -557,7 +557,9 @@ resolve invocation. A supporting Engine may return `seed_preserved_id` with
 `seed_preservation_version: 1` and `seed_pending: false`. Manager validates that
 declaration and carries the identity through local shell
 delegation using the strict `--preserve-seed-id` selector, not `--seed-id` or
-staging. Re-resolution refuses missing or replaced intent; final admission-only
+staging, passing `AGENT_WORKTREES_DEFER_RETAINED_WARNING=1` on the relocated
+local pre-resolve so the retained-prompt warning appears once in the interactive
+resume summary. Re-resolution refuses missing or replaced intent; final admission-only
 preparation revalidates the same identity without claiming it. Legacy terminal
 prompt delivery is skipped for this plan.
 
