@@ -417,3 +417,19 @@ def test_disabled_hashed_duplicate_requires_valid_canonical_replacement(tmp_path
     )
     bad_schema_report = pivots.scan_pivot_registry(bad_schema_dir, materialize=False, activation_report=disabled_activation)
     assert {Path(f.entry).name: f.reason for f in bad_schema_report.findings}["sample.95a04d7c2907.json"] == "not-enabled"
+
+    # 5. Case-only self-match (on case-insensitive filesystems) and NUL in template never prune or abort scan.
+    case_only_dir = tmp_path / "case-only"
+    case_only_dir.mkdir()
+    (case_only_dir / "Sample.json").write_text(v3_pointer, encoding="utf-8")
+    case_only_report = pivots.scan_pivot_registry(case_only_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in case_only_report.findings] == ["not-enabled"]
+
+    nul_dir = tmp_path / "nul-template"
+    nul_dir.mkdir()
+    (nul_dir / "sample.95a04d7c2907.json").write_text(
+        json.dumps({"schema_version": 3, "plugin": source, "plugin_root": str(root.resolve()), "template": "bad\x00.json"}),
+        encoding="utf-8",
+    )
+    nul_report = pivots.scan_pivot_registry(nul_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in nul_report.findings] == ["not-enabled"]

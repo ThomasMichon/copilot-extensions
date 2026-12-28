@@ -259,3 +259,25 @@ def test_disabled_not_enabled_warning_is_debug_only_and_prunes_only_verified_has
         pruned_case = pivots.prune_stale_entries(case_report, base=case_dir, apply=True)
         assert not any(Path(str(item["entry"])).name == "sample.95a04d7c2907.json" and item["removed"] for item in pruned_case)
         assert case_hashed.exists()
+
+    # Case-only self-match and NUL in template never abort scan or prune the sole registration.
+    case_only_dir = tmp_path / "case-only"
+    case_only_dir.mkdir()
+    sole_upper = case_only_dir / "Sample.json"
+    sole_upper.write_text(v3_pointer, encoding="utf-8")
+    case_only_report = pivots.scan_pivot_registry(case_only_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in case_only_report.findings] == ["not-enabled"]
+    assert pivots.prune_stale_entries(case_only_report, base=case_only_dir, apply=True) == []
+    assert sole_upper.exists()
+
+    nul_dir = tmp_path / "nul-template"
+    nul_dir.mkdir()
+    nul_entry = nul_dir / "sample.95a04d7c2907.json"
+    nul_entry.write_text(
+        json.dumps({"schema_version": 3, "plugin": source, "plugin_root": str(root.resolve()), "template": "bad\x00.json"}),
+        encoding="utf-8",
+    )
+    nul_report = pivots.scan_pivot_registry(nul_dir, materialize=False, activation_report=disabled_activation)
+    assert [f.reason for f in nul_report.findings] == ["not-enabled"]
+    assert pivots.prune_stale_entries(nul_report, base=nul_dir, apply=True) == []
+    assert nul_entry.exists()

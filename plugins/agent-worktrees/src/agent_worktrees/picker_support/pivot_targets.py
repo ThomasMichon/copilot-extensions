@@ -287,16 +287,22 @@ def _has_canonical_replacement(
     source: str,
     template_name: str,
 ) -> bool:
-    """Return True when ``entry`` is non-canonical and a valid canonical entry exists for the same ``(source, template_name)``."""
-    if entry.name == template_name:
+    """Return True when ``entry`` is non-canonical and a valid distinct canonical entry exists for the same ``(source, template_name)``."""
+    if entry.name == template_name or "\x00" in template_name:
         return False
     canonical = entry.parent / template_name
     try:
+        entry_info = entry.lstat()
         info = canonical.lstat()
-        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+        if (
+            os.path.samestat(entry_info, info)
+            or not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or _is_reparse(info)
+        ):
             return False
         existing = _read_json(canonical)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(existing, dict):
         return False
