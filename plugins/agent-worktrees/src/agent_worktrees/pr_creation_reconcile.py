@@ -696,10 +696,18 @@ def reconcile_creation(
                             record.worktree_path, "rev-parse", "--verify",
                             f"refs/heads/{pr.branch}^{{commit}}", check=False,
                         )
-                        if (
-                            local_tip.returncode != 0
-                            or str(local_tip.stdout).strip().lower() != _pushed_only_expected_sha(pr)
-                        ):
+                        local_sha = str(local_tip.stdout).strip().lower()
+                        expected_sha = _pushed_only_expected_sha(pr)
+                        allowed_local_shas = {
+                            sha for sha in (expected_sha, pr.creation.get("push_head", "").strip().lower())
+                            if _is_hex_sha(sha)
+                        }
+                        valid_local = (
+                            local_sha in allowed_local_shas
+                            if resolved_outcome == "absent-head"
+                            else local_sha == expected_sha
+                        )
+                        if local_tip.returncode != 0 or not valid_local:
                             raise ValueError("Local PR branch changed during observation; reconciliation refused.")
                     elif local_check.returncode != 1:
                         raise ValueError("Cannot inspect local PR branch during settlement; reconciliation refused.")
