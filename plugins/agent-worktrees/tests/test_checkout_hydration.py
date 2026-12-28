@@ -617,11 +617,11 @@ def _refuse(*_a: object, **_k: object) -> None:
     raise execution_spaces.ExecutionSpaceError("owned record has an unqualified owner reference")
 
 
-@pytest.mark.parametrize("operation", ["dehydrate", "rehydrate", "reconcile", "release_recovery_hold"])
+@pytest.mark.parametrize("operation", ["plan", "dehydrate", "rehydrate", "reconcile", "release_recovery_hold"])
 def test_mutation_admission_refuses_before_any_change(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, operation: str,
 ) -> None:
-    if operation != "dehydrate":
+    if operation not in ("plan", "dehydrate"):
         hydration.dehydrate(WT_ID, env.config)
     before = env.entry.read_bytes() if env.entry.exists() else None
     monkeypatch.setattr(execution_spaces, "require_record_mutation", _refuse)
@@ -629,7 +629,62 @@ def test_mutation_admission_refuses_before_any_change(
         getattr(hydration, operation)(WT_ID, env.config)
     assert caught.value.code == "mutation-refused"
     assert (env.entry.read_bytes() if env.entry.exists() else None) == before
-    assert env.checkout.exists() is (operation == "dehydrate")
+    assert env.checkout.exists() is (operation in ("plan", "dehydrate"))
+
+
+def test_plan_uses_read_only_mutation_admission_and_matches_apply_refusal(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import retained_checkout
+
+    seen: list[bool] = []
+
+    def spy_admission(record: object, config: object, *, recover_receiving: bool = True) -> None:
+        seen.append(recover_receiving)
+        _REAL_ADMISSION(record, config, recover_receiving=recover_receiving)
+
+    record = tracking.load_record(env.ledger)
+    record.platform = detect_platform()
+    record.status = "finalized"
+    record.owner_ref = "fixture-host/other-project/parent-0001#session-1"
+    tracking.save_record(record, env.ledger)
+    monkeypatch.setattr(retained_checkout, "is_local", lambda *_a, **_k: True)
+    monkeypatch.setattr(retained_checkout, "resolve_owner", lambda *_a, **_k: None)
+    monkeypatch.setattr(execution_spaces, "require_record_mutation", spy_admission)
+    monkeypatch.setattr(cfg, "load_config", lambda: env.config)
+
+    with pytest.raises(hydration.HydrationRefused) as plan_caught:
+        hydration.plan(WT_ID, env.config)
+    assert plan_caught.value.code == "mutation-refused"
+    assert "original receiving allocation or proven local parent" in str(plan_caught.value)
+    assert seen == [False]
+    assert env.checkout.exists() and not env.entry.exists()
+
+    rc = cli.cmd_hydration(
+        argparse.Namespace(command="dehydrate", worktree_id=WT_ID, plan=True, json=True, capabilities=False),
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["code"] == "mutation-refused"
+    assert payload["complete"] is False
+    assert seen == [False, False]
+
+    with pytest.raises(hydration.HydrationRefused) as apply_caught:
+        hydration.dehydrate(WT_ID, env.config)
+    assert apply_caught.value.code == "mutation-refused"
+    assert seen == [False, False, True]
+
+
+def test_plan_refuses_when_entry_lease_is_pending(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    monkeypatch.setattr(auto, "entry_lease_pending", lambda _ledger: True)
+    with pytest.raises(hydration.HydrationRefused) as caught:
+        hydration.plan(WT_ID, env.config)
+    assert caught.value.code == "entry-pending"
+    assert env.checkout.exists() and not env.entry.exists()
 
 
 def test_foreign_platform_record_is_refused_by_real_admission(

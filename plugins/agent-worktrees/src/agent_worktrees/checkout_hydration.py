@@ -134,19 +134,22 @@ def _load(ledger: Path) -> Any:
     return tracking.load_record(ledger)
 
 
-def _admit(record: Any, config: Any) -> None:
+def _admit(record: Any, config: Any, *, recover_receiving: bool = True) -> None:
     """Receiving-side mutation admission; call under the shared guards."""
     from . import execution_spaces
 
     try:
-        execution_spaces.require_record_mutation(record, config)
+        if recover_receiving:
+            execution_spaces.require_record_mutation(record, config)
+        else:
+            execution_spaces.require_record_mutation(record, config, recover_receiving=False)
     except execution_spaces.ExecutionSpaceError as exc:
         raise HydrationRefused("mutation-refused", f"record mutation is not admitted here: {exc}") from exc
 
 
-def _load_admitted(ledger: Path, config: Any) -> Any:
+def _load_admitted(ledger: Path, config: Any, *, recover_receiving: bool = True) -> Any:
     record = _load(ledger)
-    _admit(record, config)
+    _admit(record, config, recover_receiving=recover_receiving)
     return record
 
 
@@ -433,7 +436,8 @@ def plan(worktree_id: str, config: Any) -> dict[str, Any]:
 
     ledger = _ledger(worktree_id, config)
     anchor, _root = _repo(config)
-    record = _load(ledger)
+    record = _load_admitted(ledger, config, recover_receiving=False)
+    _require_no_entry(ledger)
     checkout_hydration_controls.require_not_held(ledger)
     git = _inspect(record, Path(record.worktree_path), anchor)
     return {"schema": SCHEMA, "worktree_id": worktree_id, "admissible": True, "git": git}
