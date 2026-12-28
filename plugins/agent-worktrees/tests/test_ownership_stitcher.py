@@ -1612,7 +1612,90 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
     assert lc_f.kind == "ambiguous-owner"
     assert lc_f.repairable is False
 
-    # Unquoted glob/caret shell expansions (--no-o?ner, --no-ow^ner) MUST classify as ambiguous
+    # Unquoted glob/caret shell expansions (--no-o?ner, --no-ow^ner) and CMD delayed expansion (!VAR!)
     assert _sweep._parse_create_invocation("bash", "agent-worktrees -p app create --no-o?ner --json")[0] == "ambiguous"
     assert _sweep._parse_create_invocation("cmd", "agent-worktrees -p app create --no-ow^ner --json")[0] == "ambiguous"
     assert _sweep._parse_create_invocation("bash", 'agent-worktrees -p app create --no-"o"?ner --json')[0] == "ambiguous"
+    assert _sweep._parse_create_invocation("cmd", "agent-worktrees -p app create --json !OWNER_FLAGS!")[0] == "ambiguous"
+    assert _sweep._parse_create_invocation("cmd", 'agent-worktrees -p app create --json "!OWNER_FLAGS!"')[0] == "ambiguous"
+
+    # Unqualified worktree-binding.json pointing to an unavailable record MUST NOT fall back to registered-session
+    unavail_child = _write_record(
+        app_tdir,
+        worktree_id="wt-unavail-bind",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-unavail-bind",
+        parent_session="sess-unavail",
+    )
+    stale_reg_owner = _write_record(
+        app_tdir,
+        worktree_id="wt-stale-reg",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-stale-reg",
+        sessions_list=[tracking.SessionEntry(session_id="sess-unavail", started_at="2026-12-01T00:00:00")],
+        head_session="sess-unavail",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-unavail",
+        binding={"worktreeId": "wt-archived-or-missing"},
+    )
+    ub_findings, _ubs, _ubst = stitcher.audit_ownership(
+        [stale_reg_owner, unavail_child],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([stale_reg_owner, unavail_child]),
+    )
+    ub_f = next(f for f in ub_findings if f.worktree_id == "wt-unavail-bind")
+    assert ub_f.kind == "ambiguous-owner"
+    assert ub_f.repairable is False
+
+    # Inherited parent_session whose transcript shows explicit --owner-ref MUST stay report-only
+    ps_override_child = _write_record(
+        app_tdir,
+        worktree_id="wt-ps-explicit",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-ps-explicit",
+        creation_nonce="nonce-ps-exp",
+        parent_session="sess-ps-exp",
+    )
+    ps_caller_owner = _write_record(
+        app_tdir,
+        worktree_id="wt-ps-caller",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-ps-caller",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ps-exp", started_at="2026-12-01T00:00:00")],
+        head_session="sess-ps-exp",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-ps-exp",
+        cwd=isolated_env["wt_root"] / "wt-ps-caller",
+        binding={"worktreeId": "wt-ps-caller", "project": "app"},
+        events={
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "ps-exp-1",
+                        "toolName": "bash",
+                        "arguments": {"command": "agent-worktrees -p app create --owner-ref host-a/app/wt-other-b --json"},
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "ps-exp-1",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-ps-explicit","creation_nonce":"nonce-ps-exp"}'},
+                    },
+                },
+            ]
+        },
+    )
+    pse_findings, _pses, _psest = stitcher.audit_ownership(
+        [ps_caller_owner, ps_override_child],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([ps_caller_owner, ps_override_child]),
+    )
+    pse_f = next(f for f in pse_findings if f.worktree_id == "wt-ps-explicit")
+    assert pse_f.repairable is False

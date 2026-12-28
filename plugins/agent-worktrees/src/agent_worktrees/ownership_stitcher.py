@@ -16,7 +16,7 @@ sweeps from :mod:`ownership_transcript_sweep`. Mutations live exclusively in
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -193,6 +193,13 @@ def _resolve_session_owning_worktree(
                     "ambiguous",
                     None,
                     f"unqualified worktree-binding.json id {meta.binding_worktree_id!r} matches multiple projects",
+                    citations,
+                )
+            else:
+                return (
+                    "ambiguous",
+                    None,
+                    f"unqualified worktree-binding.json id {meta.binding_worktree_id!r} names unavailable record",
                     citations,
                 )
         if bound_rec is not None:
@@ -514,6 +521,7 @@ def audit_ownership(
 
     findings: list[OwnershipFinding] = []
     need_transcript_sweep: list[tracking.WorktreeRecord] = []
+    parent_session_candidates: dict[tuple[str, str], tuple[tracking.WorktreeRecord, tracking.WorktreeRecord]] = {}
     meta_cache: dict[str, SessionMetadata | None] = {}
     meta_errors: list[str] = []
 
@@ -609,6 +617,7 @@ def audit_ownership(
                         evidence=cites,
                     ))
                 else:
+                    parent_session_candidates[(rec.repo, rec.worktree_id)] = (rec, owner_rec)
                     findings.append(_bare_finding(
                         rec, kind="parent-session-missing-owner", repairable=True,
                         target_owner_ref=owner_ref,
@@ -642,9 +651,13 @@ def audit_ownership(
 
         need_transcript_sweep.append(rec)
 
-    # 3. Deep bounded events*.jsonl sweep for remaining unowned bare worktrees
+    # 3. Deep bounded events*.jsonl sweep for unowned bare worktrees and parent-session candidates
+    sweep_targets = [
+        *need_transcript_sweep,
+        *(rec for rec, _owner in parent_session_candidates.values()),
+    ]
     sweep_matches, sweep_stats = sweep.sweep_events_for_targets(
-        need_transcript_sweep,
+        sweep_targets,
         session_state_dir=state_dir,
         max_sessions=max_sessions,
         max_files_per_session=max_files_per_session,
@@ -653,6 +666,60 @@ def audit_ownership(
     )
     if meta_errors:
         sweep_stats.read_errors.extend(meta_errors)
+
+    # Validate parent-session-missing-owner candidates against transcript sweep evidence
+    # so explicit --owner-ref / --no-owner opt-outs or competing creations cannot be overridden.
+    ps_overrides: dict[tuple[str, str], OwnershipFinding] = {}
+    for key, (rec, expected_owner) in parent_session_candidates.items():
+        per_session = sweep_matches.get(key, {})
+        opt_cites: list[EvidenceCitation] = []
+        conflict_cites: list[EvidenceCitation] = []
+        for sid, tmatch in sorted(per_session.items()):
+            if tmatch.disqualified_opt_out:
+                opt_cites.extend(tmatch.citations)
+                continue
+            if tmatch.ambiguous_creation:
+                conflict_cites.extend(tmatch.citations)
+                continue
+            if tmatch.corroborated_creation:
+                outcome, corr_owner, _cdesc, ccites = _resolve_session_owning_worktree(
+                    sid,
+                    by_key=by_key,
+                    by_id=by_id,
+                    by_session=by_session,
+                    ownership=ownership,
+                    session_state_dir=state_dir,
+                    meta_cache=meta_cache,
+                    read_errors=sweep_stats.read_errors,
+                )
+                if (
+                    outcome != "worktree"
+                    or corr_owner is None
+                    or (corr_owner.repo, corr_owner.worktree_id) != (expected_owner.repo, expected_owner.worktree_id)
+                ):
+                    conflict_cites.extend(tmatch.citations)
+                    conflict_cites.extend(ccites)
+        if opt_cites:
+            ps_overrides[key] = _bare_finding(
+                rec, kind="transcript-candidate-only", severity="info",
+                target_session_id=rec.parent_session,
+                detail="transcript evidence shows create invocation opted out or specified explicit --owner-ref (report-only)",
+                evidence=opt_cites[:8], scan_complete=sweep_stats.complete,
+            )
+        elif conflict_cites:
+            ps_overrides[key] = _bare_finding(
+                rec, kind="ambiguous-owner",
+                target_session_id=rec.parent_session,
+                detail="transcript evidence contradicts or renders ambiguous parent_session ownership (report-only)",
+                evidence=conflict_cites[:12], scan_complete=sweep_stats.complete,
+            )
+    if ps_overrides:
+        findings = [
+            ps_overrides.get((f.repo, f.worktree_id), f)
+            if f.kind == "parent-session-missing-owner"
+            else f
+            for f in findings
+        ]
     for rec in need_transcript_sweep:
         per_session = sweep_matches.get((rec.repo, rec.worktree_id), {})
         corroborated_owners: dict[tuple[str, str], tuple[tracking.WorktreeRecord, str, list[EvidenceCitation]]] = {}
@@ -778,25 +845,18 @@ def audit_ownership(
                 scan_complete=sweep_stats.complete,
             ))
 
-    # Downgrade any transcript-corroborated repair candidate if later metadata reads made the sweep incomplete
+    # Downgrade any transcript-dependent repair candidate if sweep/metadata reads were incomplete
     if not sweep_stats.complete:
         findings = [
-            OwnershipFinding(
-                worktree_id=f.worktree_id,
-                repo=f.repo,
-                status=f.status,
-                ownership_class=f.ownership_class,
+            replace(
+                f,
                 kind="transcript-candidate-only",
                 severity="warning",
                 repairable=False,
-                target_owner_ref=f.target_owner_ref,
-                target_session_id=f.target_session_id,
-                winning_worktree_id=f.winning_worktree_id,
                 detail="candidate owner found in incomplete transcript/metadata sweep; auto-fix refused",
-                evidence=f.evidence,
                 scan_complete=False,
             )
-            if f.kind == "transcript-corroborated-owner"
+            if f.kind in ("transcript-corroborated-owner", "parent-session-missing-owner")
             else f
             for f in findings
         ]
@@ -804,64 +864,40 @@ def audit_ownership(
     # 4. Duplicate occupied head sessions across non-archived worktrees
     head_groups: dict[str, list[tracking.WorktreeRecord]] = {}
     for rec in all_records:
-        head = rec.resolved_head_session
-        if head:
-            head_groups.setdefault(head, []).append(rec)
+        if rec.resolved_head_session:
+            head_groups.setdefault(rec.resolved_head_session, []).append(rec)
 
     selected_keys = {(rec.repo, rec.worktree_id) for rec in selected}
     for sid, claimants in sorted(head_groups.items()):
-        if len(claimants) < 2:
-            continue
-        if not any((rec.repo, rec.worktree_id) in selected_keys for rec in claimants):
+        if len(claimants) < 2 or not any((rec.repo, rec.worktree_id) in selected_keys for rec in claimants):
             continue
         outcome, winner, desc, cites = _resolve_session_owning_worktree(
-            sid,
-            by_key=by_key,
-            by_id=by_id,
-            by_session={},
-            ownership=ownership,
-            session_state_dir=state_dir,
-            meta_cache=meta_cache,
-            read_errors=meta_errors,
+            sid, by_key=by_key, by_id=by_id, by_session={}, ownership=ownership,
+            session_state_dir=state_dir, meta_cache=meta_cache, read_errors=meta_errors,
         )
         for rec in claimants:
             if (rec.repo, rec.worktree_id) not in selected_keys:
                 continue
-            if (
-                outcome == "worktree"
-                and winner is not None
-                and (winner.repo, winner.worktree_id) == (rec.repo, rec.worktree_id)
-            ):
+            if outcome == "worktree" and winner is not None and (winner.repo, winner.worktree_id) == (rec.repo, rec.worktree_id):
                 continue
             can_fix = bool(
-                outcome == "worktree"
-                and winner is not None
+                outcome == "worktree" and winner is not None
                 and (winner.repo, winner.worktree_id) != (rec.repo, rec.worktree_id)
-                and rec.worktree_path
-                and _has_proven_foreign_workspace(rec, sid, ownership, state_dir)
+                and rec.worktree_path and _has_proven_foreign_workspace(rec, sid, ownership, state_dir)
             )
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="session-bound",
-                    kind="duplicate-occupied-head",
-                    severity="error",
-                    repairable=can_fix,
-                    target_session_id=sid,
-                    winning_worktree_id=winner.worktree_id if winner is not None else None,
-                    detail=(
-                        f"head session {sid} is claimed by multiple worktrees; "
-                        + (
-                            f"workspace evidence proves {winner.worktree_id} owns it"
-                            if can_fix and winner is not None
-                            else f"owner cannot be positively disambiguated ({desc})"
-                        )
-                    ),
-                    evidence=tuple(cites[:6]),
-                )
+            reason_txt = (
+                f"workspace evidence proves {winner.worktree_id} owns it"
+                if can_fix and winner is not None
+                else f"owner cannot be positively disambiguated ({desc})"
             )
+            findings.append(OwnershipFinding(
+                worktree_id=rec.worktree_id, repo=rec.repo, status=rec.status,
+                ownership_class="session-bound", kind="duplicate-occupied-head",
+                severity="error", repairable=can_fix, target_session_id=sid,
+                winning_worktree_id=winner.worktree_id if winner is not None else None,
+                detail=f"head session {sid} is claimed by multiple worktrees; {reason_txt}",
+                evidence=tuple(cites[:6]),
+            ))
 
     return findings, summary, sweep_stats
 

@@ -144,11 +144,22 @@ def event_files_in_order(
         return []
     for entry in entries:
         if entry.name == "events.jsonl" or _ROTATED_EVENTS_RE.match(entry.name):
-            if is_reparse_or_symlink(entry):
+            try:
+                einfo = entry.lstat()
+            except OSError as exc:
+                if read_errors is not None:
+                    read_errors.append(f"{session_dir.name}/{entry.name}: stat error: {exc}")
+                continue
+            if (
+                stat.S_ISLNK(einfo.st_mode)
+                or getattr(einfo, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+            ):
                 if read_errors is not None:
                     read_errors.append(f"{session_dir.name}/{entry.name}: symlink/reparse refused")
                 continue
-            if not entry.is_file():
+            if not stat.S_ISREG(einfo.st_mode):
+                if read_errors is not None:
+                    read_errors.append(f"{session_dir.name}/{entry.name}: non-regular file refused")
                 continue
             if entry.name == "events.jsonl":
                 current = entry
@@ -164,8 +175,17 @@ def event_files_in_order(
 
 
 def _read_bounded_text(path: Path, *, max_bytes: int = MAX_METADATA_BYTES) -> tuple[str | None, str | None]:
-    if is_reparse_or_symlink(path):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        return None, f"{path.name}: stat error: {exc}"
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    ):
         return None, f"{path.name}: symlink/reparse refused"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{path.name}: non-regular file refused"
     try:
         with path.open("rb") as handle:
             raw = handle.read(max_bytes + 1)
@@ -388,7 +408,8 @@ def _parse_create_invocation(
     command substitution qualifies as ``"clean"``; ambiguous scripts containing
     ``create`` return ``"ambiguous"`` so callers keep them strictly report-only.
     """
-    if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
+    tool_lower = tool_name.strip().lower()
+    if tool_lower not in _SHELL_TOOLS or not cmd_text:
         return "none", False
     allowed_execs = {"agent-worktrees"} | {name.casefold() for name in known_binstubs if name}
     active_lines = [
@@ -416,12 +437,15 @@ def _parse_create_invocation(
         current: list[str] = []
         for raw_tok in raw_tokens:
             val, was_quoted, was_single, has_ambiguous = _unquote_shell_word(raw_tok)
-            if not was_single and (
-                "$(" in raw_tok
-                or "`" in raw_tok
-                or "$" in raw_tok
-                or (raw_tok.count("%") >= 2)
-                or (not was_quoted and raw_tok.startswith("@"))
+            if (tool_lower == "cmd" and "!" in raw_tok) or (
+                not was_single
+                and (
+                    "$(" in raw_tok
+                    or "`" in raw_tok
+                    or "$" in raw_tok
+                    or (raw_tok.count("%") >= 2)
+                    or (not was_quoted and raw_tok.startswith("@"))
+                )
             ):
                 has_subshell = True
             is_unquoted_op = (not was_quoted) and bool(raw_tok) and raw_tok[0] in ";|&"
