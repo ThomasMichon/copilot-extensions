@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import hashlib
+import os
 from pathlib import Path
 import re
 from types import ModuleType
@@ -14,6 +15,34 @@ from ._windows_paths import same_extended_path, strip_extended_path
 
 SELECTORS = ("current-version", "last-known-good")
 Disposition = Literal["commit", "rollback", "resume"]
+
+
+def _extended_windows_path(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    value = os.path.abspath(path)
+    if value.startswith("\\\\?\\"):
+        return Path(value)
+    if value.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + value[2:])
+    return Path("\\\\?\\" + value)
+
+
+def _read_selector_context(
+    workspace: Path, publication: ModuleType,
+) -> tuple[Path, Path, dict[Path, tuple[Path | None, Any]]]:
+    try:
+        bound, entries = publication.read_context(workspace / "context.json")
+        return workspace, bound, entries
+    except publication.PublicationProofError as exc:
+        if os.name != "nt" or str(exc) != "Invalid context backup":
+            raise
+        plain = strip_extended_path(workspace)
+        alternate = _extended_windows_path(workspace) if plain == workspace else plain
+        if alternate == workspace:
+            raise
+        bound, entries = publication.read_context(alternate / "context.json")
+        return alternate, bound, entries
 
 
 class SelectorsNotCommitted(ValueError):
@@ -77,7 +106,7 @@ def _recover_selector_receipts(
     root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
     publication: ModuleType, resume_cutover: Callable[[], bool], *, commit_only: bool,
 ) -> Disposition:
-    bound, entries = publication.read_context(workspace / "context.json")
+    context_workspace, bound, entries = _read_selector_context(workspace, publication)
     if strip_extended_path(bound) != strip_extended_path(root):
         raise ValueError("Manager selector recovery context changed")
     paths = {name: bound / name for name in SELECTORS}
@@ -88,12 +117,12 @@ def _recover_selector_receipts(
         original = before[name]
         if (state is None) != (original is None) or (
             original is not None and (
-                strip_extended_path(backup) != strip_extended_path(workspace / f"before.{SELECTORS.index(name)}")
+                strip_extended_path(backup) != strip_extended_path(context_workspace / f"before.{SELECTORS.index(name)}")
                 or state.digest != original.digest or state.size != original.size
             )
         ):
             raise ValueError("Manager selector preimage differs from its rollback context")
-    receipts = sorted(path for path in workspace.glob("*.jsonl") if re.fullmatch(
+    receipts = sorted(path for path in context_workspace.glob("*.jsonl") if re.fullmatch(
         r"(?:forward\.\d+|recovery\.\d+|frontdoor-recovery\.[0-9a-f]{32})\.jsonl", path.name,
     ))
     if not receipts or len(receipts) > 64:
@@ -128,7 +157,7 @@ def _recover_selector_receipts(
             raise ValueError(f"Manager selector outcome is ambiguous; unattributed selector preserved: {target}")
     if resume_cutover():
         return "resume"
-    output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
+    output = context_workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
     if publication._recover_uncontested_locked(bound, entries, proofs, output, baseline, selector_proofs=forward):
         raise ValueError("Manager selector outcome changed during recovery")
     return "rollback"

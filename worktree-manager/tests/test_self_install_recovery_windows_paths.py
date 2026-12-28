@@ -316,3 +316,113 @@ def test_retire_backup_unsettled_replacement_resolves_selector_disposition_with_
             commit_only=True,
         )
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length rollback journal paths")
+@pytest.mark.parametrize("context_extended", [True, False])
+@pytest.mark.parametrize("outcome", ["commit", "partial_rollback"])
+def test_real_selector_context_and_receipts_settle_across_mixed_extended_prefixes(
+    tmp_path: Path,
+    context_extended: bool,
+    outcome: str,
+) -> None:
+    """Real publication.create_context/read_context + non-null backups + forward.0.jsonl
+    must settle both committed and partially written selector states when context
+    paths and caller recovery paths use opposite Windows \\?\\ prefix spellings."""
+    import hashlib
+    import shutil
+
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    root = tmp_path / "apps" / "worktree-manager"
+    bin_dir = tmp_path / "local-bin"
+    root.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+
+    plain_root = Path(_as_plain_windows(root))
+    extended_root = Path(_as_extended_windows(root))
+    ctx_root = extended_root if context_extended else plain_root
+    caller_root = plain_root if context_extended else extended_root
+
+    old_bytes = b"0.20.79-dev1\n"
+    new_gen = "0.20.80-dev1"
+    new_bytes = (new_gen + "\n").encode("utf-8")
+    old_digest = hashlib.sha256(old_bytes).hexdigest()
+
+    for name in ("current-version", "last-known-good"):
+        (plain_root / name).write_bytes(old_bytes)
+    selectors_before = {
+        name: asdict(publication.state_path(plain_root / name))
+        for name in ("current-version", "last-known-good")
+    }
+
+    context_name = "manager-selection-mixedprefix"
+    ctx_workspace = ctx_root / ".installer-inputs" / context_name
+    ctx_workspace.mkdir(parents=True)
+    bindings: list[list[str]] = []
+    for idx, name in enumerate(("current-version", "last-known-good")):
+        backup_file = ctx_workspace / f"before.{idx}"
+        shutil.copyfile(ctx_root / name, backup_file)
+        bindings.append([str(ctx_root / name), str(backup_file), old_digest])
+    publication.create_context(ctx_workspace / "context.json", ctx_root, bindings)
+
+    # Create real forward.0.jsonl receipt recording selector writes.
+    selector_targets = [ctx_root / "current-version", ctx_root / "last-known-good"]
+    receipt = publication.Receipt(ctx_workspace / "forward.0.jsonl", ctx_root, selector_targets, "activate")
+    try:
+        stage0 = ctx_root / ".current-version.stage"
+        with stage0.open("w+b") as stream0:
+            stream0.write(new_bytes)
+            stream0.flush()
+            receipt.created(selector_targets[0], stream0.fileno(), content=new_bytes, phase="forward")
+        publication.replace_selector(stage0, selector_targets[0])
+
+        if outcome == "commit":
+            stage1 = ctx_root / ".last-known-good.stage"
+            with stage1.open("w+b") as stream1:
+                stream1.write(new_bytes)
+                stream1.flush()
+                receipt.created(selector_targets[1], stream1.fileno(), content=new_bytes, phase="forward")
+            publication.replace_selector(stage1, selector_targets[1])
+            receipt.finish("success")
+    finally:
+        if not receipt.stream.closed:
+            receipt.stream.close()
+
+    launcher = bin_dir / "worktree-manager.cmd"
+    launcher.write_bytes(b"@echo old\r\n")
+    caller_target = Path(_as_plain_windows(launcher)) if context_extended else Path(_as_extended_windows(launcher))
+    ctx_target = Path(_as_extended_windows(launcher)) if context_extended else Path(_as_plain_windows(launcher))
+    original = publication.state_path(caller_target)
+    assert original is not None
+    backup = bin_dir / f".{launcher.name}.{'c' * 32}.rollback"
+    os.link(caller_target, backup)
+    caller_target.unlink()
+    caller_target.write_bytes(b"@echo new\r\n")
+    replacement = publication.state_path(caller_target)
+    assert replacement is not None
+
+    record: dict[str, Any] = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": str(ctx_target),
+        "backup": backup.name,
+        "original": asdict(original),
+        "replacement": asdict(replacement),
+        "root": str(ctx_root),
+        "generation": new_gen,
+        "selectors": selectors_before,
+        "context": context_name,
+    }
+    recovery._write_journal(caller_target, record, publication)
+
+    recovery._retire_backup(caller_target, publication, root=caller_root, settled=False)
+    assert not recovery._journal(caller_target).exists()
+    assert not backup.exists()
+    if outcome == "commit":
+        assert caller_target.read_bytes() == b"@echo new\r\n"
+        assert (plain_root / "current-version").read_bytes() == new_bytes
+        assert (plain_root / "last-known-good").read_bytes() == new_bytes
+    else:
+        assert caller_target.read_bytes() == b"@echo old\r\n"
+        assert (plain_root / "current-version").read_bytes() == old_bytes
+        assert (plain_root / "last-known-good").read_bytes() == old_bytes
+
+
