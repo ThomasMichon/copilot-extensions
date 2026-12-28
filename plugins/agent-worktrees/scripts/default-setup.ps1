@@ -170,29 +170,47 @@ function Write-AwSetupFailureTelemetry {
             Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
             return
         }
-        if (-not $resolvedRoot -or -not [IO.Path]::IsPathRooted($resolvedRoot)) { return }
-        $configPath = Join-Path $resolvedRoot 'telemetry.json'
-        if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
-        $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
-        if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
-        $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
-        if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
-        $bucketDir = [string]$parsed.retained_spool.directory
-        if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir)) { return }
-        $retainedDir = Join-Path $bucketDir 'retained'
-        if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
-        $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
-        if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
-        $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
-        if (Test-Path -LiteralPath $target) {
-            $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
-            if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+        if (-not $resolvedRoot -or -not [IO.Path]::IsPathRooted($resolvedRoot) -or $resolvedRoot.StartsWith('\\') -or $resolvedRoot.StartsWith('//')) { return }
+        $ps = [powershell]::Create()
+        $null = $ps.AddScript({
+            param($BaseDir, $StageName, $ReasonName)
+            try {
+                try {
+                    $bRoot = [IO.Path]::GetPathRoot($BaseDir)
+                    if ($IsWindows -and $bRoot -and [IO.DriveInfo]::new($bRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $configPath = Join-Path $BaseDir 'telemetry.json'
+                if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
+                $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
+                if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
+                $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
+                if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
+                $bucketDir = [string]$parsed.retained_spool.directory
+                if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir) -or $bucketDir.StartsWith('\\') -or $bucketDir.StartsWith('//')) { return }
+                try {
+                    $dRoot = [IO.Path]::GetPathRoot($bucketDir)
+                    if ($IsWindows -and $dRoot -and [IO.DriveInfo]::new($dRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $retainedDir = Join-Path $bucketDir 'retained'
+                if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
+                $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
+                if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+                $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
+                if (Test-Path -LiteralPath $target) {
+                    $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
+                    if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+                }
+                $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                $line = ('{"attempt":1,"kind":"stage","outcome":"failure","reason":"' + $ReasonName +
+                    '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $StageName +
+                    '","ts":' + $ts + '}' + "`n")
+                [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
+            } catch {}
+        }).AddArgument($resolvedRoot).AddArgument($Stage).AddArgument($Reason)
+        $async = $ps.BeginInvoke()
+        if ($async.AsyncWaitHandle.WaitOne(500)) {
+            try { $null = $ps.EndInvoke($async) } finally { $ps.Dispose() }
         }
-        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        $line = ('{"attempt":1,"kind":"stage","outcome":"failure","reason":"' + $Reason +
-            '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $Stage +
-            '","ts":' + $ts + '}' + "`n")
-        [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
     } catch {}
 }
 
