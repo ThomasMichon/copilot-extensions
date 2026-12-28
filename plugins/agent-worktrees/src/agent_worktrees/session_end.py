@@ -600,11 +600,16 @@ def _end_locked(
                 session_id=session_id,
                 dry_run=dry_run,
             )
+        from agent_remote_driver.mux_creation import is_psmux as _is_psmux
+
         named = sessions._mux_named_session_target(mux_name, mux_bin)
+        # On tmux, bare %N pane IDs are globally unique and immutable across pane moves/swaps;
+        # on psmux, session-qualified targets are required.
+        pinned_target = f"{named}:{sole['window_pane']}" if _is_psmux(mux_bin) else str(sole["pane_id"])
         return {
             "already_exited": False,
             "pane_id": sole["pane_id"],
-            "pinned_target": f"{named}:{sole['window_pane']}",
+            "pinned_target": pinned_target,
             "session_incarnation": sole["session_incarnation"],
             "copilot_pid": int(binding["copilot_pid"]),
             "copilot_start_time": str(binding["copilot_start_time"]),

@@ -7,11 +7,10 @@ import contextlib
 import json
 import logging
 import os
-import sys
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
+from agent_procutil import spawn_in_kill_on_close_job
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
@@ -231,43 +230,9 @@ async def _resolve_local_project(
     return None
 
 
-async def _cleanup_end_subprocess(
-    proc: asyncio.subprocess.Process,
-    job: Any,
-    *,
-    owned_pgid: int | None = None,
-    leader_start: str | None = None,
-    grace: float = 2.0,
-) -> None:
-    """Terminate and reap an owned ``end-session`` subprocess tree before releasing fences."""
-    from .procgroup import kill_pinned_group
-    from .routes._worktree_exec_cleanup import kill_windows_process_tree
-
-    try:
-        if job is not None:
-            with contextlib.suppress(Exception):
-                job.close()
-        pid = getattr(proc, "pid", None)
-        if sys.platform == "win32":
-            if proc.returncode is None and isinstance(pid, int) and pid > 0:
-                await asyncio.to_thread(kill_windows_process_tree, pid)
-        else:
-            # Identity-bound POSIX group teardown: kill_pinned_group verifies
-            # process_start_time(owned_pgid) == leader_start and refuses reused PGIDs.
-            if (
-                isinstance(owned_pgid, int)
-                and owned_pgid > 1
-                and isinstance(leader_start, str)
-                and leader_start
-            ):
-                await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start)
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-    except Exception:
-        log.debug("Failed cleaning up end-session subprocess", exc_info=True)
+from .live_exact_end_exec import (
+    invoke_worktrees_end_session as _invoke_worktrees_end_session_impl,
+)
 
 
 async def _invoke_worktrees_end_session(
@@ -278,94 +243,18 @@ async def _invoke_worktrees_end_session(
     dry_run: bool,
     force: bool,
     timeout: float,
+    manager: Any = None,
 ) -> dict[str, Any]:
-    """Run local ``agent-worktrees end-session`` and return its parsed JSON payload."""
-    from .session_lifecycle_cli import (
-        _agent_worktrees_environment,
-        _agent_worktrees_launch_prefix,
+    return await _invoke_worktrees_end_session_impl(
+        project=project,
+        worktree_id=worktree_id,
+        session_id=session_id,
+        dry_run=dry_run,
+        force=force,
+        timeout=timeout,
+        manager=manager,
+        spawner=spawn_in_kill_on_close_job,
     )
-
-    try:
-        prefix = _agent_worktrees_launch_prefix()
-    except Exception as exc:
-        return {"ok": False, "code": "native_end_owner_unavailable", "error": str(exc)}
-    if not prefix:
-        return {
-            "ok": False,
-            "code": "native_end_owner_unavailable",
-            "error": "Local agent-worktrees runtime is unavailable",
-        }
-    argv = [*prefix]
-    if project:
-        argv += ["--project", project]
-    argv += ["end-session", worktree_id, "--session-id", session_id, "--json"]
-    if dry_run:
-        argv.append("--dry-run")
-    if force:
-        argv.append("--force")
-    proc, job = await spawn_in_kill_on_close_job(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-        env=_agent_worktrees_environment(),
-        **no_window_kwargs(),
-    )
-    # start_new_session=True makes proc.pid the process-group leader on POSIX; capture its
-    # birth token immediately so identity-bound cleanup refuses any reused PGID.
-    owned_pgid: int | None = None
-    leader_start: str | None = None
-    if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
-        from zdd.diagnostics import process_start_time as _zdd_start_time
-
-        owned_pgid = int(proc.pid)
-        leader_start = _zdd_start_time(owned_pgid)
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
-    except (TimeoutError, asyncio.TimeoutError):
-        await asyncio.shield(
-            _cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
-        )
-        return {
-            "ok": False,
-            "code": "native_end_unconfirmed",
-            "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
-        }
-    except asyncio.CancelledError:
-        await asyncio.shield(
-            _cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
-        )
-        raise
-    finally:
-        if job is not None:
-            with contextlib.suppress(Exception):
-                job.close()
-    stdout = (stdout_b or b"").decode("utf-8", errors="replace").strip()
-    stderr = (stderr_b or b"").decode("utf-8", errors="replace").strip()
-    if stdout:
-        try:
-            parsed = json.loads(stdout)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            pass
-    lowered = stderr.lower()
-    if proc.returncode != 0 and (
-        "invalid choice" in lowered
-        or "unrecognized arguments" in lowered
-        or "unknown command" in lowered
-    ):
-        return {
-            "ok": False,
-            "code": "native_end_owner_unsupported",
-            "error": "Owning agent-worktrees runtime does not support identity-pinned CLI/mux end-session",
-        }
-    return {
-        "ok": False,
-        "code": "native_end_unconfirmed",
-        "error": stderr or f"agent-worktrees end-session exited {proc.returncode} without valid JSON",
-    }
 
 
 def _check_represented_busy_and_idle_sync(
@@ -794,6 +683,7 @@ async def _retire_live_exact_counted(
             dry_run=dry_run,
             force=force,
             timeout=rem,
+            manager=manager,
         )
         if wt_result.get("ok") is not True:
             raw_code = str(wt_result.get("code") or "native_end_unconfirmed")

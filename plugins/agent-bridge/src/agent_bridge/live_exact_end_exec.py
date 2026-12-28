@@ -1,0 +1,238 @@
+"""Subprocess launch and retryable tree-cleanup helpers for ``live_exact_end``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import sys
+from typing import Any
+
+from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
+
+from .live_exact_end_state import live_end_fence_scope
+
+log = logging.getLogger("agent-bridge")
+
+_DEFERRED_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def cleanup_end_subprocess(
+    proc: asyncio.subprocess.Process,
+    job: Any,
+    *,
+    owned_pgid: int | None = None,
+    leader_start: str | None = None,
+    grace: float = 2.0,
+) -> bool:
+    """Terminate and reap an owned ``end-session`` subprocess tree.
+
+    Returns ``True`` when the tree was cleanly terminated (or no POSIX tree
+    needed pinning), or ``False`` when ``kill_pinned_group`` refused and
+    deliberately left the leader alive so parentage stays intact for retry.
+    """
+    from .procgroup import kill_pinned_group
+    from .routes._worktree_exec_cleanup import kill_windows_process_tree
+
+    try:
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
+        pid = getattr(proc, "pid", None)
+        if sys.platform == "win32":
+            if proc.returncode is None and isinstance(pid, int) and pid > 0:
+                await asyncio.to_thread(kill_windows_process_tree, pid)
+        else:
+            # Identity-bound POSIX group teardown: kill_pinned_group verifies
+            # process_start_time(owned_pgid) == leader_start and refuses reused PGIDs.
+            # When it returns False, do NOT kill the leader alone (that would orphan
+            # surviving descendants out of reach); return False so deferred retry holds
+            # the retirement fence until tree cleanup succeeds.
+            if (
+                isinstance(owned_pgid, int)
+                and owned_pgid > 1
+                and isinstance(leader_start, str)
+                and leader_start
+            ):
+                cleaned = False
+                for attempt in range(3):
+                    cleaned = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
+                    if cleaned:
+                        break
+                    if attempt < 2:
+                        await asyncio.sleep(0.1)
+                if not cleaned:
+                    return False
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+        return True
+    except Exception:
+        log.debug("Failed cleaning up end-session subprocess", exc_info=True)
+        return False
+
+
+def schedule_deferred_cleanup(
+    session_id: str,
+    worktree_id: str,
+    proc: asyncio.subprocess.Process,
+    job: Any,
+    *,
+    owned_pgid: int | None,
+    leader_start: str | None,
+    manager: Any = None,
+    retry_interval: float = 0.25,
+    max_attempts: int = 120,
+) -> None:
+    """Hold the retirement fence and drain count continuously while retrying tree cleanup."""
+    fence_cm = live_end_fence_scope(session_id, worktree_id)
+    fence_cm.__enter__()
+    if manager is not None:
+        manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
+
+    async def _runner() -> None:
+        try:
+            for _ in range(max_attempts):
+                await asyncio.sleep(retry_interval)
+                if await cleanup_end_subprocess(
+                    proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
+                ):
+                    return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if job is not None:
+                with contextlib.suppress(Exception):
+                    job.close()
+            if manager is not None:
+                manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+            fence_cm.__exit__(None, None, None)
+
+    task = asyncio.create_task(_runner())
+    _DEFERRED_CLEANUP_TASKS.add(task)
+    task.add_done_callback(_DEFERRED_CLEANUP_TASKS.discard)
+
+
+async def invoke_worktrees_end_session(
+    *,
+    project: str | None,
+    worktree_id: str,
+    session_id: str,
+    dry_run: bool,
+    force: bool,
+    timeout: float,
+    manager: Any = None,
+    spawner: Any = None,
+) -> dict[str, Any]:
+    """Run local ``agent-worktrees end-session`` and return its parsed JSON payload."""
+    from .session_lifecycle_cli import (
+        _agent_worktrees_environment,
+        _agent_worktrees_launch_prefix,
+    )
+
+    try:
+        prefix = _agent_worktrees_launch_prefix()
+    except Exception as exc:
+        return {"ok": False, "code": "native_end_owner_unavailable", "error": str(exc)}
+    if not prefix:
+        return {
+            "ok": False,
+            "code": "native_end_owner_unavailable",
+            "error": "Local agent-worktrees runtime is unavailable",
+        }
+    argv = [*prefix]
+    if project:
+        argv += ["--project", project]
+    argv += ["end-session", worktree_id, "--session-id", session_id, "--json"]
+    if dry_run:
+        argv.append("--dry-run")
+    if force:
+        argv.append("--force")
+    spawn_fn = spawner if spawner is not None else spawn_in_kill_on_close_job
+    proc, job = await spawn_fn(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+        env=_agent_worktrees_environment(),
+        **no_window_kwargs(),
+    )
+    owned_pgid: int | None = None
+    leader_start: str | None = None
+    if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        from zdd.diagnostics import process_start_time as _zdd_start_time
+
+        owned_pgid = int(proc.pid)
+        leader_start = _zdd_start_time(owned_pgid)
+    deferred = False
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
+    except (TimeoutError, asyncio.TimeoutError):
+        cleaned = await asyncio.shield(
+            cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+        )
+        if not cleaned:
+            deferred = True
+            schedule_deferred_cleanup(
+                session_id,
+                worktree_id,
+                proc,
+                job,
+                owned_pgid=owned_pgid,
+                leader_start=leader_start,
+                manager=manager,
+            )
+        return {
+            "ok": False,
+            "code": "native_end_unconfirmed",
+            "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
+        }
+    except asyncio.CancelledError:
+        cleaned = await asyncio.shield(
+            cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+        )
+        if not cleaned:
+            deferred = True
+            schedule_deferred_cleanup(
+                session_id,
+                worktree_id,
+                proc,
+                job,
+                owned_pgid=owned_pgid,
+                leader_start=leader_start,
+                manager=manager,
+            )
+        raise
+    finally:
+        if job is not None and not deferred:
+            with contextlib.suppress(Exception):
+                job.close()
+    stdout = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+    stderr = (stderr_b or b"").decode("utf-8", errors="replace").strip()
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    lowered = stderr.lower()
+    if proc.returncode != 0 and (
+        "invalid choice" in lowered
+        or "unrecognized arguments" in lowered
+        or "unknown command" in lowered
+    ):
+        return {
+            "ok": False,
+            "code": "native_end_owner_unsupported",
+            "error": "Owning agent-worktrees runtime does not support identity-pinned CLI/mux end-session",
+        }
+    return {
+        "ok": False,
+        "code": "native_end_unconfirmed",
+        "error": stderr or f"agent-worktrees end-session exited {proc.returncode} without valid JSON",
+    }

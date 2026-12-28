@@ -1053,9 +1053,10 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
+    from agent_bridge import live_exact_end_exec as live_exec
 
     pinned_calls: list[tuple[int, str]] = []
-    monkeypatch.setattr("agent_bridge.live_exact_end.sys.platform", "linux")
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
     def _record_pinned(pgid: int, leader_start: str) -> bool:
         pinned_calls.append((pgid, leader_start))
@@ -1071,7 +1072,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     exited_proc = SimpleNamespace(pid=5555, returncode=0, kill=lambda: None)
     # 1. With captured leader_start, identity-bound kill_pinned_group is invoked.
     asyncio.run(
-        live_end._cleanup_end_subprocess(
+        live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
         )
     )
@@ -1081,11 +1082,55 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
     # 2. Without a verified leader_start (e.g. launcher already vanished/reused), no blind group kill runs.
     pinned_calls.clear()
     asyncio.run(
-        live_end._cleanup_end_subprocess(
+        live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start=None,  # type: ignore[arg-type]
         )
     )
     assert pinned_calls == []
+
+    # 3. When kill_pinned_group returns False, do NOT kill the leader alone and keep the fence held
+    # via schedule_deferred_cleanup until a subsequent retry succeeds!
+    leader_killed = [False]
+    attempts = [0]
+
+    def fail_then_succeed(pgid: int, leader_start: str) -> bool:
+        attempts[0] += 1
+        return attempts[0] >= 5  # Fails all 3 initial attempts, succeeds on 2nd deferred retry
+
+    monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", fail_then_succeed)
+    live_proc = SimpleNamespace(
+        pid=6666,
+        returncode=None,
+        kill=lambda: leader_killed.__setitem__(0, True),
+        wait=AsyncMock(return_value=0),
+    )
+
+    async def exercise_deferred() -> None:
+        ok = await live_exec.cleanup_end_subprocess(
+            live_proc, _FakeJob(), owned_pgid=6666, leader_start="birth-6666",  # type: ignore[arg-type]
+        )
+        assert ok is False
+        assert leader_killed[0] is False
+        live_exec.schedule_deferred_cleanup(
+            "s-def",
+            "wt-def",
+            live_proc,  # type: ignore[arg-type]
+            _FakeJob(),
+            owned_pgid=6666,
+            leader_start="birth-6666",
+            retry_interval=0.02,
+            max_attempts=10,
+        )
+        assert live_state.live_end_fence_active("s-def") is True
+        # Wait for deferred retry task to succeed and release the fence.
+        for _ in range(50):
+            if not live_state.live_end_fence_active("s-def"):
+                break
+            await asyncio.sleep(0.02)
+        assert live_state.live_end_fence_active("s-def") is False
+        assert leader_killed[0] is True
+
+    asyncio.run(exercise_deferred())
 
 
 def test_startup_readiness_waiter_refused_after_retirement_fence_activates(

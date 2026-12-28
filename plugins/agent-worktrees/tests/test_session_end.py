@@ -201,7 +201,7 @@ def test_graceful_end_targets_pinned_pane_records_stop_intent_and_cleans_exact_l
     assert result["method"] == "graceful"
     assert result["pane_id"] == "%1"
     assert len(state["sent_keys"]) == 2
-    assert all(target.endswith(":0.0") and keys == "C-c" for target, keys in state["sent_keys"])
+    assert all((target.endswith(":0.0") or target == "%1") and keys == "C-c" for target, keys in state["sent_keys"])
     assert len(state["stop_intents"]) == 1
     assert state["stop_intents"][0][0] == "wt-alpha"
     assert state["stop_intents"][0][1]["project"] == "example"
@@ -254,7 +254,7 @@ def test_force_hard_kills_pinned_sole_pane_after_eligibility_passes(
     assert result["ok"] is True
     assert result["method"] == "hard"
     assert len(state["killed_panes"]) == 1
-    assert state["killed_panes"][0].endswith(":0.0")
+    assert state["killed_panes"][0].endswith(":0.0") or state["killed_panes"][0] == "%1"
 
 
 @pytest.mark.parametrize("force", [False, True])
