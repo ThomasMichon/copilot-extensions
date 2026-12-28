@@ -84,6 +84,7 @@ def _persist_unresolved_cleanup(
         "leader_start": leader_start,
         "fence_cm": fence_cm,
         "manager": manager,
+        "lock": threading.Lock(),
     }
     if (
         sys.platform != "win32"
@@ -135,49 +136,54 @@ def settle_unresolved_cleanups(
             continue
         if worktree_id is not None and wid != worktree_id:
             continue
-        proc = entry.get("proc")
-        if proc is not None and getattr(proc, "returncode", None) is None:
-            continue
-        owned_pgid = entry.get("owned_pgid")
-        leader_start = entry.get("leader_start")
-        if sys.platform != "win32" and isinstance(owned_pgid, int) and owned_pgid > 1:
-            if not _posix_group_confirmed_gone(owned_pgid, leader_start):
+        entry_lock = entry.get("lock")
+        lock_cm: Any = entry_lock if entry_lock is not None else contextlib.nullcontext()
+        with lock_cm:
+            if _UNRESOLVED_CLEANUPS.get(key) is not entry:
                 continue
-        elif sys.platform == "win32":
-            if not entry.get("job_settled", False):
-                job = entry.get("job")
-                if job is None:
+            proc = entry.get("proc")
+            if proc is not None and getattr(proc, "returncode", None) is None:
+                continue
+            owned_pgid = entry.get("owned_pgid")
+            leader_start = entry.get("leader_start")
+            if sys.platform != "win32" and isinstance(owned_pgid, int) and owned_pgid > 1:
+                if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                     continue
-                terminate_wait = getattr(job, "terminate_and_wait", None)
-                if not callable(terminate_wait):
-                    continue
-                try:
-                    terminate_wait(0.05)
-                except (TimeoutError, OSError, RuntimeError):
-                    continue
-                entry["job_settled"] = True
-        removed = _UNRESOLVED_CLEANUPS.pop(key, None)
-        if removed is None:
-            continue
-        if (
-            sys.platform != "win32"
-            and isinstance(owned_pgid, int)
-            and owned_pgid > 1
-            and isinstance(leader_start, str)
-            and leader_start
-        ):
-            with contextlib.suppress(Exception):
-                from . import hosted_cleanup_pending
+            elif sys.platform == "win32":
+                if not entry.get("job_settled", False):
+                    job = entry.get("job")
+                    if job is None:
+                        continue
+                    terminate_wait = getattr(job, "terminate_and_wait", None)
+                    if not callable(terminate_wait):
+                        continue
+                    try:
+                        terminate_wait(0.05)
+                    except (TimeoutError, OSError, RuntimeError):
+                        continue
+                    entry["job_settled"] = True
+            removed = _UNRESOLVED_CLEANUPS.pop(key, None)
+            if removed is None:
+                continue
+            if (
+                sys.platform != "win32"
+                and isinstance(owned_pgid, int)
+                and owned_pgid > 1
+                and isinstance(leader_start, str)
+                and leader_start
+            ):
+                with contextlib.suppress(Exception):
+                    from . import hosted_cleanup_pending
 
-                hosted_cleanup_pending.release(sid, f"live-end-{owned_pgid}")
-        mgr = removed.get("manager")
-        if mgr is not None:
-            mgr._active_acquisitions = max(0, getattr(mgr, "_active_acquisitions", 1) - 1)
-        fence_cm = removed.get("fence_cm")
-        if fence_cm is not None:
-            with contextlib.suppress(Exception):
-                fence_cm.__exit__(None, None, None)
-        settled += 1
+                    hosted_cleanup_pending.release(sid, f"live-end-{owned_pgid}")
+            mgr = removed.get("manager")
+            if mgr is not None:
+                mgr._active_acquisitions = max(0, getattr(mgr, "_active_acquisitions", 1) - 1)
+            fence_cm = removed.get("fence_cm")
+            if fence_cm is not None:
+                with contextlib.suppress(Exception):
+                    fence_cm.__exit__(None, None, None)
+            settled += 1
     return settled
 
 

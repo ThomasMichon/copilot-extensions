@@ -578,14 +578,17 @@ def test_mux_disappearance_before_pin_still_verifies_process_absence(
         return {w: sessions.MuxInfo(exists=exists, clients=0, observed=True) for w in wids}
 
     monkeypatch.setattr(sessions, "mux_status_many", disappearing_mux)
-    monkeypatch.setattr(
-        reclaim,
-        "resolve_bound_copilots",
-        lambda **_kw: [{"pid": 4242, "homing": "bare"}],
-    )
+    seen_census_kwargs: list[dict[str, Any]] = []
+
+    def capture_census(**kw: Any) -> list[dict[str, Any]]:
+        seen_census_kwargs.append(dict(kw))
+        return [{"pid": 4242, "homing": "bare"}]
+
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", capture_census)
     res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
     assert res["ok"] is False
     assert res["code"] == "native_end_owner_unsupported"
+    assert seen_census_kwargs and seen_census_kwargs[0]["worktree_path"] is None
 
 
 def test_permission_clears_on_root_idle_but_persists_across_turn_end_and_nested_idle(

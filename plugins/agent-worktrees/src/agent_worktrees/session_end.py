@@ -362,9 +362,11 @@ def _end_locked(
     def _confirm_absent_without_mux() -> dict[str, Any]:
         """Verify strict process absence whenever the mux session is not present."""
         try:
+            # Omit worktree_path CWD filtering so a live exact session running outside
+            # the tracked worktree CWD is never hidden and falsely reported already_gone.
             bound = reclaim.resolve_bound_copilots(
                 worktree_id=worktree_id,
-                worktree_path=rec.worktree_path,
+                worktree_path=None,
                 session_ids=[session_id],
                 strict=True,
             )

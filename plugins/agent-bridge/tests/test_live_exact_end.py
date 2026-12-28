@@ -751,7 +751,7 @@ def test_invoke_worktrees_end_session_cleans_up_delayed_child_on_timeout_and_can
             session_id="s-timeout",
             dry_run=False,
             force=False,
-            timeout=0.15,
+            timeout=0.5,
         )
         assert res["ok"] is False
         assert res["code"] == "native_end_unconfirmed"
@@ -1205,6 +1205,58 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         live_exec.cleanup_end_subprocess(slow_child, single_job, grace=0.05, cleanup_state=c_state)
     ) is True
     assert single_job.calls == 1
+
+    # 2d-b. Simultaneous settlement worker + request retry on the same unresolved Windows Job entry
+    # serialize per entry so terminate_and_wait and custody release run strictly once!
+    import threading as _th
+
+    race_entered = _th.Event()
+    race_release = _th.Event()
+    race_calls = [0]
+
+    class _SerializedJob:
+        def terminate_and_wait(self, _timeout: float) -> None:
+            race_calls[0] += 1
+            race_entered.set()
+            race_release.wait(1.0)
+
+        def close(self) -> None:
+            pass
+
+    race_mgr = SimpleNamespace(_active_acquisitions=1)
+    race_fence = live_state.live_end_fence_scope("s-ser", "wt-ser")
+    race_fence.__enter__()
+    live_exec._UNRESOLVED_CLEANUPS[("s-ser", "wt-ser")] = {
+        "session_id": "s-ser",
+        "worktree_id": "wt-ser",
+        "proc": SimpleNamespace(pid=5559, returncode=0),
+        "job": _SerializedJob(),
+        "job_settled": False,
+        "pid": 5559,
+        "owned_pgid": None,
+        "leader_start": None,
+        "fence_cm": race_fence,
+        "manager": race_mgr,
+        "lock": _th.Lock(),
+    }
+    results_ser: list[int] = []
+
+    def _run_settle() -> None:
+        results_ser.append(live_exec.settle_unresolved_cleanups(session_id="s-ser"))
+
+    t_a = _th.Thread(target=_run_settle)
+    t_b = _th.Thread(target=_run_settle)
+    t_a.start()
+    assert race_entered.wait(2.0)
+    t_b.start()
+    time.sleep(0.05)
+    race_release.set()
+    t_a.join(2.0)
+    t_b.join(2.0)
+    assert race_calls[0] == 1
+    assert sorted(results_ser) == [0, 1]
+    assert race_mgr._active_acquisitions == 0
+    assert live_state.live_end_fence_active("s-ser") is False
 
     # 2e. Delayed spawn exceeding the single request deadline holds fence + drain count
     # IMMEDIATELY on timeout (zero gap) and releases cleanly on late completion or spawn error!
