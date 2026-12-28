@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import output, pr_config, pr_publication_labels_cli
+from . import git_ops, output, pr_config, pr_publication_labels_cli, repos
 from .providers.base import ProviderError
 
 SCHEMA = "agent-worktrees.pr-author-capabilities"
@@ -114,11 +114,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             )
 
 
-def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
-    resolution = pr_config.resolve_repo_config_for_slug(config, repository)
-    if not resolution.resolved or resolution.repo_config is None:
-        raise ValueError("Author target needs a registered repository PR binding")
-    pr = resolution.repo_config.pr
+def _advertisement(pr: cfg.PRConfig, repository: str) -> dict[str, Any]:
     all_providers = pr.enabled and pr.provider in ("azure-devops", "github", "gitea")
     thread_supported = pr.enabled and pr.provider in ("azure-devops", "github")
     feedback_supported = pr.enabled and pr.provider in ("github", "gitea")
@@ -146,16 +142,44 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     }
 
 
+def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
+    resolution = pr_config.resolve_repo_config_for_slug(config, repository)
+    if not resolution.resolved or resolution.repo_config is None:
+        raise ValueError("Author target needs a registered repository PR binding")
+    return _advertisement(resolution.repo_config.pr, repository)
+
+
+def _projectless_capabilities(repository: str) -> dict[str, Any]:
+    try:
+        entries = repos.list_repos(strict=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("Repository registry unavailable for author capability discovery") from exc
+    matches = [entry for entry in entries if git_ops.slug_from_url(entry.remote) == repository]
+    if not matches:
+        raise ValueError("Author capability discovery needs a registered PR target or explicit --config")
+    if len(matches) != 1:
+        raise ValueError("Ambiguous registered PR target; pass an explicit project or --config")
+    name = matches[0].name
+    config = cfg.load_project_config(name)
+    target = config.repos.get(name)
+    if target is None or target.pr.repository not in ("", repository):
+        raise ValueError("Registered project does not provide the requested PR binding")
+    return _advertisement(target.pr, repository)
+
+
 def cmd_capabilities(args: argparse.Namespace) -> int:
     try:
-        config = load_author_config(args.config, args.repo)
-        result = capabilities(config, args.repo)
+        result = (
+            _projectless_capabilities(args.repo) if args.config is None and not cfg.active_project()
+            else capabilities(load_author_config(args.config, args.repo), args.repo)
+        )
         output._json_output(result) if args.json else print(result)
         return 0
     except (ValueError, OSError, ProviderError) as exc:
         if args.json:
-            return output._json_error(str(exc))
-        output.err(str(exc))
+            output._json_output({"schema": SCHEMA, "version": 1, "repo": args.repo, "error": str(exc)})
+        else:
+            output.err(str(exc))
         return 1
 
 

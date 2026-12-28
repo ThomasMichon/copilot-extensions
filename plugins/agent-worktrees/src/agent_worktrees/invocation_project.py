@@ -57,13 +57,19 @@ def resolve_invocation_project(
         cfg.set_active_project(metadata_project(explicit))
         return bool(cfg.active_project())
     needs_project = not is_no_project(args_list)
+    author_probe = args_list[:1] == ["pr-author-capabilities"]
     optional_project = (
         bool(args_list)
-        and args_list[0] in {"config-root", "launch-update", "job", "space"}
-        and is_no_project(args_list)
+        and not needs_project
+        and (
+            args_list[0] in {"config-root", "launch-update", "job", "space"}
+            or (author_probe and not any(arg.split("=", 1)[0] == "--config" for arg in args_list[1:]))
+        )
     )
     if explicit:
         project, assumed = resolve_project(explicit)
+        if author_probe and not project:
+            raise ValueError("Explicit project is unavailable for author capability discovery")
     elif needs_project or optional_project:
         project, assumed = resolve_project(None)
     else:
