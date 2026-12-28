@@ -24,7 +24,11 @@ _SRC_FINDER = {"find": {"where": ["src"]}}
 _DEFAULT_SETUP = ast.dump(ast.parse("from setuptools import setup\nsetup()"))
 _DEFAULT_NOTICES = ("LICEN[CS]E*", "COPYING*", "NOTICE*", "AUTHORS*")
 _INSTALLER_PROCESS_OWNER = "agent-procutil"
-_APPLICATION_METADATA_OWNERS = {"agent-bridge": ("agent-repository-policy",)}
+_APPLICATION_METADATA_OWNERS = {
+    "agent-bridge": ("agent-repository-policy",),
+    "agent-codespaces": ("agent-repository-policy",),
+    "agent-containers": ("agent-repository-policy",),
+}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
