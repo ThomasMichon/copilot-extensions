@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
-import json
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -17,22 +17,14 @@ from . import activity, locks, managed_mux_registry, output, psmux_restore_store
 from . import config as cfg
 from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
+from .session_end_helpers import (
+    TranscriptFold,
+    read_stop_marker_bytes,
+    restore_prior_stop_state,
+    snapshot_restore_state,
+)
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
-_BUSY_EVENT_TYPES = frozenset({
-    "user.message",
-    "assistant.turn_start",
-    "assistant.message",
-    "assistant.reasoning",
-    "tool.execution_start",
-    "tool.execution_complete",
-    "permission.requested",
-})
-_SETTLED_EVENT_TYPES = frozenset({"assistant.turn_end", "assistant.idle", "session.idle"})
-_BOUNDARY_EVENT_TYPES = frozenset({"session.start", "session.resume", "session.handoff"})
-_INPUT_REQUESTED_TYPES = frozenset({"elicitation.requested", "user_input.requested"})
-_INPUT_COMPLETED_TYPES = frozenset({"elicitation.completed", "user_input.completed"})
-_INPUT_CLEARED_TYPES = frozenset({"session.shutdown", "session.error", "session.idle", "assistant.idle"})
 
 
 def _fail(
@@ -97,114 +89,10 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
     return panes
 
 
-class _TranscriptFold:
-    """Incremental streaming transcript fold reusable across pre- and post-persist checks."""
-
-    def __init__(self, events_path: Path) -> None:
-        self._path = events_path
-        self._offset = 0
-        self._open_tools: set[str] = set()
-        self._open_subagents: set[str] = set()
-        self._pending_permissions: set[str] = set()
-        self._pending_inputs: set[str] = set()
-        self._busy = False
-        self._saw_any = False
-
-    def _reset(self) -> None:
-        self._open_tools.clear()
-        self._open_subagents.clear()
-        self._pending_permissions.clear()
-        self._pending_inputs.clear()
-        self._busy = False
-
-    def refresh(self) -> str | None:
-        try:
-            if not self._path.is_file():
-                return None
-            size = self._path.stat().st_size
-            if size < self._offset:
-                self._offset = 0
-                self._saw_any = False
-                self._reset()
-            with self._path.open("rb") as handle:
-                if self._offset:
-                    handle.seek(self._offset)
-                for raw_line in handle:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    self._saw_any = True
-                    etype = ev.get("type")
-                    raw_data = ev.get("data")
-                    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-                    sub_id = ev.get("agentId") or data.get("agentId")
-                    subagent = bool(sub_id or data.get("parentToolCallId"))
-                    if etype in _BOUNDARY_EVENT_TYPES and not subagent:
-                        self._reset()
-                    call_id = data.get("toolCallId")
-                    req_id = data.get("requestId")
-                    if etype == "subagent.started":
-                        marker = str(sub_id or call_id or ev.get("id") or "")
-                        if marker:
-                            self._open_subagents.add(marker)
-                    elif etype in {"subagent.completed", "subagent.failed"}:
-                        for key in (sub_id, call_id):
-                            if key:
-                                self._open_subagents.discard(str(key))
-                    elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
-                        if data.get("toolName") == "ask_user" and not subagent:
-                            self._pending_inputs.add(call_id)
-                        else:
-                            self._open_tools.add(call_id)
-                    elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
-                        self._open_tools.discard(call_id)
-                        self._pending_inputs.discard(call_id)
-                    elif etype == "permission.requested":
-                        self._pending_permissions.add(str(req_id or ev.get("id") or "permission"))
-                    elif etype == "permission.completed" and req_id:
-                        self._pending_permissions.discard(str(req_id))
-                    elif etype in _INPUT_REQUESTED_TYPES and not subagent:
-                        self._pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
-                    elif etype in _INPUT_COMPLETED_TYPES and not subagent:
-                        for key in (req_id, call_id):
-                            if key:
-                                self._pending_inputs.discard(str(key))
-                    elif etype in _INPUT_CLEARED_TYPES and not subagent:
-                        if etype == "session.shutdown":
-                            self._reset()
-                            continue
-                        self._pending_inputs.clear()
-                        if etype in {"assistant.idle", "session.idle"}:
-                            self._pending_permissions.clear()
-                    if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
-                        if not subagent:
-                            self._busy = etype in _BUSY_EVENT_TYPES
-                self._offset = handle.tell()
-        except OSError:
-            return None
-        if not self._saw_any:
-            return None
-        if self._open_subagents:
-            return "active background sub-agent in transcript"
-        if self._pending_permissions or self._pending_inputs:
-            return "unanswered permission or user input in transcript"
-        if self._open_tools:
-            return "in-flight tool call in transcript"
-        if self._busy:
-            return "active turn in transcript"
-        return None
-
-
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
     """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else sessions._session_state_dir()
-    return _TranscriptFold(root / session_id / "events.jsonl").refresh()
+    return TranscriptFold(root / session_id / "events.jsonl").refresh()
 
 
 def _mux_send_keys_pinned(target: str, mux_bin: str, keys: str) -> bool:
@@ -260,75 +148,6 @@ def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
     except Exception:
         return None
     return None
-
-
-def _snapshot_restore_state(
-    worktree_id: str, project: str | None,
-) -> tuple[bytes | None, dict[str, Any] | None]:
-    """Capture prior stop marker bytes and last-live snapshot before persisting Stop intent."""
-    effective_project = project or cfg.project_name()
-    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
-    prior_stop: bytes | None = None
-    try:
-        prior_stop = stop_path.read_bytes()
-    except OSError:
-        prior_stop = None
-    prior_live = psmux_restore_store.load_last_live(worktree_id, project=effective_project)
-    return prior_stop, prior_live
-
-
-def _read_stop_marker_bytes(worktree_id: str, project: str | None) -> bytes | None:
-    effective_project = project or cfg.project_name()
-    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
-    try:
-        return stop_path.read_bytes()
-    except OSError:
-        return None
-
-
-def _restore_prior_stop_state(
-    worktree_id: str,
-    project: str | None,
-    *,
-    prior_stop: bytes | None,
-    written_stop: bytes | None,
-    prior_live: dict[str, Any] | None,
-) -> None:
-    """Conditionally roll back our Stop marker and restore last-live snapshot on pre-signal refusal."""
-    import os
-    import tempfile
-
-    effective_project = project or cfg.project_name()
-    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
-    try:
-        stop_path.parent.mkdir(parents=True, exist_ok=True)
-        with tracking._RecordLock(stop_path, require_sidecar=True):
-            try:
-                current = stop_path.read_bytes()
-            except OSError:
-                current = None
-            # Only undo if the file still matches the exact marker this call wrote.
-            if written_stop is None or current != written_stop:
-                return
-            if prior_stop is None:
-                stop_path.unlink(missing_ok=True)
-            else:
-                fd, tmp = tempfile.mkstemp(prefix=".stop-restore-", suffix=".tmp", dir=str(stop_path.parent))
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(prior_stop)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.replace(tmp, stop_path)
-                finally:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
-        if prior_live is not None:
-            psmux_restore_store.save_last_live(prior_live)
-    except Exception:
-        pass
 
 
 def end_exact_cli_session(
@@ -560,7 +379,9 @@ def _end_locked(
                 session_id=session_id,
                 dry_run=dry_run,
             )
-        # Confirmed absent: never write a Stop marker or stamp; dry-run previews no-op.
+        # Confirmed absent: dry-run stays strictly read-only; for a real request targeting
+        # this worktree's current head with a retained last-live snapshot, persist generation-
+        # scoped Stop intent under FinalizeLock so hibernate-restore will not restart it.
         if dry_run:
             return {
                 "ok": True,
@@ -573,6 +394,24 @@ def _end_locked(
                 "pane_id": None,
                 "method": "already_gone",
             }
+        if rec.resolved_head_session == session_id and (
+            psmux_restore_store.load_last_live(worktree_id, project=active_project) is not None
+        ):
+            try:
+                psmux_restore_store.record_explicit_stop(
+                    worktree_id,
+                    project=active_project,
+                    head_session_id=session_id,
+                    strict=True,
+                )
+            except Exception as exc:
+                return _fail(
+                    "native_end_unconfirmed",
+                    f"Could not persist generation-scoped stop intent for absent head: {exc}",
+                    worktree_id=worktree_id,
+                    session_id=session_id,
+                    dry_run=False,
+                )
         return {
             "ok": True,
             "dry_run": False,
@@ -697,7 +536,7 @@ def _end_locked(
         return _confirm_absent_without_mux()
 
     # Owning-boundary transcript busyness corroboration (NEVER bypassed by force).
-    transcript_fold = _TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
+    transcript_fold = TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
     busy_reason = transcript_fold.refresh()
     if busy_reason is not None:
         return _fail(
@@ -729,7 +568,7 @@ def _end_locked(
 
     # Generation-scoped Stop intent recorded ONLY after all checks pass under lock.
     # Snapshot prior recovery state so pre-signal refusal leaves restoration state unchanged.
-    prior_stop, prior_live = _snapshot_restore_state(worktree_id, active_project)
+    prior_stop, prior_live = snapshot_restore_state(worktree_id, active_project)
     try:
         psmux_restore_store.record_explicit_stop(
             worktree_id,
@@ -745,7 +584,7 @@ def _end_locked(
             session_id=session_id,
             dry_run=False,
         )
-    written_stop = _read_stop_marker_bytes(worktree_id, active_project)
+    written_stop = read_stop_marker_bytes(worktree_id, active_project)
 
     # Revalidate live target AND obligations AFTER record_explicit_stop (lock/fsync window)
     # before signaling; roll back Stop intent on any pre-signal refusal.
@@ -756,7 +595,7 @@ def _end_locked(
         expected_incarnation=incarnation,
     )
     if post_stop_err is not None:
-        _restore_prior_stop_state(
+        restore_prior_stop_state(
             worktree_id,
             active_project,
             prior_stop=prior_stop,
@@ -767,7 +606,7 @@ def _end_locked(
     if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):
         post_busy = transcript_fold.refresh()
         if post_busy is not None:
-            _restore_prior_stop_state(
+            restore_prior_stop_state(
                 worktree_id,
                 active_project,
                 prior_stop=prior_stop,
@@ -868,6 +707,15 @@ def _end_locked(
                     if recheck is not None and recheck.get("already_exited"):
                         gone = _wait_gone(1.0)
                     else:
+                        mid_busy = transcript_fold.refresh()
+                        if mid_busy is not None:
+                            return _fail(
+                                "native_end_busy",
+                                f"Session {session_id} became busy during graceful quit ({mid_busy})",
+                                worktree_id=worktree_id,
+                                session_id=session_id,
+                                dry_run=False,
+                            )
                         assert recheck is not None
                         pinned_target = str(recheck["pinned_target"])
                         _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
@@ -891,6 +739,15 @@ def _end_locked(
                                 if recheck2 is not None and recheck2.get("already_exited"):
                                     gone = _wait_gone(1.0)
                                 else:
+                                    mid_busy2 = transcript_fold.refresh()
+                                    if mid_busy2 is not None:
+                                        return _fail(
+                                            "native_end_busy",
+                                            f"Session {session_id} became busy during graceful quit ({mid_busy2})",
+                                            worktree_id=worktree_id,
+                                            session_id=session_id,
+                                            dry_run=False,
+                                        )
                                     assert recheck2 is not None
                                     pinned_target = str(recheck2["pinned_target"])
                                     _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
@@ -962,14 +819,18 @@ add_parser = add_parsers
 
 
 def cmd_end_session(args: argparse.Namespace) -> int:
-    payload = end_exact_cli_session(
-        args.worktree_id,
-        args.session_id,
-        dry_run=bool(getattr(args, "dry_run", False)),
-        force=bool(getattr(args, "force", False)),
-        settle_timeout=float(getattr(args, "settle_timeout", 6.0)),
-    )
-    if getattr(args, "json", False):
+    as_json = bool(getattr(args, "json", False))
+    # Keep stdout strictly pure JSON in --json mode so incidental lifecycle warnings
+    # (such as breaking a stale FinalizeLock) never corrupt callers' JSON parsing.
+    with redirect_stdout(sys.stderr) if as_json else nullcontext():
+        payload = end_exact_cli_session(
+            args.worktree_id,
+            args.session_id,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            force=bool(getattr(args, "force", False)),
+            settle_timeout=float(getattr(args, "settle_timeout", 6.0)),
+        )
+    if as_json:
         output._json_output(payload)
         return 0 if payload.get("ok") else 1
     if not payload.get("ok"):

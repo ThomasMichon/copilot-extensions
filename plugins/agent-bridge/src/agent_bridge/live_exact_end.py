@@ -233,10 +233,13 @@ async def _resolve_local_project(
 
 
 async def _cleanup_end_subprocess(
-    proc: asyncio.subprocess.Process, job: Any, *, grace: float = 2.0,
+    proc: asyncio.subprocess.Process,
+    job: Any,
+    *,
+    owned_pgid: int | None = None,
+    grace: float = 2.0,
 ) -> None:
     """Terminate and reap an owned ``end-session`` subprocess tree before releasing fences."""
-    from .procgroup import safe_killpg
     from .routes._worktree_exec_cleanup import kill_windows_process_tree
 
     try:
@@ -244,15 +247,26 @@ async def _cleanup_end_subprocess(
             with contextlib.suppress(Exception):
                 job.close()
         pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            if sys.platform == "win32":
-                if proc.returncode is None:
-                    await asyncio.to_thread(kill_windows_process_tree, pid)
-            else:
-                # On POSIX, descendants in the owned start_new_session process group can
-                # outlive the launcher while holding pipes open; signal the group even when
-                # proc.returncode is already set.
-                safe_killpg(pid, getattr(signal, "SIGKILL", 9))
+        if sys.platform == "win32":
+            if proc.returncode is None and isinstance(pid, int) and pid > 0:
+                await asyncio.to_thread(kill_windows_process_tree, pid)
+        else:
+            # On POSIX, descendants in the owned start_new_session process group can
+            # outlive a reaped launcher while holding pipes open; signal the retained
+            # owned PGID directly (never our own PGID) independently of leader liveness.
+            pgid = owned_pgid if (isinstance(owned_pgid, int) and owned_pgid > 0) else (
+                pid if isinstance(pid, int) and pid > 0 else None
+            )
+            if pgid is not None:
+                getpgid = getattr(os, "getpgid", None)
+                killpg = getattr(os, "killpg", None)
+                if callable(getpgid) and callable(killpg):
+                    own_pgid: int | None = None
+                    with contextlib.suppress(OSError):
+                        own_pgid = int(getpgid(0))
+                    if own_pgid is not None and pgid != own_pgid:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            killpg(pgid, getattr(signal, "SIGKILL", 9))
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
@@ -304,17 +318,22 @@ async def _invoke_worktrees_end_session(
         env=_agent_worktrees_environment(),
         **no_window_kwargs(),
     )
+    # start_new_session=True makes proc.pid the process-group leader on POSIX; retain it
+    # immediately so cleanup still targets the owned group even if the launcher exits first.
+    owned_pgid: int | None = None
+    if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        owned_pgid = int(proc.pid)
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
     except (TimeoutError, asyncio.TimeoutError):
-        await asyncio.shield(_cleanup_end_subprocess(proc, job))
+        await asyncio.shield(_cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid))
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
             "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
         }
     except asyncio.CancelledError:
-        await asyncio.shield(_cleanup_end_subprocess(proc, job))
+        await asyncio.shield(_cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid))
         raise
     finally:
         if job is not None:

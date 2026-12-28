@@ -224,12 +224,23 @@ def test_live_exact_end_clears_assignment_even_if_cli_deregistered_during_gracef
             "/api/v1/live-sessions/cli-native-1/end/exact",
             json={"worktree_id": "wt-cli-1", "if_idle": True},
         )
-    assert resp.status_code == 200
-    assert resp.json()["assignment_released"] is True
-    assert tmp_db.execute_read(
-        "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
-        ("wt-cli-1",),
-    ) == []
+        assert resp.status_code == 200
+        assert resp.json()["assignment_released"] is True
+        assert tmp_db.execute_read(
+            "SELECT session_id FROM cli_placement_assignments WHERE worktree_id=?",
+            ("wt-cli-1",),
+        ) == []
+        # Late DELETE / shutdown must NOT remove the terminal taken-over tombstone.
+        late_del = api.delete("/api/v1/live-sessions/cli-native-1")
+        assert late_del.status_code == 200
+        assert late_del.json()["ended"] is False
+        # Delayed registration after fence release must be rejected with 409 taken-over.
+        late_reg = api.post(
+            "/api/v1/live-sessions",
+            json={"session_id": "cli-native-1", "worktree_id": "wt-cli-1", "pid": 12345, "process_started_at": 1700000000.0},
+        )
+        assert late_reg.status_code == 409
+        assert late_reg.json()["detail"]["reason"] == "taken-over"
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -989,12 +1000,12 @@ def test_cleanup_end_subprocess_signals_posix_group_even_after_launcher_exited(
 
     killed_groups: list[tuple[int, int]] = []
     monkeypatch.setattr("agent_bridge.live_exact_end.sys.platform", "linux")
+    monkeypatch.setattr("agent_bridge.live_exact_end.os.getpgid", lambda _pid: 1000, raising=False)
 
-    def _record_killpg(pid: int, sig: int) -> bool:
-        killed_groups.append((pid, int(sig)))
-        return True
+    def _record_killpg(pgid: int, sig: int) -> None:
+        killed_groups.append((pgid, int(sig)))
 
-    monkeypatch.setattr("agent_bridge.procgroup.safe_killpg", _record_killpg)
+    monkeypatch.setattr("agent_bridge.live_exact_end.os.killpg", _record_killpg, raising=False)
     job_closed = [False]
 
     class _FakeJob:
@@ -1002,7 +1013,7 @@ def test_cleanup_end_subprocess_signals_posix_group_even_after_launcher_exited(
             job_closed[0] = True
 
     exited_proc = SimpleNamespace(pid=5555, returncode=0, kill=lambda: None)
-    asyncio.run(live_end._cleanup_end_subprocess(exited_proc, _FakeJob()))  # type: ignore[arg-type]
+    asyncio.run(live_end._cleanup_end_subprocess(exited_proc, _FakeJob(), owned_pgid=5555))  # type: ignore[arg-type]
     assert job_closed[0] is True
     assert len(killed_groups) == 1 and killed_groups[0][0] == 5555
 

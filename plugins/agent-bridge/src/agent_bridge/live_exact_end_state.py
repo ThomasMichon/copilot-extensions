@@ -353,14 +353,25 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         pending_inputs: set[str] = set()
         busy = False
         saw_any = False
+        trailing_incomplete = False
+        size = events_path.stat().st_size
         with events_path.open("rb") as handle:
-            for raw_line in handle:
+            while True:
+                raw_line = handle.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    trailing_incomplete = True
+                    break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 try:
                     ev = json.loads(line)
                 except ValueError:
+                    if handle.tell() >= size:
+                        trailing_incomplete = True
+                        break
                     continue
                 if not isinstance(ev, dict):
                     continue
@@ -420,6 +431,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         busy = etype in _BUSY_EVENT_TYPES
     except OSError:
         return None
+    if trailing_incomplete:
+        return "incomplete trailing transcript record"
     if not saw_any:
         return None
     if open_subagents:
@@ -501,6 +514,16 @@ def retire_live_session_exact(
                     "DELETE FROM live_session_aliases WHERE alias_session_id=? "
                     "OR target_session_id=?",
                     (session_id, session_id),
+                )
+            elif release_assignment:
+                # If the CLI deregistered itself during graceful exit, record an explicit
+                # terminal 'taken-over' tombstone so a delayed heartbeat/registration cannot
+                # resurrect the ended session or recreate its released placement assignment.
+                conn.execute(
+                    "INSERT OR IGNORE INTO live_sessions "
+                    "(session_id, worktree_id, status, registered_at, updated_at) "
+                    "VALUES (?, ?, 'taken-over', ?, ?)",
+                    (session_id, worktree_id, now, now),
                 )
             if release_assignment:
                 # Clear ONLY this exact session's placement assignment (never follow aliases).

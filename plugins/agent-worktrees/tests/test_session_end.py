@@ -643,3 +643,126 @@ def test_lazy_cli_dispatch_invokes_end_session_cleanly(
     assert payload["dry_run"] is True
     assert payload["would_end"] is True
     assert payload["session_id"] == "sess-alpha"
+
+
+def test_split_write_jsonl_does_not_advance_offset_and_catches_completed_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.session_end_helpers import TranscriptFold
+
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    fold = TranscriptFold(events_path)
+    assert fold.refresh() is None
+
+    # Write first half of a subagent.started JSON record without trailing newline.
+    full_record = json.dumps({"type": "subagent.started", "agentId": "split-sub"}) + "\n"
+    half = len(full_record) // 2
+    with events_path.open("ab") as handle:
+        handle.write(full_record[:half].encode("utf-8"))
+    assert fold.refresh() == "incomplete trailing transcript record"
+
+    # Complete the record: the fold resumes from line_start and sees the subagent.started event!
+    with events_path.open("ab") as handle:
+        handle.write(full_record[half:].encode("utf-8"))
+    assert fold.refresh() == "active background sub-agent in transcript"
+
+
+def test_already_gone_real_end_persists_stop_intent_for_current_head_with_last_live_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", real_record_stop)
+    state["exists"] = False
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    # Dry-run stays strictly read-only.
+    dry = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert dry["ok"] is True and dry["already_gone"] is True
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+    # Real end persists generation-scoped Stop intent and clears last_live so restore stays disabled.
+    real = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=False)
+    assert real["ok"] is True and real["already_gone"] is True
+    assert stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None
+
+
+@pytest.mark.parametrize("inject_on_signal", [1, 2])
+def test_mid_grace_busy_event_before_second_or_third_signal_aborts_without_extra_ctrl_c(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inject_on_signal: int,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    state = _wire_live_mux(monkeypatch)
+    clock = [100.0]
+
+    def adv() -> float:
+        clock[0] += 2.0
+        return clock[0]
+
+    monkeypatch.setattr(time, "monotonic", adv)
+
+    def send_and_inject(target: str, _mux_bin: str, keys: str) -> bool:
+        state["sent_keys"].append((target, keys))
+        if len(state["sent_keys"]) == inject_on_signal:
+            with events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "subagent.started", "agentId": "mid-sub"}) + "\n")
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", send_and_inject)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=1.0)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_busy"
+    assert len(state["sent_keys"]) == inject_on_signal
+
+
+def test_stale_finalize_lock_warning_goes_to_stderr_in_json_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: Any,
+) -> None:
+    from agent_worktrees import __main__ as wt_main, finalize
+
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    lock_path = tmp_path / ".finalize.lock"
+    # Write a stale lock owned by an unreachable dead PID with an old timestamp so FinalizeLock warns on break.
+    lock_path.write_text(
+        json.dumps({"pid": 999999, "created_at": 1.0, "hostname": "stale-box"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_finalize_lock_for_record",
+        lambda _rec: finalize.FinalizeLock(lock_path, timeout=5, stale_after=1),
+    )
+
+    def fake_kill(_target: str, _mux_bin: str) -> bool:
+        state["exists"] = False
+        state["alive"] = False
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_kill_pane_pinned", fake_kill)
+    rc = wt_main.main(["end-session", "wt-alpha", "--session-id", "sess-alpha", "--force", "--json"])
+    assert rc == 0
+    captured = capfd.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["method"] == "hard"
