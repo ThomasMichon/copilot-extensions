@@ -41,6 +41,7 @@ _RETAINED_DIAGNOSTICS_ACTOR_SHA256 = "42b4d4b69890c1f4d3313c1192733ea9632a84d8a5
 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256 = "0ab4b8397a535026869799247d6601ecc77be6e23b6602d366e91bb1bb6698a8"
 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256 = "2364d090919b94804cc7f2d057137193eaa94201056ab712ff1516fa0b6acc69"
 _RETAINED_SHORT_SLOT_ACTOR_SHA256 = "ae2a3703c60c33f9ae828e685cbd7615564324a967d575369c45c9c4bc028bbc"
+_RETAINED_BEST_EFFORT_OUTPUT_ACTOR_SHA256 = "23700baabdcb8b096e3c939404e320faff904f80a90f55288d75b314e0fca82e"
 _RESOURCE_ADAPTER = cast(ast.FunctionDef, ast.parse(
     "def _load_resource(name, path):\n"
     "    spec = importlib.util.spec_from_file_location(name, path)\n"
@@ -222,6 +223,7 @@ class _Discovery:
                 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
                 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
                 _RETAINED_SHORT_SLOT_ACTOR_SHA256,
+                _RETAINED_BEST_EFFORT_OUTPUT_ACTOR_SHA256,
             }:
                 self.fail(self.tree, "retained runtime actor source shape changed")
             if fingerprint in {
@@ -229,6 +231,7 @@ class _Discovery:
                 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
                 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
                 _RETAINED_SHORT_SLOT_ACTOR_SHA256,
+                _RETAINED_BEST_EFFORT_OUTPUT_ACTOR_SHA256,
             }:
                 self.actor_adapter = next(
                     node for node in self.tree.body

@@ -1368,7 +1368,7 @@ def test_retained_guardian_unread_parent_keeps_large_archives_and_native_exit(
                 )
             assert caught.value.returncode == 37
             assert caught.value.stdout == "o" * size
-            assert caught.value.stderr == "e" * size
+            assert caught.value.stderr == "e" * size + "\nWARNING: installer output forwarding was incomplete.\n"
             assert any(path.read_bytes() == b"o" * size for path in directory.glob("*.stdout.raw"))
             assert any(path.read_bytes() == b"e" * size for path in directory.glob("*.stderr.raw"))
             with runtime._cleanup_lease(root, "probe", allow_construction_owner=True) as admitted:
