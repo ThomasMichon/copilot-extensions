@@ -1,0 +1,9 @@
+{
+  "comment": "Isolate the native monitor test fixture on canonical installer and runtime sources",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
