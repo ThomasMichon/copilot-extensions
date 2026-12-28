@@ -722,9 +722,16 @@ def test_review2_regressions_interrupted_pr_legacy_finalized_direct_probe_and_ru
     # Calling again while in-flight deduplicates the background probe.
     eng._resume_decision(dehyd)
     assert len(bg_runs) == 1
-    # Complete the background probe -> retry succeeds immediately.
-    _lbl, work_fn, done_fn = bg_runs[0]
-    done_fn(work_fn())
+    # Complete the background probe with a transient unprobed failure -> must NOT cache;
+    # the next direct Resume retry starts a fresh probe and succeeds once probed=True.
+    _lbl, _work_fn, done_fn = bg_runs[0]
+    done_fn(hydration_controls.parse_capabilities(None, probed=False))
+    assert eng._hydration_caps_for(dehyd) is None
+    retry_after_failure = eng._resume_decision(dehyd)
+    assert retry_after_failure["deferred"] is True and "still loading" in retry_after_failure["reason"]
+    assert len(bg_runs) == 2
+    _lbl2, work_fn2, done_fn2 = bg_runs[1]
+    done_fn2(work_fn2())
     second = eng._resume_decision(dehyd)
     assert not second.get("deferred")
 

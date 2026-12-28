@@ -33,13 +33,13 @@ class PickerScreenHydrationMixin:
 
     def _hydration_caps_for(self, rec: dict[str, Any]) -> dict[str, Any] | None:
         direct = rec.get("_hydration_capabilities")
-        if isinstance(direct, dict):
+        if isinstance(direct, dict) and direct.get("probed"):
             return direct
         eng: Any = self
         store = getattr(eng, "_hydration_caps_by_source", None)
         if isinstance(store, dict):
             saved = store.get(self._hydration_cap_key(rec))
-            if isinstance(saved, dict):
+            if isinstance(saved, dict) and saved.get("probed"):
                 return saved
         return hydration_controls.cached_capabilities(
             is_local=SubMenuScreen.record_is_local(rec, eng),
@@ -49,6 +49,8 @@ class PickerScreenHydrationMixin:
         )
 
     def _store_hydration_caps(self, rec: dict[str, Any], caps: dict[str, Any]) -> None:
+        if not caps.get("probed"):
+            return
         eng: Any = self
         store = getattr(eng, "_hydration_caps_by_source", None)
         if not isinstance(store, dict):
@@ -89,6 +91,7 @@ class PickerScreenHydrationMixin:
             inflight.discard(key)
             if (
                 caps is None
+                or not caps.get("probed")
                 or getattr(eng, "src", None) is not source
                 or getattr(eng, "_setup_epoch", None) != setup_epoch
             ):
