@@ -4645,6 +4645,13 @@ and content hash before mutation, including recovery-stage writes. Reading the
 destination after a producer returns never confers ownership: a peer's new file
 with identical bytes remains foreign.
 
+The receipt header is published with an atomic no-replace rename that preserves
+the staged file's identity and single link. On Linux, the publisher uses libc's
+`renameat2` when available. If libc lacks that symbol, the publisher uses the
+kernel's `renameat2` syscall only for a known architecture and pointer width.
+If neither path can publish the receipt, the publisher fails without replacing
+the target.
+
 Native Python validates opaque producer receipts and performs their recovery;
 shell `stat` output is not interchangeable with native Python file identity.
 Required missing, corrupt or insufficient proof refuses the whole restoration
