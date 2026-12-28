@@ -701,6 +701,66 @@ def emitted_pull_requests(candidate: Path) -> Path:
     return candidate / "apps/agent-pull-requests"
 
 
+@pytest.fixture
+def emitted_ssh(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = _materialized_plugin(candidate, "agent-ssh")
+    for relative in ("fleet-manager", "services/ssh"):
+        shutil.copytree(ROOT / relative, candidate / relative, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        report = materialize_uv_editable_ref_into(
+            source_consumer_dir=ROOT / relative, dest_consumer_dir=candidate / relative, canonical_root=ROOT,
+        )
+        assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for component in ("fleet-manager", "ssh-service"):
+        for asset in injected_resources(component, ROOT).values():
+            target = candidate / asset.relative_to(ROOT)
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(asset, target)
+    legacy = _seal(app), _seal(candidate / "services/ssh")
+    report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(candidate / "services/ssh")) == legacy
+    return candidate / "apps/agent-ssh"
+
+
+def test_ssh_client_relocation_preserves_separate_service_source(
+    candidate: Path, emitted_ssh: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-ssh-service"
+    service_tree = _tree(service)
+    assert "libs/fleet-manager/src/fleet_manager/__init__.py" in service_tree
+    baseline = tmp_path / "opted-in"
+    (candidate / "apps").rename(baseline)
+    with monkeypatch.context() as previous:
+        previous.setattr(applications, "_EMBEDDED_SOURCE_APPS", applications._EMBEDDED_SOURCE_APPS - {"agent-ssh"})
+        report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == service_tree
+
+    relocated = tmp_path / "relocated-ssh"
+    (baseline / emitted_ssh.name).rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    manifest = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    assert manifest["project"]["optional-dependencies"]["fleet"] == []
+    assert {"file": "src/ssh_manager/__init__.py"} in manifest["tool"]["uv"]["cache-keys"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_ssh/health-observation-v1.json",
+            "fleet_contracts/__init__.py",
+            "ssh_manager/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/", "fleet_manager/")) for name in names)
+
+
 def test_pull_requests_relocates_without_rewriting_the_service_sibling(
     candidate: Path, emitted_pull_requests: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -935,7 +995,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
-    "emitted_dispatch", "emitted_pull_requests",
+    "emitted_dispatch", "emitted_pull_requests", "emitted_ssh",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -1039,6 +1099,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
     ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
+    ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1171,6 +1232,20 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert local.returncode == 0, local.stderr
+    if name == "agent-ssh":
+        registry = home / "registry.json"
+        registry.write_text(json.dumps({"transport": "direct", "machines": [
+            {"name": "fixture", "hostname": "fixture.example.invalid", "user": "example"},
+        ]}), encoding="utf-8")
+        recipe = home / "module.yaml"
+        shutil.copyfile(ROOT / "plugins/agent-ssh/contract/examples/direct.module.yaml", recipe)
+        local = _run_entry(
+            slot / name, "emit-profile", str(registry), "--module", str(recipe), "--print",
+            executable=shell, shell="sh", cwd=home, environment=environment, timeout=30,
+        )
+        assert local.returncode == 0, local.stderr
+        assert "Host fixture\n" in local.stdout and "HostName fixture.example.invalid" in local.stdout
+        assert not (home / ".ssh").exists()
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 
