@@ -11,7 +11,7 @@ server applies its own default cooldown monitor) from an explicit ``None``
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 #: Sentinel default for ``cooldown_seconds`` -- see the module docstring.
 _UNSET: Any = object()
@@ -22,6 +22,11 @@ class SuspendClientMixin:
 
     Relies on ``self._unwrap`` and ``self._http`` from the composing class.
     """
+
+    if TYPE_CHECKING:
+        _http: Any
+
+        def _unwrap(self, resp: Any) -> Any: ...
 
     def suspend(
         self,
@@ -34,7 +39,7 @@ class SuspendClientMixin:
         expected_owner_session_id: str | None = None,
         reject_pending_steer: bool = True,
         cooldown_seconds: float | None = _UNSET,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Park a ``started`` task as dormant while preserving its owner.
 
         ``cooldown_seconds`` left unset lets the server apply its own
@@ -53,7 +58,7 @@ class SuspendClientMixin:
         }
         if cooldown_seconds is not _UNSET:
             payload["cooldown_seconds"] = cooldown_seconds
-        return self._unwrap(self._http.post(f"/tasks/{task_id}/suspend", json=payload))
+        return dict(self._unwrap(self._http.post(f"/tasks/{task_id}/suspend", json=payload)))
 
     def request_refresh(
         self,
@@ -72,11 +77,11 @@ class SuspendClientMixin:
         }
         if request_id is not None:
             payload["request_id"] = request_id
-        return self._unwrap(self._http.post(f"/tasks/{task_id}/refresh", json=payload))
+        return dict(self._unwrap(self._http.post(f"/tasks/{task_id}/refresh", json=payload)))
 
     def get_refresh(self, task_id: str) -> dict[str, Any]:
         """Fetch the active/latest cooperative refresh request for ``task_id``."""
-        return self._unwrap(self._http.get(f"/tasks/{task_id}/refresh"))
+        return dict(self._unwrap(self._http.get(f"/tasks/{task_id}/refresh")))
 
     def suspend_for_update(
         self,
@@ -99,6 +104,6 @@ class SuspendClientMixin:
             payload["expected_attempt"] = expected_attempt
         if expected_attachment_id is not None:
             payload["expected_attachment_id"] = expected_attachment_id
-        return self._unwrap(
-            self._http.post(f"/tasks/{task_id}/suspend-for-update", json=payload)
+        return dict(
+            self._unwrap(self._http.post(f"/tasks/{task_id}/suspend-for-update", json=payload))
         )

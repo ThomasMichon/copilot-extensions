@@ -91,7 +91,7 @@ class UpdateMonitor:
 Monitor = CooldownMonitor | UpdateMonitor
 
 
-def default_monitor(*, now: float, cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS) -> Monitor:
+def default_monitor(*, now: float, cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS) -> CooldownMonitor:
     """The monitor a bare, unmonitored suspend defaults to.
 
     ``cooldown_seconds`` must be non-negative; a zero cooldown resolves

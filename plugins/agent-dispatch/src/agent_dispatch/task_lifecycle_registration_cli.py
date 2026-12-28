@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
-def register_task_lifecycle_commands(sub) -> None:
+def register_task_lifecycle_commands(sub: Any) -> None:
     p = sub.add_parser(
         "claim", help="atomically lease one eligible task (identity auto-resolved from CWD)"
     )
