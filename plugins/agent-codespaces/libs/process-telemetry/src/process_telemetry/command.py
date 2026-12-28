@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 # Each producer owner pairs with exactly one schema; a source may own several
 # owners (for example, a finite hook owner beside its ordinary command owner).
 SOURCES: dict[str, tuple[str, ...]] = {
-    "agent-bridge": ("bridge.lifecycle.v1",),
+    "agent-bridge": ("bridge.lifecycle.v1", "bridge.anomaly.v1"),
     "agent-dispatch": ("dispatch.lifecycle.v1",),
     "agent-worktrees": ("worktrees.lifecycle.v1", "hook.lifecycle.v1"),
     "agent-pull-requests": ("pull_requests.lifecycle.v1", "pull_requests.lifecycle.v2"),
@@ -38,6 +38,9 @@ def _projection(schema: str) -> tuple[
     if schema == "bridge.lifecycle.v1":
         from . import bridge_projection
         return bridge_projection.offered_fields, bridge_projection.project
+    if schema == "bridge.anomaly.v1":
+        from . import bridge_projection
+        return bridge_projection.offered_anomaly_fields, bridge_projection.project_anomaly
     if schema == "dispatch.lifecycle.v1":
         from . import dispatch_projection
         return dispatch_projection.offered_fields, dispatch_projection.project

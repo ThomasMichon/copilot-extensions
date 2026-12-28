@@ -81,3 +81,67 @@ def project(event: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("unadmitted retryable")
         result["retryable"] = event["retryable"]
     return result
+
+
+_ANOMALY_KINDS = frozenset({"error", "anomaly"})
+_ANOMALY_NAMES = frozenset({"roster", "http", "transport", "send", "acquisition"})
+_ANOMALY_EVENTS = frozenset({
+    "roster_stale", "roster_incomplete", "http_503",
+    "transport_disconnected", "send_failed", "acquisition_failed",
+})
+_ANOMALY_REASONS = frozenset({
+    "project_cleanup_pending", "watchdog_restart", "refresh_loop_crashed",
+    "freshness_exceeded", "roster_unavailable", "roster_incomplete", "draining",
+    "acquisition_not_ready", "launch_gate_held", "acquisition_refused",
+    "placement_refused", "unsupported_protocol", "db_not_ready",
+    "owner_unavailable", "carrier_unavailable", "remote_bridge_unavailable",
+    "ssh_disconnect", "sessions_loading", "session_not_found",
+    "session_stopped", "write_unconfirmed", "timeout", "other",
+})
+_ANOMALY_FIELDS = frozenset({
+    "kind", "name", "event", "reason",
+    "http_status", "stale_seconds", "suppressed_count", "retryable",
+})
+
+
+def offered_anomaly_fields(event: dict[str, Any]) -> dict[str, Any]:
+    """Bound key inspection and omit unknown values for ``bridge.anomaly.v1``."""
+    if type(event) is not dict or len(event) > 64:
+        raise ValueError("unbounded source")
+    result: dict[str, Any] = {}
+    for key, value in event.items():
+        if type(key) is not str:
+            raise ValueError("nonprimitive key")
+        if key in _ANOMALY_FIELDS and (value is not None or key in ("kind", "name", "event", "reason")):
+            result[key] = value
+    return result
+
+
+def project_anomaly(event: dict[str, Any]) -> dict[str, Any]:
+    """Admit only closed Bridge anomaly enums and bounded counters."""
+    result: dict[str, Any] = {}
+    for key, allowed in (
+        ("kind", _ANOMALY_KINDS),
+        ("name", _ANOMALY_NAMES),
+        ("event", _ANOMALY_EVENTS),
+        ("reason", _ANOMALY_REASONS),
+    ):
+        value = event.get(key)
+        if type(value) is not str or value not in allowed:
+            raise ValueError("unadmitted anomaly record")
+        result[key] = value
+    for key, (low, high) in (
+        ("http_status", (400, 599)),
+        ("stale_seconds", (0, 86400)),
+        ("suppressed_count", (0, 2**53 - 1)),
+    ):
+        value = event.get(key)
+        if value is not None:
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError("unadmitted anomaly counter")
+            result[key] = value
+    if event.get("retryable") is not None:
+        if type(event["retryable"]) is not bool:
+            raise ValueError("unadmitted retryable")
+        result["retryable"] = event["retryable"]
+    return result
