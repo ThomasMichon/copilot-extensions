@@ -609,7 +609,24 @@ async def _retire_live_exact_counted(
 
         norm_cwd = _norm_path(row.get("cwd"))
         if manager is not None:
-            managed_host_err = _check_managed_hosts(manager, session_id, norm_cwd)
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before checking managed hosts for {session_id}",
+                )
+            try:
+                managed_host_err = await asyncio.wait_for(
+                    asyncio.to_thread(_check_managed_hosts, manager, session_id, norm_cwd),
+                    timeout=rem,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Timed out checking managed host inventory for {session_id}",
+                ) from exc
             if managed_host_err is not None:
                 raise _refuse(verb, "native_end_custody_held", managed_host_err)
 

@@ -2241,6 +2241,27 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
                 "SELECT notice_id FROM bridge_status_subscriptions WHERE id=?", ("sub-fenced-1",),
             )
             assert sub_check and sub_check[0]["notice_id"] is None
+
+        # Contended custody guard on another thread makes deliver_notice return None immediately
+        # (non-blocking) without stalling Bridge's event loop!
+        held_notice = threading.Event()
+        rel_notice = threading.Event()
+
+        def hold_notice_guard() -> None:
+            with live_state.live_inbox_custody_guard("s-rpend-new"):
+                held_notice.set()
+                rel_notice.wait(2.0)
+
+        t_ng = threading.Thread(target=hold_notice_guard, daemon=True)
+        t_ng.start()
+        assert held_notice.wait(2.0)
+        try:
+            t0_n = time.monotonic()
+            assert status_notices.deliver_notice(tmp_db, "sub-fenced-1") is None
+            assert (time.monotonic() - t0_n) < 0.25
+        finally:
+            rel_notice.set()
+            t_ng.join(2.0)
         # Keyed retry through old alias preserves original target identity (no idempotency_conflict!).
         r_key1 = api.post(
             "/api/v1/live-sessions/s-rpend-old/messages",

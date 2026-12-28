@@ -128,7 +128,11 @@ def live_inbox_custody_guard(
         if lock is None:
             lock = threading.RLock()
             _CUSTODY_LOCKS[session_id] = lock
-    acquired = lock.acquire() if timeout is None else lock.acquire(timeout=max(0.0, timeout))
+    acquired = (
+        lock.acquire()
+        if timeout is None
+        else (lock.acquire(blocking=False) if timeout <= 0.0 else lock.acquire(timeout=timeout))
+    )
     if not acquired:
         raise TimeoutError(f"Timed out acquiring inbox custody guard for {session_id}")
     try:
@@ -169,9 +173,11 @@ def live_registration_guard(
                 continue
             if deadline is None:
                 ok = lock.acquire()
+            elif timeout is not None and timeout <= 0.0:
+                ok = lock.acquire(blocking=False)
             else:
                 rem = max(0.0, deadline - _time.monotonic())
-                ok = lock.acquire(timeout=rem)
+                ok = lock.acquire(blocking=False) if rem <= 0.0 else lock.acquire(timeout=rem)
             if not ok:
                 raise TimeoutError(
                     f"Timed out acquiring registration guard for {session_id or worktree_id}",

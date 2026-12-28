@@ -43,8 +43,11 @@ def deliver_notice(
             else None
         )
         try:
-            with live_inbox_custody_guard(target_sid, timeout=5.0):
-                with live_registration_guard(target_sid, target_wt, timeout=5.0):
+            # Non-blocking guard acquisition (timeout=0.0) because StatusRuntime.run()
+            # calls deliver_notice() on Bridge's event loop: if contended, leave pending
+            # for the next sweep instead of stalling unrelated heartbeats/requests.
+            with live_inbox_custody_guard(target_sid, timeout=0.0):
+                with live_registration_guard(target_sid, target_wt, timeout=0.0):
                     recheck = db.get_live_session(watcher_id)
                     recheck_sid = str(recheck["session_id"]) if recheck is not None else watcher_id
                     if recheck_sid != target_sid:
