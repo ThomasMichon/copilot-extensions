@@ -33,6 +33,7 @@ from agent_machines.resources import (
 )
 
 from agent_machines.self_update_tasks import ScheduledTaskReconcileResult
+from agent_machines.self_update_types import CommandResult
 
 from ._helpers import base_package, write_package
 
@@ -2388,9 +2389,9 @@ def test_self_update_resource_passes_machine_to_linux_scheduler(
         calls.append(("query", machine))
         return self_update_tasks.ScheduledTaskSnapshot(task_name=tier, present=False)
 
-    def register(tier: str, *, machine: str | None, **kwargs: Any) -> SU.CommandResult:
+    def register(tier: str, *, machine: str | None, **kwargs: Any) -> CommandResult:
         calls.append(("register", machine))
-        return SU.CommandResult([], 0)
+        return CommandResult([], 0)
 
     monkeypatch.setattr(self_update_tasks, "query_systemd_timer", query)
     monkeypatch.setattr(self_update_tasks, "register_systemd_timer", register)

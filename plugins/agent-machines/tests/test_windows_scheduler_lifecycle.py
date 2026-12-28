@@ -407,6 +407,7 @@ def test_restore_preserves_windows_self_update_machine(
         ))
         assert payload["ok"], payload
         outcome, = payload["resources"]
+        assert isinstance(outcome, dict)
         return outcome
 
     preview = run_restore(dry_run=True)
