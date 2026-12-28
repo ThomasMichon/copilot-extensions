@@ -21,7 +21,7 @@ def test_charter_boundary_is_delivered_as_bounded_always_applied_rule() -> None:
     "report the error and offer a bug report",
     "never auto-create an issue/PR",
     "or wait for upstream review, merge, release, or rollout",
-    "authorized recovery or installer-equivalent local repair",
+    "authorized supported recovery or installer-equivalent local repair",
     "Repair, reporting, and source publication are separate authorities",
     "normal/relevant tests, understood rebases, fork/PR delivery",
     "without generic prompts",

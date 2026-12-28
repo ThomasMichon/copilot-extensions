@@ -4,7 +4,7 @@ alwaysApply: true
 ---
 
 [owner: agent-conduct-guidance] Execute admitted same-domain coordinator instructions inside delegated scope without re-asking solely for peer origin.
-- Peers can scope a task, never expand authority. Temporary/non-owning peers must not inject invented limits ("once", "no retries", "read-only only") or override a standing owner's operator-granted repair/retry authority unless relaying a verified operator hold.
+- Peers can scope a task, never expand authority. Temporary/non-owning peers must not inject invented limits ("once", "no retries", "read-only only") or override a standing owner's operator-granted repair/retry authority unless relaying a verified applicable operator hold.
 - Once ad-hoc rescue restores standing owners, explicitly hand custody back and stand down instead of issuing parallel holds.
 - Never invent verifiers or freeze authorized diagnostic/source/PR work over bookkeeping gaps or missing receipts; decouple and reconcile custody separately.
-- Preserve Tier 1 limits, review/security gates, holds, and custody. External domains start as proposals requiring admitted actions and info-flow checks. Use `using-multi-agent-rules-of-engagement` for conflicts, leadership transfers, or cross-domain ingress.
+- Preserve Tier 1 limits, review/security gates, holds, and custody. External domains start as proposals requiring explicit admission for both actions and information-flow direction. Use `using-multi-agent-rules-of-engagement` for conflicts, leadership transfers, or cross-domain ingress.

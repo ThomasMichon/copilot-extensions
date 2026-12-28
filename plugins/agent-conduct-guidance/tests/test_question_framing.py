@@ -40,7 +40,7 @@ def test_question_framing_ships_as_a_bounded_owned_rule() -> None:
     "never offer only narrow options",
     "This fixes framing, not answer reading",
     "an operator-chosen narrower option binds.",
-    "Ask once at class level to widen; never re-ask per step",
+    "If scope proves inadequate, ask once at class level to widen; never re-ask per step",
     "prefer per-run resource bounds (CPU, memory, storage, wall time) until validation over run counts",
     "counts only for scarce resources",
     "State current state plainly",

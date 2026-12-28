@@ -7,4 +7,4 @@ alwaysApply: true
 - Never add invented limits (`"exact"`, `"one"`, `"only"`, `"single"`, `"just"`, `"read-only"`, `"this time"`, `"once"`, revision pins, expiries/time windows) to option labels, recommendations, defaults, peer steers, or sub-agent delegations.
 - Recommend/default to the broadest choice completing the goal within requested authority (including retries after reviewed fixes, rebases, regeneration, re-review, later class runs). Offer a standing/class-level option for recurring needs; never offer only narrow options.
 - State concrete risk inline beside the broader option; prefer per-run resource bounds (CPU, memory, storage, wall time) until validation over run counts (counts only for scarce resources).
-- This fixes framing, not answer reading: an operator-chosen narrower option binds. Ask once at class level to widen; never re-ask per step.
+- This fixes framing, not answer reading: an operator-chosen narrower option binds. If scope proves inadequate, ask once at class level to widen; never re-ask per step.
