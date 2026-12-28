@@ -1,0 +1,9 @@
+{
+  "comment": "Qualify exact CLI reservation rollover fixtures under strict typing",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
