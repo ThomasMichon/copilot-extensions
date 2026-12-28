@@ -108,6 +108,16 @@ class AcpPreferencesMixin:
         if not self._connection or not self._acp_session_id:
             return
         target_mode = self.preference_source == "target-settings"
+        if resuming and getattr(self, "resume_preferences", None):
+            from .resume_preferences import apply_verified_resume_preferences
+
+            await apply_verified_resume_preferences(
+                self, config_options, requested=self.resume_preferences,
+                target_mode=target_mode, before_effect=before_effect,
+            )
+            return
+        if isinstance(config_options, (list, tuple)):
+            self._verified_options = config_options
         if target_mode:
             self._preferences_ready = False
             self._verified_options = config_options
@@ -249,6 +259,8 @@ class AcpPreferencesMixin:
                                       "reason": "readback-unavailable"})
                     continue
                 if target_mode:
+                    self._verified_options = readback
+                else:
                     self._verified_options = readback
                 advertised = _config_index(readback, grouped=True)
                 readback_confirmed = True

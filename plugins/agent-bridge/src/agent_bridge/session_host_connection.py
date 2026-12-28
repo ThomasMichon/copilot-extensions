@@ -120,8 +120,8 @@ class _SessionHostConnectionMixin(
         remote_child_argv: list[str] | None = None,
         remote_cwd: str | None = None,
         load_session_id: str | None = None,
-        model: str | None = None,
-        effort: str | None = None,
+        model: str | None = None, effort: str | None = None,
+        resume_preferences: dict[str, str] | None = None,
         parity_fault_result: dict[str, Any] | None = None,
         prepared_local_launch: PreparedLocalLaunch | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
@@ -395,7 +395,7 @@ class _SessionHostConnectionMixin(
                 client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
             client = core.AcpClient(
                 on_event=on_acp_event, on_permission=permission_callback,
-                model_override=model, effort_override=effort,
+                model_override=model, effort_override=effort, resume_preferences=resume_preferences,
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
                 **client_opts,
             )

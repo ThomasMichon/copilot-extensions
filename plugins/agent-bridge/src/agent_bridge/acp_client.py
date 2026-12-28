@@ -292,27 +292,22 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             ]
             | None
         ) = None,
-        model_override: str | None = None,
-        effort_override: str | None = None,
-        preference_source: str = "caller-settings",
-        context_override: str | None = None,
+        model_override: str | None = None, effort_override: str | None = None,
+        resume_preferences: dict[str, str] | None = None,
+        preference_source: str = "caller-settings", context_override: str | None = None,
         target_preferences: dict[str, Any] | None = None,
         launch_preferences: dict[str, str] | None = None,
         confirmed_preferences: dict[str, str] | None = None,
-        provider_intent: bool = False,
-        local_target_settings: bool = False,
+        provider_intent: bool = False, local_target_settings: bool = False,
         repo_root: str | os.PathLike[str] | None = None,
         caller_preferences: dict[str, str] | None = None,
     ) -> None:
         self._on_event = on_event
         self._on_permission = on_permission
-        # Per-session model / reasoning-effort override (highest precedence over
-        # config-file / env / host-settings resolution in ``resolve_acp_model_config``).
-        # Set from ``agent-bridge create --model/--effort`` so a single session
-        # can run a chosen model regardless of the daemon's ambient default.
-        # See ``_apply_model_config``.
+        # Per-session model / reasoning-effort override (highest precedence).
         self.model_override = model_override
         self.effort_override = effort_override
+        self.resume_preferences: dict[str, str] = dict(resume_preferences or {})
         self._repo_root = repo_root
         self._pre_resolved_caller_preferences = dict(caller_preferences) if caller_preferences is not None else None
         self._initialize_preferences(

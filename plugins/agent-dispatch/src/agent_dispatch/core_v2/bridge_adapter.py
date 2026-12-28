@@ -94,6 +94,7 @@ class _CachedConnection:
     directory_replay_supported: bool = False
     managed_messages_supported: bool = False
     quiescent_stop_supported: bool | None = None
+    resume_preferences_supported: bool | None = None
 
 
 def resolve_bridge_config_dir(
@@ -764,61 +765,10 @@ class HttpKeyedBridgeClient:
         *,
         allow_already_active: bool = False,
     ) -> BridgeSessionRef:
-        """Resume a parked/stopped/disconnected-idle Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404.
+        """Resume a parked/stopped/disconnected-idle Bridge session in place; raise ``BridgeSessionNotFoundError`` on 404."""
+        from .bridge_resume import resume_session as _resume_session
 
-        When ``allow_already_active=True`` (used when probing an ``idle`` session whose
-        underlying client transport may or may not still be connected), an HTTP 409
-        explicitly reporting that the session is already ``idle`` or ``running`` is
-        treated as confirmation that the transport is live. Any other 409 conflict
-        still raises :class:`BridgeAdapterError`.
-        """
-        quoted = urllib.parse.quote(bridge_session_id, safe="")
-        allow_codes = frozenset({404, 409}) if allow_already_active else frozenset({404})
-        code, body = self._request_json(
-            "POST",
-            f"/api/v1/sessions/{quoted}/resume",
-            body={},
-            allow_statuses=allow_codes,
-            settle_404_on_discovered=True,
-        )
-        if code == 404:
-            raise BridgeSessionNotFoundError(
-                f"agent-bridge session {bridge_session_id!r} not found for resume"
-            )
-        if code == 409:
-            detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
-            lower_detail = detail.lower()
-            if (
-                "is idle, not stopped" in lower_detail
-                or "is running, not stopped" in lower_detail
-                or "is starting, not stopped" in lower_detail
-            ):
-                return BridgeSessionRef(session_id=bridge_session_id)
-            raise BridgeAdapterError(
-                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume rejected (409): {detail}"
-            )
-        if not isinstance(body, dict):
-            raise BridgeAdapterError(
-                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume returned invalid payload"
-            )
-        resolved_sid = str(body.get("session_id") or bridge_session_id)
-        resolved_wt = _extract_created_worktree_id(body)
-        raw_status = body.get("status")
-        resolved_state = (
-            "stopping"
-            if body.get("stopping") is True
-            else (
-                str(raw_status).strip().lower()
-                if isinstance(raw_status, str) and raw_status.strip()
-                else None
-            )
-        )
-        return BridgeSessionRef(
-            session_id=resolved_sid,
-            worktree_id=resolved_wt,
-            resume_queued=bool(body.get("resume_queued")),
-            state=resolved_state,
-        )
+        return _resume_session(self, bridge_session_id, allow_already_active=allow_already_active)
 
     def _require_managed_messages_capability(self) -> None:
         """Verify the Bridge daemon advertises receiver-deduplicated ``durable_managed_messages``."""

@@ -7,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from agent_remote_driver.session_preferences import PreferenceApplicationError
+
 from ..acquisition_contract import AcquisitionRefused
 from ..models import ResumeSessionRequest, SessionInfo
 from ..session_manager import (
@@ -39,11 +41,15 @@ async def resume_session(
             return JSONResponse({
                 **_session_info(session, mgr).model_dump(mode="json"), "retained_recovery": recovery,
             })
-        session = await mgr.resume_session(
-            session_id,
-            **({"worktree_writer": body.worktree_writer} if body and body.worktree_writer else {}),
-        )
-    except AcquisitionRefused as exc:
+        resume_kwargs: dict[str, Any] = {}
+        if body and body.worktree_writer:
+            resume_kwargs["worktree_writer"] = body.worktree_writer
+        if body and body.model is not None:
+            resume_kwargs["model"] = body.model
+        if body and body.effort is not None:
+            resume_kwargs["effort"] = body.effort
+        session = await mgr.resume_session(session_id, **resume_kwargs)
+    except (AcquisitionRefused, PreferenceApplicationError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DaemonDrainingError as exc:
         raise HTTPException(status_code=503, detail=str(exc))

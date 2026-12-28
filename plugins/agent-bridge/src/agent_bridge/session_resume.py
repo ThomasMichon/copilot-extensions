@@ -101,15 +101,11 @@ class _SessionResumeMixin:
     @_launch_tracked
     @session_writer
     async def resume_session(
-        self,
-        session_id: str,
-        permission_callback: Any | None = None,
-        *,
-        drain: bool = True,
-        allow_recreate: bool = False,
-        owner_native_resume: bool = False,
+        self, session_id: str, permission_callback: Any | None = None, *,
+        drain: bool = True, allow_recreate: bool = False, owner_native_resume: bool = False,
         acquisition_launch: AcquisitionLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
+        model: str | None = None, effort: str | None = None,
     ) -> Session:
         """Recover a stopped session or an idle session with a lost transport.
 
@@ -147,14 +143,19 @@ class _SessionResumeMixin:
         from .retained_session_recovery import require_resume
 
         require_resume(self, session)
+        from .resume_preferences import normalize_resume_preferences
+
+        requested_prefs = normalize_resume_preferences(model, effort)
         if recovery_operation is not None:
             recovery_operation.require_current()
-            if drain or allow_recreate or not owner_native_resume or acquisition_launch is not None:
-                raise ValueError("Retained recovery cannot drain, recreate or change launch owners")
+            if drain or allow_recreate or not owner_native_resume or acquisition_launch is not None or requested_prefs:
+                raise ValueError("Retained recovery cannot drain, recreate, override preferences or change launch owners")
 
         from .acquisition_launch_owner import require_resume_owner
         require_resume_owner(self, session, acquisition_launch, drain=drain, allow_recreate=allow_recreate)
-        if (queued := _maybe_queue_resume_after_stop(
+        if requested_prefs and getattr(session, "stopping", False):
+            raise ValueError(f"Session {session_id} is stopping; retry resume with preference override after stop settles")
+        if not requested_prefs and (queued := _maybe_queue_resume_after_stop(
             self, session, permission_callback=permission_callback, drain=drain, allow_recreate=allow_recreate,
             owner_native_resume=owner_native_resume, acquisition_launch=acquisition_launch,
             recovery_operation=recovery_operation,
@@ -167,34 +168,35 @@ class _SessionResumeMixin:
             return cast(Session, await self._resume_session_admitted(
                 session_id, permission_callback, drain=drain, allow_recreate=allow_recreate,
                 owner_native_resume=owner_native_resume, hosting_fence=hosting_fence,
-                acquisition_launch=acquisition_launch,
-                recovery_operation=recovery_operation,
+                acquisition_launch=acquisition_launch, recovery_operation=recovery_operation,
+                model=model, effort=effort,
             ))
 
     @admitted_recovery
     @guarded_resume
     @observed
     async def _resume_session_admitted(
-        self,
-        session_id: str,
-        permission_callback: Any | None = None,
-        *,
-        drain: bool = True,
-        allow_recreate: bool = False,
-        owner_native_resume: bool = False,
-        hosting_fence: SessionHostingFence,
-        acquisition_launch: AcquisitionLaunchOwner | None = None,
+        self, session_id: str, permission_callback: Any | None = None, *,
+        drain: bool = True, allow_recreate: bool = False, owner_native_resume: bool = False,
+        hosting_fence: SessionHostingFence, acquisition_launch: AcquisitionLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
+        model: str | None = None, effort: str | None = None,
     ) -> Session:
         """Observe admitted recovery; retain fresh checks at later effect boundaries."""
         self = cast("SessionManager", self)
         from .hosting_policy import require_session_hosting, require_target_hosting
+        from .resume_preferences import (
+            apply_live_session_preferences, normalize_resume_preferences, persist_session_overrides,
+        )
 
+        requested_prefs = normalize_resume_preferences(model, effort)
         session_id = self._resolve_ref(session_id) or session_id
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
         if session.target.type == "remote-acp":
+            if requested_prefs:
+                raise ValueError("Resume preference overrides are not supported for remote-acp sessions")
             if session.agent_name is None:
                 raise ValueError("Remote ACP resume requires its retained agent")
             from .remote_acp_sessions import connect_remote_session
@@ -268,6 +270,11 @@ class _SessionResumeMixin:
                 and (session.client is None or not session.client.is_running)
                 and (session._prompt_task is None or session._prompt_task.done())
             )
+            if requested_prefs and session.status == SessionStatus.IDLE and not disconnected_idle:
+                await apply_live_session_preferences(session, requested_prefs)
+                persist_session_overrides(self._db, session, model=model, effort=effort)
+                session.touch()
+                return session
             if not disconnected_idle and session.status != SessionStatus.STOPPED and not (
                 allocation_recovery and session.status == SessionStatus.FAILED
             ):
@@ -378,6 +385,9 @@ class _SessionResumeMixin:
                 ) and await self._try_reattach_live_host(
                     session, permission_callback=permission_callback)
             if reattached:
+                if requested_prefs:
+                    await apply_live_session_preferences(session, requested_prefs)
+                    persist_session_overrides(self._db, session, model=model, effort=effort)
                 await register_retained_native()
                 log.info(
                     "Session %s (%s) resumed by reattaching to its live "
@@ -465,14 +475,13 @@ class _SessionResumeMixin:
                                 mcp_servers=session.mcp_servers,
                                 load_session_id=session.acp_session_id,
                                 model=session.model_override, effort=session.effort_override,
-                                **host_options,
+                                resume_preferences=requested_prefs or None, **host_options,
                             )
                         else:
                             host_result = await self._resume_via_new_remote_host(
-                                session,
-                                on_acp_event=on_acp_event,
-                                permission_callback=permission_callback,
-                                load_existing=load_existing,
+                                session, on_acp_event=on_acp_event,
+                                permission_callback=permission_callback, load_existing=load_existing,
+                                resume_preferences=requested_prefs or None,
                             )
                     resumed_acp_id = (
                         host_result[1] if host_result is not None else None
@@ -486,10 +495,9 @@ class _SessionResumeMixin:
                             await self._retire_before_owned_spawn(session)
                             agent_proc = await core.spawn(session.target)
                         client = core.AcpClient(
-                            on_event=on_acp_event,
-                            on_permission=permission_callback,
-                            model_override=session.model_override,
-                            effort_override=session.effort_override,
+                            on_event=on_acp_event, on_permission=permission_callback,
+                            model_override=session.model_override, effort_override=session.effort_override,
+                            resume_preferences=requested_prefs or None,
                             **client_preferences(session.target, self._db, session_id),
                         )
                         from .retained_session_recovery import permission_held
@@ -536,6 +544,8 @@ class _SessionResumeMixin:
                             resumed_acp_id,
                         )
 
+                    if requested_prefs:
+                        persist_session_overrides(self._db, session, model=model, effort=effort)
                     publish(session, client=client)
                     await register_retained_native()
                     publish(session, status=SessionStatus.IDLE)
@@ -574,6 +584,19 @@ class _SessionResumeMixin:
                                 "code": exc.code, "reason": str(exc),
                             })
                         log.warning("Session %s resume refused: %s", session_id, exc)
+                        raise
+                    from agent_remote_driver.session_preferences import PreferenceApplicationError
+
+                    if isinstance(exc, PreferenceApplicationError):
+                        from .acp_diagnostics import teardown_failed_resume_client
+
+                        if acquisition_launch is None and recovery_operation is None:
+                            cleaned = True
+                            await teardown_failed_resume_client(
+                                client, session=session, db=self._db, proc=getattr(agent_proc, "proc", None),
+                            )
+                        publish(session, status=SessionStatus.STOPPED)
+                        self._db.update_session_status(session_id, SessionStatus.STOPPED.value, time.time())
                         raise
                     if isinstance(exc, LaunchRefusedError):
                         # The host's launch policy refused: a deliberate,
