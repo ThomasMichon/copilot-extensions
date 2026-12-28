@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from pathlib import Path
+import time
 from typing import NoReturn
 
 import pytest
@@ -88,7 +89,7 @@ def test_uncovered_server_classification_respects_observation_deadline(
         inspected.append(pid)
         return "__warm__"
 
-    monkeypatch.setattr(reader.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
     monkeypatch.setattr(native, "servers", lambda: servers)
     monkeypatch.setattr(native, "classify_uncovered_server", classify)
     with pytest.raises(MuxObservationUnavailable) as caught:
