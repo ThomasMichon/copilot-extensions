@@ -988,6 +988,31 @@ test("intentional mute suppresses pending-input hooks", async () => {
   ), undefined);
 });
 
+test("held exact-session legacy message and recovered unknown retained receipt emit no post-tool notice", async () => {
+  const input = { sessionId: "native-a" };
+  const invocation = { sessionId: "native-a" };
+
+  const legacy = await load(undefined, 51, {
+    inboxMessages: [{
+      id: 9, body: "exact body", sender: "peer", kind: "prompt", delivery: "steer",
+      exact_session: true, original_session_id: "different-session",
+    }],
+  });
+  assert.equal(legacy.sends.length, 0);
+  assert.equal(legacy.joined.hooks.onPostToolUse(input, invocation), undefined);
+
+  const retainedUnknown = await load("1", 51, {
+    retainedReceipts: [{
+      session_id: "native-a", message_id: 12, handoff_id: "handoff-12",
+      consumer: { session_id: "native-a", incarnation: "prior-incarnation" },
+      stage: "unknown", delivery: "queue",
+      admitted_at: 1, handoff_started_at: 2, sdk_accepted_at: null, consumed_at: null,
+    }],
+  });
+  assert.equal(retainedUnknown.sends.length, 0);
+  assert.equal(retainedUnknown.joined.hooks.onPostToolUse(input, invocation), undefined);
+});
+
 for (const eventFailure of ["http", "throw"]) {
   test(`root-input receipt survives a failed event POST (${eventFailure}) without another send`, async () => {
     const f = await load(undefined, 51, { eventFailure });
