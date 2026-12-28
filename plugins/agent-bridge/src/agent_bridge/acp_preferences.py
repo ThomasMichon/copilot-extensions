@@ -109,11 +109,19 @@ class AcpPreferencesMixin:
             return
         target_mode = self.preference_source == "target-settings"
         if getattr(self, "resume_preferences", None):
-            from .resume_preferences import apply_verified_resume_preferences
+            import time
+            from .resume_preferences import (
+                _LIVE_RESUME_PREFERENCES_TIMEOUT_S,
+                apply_verified_resume_preferences,
+            )
 
+            pref_timeout = float(
+                getattr(self, "_resume_preferences_timeout_s", _LIVE_RESUME_PREFERENCES_TIMEOUT_S)
+            )
             await apply_verified_resume_preferences(
                 self, config_options, requested=self.resume_preferences,
                 target_mode=target_mode, before_effect=before_effect,
+                deadline=time.monotonic() + pref_timeout,
             )
             return
         if isinstance(config_options, (list, tuple)):

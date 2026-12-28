@@ -186,7 +186,8 @@ class _SessionResumeMixin:
         self = cast("SessionManager", self)
         from .hosting_policy import require_session_hosting, require_target_hosting
         from .resume_preferences import (
-            apply_live_session_preferences, normalize_resume_preferences, persist_session_overrides,
+            apply_live_session_preferences, bound_resume_preferences_timeout,
+            normalize_resume_preferences, persist_session_overrides,
         )
 
         requested_prefs = normalize_resume_preferences(model, effort)
@@ -512,6 +513,8 @@ class _SessionResumeMixin:
                                 )
                             base_cwd = _venue_workspace_cwd(session.target) or session.target.cwd or _default_cwd(session.target)
                             effective_cwd = _effective_session_cwd(session.target, base_cwd) or base_cwd
+                            if requested_prefs:
+                                bound_resume_preferences_timeout(client, self._timeouts.session_new)
                             if session.acp_session_id:
                                 with phase("native-session-load"):
                                     await asyncio.wait_for(

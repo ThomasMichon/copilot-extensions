@@ -55,6 +55,7 @@ class _FakeBridge:
         self._model = model
         self._effort = effort
         self.statuses: dict[str, Any] = {}
+        self.receipts: dict[tuple[str, str], dict[str, Any]] = {}
         self.ensure_calls: list[dict[str, Any]] = []
         self.park_calls: list[tuple[str, bool]] = []
         self.resume_calls: list[str] = []
@@ -64,6 +65,7 @@ class _FakeBridge:
         self.next_ensure_error: Exception | None = None
         self.park_raises_busy = False
         self.send_error_once: Exception | None = None
+        self.accept_before_send_error_once: bool = False
 
     def ensure_session(
         self,
@@ -138,6 +140,14 @@ class _FakeBridge:
         )
         return types_mod.BridgeSessionRef(session_id=bridge_session_id, worktree_id=None)
 
+    def get_managed_message_receipt(
+        self,
+        bridge_session_id: str,
+        *,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        return self.receipts.get((bridge_session_id, idempotency_key))
+
     def submit_prompt(
         self,
         bridge_session_id: str,
@@ -151,7 +161,31 @@ class _FakeBridge:
         if self.send_error_once is not None:
             err = self.send_error_once
             self.send_error_once = None
+            if self.accept_before_send_error_once:
+                self.accept_before_send_error_once = False
+                if idempotency_key is not None:
+                    self.receipts[(bridge_session_id, idempotency_key)] = {
+                        "session_id": bridge_session_id,
+                        "idempotency_key": idempotency_key,
+                        "delivery_state": "handoff_committed",
+                        "duplicate": True,
+                    }
+                self.send_calls.append((bridge_session_id, prompt))
+                self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
+                    session_id=bridge_session_id,
+                    state="running",
+                    pending_queue_count=0,
+                    quiescent=False,
+                    busy_reasons=("running_turn",),
+                )
             raise err
+        if idempotency_key is not None:
+            self.receipts[(bridge_session_id, idempotency_key)] = {
+                "session_id": bridge_session_id,
+                "idempotency_key": idempotency_key,
+                "delivery_state": "handoff_committed",
+                "duplicate": False,
+            }
         self.send_calls.append((bridge_session_id, prompt))
         self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
             session_id=bridge_session_id,
@@ -523,15 +557,30 @@ def test_supervisor_defers_follow_up_delivery_for_overrides_until_idle_verificat
         assert row is not None and row.status is Status.QUEUED
 
     # Once idle, SupervisorV2 verifies preferences via resume_session(..., allow_already_active=True)
-    # and only then delivers the follow-up prompt.
+    # and only then delivers the follow-up prompt. Simulate Bridge accepting the keyed
+    # send (worker starts running + receipt recorded) followed by a lost HTTP response!
     bridge.statuses[sid] = types_mod.BridgeSessionStatus(
         session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
     )
+    bridge.accept_before_send_error_once = True
+    bridge.send_error_once = models.BridgeAdapterError("connection reset after accept")
     sup.run_cycle(now=130.0)
     assert bridge.resume_calls == [sid]
     assert bridge.resume_kwargs == [{"allow_already_active": True, "dedup_key": None}]
     assert len(bridge.send_calls) == 1
     assert bridge.send_calls[0][0] == sid
     assert "re-review head abc123" in bridge.send_calls[0][1]
+    # Lost response left task QUEUED/pending_delivery while worker is already running.
+    row = store.get_task(task.id)
+    assert row is not None and row.status is Status.QUEUED
+    assert row.pending_delivery_key is not None
+    assert bridge.statuses[sid].state == "running"
+
+    # Next eligible cycle MUST reconcile the existing receipt while worker is running instead
+    # of blocking on idle-only preference verification or sending a duplicate prompt.
+    sup.run_cycle(now=200.0)
+    assert len(bridge.resume_calls) == 1
+    assert len(bridge.send_calls) == 1
     row = store.get_task(task.id)
     assert row is not None and row.status is Status.STARTED
+    assert row.pending_delivery_key is None

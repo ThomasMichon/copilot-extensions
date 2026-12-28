@@ -35,6 +35,15 @@ CAPABILITY = "resume_preferences"
 CAPABILITY_VERSION = 1
 _LIVE_RESUME_PREFERENCES_TIMEOUT_S = 30.0
 
+
+def bound_resume_preferences_timeout(client: Any, outer_timeout: float) -> None:
+    """Cap fresh-child preference configuration strictly inside the outer startup deadline."""
+    setattr(
+        client,
+        "_resume_preferences_timeout_s",
+        min(_LIVE_RESUME_PREFERENCES_TIMEOUT_S, max(0.05, float(outer_timeout) * 0.5)),
+    )
+
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PREF_LEN = 200
 

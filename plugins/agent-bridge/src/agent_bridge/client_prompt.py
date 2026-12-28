@@ -11,6 +11,24 @@ from .session_status import SessionStatus
 
 
 class PromptClientMixin(_Base):
+    def get_managed_message_receipt(
+        self, session_id: str, *, idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        """Read an existing durable managed-message receipt without enqueueing new input."""
+        from urllib.parse import quote, urlencode
+        from .client import BridgeClientError
+
+        query = urlencode({"idempotency_key": idempotency_key})
+        try:
+            result = self._request(
+                "GET", f"/api/v1/sessions/{quote(session_id, safe='')}/messages/receipt?{query}",
+            )
+        except BridgeClientError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return result if isinstance(result, dict) else None
+
     def submit_managed_message(
         self, session_id: str, prompt: str, *, idempotency_key: str,
         caller_id: str | None = None, expected_native_session_id: str | None = None,

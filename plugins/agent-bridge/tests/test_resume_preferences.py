@@ -816,3 +816,38 @@ async def test_live_resume_preferences_timeout_bounds_rpc_and_does_not_replay_ro
     assert len(fallback_events) == 1
     fallbacks = fallback_events[0]["fallbacks"]
     assert isinstance(fallbacks, list) and fallbacks[0]["reason"] == "rpc-timeout"
+
+
+@pytest.mark.asyncio
+async def test_fresh_child_resume_bounds_hanging_preference_rpc_as_preference_error() -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def hanging_set_config_option(
+        *, config_id: str, session_id: str, value: str,
+    ) -> Any:
+        del session_id
+        calls.append((config_id, value))
+        await asyncio.sleep(5.0)
+        return None
+
+    client, events, conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "reasoning_effort": "low"},
+        resume_preferences={"model": "gpt-6.2-sol"},
+    )
+    conn.set_config_option = hanging_set_config_option  # type: ignore[method-assign]
+    setattr(client, "_resume_preferences_timeout_s", 0.05)
+
+    initial = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "low", ["low", "high"]),
+    ]
+    # Fresh-child resume must raise terminal PreferenceApplicationError (HTTP 409),
+    # not a plain TimeoutError that would trigger session retries or HTTP 504.
+    with pytest.raises(PreferenceApplicationError, match="timed out with unknown live effects"):
+        await client._apply_model_config(initial, resuming=True)
+    assert calls == [("model", "gpt-6.2-sol")]
+    assert client._verified_options is None
+    fallback_events = [payload for name, payload in events if name == "model_fallback"]
+    assert len(fallback_events) == 1
+    fallbacks = fallback_events[0]["fallbacks"]
+    assert isinstance(fallbacks, list) and fallbacks[0]["reason"] == "rpc-timeout"

@@ -78,6 +78,13 @@ def test_resume_worker_keyed_verifies_model_effort_before_first_send(
                 stdout=json.dumps({"session_id": "s1", "status": "idle", "client_running": True}),
                 stderr="",
             )
+        if "--managed-message-receipt" in argv:
+            order.append("receipt_probe")
+            return subprocess.CompletedProcess(
+                argv, 4,
+                stdout=json.dumps({"found": False, "session_id": "s1", "idempotency_key": "idem-1"}),
+                stderr="",
+            )
         if "show" in argv or "status" in argv:
             order.append("probe")
             return subprocess.CompletedProcess(
@@ -119,9 +126,10 @@ def test_resume_worker_keyed_verifies_model_effort_before_first_send(
         effort="high",
     )
     assert ok is True
-    assert order[0].startswith("resume:")
-    assert "--model gpt-6.2-sol --effort high" in order[0]
-    assert order[1] == "send"
+    assert order[0] == "receipt_probe"
+    assert order[1].startswith("resume:")
+    assert "--model gpt-6.2-sol --effort high" in order[1]
+    assert order[2] == "send"
 
 
 def test_resume_worker_keyed_refuses_send_when_override_resume_ambiguous_or_refused(
@@ -336,3 +344,54 @@ def test_v2_resume_defers_transient_busy_or_stopping_409_and_keeps_unsupported_f
         adapter.resume_session("stopping", allow_already_active=True)
     with pytest.raises(BridgeAdapterError, match="not-offered"):
         adapter.resume_session("badmodel", allow_already_active=True)
+
+
+def test_v1_resume_worker_keyed_reconciles_existing_receipt_before_idle_preference_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.startup import StartupTimeouts
+    from agent_dispatch import bridge_continuation_cli as cli
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_capture(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        del timeout
+        seen_cmds.append(list(argv))
+        if "--managed-message-receipt" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "found": True,
+                    "session_id": "s1",
+                    "idempotency_key": "k-1",
+                    "delivery_state": "handoff_committed",
+                    "duplicate": True,
+                }),
+                stderr="",
+            )
+        if "status" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"session_id": "s1", "status": "running", "client_running": True}),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected capture command: {argv}")
+
+    def fail_startup(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("must not resend prompt when existing receipt is already reconciled")
+
+    monkeypatch.setattr("agent_dispatch.procutil.run_background_capture", fake_capture)
+    ok = cli.resume_worker_keyed(
+        ["agent-bridge"],
+        "s1",
+        "follow-up prompt",
+        idempotency_key="k-1",
+        policy=StartupTimeouts(communication=10.0, process=30.0),
+        run_startup_fn=fail_startup,
+        unavailable_exc=RuntimeError,
+        model="gpt-6.2-sol",
+        effort="high",
+    )
+    assert ok is True
+    assert any("--managed-message-receipt" in cmd for cmd in seen_cmds)
+    assert not any("resume" in cmd for cmd in seen_cmds)

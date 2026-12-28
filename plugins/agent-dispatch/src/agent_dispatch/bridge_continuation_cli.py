@@ -267,6 +267,36 @@ def _ensure_continuation_recipient_awake(
     )
 
 
+def _probe_managed_message_receipt(
+    exe: list[str],
+    session_id: str,
+    *,
+    idempotency_key: str,
+    timeout: float,
+) -> dict[str, object] | None:
+    """Read an existing durable managed-message receipt without enqueueing new input."""
+    from .procutil import run_background_capture
+
+    probed = run_background_capture(
+        [*exe, "--json", "status", session_id, "--managed-message-receipt", idempotency_key],
+        timeout=timeout,
+    )
+    if probed is None or probed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(probed.stdout or "")
+    except ValueError:
+        return None
+    if (
+        isinstance(payload, dict)
+        and payload.get("found") is True
+        and payload.get("session_id") == session_id
+        and payload.get("idempotency_key") == idempotency_key
+    ):
+        return payload
+    return None
+
+
 def resume_worker_keyed(
     exe: list[str],
     session_id: str,
@@ -284,6 +314,24 @@ def resume_worker_keyed(
 
     has_pref_override = bool(model or effort)
     if has_pref_override:
+        existing = _probe_managed_message_receipt(
+            exe,
+            session_id,
+            idempotency_key=idempotency_key,
+            timeout=min(policy.communication, policy.process),
+        )
+        if existing is not None:
+            delivery_state = existing.get("delivery_state")
+            if delivery_state in {"queued", "handoff_committed"}:
+                _ensure_continuation_recipient_awake(
+                    exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
+                    model=model, effort=effort,
+                )
+                return True
+            raise unavailable_exc(
+                f"Bridge continuation receipt {idempotency_key!r} on {session_id} ended in "
+                f"terminal state {delivery_state!r}; replacement is not authorized"
+            )
         wake = strict_resume_dormant_session(
             exe, session_id, timeout=min(policy.process, 180.0), model=model, effort=effort,
         )
