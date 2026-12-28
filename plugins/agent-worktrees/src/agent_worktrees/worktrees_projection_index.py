@@ -1,4 +1,4 @@
-"""Writer-built Worktrees selectors; point reads never enumerate a roster."""
+"""Durable roster schema and writer-built Worktrees selectors."""
 
 from __future__ import annotations
 
@@ -9,6 +9,27 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+PROJECTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS worktrees_projection_owner (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    generation TEXT NOT NULL,
+    writer_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worktrees_projection_head (
+    project TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL,
+    generation TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    observed_at REAL NOT NULL,
+    row_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worktrees_projection_row (
+    project TEXT NOT NULL,
+    worktree_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (project, worktree_id)
+);
+"""
 INDEX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS worktrees_projection_scope (
     project TEXT NOT NULL,

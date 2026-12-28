@@ -23,6 +23,7 @@ from typing import Any
 from . import app_footprint, worktrees_observation_contract as observations
 from .worktrees_projection_index import (
     INDEX_SCHEMA,
+    PROJECTION_SCHEMA,
     IndexDiff,
     ProjectionError,
     ProjectionOwnershipChanged,
@@ -42,6 +43,7 @@ ROW_FIELDS = frozenset("""
 id branch path repo machine platform machine_identity_version environment execution_machine
 status started_at title resume_count
 last_resumed_at codename creation_nonce session_count last_session_id head_session_id head_yielded execution_leg
+turn_state last_activity_at undelivered_inbox_depth turn_state_source
 execution_leg_live completed_at kind owner interface origin checkout_managed checkout_present
 picker_hidden agent_bound bound_agent dispatch_attempt active_effort charter follow_up paused startup_policy recovery_candidate startup_pending_auth
 sparse_mode sparse_paths
@@ -69,7 +71,7 @@ mux_observation_unavailable session_lock_observation_unavailable
 """.split())
 _INT_FIELDS = frozenset("""
 resume_count session_count controller_revision ahead behind dirty mux_clients
-turn_count pr_count claims_link_count machine_identity_version
+turn_count pr_count claims_link_count machine_identity_version undelivered_inbox_depth
 """.split())
 _OBJECT_FIELDS = frozenset("""
 execution_leg dispatch_attempt active_effort charter reciprocal_relation
@@ -83,27 +85,6 @@ _HISTORY_FIELDS = frozenset({
     "resources", "prs", "profile_assignments", "sessions", "handoffs",
     "journal", "history", "events", "ledger", "claims_graph",
 })
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS worktrees_projection_owner (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    generation TEXT NOT NULL,
-    writer_id TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS worktrees_projection_head (
-    project TEXT PRIMARY KEY,
-    schema_version INTEGER NOT NULL,
-    generation TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    observed_at REAL NOT NULL,
-    row_count INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS worktrees_projection_row (
-    project TEXT NOT NULL,
-    worktree_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (project, worktree_id)
-);
-"""
 
 
 def _identity(value: object, *, name: str) -> str:
@@ -359,7 +340,7 @@ class WorktreesProjection:
                         # Brand-new empty DB enables INCREMENTAL in O(1) with no VACUUM.
                         conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     conn.execute("PRAGMA journal_mode=WAL")
-                    conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+                    conn.executescript(PROJECTION_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
                     conn.execute("BEGIN IMMEDIATE")
                     if authority_check is not None and not authority_check():
                         raise ProjectionUnavailable("projection publisher is no longer elected")
@@ -769,7 +750,7 @@ class WorktreesProjection:
     ) -> bool:
         if ensure_schema:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+            conn.executescript(PROJECTION_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
         if authority_check is not None and not authority_check():
             raise ProjectionUnavailable("projection publication is no longer elected")
