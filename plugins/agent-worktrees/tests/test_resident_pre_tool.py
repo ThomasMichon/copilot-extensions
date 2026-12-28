@@ -10,6 +10,7 @@ import sys
 from typing import Any, NoReturn
 
 import pytest
+from machine_transport import detect_platform
 
 PLUGIN = Path(__file__).resolve().parents[1]
 
@@ -64,7 +65,7 @@ def test_resident_pre_tool_contract(case: str, tmp_path: Path) -> None:
             "projects:\n  fixture: {}\n", encoding="utf-8",
         )
         (home / ".agent-worktrees" / "repos.yaml").write_text(
-            json.dumps({"repos": {"fixture": {"windows" if os.name == "nt" else "linux": str(home)}}}),
+            json.dumps({"repos": {"fixture": {detect_platform(): str(home)}}}),
             encoding="utf-8",
         )
         (home / ".agent-worktrees" / "config.yaml").write_text(

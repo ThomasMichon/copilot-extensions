@@ -1,0 +1,9 @@
+{
+  "comment": "Use the detected execution platform in Worktrees admission test registries.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

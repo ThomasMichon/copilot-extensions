@@ -20,6 +20,7 @@ from typing import Any, Callable, NoReturn
 
 import pytest
 from agent_procutil import no_window_kwargs
+from machine_transport import detect_platform
 from native_rpc_fixture import (
     PHASE_BUFFER_WRITER, RPC_DETAIL_PHASES, RPC_PHASES, SHARED_PHASE_BUFFER_WRITER,
     instrument_native_transport,
@@ -1105,7 +1106,7 @@ def fixture_project(tmp_path: Path) -> tuple[Path, Path]:
     (registry / "projects.yaml").write_text('projects:\n  example:\n    config_dir: "~/.example"\n')
     (registry / "repos.yaml").write_text(
         "repos:\n  example:\n    class: worktree\n"
-        + f"    {'windows' if os.name == 'nt' else 'linux'}: {json.dumps(str(anchor))}\n"
+        + f"    {detect_platform()}: {json.dumps(str(anchor))}\n"
     )
     return anchor, registry
 
@@ -1213,9 +1214,8 @@ def test_admission_shares_kernel_and_container_platform_detection(
     from types import SimpleNamespace
 
     module = load("managed_session")
+    anchor, registry = fixture_project(tmp_path)
     if implementation == "runtime":
-        from machine_transport import detect_platform
-
         monkeypatch.setattr(module, "detect_platform", detect_platform)
     detector = sys.modules[module.detect_platform.__module__]
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -1250,7 +1250,6 @@ def test_admission_shares_kernel_and_container_platform_detection(
             raise AssertionError(f"unexpected proc read: {self.path}")
 
     monkeypatch.setattr(detector, "Path", Probe)
-    anchor, registry = fixture_project(tmp_path)
     other = tmp_path / "other"
     selected = "wsl" if substrate in {"wsl", "unconfirmed"} else "linux"
     paths = {name: str(anchor if name == selected else other) for name in ("windows", "linux", "wsl")}
@@ -1455,7 +1454,7 @@ def test_commented_yaml_ownership_paths_preserve_quotes_hashes_and_indentation(
     stale, registry = fixture_project(tmp_path)
     current = fixture_checkout(tmp_path / "current # retained")
     if source == "registry":
-        path, field = registry / "repos.yaml", "windows" if os.name == "nt" else "linux"
+        path, field = registry / "repos.yaml", detect_platform()
     else:
         path, field = tmp_path / ".example" / "config.yaml", "anchor"
         path.parent.mkdir()
@@ -1564,8 +1563,7 @@ def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path:
     (registry / "projects.yaml").write_text((legacy / "projects.yaml").read_text())
     remote = "https://github.com:443/Example/Repository.git"
     (registry / "repos.yaml").write_text(json.dumps({
-        "repos": {"example": {"remote": remote,
-                              "windows" if os.name == "nt" else "linux": str(anchor)}},
+        "repos": {"example": {"remote": remote, detect_platform(): str(anchor)}},
     }))
     fixtures._select(monkeypatch, context, payload_root)
     identity = project_state._identity("example", remote=remote)
