@@ -2,14 +2,14 @@
   "baselines": {
     "all_plugins": {
       "agents_chars": 2325,
-      "rules_bytes": 22908,
+      "rules_bytes": 22914,
       "skills_formatted_chars": 15452,
-      "total_bytes": 40685
+      "total_bytes": 40691
     },
     "default_enabled": {
-      "rules_bytes": 18863,
+      "rules_bytes": 18869,
       "skills_formatted_chars": 14134,
-      "total_bytes": 34082
+      "total_bytes": 34088
     },
     "plugins": {
       "agent-conduct-guidance": {
@@ -27,9 +27,9 @@
         "skills_formatted_chars": 1578
       },
       "agent-worktrees": {
-        "rules_bytes": 2429,
+        "rules_bytes": 2435,
         "skills_formatted_chars": 1531,
-        "total_bytes": 3960
+        "total_bytes": 3966
       },
       "ai-attribution": {
         "rules_bytes": 887
