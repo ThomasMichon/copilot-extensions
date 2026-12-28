@@ -2219,6 +2219,28 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
             assert r_reg_alias.json()["detail"]["code"] == "session_teardown_active"
             still_bound = live_state.get_live_session_exact(tmp_db, "s-rpend-new")
             assert still_bound is not None and still_bound["worktree_id"] == "wt-rpend"
+
+            # /mode producer AND status_notices.deliver_notice MUST also respect the retirement fence!
+            r_mode_fenced = api.post(
+                "/api/v1/live-sessions/s-rpend-new/mode",
+                json={"mode": "autopilot", "sender": "peer"},
+            )
+            assert r_mode_fenced.status_code == 409
+            assert r_mode_fenced.json()["detail"]["code"] == "session_teardown_active"
+
+            from agent_bridge import status_notices
+
+            tmp_db.execute_write(
+                "INSERT INTO bridge_status_subscriptions "
+                "(id, generation, watcher, selection, acked, unread, notice_epoch, notice_id, notice_error) "
+                "VALUES (?, 'g1', ?, '{}', 0, 1, 1, NULL, NULL)",
+                ("sub-fenced-1", "s-rpend-new"),
+            )
+            assert status_notices.deliver_notice(tmp_db, "sub-fenced-1") is None
+            sub_check = tmp_db.execute_read(
+                "SELECT notice_id FROM bridge_status_subscriptions WHERE id=?", ("sub-fenced-1",),
+            )
+            assert sub_check and sub_check[0]["notice_id"] is None
         # Keyed retry through old alias preserves original target identity (no idempotency_conflict!).
         r_key1 = api.post(
             "/api/v1/live-sessions/s-rpend-old/messages",
