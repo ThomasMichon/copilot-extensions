@@ -144,10 +144,18 @@ def conflicting_core_v2_exclusive_holder(
             " WHERE sc.task_id = other.id AND sc.blocks_claim = 1)"
         )
     if _table_exists(conn, "v2_task_refresh_requests"):
+        att_guard = (
+            " AND EXISTS (SELECT 1 FROM task_attachments a "
+            "   WHERE a.task_id = other.id AND a.detached_at IS NULL)"
+            if has_att
+            else ""
+        )
         clauses.append(
-            "EXISTS (SELECT 1 FROM v2_task_refresh_requests rr "
-            " WHERE rr.task_id = other.id "
-            "   AND rr.phase IN ('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming'))"
+            "(other.status IN ('queued', 'claimed', 'started', 'suspended')"
+            f"{att_guard}"
+            " AND EXISTS (SELECT 1 FROM v2_task_refresh_requests rr "
+            "   WHERE rr.task_id = other.id "
+            "     AND rr.phase IN ('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming')))"
         )
     row = conn.execute(
         "SELECT other.id FROM tasks other "  # noqa: S608
@@ -267,8 +275,7 @@ def enqueue_core_v2_inbox_and_wake(
     if wake_suspended and status == "suspended":
         refresh_barrier = False
         if (
-            kind != "closeout"
-            and "monitor_kind" in task_cols
+            "monitor_kind" in task_cols
             and _table_exists(conn, "v2_task_refresh_requests")
         ):
             mk_row = conn.execute(

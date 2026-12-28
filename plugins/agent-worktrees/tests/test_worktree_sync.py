@@ -824,3 +824,60 @@ def test_sync_stream_real_parser_process_retains_pair_result(tmp_path: Path) -> 
     assert terminal["type"] == "done"
     assert terminal["result"]["ok"] and terminal["result"]["plugins"] == "ready"
     assert len(terminal["result"]["pair_results"]) == 2
+
+
+def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = _make_repo(tmp_path)
+    wt_dir = tmp_path / "wt-unpaired"
+    shutil.copytree(repo_dir, wt_dir)
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-unpaired",
+        branch="worktree/wt-unpaired",
+        worktree_path=str(wt_dir),
+        repo="demo",
+        machine="test",
+        platform=cast(Callable[[], str], getattr(cfg, "detect_platform"))(),
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+    )
+    yaml_path = tracking_dir / "wt-unpaired.yaml"
+    yaml_path.write_text("id: wt-unpaired\n", encoding="utf-8")
+
+    fake_repo = SimpleNamespace(remote="origin", anchor=repo_dir, default_branch="main")
+    fake_cfg = SimpleNamespace(default_repo=fake_repo)
+    monkeypatch.setattr(cfg, "load_config", lambda: fake_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a: tracking_dir)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: rec)
+    monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: True)
+
+    def _boom(_remote: str, cwd: Path | None = None) -> None:
+        raise git_ops.GitError(["git", "fetch"], 128, "network unreachable")
+
+    monkeypatch.setattr(git_ops, "fetch", _boom)
+    monkeypatch.setattr(
+        sessions,
+        "scan_sessions_fast",
+        lambda _recs: SimpleNamespace(unavailable_paths=set()),
+    )
+    monkeypatch.setattr(worktree_ops_cli, "_build_active_paths", lambda *_a, **_kw: set())
+    from agent_worktrees import output as aw_output, worktree_identity
+
+    monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda value: value)
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(aw_output, "_json_output", captured.append)
+    args = argparse.Namespace(worktree_id="wt-unpaired", paired=True, json=True, stream=False)
+    rc = worktree_sync.cmd_sync(args)
+    assert rc == 1
+    assert len(captured) == 1
+    payload = captured[0]
+    assert payload["ok"] is False
+    assert payload["reason"] == "fetch-failed"
+    assert "network unreachable" in str(payload["fetch_error"])

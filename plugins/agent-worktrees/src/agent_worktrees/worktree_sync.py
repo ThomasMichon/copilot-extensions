@@ -238,11 +238,12 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
 
     if progress is not None:
         progress.stage("Fetching repository")
+    fetch_error: str | None = None
     if git_ops.has_remote(repo.remote, cwd=repo.anchor):
         try:
             git_ops.fetch(repo.remote, cwd=repo.anchor)
-        except Exception:
-            pass
+        except Exception as exc:
+            fetch_error = str(exc) or type(exc).__name__
         else:
             for synced_repo in {r.repo for r in records if r.repo}:
                 cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(synced_repo)
@@ -264,6 +265,12 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                 result = sync_pair(
                     rec, **({"on_progress": progress.stage} if progress is not None else {}),
                 )
+            elif fetch_error is not None:
+                result = {
+                    "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                    "reason": "fetch-failed", "fetch_error": fetch_error,
+                    "detail": fetch_error, "behind": 0,
+                }
             else:
                 if progress is not None:
                     progress.stage("Inspecting and synchronizing worktree")

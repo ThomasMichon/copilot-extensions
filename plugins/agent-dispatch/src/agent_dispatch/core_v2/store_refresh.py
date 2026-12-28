@@ -661,14 +661,15 @@ class _StoreRefreshMixin:
                 )
                 resume_inbox_id = int(cur.lastrowid or 0)
                 # Deliberately preserve ``parked_at`` until ``start_resumed_task()`` clears it
-                # after capacity-gated admission so parked tasks cannot bypass ``max_concurrent``.
+                # after capacity-gated admission, and leave ``resume_started_at = NULL`` until
+                # ``claim_next()`` admits the task so capacity waiting never triggers round timeouts.
                 store._conn.execute(
                     "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                     "suspended_at = NULL, suspend_reason = NULL, monitor_kind = NULL, "
                     "monitor_not_before = NULL, round_started_at = NULL, claimed_at = NULL, "
-                    "resume_started_at = ?, pickup_confirmed_at = NULL, not_before = 0.0, "
+                    "resume_started_at = NULL, pickup_confirmed_at = NULL, not_before = 0.0, "
                     "updated_at = ? WHERE id = ?",
-                    (ts, ts, task_id),
+                    (ts, task_id),
                 )
                 store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
                 store._conn.execute(
@@ -847,15 +848,17 @@ class _StoreRefreshMixin:
                 ):
                     store._conn.execute("COMMIT")
                     return None
-                # Preserve any pre-existing operator hold reason rather than overwriting it.
+                # Preserve any pre-existing operator hold reason and keep ``phase`` in its
+                # retryable state (``awaiting_park``/``syncing_worktree``) so clearing the hold
+                # after operator repair automatically resumes sync without letting steers bypass it.
                 store._conn.execute(
                     "UPDATE tasks SET hold_reason = COALESCE(hold_reason, ?), updated_at = ? "
                     "WHERE id = ?",
                     (hold_reason, ts, task_id),
                 )
                 store._conn.execute(
-                    "UPDATE v2_task_refresh_requests SET phase = 'held', "
-                    "hold_detail = ?, sync_claim_owner = NULL, sync_claim_token = NULL, "
+                    "UPDATE v2_task_refresh_requests SET hold_detail = ?, "
+                    "sync_claim_owner = NULL, sync_claim_token = NULL, "
                     "sync_claim_expires_at = NULL, updated_at = ? "
                     "WHERE task_id = ? AND request_id = ?",
                     (detail, ts, task_id, request_id),

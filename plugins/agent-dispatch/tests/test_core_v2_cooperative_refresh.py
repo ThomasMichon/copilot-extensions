@@ -425,8 +425,9 @@ def test_worktree_sync_refusals_hold_cleanly_without_fallback_or_discard(
     assert len(calls) == 1
     assert "--paired" in calls[0]
 
-    # Verify SupervisorV2 holds the task cleanly on sync refusal.
-    store, sup, bridge, _ws, task_id = _setup_started_task(tmp_path, sync_result=res)
+    # Verify SupervisorV2 holds the task cleanly on sync refusal while preserving
+    # the retryable ``syncing_worktree`` phase, and after repair + unhold completes sync & resume!
+    store, sup, bridge, ws, task_id = _setup_started_task(tmp_path, sync_result=res)
     req = store.request_cooperative_refresh(task_id, request_id="req-hold", now=1010.0)
     store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
     bridge.states[f"sid-{task_id}"] = "stopped"
@@ -435,7 +436,17 @@ def test_worktree_sync_refusals_hold_cleanly_without_fallback_or_discard(
     held_req = store.get_refresh_request(task_id)
     assert held_task is not None and held_task.status is TaskStatusV2.SUSPENDED
     assert held_task.hold_reason == f"refresh-sync-blocked:{expected_reason}"
-    assert held_req is not None and held_req.phase == "held"
+    assert held_req is not None and held_req.phase == "syncing_worktree"
+
+    # Repair workspace and clear hold -> next cycle automatically retries sync and resumes!
+    ws.sync_result = {"ok": True, "updated": True, "reason": "updated", "detail": "", "paired": True}
+    with store._lock:
+        store._conn.execute("UPDATE tasks SET hold_reason = NULL WHERE id = ?", (task_id,))
+        store._conn.commit()
+    rep_retry = sup.run_cycle(now=1015.0)
+    assert rep_retry.refreshed_tasks == [task_id]
+    assert rep_retry.resumed_tasks == [task_id]
+    assert store.get_refresh_request(task_id).phase == "completed"  # type: ignore[union-attr]
     store.close()
 
 
@@ -885,4 +896,113 @@ def test_overlapping_supervisors_claim_exclusive_sync_ownership_and_recover_afte
     assert ws_b.sync_calls == [(f"wt-{task_id}", "owner/repo")]
     assert rep_b.refreshed_tasks == [task_id]
     assert rep_b.resumed_tasks == [task_id]
+    store.close()
+
+
+def test_closeout_during_refresh_stays_behind_sync_barrier(tmp_path: Path) -> None:
+    store, _sup, _bridge, _ws, task_id = _setup_started_task(tmp_path)
+    req = store.request_cooperative_refresh(task_id, request_id="req-closeout", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
+    store.mark_refresh_parked(task_id, request_id=req.request_id, now=1012.0)
+    with store._lock:
+        store._conn.execute("BEGIN IMMEDIATE")
+        inbox_id = enqueue_core_v2_inbox_and_wake(
+            store._conn,
+            task_id,
+            body="PR merged externally; close out",
+            kind="closeout",
+            sender="relevance",
+            ts=1013.0,
+            wake_suspended=True,
+        )
+        store._conn.execute("COMMIT")
+    assert inbox_id is not None
+    cur = store.get_task(task_id)
+    assert cur is not None and cur.status is TaskStatusV2.SUSPENDED
+    assert cur.monitor_kind == "update"
+    store.close()
+
+
+def test_queued_refresh_waiting_behind_capacity_does_not_timeout_before_admission(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "cap.db"
+    store = TaskStoreV2(db_path)
+    bridge = _FakeRefreshBridge()
+    workspaces = _FakeRefreshWorkspaces()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-cap",
+        repo="owner/repo",
+        max_concurrent=1,
+        pickup_timeout_seconds=10.0,
+    )
+    t1 = store.create_task(repo="owner/repo", prompt="task 1", now=1000.0).task.id
+    sup.run_cycle(now=1001.0)
+    req = store.request_cooperative_refresh(t1, request_id="req-cap", now=1002.0)
+    store.acknowledge_refresh_update(t1, "w", refresh_id=req.request_id, now=1003.0)
+    bridge.states[f"sid-{t1}"] = "stopped"
+    store.mark_refresh_parked(t1, request_id=req.request_id, now=1004.0)
+
+    # First claim t2 into the sole slot, then wake t1 into QUEUED while t2 holds the slot.
+    t2 = store.create_task(repo="owner/repo", prompt="task 2", now=1005.0).task.id
+    claimed_t2 = store.claim_next("sup-cap", repo="owner/repo", now=1005.5)
+    assert claimed_t2 is not None and claimed_t2.id == t2
+    store.attach_session(t2, bridge_session_id=f"sid-{t2}", worktree_id=f"wt-{t2}", now=1005.8)
+    store.start_task(t2, "sup-cap", now=1006.0)
+    bridge.states[f"sid-{t2}"] = "running"
+
+    woke = store.complete_refresh_sync_and_wake(
+        t1, request_id=req.request_id, sync_result={"ok": True, "reason": "updated"},
+        resume_message="Resumed after refresh", now=1007.0,
+    )
+    assert woke is not None and woke[0].resume_started_at is None
+
+    # Even 100s later (10x pickup_timeout_seconds), t1 waiting behind capacity MUST NOT time out!
+    rep_wait = sup.run_cycle(now=1107.0)
+    assert rep_wait.timed_out_rounds == []
+    assert store.get_task(t1).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    assert store.active_attachment(t1) is not None
+
+    # Once t2 completes and frees the slot, t1 admits and completes its refresh cleanly.
+    store.complete_task(t2, worker="sup-cap", result={"status": "done"}, now=1110.0)
+    rep_admit = sup.run_cycle(now=1111.0)
+    assert rep_admit.resumed_tasks == [t1]
+    assert store.get_refresh_request(t1).phase == "completed"  # type: ignore[union-attr]
+    store.close()
+
+
+def test_reclaimed_timeout_cancels_refresh_and_unblocks_same_exclusive_key_claim(
+    tmp_path: Path,
+) -> None:
+    store, sup, _bridge, _ws, task_id = _setup_started_task(
+        tmp_path, exclusive_key="pr:exhausted"
+    )
+    store.request_cooperative_refresh(task_id, request_id="req-reclaim", now=1010.0)
+    att = store.active_attachment(task_id)
+    assert att is not None
+    reclaimed = store.reclaim_timed_out_round(
+        task_id,
+        supervisor_id="sup-refresh",
+        expected_attachment_id=att.id,
+        expected_bridge_session_id=att.bridge_session_id,
+        expected_attempt=1,
+        expected_owner="sup-refresh",
+        reason="review_timeout",
+        max_attempts=1,
+        now=1020.0,
+    )
+    assert reclaimed is True
+    assert store.get_refresh_request(task_id).phase == "cancelled"  # type: ignore[union-attr]
+
+    # Drain deferred session cleanup, then a replacement task sharing the same exclusive_key
+    # MUST be claimable immediately (not blocked by a stale active refresh row!).
+    sup.run_cycle(now=1020.5)
+    replacement = store.create_task(
+        repo="owner/repo", prompt="replacement", exclusive_key="pr:exhausted", now=1021.0
+    ).task
+    claimed = store.claim_next("sup-other", repo="owner/repo", now=1022.0)
+    assert claimed is not None and claimed.id == replacement.id
     store.close()
