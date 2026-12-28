@@ -323,7 +323,7 @@ def _apply_owner_stitch(
             c.kind == "worktree"
             and not c.metadata_opaque
             and not c.has_producer
-            and (child_is_finalized or c.is_live)
+            and (child_is_finalized or c.state in ("", obligations.ACTIVE))
             and (p := tracking.parse_claim_ref(c.ref)) is not None
             and p.is_qualified
             and not p.session

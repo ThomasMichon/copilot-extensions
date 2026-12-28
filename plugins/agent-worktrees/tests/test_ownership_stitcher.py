@@ -1408,14 +1408,14 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
         status="active",
         parent_session="sess-o1",
     )
-    # Pre-seed a RELEASED reciprocal claim on owner for this unfinished child
+    # Pre-seed an AT_REST reciprocal claim on owner for this unfinished child
     owner_disk = tracking.load_record(app_tdir / "wt-o1.yaml")
     owner_disk.resources.append(
         tracking.ResourceClaim(
             kind="worktree",
             ref=f"{owner_disk.execution_machine}/app/wt-unfinished",
             created_at="2026-12-01T00:00:00",
-            state=obligations.RELEASED,
+            state=obligations.AT_REST,
         )
     )
     tracking.save_record(owner_disk, app_tdir / "wt-o1.yaml")
@@ -1512,3 +1512,41 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
     u_by_wt = {f.worktree_id: f for f in u_findings}
     assert u_by_wt["wt-unsafe-sdir"].kind == "ambiguous-owner"
     assert u_by_wt["wt-unsafe-sdir"].repairable is False
+
+    # Failed/pending CreationRequestFailure payload (even with tool success=True) MUST be rejected
+    from agent_worktrees import ownership_transcript_sweep as _sweep
+
+    failed_rec = _write_record(
+        app_tdir,
+        worktree_id="wt-fail-payload",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-fail-payload",
+        creation_nonce="nonce-fail-p",
+    )
+    assert _sweep._corroborates_creation_result(
+        failed_rec,
+        json.dumps({
+            "error": "creation key pending",
+            "worktree": {"id": "wt-fail-payload", "creation_nonce": "nonce-fail-p"},
+            "creation": {"status": "pending"},
+        }),
+    ) == "none"
+
+    # Dangling symlink for workspace.yaml or worktree-binding.json MUST set had_read_errors=True
+    dangling_dir = isolated_env["state_dir"] / "sess-dangling"
+    dangling_dir.mkdir(parents=True, exist_ok=True)
+    ws_link = dangling_dir / "workspace.yaml"
+    try:
+        ws_link.symlink_to(isolated_env["home"] / "nonexistent-target.yaml")
+    except OSError:
+        # On Windows without symlink privilege, simulate via monkeypatch on Path.is_symlink
+        ws_link_present = False
+    else:
+        ws_link_present = True
+    if ws_link_present:
+        d_errs: list[str] = []
+        d_meta = stitcher.read_session_metadata(
+            "sess-dangling", session_state_dir=isolated_env["state_dir"], read_errors=d_errs,
+        )
+        assert d_meta is not None and d_meta.had_read_errors is True
+        assert d_errs

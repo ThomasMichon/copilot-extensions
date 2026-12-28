@@ -243,7 +243,7 @@ def read_session_metadata(
     ws_cwd: str | None = None
     ws_branch: str | None = None
     ws_path = session_dir / "workspace.yaml"
-    if ws_path.exists():
+    if ws_path.exists() or ws_path.is_symlink():
         ws_text, ws_err = _read_bounded_text(ws_path)
         if ws_err:
             local_errors.append(f"{session_id}/{ws_err}")
@@ -268,7 +268,7 @@ def read_session_metadata(
     bind_dir: str | None = None
     bind_nonce: str | None = None
     bind_path = session_dir / "worktree-binding.json"
-    if bind_path.exists():
+    if bind_path.exists() or bind_path.is_symlink():
         bind_text, bind_err = _read_bounded_text(bind_path)
         if bind_err:
             local_errors.append(f"{session_id}/{bind_err}")
@@ -495,12 +495,29 @@ def _corroborates_creation_result(
         return "none"
     if not isinstance(parsed, dict):
         return "none"
-    if parsed.get("replayed") is True:
+    if (
+        parsed.get("replayed") is True
+        or parsed.get("error")
+        or parsed.get("ok") is False
+        or parsed.get("success") is False
+    ):
+        return "none"
+    top_status = parsed.get("status")
+    if isinstance(top_status, str) and top_status.strip().lower() not in (
+        "", "ok", "created", "complete", "completed", "succeeded", "active",
+    ):
         return "none"
     for section_key in ("creation", "allocation", "worktree"):
         section = parsed.get(section_key)
-        if isinstance(section, dict) and section.get("replayed") is True:
-            return "none"
+        if isinstance(section, dict):
+            if section.get("replayed") is True or section.get("error"):
+                return "none"
+            if section_key in ("creation", "allocation"):
+                sec_status = section.get("status")
+                if isinstance(sec_status, str) and sec_status.strip().lower() not in (
+                    "", "ok", "created", "complete", "completed", "succeeded",
+                ):
+                    return "none"
     wt_obj = parsed.get("worktree") if isinstance(parsed.get("worktree"), dict) else parsed
     if not isinstance(wt_obj, dict) or wt_obj.get("id") != rec.worktree_id:
         return "none"
