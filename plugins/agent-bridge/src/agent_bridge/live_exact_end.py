@@ -681,6 +681,32 @@ async def _retire_live_exact_counted(
                     ),
                 )
 
+        # Recheck fresh exact registration, custody, and represented obligations right before
+        # invoking the mutating helper so any /events update arriving during Host discovery,
+        # project lookup, or preflight refuses cleanly before signaling the pane.
+        if not dry_run:
+            fresh_row = get_live_session_exact(db, session_id)
+            if fresh_row is None or str(fresh_row.get("status") or "") in {"expired", "taken-over"}:
+                raise _refuse(
+                    verb,
+                    "native_end_unavailable",
+                    f"Exact live session {session_id} is no longer registered",
+                    status=404,
+                )
+            if fresh_row.get("worktree_id") != worktree_id:
+                raise _refuse(
+                    verb,
+                    "expected_native_mismatch",
+                    f"Registered session {session_id} changed worktree before {verb}",
+                )
+            re_custody_code, re_custody_msg, self_reservation_id = await asyncio.to_thread(_checked_custody)
+            if re_custody_code is not None:
+                raise _refuse(verb, re_custody_code, re_custody_msg or re_custody_code)
+            await _check_busy_and_idle(
+                request, db, fresh_row, session_id, if_idle=if_idle, verb=verb,
+                now=time.time(), deadline=deadline,
+            )
+
         rem = deadline - asyncio.get_running_loop().time()
         if rem <= 0:
             raise _refuse(

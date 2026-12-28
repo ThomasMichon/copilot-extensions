@@ -1279,3 +1279,43 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
         )
         assert late_alias_end.status_code == 409
         assert late_alias_end.json()["detail"]["reason"] == "taken-over"
+
+
+def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_before_helper(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. pending-queue/reconcile refuses with 409 session_teardown_active while retirement is fenced.
+    _register_live(tmp_db, session_id="s-rec", worktree_id="wt-rec", turn_state="idle")
+    app = _make_app(tmp_db)
+    app.state.ready = True
+    app.state.shutting_down = False
+    app.state.config = type("Cfg", (), {"bind": "127.0.0.1"})()
+    with TestClient(app, client=("127.0.0.1", 50000)) as api:
+        with live_state.live_end_fence_scope("s-rec", "wt-rec"):
+            rec_resp = api.post(
+                "/api/v1/live-sessions/s-rec/pending-queue/reconcile",
+                json={"contract_version": 1, "worktree_id": "wt-rec", "consumer_incarnation": "inc-1"},
+            )
+    assert rec_resp.status_code == 409
+    assert rec_resp.json()["detail"]["code"] == "session_teardown_active"
+
+    # 2. A running turn or sub-agent ingested during Host discovery/project lookup refuses before helper!
+    _register_live(tmp_db, session_id="s-disc", worktree_id="wt-disc", turn_state="idle")
+
+    def mark_busy_during_host_discovery(_sid: str, _cwd: str | None) -> tuple[list[tuple[int, str]], bool]:
+        tmp_db.update_live_turn_state("s-disc", turn_state="running", last_activity_at=time.time())
+        return [], True
+
+    monkeypatch.setattr(live_end, "_observe_matching_standalone_hosts", mark_busy_during_host_discovery)
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(side_effect=AssertionError("must not invoke helper after turn became running during discovery")),
+    )
+    with TestClient(_make_app(tmp_db)) as api:
+        r = api.post(
+            "/api/v1/live-sessions/s-disc/end/exact",
+            json={"worktree_id": "wt-disc", "force": True},
+        )
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "native_end_busy"
