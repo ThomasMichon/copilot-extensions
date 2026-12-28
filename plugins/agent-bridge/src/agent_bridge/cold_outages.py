@@ -642,6 +642,16 @@ def guarded_resume(method: Any) -> Any:
             if session.client is not None and session.client.is_running and not partial:
                 if row["recovery_phase"] != "registered":
                     raise ValueError("live client has no registered cold replacement")
+                from .resume_preferences import (
+                    apply_live_session_preferences, normalize_resume_preferences, persist_session_overrides,
+                )
+
+                req_model, req_effort = kwargs.get("model"), kwargs.get("effort")
+                requested_prefs = normalize_resume_preferences(req_model, req_effort)
+                if requested_prefs:
+                    async with session._lifecycle_lock:
+                        await apply_live_session_preferences(session, requested_prefs, manager=manager)
+                        persist_session_overrides(manager.db, session, model=req_model, effort=req_effort)
                 if row["state"] != "reconnected":
                     await reconnect(manager, session, row)
                 else:

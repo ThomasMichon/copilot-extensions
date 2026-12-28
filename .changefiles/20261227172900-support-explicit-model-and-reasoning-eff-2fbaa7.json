@@ -1,0 +1,13 @@
+{
+  "comment": "Support explicit model and reasoning-effort overrides on agent-bridge resume and propagate lane overrides through agent-dispatch resume paths",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    }
+  ]
+}
