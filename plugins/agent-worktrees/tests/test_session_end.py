@@ -1504,11 +1504,11 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert r_mal["ok"] is False
     assert r_mal["code"] == "native_end_busy"
 
-    # 8. Idle foreground turn with an active non-detached background shell refuses teardown;
-    # once the shell completes (read_bash completion trailer), eligibility clears!
+    # 8. Idle foreground turn with an active non-detached background shell (including qualified
+    # dotted tool names like functions.bash) refuses teardown until completion!
     bg_events = [
         {"type": "session.start"},
-        {"type": "tool.execution_start", "data": {"toolCallId": "tc-1", "toolName": "bash", "arguments": {"command": "pytest", "mode": "async"}}},
+        {"type": "tool.execution_start", "data": {"toolCallId": "tc-1", "toolName": "functions.bash", "arguments": {"command": "pytest", "mode": "async"}}},
         {"type": "tool.execution_complete", "data": {"toolCallId": "tc-1", "success": True, "result": {"content": "Command started in background with shellId: build-1"}}},
         {"type": "session.idle"},
     ]
@@ -1518,9 +1518,9 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert r_bg["code"] == "native_end_busy"
     # Detached shell (detach=True) does NOT block, and completing build-1 clears quiescence.
     bg_events.extend([
-        {"type": "tool.execution_start", "data": {"toolCallId": "tc-det", "toolName": "bash", "arguments": {"command": "srv", "mode": "async", "detach": True}}},
+        {"type": "tool.execution_start", "data": {"toolCallId": "tc-det", "toolName": "functions.bash", "arguments": {"command": "srv", "mode": "async", "detach": True}}},
         {"type": "tool.execution_complete", "data": {"toolCallId": "tc-det", "success": True, "result": {"content": "Command started in background with shellId: srv-1"}}},
-        {"type": "tool.execution_start", "data": {"toolCallId": "tc-2", "toolName": "read_bash", "arguments": {"shellId": "build-1"}}},
+        {"type": "tool.execution_start", "data": {"toolCallId": "tc-2", "toolName": "functions.read_bash", "arguments": {"shellId": "build-1"}}},
         {"type": "tool.execution_complete", "data": {"toolCallId": "tc-2", "success": True, "result": {"content": "<shellId: build-1 completed with exit code 0>"}}},
         {"type": "session.idle"},
     ])

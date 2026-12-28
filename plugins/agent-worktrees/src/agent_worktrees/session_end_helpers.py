@@ -171,7 +171,7 @@ def _last_nonempty_line(text: str) -> str:
 
 def _tool_token(name: str) -> str:
     s = name.strip().lower()
-    return s.split()[0].split(":")[0].split("/")[-1] if s else ""
+    return s.split()[0].split(":")[-1].split("/")[-1].split(".")[-1] if s else ""
 
 
 def _update_bg_shells(

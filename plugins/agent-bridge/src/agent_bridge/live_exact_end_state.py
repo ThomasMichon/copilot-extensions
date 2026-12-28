@@ -616,8 +616,9 @@ def _update_transcript_bg_shells(
 ) -> None:
     from . import session_activity as sa
 
-    tok = sa._tool_token(tool_name)
-    is_launch = sa._is_shell_launch_tool(tool_name, tool_args)
+    norm_name = tool_name.strip().split()[0].split(":")[-1].split("/")[-1].split(".")[-1] if tool_name.strip() else ""
+    tok = sa._tool_token(norm_name)
+    is_launch = sa._is_shell_launch_tool(norm_name, tool_args)
     is_stop = tok in {"stop_bash", "stop_powershell"}
     is_status = tok in sa._BG_SHELL_STATUS_TOOLS_ONLY or sa._has_shell_control_input(tool_args)
     if not (is_launch or is_stop or is_status):
@@ -671,7 +672,8 @@ def _update_transcript_schedules(
 ) -> None:
     from . import session_activity as sa
 
-    if failed or not sa._is_schedule_tool(tool_name, tool_args):
+    norm_name = tool_name.strip().split()[0].split(":")[-1].split("/")[-1].split(".")[-1] if tool_name.strip() else ""
+    if failed or not sa._is_schedule_tool(norm_name, tool_args):
         return
     action = str(tool_args.get("action") or "").strip().lower() if isinstance(tool_args, dict) else ""
     if isinstance(result_raw, str):
