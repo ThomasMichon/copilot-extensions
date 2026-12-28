@@ -118,10 +118,10 @@ function Write-AwFailureTelemetry {
         $allowedOutcomes = @('failure', 'timeout')
         $allowedReasons = @('native_seed_timeout', 'setup_script_failed', 'lock_busy', 'other')
         if ($Stage -notin $allowedStages -or $Outcome -notin $allowedOutcomes -or $Reason -notin $allowedReasons) { return }
-        $base = if ($ConfigRoot -and [IO.Path]::IsPathRooted($ConfigRoot)) {
-            $ConfigRoot
-        } elseif ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+        $base = if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
             $env:AGENT_WORKTREES_CONFIG_DIR
+        } elseif ($ConfigRoot -and [IO.Path]::IsPathRooted($ConfigRoot)) {
+            $ConfigRoot
         } else {
             $_fpHelper = @(
                 (Join-Path $PSScriptRoot 'footprint-paths.ps1'),

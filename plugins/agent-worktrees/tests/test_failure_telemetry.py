@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -261,3 +262,25 @@ def test_powershell_native_seed_failure_helper_writes_content_free_sibling_jsonl
     assert rows[0]["reason"] == "native_seed_timeout"
     assert rows[0]["source_schema"] == "worktrees.lifecycle.v2"
     assert str(tmp_path) not in json.dumps(rows[0])
+
+    # AGENT_WORKTREES_CONFIG_DIR must take precedence over -ConfigRoot (runtime root).
+    override_cfg = tmp_path / "override-cfg"
+    override_cfg.mkdir()
+    override_bucket = tmp_path / "override-bucket"
+    (override_bucket / "retained").mkdir(parents=True)
+    (override_cfg / "telemetry.json").write_text(
+        json.dumps({"retained_spool": {"directory": str(override_bucket)}}),
+        encoding="utf-8",
+    )
+    override_env = {**os.environ, "AGENT_WORKTREES_CONFIG_DIR": str(override_cfg)}
+    proc2 = subprocess.run(
+        [
+            shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-Command",
+            f". '{script}'; Write-AwFailureTelemetry -Stage 'worktree_resume' "
+            f"-Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot '{install}'",
+        ],
+        capture_output=True, text=True, timeout=30, check=False, env=override_env,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert len(_read_jsonl(override_bucket / "retained" / "agent-worktrees-shell-telemetry.jsonl")) == 1
+    assert len(_read_jsonl(shell_log)) == 1
