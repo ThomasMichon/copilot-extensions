@@ -575,6 +575,12 @@ def run_update_steps(
             elif su.action == "already-current":
                 run.say(f"already current ({su.version})")
             else:
+                try:
+                    from update_driver import participant_environment
+                except ImportError:
+                    pass
+                else:
+                    participant_environment()
                 run.say(f"self-update {su.action}: {su.reason} — continuing")
             if cutover_failed:
                 run.say(f"mux-daemon cutover failed: {cutover}", state="failed")

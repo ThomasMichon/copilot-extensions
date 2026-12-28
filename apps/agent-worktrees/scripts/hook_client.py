@@ -776,7 +776,7 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
     tracking_lookup = None
     find_tracking = getattr(nudge, "_find_tracking_yaml", None)
     if callable(find_tracking):
-        records: dict[tuple[str, str], tuple[str, Path] | None] = {}
+        records: dict[tuple[str, str], tuple[str, Path]] = {}
         session_bound = getattr(nudge, "_session_bound_tracking_yaml", None)
 
         def tracking_lookup(cwd: str | None, state_home: Path) -> tuple[str, Path] | None:
@@ -788,7 +788,11 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
             key = (norm_cwd, str(state_home))
             if key not in records:
                 found = session_bound(payload, raw_cwd, home, state_home=state_home) if callable(session_bound) else None
-                records[key] = cast(tuple[str, Path] | None, found if found is not None else find_tracking(cwd, state_home))
+                match = cast(tuple[str, Path] | None, found if found is not None else find_tracking(cwd, state_home))
+                # A miss can hide a transient resolution failure; let the other reminder retry.
+                if match is None:
+                    return None
+                records[key] = match
             return records[key]
 
     if nudge is not None:
