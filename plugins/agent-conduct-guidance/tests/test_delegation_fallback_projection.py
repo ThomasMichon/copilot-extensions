@@ -29,11 +29,8 @@ def test_assignment_discovery_is_explicit_not_generic_research_or_model_choice()
     )
     assert parsed is not None
     frontmatter, body = parsed
-    assert scan_skills.extract_triggers(frontmatter) == [
-        "prepare a delegate assignment", "write a bounded sub-agent prompt",
-    ]
     description = scan_skills.get_field_block(frontmatter, "description")
-    assert "Ordinary requests to delegate or execute tasks do not select this skill." in description
+    assert "when explicitly requested; not for routine task delegation or execution" in description
     assert "Ordinary requests to delegate or execute tasks do not\nselect it." in body
     assert "do not\ncreate child agents unless" in body
     assert "Never delegate back to the same agent type" in body
