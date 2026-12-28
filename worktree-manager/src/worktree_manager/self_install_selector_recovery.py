@@ -117,7 +117,8 @@ def _recover_selector_receipts(
         original = before[name]
         if (state is None) != (original is None) or (
             original is not None and (
-                strip_extended_path(backup) != strip_extended_path(context_workspace / f"before.{SELECTORS.index(name)}")
+                backup is None
+                or strip_extended_path(backup) != strip_extended_path(context_workspace / f"before.{SELECTORS.index(name)}")
                 or state.digest != original.digest or state.size != original.size
             )
         ):
