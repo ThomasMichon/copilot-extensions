@@ -69,6 +69,8 @@ def local_record_path(project: str | None, worktree_id: str | None) -> Path | No
 
 def _project_registry_cached(
     record: tracking.WorktreeRecord,
+    *,
+    use_cache: bool = True,
 ) -> tuple[Any, dict[str, Any]] | None:
     now = time.monotonic()
     try:
@@ -81,9 +83,10 @@ def _project_registry_cached(
         id(execution_spaces.project_record_config),
         id(execution_spaces.registry_for_config),
     )
-    cached = _PROJECT_REGISTRY_CACHE.get(key)
-    if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
-        return cached[1], cached[2]
+    if use_cache:
+        cached = _PROJECT_REGISTRY_CACHE.get(key)
+        if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
+            return cached[1], cached[2]
     try:
         receiving = execution_spaces.project_record_config(record)
         entries = execution_spaces.registry_for_config(receiving)
@@ -98,6 +101,8 @@ def _project_registry_cached(
 def is_proven_local_machine_alias(
     machine: str | None,
     record: tracking.WorktreeRecord,
+    *,
+    use_cache: bool = True,
 ) -> bool:
     """True iff ``machine`` is proven to name this local execution space for ``record``.
 
@@ -111,7 +116,7 @@ def is_proven_local_machine_alias(
     norm = machine.strip().casefold()
     if not norm:
         return False
-    reg_info = _project_registry_cached(record)
+    reg_info = _project_registry_cached(record, use_cache=use_cache)
     if reg_info is not None:
         receiving, entries = reg_info
         if entries:
@@ -154,6 +159,8 @@ def is_proven_local_machine_alias(
 def target_worktree_is_proven_local(
     parsed: tracking_claims.ClaimRef,
     holding_record: tracking.WorktreeRecord,
+    *,
+    use_cache: bool = True,
 ) -> bool:
     """True iff ``parsed`` names an existing local target record whose machine alias
     resolves in the TARGET project's registry and shares execution locality with
@@ -182,9 +189,10 @@ def target_worktree_is_proven_local(
         id(execution_spaces.require_owner_identity),
         id(record_reporting.current_context),
     )
-    cached = _TARGET_LOCALITY_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
-        return cached[1]
+    if use_cache:
+        cached = _TARGET_LOCALITY_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
+            return cached[1]
     try:
         target = tracking.load_record(path, copy_result=False)
     except Exception:
@@ -192,7 +200,7 @@ def target_worktree_is_proven_local(
     result = bool(
         target.worktree_id == parsed.worktree_id
         and target.repo == parsed.project
-        and is_proven_local_machine_alias(parsed.machine, target)
+        and is_proven_local_machine_alias(parsed.machine, target, use_cache=use_cache)
         and record_reporting.same_reporter(holding_record, target)
     )
     if len(_TARGET_LOCALITY_CACHE) >= _MAX_CACHE_ENTRIES:

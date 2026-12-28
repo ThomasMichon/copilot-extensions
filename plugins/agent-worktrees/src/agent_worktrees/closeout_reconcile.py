@@ -45,6 +45,7 @@ from . import (
     closeout_locality,
     execution_spaces,
     git_ops,
+    git_repository_environment,
     installer as inst,
     obligations,
     output,
@@ -409,8 +410,9 @@ def _child_positively_at_rest(
             ):
                 return False, "child checkout path is not a regular directory"
             try:
-                if not git_ops.is_clean(cwd=child.worktree_path):
-                    return False, "child checkout has uncommitted/untracked changes"
+                with git_repository_environment.repository_identity_scope():
+                    if not git_ops.is_clean(cwd=child.worktree_path):
+                        return False, "child checkout has uncommitted/untracked changes"
             except Exception as exc:
                 return False, f"cannot verify child checkout cleanliness: {exc}"
     return True, f"child {child.repo}/{child.worktree_id} is {child.status}, clean, and inactive"
@@ -741,6 +743,8 @@ def _apply_finding(
         pre_child = tracking.load_record(child_path)
         if pre_child.repo != parsed.project or pre_child.worktree_id != parsed.worktree_id:
             return _unapplied(finding, "child ledger identity mismatch")
+        if not target_worktree_is_proven_local(parsed, pre_parent, use_cache=False):
+            return _unapplied(finding, "child target is no longer proven local")
         try:
             receiving_cfg = execution_spaces.project_record_config(pre_parent)
         except execution_spaces.ExecutionSpaceError as exc:
@@ -788,6 +792,8 @@ def _apply_finding(
         pre_ctrl = tracking.load_record(ctrl_path)
         if pre_ctrl.repo != parsed.project or pre_ctrl.worktree_id != parsed.worktree_id:
             return _unapplied(finding, "controller ledger identity mismatch")
+        if not target_worktree_is_proven_local(parsed, pre_child, use_cache=False):
+            return _unapplied(finding, "controller target is no longer proven local")
         try:
             receiving_cfg = execution_spaces.project_record_config(pre_child)
         except execution_spaces.ExecutionSpaceError as exc:
