@@ -38,6 +38,8 @@ def windows_registration_script(
         + ("'4:00AM'" if kind == "fleet" else "'3:00AM'")
         + " -DaysInterval 1"
     )
+    if kind == "self":
+        tasks.require_safe_windows_machine_selector(machine)
     arguments = (
         tasks.task_action_arguments(tier, home=home, machine=machine)
         if kind == "self"

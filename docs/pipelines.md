@@ -427,11 +427,18 @@ cannot hide an unadmitted dependency.
 The existing Windows retention guardian retains its separate runtime-actor
 contract: its exact legacy adapter/resource-call shapes or complete pinned
 retained-source actor are recognized as external runtime loads, never as
-qualified repository helpers. Fingerprints structurally omit only the empty
-definition `type_params` fields absent before Python 3.12 and retain empty-list
-dumping on Python 3.13. Nonempty type parameters and changed source remain
-pinned; string constants and caller ASTs are not rewritten. Release
-implementations cannot invoke that private loader interface.
+qualified repository helpers. The retained Windows presentation extension is
+qualified as a structural delta against the already admitted short-slot actor.
+The loader checks the event, activity observation, settlement and notice
+changes at their required AST sites, then verifies that its projection
+matches the existing historical fingerprint. The candidate itself remains
+bound to its tested Git commit. This path adds no fingerprint for changed source; only bounded literal
+notice text can vary within the extension. The projection never runs or
+modifies the original AST, and unknown changes still fail admission.
+Fingerprints omit empty definition `type_params` fields absent before Python
+3.12 and retain empty-list dumping on Python 3.13. Nonempty type parameters and
+other string constants remain significant. Release implementations cannot
+invoke the private loader interface.
 
 Source PR guards compare helper-required CLI inputs and complete-source
 construction/attestation/publication against both the prepared proposal and

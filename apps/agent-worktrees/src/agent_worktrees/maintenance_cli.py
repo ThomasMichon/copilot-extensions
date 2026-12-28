@@ -509,7 +509,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except Exception:
         runtime_lag = []
 
-    from . import config_dropins, daemon_health, retired_projection_doctor
+    from . import config_dropins, daemon_health, ownership_stitcher, retired_projection_doctor
+    ownership_summary = (
+        ownership_stitcher.ledger_ownership_summary(records) if proj_name else None
+    )
     from .picker_support import pivots as pivot_registry
 
     scan_pivots: Callable[..., Any] = pivot_registry.scan_pivot_registry
@@ -568,6 +571,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "stale_active": {"found": len(stale_active), "fixed": stale_active_fixed,
                          "items": [f.as_dict() for f in stale_active]},
         "retirement_holds": retirement_holds,
+        "ownership_summary": ownership_summary,
         "local_registration": local_registration,
         "empty_sessions": gc_result,
         "misaligned": {"count": len(misaligned), "worktrees": misaligned},
@@ -738,6 +742,7 @@ def _render_doctor_report(
 
     doctor_render.render_daemon_health_report(report.get("daemon_health") or {})
     doctor_render.render_retirement_holds(report.get("retirement_holds"))
+    doctor_render.render_ownership_summary(report.get("ownership_summary"))
 
     empty_sessions = report["empty_sessions"]
     if empty_sessions["count"]:

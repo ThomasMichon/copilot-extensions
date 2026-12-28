@@ -8,7 +8,6 @@ from contextlib import contextmanager
 import logging
 import importlib.util
 from importlib import import_module
-import io
 import json
 import math
 import os
@@ -21,7 +20,6 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path
-import threading
 from types import ModuleType
 from typing import Any, BinaryIO, TypedDict, cast
 import uuid
@@ -246,6 +244,7 @@ class _RetentionScope:
 
 
 _DIAGNOSTICS_WARNED = False
+_PRESENTATION_WARNING = "WARNING: installer output forwarding was incomplete.\n"
 
 
 class ChildLaunchError(RuntimeError):
@@ -562,6 +561,7 @@ def _retained_windows(
         startup_deadline = min(startup_deadline, execution_deadline)
     packet = _guardian_packet(cast(ModuleType, procutil), runtime_path, guardian_sources, **({"short": True} if short_slot is not None else {}))
     reader, writer = os.pipe()
+    activity = None
     process = None
     capture: Any = None
     timeout_error = None
@@ -569,9 +569,14 @@ def _retained_windows(
         guardian_python = cast(Any, sys)._base_executable if retention_scope is not None else sys.executable
         handle = cast(Any, msvcrt).get_osfhandle(reader)
         startup = cast(Any, subprocess).STARTUPINFO()
-        startup.lpAttributeList = {"handle_list": [handle]}
+        if streaming:
+            activity = import_module(cast(ModuleType, procutil).__name__ + ".streaming").WindowsOutputActivity()
+        handles = [handle] if activity is None else [handle, activity.handle]
+        startup.lpAttributeList = {"handle_list": handles}
         cast(Any, os).set_handle_inheritable(handle, True)
         try:
+            if activity is not None:
+                cast(Any, os).set_handle_inheritable(activity.handle, True)
             try:
                 if time.monotonic() >= startup_deadline:
                     raise ChildTimeoutExpired(argv, timeout, output="", stderr="")
@@ -579,6 +584,7 @@ def _retained_windows(
                     [guardian_python, "-I", *(["-S"] if retention_scope is not None else []),
                      "-B", "-c", _GUARDIAN_BOOTSTRAP,
                      "--owner-handle", str(handle), "--runtime-root", str(root),
+                     *(["--activity-handle", str(activity.handle)] if activity is not None else []),
                      "--runtime-version", version,
                      *(["--short-slot", str(short_slot)] if short_slot is not None else []),
                      *(["--diagnostics-path", str(diagnostics_path)] if diagnostics_path is not None else []),
@@ -599,6 +605,8 @@ def _retained_windows(
                 raise ChildLaunchError(f"Installer guardian could not start: {error}") from error
         finally:
             cast(Any, os).set_handle_inheritable(handle, False)
+            if activity is not None:
+                cast(Any, os).set_handle_inheritable(activity.handle, False)
         os.close(reader)
         reader = -1
         try:
@@ -613,11 +621,12 @@ def _retained_windows(
                     if on_output is not None else None,
                     {"stderr": output_fds["stderr"]} if output_fds and "stderr" in output_fds else None,
                     input_bytes=packet.encode("utf-8"),
-                    presentation_best_effort=diagnostics_path is not None,
+                    presentation_best_effort=True,
                 )
                 capture.wait(
                     timeout, startup_timeout=timeout + 30,
                     deadline=execution_deadline, wait_for_eof=False,
+                    activity_observer=activity.observe if activity is not None else None,
                 )
         except subprocess.TimeoutExpired as error:
             timeout_error = error
@@ -648,7 +657,7 @@ def _retained_windows(
                 )
                 diagnostics.warn()
             except Exception:
-                _diagnostics_warning()
+                _diagnostics_warning(cast(ModuleType, procutil))
         try:
             outcome = json.loads(stdout)
         except ValueError:
@@ -665,18 +674,19 @@ def _retained_windows(
             raise RuntimeError("installer retention guardian returned invalid completion")
         if outcome["launch_error"] is not None:
             raise ChildLaunchError(f"Installer child could not start: {outcome['launch_error']}")
+        stderr = outcome["stderr"] if capture is None else capture.with_presentation_notice(outcome["stderr"], _PRESENTATION_WARNING)
         if timeout_error is not None or outcome["timed_out"] or (
             execution_deadline is not None and time.monotonic() >= execution_deadline
         ):
             raise ChildTimeoutExpired(
-                argv, timeout, output=outcome["stdout"], stderr=outcome["stderr"],
+                argv, timeout, output=outcome["stdout"], stderr=stderr,
             ) from timeout_error
-        result = subprocess.CompletedProcess(
-            argv, outcome["returncode"], outcome["stdout"], outcome["stderr"],
-        )
+        result = subprocess.CompletedProcess(argv, outcome["returncode"], outcome["stdout"], stderr)
         result.check_returncode()
         return result
     finally:
+        if activity is not None:
+            activity.close()
         if reader >= 0:
             os.close(reader)
         if writer >= 0:
@@ -693,52 +703,30 @@ def _load_resource(name: str, path: Path) -> ModuleType:
     return module
 
 
-def _diagnostics_warning() -> None:
+def _diagnostics_warning(procutil: ModuleType) -> None:
     global _DIAGNOSTICS_WARNED
     os.environ["COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING"] = "1"
     if _DIAGNOSTICS_WARNED:
         return
     _DIAGNOSTICS_WARNED = True
-    sink = sys.stderr
-    message = "WARNING: installer diagnostics unavailable; continuing with missing diagnostics.\n"
-    if isinstance(sink, io.StringIO) or (
-        isinstance(sink, io.TextIOWrapper) and isinstance(sink.buffer, io.BytesIO)
-    ):
-        try:
-            sink.write(message)
-        except (OSError, ValueError):
-            pass
-        return
-
-    def notify() -> None:
-        descriptor = None
-        try:
-            descriptor = os.dup(sink.fileno())
-            os.write(descriptor, message.encode("ascii"))
-        except (OSError, ValueError, AttributeError):
-            pass
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-
-    try:
-        thread = threading.Thread(target=notify, name="installer-guardian-notice", daemon=True)
-        thread.start()
-        thread.join(.05)
-    except RuntimeError:
-        pass
+    import_module(procutil.__name__ + ".streaming").bounded_stderr_notice(
+        "WARNING: installer diagnostics unavailable; continuing with missing diagnostics.\n",
+    )
 
 
 @contextmanager
-def _diagnostic_capture(path: Path | None) -> Iterator[tuple[dict[str, BinaryIO], Callable[[], None]]]:
+def _diagnostic_capture(path: Path | None, procutil: ModuleType) -> Iterator[tuple[dict[str, BinaryIO], Callable[[], None]]]:
+    def fallback() -> None:
+        _diagnostics_warning(procutil)
+
     if path is None:
-        yield {}, _diagnostics_warning
+        yield {}, fallback
         return
     try:
         diagnostics = _load_resource("installer_guardian_diagnostics", path)
     except Exception:
-        _diagnostics_warning()
-        yield {}, _diagnostics_warning
+        fallback()
+        yield {}, fallback
         return
     with diagnostics.capture() as destinations:
         yield destinations, diagnostics.warn
@@ -776,7 +764,7 @@ def _supervise_windows(args: Namespace, argv: list[str]) -> dict[str, Any]:
                 else:
                     custody.enter_context(runtime.retention_lease(Path(args.runtime_root), args.runtime_version, short_slot=args.short_slot))
                 destinations, warn = custody.enter_context(
-                    _diagnostic_capture(getattr(args, "diagnostics_path", None)),
+                    _diagnostic_capture(getattr(args, "diagnostics_path", None), procutil),
                 )
                 scope = (
                     _RetentionScope(args.retention_scope, Path(args.runtime_root), runtime, custody)
@@ -795,6 +783,8 @@ def _supervise_windows(args: Namespace, argv: list[str]) -> dict[str, Any]:
                 )
     finally:
         kernel.CloseHandle(args.owner_handle)
+        if (handle := getattr(args, "activity_handle", None)) is not None:
+            kernel.CloseHandle(handle)
 
 
 def _run_guardian_child(
@@ -829,9 +819,17 @@ def _run_guardian_child(
     capture: Any = None
     try:
         if streaming or archive_fds:
+            handle = getattr(args, "activity_handle", None)
+            activity = None if handle is None else import_module(procutil.__name__ + ".streaming").WindowsOutputActivity(handle)
+            reported = 0.0
+
             def observe_owner() -> None:
+                nonlocal reported
                 if disconnected():
                     raise _OwnerDisconnected("installer caller exited during child execution")
+                if activity is not None and (progress := capture.raw_output_progress()) > reported:
+                    activity.notify()
+                    reported = progress
                 if scope is not None:
                     scope.retain_requests(
                         args.timeout if deadline is None else max(0, deadline - time.monotonic()),
@@ -841,7 +839,7 @@ def _run_guardian_child(
                 process, procutil, None,
                 {name: sys.stderr.fileno() for name in ("stdout", "stderr")} if streaming else None,
                 archive_fds=archive_fds,
-                presentation_best_effort=getattr(args, "diagnostics_path", None) is not None,
+                presentation_best_effort=True,
             )
             try:
                 capture.wait(
@@ -887,8 +885,8 @@ def _run_guardian_child(
                 warn()
     timed_out = timed_out or (deadline is not None and time.monotonic() >= deadline)
     return {
-        "returncode": process.returncode, "stdout": stdout,
-        "stderr": stderr, "timed_out": timed_out, "launch_error": None,
+        "returncode": process.returncode, "stdout": stdout, "timed_out": timed_out, "launch_error": None,
+        "stderr": stderr if capture is None else capture.with_presentation_notice(stderr, _PRESENTATION_WARNING),
     }
 
 
@@ -971,6 +969,7 @@ if __name__ == "__main__":
     ownership = parser.add_mutually_exclusive_group(required=True)
     ownership.add_argument("--owner-fd", type=int)
     ownership.add_argument("--owner-handle", type=int)
+    parser.add_argument("--activity-handle", type=int)
     parser.add_argument("--runtime-root")
     parser.add_argument("--runtime-version")
     parser.add_argument("--short-slot", type=Path)
