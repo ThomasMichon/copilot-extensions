@@ -27,6 +27,7 @@ _INSTALLER_PROCESS_OWNER = "agent-procutil"
 _APPLICATION_METADATA_OWNERS = {
     "agent-bridge": ("agent-repository-policy",),
     "agent-codespaces": ("agent-repository-policy",),
+    "agent-containers": ("agent-repository-policy",),
 }
 
 
