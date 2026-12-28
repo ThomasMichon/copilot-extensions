@@ -19,7 +19,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
     "reads", "drift", "contract-drift", "missing", "context", "write",
     "active", "invalid-flag", "future-contract", "hot-toggle", "failure",
     "invalid-result", "sdk-input", "python-policy", "python-error", "python-missing-guard",
-    "real-protected-write", "real-invalid-context", "replacement", "oversize",
+    "real-protected-write", "real-invalid-context", "real-invalid-context-unconfirmed", "replacement", "oversize",
     "real-malformed-guard", "real-throwing-guard",
     "python-empty", "report-failure", "bom", "python-legacy", "python-invalid-json",
     "real-allowed-shell", "real-allowed-tool",
@@ -29,9 +29,15 @@ PLUGIN = Path(__file__).resolve().parents[1]
     "python-runtime-unavailable", "python-missing-worker", "real-invalid-decision-type",
     "python-unknown-response", "root-relative-stop", "slash-root-relative-stop",
 ])
-def test_resident_pre_tool_contract(case: str, tmp_path: Path) -> None:
+def test_resident_pre_tool_contract(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if case in {"root-relative-stop", "slash-root-relative-stop"} and os.name != "nt":
         pytest.skip("Windows root-relative override semantics")
+    if case == "real-invalid-context-unconfirmed":
+        def unconfirmed() -> str:
+            raise ValueError("execution platform is unconfirmed")
+
+        monkeypatch.setattr(sys.modules[__name__], "detect_platform", unconfirmed)
+        case = "real-invalid-context"
     node = shutil.which("node")
     assert node, "resident hook contract requires Node"
     scripts = tmp_path / "scripts"
@@ -64,10 +70,16 @@ def test_resident_pre_tool_contract(case: str, tmp_path: Path) -> None:
         (home / ".agent-worktrees" / "projects.yaml").write_text(
             "projects:\n  fixture: {}\n", encoding="utf-8",
         )
-        (home / ".agent-worktrees" / "repos.yaml").write_text(
-            json.dumps({"repos": {"fixture": {detect_platform(): str(home)}}}),
-            encoding="utf-8",
-        )
+        try:
+            platform = detect_platform()
+        except ValueError as error:
+            if case != "real-invalid-context":
+                pytest.skip(str(error))
+        else:
+            (home / ".agent-worktrees" / "repos.yaml").write_text(
+                json.dumps({"repos": {"fixture": {platform: str(home)}}}),
+                encoding="utf-8",
+            )
         (home / ".agent-worktrees" / "config.yaml").write_text(
             "default_branch: main\nstateless: true\n", encoding="utf-8"
         )
