@@ -57,7 +57,7 @@ class RegisteredTurns:
     """One bounded observation per exact extension registration, never persisted by ACK."""
 
     def __init__(self) -> None:
-        self._rows: OrderedDict[str, tuple[_Identity, float, _State | None]] = OrderedDict()
+        self._rows: OrderedDict[str, tuple[_Identity, float | None, _State | None]] = OrderedDict()
         self._lock = Lock()
 
     def capture(
@@ -68,8 +68,7 @@ class RegisteredTurns:
         if key is None or not live_session_is_fresh(row, now):
             return
         floor = key[2] if key[2] is not None else key[3]
-        current: tuple[float, _State | None] | None = None
-        missing = False
+        observations: list[tuple[float | None, _State | None]] = []
         for event in events:
             kind, stamp = event.get("type"), _seconds(event.get("timestamp"))
             if (
@@ -88,25 +87,30 @@ class RegisteredTurns:
                 continue
             if stamp is None:
                 if not replay:
-                    missing, current = True, None
-                continue
-            if not floor <= stamp <= now:
-                continue
-            if current is None or stamp >= current[0]:
-                current = stamp, state
-                missing = False
-        if missing:
-            current = now, None
-        if current is None:
+                    observations.append((None, None))
+            elif floor <= stamp <= now:
+                observations.append((stamp, state))
+        if not observations:
             return
         with self._lock:
             sid = key[0]
             previous = self._rows.get(sid)
-            if previous is None or previous[0] != key or current[0] >= previous[1]:
-                self._rows[sid] = (key, *current)
-                self._rows.move_to_end(sid)
-                if len(self._rows) > _LIMIT:
-                    self._rows.popitem(last=False)
+            watermark = None
+            observed: _State | None = None
+            if previous is not None and previous[0] == key:
+                _, watermark, observed = previous
+            for stamp, state in observations:
+                if stamp is None:
+                    observed = None
+                elif watermark is None or stamp >= watermark:
+                    watermark, observed = stamp, state
+            selected = (key, watermark, observed)
+            if selected == previous:
+                return
+            self._rows[sid] = selected
+            self._rows.move_to_end(sid)
+            if len(self._rows) > _LIMIT:
+                self._rows.popitem(last=False)
 
     def read(self, row: dict[str, Any], *, now: float, depth: int | None) -> RegisteredTurnInfo:
         key = _identity(row)
@@ -114,7 +118,7 @@ class RegisteredTurns:
             return RegisteredTurnInfo()
         with self._lock:
             current = self._rows.get(key[0])
-        if current is None or key != current[0] or current[2] is None:
+        if current is None or key != current[0] or current[1] is None or current[2] is None:
             return RegisteredTurnInfo(undelivered_inbox_depth=depth)
         try:
             when = datetime.fromtimestamp(current[1], timezone.utc).isoformat().replace("+00:00", "Z")

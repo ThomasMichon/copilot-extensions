@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from threading import Thread
+from threading import Event, Thread
 import time
 
 from agent_procutil import no_window_kwargs
@@ -37,11 +37,28 @@ def test_actual_node_extension_publishes_qualified_event_times(
     app.state.db = tmp_db
     app.state.live_event_store = LiveEventStore()
     sid = "node-registered-fixture"
+    pending, release = Event(), Event()
+
+    @app.get("/fixture/missing-pending")
+    def missing_pending() -> dict[str, bool]:
+        return {"pending": pending.is_set()}
+
+    @app.post("/fixture/release-missing")
+    def release_missing() -> dict[str, bool]:
+        release.set()
+        return {"released": True}
 
     with TestClient(app) as client:
         class Relay(BaseHTTPRequestHandler):
             def forward(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path.endswith("/events") and any(
+                    event["id"] == "overlap-missing" for event in json.loads(body)["events"]
+                ):
+                    pending.set()
+                    if not release.wait(3):
+                        self.send_error(500, "The successor did not reach the overlap barrier")
+                        return
                 response = client.request(
                     self.command, self.path, content=body, headers={"Content-Type": "application/json"},
                 )
@@ -75,6 +92,7 @@ def test_actual_node_extension_publishes_qualified_event_times(
                     env=environment, capture_output=True, text=True, timeout=22, **no_window_kwargs(),
                 )
             finally:
+                release.set()
                 server.shutdown()
                 thread.join(timeout=2)
             assert not thread.is_alive()
@@ -130,6 +148,19 @@ def test_registered_observation_does_not_transfer_to_replaced_or_stale_owner() -
     assert provider.read(row, now=55, depth=0).turn_state == "busy"
     assert provider.read({**row, "pid": 2}, now=55, depth=0).turn_state is None
     assert provider.read(row, now=200, depth=0).undelivered_inbox_depth is None
+
+
+def test_untimed_event_preserves_only_the_last_real_ordering_watermark() -> None:
+    provider = RegisteredTurns()
+    row = {"session_id": "native-a", "registered_at": 30, "updated_at": 50, "status": "live"}
+    provider.capture(row, [{"type": "assistant.turn_end", "timestamp": 40}], now=50, already_seen=frozenset())
+    provider.capture(row, [
+        {"type": "assistant.turn_start"},
+        {"type": "assistant.turn_end", "timestamp": 39},
+    ], now=51, already_seen=frozenset())
+    assert provider.read(row, now=52, depth=0).turn_state is None
+    provider.capture(row, [{"type": "assistant.turn_start", "timestamp": 41}], now=52, already_seen=frozenset())
+    assert provider.read(row, now=52, depth=0).turn_state == "busy"
 
 
 def test_fleet_read_projects_exact_registered_witness_only() -> None:

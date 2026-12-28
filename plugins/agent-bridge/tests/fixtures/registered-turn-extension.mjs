@@ -48,6 +48,21 @@ onEvent({ type: "assistant.turn_end", id: "end", sessionId: sid, timestamp: end,
 const idle = await observed((row) => row.turn_observation?.turn_state === "idle");
 assert.equal(Date.parse(idle.last_activity_at), Date.parse(end));
 
+onEvent({ type: "assistant.turn_start", id: "overlap-missing", sessionId: sid, data: {} });
+const deadline = Date.now() + 5_000;
+while (!(await (await fetch(`${base}/fixture/missing-pending`)).json()).pending) {
+  assert.ok(Date.now() < deadline, "the missing-time POST must be held before ASGI ingress");
+  await delay(25);
+}
+const successor = new Date().toISOString();
+onEvent({ type: "assistant.turn_start", id: "overlap-real", sessionId: sid, timestamp: successor, data: {} });
+await delay(25);
+assert.ok((await fetch(`${base}/fixture/release-missing`, { method: "POST" })).ok);
+const resumed = await observed((row) => row.turn_observation?.turn_state === "busy");
+assert.equal(Date.parse(resumed.last_activity_at), Date.parse(successor));
+
+onEvent({ type: "assistant.turn_end", id: "after-overlap", sessionId: sid, timestamp: new Date().toISOString(), data: {} });
+await observed((row) => row.turn_observation?.turn_state === "idle");
 onEvent({ type: "assistant.turn_start", id: "invalid", sessionId: sid, timestamp: "invalid", data: {} });
 const invalid = await observed((row) => row.turn_state === "running");
 assert.equal(invalid.turn_state, null);
