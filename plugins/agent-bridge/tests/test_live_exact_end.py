@@ -1319,3 +1319,64 @@ def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_befor
         )
     assert r.status_code == 409
     assert r.json()["detail"]["code"] == "native_end_busy"
+
+
+def test_stalled_registration_or_custody_guard_respects_request_deadline_and_releases_fence(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from agent_bridge.session_manager import SessionManager
+
+    _register_live(tmp_db, session_id="s-stall-reg", worktree_id="wt-sreg", turn_state="idle")
+    _register_live(tmp_db, session_id="s-stall-cust", worktree_id="wt-scust", turn_state="idle")
+    app = _make_app(tmp_db)
+    manager = SessionManager(tmp_db)
+    manager._host_index = None
+    app.state.session_manager = manager
+    monkeypatch.setattr(live_end, "_LIVE_END_TIMEOUT_SECONDS", 0.15)
+
+    # 1. Stalled registration guard returns 409 native_end_lifecycle_busy and releases fence & drain count.
+    reg_held = threading.Event()
+    release_reg = threading.Event()
+
+    def hold_reg_guard() -> None:
+        with live_state.live_registration_guard("s-stall-reg", "wt-sreg"):
+            reg_held.set()
+            release_reg.wait(2.0)
+
+    t1 = threading.Thread(target=hold_reg_guard, daemon=True)
+    t1.start()
+    assert reg_held.wait(2.0)
+    try:
+        with TestClient(app) as api:
+            r1 = api.post("/api/v1/live-sessions/s-stall-reg/end/exact", json={"worktree_id": "wt-sreg"})
+        assert r1.status_code == 409
+        assert r1.json()["detail"]["code"] == "native_end_lifecycle_busy"
+        assert live_state.live_end_fence_active("s-stall-reg") is False
+        assert getattr(manager, "_active_acquisitions", 0) == 0
+    finally:
+        release_reg.set()
+        t1.join(2.0)
+
+    # 2. Stalled inbox custody guard returns 409 native_end_lifecycle_busy and releases fence & drain count.
+    cust_held = threading.Event()
+    release_cust = threading.Event()
+
+    def hold_cust_guard() -> None:
+        with live_state.live_inbox_custody_guard("s-stall-cust"):
+            cust_held.set()
+            release_cust.wait(2.0)
+
+    t2 = threading.Thread(target=hold_cust_guard, daemon=True)
+    t2.start()
+    assert cust_held.wait(2.0)
+    try:
+        with TestClient(app) as api:
+            r2 = api.post("/api/v1/live-sessions/s-stall-cust/end/exact", json={"worktree_id": "wt-scust"})
+        assert r2.status_code == 409
+        assert r2.json()["detail"]["code"] == "native_end_lifecycle_busy"
+        assert live_state.live_end_fence_active("s-stall-cust") is False
+        assert getattr(manager, "_active_acquisitions", 0) == 0
+    finally:
+        release_cust.set()
+        t2.join(2.0)

@@ -108,21 +108,35 @@ def live_end_fence_scope(session_id: str, worktree_id: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def live_inbox_custody_guard(session_id: str) -> Iterator[None]:
+def live_inbox_custody_guard(
+    session_id: str, *, timeout: float | None = None,
+) -> Iterator[None]:
     """Coordinate inbox poll/begin custody writes with retirement fence and custody checks."""
     with _CUSTODY_LOCKS_GUARD:
         lock = _CUSTODY_LOCKS.get(session_id)
         if lock is None:
             lock = threading.RLock()
             _CUSTODY_LOCKS[session_id] = lock
-    with lock:
+    acquired = lock.acquire() if timeout is None else lock.acquire(timeout=max(0.0, timeout))
+    if not acquired:
+        raise TimeoutError(f"Timed out acquiring inbox custody guard for {session_id}")
+    try:
         yield
+    finally:
+        lock.release()
 
 
 @contextlib.contextmanager
-def live_registration_guard(session_id: str | None, worktree_id: str | None) -> Iterator[None]:
+def live_registration_guard(
+    session_id: str | None,
+    worktree_id: str | None,
+    *,
+    timeout: float | None = None,
+) -> Iterator[None]:
     """Coordinate live-session registration writes with retirement fence activation."""
     # Acquire worktree lock before session lock consistently across callers to prevent deadlock.
+    import time as _time
+
     wt_lock: threading.RLock | None = None
     sess_lock: threading.RLock | None = None
     with _REG_LOCKS_GUARD:
@@ -136,12 +150,26 @@ def live_registration_guard(session_id: str | None, worktree_id: str | None) -> 
             if sess_lock is None:
                 sess_lock = threading.RLock()
                 _REG_SESSION_LOCKS[session_id] = sess_lock
-    with contextlib.ExitStack() as stack:
-        if wt_lock is not None:
-            stack.enter_context(wt_lock)
-        if sess_lock is not None:
-            stack.enter_context(sess_lock)
+    deadline = None if timeout is None else (_time.monotonic() + max(0.0, timeout))
+    acquired: list[threading.RLock] = []
+    try:
+        for lock in (wt_lock, sess_lock):
+            if lock is None:
+                continue
+            if deadline is None:
+                ok = lock.acquire()
+            else:
+                rem = max(0.0, deadline - _time.monotonic())
+                ok = lock.acquire(timeout=rem)
+            if not ok:
+                raise TimeoutError(
+                    f"Timed out acquiring registration guard for {session_id or worktree_id}",
+                )
+            acquired.append(lock)
         yield
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
 
 
 def _ensure_stopped_incarnations_table(conn: Any) -> None:

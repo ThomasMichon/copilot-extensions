@@ -536,15 +536,33 @@ async def _retire_live_exact_counted(
         known_aliases: tuple[str, ...] = ()
         if not dry_run:
             stack.enter_context(live_end_fence_scope(session_id, worktree_id))
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before draining registrations for {session_id}",
+                )
+
             # Drain any already-admitted registration write before reading the retirement snapshot.
-            def _read_after_reg_drain() -> tuple[dict[str, Any] | None, tuple[str, ...]]:
-                with live_registration_guard(session_id, worktree_id):
+            def _read_after_reg_drain(wait_s: float) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+                with live_registration_guard(session_id, worktree_id, timeout=wait_s):
                     return (
                         get_live_session_exact(db, session_id),
                         tuple(db.live_session_aliases_to(session_id)),
                     )
 
-            row, known_aliases = await asyncio.to_thread(_read_after_reg_drain)
+            try:
+                row, known_aliases = await asyncio.wait_for(
+                    asyncio.to_thread(_read_after_reg_drain, rem),
+                    timeout=rem,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Timed out waiting for registration guard on {session_id}",
+                ) from exc
         else:
             row = get_live_session_exact(db, session_id)
 
@@ -590,11 +608,29 @@ async def _retire_live_exact_counted(
 
         # Coordinate with inbox poll/begin custody writes after setting the fence
         # so any in-flight poll completes before custody is read, and later polls see the fence.
-        def _checked_custody() -> tuple[str | None, str | None, str | None]:
-            with live_inbox_custody_guard(session_id):
-                return live_custody_and_inflight_check(db, session_id, worktree_id, now=now)
+        async def _checked_custody_bounded(check_now: float) -> tuple[str | None, str | None, str | None]:
+            wait_s = deadline - asyncio.get_running_loop().time()
+            if wait_s <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before checking custody for {session_id}",
+                )
 
-        custody_code, custody_msg, self_reservation_id = await asyncio.to_thread(_checked_custody)
+            def _read() -> tuple[str | None, str | None, str | None]:
+                with live_inbox_custody_guard(session_id, timeout=wait_s):
+                    return live_custody_and_inflight_check(db, session_id, worktree_id, now=check_now)
+
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(_read), timeout=wait_s)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Timed out waiting for inbox custody guard on {session_id}",
+                ) from exc
+
+        custody_code, custody_msg, self_reservation_id = await _checked_custody_bounded(now)
         if custody_code is not None:
             raise _refuse(verb, custody_code, custody_msg or custody_code)
 
@@ -699,7 +735,9 @@ async def _retire_live_exact_counted(
                     "expected_native_mismatch",
                     f"Registered session {session_id} changed worktree before {verb}",
                 )
-            re_custody_code, re_custody_msg, self_reservation_id = await asyncio.to_thread(_checked_custody)
+            re_custody_code, re_custody_msg, self_reservation_id = await _checked_custody_bounded(
+                time.time(),
+            )
             if re_custody_code is not None:
                 raise _refuse(verb, re_custody_code, re_custody_msg or re_custody_code)
             await _check_busy_and_idle(
