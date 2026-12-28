@@ -270,11 +270,34 @@ def _worktree_positively_inactive(
     return False, "liveness probes incomplete"
 
 
+def _recorded_pid_positively_dead(
+    entry: tracking.SessionEntry | None,
+) -> tuple[bool, str]:
+    """Verify any recorded ``SessionEntry.pid`` is provably not a live Copilot process."""
+    if entry is None or entry.pid is None:
+        return True, ""
+    if not isinstance(entry.pid, int) or entry.pid <= 0:
+        return False, f"session {entry.session_id} has invalid recorded PID {entry.pid!r}"
+    try:
+        pid_state = session_liveness.copilot_pid_state(entry.pid)
+    except Exception as exc:
+        return False, f"session {entry.session_id} recorded PID {entry.pid} probe failed: {exc}"
+    if pid_state is False:
+        return True, ""
+    if pid_state is True:
+        return False, f"session {entry.session_id} recorded PID {entry.pid} is still live"
+    return False, f"session {entry.session_id} recorded PID {entry.pid} liveness is unverifiable"
+
+
 def _session_positively_inactive(
     session_id: str,
     *,
     dir_absent: bool = False,
+    entry: tracking.SessionEntry | None = None,
 ) -> tuple[bool, str]:
+    pid_dead, pid_reason = _recorded_pid_positively_dead(entry)
+    if not pid_dead:
+        return False, pid_reason
     try:
         verdict = session_liveness.session_liveness(session_id)
     except Exception as exc:
@@ -334,6 +357,23 @@ def _finalized_self_session_groups(
     if not grouped:
         return results
 
+    absent_dirs: dict[str, bool] = {}
+    proven_absent_inactive: set[str] = set()
+    for reg in record.sessions or ():
+        if not reg.session_id:
+            continue
+        is_absent = _session_dir_positively_absent(
+            reg.session_id, session_state_dir=session_state_dir,
+        )
+        absent_dirs[reg.session_id] = is_absent
+        if is_absent:
+            ok_dead, _why = _session_positively_inactive(
+                reg.session_id, dir_absent=True, entry=reg,
+            )
+            if ok_dead:
+                proven_absent_inactive.add(reg.session_id)
+    verified_absent_ids = frozenset(proven_absent_inactive)
+
     for sid, claims in sorted(grouped.items()):
         # Group-atomic safety: any opaque, producer-owned, reserved/unverifiable, or non-alias claim vetoes the whole group.
         if any(
@@ -351,20 +391,24 @@ def _finalized_self_session_groups(
         if non_local:
             results.append((sid, claims, False, f"unproven machine alias in claim(s): {', '.join(non_local)}"))
             continue
-        dir_absent = _session_dir_positively_absent(sid, session_state_dir=session_state_dir)
-        absent_ids = frozenset({sid}) if dir_absent else frozenset()
+        entry = record.session_entry(sid)
+        dir_absent = absent_dirs.get(
+            sid,
+            _session_dir_positively_absent(sid, session_state_dir=session_state_dir),
+        )
+        sess_inactive, sess_reason = _session_positively_inactive(
+            sid, dir_absent=dir_absent, entry=entry,
+        )
+        if not sess_inactive:
+            results.append((sid, claims, False, sess_reason))
+            continue
         wt_inactive, wt_reason = _worktree_positively_inactive(
-            record, verified_absent_session_ids=absent_ids,
+            record, verified_absent_session_ids=verified_absent_ids,
         )
         if not wt_inactive:
             results.append((sid, claims, False, wt_reason))
             continue
-        sess_inactive, sess_reason = _session_positively_inactive(sid, dir_absent=dir_absent)
-        if not sess_inactive:
-            results.append((sid, claims, False, sess_reason))
-            continue
 
-        entry = record.session_entry(sid)
         concluded = entry is not None and entry.state in tracking._CONCLUDED_SESSION_STATES
         all_expired = all(
             session_lease.session_expired(sid, session_lease.ttl_for(record, c.state), now=now) is True
@@ -392,8 +436,13 @@ def _child_positively_at_rest(
         return False, "child has pending handoff(s)"
     if any((c.is_live or c.is_unsettled) and c.kind != "session" for c in (child.resources or ())):
         return False, "child holds held/unsettled non-session claim(s)"
-    if any(p.state not in ("merged", "closed", "abandoned") for p in (child.prs or ())):
-        return False, "child has non-terminal tracked PR(s)"
+    for pr in child.prs or ():
+        st = (pr.state or "").strip().lower()
+        if st in ("closed", "abandoned"):
+            continue
+        if st == "merged" and getattr(pr, "provider_confirmed_terminal", False):
+            continue
+        return False, "child has non-terminal or unconfirmed tracked PR(s)"
     inactive, reason = _worktree_positively_inactive(child)
     if not inactive:
         return False, reason
@@ -607,9 +656,34 @@ def _record_fence(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
         record.controller_revision,
         record.follow_up,
         tracking_claims.effective_open_follow_up_count(record),
+        tuple(
+            (
+                s.session_id,
+                s.state,
+                s.pid,
+                s.started_at,
+                s.ended_at,
+                s.pane_id,
+                s.relation_revision,
+                tuple(
+                    (
+                        a.ordinal,
+                        a.started_at,
+                        a.start_source,
+                        a.ended_at,
+                        a.end_source,
+                        a.source_identity,
+                        a.end_reason,
+                        a.source_ambiguous,
+                    )
+                    for a in (s.activations or ())
+                ),
+            )
+            for s in (record.sessions or ())
+        ),
         tuple((c.kind, c.ref, c.state, c.metadata_opaque, c.has_producer, c.handoff_bundle) for c in (record.resources or ())),
         tuple((h.state, h.predecessor, h.successor) for h in (record.handoffs or ())),
-        tuple((p.pr_id, p.state, p.pr_revision) for p in (record.prs or ())),
+        tuple((p.pr_id, p.state, p.pr_revision, bool(getattr(p, "provider_confirmed_terminal", False))) for p in (record.prs or ())),
     )
 
 

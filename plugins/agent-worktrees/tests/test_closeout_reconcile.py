@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -496,3 +497,201 @@ def test_mux_live_string_liveness_unqualified_child_and_at_rest_claim_hardening(
     )
     assert res_atrest["applied_count"] == 1
     assert tracking.load_record(tdir / "wt-atrest-parent.yaml").resources[0].state == obligations.RELEASED
+
+
+def test_absent_dir_live_pid_unconfirmed_merged_pr_rebind_fence_and_multiple_absent_dirs(
+    env_setup: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = env_setup["home"] / ".app" / "worktrees"
+
+    # 1. Missing session directory with a LIVE recorded PID MUST veto release
+    rec_live_pid = _write_record(
+        tdir,
+        worktree_id="wt-live-pid",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-live-pid",
+        status="finalized",
+        sessions_list=[
+            tracking.SessionEntry(
+                session_id="sess-bare-live",
+                started_at="2026-12-01T00:00:00",
+                pid=424242,
+            ),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-live-pid#sess-bare-live",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "unknown")
+    monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid, **_kw: pid == 424242)
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda rec, strict=True: SimpleNamespace(
+            probes_ok=(len(rec.sessions or ()) == 0),
+            active=False,
+            mux_live=False,
+            mux_probe_ok=True,
+        ),
+    )
+    res_live = cr.run_closeout_reconcile(
+        records=[rec_live_pid],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_live["applied_count"] == 0
+    assert tracking.load_record(tdir / "wt-live-pid.yaml").resources[0].state == obligations.ACTIVE
+
+    # 2. Multiple absent session directories (plus an already-released historical absent session)
+    #    with provably dead PIDs MUST all recover cleanly while remaining atomic per group.
+    rec_multi = _write_record(
+        tdir,
+        worktree_id="wt-multi-absent",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-multi-absent",
+        status="finalized",
+        sessions_list=[
+            tracking.SessionEntry(session_id="sess-gone-1", started_at="2026-12-01T00:00:00", pid=11111),
+            tracking.SessionEntry(session_id="sess-gone-2", started_at="2026-12-01T00:01:00", pid=22222),
+            tracking.SessionEntry(session_id="sess-hist-released", started_at="2026-12-01T00:02:00", pid=33333),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-multi-absent#sess-gone-1",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-multi-absent#sess-gone-2",
+                created_at="2026-12-01T00:01:00",
+                state=obligations.ACTIVE,
+            ),
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-multi-absent#sess-hist-released",
+                created_at="2026-12-01T00:02:00",
+                state=obligations.RELEASED,
+            ),
+        ],
+    )
+    res_multi = cr.run_closeout_reconcile(
+        records=[rec_multi],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_multi["applied_count"] == 2
+    reloaded_multi = tracking.load_record(tdir / "wt-multi-absent.yaml")
+    assert all(c.state == obligations.RELEASED for c in reloaded_multi.resources)
+
+    # 3. Same-source session rebind updating entry.pid without advancing lifecycle_revision
+    #    between observation and lock acquisition MUST fail the fence and preserve the claim.
+    rec_rebind = _write_record(
+        tdir,
+        worktree_id="wt-rebind-race",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-rebind-race",
+        status="finalized",
+        sessions_list=[
+            tracking.SessionEntry(session_id="sess-rb", started_at="2026-12-01T00:00:00", pid=55555),
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-rebind-race#sess-rb",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            ),
+        ],
+    )
+    rb_findings = cr.audit_closeout([rec_rebind], session_state_dir=env_setup["state_dir"])
+    rb_finding = next(f for f in rb_findings if f.kind == "finalized-self-session-claims")
+    assert rb_finding.repairable is True
+    real_groups = cr._finalized_self_session_groups
+
+    def mutating_groups(record: tracking.WorktreeRecord, **kwargs: Any) -> Any:
+        out = real_groups(record, **kwargs)
+        # Simulate a same-source session rebind changing entry.pid on disk without touching lifecycle_revision
+        on_disk = tracking.load_record(tdir / "wt-rebind-race.yaml")
+        on_disk.sessions[0].pid = 99999
+        tracking.save_record(on_disk, tdir / "wt-rebind-race.yaml")
+        return out
+
+    monkeypatch.setattr(cr, "_finalized_self_session_groups", mutating_groups)
+    res_rebind = cr._apply_finding(
+        rb_finding,
+        yaml_path=tdir / "wt-rebind-race.yaml",
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_rebind["applied"] is False
+    assert "changed during observation" in res_rebind["reason"]
+    assert tracking.load_record(tdir / "wt-rebind-race.yaml").resources[0].state == obligations.ACTIVE
+    monkeypatch.setattr(cr, "_finalized_self_session_groups", real_groups)
+
+    # 4. Unconfirmed cached merged PR (provider_confirmed_terminal=False) MUST keep parent worktree claim blocked
+    child_unconf = _write_record(
+        tdir,
+        worktree_id="wt-child-unconf-pr",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-child-unconf-pr",
+        status="finalized",
+        prs=[
+            tracking.PRRecord(
+                pr_id="pr-unconf-1",
+                number=777,
+                url="https://github.com/example/repo/pull/777",
+                branch="pr/unconf",
+                state="merged",
+                provider="github",
+                repo="example/repo",
+                provider_confirmed_terminal=False,
+            )
+        ],
+    )
+    parent_unconf = _write_record(
+        tdir,
+        worktree_id="wt-parent-unconf",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-parent-unconf",
+        status="active",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="alias-host/app/wt-child-unconf-pr",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda _rec, strict=True: SimpleNamespace(probes_ok=True, active=False, mux_live=False, mux_probe_ok=True),
+    )
+    monkeypatch.setattr(git_ops, "is_clean", lambda cwd=None: True)
+    res_unconf = cr.run_closeout_reconcile(
+        records=[parent_unconf, child_unconf],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_unconf["applied_count"] == 0
+    assert tracking.load_record(tdir / "wt-parent-unconf.yaml").resources[0].state == obligations.ACTIVE
+
+    # Once provider_confirmed_terminal=True is recorded, parent worktree claim settles cleanly
+    confirmed_child = tracking.load_record(tdir / "wt-child-unconf-pr.yaml")
+    confirmed_child.prs[0].provider_confirmed_terminal = True
+    tracking.save_record(confirmed_child, tdir / "wt-child-unconf-pr.yaml")
+    res_conf = cr.run_closeout_reconcile(
+        records=[parent_unconf, tracking.load_record(tdir / "wt-child-unconf-pr.yaml")],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_conf["applied_count"] == 1
+    assert tracking.load_record(tdir / "wt-parent-unconf.yaml").resources[0].state == obligations.RELEASED
