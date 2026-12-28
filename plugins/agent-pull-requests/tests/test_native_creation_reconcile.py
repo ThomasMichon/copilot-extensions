@@ -272,3 +272,100 @@ def test_pushed_only_publication_outcome_confirmed_and_invalid_outcome_refused(
     assert cli.main(arguments(command, "--confirm")) == 1
     bad_out = json.loads(capsys.readouterr().out)
     assert bad_out["frontend"]["reconciliation_status"] == "unknown"
+
+
+def test_mixed_version_parser_and_handler_boundary_both_directions(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise real argparse/handler dispatch for current-frontend/prior-backend,
+    prior-frontend/current-backend, and negotiated current/current boundaries."""
+    import argparse
+
+    def make_backend_parser(*, supports_absent_head: bool) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(prog="agent-worktrees", exit_on_error=False)
+        sub = parser.add_subparsers(dest="verb", required=True)
+        p_status = sub.add_parser("pr-status")
+        p_status.add_argument("worktree")
+        p_status.add_argument("--all", action="store_true")
+        p_status.add_argument("--no-live", action="store_true")
+        p_status.add_argument("--json", action="store_true")
+        p_rec = sub.add_parser("pr-reconcile-creation")
+        p_rec.add_argument("worktree")
+        p_rec.add_argument("--creation", required=True)
+        p_rec.add_argument("--expected-revision", required=True, type=int)
+        p_rec.add_argument("--reason", required=True)
+        p_rec.add_argument("--confirm", action="store_true")
+        p_rec.add_argument("--dry-run", action="store_true")
+        p_rec.add_argument("--json", action="store_true")
+        if supports_absent_head:
+            p_rec.add_argument("--allow-absent-head", action="store_true")
+        return parser
+
+    def install_backend(*, backend_supports_absent_head: bool) -> list[bool]:
+        ledger_mutated: list[bool] = []
+        backend_parser = make_backend_parser(supports_absent_head=backend_supports_absent_head)
+
+        def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            try:
+                parsed = backend_parser.parse_args(argv[1:])
+            except (SystemExit, argparse.ArgumentError) as exc:
+                return subprocess.CompletedProcess(argv, 2, "", f"unrecognized arguments: {exc}")
+            if parsed.verb == "pr-status":
+                payload = discovery()
+                if backend_supports_absent_head:
+                    payload["creation_reconciliation_outcomes"] = ["unknown", "pushed-only", "absent-head"]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+            if parsed.verb == "pr-reconcile-creation":
+                if not backend_supports_absent_head:
+                    return subprocess.CompletedProcess(
+                        argv, 1,
+                        json.dumps({"success": False, "error": "closed absent-head not supported"}),
+                        "",
+                    )
+                if not getattr(parsed, "allow_absent_head", False):
+                    return subprocess.CompletedProcess(
+                        argv, 1,
+                        json.dumps({"success": False, "error": "requires --allow-absent-head"}),
+                        "",
+                    )
+                ledger_mutated.append(True)
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps(receipt(publication_outcome="absent-head", remote_branch_absent=True)),
+                    "",
+                )
+            raise AssertionError(f"unexpected verb: {argv}")
+
+        monkeypatch.setattr(native, "run_command", fake_run)
+        return ledger_mutated
+
+    # 1. Current frontend + prior backend: frontend omits --allow-absent-head so prior parser accepts argv
+    #    and refuses cleanly without mutating the ledger.
+    mutated_prior = install_backend(backend_supports_absent_head=False)
+    assert cli.main(arguments(command, "--confirm")) == 1
+    out_prior = json.loads(capsys.readouterr().out)
+    assert out_prior["frontend"]["reconciliation_status"] == "unknown"
+    assert mutated_prior == []
+
+    # 2. Prior frontend + current backend: omitting --allow-absent-head is refused by current backend handler
+    #    with zero ledger mutation.
+    mutated_old_fe = install_backend(backend_supports_absent_head=True)
+    monkeypatch.setattr(native, "_supports_absent_head", lambda _body: False)
+    assert cli.main(arguments(command, "--confirm")) == 1
+    out_old_fe = json.loads(capsys.readouterr().out)
+    assert "--allow-absent-head" in out_old_fe.get("error", "")
+    assert mutated_old_fe == []
+
+    # 3. Current frontend + current backend: advertised capability forwards --allow-absent-head through
+    #    both parsers and confirms retirement.
+    monkeypatch.setattr(
+        native,
+        "_supports_absent_head",
+        lambda body: isinstance(body, dict) and "absent-head" in (body.get("creation_reconciliation_outcomes") or []),
+    )
+    mutated_cur = install_backend(backend_supports_absent_head=True)
+    assert cli.main(arguments(command, "--confirm")) == 0
+    out_cur = json.loads(capsys.readouterr().out)
+    assert out_cur["frontend"]["reconciliation_status"] == "confirmed"
+    assert out_cur["publication_outcome"] == "absent-head"
+    assert mutated_cur == [True]

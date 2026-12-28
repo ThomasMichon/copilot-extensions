@@ -183,17 +183,30 @@ def retired(pr: tracking.PRRecord) -> bool:
 
 
 def retired_pushed_only_landed(pr: tracking.PRRecord, upstream: str, cwd: str) -> bool:
-    """True iff *pr* is a retired pushed-only/absent-head attempt whose pushed head landed and branch has no extra unmerged commits."""
-    if not (retired(pr) and pr.creation.get("recovery_outcome") in ("pushed-only", "absent-head")):
+    """True iff *pr* is a retired pushed-only/absent-head attempt whose pushed head(s) landed and branch has no extra unmerged commits."""
+    if not retired(pr):
+        return False
+    outcome = pr.creation.get("recovery_outcome")
+    if outcome not in ("pushed-only", "absent-head"):
         return False
     pushed_sha = _pushed_only_expected_sha(pr)
     if not _is_hex_sha(pushed_sha):
         return False
-    verdict = finalize_ref.landing(pushed_sha, upstream, cwd)
-    if verdict.ancestor is None or not verdict.landed:
-        return False
+    if outcome == "absent-head":
+        expected_shas = sorted({
+            sha
+            for sha in (pushed_sha, pr.creation.get("push_head", "").strip().lower())
+            if _is_hex_sha(sha)
+        })
+    else:
+        expected_shas = [pushed_sha]
+    for sha in expected_shas:
+        verdict = finalize_ref.landing(sha, upstream, cwd)
+        if verdict.ancestor is None or not verdict.landed:
+            return False
     extra = git_ops.git(
-        "rev-list", "--count", "--end-of-options", pr.branch, f"^{pushed_sha}", f"^{upstream}", "--",
+        "rev-list", "--count", "--end-of-options", pr.branch,
+        *(f"^{sha}" for sha in expected_shas), f"^{upstream}", "--",
         cwd=cwd, check=False,
     )
     count = extra.stdout.strip()

@@ -215,6 +215,10 @@ def heal_numberless_active_pr(
     active = record.active_pr()
     if active is None or active.number is not None or not active.branch:
         return False
+    from . import pr_creation_reconcile
+
+    if pr_creation_reconcile.retired(active):
+        return False
     prcfg = config.default_repo.pr
     provider_name = active.provider or prcfg.provider
     target_repo = active.repo or (record.repo or "")
