@@ -746,3 +746,89 @@ def test_review2_regressions_interrupted_pr_legacy_finalized_direct_probe_and_ru
     eng.progress["done"] = True
     eng._key_progress("escape")
     assert eng.key_progress_calls == ["escape"]
+
+
+def test_review3_regressions_unprobed_op_refusal_12cell_width_ttl_expiry_and_reopened_menu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers review #3 findings: unprobed ops return capability-unavailable, 12-cell
+    STATE column preserves MERGED* (D!) vs MERGED* (D…), engine-stored caps expire after
+    TTL, and a reopened SubMenuScreen refreshes when an in-flight probe completes."""
+    from worktree_manager.production_picker import context as picker_context
+    from worktree_manager.production_picker.picker_tui import hydration_mixin
+    from worktree_manager.production_picker.picker_tui.engine_helpers import ACTIVE_SPECS
+
+    # 1. Unprobed capability discovery refuses mutating ops with capability-unavailable.
+    hydration_controls.clear_capability_cache()
+    monkeypatch.setattr(
+        hydration_controls, "discover_capabilities",
+        lambda **_kw: hydration_controls.parse_capabilities(None, probed=False),
+    )
+    unprobed_res = hydration_controls.run_hydration_op("dehydrate", "wt-1", project="sample", is_local=True)
+    assert unprobed_res["complete"] is False and unprobed_res["code"] == "capability-unavailable"
+
+    # 2. Both LIST_SPECS and ACTIVE_SPECS preserve 12-cell qualified hydration suffixes.
+    for specs in (LIST_SPECS, ACTIVE_SPECS):
+        cols = fit(specs, 120, "__no_flex__", 0)
+        hold_row = {"id4": "abcd", "state": "MERGED*", "state_display": "MERGED* (D!)", "machine_env": "cloud4 Win"}
+        intr_row = {"id4": "abcd", "state": "MERGED*", "state_display": "MERGED* (D…)", "machine_env": "cloud4 Win"}
+        assert "MERGED* (D!)" in row_text(hold_row, cols, 120, selected=False).plain
+        assert "MERGED* (D…)" in row_text(intr_row, cols, 120, selected=False).plain
+
+    # 3. Engine-stored capability copies expire after _CAP_TTL_SECS and re-probe an upgraded provider.
+    import time as time_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(time_mod, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(picker_context, "project", lambda: "sample")
+    old_caps = hydration_controls.parse_capabilities({"ok": False})
+    new_caps = _phase5_caps()
+    monkeypatch.setattr(hydration_controls, "probe_for_submenu", lambda *_a, **_k: new_caps)
+    bg_runs: list[tuple[str, Any, Any]] = []
+    refreshed_screens: list[Any] = []
+
+    class _Base:
+        def __init__(self) -> None:
+            self.real_ops = True
+            self.src = SimpleNamespace(LOCAL=("cloud4", "Win"))
+            self.app: Any = SimpleNamespace(screen=None)
+            self.debug = ""
+
+        def _run_bg(self, label: str, work: Any, done: Any, quiet: bool = True) -> None:
+            bg_runs.append((label, work, done))
+
+        def _refresh_wt_submenu(self, rec: dict[str, Any], *, screen: Any = None, status: str = "") -> None:
+            refreshed_screens.append((rec, screen))
+
+        def _resume_decision(
+            self, rec: dict[str, Any], no_mux: bool = False, ahp: bool = False, seed_prompt: str = "",
+        ) -> dict[str, Any]:
+            return {"action": "resume", "worktree_id": rec["id"], "machine": rec["machine"], "env": rec["env"]}
+
+    class _Eng(hydration_mixin.PickerScreenHydrationMixin, _Base):
+        pass
+
+    eng = _Eng()
+    dehyd = derive.norm(
+        _raw_row(hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"}),
+        "cloud4", "Win",
+    )
+    eng._store_hydration_caps(dehyd, old_caps)
+    assert "does not support" in eng._resume_decision(dehyd)["reason"]
+
+    # Advance past TTL -> stale copy expires, direct Resume schedules a fresh probe.
+    clock[0] += hydration_controls._CAP_TTL_SECS + 5.0
+    expired_dec = eng._resume_decision(dehyd)
+    assert expired_dec["deferred"] is True and "still loading" in expired_dec["reason"]
+    assert len(bg_runs) == 1
+
+    # 4. Reopening a SubMenuScreen for the same source while probe is running refreshes it on completion.
+    reopened_rec = derive.norm(
+        _raw_row(state="wip", cleanup_bucket="wip"), "cloud4", "Win",
+    )
+    reopened_menu = SubMenuScreen(reopened_rec, ["Resume", "Refresh", "View details"], engine=eng)
+    eng.app.screen = reopened_menu
+    _lbl, work_fn, done_fn = bg_runs[0]
+    done_fn(work_fn())
+    assert len(refreshed_screens) == 1 and refreshed_screens[0][1] is reopened_menu
+    assert not eng._resume_decision(dehyd).get("deferred")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from ... import picker_review
@@ -32,15 +33,23 @@ class PickerScreenHydrationMixin:
         )
 
     def _hydration_caps_for(self, rec: dict[str, Any]) -> dict[str, Any] | None:
+        now = time.monotonic()
         direct = rec.get("_hydration_capabilities")
         if isinstance(direct, dict) and direct.get("probed"):
-            return direct
+            observed = direct.get("_observed_at")
+            if observed is None or (isinstance(observed, (int, float)) and (now - float(observed)) < hydration_controls._CAP_TTL_SECS):
+                return direct
+            rec.pop("_hydration_capabilities", None)
         eng: Any = self
         store = getattr(eng, "_hydration_caps_by_source", None)
+        key = self._hydration_cap_key(rec)
         if isinstance(store, dict):
-            saved = store.get(self._hydration_cap_key(rec))
-            if isinstance(saved, dict) and saved.get("probed"):
-                return saved
+            entry = store.get(key)
+            if isinstance(entry, tuple) and len(entry) == 2:
+                ts, saved = entry
+                if isinstance(saved, dict) and saved.get("probed") and (now - float(ts)) < hydration_controls._CAP_TTL_SECS:
+                    return saved
+                store.pop(key, None)
         return hydration_controls.cached_capabilities(
             is_local=SubMenuScreen.record_is_local(rec, eng),
             machine=rec.get("machine"),
@@ -56,8 +65,10 @@ class PickerScreenHydrationMixin:
         if not isinstance(store, dict):
             store = {}
             eng._hydration_caps_by_source = store
-        store[self._hydration_cap_key(rec)] = dict(caps)
-        rec["_hydration_capabilities"] = dict(caps)
+        now = time.monotonic()
+        stamped = {**caps, "_observed_at": now}
+        store[self._hydration_cap_key(rec)] = (now, stamped)
+        rec["_hydration_capabilities"] = dict(stamped)
 
     def _schedule_hydration_caps_probe(self, rec: dict[str, Any], *, menu: Any = None) -> None:
         """Start one deduplicated off-thread capability probe for ``rec``'s source."""
@@ -80,7 +91,6 @@ class PickerScreenHydrationMixin:
         if key in inflight:
             return
         inflight.add(key)
-        epoch = getattr(eng, "_wt_submenu_epoch", 0)
         source = getattr(eng, "src", None)
         setup_epoch = getattr(eng, "_setup_epoch", None)
 
@@ -97,12 +107,14 @@ class PickerScreenHydrationMixin:
             ):
                 return
             self._store_hydration_caps(rec, caps)
-            if (
-                menu is not None
-                and getattr(getattr(eng, "app", None), "screen", None) is menu
-                and getattr(eng, "_wt_submenu_epoch", 0) == epoch
-            ):
-                eng._refresh_wt_submenu(rec, screen=menu)
+            # Refresh whichever matching-source SubMenuScreen is currently open,
+            # including one opened/reopened while this deduplicated probe was running.
+            open_screen = getattr(getattr(eng, "app", None), "screen", None)
+            if isinstance(open_screen, SubMenuScreen):
+                open_rec = getattr(open_screen, "_rec", None)
+                if isinstance(open_rec, dict) and self._hydration_cap_key(open_rec) == key:
+                    open_rec["_hydration_capabilities"] = dict(self._hydration_caps_for(open_rec) or caps)
+                    eng._refresh_wt_submenu(open_rec, screen=open_screen)
 
         eng._run_bg("Hydration capabilities", _probe, _done, quiet=True)
 

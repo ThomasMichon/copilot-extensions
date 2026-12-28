@@ -313,12 +313,19 @@ def run_hydration_op(
         "hydration_policy": "policy_control",
         "set_hydration_mode": "policy_control",
     }.get(op)
-    if caps.get("probed") and required_cap and not caps.get(required_cap):
-        return {
-            "complete": False,
-            "code": "unsupported-provider",
-            "error": f"executing agent-worktrees provider does not support {op.replace('_', ' ')}",
-        }
+    if required_cap:
+        if not caps.get("probed"):
+            return {
+                "complete": False,
+                "code": "capability-unavailable",
+                "error": f"could not verify agent-worktrees provider capabilities for {op.replace('_', ' ')}",
+            }
+        if not caps.get(required_cap):
+            return {
+                "complete": False,
+                "code": "unsupported-provider",
+                "error": f"executing agent-worktrees provider does not support {op.replace('_', ' ')}",
+            }
     if op == "dehydrate":
         if not wt_id:
             return {"complete": False, "code": "invalid-id", "error": "no worktree id"}
@@ -491,9 +498,15 @@ def check_dehydrated_entry(engine: Any, rec: Mapping[str, Any], verb: str) -> st
     if verb not in ("Open", "Resume", "Launch in new window") or not rec.get("dehydrated"):
         return None
     target = rec.get("machine_env") or rec.get("machine") or "this host"
-    caps = rec.get("_hydration_capabilities")
-    if not isinstance(caps, Mapping) and hasattr(engine, "_hydration_caps_for"):
+    caps: Mapping[str, Any] | None = None
+    if hasattr(engine, "_hydration_caps_for"):
         caps = engine._hydration_caps_for(rec)
+    else:
+        direct = rec.get("_hydration_capabilities")
+        if isinstance(direct, Mapping):
+            observed = direct.get("_observed_at")
+            if observed is None or (isinstance(observed, (int, float)) and (time.monotonic() - float(observed)) < _CAP_TTL_SECS):
+                caps = direct
     if not isinstance(caps, Mapping):
         from .engine_dialogs import SubMenuScreen
 

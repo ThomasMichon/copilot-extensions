@@ -439,8 +439,8 @@ def header_text(cols: Any, width: int, label_style: str = C_HEADER, indent: int 
 
 ACTIVE_SPECS = [
     ("id4", "id", 4, "l", 2),
-    # Widened to fit dehydration sub-state suffixes such as "MERGED (D)" and "MERGED (D!)".
-    ("state", "state", 11, "l", 4),
+    # Widened to 12 cells to fit qualified hydration suffixes such as "MERGED* (D!)" and "MERGED* (D…)".
+    ("state", "state", 12, "l", 4),
     ("machine_env", "source", 19, "l", 5),
     ("age", "age", 4, "l", 7),
     # #3307 follow-up: recency of last real interaction (resume/activity),
@@ -461,7 +461,7 @@ ACTIVE_SPECS = [
     ("claims_summary", "claims", 12, "l", 3),
 ]
 LIST_SPECS = [
-    ("id4", "id", 4, "l", 2), ("state", "state", 11, "l", 4),
+    ("id4", "id", 4, "l", 2), ("state", "state", 12, "l", 4),
     ("age", "age", 4, "l", 6),
     ("used", "used", 4, "l", 7),
     ("sess", "live", 8, "l", 8),
