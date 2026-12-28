@@ -455,11 +455,12 @@ async def _retire_live_exact_counted(
             ) from exc
 
         if live_end_fence_active(session_id) or live_end_worktree_fence_active(worktree_id):
-            from .live_exact_end_exec import settle_unresolved_cleanups
+            if not dry_run:
+                from .live_exact_end_exec import settle_unresolved_cleanups
 
-            await asyncio.to_thread(
-                settle_unresolved_cleanups, session_id=session_id, worktree_id=worktree_id,
-            )
+                await asyncio.to_thread(
+                    settle_unresolved_cleanups, session_id=session_id, worktree_id=worktree_id,
+                )
             if live_end_fence_active(session_id) or live_end_worktree_fence_active(worktree_id):
                 raise _refuse(
                     verb,

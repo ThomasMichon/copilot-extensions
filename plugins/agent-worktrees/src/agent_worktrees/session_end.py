@@ -21,6 +21,8 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
+    query_psmux_client_version,
+    resolve_psmux_pane_target,
     restore_prior_stop_state,
 )
 
@@ -51,7 +53,7 @@ def _fail(
 
 def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]] | None:
     """List every pane across every window in ``session_name`` with its incarnation."""
-    fmt = "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{session_id}:#{session_created}"
+    fmt = "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{session_id}:#{session_created}\t#{version}"
     try:
         result = subprocess.run(
             [mux_bin, "list-panes", "-a", "-F", fmt],
@@ -71,9 +73,10 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
     pane_sessions: dict[str, set[str]] = {}
     for line in result.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) != 5:
+        if len(parts) not in (5, 6):
             continue
-        found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts
+        found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts[:5]
+        server_version = parts[5].strip() if len(parts) == 6 and parts[5].strip() else None
         # On tmux, %N pane IDs are server-global, so duplicate pane_ids across sessions
         # identify a linked window; psmux numbers %N independently per session.
         if not psmux_backend and found_session and pane_id:
@@ -93,6 +96,7 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
             "pane_id": pane_id,
             "pane_pid": pane_pid,
             "session_incarnation": incarnation,
+            "server_version": server_version,
         })
     for pane in panes:
         others = (
@@ -613,15 +617,26 @@ def _end_locked(
 
         named = sessions._mux_named_session_target(mux_name, mux_bin)
         # On tmux, bare %N pane IDs are globally unique and immutable across pane moves/swaps.
-        # On psmux, bind by verified %id inside session:window (``session:window.%id``, matching
-        # pane_seed.py) so a layout move/swap never targets a replacement pane at the old index.
+        # On psmux, select version-validated syntax (3.3.x -> session:%id; 3.4.x + 3.4.x ->
+        # session:.%id; 3.4.x + retained 3.3.x or unrecognized -> refuse before Stop write).
         if _is_psmux(mux_bin):
-            win_part = (
-                sole["window_pane"].rsplit(".", 1)[0]
-                if "." in sole["window_pane"]
-                else sole["window_pane"]
+            client_ver = query_psmux_client_version(mux_bin)
+            server_ver = sole.get("server_version")
+            resolved_target, ver_err = resolve_psmux_pane_target(
+                named,
+                str(sole["pane_id"]),
+                client_version=client_ver,
+                server_version=server_ver if isinstance(server_ver, str) else None,
             )
-            pinned_target = f"{named}:{win_part}.{sole['pane_id']}"
+            if ver_err is not None or resolved_target is None:
+                return None, _fail(
+                    "native_end_owner_unsupported",
+                    ver_err or "Unsupported PSMux client/server version",
+                    worktree_id=worktree_id,
+                    session_id=session_id,
+                    dry_run=dry_run,
+                )
+            pinned_target = resolved_target
         else:
             pinned_target = str(sole["pane_id"])
         return {

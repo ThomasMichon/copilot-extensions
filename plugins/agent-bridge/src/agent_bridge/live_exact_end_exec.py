@@ -65,6 +65,7 @@ def _persist_unresolved_cleanup(
     proc: asyncio.subprocess.Process,
     *,
     job: Any = None,
+    job_settled: bool = False,
     owned_pgid: int | None,
     leader_start: str | None,
     fence_cm: Any = None,
@@ -77,6 +78,7 @@ def _persist_unresolved_cleanup(
         "worktree_id": worktree_id,
         "proc": proc,
         "job": job,
+        "job_settled": bool(job_settled),
         "pid": pid if isinstance(pid, int) else None,
         "owned_pgid": owned_pgid,
         "leader_start": leader_start,
@@ -142,16 +144,18 @@ def settle_unresolved_cleanups(
             if not _posix_group_confirmed_gone(owned_pgid, leader_start):
                 continue
         elif sys.platform == "win32":
-            job = entry.get("job")
-            if job is None:
-                continue
-            terminate_wait = getattr(job, "terminate_and_wait", None)
-            if not callable(terminate_wait):
-                continue
-            try:
-                terminate_wait(0.05)
-            except (TimeoutError, OSError, RuntimeError):
-                continue
+            if not entry.get("job_settled", False):
+                job = entry.get("job")
+                if job is None:
+                    continue
+                terminate_wait = getattr(job, "terminate_and_wait", None)
+                if not callable(terminate_wait):
+                    continue
+                try:
+                    terminate_wait(0.05)
+                except (TimeoutError, OSError, RuntimeError):
+                    continue
+                entry["job_settled"] = True
         removed = _UNRESOLVED_CLEANUPS.pop(key, None)
         if removed is None:
             continue
@@ -184,30 +188,36 @@ async def cleanup_end_subprocess(
     owned_pgid: int | None = None,
     leader_start: str | None = None,
     grace: float = 2.0,
+    cleanup_state: dict[str, bool] | None = None,
 ) -> bool:
     """Terminate and reap an owned ``end-session`` subprocess tree.
 
     Returns ``True`` only when both the process group (on POSIX) / Job Object
     (on Windows, confirmed empty via ``terminate_and_wait``) and the direct
-    child process are positively confirmed exited.
+    child process are positively confirmed exited. ``cleanup_state`` preserves
+    ``job_settled=True`` across retries once ``terminate_and_wait`` has already
+    confirmed the Job empty and closed its handle.
     """
     from .hosted_cleanup_pending import group_gone
     from .procgroup import kill_pinned_group
 
+    state = cleanup_state if cleanup_state is not None else {"job_settled": False}
     try:
         if sys.platform == "win32":
-            if job is None:
-                # Without kill-on-close Job containment we cannot prove descendants exited.
-                return False
-            terminate_wait = getattr(job, "terminate_and_wait", None)
-            if not callable(terminate_wait):
-                return False
-            try:
-                # terminate_and_wait terminates the Job, confirms zero active processes,
-                # and closes the handle; on timeout/error it retains the handle for retry.
-                await asyncio.to_thread(terminate_wait, max(0.05, grace))
-            except (TimeoutError, OSError, RuntimeError):
-                return False
+            if not state.get("job_settled", False):
+                if job is None:
+                    # Without kill-on-close Job containment we cannot prove descendants exited.
+                    return False
+                terminate_wait = getattr(job, "terminate_and_wait", None)
+                if not callable(terminate_wait):
+                    return False
+                try:
+                    # terminate_and_wait terminates the Job, confirms zero active processes,
+                    # and closes the handle; on timeout/error it retains the handle for retry.
+                    await asyncio.to_thread(terminate_wait, max(0.05, grace))
+                except (TimeoutError, OSError, RuntimeError):
+                    return False
+                state["job_settled"] = True
         else:
             if job is not None:
                 with contextlib.suppress(Exception):
@@ -260,6 +270,7 @@ def schedule_deferred_cleanup(
     manager: Any = None,
     retry_interval: float = 0.25,
     max_attempts: int = 120,
+    cleanup_state: dict[str, bool] | None = None,
 ) -> None:
     """Hold the retirement fence and drain count continuously while retrying tree cleanup.
 
@@ -273,6 +284,7 @@ def schedule_deferred_cleanup(
         manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
 
     resolved_flag = [False]
+    state = cleanup_state if cleanup_state is not None else {"job_settled": False}
 
     async def _runner() -> None:
         try:
@@ -280,6 +292,7 @@ def schedule_deferred_cleanup(
                 await asyncio.sleep(retry_interval)
                 if await cleanup_end_subprocess(
                     proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
+                    cleanup_state=state,
                 ):
                     resolved_flag[0] = True
                     _UNRESOLVED_CLEANUPS.pop((session_id, worktree_id), None)
@@ -295,6 +308,7 @@ def schedule_deferred_cleanup(
                 worktree_id,
                 proc,
                 job=job,
+                job_settled=bool(state.get("job_settled", False)),
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
                 fence_cm=fence_cm,
@@ -324,14 +338,35 @@ async def invoke_worktrees_end_session(
     manager: Any = None,
     spawner: Any = None,
 ) -> dict[str, Any]:
-    """Run local ``agent-worktrees end-session`` and return its parsed JSON payload."""
+    """Run local ``agent-worktrees end-session`` under one single absolute deadline."""
     from .session_lifecycle_cli import (
         _agent_worktrees_environment,
         _agent_worktrees_launch_prefix,
     )
 
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.05, timeout)
+
+    rem = deadline - loop.time()
+    if rem <= 0:
+        return {
+            "ok": False,
+            "code": "native_end_lifecycle_busy",
+            "error": "Request deadline expired before resolving agent-worktrees runtime",
+        }
     try:
-        prefix = _agent_worktrees_launch_prefix()
+        prefix, env = await asyncio.wait_for(
+            asyncio.to_thread(
+                lambda: (_agent_worktrees_launch_prefix(), _agent_worktrees_environment()),
+            ),
+            timeout=rem,
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        return {
+            "ok": False,
+            "code": "native_end_lifecycle_busy",
+            "error": "Timed out resolving local agent-worktrees runtime",
+        }
     except Exception as exc:
         return {"ok": False, "code": "native_end_owner_unavailable", "error": str(exc)}
     if not prefix:
@@ -348,24 +383,78 @@ async def invoke_worktrees_end_session(
         argv.append("--dry-run")
     if force:
         argv.append("--force")
+
+    rem = deadline - loop.time()
+    if rem <= 0:
+        return {
+            "ok": False,
+            "code": "native_end_lifecycle_busy",
+            "error": "Request deadline expired before spawning agent-worktrees helper",
+        }
+
     spawn_fn = spawner if spawner is not None else spawn_in_kill_on_close_job
-    try:
-        proc, job = await spawn_fn(
+    spawn_task: asyncio.Task[tuple[asyncio.subprocess.Process, Any]] = asyncio.create_task(
+        spawn_fn(
             *argv,
             require_job=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
-            env=_agent_worktrees_environment(),
+            env=env,
             **no_window_kwargs(),
         )
+    )
+
+    def _cleanup_late_spawn(done_spawn: asyncio.Task[tuple[asyncio.subprocess.Process, Any]]) -> None:
+        if done_spawn.cancelled() or done_spawn.exception() is not None:
+            return
+        late_proc, late_job = done_spawn.result()
+        late_pgid: int | None = None
+        late_birth: str | None = None
+        if sys.platform != "win32" and isinstance(getattr(late_proc, "pid", None), int) and late_proc.pid > 0:
+            with contextlib.suppress(Exception):
+                from zdd.diagnostics import process_start_time as _late_start
+
+                late_pgid = int(late_proc.pid)
+                late_birth = _late_start(late_pgid)
+        schedule_deferred_cleanup(
+            session_id,
+            worktree_id,
+            late_proc,
+            late_job,
+            owned_pgid=late_pgid,
+            leader_start=late_birth,
+            manager=manager,
+            retry_interval=0.05,
+        )
+
+    try:
+        proc, job = await asyncio.wait_for(asyncio.shield(spawn_task), timeout=rem)
+    except (TimeoutError, asyncio.TimeoutError):
+        # Hold fence continuously via late-spawn cleanup hook if spawn finishes after timeout.
+        if spawn_task.done():
+            _cleanup_late_spawn(spawn_task)
+        else:
+            spawn_task.add_done_callback(_cleanup_late_spawn)
+        return {
+            "ok": False,
+            "code": "native_end_unconfirmed",
+            "error": "Timed out spawning local agent-worktrees end-session helper",
+        }
+    except asyncio.CancelledError:
+        if spawn_task.done():
+            _cleanup_late_spawn(spawn_task)
+        else:
+            spawn_task.add_done_callback(_cleanup_late_spawn)
+        raise
     except (OSError, RuntimeError) as exc:
         return {
             "ok": False,
             "code": "native_end_owner_unavailable",
             "error": f"Could not launch Job-contained agent-worktrees helper: {exc}",
         }
+
     owned_pgid: int | None = None
     leader_start: str | None = None
     if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
@@ -373,12 +462,19 @@ async def invoke_worktrees_end_session(
 
         owned_pgid = int(proc.pid)
         leader_start = _zdd_start_time(owned_pgid)
+    cleanup_state: dict[str, bool] = {"job_settled": False}
     deferred = False
+    comm_rem = deadline - loop.time()
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
+        if comm_rem <= 0:
+            raise TimeoutError("Request deadline expired immediately after helper spawn")
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=comm_rem)
     except (TimeoutError, asyncio.TimeoutError):
         cleaned = await asyncio.shield(
-            cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+            cleanup_end_subprocess(
+                proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
+                cleanup_state=cleanup_state,
+            ),
         )
         if not cleaned:
             deferred = True
@@ -390,6 +486,7 @@ async def invoke_worktrees_end_session(
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
                 manager=manager,
+                cleanup_state=cleanup_state,
             )
         return {
             "ok": False,
@@ -398,7 +495,10 @@ async def invoke_worktrees_end_session(
         }
     except asyncio.CancelledError:
         cleaned = await asyncio.shield(
-            cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+            cleanup_end_subprocess(
+                proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
+                cleanup_state=cleanup_state,
+            ),
         )
         if not cleaned:
             deferred = True
@@ -410,6 +510,7 @@ async def invoke_worktrees_end_session(
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
                 manager=manager,
+                cleanup_state=cleanup_state,
             )
         raise
     finally:

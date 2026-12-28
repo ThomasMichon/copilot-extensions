@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 from typing import Any
+
+from agent_procutil import no_window_kwargs
 
 from . import config as cfg, psmux_restore_store, tracking
 
@@ -210,3 +214,73 @@ def restore_prior_stop_state(
                 psmux_restore_store.save_last_live(prior_live)
     except Exception:
         pass
+
+
+_PSMUX_RELEASE_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.\d+)?\b")
+
+
+def parse_psmux_major_minor(raw: str | None) -> tuple[int, int] | None:
+    """Extract ``(major, minor)`` from a PSMux ``-V`` or ``#{version}`` string."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    match = _PSMUX_RELEASE_RE.search(raw.strip())
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def query_psmux_client_version(mux_bin: str) -> str | None:
+    """Read the selected PSMux executable's ``-V`` release string."""
+    try:
+        res = subprocess.run(
+            [mux_bin, "-V"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            encoding="utf-8",
+            errors="replace",
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    text = (res.stdout or res.stderr or "").strip()
+    return text or None
+
+
+def resolve_psmux_pane_target(
+    named_session: str,
+    pane_id: str,
+    *,
+    client_version: str | None,
+    server_version: str | None,
+) -> tuple[str | None, str | None]:
+    """Select exact session-scoped PSMux pane target syntax by client/server release.
+
+    Matches ``docs/testing/optional-native-mux-companion-navigation.md``:
+    - 3.3.x client against 3.3.x or 3.4.x server -> ``session:%id``
+    - 3.4.x client against 3.4.x server -> ``session:.%id``
+    - 3.4.x client against retained 3.3.x server -> refuse before mutation
+    - Other or unrecognized release lines -> refuse before mutation
+    """
+    client_mm = parse_psmux_major_minor(client_version)
+    server_mm = parse_psmux_major_minor(server_version)
+    if client_mm is None or server_mm is None:
+        return None, (
+            f"Unrecognized PSMux client ({client_version!r}) or server ({server_version!r}) "
+            "release; refusing pane mutation"
+        )
+    if client_mm == (3, 3) and server_mm in {(3, 3), (3, 4)}:
+        return f"{named_session}:{pane_id}", None
+    if client_mm == (3, 4) and server_mm == (3, 4):
+        return f"{named_session}:.{pane_id}", None
+    if client_mm == (3, 4) and server_mm == (3, 3):
+        return None, (
+            f"PSMux {client_version!r} client cannot safely send pane-ID targets to "
+            f"retained {server_version!r} server"
+        )
+    return None, (
+        f"Unsupported PSMux client ({client_version!r}) / server ({server_version!r}) pair; "
+        "refusing pane mutation"
+    )

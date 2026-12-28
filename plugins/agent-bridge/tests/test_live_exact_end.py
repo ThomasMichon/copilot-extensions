@@ -1174,6 +1174,69 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         live_exec.cleanup_end_subprocess(exited_proc, win_job, grace=0.05)  # type: ignore[arg-type]
     ) is True
     assert win_job.closed is True
+
+    # 2d. Job terminate_and_wait succeeds & closes handle, then child wait times out ->
+    # cleanup_state preserves job_settled=True so retry/settlement does NOT re-call closed Job!
+    class _SingleCloseJob:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = False
+
+        def terminate_and_wait(self, _timeout: float) -> None:
+            if self.closed:
+                raise RuntimeError("JobHandle already closed")
+            self.calls += 1
+            self.closed = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    single_job = _SingleCloseJob()
+    slow_child: Any = SimpleNamespace(pid=5557, returncode=None, kill=lambda: None, wait=hang_wait)
+    c_state: dict[str, bool] = {"job_settled": False}
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(slow_child, single_job, grace=0.05, cleanup_state=c_state)
+    ) is False
+    assert c_state["job_settled"] is True
+    assert single_job.calls == 1
+    # Once child exits, retry succeeds WITHOUT calling terminate_and_wait on the already-closed Job!
+    slow_child.returncode = -9
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(slow_child, single_job, grace=0.05, cleanup_state=c_state)
+    ) is True
+    assert single_job.calls == 1
+
+    # 2e. Delayed spawn exceeding the single request deadline times out and schedules late-spawn cleanup!
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+    late_job = _SingleCloseJob()
+    late_proc: Any = SimpleNamespace(pid=5558, returncode=0, kill=lambda: None)
+
+    async def slow_spawn(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+        spawn_started.set()
+        await release_spawn.wait()
+        return late_proc, late_job
+
+    async def exercise_slow_spawn() -> None:
+        res_slow = await live_exec.invoke_worktrees_end_session(
+            project=None,
+            worktree_id="wt-slowspawn",
+            session_id="s-slowspawn",
+            dry_run=False,
+            force=False,
+            timeout=0.08,
+            spawner=slow_spawn,
+        )
+        assert res_slow["ok"] is False
+        assert res_slow["code"] == "native_end_unconfirmed"
+        release_spawn.set()
+        for _ in range(50):
+            if late_job.closed:
+                break
+            await asyncio.sleep(0.02)
+        assert late_job.closed is True
+
+    asyncio.run(exercise_slow_spawn())
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
     # 3. When kill_pinned_group returns False, do NOT kill the leader alone and keep the fence held
@@ -1552,16 +1615,31 @@ def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_befor
     assert r.json()["detail"]["code"] == "native_end_busy"
 
     # 3b. A subsequent end/stop request while an existing cleanup fence is held refuses
-    # with native_end_lifecycle_busy without spawning a second helper!
+    # with native_end_lifecycle_busy without spawning a second helper, and dry-run skips settlement!
     _register_live(tmp_db, session_id="s-fenced-retry", worktree_id="wt-fr", turn_state="idle")
+    settle_called = [0]
+
+    def _count_settle(**_kw: Any) -> int:
+        settle_called[0] += 1
+        return 0
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.settle_unresolved_cleanups", _count_settle)
     with TestClient(_make_app(tmp_db)) as api:
         with live_state.live_end_fence_scope("s-fenced-retry", "wt-fr"):
+            r_dry = api.post(
+                "/api/v1/live-sessions/s-fenced-retry/end/exact",
+                json={"worktree_id": "wt-fr", "dry_run": True},
+            )
+            assert r_dry.status_code == 409
+            assert r_dry.json()["detail"]["code"] == "native_end_lifecycle_busy"
+            assert settle_called[0] == 0  # Dry-run MUST NOT mutate or settle unresolved cleanup!
             r_retry = api.post(
                 "/api/v1/live-sessions/s-fenced-retry/end/exact",
                 json={"worktree_id": "wt-fr", "force": True},
             )
     assert r_retry.status_code == 409
     assert r_retry.json()["detail"]["code"] == "native_end_lifecycle_busy"
+    assert settle_called[0] == 1
 
     # 3. A busy event ingested DURING the final transcript scan is caught synchronously before helper!
     _register_live(tmp_db, session_id="s-txrace", worktree_id="wt-txrace", turn_state="idle")
