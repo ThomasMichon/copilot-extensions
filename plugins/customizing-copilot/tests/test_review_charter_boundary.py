@@ -69,7 +69,7 @@ def test_external_collision_warning_does_not_assign_source_work(
 
 def test_authoring_standard_separates_product_delivery_from_tool_maintenance() -> None:
     text = " ".join(
-        (PLUGIN / "skills/authoring-harness-plugins/SKILL.md").read_text().split()
+        (PLUGIN / "runbooks/authoring-harness-plugins/RUNBOOK.md").read_text().split()
     )
     for clause in (
         "supporting tooling/harness source stays frozen",

@@ -61,6 +61,8 @@ def load_known_skills() -> set[str]:
     skills: set[str] = set()
     for skill_md in PLUGINS_DIR.glob("*/skills/*/SKILL.md"):
         skills.add(skill_md.parent.name)
+    for runbook_md in PLUGINS_DIR.glob("*/runbooks/*/RUNBOOK.md"):
+        skills.add(runbook_md.parent.name)
     return skills
 
 

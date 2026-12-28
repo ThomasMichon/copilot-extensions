@@ -6,7 +6,7 @@ description: 'Managed git worktree lifecycle via agent-worktrees: create, status
 # Worktree Skill
 
 Focused discovery entrypoints are
-[finalizing-worktrees](../finalizing-worktrees/SKILL.md) and
+[finalizing-worktrees](../../runbooks/finalizing-worktrees/RUNBOOK.md) and
 [cleaning-worktrees](../cleaning-worktrees/SKILL.md).
 They route here rather than copying the lifecycle procedures.
 Read [closeout versus reclamation](references/closeout-and-reclamation.md) when

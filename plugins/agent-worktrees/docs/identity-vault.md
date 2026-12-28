@@ -8,7 +8,7 @@ are unchanged.
 
 ## Local agent-driven setup
 
-The [setting-up-pr-identity skill](../skills/setting-up-pr-identity/SKILL.md)
+The [setting-up-pr-identity skill](../runbooks/setting-up-pr-identity/RUNBOOK.md)
 drives these commands using the exact worktrees/vault session-catalog argv:
 
 ```text

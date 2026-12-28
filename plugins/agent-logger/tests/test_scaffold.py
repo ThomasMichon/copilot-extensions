@@ -108,10 +108,10 @@ def test_log_writer_is_a_read_only_renderer() -> None:
         encoding="utf-8"
     )
     backlog_skill = (
-        plugin_root / "skills" / "process-backlog" / "SKILL.md"
+        plugin_root / "runbooks" / "process-backlog" / "RUNBOOK.md"
     ).read_text(encoding="utf-8")
     backlog_manifest = (
-        plugin_root / "skills" / "process-backlog" / "references" / "manifest.json"
+        plugin_root / "runbooks" / "process-backlog" / "references" / "manifest.json"
     ).read_text(encoding="utf-8")
 
     assert "Remain read-only." in agent

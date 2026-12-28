@@ -16,7 +16,7 @@ def test_template_preserves_core_and_optional_approval_section():
     assert "## Scope Approvals" in template
     assert "OPTIONAL -- omit when no additional scope approval is needed" in template
     assert template.index("## Request") < template.index("## Scope Approvals") < template.index("## Plan")
-    charter = (_PLUGIN / "skills/driving-backlog-burndown/assets/CHARTER.md").read_text()
+    charter = (_PLUGIN / "runbooks/driving-backlog-burndown/assets/CHARTER.md").read_text()
     assert "Canonical Scope Approvals" in charter
     assert "do not duplicate the ledger" in charter
     assert "current holds/revocations" in charter

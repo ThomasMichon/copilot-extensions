@@ -6,9 +6,9 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 SKILL = (
     PLUGIN
-    / "skills"
+    / "runbooks"
     / "performing-machine-maintenance"
-    / "SKILL.md"
+    / "RUNBOOK.md"
 )
 
 

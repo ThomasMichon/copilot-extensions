@@ -94,7 +94,7 @@ read-only admission checks, and the allocation/launch distinction.
 
 For optional encrypted PR attribution with an already configured agent-vault
 KeePass database, use `identity-vault setup/status/verify` or the
-[setting-up-pr-identity skill](skills/setting-up-pr-identity/SKILL.md).
+[setting-up-pr-identity skill](runbooks/setting-up-pr-identity/RUNBOOK.md).
 The [local setup flow](docs/identity-vault.md) reuses one shared owner key and
 persists only installation-scoped source selection; routine reads remain
 cache-only and require no vault unlock.
@@ -981,7 +981,7 @@ committing their names to topology. Their canonical role/local locus is
 read-only discovery; the emitted pair policy never authorizes anchor writes,
 standalone knowledge-agent allocation or cleanup. Existing relationship
 metadata keeps its original policy provenance. See
-[related repos](skills/agent-worktrees-related/SKILL.md) for collision,
+[related repos](runbooks/agent-worktrees-related/RUNBOOK.md) for collision,
 canonical-registration and older-provider behavior. Pair retrofit and actual
 write/finalization lifecycle remain separate native-owner operations.
 
@@ -998,20 +998,20 @@ standalone-behavior changes.
 | Skill | Description |
 |-------|-------------|
 | [worktree](skills/worktree/SKILL.md) | Worktree lifecycle -- creation, finalization, cleanup, safety rules |
-| [finalizing-worktrees](skills/finalizing-worktrees/SKILL.md) | Focused closeout entrypoint; completion/disposition versus physical removal |
-| [cleaning-worktrees](skills/cleaning-worktrees/SKILL.md) | Explicit cleanup-pass entrypoint; retained children, history and owner-qualified removal |
-| [git-collaboration](skills/git-collaboration/SKILL.md) | Pull-forward and shared feature-branch git primitives |
-| [service-lifecycle](skills/service-lifecycle/SKILL.md) | Service installer patterns -- deploy, update, status |
+| [finalizing-worktrees](runbooks/finalizing-worktrees/RUNBOOK.md) | Focused closeout entrypoint; completion/disposition versus physical removal |
+| [cleaning-worktrees](runbooks/cleaning-worktrees/RUNBOOK.md) | Explicit cleanup-pass entrypoint; retained children, history and owner-qualified removal |
+| [git-collaboration](runbooks/git-collaboration/RUNBOOK.md) | Pull-forward and shared feature-branch git primitives |
+| [service-lifecycle](runbooks/service-lifecycle/RUNBOOK.md) | Service installer patterns -- deploy, update, status |
 | [copilot-extensions-setup](skills/copilot-extensions-setup/SKILL.md) | Bootstrap agent-worktrees and optional sibling plugins |
-| [agent-worktrees-wsl-provision](skills/agent-worktrees-wsl-provision/SKILL.md) | Provision the current project in WSL |
-| [agent-worktrees-repos](skills/agent-worktrees-repos/SKILL.md) | Repos registry -- known repos and source roots |
-| [agent-worktrees-related](skills/agent-worktrees-related/SKILL.md) | Directional related-repo index and locus/delegation plan |
-| [resolving-state-home](skills/resolving-state-home/SKILL.md) | Native stateless-harness state routing and paired knowledge-worktree resolution |
+| [agent-worktrees-wsl-provision](runbooks/agent-worktrees-wsl-provision/RUNBOOK.md) | Provision the current project in WSL |
+| [agent-worktrees-repos](runbooks/agent-worktrees-repos/RUNBOOK.md) | Repos registry -- known repos and source roots |
+| [agent-worktrees-related](runbooks/agent-worktrees-related/RUNBOOK.md) | Directional related-repo index and locus/delegation plan |
+| [resolving-state-home](runbooks/resolving-state-home/RUNBOOK.md) | Native stateless-harness state routing and paired knowledge-worktree resolution |
 | [repairing-worktrees](skills/repairing-worktrees/SKILL.md) | Diagnose/repair worktree+session health via `doctor` |
-| [create-setup-script](skills/create-setup-script/SKILL.md) | Generate repo-specific session setup scripts |
+| [create-setup-script](runbooks/create-setup-script/RUNBOOK.md) | Generate repo-specific session setup scripts |
 | [working-cross-repo](skills/working-cross-repo/SKILL.md) | Good-citizen workflow for work in another registered repo |
 | [tracing-claimant-graphs](skills/tracing-claimant-graphs/SKILL.md) | Trace resource claims back to their owning worktree |
-| [setting-up-pr-identity](skills/setting-up-pr-identity/SKILL.md) | Set up and verify a shared vault-backed PR identity key |
+| [setting-up-pr-identity](runbooks/setting-up-pr-identity/RUNBOOK.md) | Set up and verify a shared vault-backed PR identity key |
 
 ## Hooks
 
