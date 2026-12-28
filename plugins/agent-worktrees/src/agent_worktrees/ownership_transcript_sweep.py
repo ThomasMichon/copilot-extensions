@@ -29,16 +29,8 @@ MAX_METADATA_BYTES = 128 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _ROTATED_EVENTS_RE = re.compile(r"^events\.(\d+)\.jsonl$")
 _SHELL_TOOLS = frozenset({"powershell", "pwsh", "bash", "sh", "shell", "cmd", "run_in_terminal"})
-_AGENT_WORKTREES_EXEC_RE = re.compile(
-    r"^\s*(?:&\s+)?(?:"
-    r"['\"][^'\"]*(?:[/\\]|^)agent-worktrees(?:\.(?:ps1|sh|exe|cmd|bat))?['\"]"
-    r"|(?:\S*[/\\])?agent-worktrees(?:\.(?:ps1|sh|exe|cmd|bat))?"
-    r")(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?=$|\s|[;|&)])",
-    re.IGNORECASE,
-)
-_NO_OWNER_OPT_RE = re.compile(r"(?:^|\s)--(?:no-owner|system)(?=$|\s|[;|&)])")
-_EXPLICIT_OWNER_OPT_RE = re.compile(r"(?:^|\s)--owner-ref(?:=|\s+)(['\"]?)([^\s;|&)]+)\1")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CWD_ARG_KEYS = ("cwd", "workdir", "working_directory", "workingDirectory", "directory")
 
 
 @dataclass(frozen=True)
@@ -111,7 +103,9 @@ class TranscriptMatch:
 
     session_id: str
     corroborated_creation: bool = False
+    ambiguous_creation: bool = False
     disqualified_opt_out: bool = False
+    corroborated_cwds: list[str] = field(default_factory=list)
     citations: list[EvidenceCitation] = field(default_factory=list)
 
 
@@ -285,57 +279,88 @@ def read_session_metadata(
     return result
 
 
+def _strip_matching_quotes(token: str) -> tuple[str, bool, bool]:
+    """Return ``(value, was_quoted, was_single_quoted)`` preserving quote provenance."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1], True, token[0] == "'"
+    return token, False, False
+
+
+def _invocation_cwd_from_args(args: Any) -> str | None:
+    if isinstance(args, dict):
+        for key in _CWD_ARG_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 def _parse_create_invocation(
     tool_name: str,
     cmd_text: str,
     *,
     known_binstubs: frozenset[str] = frozenset(),
-) -> tuple[bool, bool]:
-    """Quote-aware parse returning ``(is_create, opted_out)``.
+) -> tuple[Literal["none", "clean", "ambiguous"], bool]:
+    """Quote-preserving parse returning ``(parse_kind, opted_out)``.
 
-    Uses ``shlex`` with POSIX quoting and punctuation tokens so quoted strings
-    (e.g. ``printf 'agent-worktrees create'``) never register as executed
-    commands, while quoted flags (e.g. ``"--no-owner"``) are still recognized
-    as explicit opt-outs. Unparseable shell lines return ``(False, False)``
-    so ambiguous scripts stay advisory-only.
+    Uses non-POSIX ``shlex`` so quoted literals (e.g. ``';'`` in
+    ``printf '%s\\n' ';' 'agent-worktrees' 'create'``) retain their quotes and
+    are never mistaken for shell operators or executed commands. Only a single,
+    unchained ``agent-worktrees``/binstub ``create`` command with no directory
+    changes, multi-line scripting, or command substitution qualifies as
+    ``"clean"``; chained or multi-line scripts containing ``create`` return
+    ``"ambiguous"`` so callers keep them strictly report-only.
     """
     if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
-        return False, False
+        return "none", False
     allowed_execs = {"agent-worktrees"} | {name.casefold() for name in known_binstubs if name}
+    active_lines = [
+        raw.strip()
+        for raw in cmd_text.splitlines()
+        if raw.strip() and not raw.strip().startswith("#") and not raw.strip().startswith("//")
+    ]
+    if not active_lines:
+        return "none", False
+
     found_create = False
     opted_out = False
-    for raw_line in cmd_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("//"):
-            continue
+    multi_command = len(active_lines) > 1
+    has_subshell = False
+
+    for line in active_lines:
         try:
-            lexer = shlex.shlex(line, posix=True, punctuation_chars=";|&")
+            lexer = shlex.shlex(line, posix=False, punctuation_chars=";|&")
             lexer.whitespace_split = True
-            tokens = list(lexer)
+            raw_tokens = list(lexer)
         except ValueError:
+            multi_command = True
             continue
-        # Split token stream on unquoted shell operators
         segments: list[list[str]] = []
         current: list[str] = []
-        for tok in tokens:
-            if tok in (";", "&&", "||", "|", "&") and current:
-                if tok == "&" and not segments and len(current) == 0:
+        for raw_tok in raw_tokens:
+            val, was_quoted, was_single = _strip_matching_quotes(raw_tok)
+            if not was_single and ("$(" in raw_tok or "`" in raw_tok):
+                has_subshell = True
+            is_unquoted_op = (not was_quoted) and bool(raw_tok) and raw_tok[0] in ";|&"
+            if is_unquoted_op:
+                if raw_tok == "&" and not current:
+                    # PowerShell call operator `& <exe> ...` at start of segment
                     continue
-                segments.append(current)
-                current = []
-            elif tok == "&" and not current:
-                # PowerShell call operator `& <exe> ...`
+                multi_command = True
+                if current:
+                    segments.append(current)
+                    current = []
                 continue
-            else:
-                current.append(tok)
+            current.append(val)
         if current:
             segments.append(current)
+        if len(segments) > 1:
+            multi_command = True
 
         for seg in segments:
             if not seg:
                 continue
             exe = seg[0]
-            # Strip directory path and known script/executable suffixes
             base = Path(exe.replace("\\", "/")).name.casefold()
             for suffix in (".ps1", ".sh", ".exe", ".cmd", ".bat"):
                 if base.endswith(suffix):
@@ -343,7 +368,6 @@ def _parse_create_invocation(
                     break
             if base not in allowed_execs:
                 continue
-            # Walk leading flags before the subcommand verb
             idx = 1
             while idx < len(seg):
                 tok = seg[idx]
@@ -359,7 +383,12 @@ def _parse_create_invocation(
                 for arg in seg[idx + 1 :]:
                     if arg in ("--no-owner", "--system", "--owner-ref") or arg.startswith("--owner-ref="):
                         opted_out = True
-    return found_create, opted_out
+
+    if not found_create:
+        return "none", False
+    if multi_command or has_subshell:
+        return "ambiguous", opted_out
+    return "clean", opted_out
 
 
 def _corroborates_creation_result(
@@ -478,7 +507,7 @@ def sweep_events_for_targets(
             stats.truncated = True
             ev_files = ev_files[:max_files_per_session]
 
-        pending_creates: dict[str, tuple[str, bool, int, str]] = {}
+        pending_creates: dict[str, tuple[str, Literal["clean", "ambiguous"], bool, str | None, int, str]] = {}
 
         for ef in ev_files:
             if stats.bytes_scanned >= max_total_bytes:
@@ -536,13 +565,21 @@ def sweep_events_for_targets(
                         if ev_type == "tool.execution_start":
                             call_id = data.get("toolCallId")
                             tool_name = str(data.get("toolName") or "")
-                            cmd_text = _command_text_from_args(data.get("arguments"))
+                            raw_args = data.get("arguments")
+                            cmd_text = _command_text_from_args(raw_args)
                             if isinstance(call_id, str) and call_id:
-                                is_create, opted_out = _parse_create_invocation(
+                                parse_kind, opted_out = _parse_create_invocation(
                                     tool_name, cmd_text, known_binstubs=known_binstubs,
                                 )
-                                if is_create:
-                                    pending_creates[call_id] = (tool_name, opted_out, line_no, ef.name)
+                                if parse_kind in ("clean", "ambiguous"):
+                                    pending_creates[call_id] = (
+                                        tool_name,
+                                        parse_kind,
+                                        opted_out,
+                                        _invocation_cwd_from_args(raw_args),
+                                        line_no,
+                                        ef.name,
+                                    )
 
                         hit_ids = [wt_id for wt_id in needles if wt_id in stripped]
                         if not hit_ids:
@@ -558,7 +595,7 @@ def sweep_events_for_targets(
                                     result_txt = _result_text(data)
                                     start_info = pending_creates.get(call_id)
                                     if start_info is not None and ok:
-                                        tool_name, opted_out, start_line, start_file = start_info
+                                        tool_name, parse_kind, opted_out, inv_cwd, start_line, start_file = start_info
                                         corr = _corroborates_creation_result(rec, result_txt)
                                         if opted_out:
                                             match_entry.disqualified_opt_out = True
@@ -573,8 +610,23 @@ def sweep_events_for_targets(
                                                     detail="create invocation passed --no-owner, --system, or explicit --owner-ref",
                                                 )
                                             )
-                                        elif corr in ("nonce", "branch-path"):
+                                        elif parse_kind == "ambiguous" and corr in ("nonce", "branch-path"):
+                                            match_entry.ambiguous_creation = True
+                                            match_entry.citations.append(
+                                                EvidenceCitation(
+                                                    session_id=sid,
+                                                    file=start_file,
+                                                    line=start_line,
+                                                    event_type="tool.execution_start",
+                                                    tool_name=tool_name or None,
+                                                    match_kind="creation-context-ambiguous",
+                                                    detail=f"create invocation ran inside a chained/multi-command script for {rec.repo}/{wt_id} (report-only)",
+                                                )
+                                            )
+                                        elif parse_kind == "clean" and corr in ("nonce", "branch-path"):
                                             match_entry.corroborated_creation = True
+                                            if inv_cwd:
+                                                match_entry.corroborated_cwds.append(inv_cwd)
                                             match_entry.citations.append(
                                                 EvidenceCitation(
                                                     session_id=sid,

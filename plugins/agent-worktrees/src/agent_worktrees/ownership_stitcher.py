@@ -26,6 +26,8 @@ from . import (
     session_cwd_guard,
     sessions,
     tracking,
+    tracking_controller_relations as ctrl,
+    tracking_lookup,
     worktree_identity,
 )
 from .ownership_transcript_sweep import (
@@ -58,6 +60,7 @@ class OwnershipFinding:
     repairable: bool
     detail: str
     target_owner_ref: str | None = None
+    target_owner_creation_nonce: str | None = None
     target_session_id: str | None = None
     winning_worktree_id: str | None = None
     evidence: tuple[EvidenceCitation, ...] = ()
@@ -79,6 +82,36 @@ class OwnershipFinding:
             "scan_complete": self.scan_complete,
             "evidence": [item.to_dict() for item in self.evidence],
         }
+
+
+def _bare_finding(
+    rec: tracking.WorktreeRecord,
+    *,
+    kind: str,
+    detail: str,
+    severity: FindingSeverity = "warning",
+    repairable: bool = False,
+    target_owner_ref: str | None = None,
+    target_owner_creation_nonce: str | None = None,
+    target_session_id: str | None = None,
+    evidence: Iterable[EvidenceCitation] = (),
+    scan_complete: bool = True,
+) -> OwnershipFinding:
+    return OwnershipFinding(
+        worktree_id=rec.worktree_id,
+        repo=rec.repo,
+        status=rec.status,
+        ownership_class="bare",
+        kind=kind,
+        severity=severity,
+        repairable=repairable,
+        detail=detail,
+        target_owner_ref=target_owner_ref,
+        target_owner_creation_nonce=target_owner_creation_nonce,
+        target_session_id=target_session_id,
+        evidence=tuple(evidence),
+        scan_complete=scan_complete,
+    )
 
 
 def classify_worktree_ownership(
@@ -284,6 +317,61 @@ def _format_owner_ref(
     )
 
 
+def _conflicting_controller_relation(
+    record: tracking.WorktreeRecord,
+    *,
+    target_owner_ref: str,
+    target_session_id: str | None = None,
+) -> str | None:
+    """Return a refusal reason if existing controller metadata conflicts with ``target_owner_ref``."""
+    if record.controller_metadata_opaque:
+        return "controller metadata is opaque"
+    parsed_target = tracking.parse_claim_ref(target_owner_ref)
+    eff_session = target_session_id or (parsed_target.session if parsed_target else None)
+    for relation in record.controllers or ():
+        if relation.controller_ref:
+            if not ctrl._controller_refs_overlap(relation.controller_ref, target_owner_ref):
+                if (
+                    relation.state == "active"
+                    or relation.source == "explicit"
+                    or (eff_session is not None and relation.controller_session_id == eff_session)
+                ):
+                    return (
+                        f"existing {relation.source} controller '{relation.controller_ref}' "
+                        f"conflicts with candidate owner '{target_owner_ref}'"
+                    )
+            elif (
+                eff_session is not None
+                and relation.controller_session_id
+                and relation.controller_session_id != eff_session
+                and (relation.state == "active" or relation.source == "explicit")
+            ):
+                return (
+                    f"existing {relation.source} controller '{relation.controller_ref}' "
+                    f"binds session '{relation.controller_session_id}' instead of '{eff_session}'"
+                )
+        else:
+            if relation.source == "explicit" and (
+                relation.state == "active"
+                or (eff_session is not None and relation.controller_session_id == eff_session)
+            ):
+                return (
+                    f"existing explicit session controller '{relation.controller_session_id}' "
+                    f"must not be overwritten by owner stitch '{target_owner_ref}'"
+                )
+            if (
+                relation.state == "active"
+                and eff_session is not None
+                and relation.controller_session_id
+                and relation.controller_session_id != eff_session
+            ):
+                return (
+                    f"existing active {relation.source} controller '{relation.controller_session_id}' "
+                    f"conflicts with candidate owner session '{eff_session}'"
+                )
+    return None
+
+
 def _reciprocal_pair_owner(
     record: tracking.WorktreeRecord,
     by_key: dict[tuple[str, str], tracking.WorktreeRecord],
@@ -291,28 +379,14 @@ def _reciprocal_pair_owner(
     """Validate reciprocal pair identity, kind, locality, and session-bound ownership."""
     if not record.is_paired or record.pair_role != "knowledge" or not record.pair_ref:
         return None, ""
-    if record.pair_kind and record.pair_kind != "worktree":
-        return None, f"pair_kind is {record.pair_kind!r}, not 'worktree'"
     parsed = tracking.parse_claim_ref(record.pair_ref)
     if parsed is None or not parsed.is_qualified or not parsed.project or not parsed.worktree_id:
         return None, "pair_ref is not a qualified worktree reference"
     sibling = by_key.get((parsed.project, parsed.worktree_id))
     if sibling is None:
         return None, f"paired harness record {parsed.project}/{parsed.worktree_id} not found locally"
-    if sibling.pair_role != "harness" or not sibling.pair_ref:
-        return None, f"sibling {sibling.worktree_id} does not declare pair_role=harness"
-    if sibling.pair_kind and sibling.pair_kind != "worktree":
-        return None, f"sibling {sibling.worktree_id} pair_kind is {sibling.pair_kind!r}"
-    if record.pair_id and sibling.pair_id and record.pair_id != sibling.pair_id:
-        return None, f"pair_id mismatch ({record.pair_id!r} vs {sibling.pair_id!r})"
-    sib_ref = tracking.parse_claim_ref(sibling.pair_ref)
-    if (
-        sib_ref is None
-        or not sib_ref.is_qualified
-        or sib_ref.project != record.repo
-        or sib_ref.worktree_id != record.worktree_id
-    ):
-        return None, f"sibling {sibling.worktree_id} pair_ref does not point back to {record.worktree_id}"
+    if not tracking_lookup.reciprocal_pair_subjects(record, sibling):
+        return None, f"sibling {sibling.worktree_id} does not form a valid reciprocal worktree pair"
     from . import record_reporting
 
     if not record_reporting.same_reporter(record, sibling):
@@ -445,43 +519,29 @@ def audit_ownership(
             sibling, err = _reciprocal_pair_owner(rec, by_key)
             if sibling is not None:
                 owner_ref = _format_owner_ref(sibling)
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="paired-missing-owner",
-                        severity="warning",
-                        repairable=True,
+                conflict = _conflicting_controller_relation(rec, target_owner_ref=owner_ref)
+                if conflict is not None:
+                    findings.append(_bare_finding(
+                        rec, kind="ambiguous-owner",
+                        detail=f"paired knowledge worktree has conflicting controller metadata ({conflict})",
+                    ))
+                else:
+                    findings.append(_bare_finding(
+                        rec, kind="paired-missing-owner", repairable=True,
                         target_owner_ref=owner_ref,
+                        target_owner_creation_nonce=sibling.creation_nonce,
                         detail=f"paired knowledge worktree missing owner_ref; reciprocal harness is {sibling.worktree_id}",
-                        evidence=(
-                            EvidenceCitation(
-                                session_id=None,
-                                file=f"{sibling.worktree_id}.yaml",
-                                line=None,
-                                event_type="ledger",
-                                tool_name=None,
-                                match_kind="reciprocal-pair",
-                                detail=f"{sibling.repo}/{sibling.worktree_id} reciprocally pairs back to {rec.worktree_id}",
-                            ),
-                        ),
-                    )
-                )
+                        evidence=(EvidenceCitation(
+                            session_id=None, file=f"{sibling.worktree_id}.yaml", line=None,
+                            event_type="ledger", tool_name=None, match_kind="reciprocal-pair",
+                            detail=f"{sibling.repo}/{sibling.worktree_id} reciprocally pairs back to {rec.worktree_id}",
+                        ),),
+                    ))
             else:
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="unresolved-bare",
-                        severity="warning",
-                        repairable=False,
-                        detail=f"paired knowledge worktree missing owner_ref ({err})",
-                    )
-                )
+                findings.append(_bare_finding(
+                    rec, kind="unresolved-bare",
+                    detail=f"paired knowledge worktree missing owner_ref ({err})",
+                ))
             continue
 
         if rec.parent_session:
@@ -502,66 +562,43 @@ def audit_ownership(
                 and classify_worktree_ownership(owner_rec) == "session-bound"
             ):
                 owner_ref = _format_owner_ref(owner_rec, rec.parent_session)
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="parent-session-missing-owner",
-                        severity="warning",
-                        repairable=True,
+                conflict = _conflicting_controller_relation(
+                    rec, target_owner_ref=owner_ref, target_session_id=rec.parent_session,
+                )
+                if conflict is not None:
+                    findings.append(_bare_finding(
+                        rec, kind="ambiguous-owner", target_session_id=rec.parent_session,
+                        detail=f"parent_session {rec.parent_session} conflicts with existing controller ({conflict})",
+                        evidence=cites,
+                    ))
+                else:
+                    findings.append(_bare_finding(
+                        rec, kind="parent-session-missing-owner", repairable=True,
                         target_owner_ref=owner_ref,
+                        target_owner_creation_nonce=owner_rec.creation_nonce,
                         target_session_id=rec.parent_session,
                         detail=f"bare worktree has parent_session {rec.parent_session} bound to {desc}",
-                        evidence=tuple(cites),
-                    )
-                )
+                        evidence=cites,
+                    ))
             elif outcome == "worktree" and owner_rec is not None:
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="unresolved-bare",
-                        severity="warning",
-                        repairable=False,
-                        target_session_id=rec.parent_session,
-                        detail=f"parent_session {rec.parent_session} points to {desc}, which is itself bare",
-                        evidence=tuple(cites),
-                    )
-                )
+                findings.append(_bare_finding(
+                    rec, kind="unresolved-bare", target_session_id=rec.parent_session,
+                    detail=f"parent_session {rec.parent_session} points to {desc}, which is itself bare",
+                    evidence=cites,
+                ))
             elif outcome == "anchor":
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="anchor-hosted-parent-session",
-                        severity="info",
-                        repairable=False,
-                        target_session_id=rec.parent_session,
-                        detail=f"parent_session {rec.parent_session} ran in {desc} (not a session-bound worktree)",
-                        evidence=tuple(cites),
-                    )
-                )
+                findings.append(_bare_finding(
+                    rec, kind="anchor-hosted-parent-session", severity="info",
+                    target_session_id=rec.parent_session,
+                    detail=f"parent_session {rec.parent_session} ran in {desc} (not a session-bound worktree)",
+                    evidence=cites,
+                ))
             elif outcome == "ambiguous":
-                findings.append(
-                    OwnershipFinding(
-                        worktree_id=rec.worktree_id,
-                        repo=rec.repo,
-                        status=rec.status,
-                        ownership_class="bare",
-                        kind="ambiguous-owner",
-                        severity="warning",
-                        repairable=False,
-                        target_session_id=rec.parent_session,
-                        detail=f"parent_session {rec.parent_session} has {desc}",
-                        evidence=tuple(cites),
-                    )
-                )
+                findings.append(_bare_finding(
+                    rec, kind="ambiguous-owner", target_session_id=rec.parent_session,
+                    detail=f"parent_session {rec.parent_session} has {desc}",
+                    evidence=cites,
+                ))
             else:
                 need_transcript_sweep.append(rec)
             continue
@@ -600,9 +637,23 @@ def audit_ownership(
                 meta_cache=meta_cache,
                 read_errors=sweep_stats.read_errors,
             )
-            if tmatch.corroborated_creation:
+            if tmatch.ambiguous_creation:
+                ambiguous_corroborated_cites.extend(tmatch.citations)
+                ambiguous_corroborated_cites.extend(owner_cites)
+            elif tmatch.corroborated_creation:
+                cwd_conflict = False
+                if outcome == "worktree" and owner_rec is not None:
+                    for inv_cwd in tmatch.corroborated_cwds:
+                        cwd_kind, cwd_proj, cwd_name, _cwd_path = ownership.owner_of(inv_cwd)
+                        if cwd_kind == "anchor" or (
+                            cwd_kind == "worktree"
+                            and (cwd_proj, cwd_name) != (owner_rec.repo, owner_rec.worktree_id)
+                        ):
+                            cwd_conflict = True
+                            break
                 if (
-                    outcome == "worktree"
+                    not cwd_conflict
+                    and outcome == "worktree"
                     and owner_rec is not None
                     and (owner_rec.repo, owner_rec.worktree_id) != (rec.repo, rec.worktree_id)
                     and classify_worktree_ownership(owner_rec) == "session-bound"
@@ -622,124 +673,73 @@ def audit_ownership(
                 advisory_cites.extend(owner_cites)
 
         if opted_out_cites:
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="transcript-candidate-only",
-                    severity="info",
-                    repairable=False,
-                    detail="create invocation explicitly opted out of caller ownership (--no-owner/--system/--owner-ref)",
-                    evidence=tuple(opted_out_cites[:8]),
-                    scan_complete=sweep_stats.complete,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="transcript-candidate-only", severity="info",
+                detail="create invocation explicitly opted out of caller ownership (--no-owner/--system/--owner-ref)",
+                evidence=opted_out_cites[:8], scan_complete=sweep_stats.complete,
+            ))
         elif ambiguous_corroborated_cites:
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="ambiguous-owner",
-                    severity="warning",
-                    repairable=False,
-                    detail="corroborated creation found in a session whose owning worktree is ambiguous, bare, or unreadable",
-                    evidence=tuple(ambiguous_corroborated_cites[:12]),
-                    scan_complete=sweep_stats.complete,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="ambiguous-owner",
+                detail="corroborated creation found in a session with ambiguous owner, execution CWD, or chained command context",
+                evidence=ambiguous_corroborated_cites[:12], scan_complete=sweep_stats.complete,
+            ))
         elif len(corroborated_owners) == 1 and sweep_stats.complete:
             owner_rec, sid, cites = next(iter(corroborated_owners.values()))
             owner_ref = _format_owner_ref(owner_rec, sid)
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="transcript-corroborated-owner",
-                    severity="warning",
-                    repairable=True,
+            conflict = _conflicting_controller_relation(
+                rec, target_owner_ref=owner_ref, target_session_id=sid,
+            )
+            if conflict is not None:
+                findings.append(_bare_finding(
+                    rec, kind="ambiguous-owner", target_session_id=sid,
+                    detail=f"transcript-corroborated owner conflicts with existing controller ({conflict})",
+                    evidence=cites[:8], scan_complete=True,
+                ))
+            else:
+                findings.append(_bare_finding(
+                    rec, kind="transcript-corroborated-owner", repairable=True,
                     target_owner_ref=owner_ref,
+                    target_owner_creation_nonce=owner_rec.creation_nonce,
                     target_session_id=sid,
                     detail=(
                         f"complete events*.jsonl sweep corroborated creation by "
                         f"{owner_rec.repo}/{owner_rec.worktree_id} (session {sid})"
                     ),
-                    evidence=tuple(cites[:8]),
-                    scan_complete=True,
-                )
-            )
+                    evidence=cites[:8], scan_complete=True,
+                ))
         elif len(corroborated_owners) > 1:
             names = ", ".join(sorted(f"{p}/{w}" for p, w in corroborated_owners))
             all_cites = [c for _, _, clist in corroborated_owners.values() for c in clist]
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="ambiguous-owner",
-                    severity="warning",
-                    repairable=False,
-                    detail=f"multiple competing corroborated owner worktrees found: {names}",
-                    evidence=tuple(all_cites[:12]),
-                    scan_complete=sweep_stats.complete,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="ambiguous-owner",
+                detail=f"multiple competing corroborated owner worktrees found: {names}",
+                evidence=all_cites[:12], scan_complete=sweep_stats.complete,
+            ))
         elif corroborated_owners and not sweep_stats.complete:
             owner_rec, sid, cites = next(iter(corroborated_owners.values()))
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="transcript-candidate-only",
-                    severity="warning",
-                    repairable=False,
-                    target_owner_ref=_format_owner_ref(owner_rec, sid),
-                    target_session_id=sid,
-                    detail=(
-                        "candidate owner found in truncated/incomplete transcript scan; "
-                        "auto-fix refused until a complete scan confirms uniqueness"
-                    ),
-                    evidence=tuple(cites[:8]),
-                    scan_complete=False,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="transcript-candidate-only",
+                target_owner_ref=_format_owner_ref(owner_rec, sid),
+                target_session_id=sid,
+                detail=(
+                    "candidate owner found in truncated/incomplete transcript scan; "
+                    "auto-fix refused until a complete scan confirms uniqueness"
+                ),
+                evidence=cites[:8], scan_complete=False,
+            ))
         elif advisory_cites:
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="transcript-candidate-only",
-                    severity="info",
-                    repairable=False,
-                    detail="transcript mentions found without canonical creation corroboration (report-only)",
-                    evidence=tuple(advisory_cites[:8]),
-                    scan_complete=sweep_stats.complete,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="transcript-candidate-only", severity="info",
+                detail="transcript mentions found without canonical creation corroboration (report-only)",
+                evidence=advisory_cites[:8], scan_complete=sweep_stats.complete,
+            ))
         else:
-            findings.append(
-                OwnershipFinding(
-                    worktree_id=rec.worktree_id,
-                    repo=rec.repo,
-                    status=rec.status,
-                    ownership_class="bare",
-                    kind="unresolved-bare",
-                    severity="warning",
-                    repairable=False,
-                    detail="bare worktree has no owner_ref and no corroborating session-state evidence",
-                    scan_complete=sweep_stats.complete,
-                )
-            )
+            findings.append(_bare_finding(
+                rec, kind="unresolved-bare",
+                detail="bare worktree has no owner_ref and no corroborating session-state evidence",
+                scan_complete=sweep_stats.complete,
+            ))
 
     # Downgrade any transcript-corroborated repair candidate if later metadata reads made the sweep incomplete
     if not sweep_stats.complete:

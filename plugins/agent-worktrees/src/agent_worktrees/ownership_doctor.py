@@ -30,6 +30,7 @@ from . import (
     sessions,
     tracking,
     tracking_controller_relations as ctrl,
+    tracking_lookup,
 )
 
 SCHEMA = "agent-worktrees.ownership-stitch.v1"
@@ -187,30 +188,41 @@ def _apply_owner_stitch(
             return {"applied": False, "reason": f"owner record {owner_rec.worktree_id} is archived"}
         if stitcher.classify_worktree_ownership(owner_rec) != "session-bound":
             return {"applied": False, "reason": f"owner record {owner_rec.worktree_id} is not session-bound"}
+        if (
+            finding.target_owner_creation_nonce is None
+            or owner_rec.creation_nonce != finding.target_owner_creation_nonce
+        ):
+            return {
+                "applied": False,
+                "reason": f"owner record {owner_rec.worktree_id} incarnation (creation_nonce) changed since audit",
+            }
         if finding.kind == "paired-missing-owner":
             from . import record_reporting
 
-            if owner_rec.pair_role != "harness" or not owner_rec.pair_ref:
-                return {"applied": False, "reason": "reciprocal harness pair_role no longer holds"}
-            if owner_rec.pair_kind and owner_rec.pair_kind != "worktree":
-                return {"applied": False, "reason": "reciprocal harness pair_kind is not worktree"}
-            if record.pair_id and owner_rec.pair_id and record.pair_id != owner_rec.pair_id:
-                return {"applied": False, "reason": "reciprocal pair_id no longer matches"}
-            sib_ref = tracking.parse_claim_ref(owner_rec.pair_ref)
             if (
-                sib_ref is None
-                or not sib_ref.is_qualified
-                or sib_ref.project != record.repo
-                or sib_ref.worktree_id != record.worktree_id
+                record.pair_role != "knowledge"
+                or owner_rec.pair_role != "harness"
+                or not tracking_lookup.reciprocal_pair_subjects(record, owner_rec)
             ):
-                return {"applied": False, "reason": "reciprocal pair_ref no longer matches"}
+                return {"applied": False, "reason": "reciprocal pair relationship no longer holds"}
             if not record_reporting.same_reporter(record, owner_rec):
                 return {"applied": False, "reason": "reciprocal harness belongs to a different execution space"}
+
+        conflict = stitcher._conflicting_controller_relation(
+            record,
+            target_owner_ref=target_owner_ref,
+            target_session_id=finding.target_session_id,
+        )
+        if conflict is not None:
+            return {"applied": False, "reason": conflict}
 
         # Prepare and validate the child mutation in-memory BEFORE persisting either record.
         record.owner_ref = target_owner_ref
         if finding.target_session_id and not record.parent_session:
             record.parent_session = finding.target_session_id
+        owner_sessions = {
+            entry.session_id for entry in (owner_rec.sessions or ()) if entry.session_id
+        }
         try:
             for relation in list(record.controllers or ()):
                 if (
@@ -218,8 +230,14 @@ def _apply_owner_stitch(
                     and relation.source == "parent-session"
                     and relation.controller_ref is None
                     and (
-                        finding.target_session_id is None
-                        or relation.controller_session_id == finding.target_session_id
+                        (
+                            finding.target_session_id is not None
+                            and relation.controller_session_id == finding.target_session_id
+                        )
+                        or (
+                            finding.target_session_id is None
+                            and relation.controller_session_id in owner_sessions
+                        )
                     )
                 ):
                     ctrl.end_controller_relation(

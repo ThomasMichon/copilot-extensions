@@ -852,3 +852,301 @@ def test_review_hardening_optout_malformed_jsonl_binding_mismatch_and_anchor_con
     )
     assert bad_stats.complete is False
     assert any("malformed JSONL" in err for err in bad_stats.read_errors)
+
+
+def test_quoted_printf_and_cd_or_foreign_cwd_create_stay_report_only(
+    isolated_env: dict[str, Path],
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_a = _write_record(
+        tdir,
+        worktree_id="wt-a",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-a",
+        sessions_list=[tracking.SessionEntry(session_id="sess-a", started_at="2026-12-01T00:00:00")],
+        head_session="sess-a",
+    )
+    owner_b = _write_record(
+        tdir,
+        worktree_id="wt-b",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-b",
+        sessions_list=[tracking.SessionEntry(session_id="sess-b", started_at="2026-12-01T00:00:00")],
+        head_session="sess-b",
+    )
+    bare_printf = _write_record(
+        tdir,
+        worktree_id="wt-printf",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-printf",
+        creation_nonce="nonce-printf",
+    )
+    bare_cd = _write_record(
+        tdir,
+        worktree_id="wt-cd",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-cd",
+        creation_nonce="nonce-cd",
+    )
+    bare_tool_cwd = _write_record(
+        tdir,
+        worktree_id="wt-tool-cwd",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-tool-cwd",
+        creation_nonce="nonce-tool-cwd",
+    )
+
+    wt_b_path = isolated_env["wt_root"] / "wt-b"
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-a",
+        cwd=isolated_env["wt_root"] / "wt-a",
+        binding={"worktreeId": "wt-a", "project": "app"},
+        events={
+            "events.jsonl": [
+                # Quoted ';' and 'agent-worktrees' 'create' printed by printf must NOT be classified as create
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "c-printf",
+                        "toolName": "bash",
+                        "arguments": {
+                            "command": "printf '%s\\n' ';' 'agent-worktrees' 'create' '{\"id\":\"wt-printf\",\"creation_nonce\":\"nonce-printf\"}'",
+                        },
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "c-printf",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-printf","creation_nonce":"nonce-printf"}'},
+                    },
+                },
+                # Chained `cd <worktree-B>; agent-worktrees create` must stay report-only
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "c-cd",
+                        "toolName": "bash",
+                        "arguments": {
+                            "command": f"cd {wt_b_path}; agent-worktrees -p app create --json",
+                        },
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "c-cd",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-cd","creation_nonce":"nonce-cd"}'},
+                    },
+                },
+                # Clean create whose tool argument cwd points at worktree-B must stay report-only
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "c-cwd",
+                        "toolName": "bash",
+                        "arguments": {
+                            "command": "agent-worktrees -p app create --json",
+                            "cwd": str(wt_b_path),
+                        },
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "c-cwd",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-tool-cwd","creation_nonce":"nonce-tool-cwd"}'},
+                    },
+                },
+            ]
+        },
+    )
+
+    records = [owner_a, owner_b, bare_printf, bare_cd, bare_tool_cwd]
+    snap = _snapshot_for(records)
+    findings, _summary, stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    assert stats.complete is True
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-printf"].repairable is False
+    assert by_wt["wt-printf"].kind == "transcript-candidate-only"
+    assert by_wt["wt-cd"].repairable is False
+    assert by_wt["wt-cd"].kind == "ambiguous-owner"
+    assert by_wt["wt-tool-cwd"].repairable is False
+    assert by_wt["wt-tool-cwd"].kind == "ambiguous-owner"
+
+
+def test_lock_time_owner_nonce_pair_machine_and_conflicting_controller_refusals(
+    isolated_env: dict[str, Path],
+) -> None:
+    app_tdir = isolated_env["home"] / ".app" / "worktrees"
+    harness_tdir = isolated_env["home"] / ".harness" / "worktrees"
+    know_tdir = isolated_env["home"] / ".knowledge" / "worktrees"
+
+    # 1. Conflicting explicit controller host-a/app/wt-b#sess-s vs parent_session resolving to wt-a
+    owner_a = _write_record(
+        app_tdir,
+        worktree_id="wt-a",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-a",
+        creation_nonce="nonce-owner-a",
+        sessions_list=[tracking.SessionEntry(session_id="sess-s", started_at="2026-12-01T00:00:00")],
+        head_session="sess-s",
+    )
+    child_conflict = _write_record(
+        app_tdir,
+        worktree_id="wt-conflict",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-conflict",
+        parent_session="sess-s",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="worktree",
+                source="explicit",
+                controller_ref="host-a/app/wt-b#sess-s",
+                controller_session_id="sess-s",
+                state="active",
+                relation_revision=1,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-s",
+        cwd=isolated_env["wt_root"] / "wt-a",
+        binding={"worktreeId": "wt-a", "project": "app"},
+    )
+    findings, _s, _st = stitcher.audit_ownership(
+        [owner_a, child_conflict],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([owner_a, child_conflict]),
+    )
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-conflict"].kind == "ambiguous-owner"
+    assert by_wt["wt-conflict"].repairable is False
+
+    # Lock-time refusal when conflicting explicit controller is added AFTER audit
+    child_race = _write_record(
+        app_tdir,
+        worktree_id="wt-race",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-race",
+        parent_session="sess-s",
+    )
+    race_findings, _s2, _st2 = stitcher.audit_ownership(
+        [owner_a, child_race],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([owner_a, child_race]),
+    )
+    race_finding = next(f for f in race_findings if f.worktree_id == "wt-race")
+    assert race_finding.repairable is True
+    ctrl.set_controller_relation(
+        child_race,
+        controller_ref="host-a/app/wt-b#sess-s",
+        controller_session_id="sess-s",
+        source="explicit",
+        save=True,
+        path=app_tdir / "wt-race.yaml",
+    )
+    res_conflict = ownership_doctor._apply_owner_stitch(
+        race_finding,
+        yaml_path=app_tdir / "wt-race.yaml",
+        audited_rec=child_race,
+    )
+    assert res_conflict["applied"] is False
+    reloaded_race = tracking.load_record(app_tdir / "wt-race.yaml")
+    assert reloaded_race.owner_ref is None
+    assert reloaded_race.controllers[0].controller_ref == "host-a/app/wt-b#sess-s"
+
+    # 2. Lock-time owner creation_nonce drift refusal
+    child_drift = _write_record(
+        app_tdir,
+        worktree_id="wt-drift",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-drift",
+        parent_session="sess-s",
+    )
+    drift_findings, _s3, _st3 = stitcher.audit_ownership(
+        [owner_a, child_drift],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([owner_a, child_drift]),
+    )
+    drift_finding = next(f for f in drift_findings if f.worktree_id == "wt-drift")
+    assert drift_finding.repairable is True
+    assert drift_finding.target_owner_creation_nonce == "nonce-owner-a"
+    # Replace owner incarnation under the same ID with a new creation_nonce
+    (app_tdir / "wt-a.yaml").unlink()
+    _write_record(
+        app_tdir,
+        worktree_id="wt-a",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-a",
+        creation_nonce="nonce-owner-a-REPLACED",
+        sessions_list=[tracking.SessionEntry(session_id="sess-s", started_at="2026-12-01T00:00:00")],
+        head_session="sess-s",
+    )
+    res_drift = ownership_doctor._apply_owner_stitch(
+        drift_finding,
+        yaml_path=app_tdir / "wt-drift.yaml",
+        audited_rec=child_drift,
+    )
+    assert res_drift["applied"] is False
+    assert "creation_nonce" in res_drift["reason"]
+    assert tracking.load_record(app_tdir / "wt-drift.yaml").owner_ref is None
+
+    # 3. Lock-time reciprocal pair machine drift refusal via reciprocal_pair_subjects
+    harness = _write_record(
+        harness_tdir,
+        worktree_id="wt-p1",
+        repo="harness",
+        worktree_path=isolated_env["wt_root"] / "wt-p1",
+        creation_nonce="nonce-p1",
+        pair_id="pair-m",
+        pair_role="harness",
+        pair_ref="host-a/knowledge/wt-p1-k",
+        pair_kind="worktree",
+        sessions_list=[tracking.SessionEntry(session_id="sess-p1", started_at="2026-12-01T00:00:00")],
+        head_session="sess-p1",
+    )
+    companion = _write_record(
+        know_tdir,
+        worktree_id="wt-p1-k",
+        repo="knowledge",
+        worktree_path=isolated_env["wt_root"] / "wt-p1-k",
+        creation_nonce="nonce-p1-k",
+        pair_id="pair-m",
+        pair_role="knowledge",
+        pair_ref="host-a/harness/wt-p1",
+        pair_kind="worktree",
+    )
+    pair_findings, _s4, _st4 = stitcher.audit_ownership(
+        [harness, companion],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([harness, companion]),
+    )
+    pair_finding = next(f for f in pair_findings if f.worktree_id == "wt-p1-k")
+    assert pair_finding.repairable is True
+    # Mutate harness pair_ref machine to another host before lock-time apply
+    harness_yaml = harness_tdir / "wt-p1.yaml"
+    harness_yaml.write_text(
+        harness_yaml.read_text(encoding="utf-8").replace(
+            "host-a/knowledge/wt-p1-k", "host-other/knowledge/wt-p1-k"
+        ),
+        encoding="utf-8",
+    )
+    res_pair = ownership_doctor._apply_owner_stitch(
+        pair_finding,
+        yaml_path=know_tdir / "wt-p1-k.yaml",
+        audited_rec=companion,
+    )
+    assert res_pair["applied"] is False
+    assert "reciprocal pair" in res_pair["reason"]
+    assert tracking.load_record(know_tdir / "wt-p1-k.yaml").owner_ref is None
