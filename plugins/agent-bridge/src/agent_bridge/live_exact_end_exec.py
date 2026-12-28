@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from typing import Any
 
 from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
@@ -18,6 +19,44 @@ log = logging.getLogger("agent-bridge")
 
 _DEFERRED_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
 _UNRESOLVED_CLEANUPS: dict[tuple[str, str], dict[str, Any]] = {}
+_SETTLE_WORKER_LOCK = threading.Lock()
+_SETTLE_WORKER_THREAD: threading.Thread | None = None
+_SETTLE_WAKE = threading.Event()
+
+
+def _settlement_worker_loop() -> None:
+    global _SETTLE_WORKER_THREAD
+    try:
+        while True:
+            if not _UNRESOLVED_CLEANUPS:
+                with _SETTLE_WORKER_LOCK:
+                    if not _UNRESOLVED_CLEANUPS:
+                        _SETTLE_WORKER_THREAD = None
+                        return
+            settle_unresolved_cleanups()
+            if not _UNRESOLVED_CLEANUPS:
+                continue
+            _SETTLE_WAKE.wait(timeout=0.5)
+            _SETTLE_WAKE.clear()
+    finally:
+        with _SETTLE_WORKER_LOCK:
+            if _SETTLE_WORKER_THREAD is threading.current_thread():
+                _SETTLE_WORKER_THREAD = None
+
+
+def _ensure_settlement_worker() -> None:
+    global _SETTLE_WORKER_THREAD
+    with _SETTLE_WORKER_LOCK:
+        if _SETTLE_WORKER_THREAD is not None and _SETTLE_WORKER_THREAD.is_alive():
+            _SETTLE_WAKE.set()
+            return
+        t = threading.Thread(
+            target=_settlement_worker_loop,
+            name="live-exact-end-settle",
+            daemon=True,
+        )
+        _SETTLE_WORKER_THREAD = t
+        t.start()
 
 
 def _persist_unresolved_cleanup(
@@ -60,6 +99,7 @@ def _persist_unresolved_cleanup(
                 processes=[(owned_pgid, leader_start)],
                 groups=[(owned_pgid, leader_start)],
             )
+    _ensure_settlement_worker()
 
 
 def _posix_group_confirmed_gone(owned_pgid: int, leader_start: str | None) -> bool:

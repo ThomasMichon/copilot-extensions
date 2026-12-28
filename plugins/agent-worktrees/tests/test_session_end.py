@@ -1129,3 +1129,49 @@ def test_already_gone_head_change_during_stop_write_refuses_and_rolls_back(
     assert not stop_path.exists()
     restored = psmux_restore_store.load_last_live("wt-alpha", project="example")
     assert restored is not None and restored["head_session_id"] == "sess-alpha"
+
+
+def test_graceful_double_ctrl_c_compensates_for_slow_intervening_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    clock = [100.0]
+    sleeps: list[float] = []
+    send_times: list[float] = []
+
+    def fake_mono() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    real_load = tracking.load_record
+
+    def slow_load(path: Path) -> Any:
+        # Simulate slow 400ms custody reload during the Ctrl-C #1 -> #2 interval!
+        if len(send_times) == 1:
+            clock[0] += 0.40
+        return real_load(path)
+
+    def record_send(target: str, _mux_bin: str, keys: str) -> bool:
+        send_times.append(clock[0])
+        state["sent_keys"].append((target, keys))
+        if len(send_times) == 2:
+            state["exists"] = False
+            state["alive"] = False
+        return True
+
+    monkeypatch.setattr(time, "monotonic", fake_mono)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(tracking, "load_record", slow_load)
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", record_send)
+
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=2.0)
+    assert res["ok"] is True
+    assert len(send_times) == 2
+    # Elapsed between Ctrl-C #1 and #2 stayed inside Copilot's 300-800ms window (no extra 500ms sleep!).
+    delta = send_times[1] - send_times[0]
+    assert 0.30 <= delta <= 0.80
+    assert sleeps == []

@@ -1257,8 +1257,13 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert ("s-exh", "wt-exh") in live_exec._UNRESOLVED_CLEANUPS
         assert live_state.live_end_fence_active("s-exh") is True
         assert fake_mgr._active_acquisitions == 1  # Drain accounting stays active while unresolved!
-        # Now simulate the helper exiting later: live_end_fence_active settles and releases fence + drain count!
+        # Now simulate the helper exiting later: off-loop settlement worker releases fence + drain count!
         exhaust_proc.returncode = -9
+        live_exec._SETTLE_WAKE.set()
+        for _ in range(50):
+            if not live_state.live_end_fence_active("s-exh"):
+                break
+            await asyncio.sleep(0.02)
         assert live_state.live_end_fence_active("s-exh") is False
         assert ("s-exh", "wt-exh") not in live_exec._UNRESOLVED_CLEANUPS
         assert fake_mgr._active_acquisitions == 0
@@ -1287,8 +1292,13 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert ("s-can", "wt-can") in live_exec._UNRESOLVED_CLEANUPS
         assert live_state.live_end_fence_active("s-can") is True
         assert fake_mgr._active_acquisitions == 1
-        # Simulate eventual helper exit -> settles and releases fence & drain count.
+        # Simulate eventual helper exit -> off-loop worker settles and releases fence & drain count.
         cancel_proc.returncode = -9
+        live_exec._SETTLE_WAKE.set()
+        for _ in range(50):
+            if not live_state.live_end_fence_active("s-can"):
+                break
+            await asyncio.sleep(0.02)
         assert live_state.live_end_fence_active("s-can") is False
         assert fake_mgr._active_acquisitions == 0
 
@@ -1800,6 +1810,14 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
             fenced_ctrl = api.get("/api/v1/live-sessions/s-lctrl/controls")
             assert fenced_ctrl.status_code == 200
             assert fenced_ctrl.json()["messages"] == []
+        # Rollover alias control claim must also check the canonical successor's fence!
+        tmp_db.enqueue_live_message(
+            "s-rpend-new", sender="peer", body="mode-roll", kind="control:set-mode", now=time.time(),
+        )
+        with live_state.live_end_fence_scope("s-rpend-new", "wt-rpend"):
+            assert live_state.claim_live_controls_fenced(
+                tmp_db, "s-rpend-old", time.time(), 60.0,
+            ) == []
         tmp_db.execute_write(
             "UPDATE live_messages SET claimed_at=? WHERE id=?", (time.time(), c_id),
         )

@@ -805,10 +805,13 @@ def _end_locked(
             gone = _wait_gone(1.5)
         else:
             # Graceful double/conditional-triple Ctrl-C; NEVER silently hard-kills on timeout.
+            # Run custody/transcript checks BEFORE sleeping only the remaining portion of the
+            # 350ms target gap so slower probes never push Ctrl-C #2 past Copilot's 300-800ms
+            # double-interrupt window, then run final _verify_live_pin immediately before Ctrl-C #2.
+            t_ctrl_c_1 = time.monotonic()
             if not _mux_send_keys_pinned(pinned_target, mux_bin, "C-c"):
                 gone = _confirmed_gone()
             else:
-                time.sleep(0.5)
                 native_exited, settle_err = _check_settling_original_pane()
                 if settle_err is not None:
                     return settle_err
@@ -827,6 +830,9 @@ def _end_locked(
                             session_id=session_id,
                             dry_run=False,
                         )
+                    gap_remaining = 0.35 - (time.monotonic() - t_ctrl_c_1)
+                    if gap_remaining > 0.0:
+                        time.sleep(gap_remaining)
                     recheck, re_err = _verify_live_pin(
                         expected_pid=copilot_pid,
                         expected_start=copilot_start,

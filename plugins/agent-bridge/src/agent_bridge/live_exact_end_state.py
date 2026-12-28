@@ -59,23 +59,17 @@ _INPUT_CLEARED_TYPES = frozenset({"session.shutdown", "session.error", "session.
 
 
 def live_end_fence_active(session_id: str | None) -> bool:
-    """Whether an exact CLI/mux retirement is fencing ``session_id``."""
+    """Pure O(1) in-memory check: whether an exact retirement is fencing ``session_id``."""
     if not session_id:
         return False
-    from .live_exact_end_exec import settle_unresolved_cleanups
-
-    settle_unresolved_cleanups(session_id=session_id)
     with _FENCE_LOCK:
         return _SESSION_FENCES.get(session_id, 0) > 0
 
 
 def live_end_worktree_fence_active(worktree_id: str | None) -> bool:
-    """Whether an exact CLI/mux retirement is fencing ``worktree_id``."""
+    """Pure O(1) in-memory check: whether an exact retirement is fencing ``worktree_id``."""
     if not worktree_id:
         return False
-    from .live_exact_end_exec import settle_unresolved_cleanups
-
-    settle_unresolved_cleanups(worktree_id=worktree_id)
     with _FENCE_LOCK:
         return _WORKTREE_FENCES.get(worktree_id, 0) > 0
 
@@ -377,11 +371,22 @@ def get_live_session_exact(db: Database, session_id: str) -> dict[str, Any] | No
 def claim_live_controls_fenced(
     db: Database, session_id: str, now: float, max_age_seconds: float, **kwargs: Any,
 ) -> list[dict[str, Any]]:
-    """Claim legacy live controls coordinated with retirement fence and custody guard."""
-    with live_inbox_custody_guard(session_id, timeout=5.0):
-        if live_end_fence_active(session_id):
+    """Claim legacy live controls coordinated with retirement fence and canonical custody guard.
+
+    Re-resolves the canonical session ID inside the worker thread so a rollover
+    from ``A -> B`` always guards ``B``'s custody lock and checks ``B``'s fence.
+    """
+    live = db.get_live_session(session_id)
+    if live is None:
+        return []
+    canonical_sid = str(live["session_id"])
+    with live_inbox_custody_guard(canonical_sid, timeout=5.0):
+        if live_end_fence_active(canonical_sid) or live_end_fence_active(session_id):
             return []
-        return db.claim_live_controls(session_id, now, max_age_seconds, **kwargs)
+        recheck = db.get_live_session(session_id)
+        if recheck is None or str(recheck["session_id"]) != canonical_sid:
+            return []
+        return db.claim_live_controls(canonical_sid, now, max_age_seconds, **kwargs)
 
 
 def live_custody_and_inflight_check(
