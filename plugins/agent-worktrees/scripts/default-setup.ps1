@@ -125,9 +125,6 @@ function Resolve-SetupInstallRoot {
     if ($env:AGENT_RT_ROOT) {
         return $env:AGENT_RT_ROOT
     }
-    if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
-        return $env:AGENT_WORKTREES_CONFIG_DIR
-    }
     $_fpH = @(
         (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
         (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
@@ -164,7 +161,11 @@ function Resolve-SetupInstallRoot {
 function Write-AwSetupFailureTelemetry {
     param([string]$Reason = 'setup_script_failed', [string]$Stage = 'worktree_init')
     try {
-        $resolvedRoot = Resolve-SetupInstallRoot
+        $resolvedRoot = if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+            $env:AGENT_WORKTREES_CONFIG_DIR
+        } else {
+            Resolve-SetupInstallRoot
+        }
         if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
             Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
             return
