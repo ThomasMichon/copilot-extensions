@@ -427,7 +427,11 @@ def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
     text = manifest.read_text(encoding="utf-8")
     uv_settings = tomllib.loads(text)["tool"]["uv"]
     uv_settings["cache-keys"] = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
-    manifest.write_text(applications._table(text, "tool.uv", uv_settings), encoding="utf-8")
+    text = applications._table(text, "tool.uv", uv_settings)
+    manifest.write_text(
+        text.replace("[tool.uv]\n", "[tool.uv]\nconcurrent-builds = 4 # preserve this setting\n", 1),
+        encoding="utf-8",
+    )
     lib = embedding_app / "libs/alpha"
     lib_manifest = lib / "pyproject.toml"
     lib_manifest.write_text(
@@ -443,6 +447,7 @@ def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
     (candidate / "apps/agent-example").rename(emitted)
     manifest = emitted / "pyproject.toml"
     text = manifest.read_text(encoding="utf-8")
+    assert "concurrent-builds = 4 # preserve this setting" in text
     project = tomllib.loads(text)["project"]
     project["version"] = "0.1.0"
     project["dependencies"] = []

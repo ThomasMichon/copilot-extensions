@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from glob import escape
 from io import StringIO
+import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 from tokenize import NAME, generate_tokens
@@ -307,6 +308,33 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     return EmbeddedLibraries(project, sources, groups, package_data, members)
 
 
+def _extend_uv_cache_keys(text: str, manifest: dict[str, Any], members: Iterable[str]) -> str:
+    keys = manifest.get("tool", {}).get("uv", {}).get("cache-keys")
+    if keys is None:
+        return text
+    if not isinstance(keys, list):
+        raise ValueError("application uv cache-keys must be a list")
+    present = {item["file"] for item in keys if isinstance(item, dict) and isinstance(item.get("file"), str)}
+    escaped = {escape(path).replace("{", "[{]").replace("}", "[}]") for path in members}
+    added = sorted(escaped - present)
+    if not added:
+        return text
+    keys.extend({"file": path} for path in added)
+    values = ",\n".join("{ file = " + json.dumps(path, ensure_ascii=False) + " }" for path in added)
+    # Locate the array's closing bracket by parsing the candidate, preserving other settings verbatim.
+    for index, char in enumerate(text):
+        if char != "]":
+            continue
+        for separator in ("", ","):
+            candidate = text[:index] + "\n" + separator + values + "\n" + text[index:]
+            try:
+                if tomllib.loads(candidate) == manifest:
+                    return candidate
+            except tomllib.TOMLDecodeError:
+                continue
+    raise ValueError("application uv cache-keys could not be extended")
+
+
 def rewrite_embedded_source(
     source: Path, text: str, origins: dict[str, Path], known: Mapping[str, Path | None],
     table: Callable[[str, str, dict[str, Any]], str],
@@ -316,23 +344,9 @@ def rewrite_embedded_source(
         raise ValueError("source application embedding requires known first-party libraries")
     manifest = tomllib.loads(text)
     result = embed_libraries(source, manifest, libraries)
-    uv = manifest.get("tool", {}).get("uv", {})
-    if result.members and "cache-keys" in uv:
-        keys = uv["cache-keys"]
-        if not isinstance(keys, list):
-            raise ValueError("application uv cache-keys must be a list")
-        paths = {item["file"] for item in keys if isinstance(item, dict) and isinstance(item.get("file"), str)}
-        # Key the copied inputs, not the build residue from recursive source globs.
-        added = {escape(path).replace("{", "[{]").replace("}", "[}]") for path in result.members}
-        uv = {**uv, "cache-keys": [*keys, *({"file": path} for path in sorted(added - paths))]}
-        uv.pop("sources", None)
-        if result.sources:
-            uv["sources"] = result.sources
-        text = table(text, "tool.uv", uv)
-    else:
-        text = table(text, "tool.uv.sources", result.sources)
+    text = _extend_uv_cache_keys(text, manifest, result.members)
     for name, value in (
-        ("project", result.project),
+        ("project", result.project), ("tool.uv.sources", result.sources),
         ("dependency-groups", result.groups), ("tool.setuptools.package-data", result.package_data),
     ):
         text = table(text, name, value)
