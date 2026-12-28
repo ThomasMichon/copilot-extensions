@@ -399,9 +399,6 @@ class _SessionHostConnectionMixin(
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
                 **client_opts,
             )
-            if resume_preferences:
-                from .resume_preferences import bound_resume_preferences_timeout
-                bound_resume_preferences_timeout(client, self._timeouts.session_new)
             # Surface mid-session transport drop (loopback down, host+child alive) as disconnected (P1).
             streams.on_transport_lost = client.mark_transport_lost
             stderr_log = getattr(spawner, "stderr_log", None) if hosted_launch is not None else None
@@ -464,6 +461,9 @@ class _SessionHostConnectionMixin(
                         session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
+                    if resume_preferences:
+                        from .resume_preferences import bound_resume_preferences_timeout
+                        bound_resume_preferences_timeout(client, self._timeouts.session_new)
                     if load_session_id:
                         step_started = time.monotonic()
                         if recovery_operation is not None:

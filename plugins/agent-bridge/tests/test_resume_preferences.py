@@ -881,11 +881,16 @@ async def test_hosted_resume_bounds_preference_rpc_within_short_startup_budget()
         _option("reasoning_effort", "low", ["low", "high"]),
     ]
 
-    # Must raise PreferenceApplicationError BEFORE the outer short_startup_timeout fires,
-    # and survive ConnectError wrapping so the route returns terminal 409 (not 504).
+    # Simulate a slow native load consuming >60% of the outer startup budget before
+    # a hanging set_config_option RPC; the absolute deadline captured before load
+    # MUST still raise terminal PreferenceApplicationError before outer_timeout fires.
+    async def slow_load_then_apply() -> None:
+        await asyncio.sleep(0.14)
+        await client._apply_model_config(initial, resuming=True)
+
     with pytest.raises(PreferenceApplicationError, match="timed out with unknown live effects") as exc_info:
         await asyncio.wait_for(
-            client._apply_model_config(initial, resuming=True),
+            slow_load_then_apply(),
             timeout=short_startup_timeout,
         )
     wrapped = ConnectError(ConnectStage.LAUNCH_ACP, "hosted load failed", cause=exc_info.value)

@@ -37,11 +37,13 @@ _LIVE_RESUME_PREFERENCES_TIMEOUT_S = 30.0
 
 
 def bound_resume_preferences_timeout(client: Any, outer_timeout: float) -> None:
-    """Cap fresh-child preference configuration strictly inside the outer startup deadline."""
+    """Record an absolute deadline strictly inside the outer startup budget before native load."""
+    budget = float(outer_timeout)
+    reserve = min(1.0, max(0.02, budget * 0.2))
     setattr(
         client,
-        "_resume_preferences_timeout_s",
-        min(_LIVE_RESUME_PREFERENCES_TIMEOUT_S, max(0.05, float(outer_timeout) * 0.5)),
+        "_resume_preferences_outer_deadline",
+        time.monotonic() + max(0.02, budget - reserve),
     )
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")

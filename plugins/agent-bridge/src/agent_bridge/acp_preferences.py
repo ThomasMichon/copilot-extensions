@@ -118,10 +118,14 @@ class AcpPreferencesMixin:
             pref_timeout = float(
                 getattr(self, "_resume_preferences_timeout_s", _LIVE_RESUME_PREFERENCES_TIMEOUT_S)
             )
+            deadline = time.monotonic() + pref_timeout
+            outer_deadline = getattr(self, "_resume_preferences_outer_deadline", None)
+            if isinstance(outer_deadline, (int, float)):
+                deadline = min(deadline, float(outer_deadline))
             await apply_verified_resume_preferences(
                 self, config_options, requested=self.resume_preferences,
                 target_mode=target_mode, before_effect=before_effect,
-                deadline=time.monotonic() + pref_timeout,
+                deadline=deadline,
             )
             return
         if isinstance(config_options, (list, tuple)):
