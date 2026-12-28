@@ -7,58 +7,119 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "src/agent_pull_requests/**/*.json" },
     { file = "src/agent_pull_requests/**/*.py" },
+
+{ file = "src/agent_cli_core/LICENSE" },
+{ file = "src/agent_cli_core/__init__.py" },
+{ file = "src/agent_cli_core/_job_models.py" },
+{ file = "src/agent_cli_core/_job_recovery.py" },
+{ file = "src/agent_cli_core/job_cli.py" },
+{ file = "src/agent_cli_core/jobs.py" },
+{ file = "src/agent_cli_core/planes.py" },
+{ file = "src/agent_cli_core/streams.py" },
+{ file = "src/agent_killswitch/LICENSE" },
+{ file = "src/agent_killswitch/__init__.py" },
+{ file = "src/agent_killswitch/_cli.py" },
+{ file = "src/configuration_context/LICENSE" },
+{ file = "src/configuration_context/__init__.py" },
+{ file = "src/configuration_context/footprint.py" },
+{ file = "src/configuration_context/readiness.py" },
+{ file = "src/configuration_context/runtime.py" },
+{ file = "src/configuration_layers/LICENSE" },
+{ file = "src/configuration_layers/__init__.py" },
+{ file = "src/configuration_layers/service_federation.py" },
+{ file = "src/process_telemetry/LICENSE" },
+{ file = "src/process_telemetry/__init__.py" },
+{ file = "src/process_telemetry/_otlp_transport.py" },
+{ file = "src/process_telemetry/append.py" },
+{ file = "src/process_telemetry/bridge_projection.py" },
+{ file = "src/process_telemetry/buffer.py" },
+{ file = "src/process_telemetry/buffered_logs.py" },
+{ file = "src/process_telemetry/canary.py" },
+{ file = "src/process_telemetry/command.py" },
+{ file = "src/process_telemetry/command_config.py" },
+{ file = "src/process_telemetry/command_entry.py" },
+{ file = "src/process_telemetry/command_errors.py" },
+{ file = "src/process_telemetry/command_errors_assets.py" },
+{ file = "src/process_telemetry/configured_spool.py" },
+{ file = "src/process_telemetry/diagnostic_logs.py" },
+{ file = "src/process_telemetry/dispatch_projection.py" },
+{ file = "src/process_telemetry/emission.py" },
+{ file = "src/process_telemetry/finite_owner.py" },
+{ file = "src/process_telemetry/hook_journal.py" },
+{ file = "src/process_telemetry/hourly.py" },
+{ file = "src/process_telemetry/hourly_scan.py" },
+{ file = "src/process_telemetry/measurement.py" },
+{ file = "src/process_telemetry/native/command-causes.tsv" },
+{ file = "src/process_telemetry/native/command-errors.ps1" },
+{ file = "src/process_telemetry/native/command-errors.sh" },
+{ file = "src/process_telemetry/otlp.py" },
+{ file = "src/process_telemetry/otlp_signals.py" },
+{ file = "src/process_telemetry/policy.py" },
+{ file = "src/process_telemetry/report.py" },
+{ file = "src/process_telemetry/retained_config.py" },
+{ file = "src/process_telemetry/retained_spool.py" },
+{ file = "src/process_telemetry/signals.py" },
+{ file = "src/process_telemetry/stage_projection.py" },
+{ file = "src/single_instance_lease/LICENSE" },
+{ file = "src/single_instance_lease/__init__.py" },
+{ file = "src/single_instance_lease/lease.py" },
+{ file = "src/single_instance_lease/operation.ps1" },
+{ file = "src/single_instance_lease/operation.py" },
+{ file = "src/single_instance_lease/operation.sh" },
+{ file = "src/single_instance_lease/reaper.py" },
+{ file = "src/single_instance_lease/supersession.py" },
+{ file = "src/update_driver/LICENSE" },
+{ file = "src/update_driver/__init__.py" },
+{ file = "src/update_driver/__main__.py" },
+{ file = "src/update_driver/_continuation.py" },
+{ file = "src/update_driver/_directory.py" },
+{ file = "src/update_driver/_explicit.py" },
+{ file = "src/update_driver/_invocation.py" },
+{ file = "src/update_driver/_runner.py" },
+{ file = "src/update_driver/_self_wait.py" },
+{ file = "src/update_driver/authority.py" },
+{ file = "src/update_driver/automatic_updates.py" },
+{ file = "src/update_driver/boot.py" },
+{ file = "src/update_driver/core.py" },
+{ file = "src/update_driver/directory.ps1" },
+{ file = "src/update_driver/disposition.py" },
+{ file = "src/update_driver/first_use.py" },
+{ file = "src/update_driver/foundation-source.sh" },
+{ file = "src/update_driver/foundation.ps1" },
+{ file = "src/update_driver/foundation.sh" },
+{ file = "src/update_driver/foundation_admission.py" },
+{ file = "src/update_driver/foundation_inputs.py" },
+{ file = "src/update_driver/foundation_linux.py" },
+{ file = "src/update_driver/foundation_state.py" },
+{ file = "src/update_driver/json-query.awk" },
+{ file = "src/update_driver/participant.ps1" },
+{ file = "src/update_driver/participant.py" },
+{ file = "src/update_driver/pending_updates.py" },
+{ file = "src/update_driver/recovery.py" },
+{ file = "src/update_driver/windows_broker.py" },
+{ file = "src/work_coalescing_singleton/LICENSE" },
+{ file = "src/work_coalescing_singleton/__init__.py" },
+{ file = "src/work_coalescing_singleton/client.py" },
+{ file = "src/work_coalescing_singleton/server.py" }
 ]
 exclude-newer = "7 days"
 
 [project]
-name = "agent-pull-requests"
-version = "0.21.42-dev1"
-description = "Cross-repository pull-request CLI with agent-worktrees-mediated GitHub auth."
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-cli-core",
-    "agent-killswitch",
-    "agent-pr-filters",
-    "agent-process-telemetry",
-    "agent-update-driver",
-    "agent-work-coalescing-singleton",
-    "agent-procutil",
-    "agent-single-instance-lease",
-    "agent-zdd",
-    "marko>=2.2.5,<3",
-    "pyyaml>=6.0.3",
-]
+"name" = "agent-pull-requests"
+"version" = "0.21.43-dev1"
+"description" = "Cross-repository pull-request CLI with agent-worktrees-mediated GitHub auth."
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["agent-pr-filters", "agent-procutil", "agent-zdd; sys_platform == 'win32'", "agent-zdd", "marko>=2.2.5,<3", "pyyaml>=6.0.3"]
+"optional-dependencies" = { "fleet" = [], "dev" = ["pytest>=9.1.1", "agent-pull-requests[fleet]", "pyyaml>=6.0.3", "setuptools>=83.0.0"] }
+"scripts" = { "agent-pull-requests" = "agent_pull_requests._process_entry:main" }
 
 [tool.uv.sources]
-agent-cli-core = { path = "libs/cli-core" }
-agent-killswitch = { path = "libs/killswitch" }
-agent-pr-filters = { path = "libs/pr-filters" }
-agent-process-telemetry = { path = "libs/process-telemetry" }
-agent-update-driver = { path = "libs/update-driver" }
-# Shared coalescing/rendezvous daemon primitive (module
-# ``work_coalescing_singleton``) -- resolved live from its canonical path so
-# this plugin never vendors its own copy.
-agent-work-coalescing-singleton = { path = "libs/work-coalescing-singleton" }
-# Windowless subprocess-spawn helpers (module ``agent_procutil``) -- the
-# notify dispatch path must never pop a console window on Windows.
-agent-procutil = { path = "libs/agent-procutil" }
-# OS-lock-backed single-instance guard (module ``single_instance_lease``) --
-# ``serve`` must never let two daemons race to bind and both write
-# rendezvous, orphaning one silently.
-agent-single-instance-lease = { path = "libs/single-instance-lease" }
-agent-zdd = { path = "libs/zdd" }
-
-[project.optional-dependencies]
-"fleet" = []
-"dev" = ["pytest>=9.1.1", "agent-pull-requests[fleet]", "pyyaml>=6.0.3", "setuptools>=83.0.0"]
-
-[project.scripts]
-agent-pull-requests = "agent_pull_requests._process_entry:main"
+"agent-pr-filters" = { "path" = "libs/pr-filters" }
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-zdd" = { "path" = "libs/zdd" }
 
 [tool.copilot-extensions.application]
 setup = []
@@ -71,7 +132,15 @@ fleet-manager = "standalone:fleet-manager"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_pull_requests = ["metadata/*.json"]
+"agent_pull_requests" = ["metadata/*.json"]
+"agent_cli_core" = ["LICENSE"]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"agent_killswitch" = ["LICENSE"]
+"process_telemetry" = ["LICENSE", "native/*.ps1", "native/*.sh", "native/*.tsv"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+"update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
+"work_coalescing_singleton" = ["LICENSE"]
 
 [tool.ruff]
 target-version = "py310"
@@ -88,3 +157,4 @@ testpaths = ["tests"]
 markers = [
     "guard: fast structural and contract checks",
 ]
+

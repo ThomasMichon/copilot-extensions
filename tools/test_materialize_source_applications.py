@@ -415,6 +415,91 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     assert _seal(embedding_app) == before
 
 
+@pytest.mark.parametrize("array_form", ["inline", "array-of-tables"])
+def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
+    candidate: Path, embedding_app: Path, tmp_path: Path, array_form: str,
+) -> None:
+    from test_vendored_lib_cache_keys import _AMBIENT, _BACKEND, _write_project
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required")
+    manifest = embedding_app / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    uv_settings = tomllib.loads(text)["tool"]["uv"]
+    original_keys = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
+    if array_form == "inline":
+        text = applications._table(text, "tool.uv", {**uv_settings, "cache-keys": original_keys})
+    else:
+        text = applications._table(text, "tool.uv", uv_settings) + "".join(
+            "\n[[tool.uv.cache-keys]]\nfile = " + json.dumps(key["file"]) + "\n" for key in original_keys
+        )
+    manifest.write_text(
+        text.replace("[tool.uv]\n", "[tool.uv]\nconcurrent-builds = 4 # preserve this setting\n", 1),
+        encoding="utf-8",
+    )
+    lib = embedding_app / "libs/alpha"
+    lib_manifest = lib / "pyproject.toml"
+    lib_manifest.write_text(
+        lib_manifest.read_text(encoding="utf-8") + '\n[tool.setuptools.package-data]\nalpha_lib = ["helper.sh"]\n',
+        encoding="utf-8",
+    )
+    _write(lib, "src/alpha_lib/helper.sh", "echo fixture\n")
+    before = _seal(embedding_app)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    assert _seal(embedding_app) == before
+
+    emitted = tmp_path / "agent_example"
+    (candidate / "apps/agent-example").rename(emitted)
+    manifest = emitted / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    assert "concurrent-builds = 4 # preserve this setting" in text
+    project = tomllib.loads(text)["project"]
+    project["version"] = "0.1.0"
+    project["dependencies"] = []
+    text = applications._table(text, "project", project)
+    manifest.write_text(applications._table(text, "build-system", {
+        "requires": [], "build-backend": "_mini_backend", "backend-path": ["."],
+    }), encoding="utf-8")
+    _write(emitted, "_mini_backend.py", _BACKEND)
+    consumer = tmp_path / "consumer"
+    _write_project(consumer, (
+        '[project]\nname = "consumer"\nversion = "0.1.0"\ndependencies = ["agent-example"]\n'
+        '[tool.uv.sources]\nagent-example = { path = "../agent_example" }\n'
+    ))
+    _write(consumer, "_mini_backend.py", _BACKEND.replace(
+        '["cklib", "plainlib"] if NAME == "ckroot"', '["agent-example"] if NAME == "consumer"',
+    ))
+    environment = {key: value for key, value in os.environ.items() if key not in _AMBIENT}
+    environment.update(UV_CACHE_DIR=str(tmp_path / "uv-cache"), UV_NO_CONFIG="1")
+    python_rel = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+
+    def run(*command: str) -> str:
+        result = processes.run(
+            list(command), cwd=tmp_path, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert isinstance(result.stdout, str)
+        return result.stdout
+
+    def install(name: str) -> str:
+        venv = tmp_path / name
+        python = str(venv / python_rel)
+        run(uv, "venv", "--offline", "--python", sys.executable, str(venv))
+        run(uv, "pip", "install", "--offline", "--python", python, str(consumer))
+        return run(python, "-I", "-c", "import alpha_lib; print(alpha_lib.VALUE)").strip()
+
+    assert install("before") == "alpha"
+    embedded = emitted / "src/alpha_lib/__init__.py"
+    old = embedded.stat()
+    embedded.write_text("VALUE = 'updated'\n", encoding="utf-8")
+    os.utime(embedded, ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
+    assert install("after") == "updated"
+    keys = tomllib.loads(text)["tool"]["uv"]["cache-keys"]
+    assert keys[:2] == original_keys
+    assert {"file": "src/alpha_lib/helper.sh"} in keys
+
+
 @pytest.mark.parametrize(("path", "value", "diagnostic"), [
     ("src/alpha_lib/__init__.py", "VALUE = 'app'\n", "package collides"),
     ("libs/alpha/setup.py", "from setuptools import setup\nsetup(cmdclass={})\n", "unsupported build"),
@@ -587,6 +672,72 @@ def emitted_dispatch(candidate: Path) -> Path:
     assert len(report) == 3 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert (_seal(app), _seal(service)) == legacy
     return candidate / "apps/agent-dispatch"
+
+
+@pytest.fixture
+def emitted_pull_requests(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = _materialized_plugin(candidate, "agent-pull-requests")
+    service = candidate / "services/pr"
+    shutil.copytree(ROOT / "services/pr", service, ignore=shutil.ignore_patterns("tests"))
+    fleet = candidate / "fleet-manager"
+    shutil.copytree(ROOT / "fleet-manager", fleet, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=ROOT / "fleet-manager", dest_consumer_dir=fleet, canonical_root=ROOT,
+    )
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for component in ("fleet-manager", "pr-service"):
+        for asset in injected_resources(component, ROOT).values():
+            target = candidate / asset.relative_to(ROOT)
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(asset, target)
+    legacy = _seal(app), _seal(service), _seal(fleet)
+    report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(service), _seal(fleet)) == legacy
+    return candidate / "apps/agent-pull-requests"
+
+
+def test_pull_requests_relocates_without_rewriting_the_service_sibling(
+    candidate: Path, emitted_pull_requests: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-pull-requests-service"
+    carried = service / "libs/agent-pull-requests"
+    assert (service / "libs/fleet-manager/src/fleet_manager/__init__.py").is_file()
+    assert not (carried / "src/pr_filters").exists()
+    opted_in_service = _tree(service)
+    opted_in = tmp_path / "opted-in"
+    (candidate / "apps").rename(opted_in)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(applications, "_EMBEDDED_SOURCE_APPS",
+                          applications._EMBEDDED_SOURCE_APPS - {"agent-pull-requests"})
+        report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == opted_in_service
+
+    relocated = tmp_path / "relocated-pull-requests"
+    (opted_in / emitted_pull_requests.name).rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "pr-filters", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["optional-dependencies"]["fleet"] == []
+    assert "agent-pr-filters" in project["dependencies"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_pull_requests/metadata/consumer-telemetry-contract.json",
+            "work_coalescing_singleton/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "pr_filters/", "zdd/", "fleet_manager/")) for name in names)
 
 
 def test_dispatch_source_app_relocates_without_rewriting_the_service_sibling(
@@ -784,7 +935,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
-    "emitted_dispatch",
+    "emitted_dispatch", "emitted_pull_requests",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -795,7 +946,9 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
         import source_application_embedding
 
         monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
-        monkeypatch.setattr(source_application_embedding, "_retained_source_closure", lambda *_args: set())
+        retained = source_application_embedding._retained_source_closure
+        monkeypatch.setattr(source_application_embedding, "_retained_source_closure",
+                            lambda *args: retained(*args) - {"agent-procutil", "agent-zdd"})
     emitted: Path = request.getfixturevalue(emitter)
     relocated = tmp_path / emitted.name
     emitted.rename(relocated)
@@ -885,6 +1038,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
+    ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1004,6 +1158,19 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert client.returncode == 0, client.stderr
+    if name == "agent-pull-requests":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; "
+                "from agent_pull_requests.github_contract import parse_repo_slug; "
+                "from agent_pull_requests.standalone_worktree import canonical_provider_authority; "
+                "assert parse_repo_slug('example/project') == ('example', 'project'); "
+                "assert canonical_provider_authority('github', 'https://api.github.com') == 'https://github.com'; "
+                "assert all(find_spec(p) is None for p in ('agent_pull_requests_service', 'fleet_manager'))"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

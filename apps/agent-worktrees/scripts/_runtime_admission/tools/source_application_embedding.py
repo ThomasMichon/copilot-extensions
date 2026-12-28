@@ -5,7 +5,9 @@ from collections.abc import Iterable
 import ast
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from glob import escape
 from io import StringIO
+import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 from tokenize import NAME, generate_tokens
@@ -29,6 +31,7 @@ _APPLICATION_METADATA_OWNERS = {
     "agent-codespaces": ("agent-repository-policy",),
     "agent-containers": ("agent-repository-policy",),
 }
+_APPLICATION_NOTICE_GAPS = {"agent-pull-requests": ("agent-pr-filters",)}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
@@ -226,7 +229,10 @@ def _project(metadata: dict[str, Any]) -> dict[str, Any]:
 
 
 def _retained_source_closure(libraries: dict[str, Path], application: str) -> set[str]:
-    pending = [_INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ())]
+    pending = [
+        _INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ()),
+        *_APPLICATION_NOTICE_GAPS.get(application, ()),
+    ]
     retained: set[str] = set()
     while pending:
         name = pending.pop()
@@ -302,6 +308,40 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     return EmbeddedLibraries(project, sources, groups, package_data, members)
 
 
+def _extend_uv_cache_keys(text: str, manifest: dict[str, Any], members: Iterable[str]) -> str:
+    keys = manifest.get("tool", {}).get("uv", {}).get("cache-keys")
+    if keys is None:
+        return text
+    if not isinstance(keys, list):
+        raise ValueError("application uv cache-keys must be a list")
+    present = {item["file"] for item in keys if isinstance(item, dict) and isinstance(item.get("file"), str)}
+    escaped = {escape(path).replace("{", "[{]").replace("}", "[}]") for path in members}
+    added = sorted(escaped - present)
+    if not added:
+        return text
+    keys.extend({"file": path} for path in added)
+    quoted = [json.dumps(path, ensure_ascii=False) for path in added]
+    tables = text + "".join("\n[[tool.uv.cache-keys]]\nfile = " + path + "\n" for path in quoted)
+    try:
+        if tomllib.loads(tables) == manifest:
+            return tables
+    except tomllib.TOMLDecodeError:
+        pass
+    values = ",\n".join("{ file = " + path + " }" for path in quoted)
+    # Locate the array's closing bracket by parsing the candidate, preserving other settings verbatim.
+    for index, char in enumerate(text):
+        if char != "]":
+            continue
+        for separator in ("", ","):
+            candidate = text[:index] + "\n" + separator + values + "\n" + text[index:]
+            try:
+                if tomllib.loads(candidate) == manifest:
+                    return candidate
+            except tomllib.TOMLDecodeError:
+                continue
+    raise ValueError("application uv cache-keys could not be extended")
+
+
 def rewrite_embedded_source(
     source: Path, text: str, origins: dict[str, Path], known: Mapping[str, Path | None],
     table: Callable[[str, str, dict[str, Any]], str],
@@ -309,7 +349,9 @@ def rewrite_embedded_source(
     libraries = {key: path for key, path in origins.items() if path.is_dir()}
     if not libraries or any(known.get(key) is None for key in libraries):
         raise ValueError("source application embedding requires known first-party libraries")
-    result = embed_libraries(source, tomllib.loads(text), libraries)
+    manifest = tomllib.loads(text)
+    result = embed_libraries(source, manifest, libraries)
+    text = _extend_uv_cache_keys(text, manifest, result.members)
     for name, value in (
         ("project", result.project), ("tool.uv.sources", result.sources),
         ("dependency-groups", result.groups), ("tool.setuptools.package-data", result.package_data),
