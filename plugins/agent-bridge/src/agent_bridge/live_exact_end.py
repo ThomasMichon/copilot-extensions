@@ -485,6 +485,37 @@ async def _retire_live_exact(
     if manager is not None and getattr(manager, "is_draining", False):
         raise _refuse(verb, "native_end_owner_unavailable", "Bridge is draining", status=503)
 
+    if manager is not None:
+        manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
+    try:
+        return await _retire_live_exact_counted(
+            request,
+            db,
+            manager,
+            session_id,
+            worktree_id=worktree_id,
+            if_idle=if_idle,
+            force=force,
+            dry_run=dry_run,
+            verb=verb,
+        )
+    finally:
+        if manager is not None:
+            manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+
+
+async def _retire_live_exact_counted(
+    request: Request,
+    db: Database,
+    manager: Any,
+    session_id: str,
+    *,
+    worktree_id: str,
+    if_idle: bool,
+    force: bool,
+    dry_run: bool,
+    verb: Literal["end", "stop"],
+) -> dict[str, Any]:
     deadline = asyncio.get_running_loop().time() + _LIVE_END_TIMEOUT_SECONDS
     session_lock = _SESSION_LOCKS.setdefault(session_id, asyncio.Lock())
     worktree_lock = _WORKTREE_LOCKS.setdefault(worktree_id, asyncio.Lock())

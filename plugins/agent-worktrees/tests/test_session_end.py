@@ -837,3 +837,32 @@ def test_handoff_opened_during_stop_persistence_refuses_and_rolls_back(
     assert res["code"] == "native_end_custody_held"
     assert not stop_path.exists()
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+
+def test_record_lock_requires_sidecar_and_refuses_on_cross_process_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    _wire_live_mux(monkeypatch)
+    seen_require_sidecar: list[bool] = []
+
+    class _ContendedLock:
+        def __init__(self, _path: Path, *, require_sidecar: bool = False, **_kw: Any) -> None:
+            seen_require_sidecar.append(require_sidecar)
+
+        def __enter__(self) -> _ContendedLock:
+            raise TimeoutError("sidecar held by concurrent writer")
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    monkeypatch.setattr(tracking, "_RecordLock", _ContendedLock)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal under sidecar contention")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_owner_unavailable"
+    assert seen_require_sidecar == [True]

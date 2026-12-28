@@ -258,7 +258,7 @@ def _end_locked(
 ) -> dict[str, Any]:
     def _load_and_check_record_custody() -> tuple[tracking.WorktreeRecord | None, dict[str, Any] | None]:
         """Reload worktree tracking record (under _RecordLock for mutations) and verify custody."""
-        rec_lock: Any = nullcontext() if dry_run else tracking._RecordLock(yaml_path)
+        rec_lock: Any = nullcontext() if dry_run else tracking._RecordLock(yaml_path, require_sidecar=True)
         try:
             with rec_lock:
                 if not yaml_path.is_file():

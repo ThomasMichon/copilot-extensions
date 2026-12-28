@@ -1125,3 +1125,43 @@ def test_incarnation_change_clears_stale_subagents_while_heartbeat_preserves_the
     (tx / "events.jsonl").write_text(json.dumps({"type": "session.start"}) + "\n", encoding="utf-8")
     monkeypatch.setattr(Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
     assert live_state.transcript_busy_reason("s-err") == "transcript unreadable"
+
+
+def test_live_exact_end_is_counted_in_session_manager_drain_accounting(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_manager import SessionManager
+
+    _register_live(tmp_db, session_id="s-drain", worktree_id="wt-drain", turn_state="idle")
+    app = _make_app(tmp_db)
+    manager = SessionManager(tmp_db)
+    manager._host_index = None
+    app.state.session_manager = manager
+
+    async def exercise() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_wt(**_kw: Any) -> dict[str, Any]:
+            entered.set()
+            await release.wait()
+            return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+        monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", slow_wt)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            ending = asyncio.create_task(
+                api.post("/api/v1/live-sessions/s-drain/end/exact", json={"worktree_id": "wt-drain"})
+            )
+            await asyncio.wait_for(entered.wait(), 2.0)
+            # While end-session is active, SessionManager.drain() must NOT report drained=True!
+            mid = await manager.drain(timeout=0.05, poll=0.01)
+            assert mid["drained"] is False
+            release.set()
+            resp = await asyncio.wait_for(ending, 2.0)
+            assert resp.status_code == 200
+            # After end-session finishes and releases its count, drain completes cleanly.
+            after = await manager.drain(timeout=0.2, poll=0.01)
+            assert after["drained"] is True
+
+    asyncio.run(exercise())
