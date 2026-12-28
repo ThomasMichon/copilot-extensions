@@ -202,12 +202,13 @@ def test_register_nudge_stands_down_before_legacy_registry_reads() -> None:
     sh = (PLUGIN / "scripts" / "register-nudge.sh").read_text(encoding="utf-8")
     ps1 = (PLUGIN / "scripts" / "register-nudge.ps1").read_text(encoding="utf-8")
 
-    assert sh.index("COPILOT_EXTENSIONS_CONTEXT") < sh.index(
-        '$HOME/.agent-worktrees/projects.yaml'
-    )
-    assert ps1.index("COPILOT_EXTENSIONS_CONTEXT") < ps1.index(
-        ".agent-worktrees\\projects.yaml"
-    )
+    sh_exit = sh.index("if [[ -n \"${COPILOT_EXTENSIONS_CONTEXT:-}\" ]]; then\n    printf '{}'\n    exit 0\nfi")
+    sh_registry = sh.index('_aw_registry="${AGENT_WORKTREES_HOME:-}"')
+    assert sh_exit < sh_registry < sh.index('projects="$_aw_registry/projects.yaml"')
+
+    ps1_exit = ps1.index("if ($env:COPILOT_EXTENSIONS_CONTEXT) {\n    [Console]::Out.Write('{}')\n    exit 0\n}")
+    ps1_registry = ps1.index("$_awRegistry = Resolve-CopilotExtensionsRegistry")
+    assert ps1_exit < ps1_registry < ps1.index("$projects = Join-Path $_awRegistry 'projects.yaml'")
 
 
 def test_windows_binstub_resolves_complete_slots_and_serializes_provision() -> None:

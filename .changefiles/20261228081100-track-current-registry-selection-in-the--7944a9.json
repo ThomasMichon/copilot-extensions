@@ -1,0 +1,9 @@
+{
+  "comment": "Track current registry selection in the register-nudge early-exit test.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
