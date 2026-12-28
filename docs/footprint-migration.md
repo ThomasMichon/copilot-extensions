@@ -70,6 +70,13 @@ It checks the default scoped unit names, not named profiles, and does not infer
 that a missing or disabled unit should be enabled. It never writes a unit,
 reloads the manager, or checks whether the daemon is serving.
 
+The POSIX Worktrees pre-tool and post-tool hook entries use an explicitly
+bound plugin payload first. Without one, an ordinary profile follows
+`install-footprint` to its installed hook client. An invalid or redirected
+selector, or a missing client on the selected footprint, does not cause the
+opposite copy to run. Pre-tool continues to report unavailable policy evidence
+in that case. This does not replace a hook already loaded by an older session.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
