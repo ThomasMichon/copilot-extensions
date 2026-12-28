@@ -1049,19 +1049,19 @@ def test_hosts_still_alive_fails_closed_when_birth_query_unavailable_and_disting
     assert live_end._hosts_still_alive([(9001, "birth-orig")]) is False
 
 
-def test_cleanup_end_subprocess_signals_posix_group_even_after_launcher_exited(
+def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuses_reused_pgid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
 
-    killed_groups: list[tuple[int, int]] = []
+    pinned_calls: list[tuple[int, str]] = []
     monkeypatch.setattr("agent_bridge.live_exact_end.sys.platform", "linux")
-    monkeypatch.setattr("agent_bridge.live_exact_end.os.getpgid", lambda _pid: 1000, raising=False)
 
-    def _record_killpg(pgid: int, sig: int) -> None:
-        killed_groups.append((pgid, int(sig)))
+    def _record_pinned(pgid: int, leader_start: str) -> bool:
+        pinned_calls.append((pgid, leader_start))
+        return True
 
-    monkeypatch.setattr("agent_bridge.live_exact_end.os.killpg", _record_killpg, raising=False)
+    monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", _record_pinned)
     job_closed = [False]
 
     class _FakeJob:
@@ -1069,9 +1069,23 @@ def test_cleanup_end_subprocess_signals_posix_group_even_after_launcher_exited(
             job_closed[0] = True
 
     exited_proc = SimpleNamespace(pid=5555, returncode=0, kill=lambda: None)
-    asyncio.run(live_end._cleanup_end_subprocess(exited_proc, _FakeJob(), owned_pgid=5555))  # type: ignore[arg-type]
+    # 1. With captured leader_start, identity-bound kill_pinned_group is invoked.
+    asyncio.run(
+        live_end._cleanup_end_subprocess(
+            exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
+        )
+    )
     assert job_closed[0] is True
-    assert len(killed_groups) == 1 and killed_groups[0][0] == 5555
+    assert pinned_calls == [(5555, "birth-5555")]
+
+    # 2. Without a verified leader_start (e.g. launcher already vanished/reused), no blind group kill runs.
+    pinned_calls.clear()
+    asyncio.run(
+        live_end._cleanup_end_subprocess(
+            exited_proc, _FakeJob(), owned_pgid=5555, leader_start=None,  # type: ignore[arg-type]
+        )
+    )
+    assert pinned_calls == []
 
 
 def test_startup_readiness_waiter_refused_after_retirement_fence_activates(
@@ -1497,3 +1511,90 @@ def test_subagent_rollover_transfer_and_started_control_disposition_fencing(
             )
         assert disp_resp.status_code == 409
         assert disp_resp.json()["detail"]["code"] == "session_teardown_active"
+
+
+def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enqueue(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    # 1. Retained handoff custody on a predecessor alias after rollover blocks end on current ID.
+    tmp_db.create_cli_mode_reservation("wt-rcust", now=time.time())
+    _register_live(
+        tmp_db, session_id="s-rcust-old", worktree_id="wt-rcust", cwd="/tmp/wt-rcust",
+        pid=6060, started_at=1700002000.0, turn_state="idle",
+    )
+    msg_old = tmp_db.enqueue_live_message("s-rcust-old", sender="peer", body="retained", now=time.time())
+    tmp_db.execute_write(
+        "UPDATE live_messages SET handoff_json=? WHERE id=?",
+        (json.dumps({"handoff_id": "h-old"}), msg_old),
+    )
+    assert live_state.register_live_session_fenced(
+        tmp_db, "s-rcust-new", machine="box-local", cwd="/tmp/wt-rcust", worktree_id="wt-rcust",
+        repo="example", branch="worktree/wt-rcust", pid=6060, role="worker",
+        now=time.time(), process_started_at=1700002000.0, local_machine="box-local",
+    ) == "live"
+    tmp_db.update_live_turn_state("s-rcust-new", turn_state="idle", last_activity_at=time.time())
+
+    app = _make_app(tmp_db)
+    with TestClient(app) as api:
+        r_alias = api.post(
+            "/api/v1/live-sessions/s-rcust-new/end/exact",
+            json={"worktree_id": "wt-rcust", "force": True},
+        )
+        assert r_alias.status_code == 409
+        assert r_alias.json()["detail"]["code"] == "native_end_custody_held"
+
+        # 2. Claimed legacy control with unknown outcome blocks end, and /controls returns [] while fenced.
+        _register_live(tmp_db, session_id="s-lctrl", worktree_id="wt-lctrl", turn_state="idle")
+        c_id = tmp_db.enqueue_live_message(
+            "s-lctrl", sender="peer", body="mode", kind="control:set-mode", now=time.time(),
+        )
+        with live_state.live_end_fence_scope("s-lctrl", "wt-lctrl"):
+            fenced_ctrl = api.get("/api/v1/live-sessions/s-lctrl/controls")
+            assert fenced_ctrl.status_code == 200
+            assert fenced_ctrl.json()["messages"] == []
+        tmp_db.execute_write(
+            "UPDATE live_messages SET claimed_at=? WHERE id=?", (time.time(), c_id),
+        )
+        r_ctrl = api.post(
+            "/api/v1/live-sessions/s-lctrl/end/exact",
+            json={"worktree_id": "wt-lctrl", "force": True},
+        )
+        assert r_ctrl.status_code == 409
+        assert r_ctrl.json()["detail"]["code"] == "native_end_busy"
+
+    # 3. Contended custody lock during POST /messages does not block unrelated GET /health on the event loop.
+    _register_live(tmp_db, session_id="s-nonblock", worktree_id="wt-nb", turn_state="idle")
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with live_state.live_inbox_custody_guard("s-nonblock"):
+            held.set()
+            release.wait(2.0)
+
+    t = threading.Thread(target=hold_lock, daemon=True)
+    t.start()
+    assert held.wait(2.0)
+
+    async def exercise_nonblocking() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            send_task = asyncio.create_task(
+                api.post("/api/v1/live-sessions/s-nonblock/messages", json={"sender": "peer", "body": "hi"})
+            )
+            await asyncio.sleep(0.05)
+            # Event loop remains responsive: GET /health returns immediately while send_task waits off-loop.
+            health_resp = await asyncio.wait_for(api.get("/health"), 0.5)
+            assert health_resp.status_code == 200
+            release.set()
+            send_resp = await asyncio.wait_for(send_task, 2.0)
+            assert send_resp.status_code == 200
+
+    try:
+        asyncio.run(exercise_nonblocking())
+    finally:
+        release.set()
+        t.join(2.0)

@@ -7,7 +7,6 @@ import contextlib
 import json
 import logging
 import os
-import signal
 import sys
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -237,9 +236,11 @@ async def _cleanup_end_subprocess(
     job: Any,
     *,
     owned_pgid: int | None = None,
+    leader_start: str | None = None,
     grace: float = 2.0,
 ) -> None:
     """Terminate and reap an owned ``end-session`` subprocess tree before releasing fences."""
+    from .procgroup import kill_pinned_group
     from .routes._worktree_exec_cleanup import kill_windows_process_tree
 
     try:
@@ -251,22 +252,15 @@ async def _cleanup_end_subprocess(
             if proc.returncode is None and isinstance(pid, int) and pid > 0:
                 await asyncio.to_thread(kill_windows_process_tree, pid)
         else:
-            # On POSIX, descendants in the owned start_new_session process group can
-            # outlive a reaped launcher while holding pipes open; signal the retained
-            # owned PGID directly (never our own PGID) independently of leader liveness.
-            pgid = owned_pgid if (isinstance(owned_pgid, int) and owned_pgid > 0) else (
-                pid if isinstance(pid, int) and pid > 0 else None
-            )
-            if pgid is not None:
-                getpgid = getattr(os, "getpgid", None)
-                killpg = getattr(os, "killpg", None)
-                if callable(getpgid) and callable(killpg):
-                    own_pgid: int | None = None
-                    with contextlib.suppress(OSError):
-                        own_pgid = int(getpgid(0))
-                    if own_pgid is not None and pgid != own_pgid:
-                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                            killpg(pgid, getattr(signal, "SIGKILL", 9))
+            # Identity-bound POSIX group teardown: kill_pinned_group verifies
+            # process_start_time(owned_pgid) == leader_start and refuses reused PGIDs.
+            if (
+                isinstance(owned_pgid, int)
+                and owned_pgid > 1
+                and isinstance(leader_start, str)
+                and leader_start
+            ):
+                await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start)
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
@@ -318,22 +312,30 @@ async def _invoke_worktrees_end_session(
         env=_agent_worktrees_environment(),
         **no_window_kwargs(),
     )
-    # start_new_session=True makes proc.pid the process-group leader on POSIX; retain it
-    # immediately so cleanup still targets the owned group even if the launcher exits first.
+    # start_new_session=True makes proc.pid the process-group leader on POSIX; capture its
+    # birth token immediately so identity-bound cleanup refuses any reused PGID.
     owned_pgid: int | None = None
+    leader_start: str | None = None
     if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        from zdd.diagnostics import process_start_time as _zdd_start_time
+
         owned_pgid = int(proc.pid)
+        leader_start = _zdd_start_time(owned_pgid)
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
     except (TimeoutError, asyncio.TimeoutError):
-        await asyncio.shield(_cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid))
+        await asyncio.shield(
+            _cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+        )
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
             "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
         }
     except asyncio.CancelledError:
-        await asyncio.shield(_cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid))
+        await asyncio.shield(
+            _cleanup_end_subprocess(proc, job, owned_pgid=owned_pgid, leader_start=leader_start),
+        )
         raise
     finally:
         if job is not None:
@@ -590,6 +592,7 @@ async def _retire_live_exact_counted(
                 ) from exc
         else:
             row = get_live_session_exact(db, session_id)
+            known_aliases = tuple(db.live_session_aliases_to(session_id))
 
         now = time.time()
         if row is None or str(row.get("status") or "") in {"expired", "taken-over"}:
@@ -644,7 +647,9 @@ async def _retire_live_exact_counted(
 
             def _read() -> tuple[str | None, str | None, str | None]:
                 with live_inbox_custody_guard(session_id, timeout=wait_s):
-                    return live_custody_and_inflight_check(db, session_id, worktree_id, now=check_now)
+                    return live_custody_and_inflight_check(
+                        db, session_id, worktree_id, now=check_now, known_aliases=known_aliases,
+                    )
 
             try:
                 return await asyncio.wait_for(asyncio.to_thread(_read), timeout=wait_s)

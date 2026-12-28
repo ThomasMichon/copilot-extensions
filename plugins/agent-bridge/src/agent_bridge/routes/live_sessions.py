@@ -77,7 +77,7 @@ from .live_session_shutdown import finish_live_session, router as shutdown_route
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
-from ..live_exact_end_state import live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events, register_live_session_fenced
+from ..live_exact_end_state import claim_live_controls_fenced, live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events, register_live_session_fenced
 
 #: A running turn with no activity for longer than this reads as "stalled".
 _TURN_STALL_SECONDS = 90.0
@@ -747,8 +747,8 @@ async def post_live_message(
 
     from .live_inbox import enqueue_message
 
-    message_id, reason = enqueue_message(
-        request, db, session_id, body, kind=message_kind,
+    message_id, reason = await asyncio.to_thread(
+        enqueue_message, request, db, session_id, body, kind=message_kind,
         expected_session_id=expected_session_id, now=now,
     )
     duplicate = reason == "duplicate"
@@ -883,8 +883,8 @@ async def list_live_controls(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
-    rows = db.claim_live_controls(
-        target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
+    rows = await asyncio.to_thread(
+        claim_live_controls_fenced, db, target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
         **({"readiness_only": True} if readiness_only else {}),
     )
     return LiveMessageListResponse(

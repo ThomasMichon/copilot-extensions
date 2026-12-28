@@ -368,16 +368,28 @@ def get_live_session_exact(db: Database, session_id: str) -> dict[str, Any] | No
     return dict(rows[0]) if rows else None
 
 
+def claim_live_controls_fenced(
+    db: Database, session_id: str, now: float, max_age_seconds: float, **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Claim legacy live controls coordinated with retirement fence and custody guard."""
+    with live_inbox_custody_guard(session_id, timeout=5.0):
+        if live_end_fence_active(session_id):
+            return []
+        return db.claim_live_controls(session_id, now, max_age_seconds, **kwargs)
+
+
 def live_custody_and_inflight_check(
     db: Database,
     session_id: str,
     worktree_id: str,
     *,
     now: float,
+    known_aliases: tuple[str, ...] = (),
 ) -> tuple[str | None, str | None, str | None]:
-    """Check Bridge custody, reservations, and in-flight inbox rows.
+    """Check Bridge custody, reservations, and in-flight inbox/control rows.
 
-    Returns ``(error_code, error_message, self_reservation_id)``.
+    Includes ``known_aliases`` (retired same-process rollover IDs whose retained
+    messages stay keyed on their original ID) without changing the exact target.
     None of these checks are ever bypassed by ``--force``.
     """
     ownership = db.get_worktree_ownership(worktree_id)
@@ -421,12 +433,15 @@ def live_custody_and_inflight_check(
         if isinstance(res_id, str) and res_id:
             self_reservation_id = res_id
 
+    scope_ids = tuple(dict.fromkeys((session_id, *(a for a in known_aliases if a))))
+    placeholders = ",".join("?" * len(scope_ids))
+
     custody_rows = db.execute_read(
-        "SELECT 1 FROM live_messages WHERE session_id=? "
+        f"SELECT 1 FROM live_messages WHERE session_id IN ({placeholders}) "
         "AND consumed_at IS NULL AND disposition_json IS NULL "
         "AND (runtime_custody_json IS NOT NULL OR handoff_json IS NOT NULL "
         "     OR producer_target_json IS NOT NULL) LIMIT 1",
-        (session_id,),
+        scope_ids,
     )
     if custody_rows:
         return (
@@ -436,11 +451,11 @@ def live_custody_and_inflight_check(
         )
 
     inflight_rows = db.execute_read(
-        "SELECT 1 FROM live_messages WHERE session_id=? "
+        f"SELECT 1 FROM live_messages WHERE session_id IN ({placeholders}) "
         "AND consumed_at IS NULL AND disposition_json IS NULL "
         "AND kind NOT LIKE 'control:%' "
         "AND (delivered_at IS NOT NULL OR claimed_at IS NOT NULL) LIMIT 1",
-        (session_id,),
+        scope_ids,
     )
     if inflight_rows:
         return (
@@ -450,16 +465,29 @@ def live_custody_and_inflight_check(
         )
 
     started_controls = db.execute_read(
-        "SELECT 1 FROM live_messages WHERE session_id=? "
+        f"SELECT 1 FROM live_messages WHERE session_id IN ({placeholders}) "
         "AND disposition_json IS NOT NULL "
         "AND json_valid(disposition_json) "
         "AND json_extract(disposition_json, '$.state') = 'started' LIMIT 1",
-        (session_id,),
+        scope_ids,
     )
     if started_controls:
         return (
             "native_end_busy",
             f"Session {session_id} has a started retained control still executing",
+            None,
+        )
+
+    claimed_controls = db.execute_read(
+        f"SELECT 1 FROM live_messages WHERE session_id IN ({placeholders}) "
+        "AND kind LIKE 'control:%' "
+        "AND claimed_at IS NOT NULL AND delivered_at IS NULL AND outcome IS NULL LIMIT 1",
+        scope_ids,
+    )
+    if claimed_controls:
+        return (
+            "native_end_busy",
+            f"Session {session_id} has a claimed control awaiting outcome",
             None,
         )
 
