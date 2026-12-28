@@ -57,6 +57,9 @@ _daemon_writer: BufferedSink | None = None
 _daemon_writer_config: Path | None = None
 _daemon_writer_target: Path | None = None
 _daemon_writer_checked_at: float | None = None
+_cli_inflight_lock = threading.Lock()
+_cli_inflight_thread: threading.Thread | None = None
+_DEFAULT_CLI_TIMEOUT_S = 0.25
 
 
 def note_failure_reason(reason: str) -> str | None:
@@ -103,6 +106,8 @@ def _retained_spool_target(config_path: Path | None = None) -> Path | None:
         from process_telemetry.configured_spool import retained_directory
 
         directory = retained_directory(data)
+        if str(directory).startswith(("\\\\", "//")):
+            return None
         namespace = directory / "retained"
         if namespace.is_symlink() or not namespace.is_dir():
             return None
@@ -145,13 +150,34 @@ def emit_retained_event(
     *,
     config_path: Path | None = None,
     ts_ms: int | None = None,
+    timeout_seconds: float = _DEFAULT_CLI_TIMEOUT_S,
 ) -> bool:
-    """Validate and append one closed ``worktrees.lifecycle.v2`` event; fail open."""
+    """Validate and append one closed ``worktrees.lifecycle.v2`` event with bounded latency; fail open."""
+    global _cli_inflight_thread
+    result = [False]
+
+    def _run() -> None:
+        try:
+            target = _retained_spool_target(config_path)
+            if target is not None:
+                result[0] = _append_projected_to_target(target, event, ts_ms=ts_ms)
+        except Exception:
+            result[0] = False
+
     try:
-        target = _retained_spool_target(config_path)
-        if target is None:
+        with _cli_inflight_lock:
+            if _cli_inflight_thread is not None and _cli_inflight_thread.is_alive():
+                return False
+            worker = threading.Thread(target=_run, name="aw-failure-telemetry", daemon=True)
+            _cli_inflight_thread = worker
+            worker.start()
+        worker.join(timeout=max(0.0, timeout_seconds))
+        if worker.is_alive():
             return False
-        return _append_projected_to_target(target, event, ts_ms=ts_ms)
+        with _cli_inflight_lock:
+            if _cli_inflight_thread is worker:
+                _cli_inflight_thread = None
+        return result[0]
     except Exception:
         return False
 

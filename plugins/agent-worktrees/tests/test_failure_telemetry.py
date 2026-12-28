@@ -284,3 +284,34 @@ def test_powershell_native_seed_failure_helper_writes_content_free_sibling_jsonl
     assert proc2.returncode == 0, proc2.stderr
     assert len(_read_jsonl(override_bucket / "retained" / "agent-worktrees-shell-telemetry.jsonl")) == 1
     assert len(_read_jsonl(shell_log)) == 1
+
+
+def test_emit_retained_event_bounds_stalled_filesystem_and_prevents_thread_accumulation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    release = threading.Event()
+    calls = [0]
+
+    def _stalled_lookup(_cfg=None):
+        calls[0] += 1
+        release.wait(timeout=5.0)
+        return None
+
+    monkeypatch.setattr(failure_telemetry, "_retained_spool_target", _stalled_lookup)
+    event = {"kind": "stage", "stage": "worktree_resume", "outcome": "failure", "reason": "other"}
+    started = time.monotonic()
+    try:
+        assert failure_telemetry.emit_retained_event(event, timeout_seconds=0.1) is False
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        # A second call while the first worker is still stalled drops immediately without spawning another thread.
+        assert failure_telemetry.emit_retained_event(event, timeout_seconds=0.1) is False
+        assert calls[0] == 1
+    finally:
+        release.set()
+        worker = failure_telemetry._cli_inflight_thread
+        if worker is not None:
+            worker.join(timeout=2.0)
