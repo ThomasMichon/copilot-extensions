@@ -21,9 +21,11 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
+    list_session_panes,
     query_psmux_client_version,
     resolve_psmux_pane_target,
     restore_prior_stop_state,
+    verify_expected_incarnation,
 )
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -52,60 +54,7 @@ def _fail(
 
 
 def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]] | None:
-    """List every pane across every window in ``session_name`` with its incarnation."""
-    fmt = "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{session_id}:#{session_created}\t#{version}"
-    try:
-        result = subprocess.run(
-            [mux_bin, "list-panes", "-a", "-F", fmt],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            **no_window_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    from agent_remote_driver.mux_creation import is_psmux as _is_psmux
-
-    psmux_backend = _is_psmux(mux_bin)
-    panes: list[dict[str, Any]] = []
-    pane_sessions: dict[str, set[str]] = {}
-    for line in result.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) not in (5, 6):
-            continue
-        found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts[:5]
-        server_version = parts[5].strip() if len(parts) == 6 and parts[5].strip() else None
-        # On tmux, %N pane IDs are server-global, so duplicate pane_ids across sessions
-        # identify a linked window; psmux numbers %N independently per session.
-        if not psmux_backend and found_session and pane_id:
-            pane_sessions.setdefault(pane_id, set()).add(found_session)
-        if found_session != session_name:
-            continue
-        obj_id, _, created = incarnation.rpartition(":")
-        if not window_pane or not pane_id or not obj_id or not created.isdecimal():
-            return None
-        try:
-            pane_pid = int(pane_pid_raw)
-        except ValueError:
-            return None
-        panes.append({
-            "session_name": found_session,
-            "window_pane": window_pane,
-            "pane_id": pane_id,
-            "pane_pid": pane_pid,
-            "session_incarnation": incarnation,
-            "server_version": server_version,
-        })
-    for pane in panes:
-        others = (
-            []
-            if psmux_backend
-            else sorted(pane_sessions.get(pane["pane_id"], set()) - {session_name})
-        )
-        pane["linked_sessions"] = others
-    return panes
+    return list_session_panes(session_name, mux_bin)
 
 
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
@@ -177,14 +126,27 @@ def end_exact_cli_session(
     force: bool = False,
     settle_timeout: float = 6.0,
     mux: str | None = None,
+    expected_pid: int | None = None,
+    expected_started_at: float | None = None,
 ) -> dict[str, Any]:
     """Retire one exact detached local CLI/mux session while preserving workspace and history.
+
+    Supported on Windows (psmux) and Linux (tmux); fails closed on macOS where
+    ``/proc`` process ancestry is unavailable.
 
     ``force`` switches retirement from graceful double/triple Ctrl-C to hard
     pinned-pane kill ONLY after every identity, custody, attachment, topology,
     and busyness check has passed. ``force`` never bypasses identity, custody,
     or live-use protection.
     """
+    if sys.platform == "darwin":
+        return _fail(
+            "native_end_owner_unsupported",
+            "Identity-pinned CLI/mux retirement is supported on Windows and Linux only",
+            worktree_id=str(worktree_id),
+            session_id=str(session_id),
+            dry_run=dry_run,
+        )
     if (
         not isinstance(worktree_id, str)
         or _ID_PATTERN.fullmatch(worktree_id) is None
@@ -268,6 +230,8 @@ def end_exact_cli_session(
                 force=force,
                 settle_timeout=max(0.5, float(settle_timeout)),
                 mux=mux,
+                expected_pid=expected_pid,
+                expected_started_at=expected_started_at,
             )
     except TimeoutError:
         return _fail(
@@ -288,6 +252,8 @@ def _end_locked(
     force: bool,
     settle_timeout: float,
     mux: str | None,
+    expected_pid: int | None = None,
+    expected_started_at: float | None = None,
 ) -> dict[str, Any]:
     def _load_and_check_record_custody() -> tuple[tracking.WorktreeRecord | None, dict[str, Any] | None]:
         """Reload worktree tracking record (under _RecordLock for mutations) and verify custody."""
@@ -655,6 +621,21 @@ def _end_locked(
     if pin.get("already_exited"):
         return _confirm_absent_without_mux()
 
+    # Validate caller-supplied registered process incarnation BEFORE Stop write or signaling.
+    inc_err = verify_expected_incarnation(
+        int(pin["copilot_pid"]),
+        expected_pid=expected_pid,
+        expected_started_at=expected_started_at,
+    )
+    if inc_err is not None:
+        return _fail(
+            "expected_native_mismatch",
+            inc_err,
+            worktree_id=worktree_id,
+            session_id=session_id,
+            dry_run=dry_run,
+        )
+
     # Owning-boundary transcript busyness corroboration (NEVER bypassed by force).
     transcript_fold = TranscriptFold(sessions._session_state_dir() / session_id / "events.jsonl")
     busy_reason = transcript_fold.refresh()
@@ -861,9 +842,14 @@ def _end_locked(
                     else:
                         assert recheck is not None
                         pinned_target = str(recheck["pinned_target"])
+                        t_ctrl_c_2 = time.monotonic()
                         _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                        first_window = min(1.5, settle_timeout)
-                        gone = _wait_gone(first_window)
+                        # If probe latency pushed Ctrl-C #2 past Copilot's 300-800ms window,
+                        # Ctrl-C #2 acted as a fresh first interrupt: immediately pair it
+                        # within 350ms (after revalidating identity/custody) instead of waiting 1.5s.
+                        window_missed = (t_ctrl_c_2 - t_ctrl_c_1) > 0.75
+                        first_window = 0.0 if window_missed else min(1.5, settle_timeout)
+                        gone = _confirmed_gone() if window_missed else _wait_gone(first_window)
                         if not gone:
                             native_exited2, settle_err2 = _check_settling_original_pane()
                             if settle_err2 is not None:
@@ -883,6 +869,10 @@ def _end_locked(
                                         session_id=session_id,
                                         dry_run=False,
                                     )
+                                if window_missed:
+                                    pair_gap = 0.35 - (time.monotonic() - t_ctrl_c_2)
+                                    if pair_gap > 0.0:
+                                        time.sleep(pair_gap)
                                 recheck2, re_err2 = _verify_live_pin(
                                     expected_pid=copilot_pid,
                                     expected_start=copilot_start,
@@ -968,6 +958,8 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--dry-run", action="store_true", help="Evaluate eligibility without signaling or writing state")
     p.add_argument("--force", action="store_true", help="Hard-kill pinned sole pane after all identity, custody, attachment, and busyness checks pass")
     p.add_argument("--settle-timeout", type=_finite_timeout, default=6.0, help="Seconds to wait for graceful Ctrl-C quit (default: 6.0)")
+    p.add_argument("--expected-pid", type=int, default=None, help="Expected live Copilot PID to pin before signaling")
+    p.add_argument("--expected-started-at", type=_finite_timeout, default=None, help="Expected live Copilot process create_time epoch seconds")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
 
 
@@ -985,6 +977,8 @@ def cmd_end_session(args: argparse.Namespace) -> int:
             dry_run=bool(getattr(args, "dry_run", False)),
             force=bool(getattr(args, "force", False)),
             settle_timeout=float(getattr(args, "settle_timeout", 6.0)),
+            expected_pid=getattr(args, "expected_pid", None),
+            expected_started_at=getattr(args, "expected_started_at", None),
         )
     if as_json:
         output._json_output(payload)

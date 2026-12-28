@@ -284,3 +284,85 @@ def resolve_psmux_pane_target(
         f"Unsupported PSMux client ({client_version!r}) / server ({server_version!r}) pair; "
         "refusing pane mutation"
     )
+
+
+def verify_expected_incarnation(
+    copilot_pid: int,
+    *,
+    expected_pid: int | None,
+    expected_started_at: float | None,
+) -> str | None:
+    """Verify caller-supplied registered process incarnation before Stop write or signaling."""
+    if expected_pid is not None and copilot_pid != expected_pid:
+        return (
+            f"Live Copilot process PID {copilot_pid} does not match expected "
+            f"registered PID {expected_pid}"
+        )
+    if expected_started_at is not None:
+        try:
+            import psutil  # type: ignore[import-untyped]
+
+            observed_create = float(psutil.Process(copilot_pid).create_time())
+        except Exception as exc:
+            return f"Could not verify Copilot process start time for PID {copilot_pid}: {exc}"
+        if abs(observed_create - expected_started_at) >= 2.0:
+            return (
+                f"Live Copilot process PID {copilot_pid} start time does not match "
+                "registered process incarnation"
+            )
+    return None
+
+
+def list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]] | None:
+    """List every pane across every window in ``session_name`` with its incarnation."""
+    fmt = "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{session_id}:#{session_created}\t#{version}"
+    try:
+        result = subprocess.run(
+            [mux_bin, "list-panes", "-a", "-F", fmt],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    from agent_remote_driver.mux_creation import is_psmux as _is_psmux
+
+    psmux_backend = _is_psmux(mux_bin)
+    panes: list[dict[str, Any]] = []
+    pane_sessions: dict[str, set[str]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) not in (5, 6):
+            continue
+        found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts[:5]
+        server_version = parts[5].strip() if len(parts) == 6 and parts[5].strip() else None
+        if not psmux_backend and found_session and pane_id:
+            pane_sessions.setdefault(pane_id, set()).add(found_session)
+        if found_session != session_name:
+            continue
+        obj_id, _, created = incarnation.rpartition(":")
+        if not window_pane or not pane_id or not obj_id or not created.isdecimal():
+            return None
+        try:
+            pane_pid = int(pane_pid_raw)
+        except ValueError:
+            return None
+        panes.append({
+            "session_name": found_session,
+            "window_pane": window_pane,
+            "pane_id": pane_id,
+            "pane_pid": pane_pid,
+            "session_incarnation": incarnation,
+            "server_version": server_version,
+        })
+    for pane in panes:
+        others = (
+            []
+            if psmux_backend
+            else sorted(pane_sessions.get(pane["pane_id"], set()) - {session_name})
+        )
+        pane["linked_sessions"] = others
+    return panes

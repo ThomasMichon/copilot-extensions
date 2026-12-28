@@ -246,6 +246,8 @@ async def _invoke_worktrees_end_session(
     force: bool,
     timeout: float,
     manager: Any = None,
+    expected_pid: int | None = None,
+    expected_started_at: float | None = None,
 ) -> dict[str, Any]:
     return await _invoke_worktrees_end_session_impl(
         project=project,
@@ -256,6 +258,8 @@ async def _invoke_worktrees_end_session(
         timeout=timeout,
         manager=manager,
         spawner=spawn_in_kill_on_close_job,
+        expected_pid=expected_pid,
+        expected_started_at=expected_started_at,
     )
 
 
@@ -438,9 +442,13 @@ async def _retire_live_exact_counted(
     dry_run: bool,
     verb: Literal["end", "stop"],
 ) -> dict[str, Any]:
+    from .routes import worktrees as wt_routes
+
     deadline = asyncio.get_running_loop().time() + _LIVE_END_TIMEOUT_SECONDS
     session_lock = _SESSION_LOCKS.setdefault(session_id, asyncio.Lock())
-    worktree_lock = _WORKTREE_LOCKS.setdefault(worktree_id, asyncio.Lock())
+    # Share workspace acquisition serialization with worktree_native_resume so a resume
+    # cannot launch the same native ID in the post-helper / pre-commit window.
+    worktree_lock = wt_routes._fresh_start_locks.setdefault(worktree_id, asyncio.Lock())
 
     async with contextlib.AsyncExitStack() as stack:
         try:
@@ -621,6 +629,13 @@ async def _retire_live_exact_counted(
                 f"Project discovery timed out for {worktree_id}",
             ) from exc
 
+        row_pid = int(row["pid"]) if isinstance(row.get("pid"), int) else None
+        row_started = (
+            float(row["process_started_at"])
+            if isinstance(row.get("process_started_at"), (int, float))
+            else None
+        )
+
         # When standalone Host presence is live or unverified, run a read-only preflight
         # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.
         if not dry_run and (standalone_hosts or not host_obs_complete):
@@ -638,6 +653,8 @@ async def _retire_live_exact_counted(
                 dry_run=True,
                 force=force,
                 timeout=rem,
+                expected_pid=row_pid,
+                expected_started_at=row_started,
             )
             if preflight.get("ok") is not True:
                 raw_code = str(preflight.get("code") or "native_end_unconfirmed")
@@ -700,6 +717,8 @@ async def _retire_live_exact_counted(
             force=force,
             timeout=rem,
             manager=manager,
+            expected_pid=row_pid,
+            expected_started_at=row_started,
         )
         if wt_result.get("ok") is not True:
             raw_code = str(wt_result.get("code") or "native_end_unconfirmed")
@@ -761,12 +780,6 @@ async def _retire_live_exact_counted(
                     )
                 await asyncio.sleep(0.1)
 
-        row_pid = int(row["pid"]) if isinstance(row.get("pid"), int) else None
-        row_started = (
-            float(row["process_started_at"])
-            if isinstance(row.get("process_started_at"), (int, float))
-            else None
-        )
         try:
             commit = retire_live_session_exact(
                 db,

@@ -1231,3 +1231,73 @@ def test_graceful_double_ctrl_c_compensates_for_slow_intervening_probes(
     delta = send_times[1] - send_times[0]
     assert 0.30 <= delta <= 0.80
     assert sleeps == []
+
+
+def test_delayed_verify_live_pin_repairs_missed_double_ctrl_c_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    clock = [100.0]
+    send_times: list[float] = []
+
+    def fake_mono() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    real_panes = session_end._list_session_panes
+
+    def slow_panes_on_second_pin(name: str, mux_bin: str) -> list[dict[str, Any]] | None:
+        # Simulate slow 500ms mux probe inside _verify_live_pin right before Ctrl-C #2!
+        if len(send_times) == 1:
+            clock[0] += 0.50
+        return real_panes(name, mux_bin)
+
+    def record_send(target: str, _mux_bin: str, keys: str) -> bool:
+        send_times.append(clock[0])
+        state["sent_keys"].append((target, keys))
+        if len(send_times) == 3:
+            state["exists"] = False
+            state["alive"] = False
+        return True
+
+    monkeypatch.setattr(time, "monotonic", fake_mono)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(session_end, "_list_session_panes", slow_panes_on_second_pin)
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", record_send)
+
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=2.0)
+    assert res["ok"] is True
+    assert len(send_times) == 3
+    # Ctrl-C #1 -> #2 missed the 800ms window due to the slow pin probe (~850ms),
+    # so Ctrl-C #3 was immediately paired within Copilot's 300-800ms window of Ctrl-C #2!
+    assert (send_times[1] - send_times[0]) > 0.75
+    assert 0.30 <= (send_times[2] - send_times[1]) <= 0.80
+
+
+def test_expected_pid_mismatch_and_darwin_platform_refuse_before_stop_or_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane on mismatch or unsupported platform")),
+    )
+    # 1. Replacement PID before first pin refuses with expected_native_mismatch without writing Stop!
+    mismatch = session_end.end_exact_cli_session(
+        "wt-alpha", "sess-alpha", force=True, expected_pid=9999,
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["code"] == "expected_native_mismatch"
+    assert state["stop_intents"] == []
+
+    # 2. Darwin platform fails closed cleanly with native_end_owner_unsupported.
+    monkeypatch.setattr("agent_worktrees.session_end.sys.platform", "darwin")
+    mac = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert mac["ok"] is False
+    assert mac["code"] == "native_end_owner_unsupported"
+    assert state["stop_intents"] == []

@@ -337,6 +337,8 @@ async def invoke_worktrees_end_session(
     timeout: float,
     manager: Any = None,
     spawner: Any = None,
+    expected_pid: int | None = None,
+    expected_started_at: float | None = None,
 ) -> dict[str, Any]:
     """Run local ``agent-worktrees end-session`` under one single absolute deadline."""
     from .session_lifecycle_cli import (
@@ -379,6 +381,10 @@ async def invoke_worktrees_end_session(
     if project:
         argv += ["--project", project]
     argv += ["end-session", worktree_id, "--session-id", session_id, "--json"]
+    if isinstance(expected_pid, int) and expected_pid > 0:
+        argv += ["--expected-pid", str(expected_pid)]
+    if isinstance(expected_started_at, (int, float)):
+        argv += ["--expected-started-at", f"{float(expected_started_at):.6f}"]
     if dry_run:
         argv.append("--dry-run")
     if force:

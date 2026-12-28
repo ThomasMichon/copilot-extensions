@@ -1984,3 +1984,58 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
     finally:
         release.set()
         t.join(2.0)
+
+
+def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnation_to_helper(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.routes import worktrees as wt_routes
+
+    # 1. Both end and stop forward expected_pid and expected_started_at from Bridge's registered row.
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def capture_helper(**kw: Any) -> dict[str, Any]:
+        seen_kwargs.append(dict(kw))
+        return {"ok": False, "code": "expected_native_mismatch", "error": "PID replaced before first pin"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", capture_helper)
+    for verb, sid, wid in (("end", "s-inc-end", "wt-ie"), ("stop", "s-inc-stop", "wt-is")):
+        _register_live(
+            tmp_db, session_id=sid, worktree_id=wid, pid=43210, started_at=1700004321.5, turn_state="idle",
+        )
+        with TestClient(_make_app(tmp_db)) as api:
+            r = api.post(f"/api/v1/live-sessions/{sid}/{verb}/exact", json={"worktree_id": wid})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == f"native_{verb}_mismatch" or r.json()["detail"]["code"] == "expected_native_mismatch"
+    assert len(seen_kwargs) == 2
+    assert all(k["expected_pid"] == 43210 and k["expected_started_at"] == 1700004321.5 for k in seen_kwargs)
+
+    # 2. Retirement acquires wt_routes._fresh_start_locks[worktree_id] so native resume cannot
+    # race in the post-helper / pre-commit interval!
+    _register_live(tmp_db, session_id="s-lockshare", worktree_id="wt-ls", turn_state="idle")
+    app = _make_app(tmp_db)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_helper(**_kw: Any) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", hold_helper)
+
+    async def exercise_shared_lock() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            ending = asyncio.create_task(
+                api.post("/api/v1/live-sessions/s-lockshare/end/exact", json={"worktree_id": "wt-ls"})
+            )
+            await asyncio.wait_for(entered.wait(), 2.0)
+            shared_lock = wt_routes._fresh_start_locks.get("wt-ls")
+            assert shared_lock is not None and shared_lock.locked() is True
+            release.set()
+            resp = await asyncio.wait_for(ending, 2.0)
+            assert resp.status_code == 200
+            assert shared_lock.locked() is False
+
+    asyncio.run(exercise_shared_lock())
