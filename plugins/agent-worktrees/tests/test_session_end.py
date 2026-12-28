@@ -201,7 +201,7 @@ def test_graceful_end_targets_pinned_pane_records_stop_intent_and_cleans_exact_l
     assert result["method"] == "graceful"
     assert result["pane_id"] == "%1"
     assert len(state["sent_keys"]) == 2
-    assert all((target.endswith(":0.0") or target == "%1") and keys == "C-c" for target, keys in state["sent_keys"])
+    assert all((target.endswith(":0.%1") or target == "%1") and keys == "C-c" for target, keys in state["sent_keys"])
     assert len(state["stop_intents"]) == 1
     assert state["stop_intents"][0][0] == "wt-alpha"
     assert state["stop_intents"][0][1]["project"] == "example"
@@ -254,7 +254,7 @@ def test_force_hard_kills_pinned_sole_pane_after_eligibility_passes(
     assert result["ok"] is True
     assert result["method"] == "hard"
     assert len(state["killed_panes"]) == 1
-    assert state["killed_panes"][0].endswith(":0.0") or state["killed_panes"][0] == "%1"
+    assert state["killed_panes"][0].endswith(":0.%1") or state["killed_panes"][0] == "%1"
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -956,10 +956,46 @@ def test_linked_tmux_window_shared_with_another_session_is_refused(
         "_mux_kill_pane_pinned",
         lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane linked into another session")),
     )
-    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True, mux="tmux")
     assert res["ok"] is False
     assert res["code"] == "native_end_shared_mux"
     assert res["linked_sessions"] == ["other-attached-session"]
+
+
+def test_psmux_independent_sessions_sharing_pane_id_succeed_and_use_pane_id_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    _seed_record(tmp_path, monkeypatch)
+    mux_name = sessions.mux_session_name("wt-alpha")
+    real_list_panes = session_end._list_session_panes
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(session_end, "_list_session_panes", real_list_panes)
+
+    # Two independent PSMux sessions BOTH allocate session-local pane ID %1.
+    fake_stdout = (
+        f"{mux_name}\t0.0\t%1\t3000\t$1:1700000000\n"
+        "wt-wt-other\t0.0\t%1\t9999\t$2:1700000010\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_stdout, stderr=""),
+    )
+
+    def fake_kill(target: str, _mux_bin: str) -> bool:
+        state["killed_panes"].append(target)
+        state["exists"] = False
+        state["alive"] = False
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_kill_pane_pinned", fake_kill)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True, mux="psmux")
+    assert res["ok"] is True
+    assert res["method"] == "hard"
+    # PSMux target MUST use session:window.%id (not mutable window.index) so swapped panes cannot be killed.
+    assert state["killed_panes"] == [f"{mux_name}:0.%1"]
 
 
 def test_rollback_preserves_newer_concurrent_stop_marker_written_after_ours(

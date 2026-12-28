@@ -64,6 +64,9 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
         return None
     if result.returncode != 0:
         return None
+    from agent_remote_driver.mux_creation import is_psmux as _is_psmux
+
+    psmux_backend = _is_psmux(mux_bin)
     panes: list[dict[str, Any]] = []
     pane_sessions: dict[str, set[str]] = {}
     for line in result.stdout.splitlines():
@@ -71,7 +74,9 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
         if len(parts) != 5:
             continue
         found_session, window_pane, pane_id, pane_pid_raw, incarnation = parts
-        if found_session and pane_id:
+        # On tmux, %N pane IDs are server-global, so duplicate pane_ids across sessions
+        # identify a linked window; psmux numbers %N independently per session.
+        if not psmux_backend and found_session and pane_id:
             pane_sessions.setdefault(pane_id, set()).add(found_session)
         if found_session != session_name:
             continue
@@ -90,7 +95,11 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
             "session_incarnation": incarnation,
         })
     for pane in panes:
-        others = sorted(pane_sessions.get(pane["pane_id"], set()) - {session_name})
+        others = (
+            []
+            if psmux_backend
+            else sorted(pane_sessions.get(pane["pane_id"], set()) - {session_name})
+        )
         pane["linked_sessions"] = others
     return panes
 
@@ -603,9 +612,18 @@ def _end_locked(
         from agent_remote_driver.mux_creation import is_psmux as _is_psmux
 
         named = sessions._mux_named_session_target(mux_name, mux_bin)
-        # On tmux, bare %N pane IDs are globally unique and immutable across pane moves/swaps;
-        # on psmux, session-qualified targets are required.
-        pinned_target = f"{named}:{sole['window_pane']}" if _is_psmux(mux_bin) else str(sole["pane_id"])
+        # On tmux, bare %N pane IDs are globally unique and immutable across pane moves/swaps.
+        # On psmux, bind by verified %id inside session:window (``session:window.%id``, matching
+        # pane_seed.py) so a layout move/swap never targets a replacement pane at the old index.
+        if _is_psmux(mux_bin):
+            win_part = (
+                sole["window_pane"].rsplit(".", 1)[0]
+                if "." in sole["window_pane"]
+                else sole["window_pane"]
+            )
+            pinned_target = f"{named}:{win_part}.{sole['pane_id']}"
+        else:
+            pinned_target = str(sole["pane_id"])
         return {
             "already_exited": False,
             "pane_id": sole["pane_id"],

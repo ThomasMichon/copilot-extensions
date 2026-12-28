@@ -1063,6 +1063,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         return True
 
     monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", _record_pinned)
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: True)
     job_closed = [False]
 
     class _FakeJob:
@@ -1070,14 +1071,34 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             job_closed[0] = True
 
     exited_proc = SimpleNamespace(pid=5555, returncode=0, kill=lambda: None)
-    # 1. With captured leader_start, identity-bound kill_pinned_group is invoked.
-    asyncio.run(
+    # 1. With captured leader_start and group_gone=True, identity-bound kill_pinned_group succeeds.
+    assert asyncio.run(
         live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
         )
-    )
+    ) is True
     assert job_closed[0] is True
     assert pinned_calls == [(5555, "birth-5555")]
+
+    # 1b. Exited leader with surviving descendant (group_gone=False) must return False!
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: False)
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(
+            exited_proc, _FakeJob(), owned_pgid=5555, leader_start="birth-5555",  # type: ignore[arg-type]
+        )
+    ) is False
+    monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.group_gone", lambda _pgid, _birth: True)
+
+    # 1c. Still-running child whose wait() times out must return False (never report cleanup success).
+    async def hang_wait() -> int:
+        raise TimeoutError("wait timed out")
+
+    stuck_proc = SimpleNamespace(pid=5556, returncode=None, kill=lambda: None, wait=hang_wait)
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(
+            stuck_proc, _FakeJob(), owned_pgid=5556, leader_start="birth-5556", grace=0.05,  # type: ignore[arg-type]
+        )
+    ) is False
 
     # 2. Without a verified leader_start (e.g. launcher already vanished/reused), no blind group kill runs.
     pinned_calls.clear()
@@ -1098,12 +1119,19 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         return attempts[0] >= 5  # Fails all 3 initial attempts, succeeds on 2nd deferred retry
 
     monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", fail_then_succeed)
-    live_proc = SimpleNamespace(
-        pid=6666,
-        returncode=None,
-        kill=lambda: leader_killed.__setitem__(0, True),
-        wait=AsyncMock(return_value=0),
-    )
+    class _LiveProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+
+        def kill(self) -> None:
+            leader_killed[0] = True
+
+        async def wait(self) -> int:
+            self.returncode = -9
+            return -9
+
+    live_proc = _LiveProc(6666)
 
     async def exercise_deferred() -> None:
         ok = await live_exec.cleanup_end_subprocess(
@@ -1129,6 +1157,56 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             await asyncio.sleep(0.02)
         assert live_state.live_end_fence_active("s-def") is False
         assert leader_killed[0] is True
+
+        # 4. Retry exhaustion transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held!
+        monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", lambda _p, _b: False)
+        monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.hold", lambda *_a, **_kw: None)
+        exhaust_proc: Any = SimpleNamespace(pid=7777, returncode=None, kill=lambda: None, wait=hang_wait)
+        live_exec.schedule_deferred_cleanup(
+            "s-exh",
+            "wt-exh",
+            exhaust_proc,
+            _FakeJob(),
+            owned_pgid=7777,
+            leader_start="birth-7777",
+            retry_interval=0.01,
+            max_attempts=1,
+        )
+        for _ in range(50):
+            if ("s-exh", "wt-exh") in live_exec._UNRESOLVED_CLEANUPS:
+                break
+            await asyncio.sleep(0.02)
+        assert ("s-exh", "wt-exh") in live_exec._UNRESOLVED_CLEANUPS
+        assert live_state.live_end_fence_active("s-exh") is True
+        # Clean up test-only fence entry so module state stays spotless.
+        live_exec._UNRESOLVED_CLEANUPS.pop(("s-exh", "wt-exh"), None)
+        live_state._SESSION_FENCES.pop("s-exh", None)
+        live_state._WORKTREE_FENCES.pop("wt-exh", None)
+
+        # 5. Task cancellation also transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held!
+        cancel_proc: Any = SimpleNamespace(pid=8888, returncode=None, kill=lambda: None, wait=hang_wait)
+        before_tasks = set(live_exec._DEFERRED_CLEANUP_TASKS)
+        live_exec.schedule_deferred_cleanup(
+            "s-can",
+            "wt-can",
+            cancel_proc,
+            _FakeJob(),
+            owned_pgid=8888,
+            leader_start="birth-8888",
+            retry_interval=5.0,
+            max_attempts=10,
+        )
+        new_tasks = live_exec._DEFERRED_CLEANUP_TASKS - before_tasks
+        assert len(new_tasks) == 1
+        t_can = next(iter(new_tasks))
+        t_can.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_can
+        assert ("s-can", "wt-can") in live_exec._UNRESOLVED_CLEANUPS
+        assert live_state.live_end_fence_active("s-can") is True
+        live_exec._UNRESOLVED_CLEANUPS.pop(("s-can", "wt-can"), None)
+        live_state._SESSION_FENCES.pop("s-can", None)
+        live_state._WORKTREE_FENCES.pop("wt-can", None)
 
     asyncio.run(exercise_deferred())
 

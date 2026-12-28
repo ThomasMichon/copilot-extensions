@@ -16,6 +16,44 @@ from .live_exact_end_state import live_end_fence_scope
 log = logging.getLogger("agent-bridge")
 
 _DEFERRED_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
+_UNRESOLVED_CLEANUPS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _persist_unresolved_cleanup(
+    session_id: str,
+    worktree_id: str,
+    proc: asyncio.subprocess.Process,
+    *,
+    owned_pgid: int | None,
+    leader_start: str | None,
+    fence_cm: Any = None,
+) -> None:
+    """Transfer unresolved helper cleanup to durable lifecycle ownership."""
+    pid = getattr(proc, "pid", None)
+    _UNRESOLVED_CLEANUPS[(session_id, worktree_id)] = {
+        "session_id": session_id,
+        "worktree_id": worktree_id,
+        "pid": pid if isinstance(pid, int) else None,
+        "owned_pgid": owned_pgid,
+        "leader_start": leader_start,
+        "fence_cm": fence_cm,
+    }
+    if (
+        sys.platform != "win32"
+        and isinstance(owned_pgid, int)
+        and owned_pgid > 1
+        and isinstance(leader_start, str)
+        and leader_start
+    ):
+        with contextlib.suppress(Exception):
+            from . import hosted_cleanup_pending
+
+            hosted_cleanup_pending.hold(
+                session_id,
+                f"live-end-{owned_pgid}",
+                processes=[(owned_pgid, leader_start)],
+                groups=[(owned_pgid, leader_start)],
+            )
 
 
 async def cleanup_end_subprocess(
@@ -28,10 +66,12 @@ async def cleanup_end_subprocess(
 ) -> bool:
     """Terminate and reap an owned ``end-session`` subprocess tree.
 
-    Returns ``True`` when the tree was cleanly terminated (or no POSIX tree
-    needed pinning), or ``False`` when ``kill_pinned_group`` refused and
-    deliberately left the leader alive so parentage stays intact for retry.
+    Returns ``True`` only when both the process group (on POSIX) and the
+    direct child process are positively confirmed exited. Returns ``False``
+    when ``kill_pinned_group`` refuses, ``group_gone`` is still ``False``, or
+    reaping the direct child fails/times out.
     """
+    from .hosted_cleanup_pending import group_gone
     from .procgroup import kill_pinned_group
     from .routes._worktree_exec_cleanup import kill_windows_process_tree
 
@@ -46,9 +86,9 @@ async def cleanup_end_subprocess(
         else:
             # Identity-bound POSIX group teardown: kill_pinned_group verifies
             # process_start_time(owned_pgid) == leader_start and refuses reused PGIDs.
-            # When it returns False, do NOT kill the leader alone (that would orphan
-            # surviving descendants out of reach); return False so deferred retry holds
-            # the retirement fence until tree cleanup succeeds.
+            # When kill_pinned_group returns False OR group_gone is still False, do NOT
+            # kill the leader alone (that would orphan surviving descendants); return False
+            # so deferred retry retains fence ownership until the entire group is gone.
             if (
                 isinstance(owned_pgid, int)
                 and owned_pgid > 1
@@ -57,18 +97,28 @@ async def cleanup_end_subprocess(
             ):
                 cleaned = False
                 for attempt in range(3):
-                    cleaned = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
-                    if cleaned:
+                    signaled = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
+                    gone = bool(await asyncio.to_thread(group_gone, owned_pgid, leader_start)) if signaled else False
+                    if signaled and gone:
+                        cleaned = True
                         break
                     if attempt < 2:
                         await asyncio.sleep(0.1)
                 if not cleaned:
                     return False
         if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
+            try:
                 proc.kill()
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return False
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=grace)
+            except (TimeoutError, asyncio.TimeoutError, OSError):
+                return False
+            if proc.returncode is None:
+                return False
         return True
     except Exception:
         log.debug("Failed cleaning up end-session subprocess", exc_info=True)
@@ -87,11 +137,18 @@ def schedule_deferred_cleanup(
     retry_interval: float = 0.25,
     max_attempts: int = 120,
 ) -> None:
-    """Hold the retirement fence and drain count continuously while retrying tree cleanup."""
+    """Hold the retirement fence and drain count continuously while retrying tree cleanup.
+
+    If retry attempts exhaust or the task is cancelled before cleanup is confirmed,
+    ownership is transferred to durable/persistent unresolved-cleanup custody and
+    the retirement fence remains held so no overlapping lifecycle mutation can race.
+    """
     fence_cm = live_end_fence_scope(session_id, worktree_id)
     fence_cm.__enter__()
     if manager is not None:
         manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
+
+    resolved_flag = [False]
 
     async def _runner() -> None:
         try:
@@ -100,20 +157,34 @@ def schedule_deferred_cleanup(
                 if await cleanup_end_subprocess(
                     proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
                 ):
+                    resolved_flag[0] = True
+                    _UNRESOLVED_CLEANUPS.pop((session_id, worktree_id), None)
                     return
         except asyncio.CancelledError:
             raise
-        finally:
-            if job is not None:
-                with contextlib.suppress(Exception):
-                    job.close()
-            if manager is not None:
-                manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+
+    def _on_done(done_task: asyncio.Task[None]) -> None:
+        _DEFERRED_CLEANUP_TASKS.discard(done_task)
+        if not resolved_flag[0]:
+            _persist_unresolved_cleanup(
+                session_id,
+                worktree_id,
+                proc,
+                owned_pgid=owned_pgid,
+                leader_start=leader_start,
+                fence_cm=fence_cm,
+            )
+        if job is not None and resolved_flag[0]:
+            with contextlib.suppress(Exception):
+                job.close()
+        if manager is not None:
+            manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+        if resolved_flag[0]:
             fence_cm.__exit__(None, None, None)
 
     task = asyncio.create_task(_runner())
     _DEFERRED_CLEANUP_TASKS.add(task)
-    task.add_done_callback(_DEFERRED_CLEANUP_TASKS.discard)
+    task.add_done_callback(_on_done)
 
 
 async def invoke_worktrees_end_session(
