@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import threading
-import time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
