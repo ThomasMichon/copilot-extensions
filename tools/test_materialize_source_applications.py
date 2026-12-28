@@ -664,6 +664,45 @@ def emitted_machines(candidate: Path) -> Path:
     return _emit_materialized_plugin(candidate, "agent-machines")
 
 
+@pytest.fixture
+def emitted_vault(candidate: Path) -> Path:
+    fleet = candidate / "fleet-manager/pyproject.toml"
+    shutil.copyfile(ROOT / "fleet-manager/pyproject.toml", fleet)
+    return _emit_materialized_plugin(candidate, "agent-vault")
+
+
+def test_vault_relocation_preserves_process_extra_and_entry_points(
+    candidate: Path, emitted_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-vault"
+    emitted_vault.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    original = tomllib.loads(
+        (ROOT / "plugins/agent-vault/pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
+    assert "agent-procutil[retirement-custody]" in project["dependencies"]
+    for extra in ("cache", "kek", "ssh"):
+        assert project["optional-dependencies"][extra] == original["optional-dependencies"][extra]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "configuration_layers/__init__.py",
+            "credential_relay/__init__.py",
+            "agent_vault/registry_credential.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/", "fleet_manager/")) for name in names)
+        entry_points = next(name for name in names if name.endswith(".dist-info/entry_points.txt"))
+        entries = archive.read(entry_points).decode()
+        assert "docker-credential-agent-vault = agent_vault.registry_credential:main" in entries
+        assert "[agent_vault.extensions]\ncore-delegation = agent_vault.core_ext:register" in entries
+
+
 def test_machines_relocation_retains_flat_context_and_embeds_readiness(
     candidate: Path, emitted_machines: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1070,6 +1109,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
     "emitted_dispatch", "emitted_machines", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
+    "emitted_vault",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -1176,6 +1216,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
     ("agent-remote-driver", "emitted_remote_driver", "QUALIFY_REMOTE_DRIVER_SOURCE_STAGE"),
     ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
+    ("agent-vault", "emitted_vault", "QUALIFY_VAULT_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1209,6 +1250,8 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
         "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
         "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
     }
+    if name == "agent-vault":
+        environment = {key: value for key, value in environment.items() if not key.startswith("AGENT_VAULT_")}
     staged = _run_entry(
         slot / "bin/setup", "--stage", executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=120,
@@ -1218,6 +1261,8 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     entry_args = ("service", "--support-json") if name == "agent-remote-driver" else (
         ("version",) if name in {"agent-codespaces", "agent-containers"} else ("--version",)
     )
+    if name == "agent-vault":
+        entry_args = ("invocation-contract", "--json")
     launched = _run_entry(
         slot / name, *entry_args, executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
@@ -1237,6 +1282,9 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
         assert client_only.returncode == 0, client_only.stderr
     elif name == "agent-remote-driver":
         assert json.loads(launched.stdout)["contract"] == "copilot-driver.service.commands"
+    elif name == "agent-vault":
+        assert json.loads(launched.stdout)["schema"] == "agent-vault.invocation"
+        assert not (home / ".agent-vault").exists()
     else:
         assert name in launched.stdout
     if name == "agent-bridge":
