@@ -77,6 +77,8 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
     wt_root.mkdir()
 
     monkeypatch.setattr(cfg, "project_dir", lambda name: home / f".{name}")
+    monkeypatch.setattr(execution_spaces, "project_record_config", lambda _rec: SimpleNamespace(machine="alias-host"))
+    monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda _rec, _cfg=None: None)
     monkeypatch.setattr(execution_spaces, "require_project_record_mutation", lambda _rec: None)
     monkeypatch.setattr(
         record_reporting,
@@ -1091,3 +1093,122 @@ def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lo
     assert by_act["wt-busy"]["applied"] is False
     assert "timeout" in by_act["wt-busy"]["reason"]
     assert by_act["wt-free"]["applied"] is True
+
+    # 6. Regular-file child checkout path MUST refuse claim settlement (not skip cleanliness check)
+    monkeypatch.setattr(tracking, "_RecordLock", real_lock)
+    file_wt_path = env_setup["wt_root"] / "wt-regular-file"
+    file_wt_path.write_text("not a directory", encoding="utf-8")
+    file_child = tracking.WorktreeRecord(
+        worktree_id="wt-regular-file",
+        branch="worktree/wt-regular-file",
+        worktree_path=str(file_wt_path),
+        repo="app",
+        machine="alias-host",
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title=None,
+        completed_at="2026-12-02T00:00:00",
+        status="finalized",
+    )
+    tracking.save_record(file_child, tdir / "wt-regular-file.yaml")
+    ok_file, reason_file = cr._child_positively_at_rest(tracking.load_record(tdir / "wt-regular-file.yaml"))
+    assert ok_file is False
+    assert "not a regular directory" in reason_file
+
+    # 7. Rebound controller session MUST return unapplied BEFORE writing any audit entry
+    ctrl_rb = _write_record(
+        tdir,
+        worktree_id="wt-ctrl-rb",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-ctrl-rb",
+        status="finalized",
+    )
+    child_rb = _write_record(
+        tdir,
+        worktree_id="wt-child-rb",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-child-rb",
+        status="active",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="worktree",
+                source="owner-ref",
+                controller_ref="alias-host/app/wt-ctrl-rb",
+                controller_session_id="sess-new",
+                state="active",
+                relation_revision=2,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    stale_ctrl_finding = cr.CloseoutFinding(
+        worktree_id="wt-child-rb",
+        repo="app",
+        status="active",
+        kind="terminal-controller-relation",
+        repairable=True,
+        detail="stale session selector",
+        target_ref="alias-host/app/wt-ctrl-rb",
+        session_id="sess-old",
+    )
+    res_ctrl_rb = cr._apply_finding(
+        stale_ctrl_finding,
+        yaml_path=tdir / "wt-child-rb.yaml",
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_ctrl_rb["applied"] is False
+    assert "rebound" in res_ctrl_rb["reason"]
+    assert not (tdir / "wt-child-rb" / "closeout-reconcile-audit" / "audit.jsonl").exists()
+    assert ctrl_rb.worktree_id == "wt-ctrl-rb"
+    assert child_rb.worktree_id == "wt-child-rb"
+
+    # 8. Lock-scope guarantee: project_record_config MUST NOT run while _RecordLock is held
+    in_lock = [False]
+    cfg_called_in_lock = [False]
+
+    class _TrackingLock:
+        def __init__(self, path: Path, *args: Any, **kwargs: Any) -> None:
+            self._inner = real_lock(path, *args, **kwargs)
+
+        def __enter__(self) -> Any:
+            in_lock[0] = True
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> Any:
+            try:
+                return self._inner.__exit__(*args)
+            finally:
+                in_lock[0] = False
+
+    def _guarded_cfg(rec: tracking.WorktreeRecord) -> Any:
+        if in_lock[0]:
+            cfg_called_in_lock[0] = True
+        return SimpleNamespace(machine="alias-host")
+
+    monkeypatch.setattr(tracking, "_RecordLock", _TrackingLock)
+    monkeypatch.setattr(execution_spaces, "project_record_config", _guarded_cfg)
+    rec_ls = _write_record(
+        tdir,
+        worktree_id="wt-lock-scope",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-lock-scope",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ls", started_at="2026-12-01T00:00:00", state="concluded")],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-lock-scope#sess-ls",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    res_ls = cr.run_closeout_reconcile(
+        records=[rec_ls],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_ls["applied_count"] == 1
+    assert cfg_called_in_lock[0] is False
