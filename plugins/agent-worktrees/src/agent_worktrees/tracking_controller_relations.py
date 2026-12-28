@@ -8,11 +8,11 @@ with no behavior change, from ``tracking.py``.
 from __future__ import annotations
 
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 from .tracking import (
     _MAX_CONTROLLER_RELATIONS,
     MAX_PERSISTED_COUNTER,
-    ClaimRef,
     ControllerRelation,
     ControllerRelationError,
     ControllerRelationSource,
@@ -20,9 +20,10 @@ from .tracking import (
     format_claim_ref,
     parse_claim_ref,
 )
+from .tracking_claims import ClaimRef
 
 
-def _RecordLock(*args, **kwargs):
+def _RecordLock(*args: Any, **kwargs: Any) -> Any:
     from .tracking import _RecordLock as impl
 
     return impl(*args, **kwargs)
@@ -258,9 +259,8 @@ def _derive_initial_controller_relations(
                 elif (
                     parsed.is_qualified
                     and relation.controller_ref
-                    and not all(
-                        _controller_ref_key(relation.controller_ref)[:2]
-                    )
+                    and (existing_key := _controller_ref_key(relation.controller_ref)) is not None
+                    and not all(existing_key[:2])
                 ):
                     relation.controller_ref = normalized
                 return
@@ -584,14 +584,14 @@ def set_controller_relation(
             "controller_ref and controller_session_id identify "
             "different relations"
         )
-    relation = (
+    matched: ControllerRelation | None = (
         ref_matches[0]
         if ref_matches
         else session_matches[0] if session_matches else None
     )
-    prior_session = relation.controller_session_id if relation else None
+    prior_session = matched.controller_session_id if matched else None
     if (
-        relation is None
+        matched is None
         and len(record.active_controllers) >= _MAX_CONTROLLER_RELATIONS
     ):
         raise ControllerRelationError(
@@ -599,8 +599,8 @@ def set_controller_relation(
             "may be recorded"
         )
     revision = _next_controller_revision(record)
-    if relation is None:
-        relation = ControllerRelation(
+    if matched is None:
+        matched = ControllerRelation(
             kind="worktree" if normalized_ref else "session",
             source=source,
             controller_ref=normalized_ref,
@@ -608,31 +608,31 @@ def set_controller_relation(
             relation_revision=revision,
             created_at=created_at or _now_iso(),
         )
-        record.controllers.append(relation)
+        record.controllers.append(matched)
     else:
         if normalized_ref:
-            relation.controller_ref = normalized_ref
-            relation.kind = "worktree"
+            matched.controller_ref = normalized_ref
+            matched.kind = "worktree"
         if controller_session_id:
-            relation.controller_session_id = controller_session_id
-        relation.source = source
-        relation.state = "active"
-        relation.ended_at = None
-        relation.relation_revision = revision
+            matched.controller_session_id = controller_session_id
+        matched.source = source
+        matched.state = "active"
+        matched.ended_at = None
+        matched.relation_revision = revision
         if created_at:
-            relation.created_at = created_at
+            matched.created_at = created_at
 
     _validate_controller_relation_set(record.controllers)
     record.controllers, removed = _limit_controller_relations(record.controllers)
     _mark_controller_projection_dirty(
         record,
         prior_session,
-        relation.controller_session_id,
+        matched.controller_session_id,
         *(item.controller_session_id for item in removed),
     )
     if save:
         save_record(record)
-    return relation
+    return matched
 
 
 def end_controller_relation(

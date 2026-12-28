@@ -13,11 +13,13 @@ from agent_worktrees import (
     config as cfg,
     doctor_cli_parser,
     doctor_dispatch,
+    execution_spaces,
     ownership_doctor,
     ownership_stitcher as stitcher,
     session_cwd_guard,
     tracking,
     tracking_controller_relations as ctrl,
+    worktree_identity,
 )
 
 
@@ -35,7 +37,7 @@ def _write_record(
     pair_role: str | None = None,
     pair_ref: str | None = None,
     pair_kind: str | None = None,
-    creation_nonce: str | None = "nonce-0001",
+    creation_nonce: str = "nonce-0001",
     sessions_list: list[tracking.SessionEntry] | None = None,
     controllers: list[tracking.ControllerRelation] | None = None,
     head_session: str | None = None,
@@ -68,7 +70,6 @@ def _write_record(
         controller_revision=max((c.relation_revision for c in (controllers or ())), default=0),
     )
     if head_session:
-        rec.head_session_id = head_session
         rec.head_revision = 1
         rec.head_transitions = [
             tracking.HeadTransition(
@@ -126,12 +127,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, P
 
     monkeypatch.setattr(cfg, "project_dir", _project_dir)
     monkeypatch.setattr(
-        ownership_doctor.execution_spaces,
-        "require_project_record_mutation",
-        lambda _rec: None,
-    )
-    monkeypatch.setattr(
-        session_cwd_guard.execution_spaces,
+        execution_spaces,
         "require_project_record_mutation",
         lambda _rec: None,
     )
@@ -145,7 +141,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, P
 
 def _snapshot_for(
     records: list[tracking.WorktreeRecord],
-    anchors: list[tuple[str, Path]] = (),
+    anchors: list[tuple[str, Path]] | None = None,
 ) -> session_cwd_guard.OwnershipSnapshot:
     wts = []
     for rec in records:
@@ -153,7 +149,7 @@ def _snapshot_for(
         wts.append((len(norm), norm, rec.repo, rec.worktree_id, rec.worktree_path))
     wts.sort(key=lambda item: item[0], reverse=True)
     anc = []
-    for repo_name, path in anchors:
+    for repo_name, path in (anchors or []):
         path.mkdir(parents=True, exist_ok=True)
         norm = session_cwd_guard._normalize_path(str(path))
         anc.append((len(norm), norm, repo_name, str(path)))
@@ -684,7 +680,7 @@ def test_resolve_session_owner_ref_fallback_and_checkout_boundary(
     snap = _snapshot_for([owner_wt, other_wt], anchors=[("app", anchor_dir)])
     monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
     monkeypatch.setattr(cfg, "load_config", lambda project=None: SimpleNamespace(machine="host-a", repo_name=project or "app"))
-    monkeypatch.setattr(stitcher.worktree_identity, "reference_machine", lambda *_a, **_kw: "host-a")
+    monkeypatch.setattr(worktree_identity, "reference_machine", lambda *_a, **_kw: "host-a")
 
     # Neutral CWD outside any worktree/anchor falls back to COPILOT_AGENT_SESSION_ID owner
     neutral = isolated_env["home"]
