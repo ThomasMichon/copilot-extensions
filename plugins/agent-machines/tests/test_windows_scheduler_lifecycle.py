@@ -369,12 +369,22 @@ def self_windows_payload(
 
 
 @pytest.mark.parametrize(
-    "present,old_machine",
-    [(True, "box-1"), (False, None), (True, None), (True, "old-box")],
-    ids=["matching", "absent", "no-selector", "different-selector"],
+    "present,old_machine,enabled",
+    [
+        (True, "box-1", True),
+        (False, None, True),
+        (True, None, True),
+        (True, None, False),
+        (True, "old-box", True),
+    ],
+    ids=["matching", "absent", "no-selector", "disabled-no-selector", "different-selector"],
 )
 def test_restore_preserves_windows_self_update_machine(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool, old_machine: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    present: bool,
+    old_machine: str | None,
+    enabled: bool,
 ) -> None:
     machine = "box-1"
     use_windows(monkeypatch)
@@ -384,7 +394,12 @@ def test_restore_preserves_windows_self_update_machine(
     calls: list[str] = []
     expected = self_windows_payload(tmp_path, machine)
     runner = windows_registration_runner(
-        tmp_path, self_windows_payload(tmp_path, old_machine, present=present), calls,
+        tmp_path,
+        self_windows_payload(
+            tmp_path, old_machine, present=present, enabled=enabled,
+            state="Ready" if enabled else "Disabled",
+        ),
+        calls,
         registered=expected,
     )
     monkeypatch.setattr(resources, "subprocess", SimpleNamespace(run=runner))

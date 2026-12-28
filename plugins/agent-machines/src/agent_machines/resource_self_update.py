@@ -129,7 +129,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
                     "install",
                     detail=f"would register the {backend_label}",
                 )
-            if desired_present and task.enabled is False:
+            if desired_present and task.matching and task.enabled is False:
                 return ResourceResult(
                     self.TYPE,
                     resolved.id,
