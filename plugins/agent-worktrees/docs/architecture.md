@@ -4124,10 +4124,12 @@ implementation and registers no SDK callback. Setting only
 `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` no longer activates a second hook.
 An invalid selection retains command mode and reports a bounded diagnostic.
 
-Exact `resident` selects the SDK implementation. Both platform command wrappers,
-the direct native entry and cached Python command entry yield only with the
-live-process handover proof described below. Otherwise they evaluate the event
-normally. The internal strict Python policy entry remains
+Exact `resident` selects the SDK implementation. Command paths yield only
+with the live-process handover proof described below. The PowerShell shell
+wrapper invokes the native entry before reading stdin; that entry leaves the
+payload directory, reads the event, and checks proof before evaluating
+command policy. Without valid proof, command paths evaluate the event normally.
+The internal strict Python policy entry remains
 available to the selected resident implementation; it is not a second hook.
 The same mode must be inherited by the host and its extension/command children.
 Changing one child environment or hot-editing a running session is unsupported.
