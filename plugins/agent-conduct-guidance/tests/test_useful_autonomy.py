@@ -36,11 +36,9 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     assert parsed is not None
     frontmatter, _ = parsed
     assert scan_skills.get_field(frontmatter, "name") == "using-standing-authority"
-    assert len(scan_skills.get_field_block(frontmatter, "description")) <= 1024
-    assert scan_skills.extract_triggers(frontmatter) == [
-        "pre-clear this scope", "record a standing approval",
-        "approval blast radius", "carry approval through a handoff",
-    ]
+    description = scan_skills.get_field_block(frontmatter, "description")
+    assert 0 < len(description) <= 1024
+    assert "pre-clearance" in description and "charter" in description
     assert len(content.splitlines()) < 500
     assert "references/approval-evidence.md" in content
     assert "../SKILL.md" in _RECORD.read_text()
@@ -54,34 +52,34 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
 
 @pytest.mark.parametrize("clause", [
     "operator-established charter",
-    "full ordinary arc to the stated working outcome",
-    "naming a starting step or example is an entry point, not a ceiling",
+    "full ordinary arc to the working outcome",
+    "named starting steps are entry points, not ceilings",
     "Tier 1 hard stops",
-    "Tier 2 bookkeeping and proof checks",
-    "decouple and take the unblocked path immediately",
-    "Only an explicit operator prohibition or pause is an operator hold",
-    "Keep a one-turn read-only request read-only for that lookup without bleeding it into a broader hold",
-    "Scope any self-imposed precaution strictly to the affected target and failing operation",
-    "clear it yourself once satisfied or superseded",
+    "Tier 2 bookkeeping",
+    "decouple and proceed immediately",
+    "Only an explicit operator prohibition or pause is a hold",
+    "Keep a one-turn read-only lookup scoped to that turn",
+    "Scope self-imposed precautions to the failing target/operation",
+    "clear them yourself once resolved",
     '"Pause here" is not an alternative',
-    "not automatic tool approval",
-    "not narrowest past invocation",
+    "Not automatic tool approval",
+    "not narrowest past run",
     "reuse bounded retries after reviewed fixes",
-    "seek class-level pre-clearance only when Tier 1 scope is genuinely missing",
-    "managing its own PRs and the branches it created never needs an approval prompt",
-    "push or force-push its own branch",
-    "re-request review and reply to threads",
-    "A mechanical rebase or conflict-only push is not a new revision of intent",
+    "seek class-level pre-clearance only when Tier 1 scope is missing",
+    "Managing your own PRs and branches never needs an approval prompt",
+    "push/force-push",
+    "re-request review, or reply to threads",
+    "Mechanical rebases and conflict-only pushes are not new intent revisions",
     "caps bind intent-changing revisions",
-    "add, move or delete files in its change",
+    "add/move/delete files in your change",
     "default: until task completion",
-    "do not stop at only a design doc, plan, or uncommitted prototype",
-    "Regardless of how briefly or thoroughly an implementation or fix request is phrased",
-    "keep review, planning, explanation, and service-only requests within their asked scope",
-    "Clear in-control workspace blockers directly",
-    "including terse go-aheads",
-    "resolve implementation ambiguity via exploration with the simplest reversible default",
-    "commit to the simplest sound action over deliberation",
+    "never stop at a plan or uncommitted prototype",
+    "For any implementation or fix request",
+    "Keep review, planning, explanation, and service-only asks in scope",
+    "Clear in-control blockers directly",
+    "terse go-aheads",
+    "resolve ambiguity with the simplest reversible default",
+    "act over deliberation",
     "personal data mutation",
     "system/elevation changes",
     "own worktree's idle temp/reproducible",
@@ -189,7 +187,7 @@ def test_record_preserves_explicit_decision_cases(situation: str, required: str)
 def test_blocking_question_follows_decision_preparation_not_presence_polling() -> None:
     kernel = normalized_rule_body("useful-autonomy")
     for clause in (
-        "Defer a blocking question",
+        "Defer blocking questions",
         "Explicit all-work holds",
     ):
         assert clause in kernel

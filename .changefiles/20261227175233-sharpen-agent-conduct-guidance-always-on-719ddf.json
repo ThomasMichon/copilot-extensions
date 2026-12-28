@@ -1,0 +1,9 @@
+{
+  "comment": "Sharpen agent-conduct-guidance always-on rule wording and ratchet launch-context budget",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}

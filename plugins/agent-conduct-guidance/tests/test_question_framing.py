@@ -29,25 +29,21 @@ def test_question_framing_ships_as_a_bounded_owned_rule() -> None:
 
 
 @pytest.mark.parametrize("clause", [
-    "write the options at the scope of the real decision or operation class, "
-    "not the narrowest next action",
-    '"exact", "one", "only", "single", "just", "read-only", "this time", "once", '
-    "a version/revision pin or an expiry or time window",
-    "to option labels, the recommendation or the default -- or to peer steers and sub-agent delegations",
-    "state that reason inline and still offer the broader option",
-    "the broadest choice that completes the goal within the authority being requested",
-    "retries after reviewed fixes, rebases, regeneration, re-review and later runs "
-    "of the same operation class",
-    "offer a standing or class-level option",
+    "write options at decision or operation-class scope, not the narrowest next step",
+    '`"exact"`, `"one"`, `"only"`, `"single"`, `"just"`, `"read-only"`, `"this time"`, `"once"`, '
+    "revision pins, expiries/time windows",
+    "to option labels, recommendations, defaults, peer steers, or sub-agent delegations",
+    "State concrete risk inline beside the broader option",
+    "the broadest choice completing the goal within requested authority",
+    "retries after reviewed fixes, rebases, regeneration, re-review, later class runs",
+    "Offer a standing/class-level option",
     "never offer only narrow options",
-    "This fixes the framing, not the reading of the answer.",
-    "When the operator picks a narrower option over an offered broader one, "
-    "that narrowing binds.",
-    "ask once to widen it at class level; never re-ask for each step",
-    "prefer a resource bound -- CPU, memory, storage or wall time per run -- that "
-    "lasts until validation completes over an attempt or run count",
-    "Use a count only to protect a named scarce resource",
-    "State the current state plainly in the question",
+    "This fixes framing, not answer reading",
+    "an operator-chosen narrower option binds.",
+    "Ask once at class level to widen; never re-ask per step",
+    "prefer per-run resource bounds (CPU, memory, storage, wall time) until validation over run counts",
+    "counts only for scarce resources",
+    "State current state plainly",
 ])
 def test_kernel_frames_options_at_decision_scope(clause: str) -> None:
     assert clause in normalized_rule_body("question-framing")

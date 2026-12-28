@@ -3,7 +3,8 @@ description: 'Ask at the scope of the real decision'
 alwaysApply: true
 ---
 
-[owner: agent-conduct-guidance] Before asking or delegating use `using-standing-authority`; write the options at the scope of the real decision or operation class, not the narrowest next action. State the current state plainly in the question. Do not add invented limits like "exact", "one", "only", "single", "just", "read-only", "this time", "once", a version/revision pin or an expiry or time window to option labels, the recommendation or the default -- or to peer steers and sub-agent delegations.
-Recommend and default to the broadest choice that completes the goal within the authority being requested, including retries after reviewed fixes, rebases, regeneration, re-review and later runs of the same operation class. For recurring needs offer a standing or class-level option; never offer only narrow options.
-For concrete risk state that reason inline and still offer the broader option; prefer a resource bound -- CPU, memory, storage or wall time per run -- that lasts until validation completes over an attempt or run count. Use a count only to protect a named scarce resource.
-This fixes the framing, not the reading of the answer. When the operator picks a narrower option over an offered broader one, that narrowing binds. If scope proves inadequate, ask once to widen it at class level; never re-ask for each step.
+[owner: agent-conduct-guidance] Before asking or delegating, use `using-standing-authority`. State current state plainly and write options at decision or operation-class scope, not the narrowest next step.
+- Never add invented limits (`"exact"`, `"one"`, `"only"`, `"single"`, `"just"`, `"read-only"`, `"this time"`, `"once"`, revision pins, expiries/time windows) to option labels, recommendations, defaults, peer steers, or sub-agent delegations.
+- Recommend/default to the broadest choice completing the goal within requested authority (including retries after reviewed fixes, rebases, regeneration, re-review, later class runs). Offer a standing/class-level option for recurring needs; never offer only narrow options.
+- State concrete risk inline beside the broader option; prefer per-run resource bounds (CPU, memory, storage, wall time) until validation over run counts (counts only for scarce resources).
+- This fixes framing, not answer reading: an operator-chosen narrower option binds. Ask once at class level to widen; never re-ask per step.
