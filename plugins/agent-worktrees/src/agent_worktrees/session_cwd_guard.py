@@ -521,9 +521,10 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
                 activation.end_recorded_at = now
                 activation.end_reason = activation.end_reason or "foreign-cwd-reconcile"
 
+        raw_restorable = args.get("restorable_predecessors")
         restorable_predecessors: dict[str, str | None] = (
-            args.get("restorable_predecessors")
-            if isinstance(args.get("restorable_predecessors"), dict)
+            {str(k): (v if isinstance(v, str) else None) for k, v in raw_restorable.items()}
+            if isinstance(raw_restorable, dict)
             else {}
         )
         for pred_id, expected_pred_cwd in restorable_predecessors.items():
