@@ -1,0 +1,9 @@
+{
+  "comment": "Consume verbatim Bridge live-session registry evidence in Worktrees JSON.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
