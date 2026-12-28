@@ -2520,6 +2520,11 @@ PowerShell script boundary. Quote spaced values normally as well. This guidance
 does not claim that a native Windows shim is installed or repair arguments
 after PowerShell has already split them.
 
+The generated Worktrees PowerShell payload entry forwards object pipelines to
+the selected command as UTF-8 text. A new-footprint slot must advertise
+pipeline forwarding; otherwise piped calls stay on the compatible payload
+dispatcher. Native redirected standard input remains a separate byte stream.
+
 ### Bulk account resolution (`repos account list --json --with-resolutions`)
 
 This optional read-only form adds versioned `repository_accounts`,
