@@ -50,12 +50,15 @@ class _FakeHttpResponse:
 class _FakeBridge:
     """In-memory KeyedBridgeClient exercising SupervisorV2 transitions without sockets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, model: str | None = None, effort: str | None = None) -> None:
         self._seq = 0
+        self._model = model
+        self._effort = effort
         self.statuses: dict[str, Any] = {}
         self.ensure_calls: list[dict[str, Any]] = []
         self.park_calls: list[tuple[str, bool]] = []
         self.resume_calls: list[str] = []
+        self.resume_kwargs: list[dict[str, Any]] = []
         self.send_calls: list[tuple[str, str]] = []
         self.stop_calls: list[str] = []
         self.next_ensure_error: Exception | None = None
@@ -117,9 +120,16 @@ class _FakeBridge:
             quiescent=False,
         )
 
-    def resume_session(self, bridge_session_id: str, *, dedup_key: str | None = None) -> Any:
+    def resume_session(
+        self,
+        bridge_session_id: str,
+        *,
+        dedup_key: str | None = None,
+        allow_already_active: bool = False,
+    ) -> Any:
         types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
         self.resume_calls.append(bridge_session_id)
+        self.resume_kwargs.append({"allow_already_active": allow_already_active, "dedup_key": dedup_key})
         self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
             session_id=bridge_session_id,
             state="idle",
@@ -458,3 +468,70 @@ def test_preadmission_error_resume_required_dead_letter_supersession_and_stalled
         now=600.0,
     )
     assert s_obs.id in rearmed
+
+
+def test_supervisor_defers_follow_up_delivery_for_overrides_until_idle_verification(
+    tmp_path: Path,
+) -> None:
+    models = _mod("agent_dispatch.core_v2.models")
+    store = _mod("agent_dispatch.core_v2.store").TaskStoreV2(tmp_path / "tasks.db")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+    Status = models.TaskStatusV2
+
+    bridge = _FakeBridge(model="gpt-6.2-sol", effort="high")
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-pref",
+        repo="o/r",
+        max_attempts=2,
+    )
+
+    task = store.create_task(repo="o/r", prompt="initial review", dedup_key="pr-pref-1", now=100.0).task
+    sup.run_cycle(now=101.0)
+    assert len(bridge.ensure_calls) == 1
+    sid = next(iter(bridge.statuses))
+
+    # Suspend once idle, then wake with a follow-up steer.
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+    store.suspend_task(task.id, "sup-pref", reason="awaiting_updates", now=110.0)
+    wake = store.update_or_wake_task(
+        repo="o/r",
+        dedup_key="pr-pref-1",
+        steer_body="re-review head abc123",
+        sender="watcher",
+        now=115.0,
+    )
+    assert wake is not None and wake.action == "woke_suspended"
+
+    # While session is running or stopping, delivery MUST defer with no send/resume and no attempt loss.
+    for busy_state in ("running", "stopping"):
+        bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+            session_id=sid,
+            state=busy_state,
+            pending_queue_count=0,
+            quiescent=False,
+            busy_reasons=(busy_state,),
+        )
+        sup.run_cycle(now=120.0)
+        assert bridge.send_calls == []
+        assert bridge.resume_calls == []
+        row = store.get_task(task.id)
+        assert row is not None and row.status is Status.QUEUED
+
+    # Once idle, SupervisorV2 verifies preferences via resume_session(..., allow_already_active=True)
+    # and only then delivers the follow-up prompt.
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+    sup.run_cycle(now=130.0)
+    assert bridge.resume_calls == [sid]
+    assert bridge.resume_kwargs == [{"allow_already_active": True, "dedup_key": None}]
+    assert len(bridge.send_calls) == 1
+    assert bridge.send_calls[0][0] == sid
+    assert "re-review head abc123" in bridge.send_calls[0][1]
+    row = store.get_task(task.id)
+    assert row is not None and row.status is Status.STARTED

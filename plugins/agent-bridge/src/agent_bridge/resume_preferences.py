@@ -11,6 +11,7 @@ fails closed via :class:`PreferenceApplicationError` on any mismatch or refusal.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -32,9 +33,21 @@ log = logging.getLogger("agent-bridge")
 
 CAPABILITY = "resume_preferences"
 CAPABILITY_VERSION = 1
+_LIVE_RESUME_PREFERENCES_TIMEOUT_S = 30.0
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PREF_LEN = 200
+
+
+async def _await_bounded(awaitable: Any, deadline: float | None) -> Any:
+    if deadline is None:
+        return await awaitable
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if hasattr(awaitable, "close"):
+            awaitable.close()
+        raise TimeoutError("live resume preference deadline exceeded")
+    return await asyncio.wait_for(awaitable, timeout=remaining)
 
 
 def normalize_preference_value(value: Any, name: str) -> str | None:
@@ -127,14 +140,19 @@ def _verify_option_set(
 async def _revert_model_best_effort(
     client: AcpClient,
     previous_model: str | None,
+    *,
+    deadline: float | None = None,
 ) -> None:
     if not previous_model or not client._connection or not client._acp_session_id:
         return
     with contextlib.suppress(Exception):
-        result = await client._connection.set_config_option(
-            config_id=_ACP_MODEL_CONFIG_ID,
-            session_id=client._acp_session_id,
-            value=previous_model,
+        result = await _await_bounded(
+            client._connection.set_config_option(
+                config_id=_ACP_MODEL_CONFIG_ID,
+                session_id=client._acp_session_id,
+                value=previous_model,
+            ),
+            deadline,
         )
         readback = _cfg_attr(result, "config_options", "configOptions")
         if isinstance(readback, (list, tuple)):
@@ -148,6 +166,7 @@ async def apply_verified_resume_preferences(
     requested: Mapping[str, str],
     target_mode: bool,
     before_effect: Callable[[], None] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, str]:
     """Apply explicit resume preferences (model first, then effort) and verify final readback.
 
@@ -192,6 +211,7 @@ async def apply_verified_resume_preferences(
         order.append("context")
 
     failures: list[dict[str, Any]] = []
+    timed_out = False
     setattr(client, "_applying_resume_preferences", True)
     if target_mode:
         client._preferences_ready = False
@@ -224,10 +244,13 @@ async def apply_verified_resume_preferences(
             # missing readback forces a fresh load on a subsequent attempt.
             client._verified_options = None
             try:
-                result = await client._connection.set_config_option(
-                    config_id=config_id,
-                    session_id=client._acp_session_id,
-                    value=wanted,
+                result = await _await_bounded(
+                    client._connection.set_config_option(
+                        config_id=config_id,
+                        session_id=client._acp_session_id,
+                        value=wanted,
+                    ),
+                    deadline,
                 )
                 readback = _cfg_attr(result, "config_options", "configOptions")
                 if not isinstance(readback, (list, tuple)):
@@ -240,6 +263,14 @@ async def apply_verified_resume_preferences(
                 advertised = _config_index(readback, grouped=True)
                 if key == _ACP_MODEL_CONFIG_ID and (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0] != previous_model:
                     model_mutated = True
+            except TimeoutError:
+                timed_out = True
+                log.warning("ACP resume set_config_option %s=%s timed out", config_id, wanted)
+                failures.append({
+                    "config": key, "requested": wanted, "reason": "rpc-timeout",
+                    "error": "timed out awaiting set_config_option; live state unknown",
+                })
+                break
             except Exception as exc:
                 log.warning("ACP resume set_config_option %s=%s failed: %s", config_id, wanted, exc)
                 # Any failed mutation may have altered earlier options; fail closed.
@@ -253,8 +284,15 @@ async def apply_verified_resume_preferences(
 
         if failures:
             client._verified_options = None
-            if model_mutated and previous_model and previous_model != (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]:
-                await _revert_model_best_effort(client, previous_model)
+            # Do not replay/revert mutations automatically against a timed-out
+            # unresponsive Host; report timeout/unknown effects instead.
+            if (
+                not timed_out
+                and model_mutated
+                and previous_model
+                and previous_model != (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]
+            ):
+                await _revert_model_best_effort(client, previous_model, deadline=deadline)
             client._emit("model_fallback", {
                 "requested": dict(required),
                 "applied": {},
@@ -262,7 +300,7 @@ async def apply_verified_resume_preferences(
             })
             if target_mode:
                 status = "error" if any(
-                    item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
+                    item["reason"] in {"rpc-failed", "rpc-timeout", "readback-unavailable", "not-confirmed"}
                     for item in failures
                 ) else "unsupported"
                 client._emit("preference_application", {
@@ -270,6 +308,10 @@ async def apply_verified_resume_preferences(
                     "effective": _selected_from_index(advertised), "failures": failures,
                 })
             reasons = ", ".join(f"{f['config']}={f['requested']} ({f['reason']})" for f in failures)
+            if timed_out:
+                raise PreferenceApplicationError(
+                    f"resume preference override timed out with unknown live effects: {reasons}"
+                )
             raise PreferenceApplicationError(
                 f"resume preference override not verified: {reasons}"
             )
@@ -330,7 +372,12 @@ def _check_quiescent_idle(
     return True, ""
 
 
-async def _refresh_adopted_host_options(session: Session, client: AcpClient) -> Any:
+async def _refresh_adopted_host_options(
+    session: Session,
+    client: AcpClient,
+    *,
+    deadline: float | None = None,
+) -> Any:
     """Obtain fresh advertised config options on an adopted live transport without respawning."""
     from .acp_client import build_mcp_servers
 
@@ -355,7 +402,17 @@ async def _refresh_adopted_host_options(session: Session, client: AcpClient) -> 
     client._suppress_replay = True
     setattr(client, "_applying_resume_preferences", True)
     try:
-        result = await conn.load_session(cwd=cwd, session_id=acp_sid, mcp_servers=mcp_servers)
+        try:
+            result = await _await_bounded(
+                conn.load_session(cwd=cwd, session_id=acp_sid, mcp_servers=mcp_servers),
+                deadline,
+            )
+        except TimeoutError as exc:
+            client._verified_options = None
+            raise PreferenceApplicationError(
+                f"Live session {session.session_id} timed out refreshing config options; "
+                "live state unknown"
+            ) from exc
     finally:
         client._loading_session = prev_loading
         client._suppress_replay = prev_suppress
@@ -372,15 +429,23 @@ async def apply_live_session_preferences(
     requested: Mapping[str, str],
     *,
     manager: Any = None,
+    timeout: float = _LIVE_RESUME_PREFERENCES_TIMEOUT_S,
 ) -> dict[str, str]:
     """Verify and apply explicit resume preferences on a provably quiescent live idle session."""
     from . import adopted_turn
 
+    deadline = time.monotonic() + timeout
     client = session.client
     if client is not None and adopted_turn.is_adopted(client):
         hc = getattr(client, "session_host_client", None)
         if hc is not None:
-            turn_state = await adopted_turn.hosted_turn_state(hc)
+            try:
+                turn_state = await _await_bounded(adopted_turn.hosted_turn_state(hc), deadline)
+            except TimeoutError as exc:
+                raise PreferenceApplicationError(
+                    f"Live session {session.session_id} timed out verifying hosted turn state; "
+                    "live state unknown"
+                ) from exc
             adopted_turn.record_turn_state(client, turn_state)
             if turn_state is False and manager is not None:
                 adopted_hosts = getattr(manager, "_adopted_hosts", None)
@@ -395,8 +460,14 @@ async def apply_live_session_preferences(
         )
     assert client is not None
     prompt_lock = getattr(client, "_prompt_lock", None)
-    lock_cm = prompt_lock if prompt_lock is not None else contextlib.nullcontext()
-    async with lock_cm:
+    if prompt_lock is not None:
+        try:
+            await _await_bounded(prompt_lock.acquire(), deadline)
+        except TimeoutError as exc:
+            raise ValueError(
+                f"Session {session.session_id} became busy before preferences could be verified (prompt_lock_timeout)"
+            ) from exc
+    try:
         ok, reason = _check_quiescent_idle(session, manager, check_lock=False)
         if not ok:
             raise ValueError(
@@ -404,7 +475,7 @@ async def apply_live_session_preferences(
             )
         options = getattr(client, "_verified_options", None)
         if not isinstance(options, (list, tuple)):
-            options = await _refresh_adopted_host_options(session, client)
+            options = await _refresh_adopted_host_options(session, client, deadline=deadline)
         if not isinstance(options, (list, tuple)):
             raise PreferenceApplicationError(
                 f"Live session {session.session_id} lacks verifiable advertised config options; "
@@ -416,7 +487,11 @@ async def apply_live_session_preferences(
             options,
             requested=requested,
             target_mode=target_mode,
+            deadline=deadline,
         )
+    finally:
+        if prompt_lock is not None:
+            prompt_lock.release()
 
 
 def persist_session_overrides(

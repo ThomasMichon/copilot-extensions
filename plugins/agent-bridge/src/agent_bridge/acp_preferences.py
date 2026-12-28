@@ -244,9 +244,12 @@ class AcpPreferencesMixin:
                 continue
             if before_effect is not None:
                 before_effect()
+            # A mutation can change live state even when its RPC fails, raises,
+            # or returns no readback; clear cached options unless valid readback
+            # replaces them so a later live resume cannot trust a stale snapshot.
+            readback_confirmed = False
+            mutated_readback: Any = None
             try:
-                # A mutation can change other options even when its RPC fails.
-                readback_confirmed = False
                 result = await self._connection.set_config_option(
                     config_id=config_id,
                     session_id=self._acp_session_id,
@@ -258,10 +261,7 @@ class AcpPreferencesMixin:
                     fallbacks.append({"config": config_id, "requested": value,
                                       "reason": "readback-unavailable"})
                     continue
-                if target_mode:
-                    self._verified_options = readback
-                else:
-                    self._verified_options = readback
+                mutated_readback = readback
                 advertised = _config_index(readback, grouped=True)
                 readback_confirmed = True
                 unconfirmed.clear()
@@ -281,6 +281,8 @@ class AcpPreferencesMixin:
                     {"config": config_id, "requested": value, "reason": "rpc-failed",
                      "error": str(exc)}
                 )
+            finally:
+                self._verified_options = mutated_readback
 
         if not target_mode:
             for key, value in tuple(applied.items()):

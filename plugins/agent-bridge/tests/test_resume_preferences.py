@@ -695,3 +695,124 @@ async def test_hosted_connect_error_unwraps_preference_error_to_409_and_preserve
         await route_resume("s1", req, ResumeSessionRequest(model="bad", effort="high"))  # type: ignore[arg-type]
     assert exc.value.status_code == 409
     assert "not-offered" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_caller_config_rpc_failure_invalidates_verified_options_for_later_resume() -> None:
+    calls: list[tuple[str, str]] = []
+    live_effort = {"value": "low"}
+
+    def handler(config_id: str, _sid: str, value: str) -> Any:
+        calls.append((config_id, value))
+        if config_id == "reasoning_effort" and value == "high":
+            live_effort["value"] = "high"
+            # Mutated live state, then returned no readback.
+            return SimpleNamespace(config_options=None)
+        live_effort["value"] = value
+        return SimpleNamespace(config_options=[
+            _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+            _option("reasoning_effort", live_effort["value"], ["low", "high"]),
+        ])
+
+    client, _events, conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "reasoning_effort": "low"},
+        handler=handler,
+    )
+    initial = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "low", ["low", "high"]),
+    ]
+    client._verified_options = initial
+
+    # Ordinary caller-settings application mutates effort to high without readback.
+    await client._apply_model_config(
+        initial,
+        caller_preferences={"model": "gemini-4-neon", "reasoning_effort": "high"},
+    )
+    assert client._verified_options is None
+
+    # Later live resume requesting the previously cached "low" must reload options
+    # (discovering live effort is "high") and issue set_config_option instead of skipping.
+    conn.load_session = AsyncMock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(config_options=[
+            _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+            _option("reasoning_effort", live_effort["value"], ["low", "high"]),
+        ])
+    )
+    session = SimpleNamespace(
+        session_id="s-ord-1",
+        acp_session_id="acp-1",
+        status=SessionStatus.IDLE,
+        client=client,
+        _prompt_task=None,
+        target=SimpleNamespace(cwd="."),
+        mcp_servers=None,
+    )
+    client._process = SimpleNamespace(returncode=None)  # type: ignore[assignment]
+    client._prompt_lock = asyncio.Lock()
+    client._loading_session = False
+    client._out_of_turn_open = False
+    client._prompt_in_flight = False
+    client.preference_source = "caller-settings"
+
+    eff = await apply_live_session_preferences(session, {"reasoning_effort": "low"})  # type: ignore[arg-type]
+    assert conn.load_session.await_count == 1
+    assert ("reasoning_effort", "low") in calls
+    assert eff["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_live_resume_preferences_timeout_bounds_rpc_and_does_not_replay_rollback() -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def hanging_set_config_option(
+        *, config_id: str, session_id: str, value: str,
+    ) -> Any:
+        del session_id
+        calls.append((config_id, value))
+        if config_id == "model":
+            return SimpleNamespace(config_options=[
+                _option("model", value, ["gemini-4-neon", "gpt-6.2-sol"]),
+                _option("reasoning_effort", "low", ["low", "high"]),
+            ])
+        await asyncio.sleep(5.0)
+        return None
+
+    client, events, conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "reasoning_effort": "low"},
+    )
+    conn.set_config_option = hanging_set_config_option  # type: ignore[method-assign]
+    client._verified_options = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "low", ["low", "high"]),
+    ]
+    client._process = SimpleNamespace(returncode=None)  # type: ignore[assignment]
+    client._prompt_lock = asyncio.Lock()
+    client._loading_session = False
+    client._out_of_turn_open = False
+    client._prompt_in_flight = False
+    client.preference_source = "caller-settings"
+
+    session = SimpleNamespace(
+        session_id="s-timeout-1",
+        acp_session_id="acp-1",
+        status=SessionStatus.IDLE,
+        client=client,
+        _prompt_task=None,
+    )
+
+    with pytest.raises(PreferenceApplicationError, match="timed out with unknown live effects"):
+        await apply_live_session_preferences(
+            session,  # type: ignore[arg-type]
+            {"model": "gpt-6.2-sol", "reasoning_effort": "high"},
+            timeout=0.05,
+        )
+
+    assert not client._prompt_lock.locked()
+    assert client._verified_options is None
+    # Model was mutated and effort timed out; rollback must NOT be automatically replayed.
+    assert calls == [("model", "gpt-6.2-sol"), ("reasoning_effort", "high")]
+    fallback_events = [payload for name, payload in events if name == "model_fallback"]
+    assert len(fallback_events) == 1
+    fallbacks = fallback_events[0]["fallbacks"]
+    assert isinstance(fallbacks, list) and fallbacks[0]["reason"] == "rpc-timeout"
