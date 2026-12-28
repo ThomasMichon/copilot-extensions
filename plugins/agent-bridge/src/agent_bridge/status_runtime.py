@@ -72,7 +72,7 @@ class StatusRuntime:
             for sub in pending:
                 deliver_notice(state.db, sub["id"], admission=admission, refusal=refusal)
         # Silence is an observation, never an instruction to cancel/recreate.
-        from .routes.live_sessions import _live_liveness
+        from .live_registration_info import live_liveness
         from .db_core import live_session_is_fresh
         agents = {
             a.session_id
@@ -82,7 +82,7 @@ class StatusRuntime:
         now = time.time()
         for session_id in agents:
             row = state.db.get_live_session(session_id)
-            if row and live_session_is_fresh(row, now) and _live_liveness(row, now=now) == "stalled":
+            if row and live_session_is_fresh(row, now) and live_liveness(row, now=now) == "stalled":
                 selected.publish(
                     session_id, "stalled", f"stalled:{session_id}:{row.get('last_activity_at')}",
                     evidence="silence_observation",
