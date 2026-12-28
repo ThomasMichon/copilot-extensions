@@ -190,7 +190,9 @@ class _SupervisorRoundsMixin:
         sup = cast("SupervisorV2", self)
         state = bridge_state.lower()
         has_pref_override = bool(getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None))
-        if has_pref_override and state not in _NEEDS_RESUME_STATES and state != "idle":
+        if has_pref_override and (
+            state == "stopping" or (state not in _NEEDS_RESUME_STATES and state != "idle")
+        ):
             raise BridgeSessionResumePendingError(
                 f"session {bridge_session_id!r} is {state!r}; deferring send until idle for model/effort verification",
                 session_id=bridge_session_id,

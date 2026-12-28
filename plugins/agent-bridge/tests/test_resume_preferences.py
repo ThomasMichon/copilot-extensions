@@ -163,7 +163,10 @@ async def test_apply_verified_resume_preferences_model_first_then_effort_and_pre
     event_names = [e[0] for e in events]
     assert "usage_update" in event_names
     assert ("usage_update", {"model": "gpt-6.2-sol"}) in events
-    assert ("model_applied", {"model": "gpt-6.2-sol", "reasoning_effort": "high"}) in events
+    assert (
+        "model_applied",
+        {"model": "gpt-6.2-sol", "reasoning_effort": "high", "context": "long_context"},
+    ) in events
     assert any(name == "preference_selected" and data["model"] == "gpt-6.2-sol" for name, data in events)
 
 
@@ -565,3 +568,130 @@ async def test_guarded_resume_applies_overrides_on_live_registered_cold_replacem
     assert applied == [{"model": "gpt-6.2-sol", "reasoning_effort": "high"}]
     assert persisted == [("gpt-6.2-sol", "high")]
     assert reconnected == ["cold-1"]
+
+    # Also verify a live already-reconnected replacement applies overrides before returning.
+    applied.clear()
+    persisted.clear()
+    monkeypatch.setattr(
+        cold_outages, "claim",
+        lambda _m, _s: {"recovery_phase": "registered", "state": "reconnected", "replacement_json": None},
+    )
+    monkeypatch.setattr("agent_bridge.managed_stop_state.manual_resume_admitted", lambda *_a: False)
+    monkeypatch.setattr(cold_outages, "_stop_token", lambda *_a: None)
+    res2 = await inner(manager, "cold-1", model="gpt-6.2-sol", effort="high")
+    assert res2 is session
+    assert applied == [{"model": "gpt-6.2-sol", "reasoning_effort": "high"}]
+    assert persisted == [("gpt-6.2-sol", "high")]
+
+
+@pytest.mark.asyncio
+async def test_failed_mutation_invalidates_cached_options_so_next_resume_must_reload() -> None:
+    def handler(config_id: str, _sid: str, _value: str) -> Any:
+        del config_id
+        # Returns no readback after mutating live state.
+        return SimpleNamespace(config_options=None)
+
+    client, _events, _conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "reasoning_effort": "low"},
+        handler=handler,
+    )
+    initial = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "low", ["low", "high"]),
+    ]
+    client._verified_options = initial
+
+    with pytest.raises(PreferenceApplicationError, match="readback-unavailable"):
+        await apply_verified_resume_preferences(
+            client, initial, requested={"reasoning_effort": "high"}, target_mode=False,
+        )
+    # Stale cache MUST be invalidated so a subsequent request for "low" cannot skip the RPC.
+    assert client._verified_options is None
+
+
+@pytest.mark.asyncio
+async def test_final_readback_verifies_preserved_context_tier_alias() -> None:
+    def handler(config_id: str, _sid: str, value: str) -> Any:
+        if config_id == "model":
+            # Switching model silently resets context_tier to default.
+            return SimpleNamespace(config_options=[
+                _option("model", value, ["gemini-4-neon", "gpt-6.2-sol"]),
+                _option("context_tier", "default", ["default", "long_context"]),
+            ])
+        # Context restore RPC returns valid readback still showing default (unconfirmed).
+        return SimpleNamespace(config_options=[
+            _option("model", "gpt-6.2-sol", ["gemini-4-neon", "gpt-6.2-sol"]),
+            _option("context_tier", "default", ["default", "long_context"]),
+        ])
+
+    client, events, _conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "context": "long_context"},
+        handler=handler,
+    )
+    initial = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("context_tier", "long_context", ["default", "long_context"]),
+    ]
+
+    with pytest.raises(PreferenceApplicationError, match="context=long_context"):
+        await apply_verified_resume_preferences(
+            client, initial, requested={"model": "gpt-6.2-sol"}, target_mode=False,
+        )
+    assert not any(name in {"usage_update", "preference_selected"} for name, _ in events)
+
+
+def test_cli_resume_parser_routes_model_effort_to_exact_acp_resume_without_extra_selector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import __main__ as bridge_main
+    from agent_bridge import bridge_resume_cli
+
+    parser = bridge_main.build_parser()
+    args = parser.parse_args(["resume", "sess-123", "--model", "gpt-6.2-sol", "--effort", "high"])
+    assert bridge_resume_cli.selected(args) is False
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_run_resume(**kwargs: Any) -> None:
+        seen.append(kwargs)
+
+    monkeypatch.setattr("agent_bridge.resume_handoff_cli.run_resume", fake_run_resume)
+    monkeypatch.setattr(bridge_main, "_get_client", lambda **_kw: MagicMock())
+    _cmd_resume(args)
+    assert len(seen) == 1
+    assert seen[0]["target"] == "sess-123"
+    assert seen[0]["model"] == "gpt-6.2-sol"
+    assert seen[0]["effort"] == "high"
+
+    # Explicit --bridge with --model remains rejected.
+    bad_args = parser.parse_args(["resume", "sess-123", "--bridge", "--model", "gpt-6.2-sol"])
+    with pytest.raises(SystemExit) as exc:
+        _cmd_resume(bad_args)
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_hosted_connect_error_unwraps_preference_error_to_409_and_preserves_pending_cleanup() -> None:
+    from fastapi import HTTPException
+    from agent_bridge.connect import ConnectError, ConnectStage
+    from agent_bridge.resume_preferences import unwrap_preference_error
+    from agent_bridge.routes.session_resume import resume_session as route_resume
+    from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
+
+    cause = PreferenceApplicationError("resume preference override not verified: model=bad (not-offered)")
+    wrapped = ConnectError(ConnectStage.LAUNCH_ACP, "hosted load failed", cause=cause)
+    wrapped.__cause__ = cause
+    assert unwrap_preference_error(wrapped) is cause
+
+    # Pending cleanup wrapping a preference error must NOT be downgraded to a preference 409.
+    pending = RemoteSpawnCleanupPendingError("cleanup inconclusive")
+    pending.__cause__ = wrapped
+    assert unwrap_preference_error(pending) is None
+
+    mgr = MagicMock()
+    mgr.resume_session = AsyncMock(side_effect=wrapped)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=mgr, ready=True)))
+    with pytest.raises(HTTPException) as exc:
+        await route_resume("s1", req, ResumeSessionRequest(model="bad", effort="high"))  # type: ignore[arg-type]
+    assert exc.value.status_code == 409
+    assert "not-offered" in str(exc.value.detail)

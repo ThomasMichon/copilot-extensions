@@ -77,13 +77,35 @@ def _selected_from_index(advertised: Mapping[str, tuple[str | None, set[str]]]) 
     return selected
 
 
+def unwrap_preference_error(exc: BaseException) -> PreferenceApplicationError | None:
+    """Extract a ``PreferenceApplicationError`` from a ``ConnectError`` cause chain.
+
+    Preserves ``RemoteSpawnCleanupPendingError`` precedence when a pending-cleanup
+    classification wraps or accompanies the failure.
+    """
+    from .session_host.spawner import RemoteSpawnCleanupPendingError
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    found: PreferenceApplicationError | None = None
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, RemoteSpawnCleanupPendingError):
+            return None
+        if isinstance(cur, PreferenceApplicationError) and found is None:
+            found = cur
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return found
+
+
 def _verify_option_set(
     advertised: Mapping[str, tuple[str | None, set[str]]],
     required: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     failures: list[dict[str, Any]] = []
     for key, wanted in required.items():
-        entry = advertised.get(key)
+        config_id = ("context" if "context" in advertised else "context_tier") if key == "context" else key
+        entry = advertised.get(config_id)
         if entry is None:
             failures.append({"config": key, "requested": wanted, "reason": "not-advertised"})
             continue
@@ -135,9 +157,6 @@ async def apply_verified_resume_preferences(
     """
     if not client._connection or not client._acp_session_id:
         raise PreferenceApplicationError("resume preference override requires an active ACP session")
-    if target_mode:
-        client._preferences_ready = False
-
     if config_options is None:
         raise PreferenceApplicationError("resume preference override failed: config options unavailable")
 
@@ -147,8 +166,8 @@ async def apply_verified_resume_preferences(
     model_mutated = False
 
     # Seed preservation from the live advertised selection overlaid with
-    # confirmed_preferences so older/imported sessions retain advertised effort
-    # when only model is overridden.
+    # confirmed_preferences so older/imported sessions retain advertised effort,
+    # model (on effort-only requests), and context/context_tier.
     initial_selected = _selected_from_index(advertised)
     baseline: dict[str, str] = {**initial_selected, **dict(client.confirmed_preferences)}
     desired: dict[str, str] = {**baseline, **dict(requested)}
@@ -159,6 +178,14 @@ async def apply_verified_resume_preferences(
         and baseline.get(_ACP_EFFORT_CONFIG_ID)
     ):
         required[_ACP_EFFORT_CONFIG_ID] = baseline[_ACP_EFFORT_CONFIG_ID]
+    if (
+        _ACP_EFFORT_CONFIG_ID in requested
+        and _ACP_MODEL_CONFIG_ID not in requested
+        and baseline.get(_ACP_MODEL_CONFIG_ID)
+    ):
+        required[_ACP_MODEL_CONFIG_ID] = baseline[_ACP_MODEL_CONFIG_ID]
+    if "context" in baseline and ("context" in advertised or "context_tier" in advertised):
+        required["context"] = baseline["context"]
 
     order = [_ACP_MODEL_CONFIG_ID, _ACP_EFFORT_CONFIG_ID]
     if "context" in desired:
@@ -166,6 +193,8 @@ async def apply_verified_resume_preferences(
 
     failures: list[dict[str, Any]] = []
     setattr(client, "_applying_resume_preferences", True)
+    if target_mode:
+        client._preferences_ready = False
     try:
         for key in order:
             wanted = desired.get(key)
@@ -191,6 +220,9 @@ async def apply_verified_resume_preferences(
                 continue
             if before_effect is not None:
                 before_effect()
+            # Invalidate cached options BEFORE mutating so any exception or
+            # missing readback forces a fresh load on a subsequent attempt.
+            client._verified_options = None
             try:
                 result = await client._connection.set_config_option(
                     config_id=config_id,
@@ -220,6 +252,7 @@ async def apply_verified_resume_preferences(
             failures.extend(_verify_option_set(advertised, required))
 
         if failures:
+            client._verified_options = None
             if model_mutated and previous_model and previous_model != (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]:
                 await _revert_model_best_effort(client, previous_model)
             client._emit("model_fallback", {
@@ -307,16 +340,26 @@ async def _refresh_adopted_host_options(session: Session, client: AcpClient) -> 
         return None
     target = getattr(session, "target", None)
     cwd = getattr(target, "cwd", None) or "."
+    if target is not None:
+        with contextlib.suppress(Exception):
+            from .session_manager import _default_cwd, _venue_workspace_cwd
+            from .subtree_targeting import effective_session_cwd
+
+            base_cwd = _venue_workspace_cwd(target) or getattr(target, "cwd", None) or _default_cwd(target)
+            cwd = effective_session_cwd(target, base_cwd) or base_cwd
     mcp_servers = build_mcp_servers(getattr(session, "mcp_servers", None))
     prev_loading = getattr(client, "_loading_session", False)
     prev_suppress = getattr(client, "_suppress_replay", True)
+    prev_applying = getattr(client, "_applying_resume_preferences", False)
     client._loading_session = True
     client._suppress_replay = True
+    setattr(client, "_applying_resume_preferences", True)
     try:
         result = await conn.load_session(cwd=cwd, session_id=acp_sid, mcp_servers=mcp_servers)
     finally:
         client._loading_session = prev_loading
         client._suppress_replay = prev_suppress
+        setattr(client, "_applying_resume_preferences", prev_applying)
     options = getattr(result, "config_options", None)
     if isinstance(options, (list, tuple)):
         client._verified_options = options

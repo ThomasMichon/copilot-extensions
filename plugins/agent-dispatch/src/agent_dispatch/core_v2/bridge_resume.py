@@ -6,7 +6,11 @@ import urllib.parse
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from .models import BridgeAdapterError, BridgeSessionNotFoundError
+from .models import (
+    BridgeAdapterError,
+    BridgeSessionNotFoundError,
+    BridgeSessionResumePendingError,
+)
 from .supervisor import BridgeSessionRef
 
 if TYPE_CHECKING:
@@ -119,6 +123,21 @@ def resume_session(
             or "is starting, not stopped" in lower_detail
         ):
             return BridgeSessionRef(session_id=bridge_session_id)
+        if has_override and any(
+            marker in lower_detail
+            for marker in (
+                "is stopping",
+                "busy or not quiescent",
+                "became busy",
+                "is running, not stopped",
+                "is starting, not stopped",
+                "retry resume",
+            )
+        ):
+            raise BridgeSessionResumePendingError(
+                f"agent-bridge session {bridge_session_id!r} temporarily busy/stopping during preference resume: {detail}",
+                session_id=bridge_session_id,
+            )
         raise BridgeAdapterError(
             f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume rejected (409): {detail}"
         )

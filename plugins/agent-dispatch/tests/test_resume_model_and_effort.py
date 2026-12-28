@@ -290,7 +290,49 @@ def test_v2_supervisor_defers_running_session_when_model_override_configured() -
     sup = _DummySup()
     with pytest.raises(BridgeSessionResumePendingError, match="deferring send until idle"):
         sup._ensure_live_transport_for_delivery("s1", "running")
+    with pytest.raises(BridgeSessionResumePendingError, match="deferring send until idle"):
+        sup._ensure_live_transport_for_delivery("s1", "stopping")
     sup._bridge.resume_session.assert_not_called()
 
     assert sup._ensure_live_transport_for_delivery("s1", "idle") == "s1"
     sup._bridge.resume_session.assert_called_once()
+
+
+def test_v2_resume_defers_transient_busy_or_stopping_409_and_keeps_unsupported_fatal() -> None:
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHTTPResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeHTTPResponse(200, {"capabilities": {"resume_preferences": 1}})
+        if req.full_url.endswith("/sessions/busy/resume"):
+            raise urllib.error.HTTPError(
+                req.full_url, 409, "Conflict", hdrs=Message(),
+                fp=io.BytesIO(json.dumps({
+                    "detail": "Session busy is busy or not quiescent idle (background_tasks); retry resume with preference override once idle",
+                }).encode()),
+            )
+        if req.full_url.endswith("/sessions/stopping/resume"):
+            raise urllib.error.HTTPError(
+                req.full_url, 409, "Conflict", hdrs=Message(),
+                fp=io.BytesIO(json.dumps({
+                    "detail": "Session stopping is stopping; retry resume with preference override after stop settles",
+                }).encode()),
+            )
+        if req.full_url.endswith("/sessions/badmodel/resume"):
+            raise urllib.error.HTTPError(
+                req.full_url, 409, "Conflict", hdrs=Message(),
+                fp=io.BytesIO(json.dumps({
+                    "detail": "resume preference override not verified: model=bad (not-offered)",
+                }).encode()),
+            )
+        raise AssertionError(req.full_url)
+
+    adapter = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:9999", token="t",
+        model="gpt-6.2-sol", effort="high",
+        http_opener=opener,
+    )
+    with pytest.raises(BridgeSessionResumePendingError, match="busy or not quiescent"):
+        adapter.resume_session("busy", allow_already_active=True)
+    with pytest.raises(BridgeSessionResumePendingError, match="is stopping"):
+        adapter.resume_session("stopping", allow_already_active=True)
+    with pytest.raises(BridgeAdapterError, match="not-offered"):
+        adapter.resume_session("badmodel", allow_already_active=True)

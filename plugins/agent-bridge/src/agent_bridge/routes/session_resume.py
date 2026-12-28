@@ -65,7 +65,11 @@ async def resume_session(
         ) from exc
     except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
         from ..acp_diagnostics import connection_error_detail, unwrap_resume_error
+        from ..resume_preferences import unwrap_preference_error
 
+        pref_exc = unwrap_preference_error(exc)
+        if pref_exc is not None:
+            raise HTTPException(status_code=409, detail=str(pref_exc)) from exc
         unwrapped = unwrap_resume_error(exc)
         if isinstance(unwrapped, ConnectionError):
             raise HTTPException(status_code=502, detail=connection_error_detail(unwrapped)) from exc

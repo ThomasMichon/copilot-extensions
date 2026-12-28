@@ -585,9 +585,10 @@ class _SessionResumeMixin:
                             })
                         log.warning("Session %s resume refused: %s", session_id, exc)
                         raise
-                    from agent_remote_driver.session_preferences import PreferenceApplicationError
+                    from .resume_preferences import unwrap_preference_error
 
-                    if isinstance(exc, PreferenceApplicationError):
+                    pref_exc = unwrap_preference_error(exc)
+                    if pref_exc is not None:
                         from .acp_diagnostics import teardown_failed_resume_client
 
                         if acquisition_launch is None and recovery_operation is None:
@@ -597,7 +598,7 @@ class _SessionResumeMixin:
                             )
                         publish(session, status=SessionStatus.STOPPED)
                         self._db.update_session_status(session_id, SessionStatus.STOPPED.value, time.time())
-                        raise
+                        raise pref_exc from exc
                     if isinstance(exc, LaunchRefusedError):
                         # The host's launch policy refused: a deliberate,
                         # terminal answer -- never retried or recreated around.

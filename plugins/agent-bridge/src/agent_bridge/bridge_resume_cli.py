@@ -12,7 +12,7 @@ from typing import Any, NoReturn
 def selected(args: argparse.Namespace) -> bool:
     specialized = bool(getattr(args, "force", False)) or any(
         getattr(args, name, None) is not None
-        for name in ("worktree_writer_file", "retained_recovery_file")
+        for name in ("worktree_writer_file", "retained_recovery_file", "model", "effort")
     )
     retained = specialized or any(
         getattr(args, name, False) for name in ("strict", "require_agent_hosting")
