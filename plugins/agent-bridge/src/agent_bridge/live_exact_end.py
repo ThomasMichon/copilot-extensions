@@ -366,7 +366,7 @@ async def _invoke_worktrees_end_session(
     }
 
 
-async def _check_busy_and_idle(
+def _check_represented_busy_and_idle_sync(
     request: Request,
     db: Database,
     row: dict[str, Any],
@@ -375,9 +375,8 @@ async def _check_busy_and_idle(
     if_idle: bool,
     verb: Literal["end", "stop"],
     now: float,
-    deadline: float,
 ) -> None:
-    """Enforce live-use and ``--if-idle`` quiescence (busy/stale checks NEVER bypassed by force)."""
+    """Synchronous zero-await check of exact live row and represented obligations."""
     status = str(row.get("status") or "")
     if status != "live" or not live_session_is_fresh(row, now):
         raise _refuse(
@@ -428,6 +427,29 @@ async def _check_busy_and_idle(
             f"Session {session_id} has an active turn in progress",
         )
 
+    if if_idle:
+        if turn_state != "idle":
+            raise _refuse(
+                verb,
+                "native_end_not_idle",
+                f"Session {session_id} has not confirmed an idle turn boundary (turn_state={turn_state!r})",
+            )
+    if if_idle or verb == "stop":
+        if count_exact_pending_live_messages(db, session_id) > 0:
+            raise _refuse(
+                verb,
+                "native_end_pending_prompts",
+                f"Session {session_id} has queued pending inbox prompts",
+            )
+
+
+async def _check_transcript_busy_async(
+    session_id: str,
+    *,
+    verb: Literal["end", "stop"],
+    deadline: float,
+) -> None:
+    """Offload streaming local transcript busyness check under the request deadline."""
     rem = deadline - asyncio.get_running_loop().time()
     if rem <= 0:
         raise _refuse(
@@ -453,20 +475,23 @@ async def _check_busy_and_idle(
             f"Session {session_id} is busy ({busy_transcript})",
         )
 
-    if if_idle:
-        if turn_state != "idle":
-            raise _refuse(
-                verb,
-                "native_end_not_idle",
-                f"Session {session_id} has not confirmed an idle turn boundary (turn_state={turn_state!r})",
-            )
-    if if_idle or verb == "stop":
-        if count_exact_pending_live_messages(db, session_id) > 0:
-            raise _refuse(
-                verb,
-                "native_end_pending_prompts",
-                f"Session {session_id} has queued pending inbox prompts",
-            )
+
+async def _check_busy_and_idle(
+    request: Request,
+    db: Database,
+    row: dict[str, Any],
+    session_id: str,
+    *,
+    if_idle: bool,
+    verb: Literal["end", "stop"],
+    now: float,
+    deadline: float,
+) -> None:
+    """Enforce live-use and ``--if-idle`` quiescence (busy/stale checks NEVER bypassed by force)."""
+    _check_represented_busy_and_idle_sync(
+        request, db, row, session_id, if_idle=if_idle, verb=verb, now=now,
+    )
+    await _check_transcript_busy_async(session_id, verb=verb, deadline=deadline)
 
 
 async def _retire_live_exact(
@@ -717,10 +742,16 @@ async def _retire_live_exact_counted(
                     ),
                 )
 
-        # Recheck fresh exact registration, custody, and represented obligations right before
-        # invoking the mutating helper so any /events update arriving during Host discovery,
-        # project lookup, or preflight refuses cleanly before signaling the pane.
+        # Complete async custody and transcript rechecks FIRST, then synchronously reread
+        # the exact live row and represented obligations with ZERO intervening awaits right
+        # before invoking the mutating helper.
         if not dry_run:
+            re_custody_code, re_custody_msg, self_reservation_id = await _checked_custody_bounded(
+                time.time(),
+            )
+            if re_custody_code is not None:
+                raise _refuse(verb, re_custody_code, re_custody_msg or re_custody_code)
+            await _check_transcript_busy_async(session_id, verb=verb, deadline=deadline)
             fresh_row = get_live_session_exact(db, session_id)
             if fresh_row is None or str(fresh_row.get("status") or "") in {"expired", "taken-over"}:
                 raise _refuse(
@@ -735,14 +766,8 @@ async def _retire_live_exact_counted(
                     "expected_native_mismatch",
                     f"Registered session {session_id} changed worktree before {verb}",
                 )
-            re_custody_code, re_custody_msg, self_reservation_id = await _checked_custody_bounded(
-                time.time(),
-            )
-            if re_custody_code is not None:
-                raise _refuse(verb, re_custody_code, re_custody_msg or re_custody_code)
-            await _check_busy_and_idle(
-                request, db, fresh_row, session_id, if_idle=if_idle, verb=verb,
-                now=time.time(), deadline=deadline,
+            _check_represented_busy_and_idle_sync(
+                request, db, fresh_row, session_id, if_idle=if_idle, verb=verb, now=time.time(),
             )
 
         rem = deadline - asyncio.get_running_loop().time()

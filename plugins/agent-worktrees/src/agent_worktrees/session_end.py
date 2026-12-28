@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext, redirect_stdout
+import math
 from pathlib import Path
 import re
 import secrets
@@ -193,6 +194,20 @@ def end_exact_cli_session(
             "Invalid exact native session_id",
             worktree_id=worktree_id,
             session_id=str(session_id),
+            dry_run=dry_run,
+        )
+
+    if (
+        isinstance(settle_timeout, bool)
+        or not isinstance(settle_timeout, (int, float))
+        or not math.isfinite(float(settle_timeout))
+        or float(settle_timeout) < 0.0
+    ):
+        return _fail(
+            "expected_native_mismatch",
+            f"Invalid settle_timeout {settle_timeout!r}: must be a finite non-negative number",
+            worktree_id=worktree_id,
+            session_id=session_id,
             dry_run=dry_run,
         )
 
@@ -843,6 +858,16 @@ def _end_locked(
     }
 
 
+def _finite_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("timeout must be a finite non-negative number")
+    return parsed
+
+
 def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser(
         "end-session",
@@ -852,7 +877,7 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--session-id", required=True, help="Exact native Copilot session id to retire")
     p.add_argument("--dry-run", action="store_true", help="Evaluate eligibility without signaling or writing state")
     p.add_argument("--force", action="store_true", help="Hard-kill pinned sole pane after all identity, custody, attachment, and busyness checks pass")
-    p.add_argument("--settle-timeout", type=float, default=6.0, help="Seconds to wait for graceful Ctrl-C quit (default: 6.0)")
+    p.add_argument("--settle-timeout", type=_finite_timeout, default=6.0, help="Seconds to wait for graceful Ctrl-C quit (default: 6.0)")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
 
 

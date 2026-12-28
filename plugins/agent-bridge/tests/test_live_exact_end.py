@@ -1320,6 +1320,29 @@ def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_befor
     assert r.status_code == 409
     assert r.json()["detail"]["code"] == "native_end_busy"
 
+    # 3. A busy event ingested DURING the final transcript scan is caught synchronously before helper!
+    _register_live(tmp_db, session_id="s-txrace", worktree_id="wt-txrace", turn_state="idle")
+    monkeypatch.setattr(live_end, "_observe_matching_standalone_hosts", lambda *_a: ([], True))
+    scan_calls = [0]
+
+    def busy_during_final_transcript_scan(sid: str) -> str | None:
+        scan_calls[0] += 1
+        if sid == "s-txrace" and scan_calls[0] == 2:
+            live_state.record_live_subagent_events(
+                "s-txrace", [{"id": "late-sub-ev", "type": "subagent.started", "agentId": "sub-late"}],
+            )
+        return None
+
+    monkeypatch.setattr(live_end, "transcript_busy_reason", busy_during_final_transcript_scan)
+    with TestClient(_make_app(tmp_db)) as api:
+        r_tx = api.post(
+            "/api/v1/live-sessions/s-txrace/end/exact",
+            json={"worktree_id": "wt-txrace", "force": True},
+        )
+    assert r_tx.status_code == 409
+    assert r_tx.json()["detail"]["code"] == "native_end_busy"
+    assert scan_calls[0] == 2
+
 
 def test_stalled_registration_or_custody_guard_respects_request_deadline_and_releases_fence(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,

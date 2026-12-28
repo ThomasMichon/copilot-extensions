@@ -1037,3 +1037,18 @@ def test_rollback_preserves_concurrent_stop_written_just_before_our_write_lock(
     stored = json.loads(stop_path.read_text(encoding="utf-8"))
     assert stored["head_session_id"] == "sess-concurrent"
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None
+
+
+@pytest.mark.parametrize("bad_timeout", [float("inf"), float("-inf"), float("nan"), -1.0])
+def test_non_finite_or_negative_settle_timeout_refused_before_locking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_timeout: float,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        session_end,
+        "_finalize_lock_for_record",
+        lambda _rec: (_ for _ in ()).throw(AssertionError("must refuse invalid timeout before locking")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=bad_timeout)
+    assert res["ok"] is False
+    assert res["code"] == "expected_native_mismatch"
