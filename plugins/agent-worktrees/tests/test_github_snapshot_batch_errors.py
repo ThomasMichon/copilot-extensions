@@ -7,6 +7,7 @@ import json
 import pytest
 
 from agent_worktrees.providers import github_batch as batch
+from agent_worktrees.providers.observation_credentials import ObservationCredential
 from test_github_snapshot_batch import candidate, connection, envelope, review, transport
 from test_pr_observation_credentials import Source
 
@@ -106,7 +107,7 @@ def test_presend_credential_failure_reports_no_query_launched(
         invoked.append((args, kwargs))
         raise AssertionError("curl should not be invoked when credential acquisition fails")
 
-    def broken_source() -> object:
+    def broken_source() -> ObservationCredential:
         raise RuntimeError("credential source offline")
 
     monkeypatch.setattr(batch, "run_cli", unexpected_cli)
@@ -147,7 +148,7 @@ def test_second_page_credential_failure_after_launch_stays_conservative(
     base = Source()
     count = 0
 
-    def flaky_source() -> object:
+    def flaky_source() -> ObservationCredential:
         nonlocal count
         count += 1
         if count == 1:
