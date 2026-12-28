@@ -825,3 +825,269 @@ def test_registered_windows_vs_wsl_execution_space_and_protected_cached_pr_claim
     assert states["https://github.com/example/repo/pull/101"] == obligations.RELEASED
     assert states["https://github.com/example/repo/pull/102"] == obligations.ACTIVE
     assert states["https://github.com/example/repo/pull/103"] == obligations.ACTIVE
+
+
+def test_child_controller_pid_absent_dir_cross_project_cache_probe_budget_and_lock_timeout(
+    env_setup: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = env_setup["home"] / ".app" / "worktrees"
+    other_tdir = env_setup["home"] / ".other" / "worktrees"
+    cr.clear_locality_cache()
+
+    # 1. Live recorded PID on finalized child/controller MUST veto settlement even when mux & locks are absent
+    live_child = _write_record(
+        tdir,
+        worktree_id="wt-live-child",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-live-child",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-lc", started_at="2026-12-01T00:00:00", pid=77701)],
+    )
+    parent_lc = _write_record(
+        tdir,
+        worktree_id="wt-parent-lc",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-parent-lc",
+        status="active",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="alias-host/app/wt-live-child",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "unknown")
+    monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid, **_kw: pid == 77701)
+    monkeypatch.setattr(
+        sessions,
+        "verify_worktree_active",
+        lambda rec, strict=True: SimpleNamespace(
+            probes_ok=(len(rec.sessions or ()) == 0),
+            active=False,
+            mux_live=False,
+            mux_probe_ok=True,
+        ),
+    )
+    monkeypatch.setattr(git_ops, "is_clean", lambda cwd=None: True)
+    res_lc = cr.run_closeout_reconcile(
+        records=[parent_lc, live_child],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_lc["applied_count"] == 0
+    assert tracking.load_record(tdir / "wt-parent-lc.yaml").resources[0].state == obligations.ACTIVE
+
+    # 2. Finalized child & controller with deleted historical session dirs and dead PIDs recover cleanly
+    dead_child = _write_record(
+        tdir,
+        worktree_id="wt-dead-child",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-dead-child",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-dc", started_at="2026-12-01T00:00:00", pid=77702)],
+    )
+    parent_dc = _write_record(
+        tdir,
+        worktree_id="wt-parent-dc",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-parent-dc",
+        status="active",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="alias-host/app/wt-dead-child",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    dead_ctrl = _write_record(
+        tdir,
+        worktree_id="wt-dead-ctrl",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-dead-ctrl",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ctrl-gone", started_at="2026-12-01T00:00:00", pid=77703)],
+    )
+    child_of_dead_ctrl = _write_record(
+        tdir,
+        worktree_id="wt-child-dc",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-child-dc",
+        status="active",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="worktree",
+                source="owner-ref",
+                controller_ref="alias-host/app/wt-dead-ctrl",
+                state="active",
+                relation_revision=1,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    res_dc = cr.run_closeout_reconcile(
+        records=[parent_dc, dead_child, dead_ctrl, child_of_dead_ctrl],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_dc["applied_count"] == 2
+    assert tracking.load_record(tdir / "wt-parent-dc.yaml").resources[0].state == obligations.RELEASED
+    assert tracking.load_record(tdir / "wt-child-dc.yaml").controllers[0].state == "ended"
+
+    # 3. Cross-project target registry lookup + locality cache work-count & invalidation
+    target_other = _write_record(
+        other_tdir,
+        worktree_id="wt-xproj-target",
+        repo="other",
+        worktree_path=env_setup["wt_root"] / "wt-xproj-target",
+        status="finalized",
+    )
+    holder_x = _write_record(
+        tdir,
+        worktree_id="wt-xproj-holder",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-xproj-holder",
+        status="active",
+        resources=[
+            tracking.ResourceClaim(
+                kind="worktree",
+                ref="other-alias/other/wt-xproj-target",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    cfg_calls = [0]
+
+    def _proj_cfg(rec: tracking.WorktreeRecord) -> Any:
+        cfg_calls[0] += 1
+        return SimpleNamespace(repo=rec.repo, machine="alias-host")
+
+    monkeypatch.setattr(execution_spaces, "project_record_config", _proj_cfg)
+    monkeypatch.setattr(
+        execution_spaces,
+        "registry_for_config",
+        lambda c: (
+            {"other-alias": cfg.MachineEntry(key="other-alias", display_name="other-alias", execution_platform="linux")}
+            if getattr(c, "repo", "") == "other"
+            else {}
+        ),
+    )
+    monkeypatch.setattr(
+        execution_spaces,
+        "require_owner_identity",
+        lambda machine, _c, canonical_ref=False: machine if machine == "other-alias" else None,
+    )
+    cr.clear_locality_cache()
+    assert prune.cross_machine_claim_count(holder_x) == 0
+    assert cfg_calls[0] == 1
+    # Second status calculation reuses cached locality without re-reading project config
+    assert prune.cross_machine_claim_count(holder_x) == 0
+    assert cfg_calls[0] == 1
+    # Explicit invalidation forces fresh lookup
+    cr.clear_locality_cache()
+    assert prune.cross_machine_claim_count(holder_x) == 0
+    assert cfg_calls[0] == 2
+    assert target_other.worktree_id == "wt-xproj-target"
+
+    # 4. Probe-budget check: 3 repairable self-session groups on one record call verify_worktree_active linearly
+    probe_calls = [0]
+
+    def _counting_probe(rec: tracking.WorktreeRecord, strict: bool = True) -> Any:
+        probe_calls[0] += 1
+        return SimpleNamespace(probes_ok=True, active=False, mux_live=False, mux_probe_ok=True)
+
+    monkeypatch.setattr(sessions, "verify_worktree_active", _counting_probe)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "dead")
+    rec_budget = _write_record(
+        tdir,
+        worktree_id="wt-budget",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-budget",
+        status="finalized",
+        sessions_list=[
+            tracking.SessionEntry(session_id=f"sess-b{i}", started_at="2026-12-01T00:00:00", state="concluded")
+            for i in range(3)
+        ],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref=f"alias-host/app/wt-budget#sess-b{i}",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+            for i in range(3)
+        ],
+    )
+    res_budget = cr.run_closeout_reconcile(
+        records=[rec_budget],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_budget["applied_count"] == 3
+    # 1 audit probe + 3 per-finding revalidation probes = 4 (linear, not quadratic 12+)
+    assert probe_calls[0] == 4
+
+    # 5. Lock TimeoutError on one finding records an unapplied action and continues to apply remaining findings
+    rec_busy = _write_record(
+        tdir,
+        worktree_id="wt-busy",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-busy",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-busy", started_at="2026-12-01T00:00:00", state="concluded")],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-busy#sess-busy",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    rec_free = _write_record(
+        tdir,
+        worktree_id="wt-free",
+        repo="app",
+        worktree_path=env_setup["wt_root"] / "wt-free",
+        status="finalized",
+        sessions_list=[tracking.SessionEntry(session_id="sess-free", started_at="2026-12-01T00:00:00", state="concluded")],
+        resources=[
+            tracking.ResourceClaim(
+                kind="session",
+                ref="alias-host/app/wt-free#sess-free",
+                created_at="2026-12-01T00:00:00",
+                state=obligations.ACTIVE,
+            )
+        ],
+    )
+    real_lock = tracking._RecordLock
+
+    class _BusyOnceLock:
+        def __init__(self, path: Path, *args: Any, **kwargs: Any) -> None:
+            self._path = path
+            self._inner = real_lock(path, *args, **kwargs)
+
+        def __enter__(self) -> Any:
+            if self._path.name == "wt-busy.yaml":
+                raise TimeoutError("busy record lock")
+            return self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(tracking, "_RecordLock", _BusyOnceLock)
+    res_timeout = cr.run_closeout_reconcile(
+        records=[rec_busy, rec_free],
+        apply=True,
+        session_state_dir=env_setup["state_dir"],
+    )
+    assert res_timeout["applied_count"] == 1
+    by_act = {a["worktree_id"]: a for a in res_timeout["actions"]}
+    assert by_act["wt-busy"]["applied"] is False
+    assert "timeout" in by_act["wt-busy"]["reason"]
+    assert by_act["wt-free"]["applied"] is True

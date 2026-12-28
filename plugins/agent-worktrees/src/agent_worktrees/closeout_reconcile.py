@@ -37,7 +37,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 from typing import Any
 
 from . import config as cfg
@@ -47,7 +46,6 @@ from . import (
     installer as inst,
     obligations,
     output,
-    record_reporting,
     session_lease,
     session_liveness,
     sessions,
@@ -56,9 +54,16 @@ from . import (
     tracking_claims,
     tracking_controller_relations as ctrl,
 )
+from .closeout_locality import (
+    clear_locality_cache as clear_locality_cache,
+    is_proven_local_machine_alias as is_proven_local_machine_alias,
+    is_reparse_or_symlink as _is_reparse_or_symlink,
+    local_record_path as _local_record_path,
+    safe_token as _safe_token,
+    target_worktree_is_proven_local as target_worktree_is_proven_local,
+)
 
 SCHEMA = "agent-worktrees.closeout-reconcile.v1"
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _OTHER_PASSES = (
     "agenda", "agenda_source_home", "agenda_export_home", "agenda_lane",
     "agenda_store_id", "agenda_operation_id", "agenda_expected_revision",
@@ -116,123 +121,6 @@ def add_doctor_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except OSError:
-        return True
-    return bool(
-        stat.S_ISLNK(info.st_mode)
-        or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
-def _safe_token(value: str | None) -> bool:
-    return bool(
-        value
-        and value not in {".", ".."}
-        and "/" not in value
-        and "\\" not in value
-        and "\x00" not in value
-        and Path(value).name == value
-    )
-
-
-def is_proven_local_machine_alias(
-    machine: str,
-    record: tracking.WorktreeRecord,
-) -> bool:
-    """Return True only when ``machine`` positively identifies this local host.
-
-    Unlike ``historical_owner_is_local`` (which accepts arbitrary unregistered
-    strings on locally proven records), this requires positive alias
-    equivalence: exact match with the record's execution machine, match with
-    the live local ``LocalExecutionContext`` (``machine``, ``execution_machine``,
-    or ``hostname``), or a configured machine-registry entry resolving to this
-    local execution space. Unregistered foreign hostnames always return False.
-    """
-    if not machine:
-        return False
-    norm = machine.strip().casefold()
-    if not norm:
-        return False
-    # Check registered machine identities first so a physical hostname or
-    # record.machine matching another registered execution space (for example a
-    # Windows host entry observed from WSL) can never bypass registry boundaries.
-    try:
-        from machine_transport import find_machine_entry
-
-        receiving = execution_spaces.project_record_config(record)
-        entries = execution_spaces.registry_for_config(receiving)
-        if entries:
-            try:
-                matched = find_machine_entry(entries, machine, reject_ambiguous=True)
-            except ValueError:
-                return False
-            if matched is not None:
-                try:
-                    return bool(
-                        execution_spaces.require_owner_identity(
-                            machine, receiving, canonical_ref=False,
-                        )
-                    )
-                except (execution_spaces.ExecutionSpaceError, ValueError):
-                    return False
-    except Exception:
-        pass
-    if record.execution_machine and norm == record.execution_machine.casefold():
-        return True
-    if record.machine and norm == record.machine.casefold():
-        return True
-    try:
-        ctx = record_reporting.current_context(record.repo)
-        if not getattr(ctx, "unavailable", False):
-            local_names = {
-                name.casefold()
-                for name in (ctx.machine, ctx.execution_machine, ctx.hostname)
-                if isinstance(name, str) and name.strip()
-            }
-            if norm in local_names:
-                return True
-    except Exception:
-        pass
-    return False
-
-
-def _local_record_path(project: str | None, worktree_id: str | None) -> Path | None:
-    if not project or not worktree_id:
-        return None
-    if not cfg._PROJECT_NAME_RE.fullmatch(project) or not _safe_token(worktree_id):
-        return None
-    try:
-        tdir = cfg.project_dir(project) / "worktrees"
-        candidate = tdir / f"{worktree_id}.yaml"
-        if candidate.parent != tdir:
-            return None
-        return candidate
-    except Exception:
-        return None
-
-
-def target_worktree_is_proven_local(
-    parsed: tracking_claims.ClaimRef,
-    holding_record: tracking.WorktreeRecord,
-) -> bool:
-    """True iff a qualified worktree claim ref names an existing local record on a proven alias."""
-    if not parsed.is_qualified or not parsed.machine or not parsed.project:
-        return False
-    if not is_proven_local_machine_alias(parsed.machine, holding_record):
-        return False
-    path = _local_record_path(parsed.project, parsed.worktree_id)
-    if path is None or not path.is_file() or _is_reparse_or_symlink(path):
-        return False
-    try:
-        target = tracking.load_record(path, copy_result=False)
-    except Exception:
-        return False
-    return target.worktree_id == parsed.worktree_id and target.repo == parsed.project
-
-
 def _claim_reserved_or_unverifiable(
     record: tracking.WorktreeRecord,
     claim: tracking_claims.ResourceClaim,
@@ -245,11 +133,42 @@ def _claim_reserved_or_unverifiable(
         return True
 
 
+def _verified_absent_inactive_sessions(
+    record: tracking.WorktreeRecord,
+    *,
+    session_state_dir: Path,
+) -> tuple[frozenset[str], dict[str, bool]]:
+    state_dir_readable = _session_state_dir_readable(session_state_dir)
+    absent_dirs: dict[str, bool] = {}
+    proven_absent_inactive: set[str] = set()
+    for reg in record.sessions or ():
+        if not reg.session_id:
+            continue
+        is_absent = _session_dir_positively_absent(
+            reg.session_id,
+            session_state_dir=session_state_dir,
+            state_dir_readable=state_dir_readable,
+        )
+        absent_dirs[reg.session_id] = is_absent
+        if is_absent:
+            ok_dead, _why = _session_positively_inactive(
+                reg.session_id, dir_absent=True, entry=reg,
+            )
+            if ok_dead:
+                proven_absent_inactive.add(reg.session_id)
+    return frozenset(proven_absent_inactive), absent_dirs
+
+
 def _worktree_positively_inactive(
     record: tracking.WorktreeRecord,
     *,
     verified_absent_session_ids: frozenset[str] = frozenset(),
+    session_state_dir: Path | None = None,
 ) -> tuple[bool, str]:
+    for entry in record.sessions or ():
+        pid_dead, pid_reason = _recorded_pid_positively_dead(entry)
+        if not pid_dead:
+            return False, pid_reason
     try:
         live = sessions.verify_worktree_active(record, strict=True)
     except Exception as exc:
@@ -262,10 +181,15 @@ def _worktree_positively_inactive(
         return True, ""
     if not getattr(live, "mux_probe_ok", True):
         return False, "mux presence probe unavailable"
-    if verified_absent_session_ids and record.sessions:
+    absent_ids = verified_absent_session_ids
+    if not absent_ids and session_state_dir is not None and record.sessions:
+        absent_ids, _ = _verified_absent_inactive_sessions(
+            record, session_state_dir=session_state_dir,
+        )
+    if absent_ids and record.sessions:
         remaining = [
             entry for entry in record.sessions
-            if entry.session_id not in verified_absent_session_ids
+            if entry.session_id not in absent_ids
         ]
         if len(remaining) < len(record.sessions):
             filtered = copy.copy(record)
@@ -363,6 +287,7 @@ def _finalized_self_session_groups(
     *,
     session_state_dir: Path,
     now: float | None = None,
+    target_session_id: str | None = None,
 ) -> list[tuple[str, list[tracking_claims.ResourceClaim], bool, str]]:
     """Return ``(session_id, claims, repairable, reason)`` for finalized self-session groups."""
     if record.status != "finalized":
@@ -380,6 +305,8 @@ def _finalized_self_session_groups(
             or parsed.worktree_id != record.worktree_id
         ):
             continue
+        if target_session_id is not None and parsed.session != target_session_id:
+            continue
         if record.session_entry(parsed.session) is None:
             continue
         grouped.setdefault(parsed.session, []).append(claim)
@@ -388,25 +315,13 @@ def _finalized_self_session_groups(
     if not grouped:
         return results
 
-    state_dir_readable = _session_state_dir_readable(session_state_dir)
-    absent_dirs: dict[str, bool] = {}
-    proven_absent_inactive: set[str] = set()
-    for reg in record.sessions or ():
-        if not reg.session_id:
-            continue
-        is_absent = _session_dir_positively_absent(
-            reg.session_id,
-            session_state_dir=session_state_dir,
-            state_dir_readable=state_dir_readable,
-        )
-        absent_dirs[reg.session_id] = is_absent
-        if is_absent:
-            ok_dead, _why = _session_positively_inactive(
-                reg.session_id, dir_absent=True, entry=reg,
-            )
-            if ok_dead:
-                proven_absent_inactive.add(reg.session_id)
-    verified_absent_ids = frozenset(proven_absent_inactive)
+    verified_absent_ids, absent_dirs = _verified_absent_inactive_sessions(
+        record, session_state_dir=session_state_dir,
+    )
+    # Run the whole-worktree liveness probe ONCE for all groups on this record.
+    wt_inactive, wt_reason = _worktree_positively_inactive(
+        record, verified_absent_session_ids=verified_absent_ids,
+    )
 
     for sid, claims in sorted(grouped.items()):
         # Group-atomic safety: any opaque, producer-owned, reserved/unverifiable, or non-alias claim vetoes the whole group.
@@ -433,9 +348,6 @@ def _finalized_self_session_groups(
         if not sess_inactive:
             results.append((sid, claims, False, sess_reason))
             continue
-        wt_inactive, wt_reason = _worktree_positively_inactive(
-            record, verified_absent_session_ids=verified_absent_ids,
-        )
         if not wt_inactive:
             results.append((sid, claims, False, wt_reason))
             continue
@@ -458,6 +370,8 @@ def _finalized_self_session_groups(
 
 def _child_positively_at_rest(
     child: tracking.WorktreeRecord,
+    *,
+    session_state_dir: Path | None = None,
 ) -> tuple[bool, str]:
     if child.status not in ("finalized", "archived"):
         return False, f"child status is {child.status!r}, not finalized/archived"
@@ -474,7 +388,7 @@ def _child_positively_at_rest(
         if st == "merged" and getattr(pr, "provider_confirmed_terminal", False):
             continue
         return False, "child has non-terminal or unconfirmed tracked PR(s)"
-    inactive, reason = _worktree_positively_inactive(child)
+    inactive, reason = _worktree_positively_inactive(child, session_state_dir=session_state_dir)
     if not inactive:
         return False, reason
     if child.worktree_path and Path(child.worktree_path).is_dir():
@@ -489,6 +403,8 @@ def _child_positively_at_rest(
 def _controller_positively_terminal(
     controller: tracking.WorktreeRecord,
     child: tracking.WorktreeRecord,
+    *,
+    session_state_dir: Path | None = None,
 ) -> tuple[bool, str]:
     if controller.status not in ("finalized", "archived"):
         return False, f"controller status is {controller.status!r}"
@@ -506,7 +422,7 @@ def _controller_positively_terminal(
         )
         if same_project:
             return False, "controller still holds a live outbound claim on this child"
-    inactive, reason = _worktree_positively_inactive(controller)
+    inactive, reason = _worktree_positively_inactive(controller, session_state_dir=session_state_dir)
     if not inactive:
         return False, reason
     return True, f"controller {controller.repo}/{controller.worktree_id} is {controller.status} and inactive"
@@ -586,9 +502,7 @@ def audit_closeout(
             if claim.metadata_opaque or claim.has_producer or _claim_reserved_or_unverifiable(rec, claim):
                 continue
             parsed = tracking.parse_claim_ref(claim.ref)
-            if parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.project:
-                continue
-            if not is_proven_local_machine_alias(parsed.machine, rec):
+            if parsed is None or not target_worktree_is_proven_local(parsed, rec):
                 continue
             child_path = _local_record_path(parsed.project, parsed.worktree_id)
             if child_path is None or not child_path.is_file() or _is_reparse_or_symlink(child_path):
@@ -599,7 +513,7 @@ def audit_closeout(
                 continue
             if child.repo != parsed.project or child.worktree_id != parsed.worktree_id:
                 continue
-            at_rest, reason = _child_positively_at_rest(child)
+            at_rest, reason = _child_positively_at_rest(child, session_state_dir=state_dir)
             if at_rest:
                 findings.append(
                     CloseoutFinding(
@@ -620,9 +534,7 @@ def audit_closeout(
                 if relation.state != "active" or relation.kind != "worktree" or not relation.controller_ref:
                     continue
                 parsed = tracking.parse_claim_ref(relation.controller_ref)
-                if parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.project:
-                    continue
-                if not is_proven_local_machine_alias(parsed.machine, rec):
+                if parsed is None or not target_worktree_is_proven_local(parsed, rec):
                     continue
                 ctrl_path = _local_record_path(parsed.project, parsed.worktree_id)
                 if ctrl_path is None or not ctrl_path.is_file() or _is_reparse_or_symlink(ctrl_path):
@@ -633,7 +545,7 @@ def audit_closeout(
                     continue
                 if controller.repo != parsed.project or controller.worktree_id != parsed.worktree_id:
                     continue
-                term_ok, reason = _controller_positively_terminal(controller, rec)
+                term_ok, reason = _controller_positively_terminal(controller, rec, session_state_dir=state_dir)
                 if term_ok:
                     findings.append(
                         CloseoutFinding(
@@ -727,7 +639,10 @@ def _apply_finding(
         pre_groups = {
             sid: (claims, repairable, reason)
             for sid, claims, repairable, reason in _finalized_self_session_groups(
-                pre, session_state_dir=session_state_dir, now=now,
+                pre,
+                session_state_dir=session_state_dir,
+                now=now,
+                target_session_id=finding.session_id,
             )
         }
         pre_group = pre_groups.get(finding.session_id)
@@ -799,7 +714,7 @@ def _apply_finding(
         pre_child = tracking.load_record(child_path)
         if pre_child.repo != parsed.project or pre_child.worktree_id != parsed.worktree_id:
             return _unapplied(finding, "child ledger identity mismatch")
-        at_rest, reason = _child_positively_at_rest(pre_child)
+        at_rest, reason = _child_positively_at_rest(pre_child, session_state_dir=session_state_dir)
         if not at_rest:
             return _unapplied(finding, reason)
         parent_fence, child_fence = _record_fence(pre_parent), _record_fence(pre_child)
@@ -842,7 +757,7 @@ def _apply_finding(
         pre_ctrl = tracking.load_record(ctrl_path)
         if pre_ctrl.repo != parsed.project or pre_ctrl.worktree_id != parsed.worktree_id:
             return _unapplied(finding, "controller ledger identity mismatch")
-        term_ok, reason = _controller_positively_terminal(pre_ctrl, pre_child)
+        term_ok, reason = _controller_positively_terminal(pre_ctrl, pre_child, session_state_dir=session_state_dir)
         if not term_ok:
             return _unapplied(finding, reason)
         child_fence, ctrl_fence = _record_fence(pre_child), _record_fence(pre_ctrl)
@@ -934,9 +849,12 @@ def run_closeout_reconcile(
                     "reason": "tracking record path unavailable",
                 })
                 continue
-            actions.append(
-                _apply_finding(finding, yaml_path=Path(rec.yaml_path), session_state_dir=state_dir, now=now)
-            )
+            try:
+                actions.append(
+                    _apply_finding(finding, yaml_path=Path(rec.yaml_path), session_state_dir=state_dir, now=now)
+                )
+            except TimeoutError as exc:
+                actions.append(_unapplied(finding, f"record lock timeout: {exc}"))
 
     return {
         "schema": SCHEMA,

@@ -1,0 +1,201 @@
+"""Target-verified local machine-alias and cross-project locality helpers.
+
+Separated from :mod:`closeout_reconcile` so both ``closeout_reconcile`` and
+``prune`` share target-project registry checks and a bounded, explicitly
+invalidatable locality cache without repeating committed-config Git probes
+across ``cleanup_disposition`` and ``cross_machine_claim_count``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import stat
+import time
+from typing import Any
+
+from . import config as cfg
+from . import (
+    execution_spaces,
+    record_reporting,
+    tracking,
+    tracking_claims,
+)
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_LOCALITY_CACHE_TTL_SECONDS = 5.0
+_MAX_CACHE_ENTRIES = 512
+
+_PROJECT_REGISTRY_CACHE: dict[tuple[Any, ...], tuple[float, Any, dict[str, Any]]] = {}
+_TARGET_LOCALITY_CACHE: dict[tuple[Any, ...], tuple[float, bool]] = {}
+
+
+def clear_locality_cache() -> None:
+    """Explicitly invalidate all cached project-registry and target-locality entries."""
+    _PROJECT_REGISTRY_CACHE.clear()
+    _TARGET_LOCALITY_CACHE.clear()
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def safe_token(value: str | None) -> bool:
+    return bool(value and value not in {".", ".."} and _SAFE_TOKEN_RE.fullmatch(value))
+
+
+def local_record_path(project: str | None, worktree_id: str | None) -> Path | None:
+    if not project or not worktree_id:
+        return None
+    if not cfg._PROJECT_NAME_RE.fullmatch(project) or not safe_token(worktree_id):
+        return None
+    try:
+        tdir = cfg.project_dir(project) / "worktrees"
+        candidate = tdir / f"{worktree_id}.yaml"
+        if candidate.parent != tdir:
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def _project_registry_cached(
+    record: tracking.WorktreeRecord,
+) -> tuple[Any, dict[str, Any]] | None:
+    now = time.monotonic()
+    try:
+        proj_dir = str(cfg.project_dir(record.repo)) if record.repo else ""
+    except Exception:
+        proj_dir = ""
+    key = (
+        record.repo or "",
+        proj_dir,
+        id(execution_spaces.project_record_config),
+        id(execution_spaces.registry_for_config),
+    )
+    cached = _PROJECT_REGISTRY_CACHE.get(key)
+    if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
+        return cached[1], cached[2]
+    try:
+        receiving = execution_spaces.project_record_config(record)
+        entries = execution_spaces.registry_for_config(receiving)
+    except Exception:
+        return None
+    if len(_PROJECT_REGISTRY_CACHE) >= _MAX_CACHE_ENTRIES:
+        _PROJECT_REGISTRY_CACHE.clear()
+    _PROJECT_REGISTRY_CACHE[key] = (now, receiving, entries)
+    return receiving, entries
+
+
+def is_proven_local_machine_alias(
+    machine: str | None,
+    record: tracking.WorktreeRecord,
+) -> bool:
+    """True iff ``machine`` is proven to name this local execution space for ``record``.
+
+    Checks registered machine identities in ``record``'s project registry first
+    so a physical hostname or ``record.machine`` matching a distinct registered
+    execution space (e.g. a Windows host key observed from WSL) never bypasses
+    registry boundaries. Unregistered foreign hostnames always return False.
+    """
+    if not machine:
+        return False
+    norm = machine.strip().casefold()
+    if not norm:
+        return False
+    reg_info = _project_registry_cached(record)
+    if reg_info is not None:
+        receiving, entries = reg_info
+        if entries:
+            try:
+                from machine_transport import find_machine_entry
+
+                matched = find_machine_entry(entries, machine, reject_ambiguous=True)
+            except ValueError:
+                return False
+            except Exception:
+                matched = None
+            if matched is not None:
+                try:
+                    return bool(
+                        execution_spaces.require_owner_identity(
+                            machine, receiving, canonical_ref=False,
+                        )
+                    )
+                except (execution_spaces.ExecutionSpaceError, ValueError):
+                    return False
+    if record.execution_machine and norm == record.execution_machine.casefold():
+        return True
+    if record.machine and norm == record.machine.casefold():
+        return True
+    try:
+        ctx = record_reporting.current_context(record.repo)
+        if not getattr(ctx, "unavailable", False):
+            local_names = {
+                name.casefold()
+                for name in (ctx.machine, ctx.execution_machine, ctx.hostname)
+                if isinstance(name, str) and name.strip()
+            }
+            if norm in local_names:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def target_worktree_is_proven_local(
+    parsed: tracking_claims.ClaimRef,
+    holding_record: tracking.WorktreeRecord,
+) -> bool:
+    """True iff ``parsed`` names an existing local target record whose machine alias
+    resolves in the TARGET project's registry and shares execution locality with
+    ``holding_record``.
+    """
+    if not parsed.is_qualified or not parsed.machine or not parsed.project:
+        return False
+    path = local_record_path(parsed.project, parsed.worktree_id)
+    if path is None or not path.is_file() or is_reparse_or_symlink(path):
+        return False
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        return False
+    now = time.monotonic()
+    cache_key = (
+        holding_record.repo or "",
+        holding_record.execution_machine or holding_record.machine or "",
+        parsed.project,
+        parsed.worktree_id,
+        parsed.machine.strip().casefold(),
+        str(path),
+        mtime_ns,
+        id(execution_spaces.project_record_config),
+        id(execution_spaces.registry_for_config),
+        id(execution_spaces.require_owner_identity),
+        id(record_reporting.current_context),
+    )
+    cached = _TARGET_LOCALITY_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) <= _LOCALITY_CACHE_TTL_SECONDS:
+        return cached[1]
+    try:
+        target = tracking.load_record(path, copy_result=False)
+    except Exception:
+        return False
+    result = bool(
+        target.worktree_id == parsed.worktree_id
+        and target.repo == parsed.project
+        and is_proven_local_machine_alias(parsed.machine, target)
+        and record_reporting.same_reporter(holding_record, target)
+    )
+    if len(_TARGET_LOCALITY_CACHE) >= _MAX_CACHE_ENTRIES:
+        _TARGET_LOCALITY_CACHE.clear()
+    _TARGET_LOCALITY_CACHE[cache_key] = (now, result)
+    return result
