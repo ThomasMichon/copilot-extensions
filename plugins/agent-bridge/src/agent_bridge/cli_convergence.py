@@ -201,6 +201,8 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> bool:
     cmd = str(getattr(args, "command", "") or "")
     if cmd not in _DRY_RUN_COMMANDS:
         return False
+    if cmd in ("end", "stop") and bool(getattr(args, "bridge", False)):
+        return False
     if not convergence_enabled():
         print(
             f"[FAIL] --dry-run on {cmd} is disabled by killswitch; "

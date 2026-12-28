@@ -1,0 +1,25 @@
+{
+  "comment": "Add identity-pinned CLI/mux support to agent-bridge end/stop --bridge and agent-worktrees end-session (#17558)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

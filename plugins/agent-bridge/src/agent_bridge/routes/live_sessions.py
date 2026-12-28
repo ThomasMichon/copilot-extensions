@@ -78,6 +78,7 @@ from .live_session_shutdown import finish_live_session, router as shutdown_route
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
+from ..live_exact_end_state import claim_live_controls_fenced, live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events, register_live_session_fenced
 
 #: A running turn with no activity for longer than this reads as "stalled".
 _TURN_STALL_SECONDS = 90.0
@@ -250,6 +251,7 @@ async def register_live_session(
     from ..placement_locality import sync_resolver_locality
 
     _require_finite_start(body.process_started_at)
+    raise_if_live_end_fenced(session_id=body.session_id, worktree_id=body.worktree_id)
     db = _db(request)
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
@@ -257,7 +259,7 @@ async def register_live_session(
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     try:
         status = await asyncio.to_thread(
-            db.register_live_session, body.session_id,
+            register_live_session_fenced, db, body.session_id,
             machine=body.machine, cwd=body.cwd, worktree_id=body.worktree_id,
             repo=body.repo, branch=body.branch, pid=body.pid, role=body.role,
             driven_by=body.driven_by,
@@ -318,6 +320,7 @@ async def create_cli_mode_reservation(
             status_code=400,
             detail="worktree_id path segment and body must match",
         )
+    raise_if_live_end_fenced(worktree_id=worktree_id)
     now = time.time()
     reservation_id = db.create_cli_mode_reservation(
         worktree_id, now=now, ttl_seconds=body.ttl_seconds,
@@ -610,6 +613,7 @@ async def ingest_live_events(
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented
+    record_live_subagent_events(session_id, raw, already_seen=already_seen)
     represented(db, session_id, raw)
     apply_live_turn_state(
         db, store, session_id, raw, now=time.time(), already_seen=already_seen
@@ -725,6 +729,7 @@ async def post_live_message(
     now = time.time()
     target = db.get_live_session(session_id)
     target_session_id = target["session_id"] if target is not None else session_id
+    raise_if_live_end_fenced(session_id=target_session_id, worktree_id=target.get("worktree_id") if target else None)
     message_kind = body.kind
     expected_session_id = body.expected_session_id
     if body.plugin_readiness is not None:
@@ -747,8 +752,8 @@ async def post_live_message(
 
     from .live_inbox import enqueue_message
 
-    message_id, reason = enqueue_message(
-        request, db, session_id, body, kind=message_kind,
+    message_id, reason = await asyncio.to_thread(
+        enqueue_message, request, db, session_id, body, kind=message_kind,
         expected_session_id=expected_session_id, now=now,
     )
     duplicate = reason == "duplicate"
@@ -883,8 +888,8 @@ async def list_live_controls(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
-    rows = db.claim_live_controls(
-        target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
+    rows = await asyncio.to_thread(
+        claim_live_controls_fenced, db, target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
         **({"readiness_only": True} if readiness_only else {}),
     )
     return LiveMessageListResponse(
@@ -945,6 +950,8 @@ async def list_live_messages(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
+    if live_end_fence_active(target_session_id):
+        return LiveMessageListResponse(messages=[])
     rows = db.list_pending_live_messages(
         target_session_id, exact_native=exact_native, plugin_readiness=plugin_readiness,
     )

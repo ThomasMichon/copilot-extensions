@@ -309,7 +309,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 )
                 row = conn.execute(
                     "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at, status "
-                    "FROM live_sessions WHERE session_id=? "
+                    "FROM live_sessions WHERE session_id=? AND status != 'taken-over' "
                     "AND (? IS NULL OR pid IS NULL OR pid = ?) "
                     "AND (? IS NULL OR process_started_at IS NULL "
                     "     OR ABS(process_started_at - ?) < ?)",
