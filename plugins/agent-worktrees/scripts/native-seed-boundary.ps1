@@ -122,10 +122,19 @@ function Write-AwFailureTelemetry {
             $ConfigRoot
         } elseif ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
             $env:AGENT_WORKTREES_CONFIG_DIR
-        } elseif ($env:USERPROFILE) {
-            Join-Path $env:USERPROFILE '.agent-worktrees'
         } else {
-            Join-Path $HOME '.agent-worktrees'
+            $_fpHelper = @(
+                (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+                (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+            ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($_fpHelper) {
+                . $_fpHelper
+                Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+            } elseif ($env:USERPROFILE) {
+                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+            } else {
+                Join-Path $HOME '.agent-worktrees' # footprint-path: allow standalone-fallback
+            }
         }
         $configPath = Join-Path $base 'telemetry.json'
         if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
