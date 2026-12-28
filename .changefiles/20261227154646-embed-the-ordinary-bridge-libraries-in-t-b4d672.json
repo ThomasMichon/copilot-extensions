@@ -1,0 +1,17 @@
+{
+  "comment": "Embed the ordinary Bridge libraries in the published source application without changing legacy packaging",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

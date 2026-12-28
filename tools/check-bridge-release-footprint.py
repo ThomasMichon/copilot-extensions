@@ -265,7 +265,9 @@ def main() -> int:
         print(f"run={str(run).lower()}")
         return 0
     listing = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--", BRIDGE, INSTALLER_ENGINE],
+        # Source-app embedding resolves vendored names against the canonical inventory.
+        ["git", "ls-files", "-z", "--cached", "--", BRIDGE, INSTALLER_ENGINE,
+         ":(glob)libs/*/pyproject.toml"],
         cwd=ROOT, check=True, capture_output=True, text=True,
     ).stdout
     tracked = [path for path in listing.split("\0") if path]
