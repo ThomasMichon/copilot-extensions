@@ -119,7 +119,7 @@ def _checkout_origin_slug(harness: Path) -> str | None:
     def run(*args: str) -> str | None:
         result = subprocess.run(
             [*command, *args], env=env, capture_output=True, encoding="utf-8",
-            timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # headless-guard: allow standalone knowledge_composition asset cannot import agent_procutil
         )
         return result.stdout if result.returncode == 0 else None
 
