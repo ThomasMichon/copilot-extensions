@@ -396,3 +396,24 @@ def test_disabled_hashed_duplicate_requires_valid_canonical_replacement(tmp_path
     foreign_report = pivots.scan_pivot_registry(foreign_dir, materialize=False, activation_report=disabled_activation)
     reasons_foreign = {Path(f.entry).name: f.reason for f in foreign_report.findings}
     assert reasons_foreign["sample.95a04d7c2907.json"] == "not-enabled"
+
+    # 4. Canonical has relative plugin_root or non-scalar schema_version: scan succeeds and hashed stays not-enabled.
+    bad_root_dir = tmp_path / "bad-root"
+    bad_root_dir.mkdir()
+    (bad_root_dir / "sample.95a04d7c2907.json").write_text(v3_pointer, encoding="utf-8")
+    (bad_root_dir / "sample.json").write_text(
+        json.dumps({"schema_version": 3, "plugin": source, "plugin_root": "relative/plugin", "template": "sample.json"}),
+        encoding="utf-8",
+    )
+    bad_root_report = pivots.scan_pivot_registry(bad_root_dir, materialize=False, activation_report=disabled_activation)
+    assert {Path(f.entry).name: f.reason for f in bad_root_report.findings}["sample.95a04d7c2907.json"] == "not-enabled"
+
+    bad_schema_dir = tmp_path / "bad-schema"
+    bad_schema_dir.mkdir()
+    (bad_schema_dir / "sample.95a04d7c2907.json").write_text(v3_pointer, encoding="utf-8")
+    (bad_schema_dir / "sample.json").write_text(
+        json.dumps({"schema_version": [3], "plugin": source, "plugin_root": str(root.resolve()), "template": "sample.json"}),
+        encoding="utf-8",
+    )
+    bad_schema_report = pivots.scan_pivot_registry(bad_schema_dir, materialize=False, activation_report=disabled_activation)
+    assert {Path(f.entry).name: f.reason for f in bad_schema_report.findings}["sample.95a04d7c2907.json"] == "not-enabled"

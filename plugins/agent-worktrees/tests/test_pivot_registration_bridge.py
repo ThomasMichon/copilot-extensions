@@ -243,3 +243,19 @@ def test_disabled_not_enabled_warning_is_debug_only_and_prunes_only_verified_has
     assert [f.reason for f in alone_report.findings] == ["not-enabled"]
     assert pivots.prune_stale_entries(alone_report, base=alone_dir, apply=True) == []
     assert sole.exists()
+
+    # Relative plugin_root or non-scalar schema_version in canonical does not crash or prune the hashed entry.
+    for case, canonical_doc in (
+        ("relative-root", {"schema_version": 3, "plugin": source, "plugin_root": "relative/plugin", "template": "sample.json"}),
+        ("list-schema", {"schema_version": [3], "plugin": source, "plugin_root": str(root.resolve()), "template": "sample.json"}),
+    ):
+        case_dir = tmp_path / case
+        case_dir.mkdir()
+        case_hashed = case_dir / "sample.95a04d7c2907.json"
+        case_hashed.write_text(v3_pointer, encoding="utf-8")
+        (case_dir / "sample.json").write_text(json.dumps(canonical_doc), encoding="utf-8")
+        case_report = pivots.scan_pivot_registry(case_dir, materialize=False, activation_report=disabled_activation)
+        assert {Path(f.entry).name: f.reason for f in case_report.findings}["sample.95a04d7c2907.json"] == "not-enabled"
+        pruned_case = pivots.prune_stale_entries(case_report, base=case_dir, apply=True)
+        assert not any(Path(str(item["entry"])).name == "sample.95a04d7c2907.json" and item["removed"] for item in pruned_case)
+        assert case_hashed.exists()

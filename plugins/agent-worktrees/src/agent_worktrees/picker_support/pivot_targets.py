@@ -275,7 +275,8 @@ def _owned_pointer_identity(existing: object) -> tuple[str, str] | None:
         return None
     if set(existing) == _MANAGED_BRIDGE_KEYS:
         return existing["plugin"], existing["template"]
-    if existing.get("schema_version") in _MIGRATABLE_SCHEMA_VERSIONS:
+    schema = existing.get("schema_version")
+    if type(schema) is int and schema in _MIGRATABLE_SCHEMA_VERSIONS:
         return existing["plugin"], existing["template"]
     return None
 
@@ -297,16 +298,26 @@ def _has_canonical_replacement(
         existing = _read_json(canonical)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    if _owned_pointer_identity(existing) != (source, template_name) or not isinstance(existing, dict):
+    if not isinstance(existing, dict):
         return False
     if set(existing) == _MANAGED_BRIDGE_KEYS:
-        return True
+        return _owned_pointer_identity(existing) == (source, template_name)
+    schema = existing.get("schema_version")
+    if type(schema) is not int or schema not in _MIGRATABLE_SCHEMA_VERSIONS:
+        return False
+    if _owned_pointer_identity(existing) != (source, template_name):
+        return False
     raw_root = existing.get("plugin_root")
     if not isinstance(raw_root, str) or not raw_root.strip():
         return False
-    if existing.get("schema_version") == MANAGED_SCHEMA_VERSION:
+    try:
+        if not Path(raw_root).expanduser().is_absolute():
+            return False
+    except (OSError, ValueError):
+        return False
+    if schema == MANAGED_SCHEMA_VERSION:
         return set(existing) == {"schema_version", "plugin", "plugin_root", "template"}
-    return existing.get("schema_version") == 2
+    return schema == 2
 
 
 def _publish_managed_pointer(
