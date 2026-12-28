@@ -67,6 +67,7 @@ def _publication_source(root: Path) -> str:
         "function Stop-ScheduledTask { throw 'task stop forbidden' }\n"
         + _function("Publish-RuntimeHelperFile")
         + _function("Write-BridgeServiceLauncher")
+        + _function("Test-BridgeTaskDisabled")
         + _function("Ensure-ScheduledTask")
         + "\nEnsure-ScheduledTask -RefreshLauncher\n"
     )
@@ -426,6 +427,7 @@ def test_service_task_only_operations_retain_startup_without_uv(
         "function Get-PayloadHash { 'fixture' }; function Ensure-RuntimeSlotRetention {}\n"
         "function Enter-InstallLock { $true }; function Exit-InstallLock {}\n"
         + _function("Register-ScheduledTask_")
+        + _function("Test-BridgeTaskDisabled")
         + _function("Ensure-ScheduledTask")
         + _function("Invoke-Provision")
         + "\nif ($operation -eq 'schedule') { Ensure-ScheduledTask } else { Invoke-Provision }\n"

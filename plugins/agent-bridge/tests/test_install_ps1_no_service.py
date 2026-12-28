@@ -150,6 +150,7 @@ def _lifecycle_source(
         "Invoke-ServingRuntimeReconcile", "Test-ActiveIsForward", "Write-UpdateMarker",
         "Clear-UpdateMarker", "Get-ActiveSignature", "Get-RunningProcess",
         "Invoke-UpdateStart", "Invoke-UpdateDrainStop", "Invoke-VersionedGc",
+        "Get-BridgeScheduledTask",
     )
     for name in service_functions:
         stubs[name] = (
@@ -168,7 +169,8 @@ def _lifecycle_source(
         "function Write-Warn {}\nfunction Write-Fail { throw $args[0] }\n"
         + "\n".join(f"function {name} {{ {body} }}" for name, body in stubs.items())
         + "\nfunction Test-SlotContentCurrent { $script:checks++; return " + current + " }\n"
-        + _extract_function(f"Invoke-{action}")
+        + _extract_function("Test-BridgeTaskDisabled")
+        + "\n" + _extract_function(f"Invoke-{action}")
         + f"\ntry {{ Invoke-{action} }} finally {{\n"
         + "ConvertTo-Json -InputObject @($events) -Compress\n}\n"
     )
