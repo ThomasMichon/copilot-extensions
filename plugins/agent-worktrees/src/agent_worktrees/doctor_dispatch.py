@@ -15,6 +15,9 @@ def dispatch_targeted(args: argparse.Namespace) -> int | None:
     ):
         from .ownership_doctor import targeted_doctor
         return targeted_doctor(args)
+    if getattr(args, "reconcile_closeout", False) or getattr(args, "closeout_worktree", None) is not None:
+        from .closeout_reconcile import targeted_doctor
+        return targeted_doctor(args)
     if getattr(args, "agenda", None) is not None or any(
         getattr(args, "agenda_" + field, None) is not None
         for field in ("source_home", "export_home", "lane", "store_id", "operation_id", "expected_revision")

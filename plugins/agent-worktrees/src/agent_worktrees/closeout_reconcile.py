@@ -1,0 +1,794 @@
+"""Targeted closeout reconciliation for finalized and at-rest worktrees.
+
+Provides ``agent-worktrees doctor --reconcile-closeout`` (report-only by
+default; opt-in ``--fix``) to safely settle residual local blockers once
+positive closeout and inactivity evidence is verified under per-record locks:
+
+1. **Alias-equivalent finalized self-session claims** — releases grouped
+   duplicate self-session claims on ``finalized`` records when every machine
+   key is a proven local alias for this execution space, zero claims in the
+   group are opaque/producer-owned/reserved, liveness probes confirm no active
+   process/mux, and session expiry, explicit conclusion, or verified absent
+   session directory is established.
+2. **Cached terminal PR claims** — delegates to
+   :func:`terminal_claim_reconcile.release_cached_terminal_pr_claims`.
+3. **Settled local child ``worktree:`` claims** — settles an outbound local
+   worktree claim once the target child record is positively verified
+   finalized/archived, clean, follow-up-free, handoff-free, obligation-free,
+   and inactive under deterministic dual-record locks.
+4. **Terminal local controller relations** — ends an active worktree
+   controller relation via :func:`tracking_controller_relations.end_controller_relation`
+   once the controller worktree is positively verified finalized/archived and
+   inactive under deterministic dual-record locks.
+
+Also exposes :func:`target_worktree_is_proven_local` so :mod:`prune` does not
+misclassify a local legacy-hostname worktree claim as cross-machine (``XM1``).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any
+
+from . import config as cfg
+from . import (
+    execution_spaces,
+    git_ops,
+    installer as inst,
+    obligations,
+    output,
+    record_reporting,
+    session_lease,
+    session_liveness,
+    sessions,
+    terminal_claim_reconcile,
+    tracking,
+    tracking_claims,
+    tracking_controller_relations as ctrl,
+)
+
+SCHEMA = "agent-worktrees.closeout-reconcile.v1"
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_OTHER_PASSES = (
+    "agenda", "agenda_source_home", "agenda_export_home", "agenda_lane",
+    "agenda_store_id", "agenda_operation_id", "agenda_expected_revision",
+    "stitch_ownership", "worktree_id", "stitch_max_sessions", "stitch_max_bytes_mb",
+    "repair_orphaned_owner", "repair_foreign_session", "session_id", "new_head",
+    "recovery_report", "repair_machine_record", "from_machine", "to_machine",
+    "guest_distribution", "repair_creation", "seed_id", "repair_record",
+    "bound_agent_end_field", "gc_sessions", "prune_pivots", "apply_daemon_health",
+)
+
+
+@dataclass(frozen=True)
+class CloseoutFinding:
+    """One closeout-reconciliation finding for a local worktree record."""
+
+    worktree_id: str
+    repo: str
+    status: str
+    kind: str
+    repairable: bool
+    detail: str
+    target_ref: str | None = None
+    session_id: str | None = None
+    claim_refs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "worktree_id": self.worktree_id,
+            "repo": self.repo,
+            "status": self.status,
+            "kind": self.kind,
+            "repairable": self.repairable,
+            "detail": self.detail,
+            "target_ref": self.target_ref,
+            "session_id": self.session_id,
+            "claim_refs": list(self.claim_refs),
+        }
+
+
+def add_doctor_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reconcile-closeout",
+        action="store_true",
+        dest="reconcile_closeout",
+        help="Audit finalized/at-rest worktrees for residual alias-equivalent "
+        "self-session claims, cached terminal PR claims, settled local child "
+        "worktree claims, and terminal controller relations (report-only by "
+        "default; combine with --fix to settle proven items).",
+    )
+    parser.add_argument(
+        "--closeout-worktree",
+        metavar="WORKTREE_ID",
+        default=None,
+        help="With --reconcile-closeout: inspect or reconcile one exact worktree ID.",
+    )
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _safe_token(value: str | None) -> bool:
+    return bool(
+        value
+        and value not in {".", ".."}
+        and "/" not in value
+        and "\\" not in value
+        and "\x00" not in value
+        and Path(value).name == value
+    )
+
+
+def is_proven_local_machine_alias(
+    machine: str,
+    record: tracking.WorktreeRecord,
+) -> bool:
+    """Return True only when ``machine`` positively identifies this local host.
+
+    Unlike ``historical_owner_is_local`` (which accepts arbitrary unregistered
+    strings on locally proven records), this requires positive alias
+    equivalence: exact match with the record's execution machine, match with
+    the live local ``LocalExecutionContext`` (``machine``, ``execution_machine``,
+    or ``hostname``), or a configured machine-registry entry resolving to this
+    local execution space. Unregistered foreign hostnames always return False.
+    """
+    if not machine:
+        return False
+    norm = machine.strip().casefold()
+    if not norm:
+        return False
+    if record.execution_machine and norm == record.execution_machine.casefold():
+        return True
+    if record.machine and norm == record.machine.casefold():
+        return True
+    try:
+        ctx = record_reporting.current_context(record.repo)
+        if not getattr(ctx, "unavailable", False):
+            local_names = {
+                name.casefold()
+                for name in (ctx.machine, ctx.execution_machine, ctx.hostname)
+                if isinstance(name, str) and name.strip()
+            }
+            if norm in local_names:
+                return True
+    except Exception:
+        pass
+    try:
+        from machine_transport import find_machine_entry
+
+        receiving = execution_spaces.project_record_config(record)
+        entries = execution_spaces.registry_for_config(receiving)
+        if find_machine_entry(entries, machine, reject_ambiguous=True) is not None:
+            return bool(
+                execution_spaces.require_owner_identity(machine, receiving, canonical_ref=False)
+            )
+    except Exception:
+        pass
+    return False
+
+
+def _local_record_path(project: str | None, worktree_id: str | None) -> Path | None:
+    if not project or not worktree_id:
+        return None
+    if not cfg._PROJECT_NAME_RE.fullmatch(project) or not _safe_token(worktree_id):
+        return None
+    try:
+        tdir = cfg.project_dir(project) / "worktrees"
+        candidate = tdir / f"{worktree_id}.yaml"
+        if candidate.parent != tdir:
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def target_worktree_is_proven_local(
+    parsed: tracking_claims.ClaimRef,
+    holding_record: tracking.WorktreeRecord,
+) -> bool:
+    """True iff a qualified worktree claim ref names an existing local record on a proven alias."""
+    if not parsed.is_qualified or not parsed.machine or not parsed.project:
+        return False
+    if not is_proven_local_machine_alias(parsed.machine, holding_record):
+        return False
+    path = _local_record_path(parsed.project, parsed.worktree_id)
+    if path is None or not path.is_file() or _is_reparse_or_symlink(path):
+        return False
+    try:
+        target = tracking.load_record(path, copy_result=False)
+    except Exception:
+        return False
+    return target.worktree_id == parsed.worktree_id and target.repo == parsed.project
+
+
+def _worktree_positively_inactive(record: tracking.WorktreeRecord) -> tuple[bool, str]:
+    try:
+        live = sessions.verify_worktree_active(record, strict=True)
+    except Exception as exc:
+        return False, f"liveness probe failed: {exc}"
+    if not live.probes_ok:
+        return False, "liveness probes incomplete"
+    if live.active:
+        return False, "worktree has active session/mux process"
+    return True, ""
+
+
+def _session_positively_inactive(session_id: str) -> tuple[bool, str]:
+    try:
+        state = session_liveness.session_liveness(session_id)
+    except Exception as exc:
+        return False, f"session liveness check failed: {exc}"
+    status = str(getattr(state, "state", "") or "").strip().lower()
+    if status in ("live", "active", "running", "unknown", "error"):
+        return False, f"session {session_id} liveness is {status!r}"
+    return True, ""
+
+
+def _session_dir_positively_absent(
+    session_id: str,
+    *,
+    session_state_dir: Path,
+) -> bool:
+    if not _safe_token(session_id):
+        return False
+    if not session_state_dir.is_dir() or _is_reparse_or_symlink(session_state_dir):
+        return False
+    try:
+        os.listdir(session_state_dir)
+    except OSError:
+        return False
+    target = session_state_dir / session_id
+    return not target.exists() and not target.is_symlink()
+
+
+def _finalized_self_session_groups(
+    record: tracking.WorktreeRecord,
+    *,
+    session_state_dir: Path,
+    now: float | None = None,
+) -> list[tuple[str, list[tracking_claims.ResourceClaim], bool, str]]:
+    """Return ``(session_id, claims, repairable, reason)`` for finalized self-session groups."""
+    if record.status != "finalized":
+        return []
+    grouped: dict[str, list[tracking_claims.ResourceClaim]] = {}
+    for claim in record.resources:
+        if claim.kind != "session" or not (claim.is_live or claim.is_unsettled):
+            continue
+        parsed = tracking.parse_claim_ref(claim.ref)
+        if (
+            parsed is None
+            or not parsed.is_qualified
+            or not parsed.session
+            or parsed.project != record.repo
+            or parsed.worktree_id != record.worktree_id
+        ):
+            continue
+        if record.session_entry(parsed.session) is None:
+            continue
+        grouped.setdefault(parsed.session, []).append(claim)
+
+    results: list[tuple[str, list[tracking_claims.ResourceClaim], bool, str]] = []
+    if not grouped:
+        return results
+
+    wt_inactive, wt_reason = _worktree_positively_inactive(record)
+    for sid, claims in sorted(grouped.items()):
+        # Group-atomic safety: any opaque, producer-owned, reserved, or non-alias claim vetoes the whole group.
+        if any(c.metadata_opaque or c.has_producer or c.handoff_bundle for c in claims):
+            results.append((sid, claims, False, "group contains opaque, producer-owned, or reserved claim"))
+            continue
+        non_local = [
+            c.ref for c in claims
+            if (p := tracking.parse_claim_ref(c.ref)) is None
+            or not p.machine
+            or not is_proven_local_machine_alias(p.machine, record)
+        ]
+        if non_local:
+            results.append((sid, claims, False, f"unproven machine alias in claim(s): {', '.join(non_local)}"))
+            continue
+        if not wt_inactive:
+            results.append((sid, claims, False, wt_reason))
+            continue
+        sess_inactive, sess_reason = _session_positively_inactive(sid)
+        if not sess_inactive:
+            results.append((sid, claims, False, sess_reason))
+            continue
+
+        entry = record.session_entry(sid)
+        concluded = entry is not None and entry.state in tracking._CONCLUDED_SESSION_STATES
+        all_expired = all(
+            session_lease.session_expired(sid, session_lease.ttl_for(record, c.state), now=now) is True
+            for c in claims
+        )
+        dir_absent = _session_dir_positively_absent(sid, session_state_dir=session_state_dir)
+        if concluded and entry is not None:
+            results.append((sid, claims, True, f"finalized self-session {sid} is {entry.state} and inactive"))
+        elif all_expired:
+            results.append((sid, claims, True, f"finalized self-session {sid} lease expired and inactive"))
+        elif dir_absent:
+            results.append((sid, claims, True, f"finalized self-session {sid} directory absent and inactive"))
+        else:
+            results.append((sid, claims, False, f"finalized self-session {sid} is neither expired, concluded, nor absent"))
+    return results
+
+
+def _child_positively_at_rest(
+    child: tracking.WorktreeRecord,
+) -> tuple[bool, str]:
+    if child.status not in ("finalized", "archived"):
+        return False, f"child status is {child.status!r}, not finalized/archived"
+    if tracking_claims.effective_open_follow_up_count(child) > 0:
+        return False, "child has open follow-up(s)"
+    if any(h.state == "pending" for h in (child.handoffs or ())):
+        return False, "child has pending handoff(s)"
+    if any(c.is_unsettled and c.kind != "session" for c in (child.resources or ())):
+        return False, "child holds unsettled non-session claim(s)"
+    if any(p.state not in ("merged", "closed", "abandoned") for p in (child.prs or ())):
+        return False, "child has non-terminal tracked PR(s)"
+    inactive, reason = _worktree_positively_inactive(child)
+    if not inactive:
+        return False, reason
+    if child.worktree_path and Path(child.worktree_path).is_dir():
+        try:
+            if not git_ops.is_clean(cwd=child.worktree_path):
+                return False, "child checkout has uncommitted/untracked changes"
+        except Exception as exc:
+            return False, f"cannot verify child checkout cleanliness: {exc}"
+    return True, f"child {child.repo}/{child.worktree_id} is {child.status}, clean, and inactive"
+
+
+def _controller_positively_terminal(
+    controller: tracking.WorktreeRecord,
+    child: tracking.WorktreeRecord,
+) -> tuple[bool, str]:
+    if controller.status not in ("finalized", "archived"):
+        return False, f"controller status is {controller.status!r}"
+    if any(h.state == "pending" for h in (controller.handoffs or ())):
+        return False, "controller has pending handoff(s)"
+    for claim in controller.resources or ():
+        if claim.kind != "worktree" or not claim.is_unsettled:
+            continue
+        parsed = tracking.parse_claim_ref(claim.ref)
+        if parsed is not None and parsed.project == child.repo and parsed.worktree_id == child.worktree_id:
+            return False, "controller still holds an active outbound claim on this child"
+    inactive, reason = _worktree_positively_inactive(controller)
+    if not inactive:
+        return False, reason
+    return True, f"controller {controller.repo}/{controller.worktree_id} is {controller.status} and inactive"
+
+
+def audit_closeout(
+    records: Iterable[tracking.WorktreeRecord],
+    *,
+    worktree_id: str | None = None,
+    session_state_dir: Path | None = None,
+    now: float | None = None,
+) -> list[CloseoutFinding]:
+    """Read-only closeout audit across local non-archived records."""
+    state_dir = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
+    selected = [
+        rec for rec in records
+        if rec.status != "archived" and (worktree_id is None or rec.worktree_id == worktree_id)
+    ]
+    findings: list[CloseoutFinding] = []
+
+    for rec in selected:
+        # 1. Finalized self-session claim groups
+        for sid, claims, repairable, reason in _finalized_self_session_groups(
+            rec, session_state_dir=state_dir, now=now,
+        ):
+            findings.append(
+                CloseoutFinding(
+                    worktree_id=rec.worktree_id,
+                    repo=rec.repo,
+                    status=rec.status,
+                    kind="finalized-self-session-claims",
+                    repairable=repairable,
+                    detail=reason,
+                    session_id=sid,
+                    claim_refs=tuple(c.ref for c in claims),
+                )
+            )
+
+        # 2. Cached terminal PR claims (provider-confirmed only)
+        terminal_ids = terminal_claim_reconcile._terminal_pr_identities(rec)
+        if terminal_ids:
+            stale_prs = [
+                c.ref for c in rec.resources
+                if c.kind == "pr"
+                and c.is_live
+                and tracking_claims.decanonicalize_ref(c.ref, expected_kinds=frozenset({"pr"}))
+                .strip().rstrip("/").lower() in terminal_ids
+            ]
+            if stale_prs:
+                findings.append(
+                    CloseoutFinding(
+                        worktree_id=rec.worktree_id,
+                        repo=rec.repo,
+                        status=rec.status,
+                        kind="cached-terminal-pr-claims",
+                        repairable=True,
+                        detail=f"{len(stale_prs)} live PR claim(s) backed by provider-confirmed terminal PR(s)",
+                        claim_refs=tuple(stale_prs),
+                    )
+                )
+
+        # 3. Settled local child worktree claims
+        for claim in rec.resources:
+            if claim.kind != "worktree" or not claim.is_unsettled:
+                continue
+            if claim.metadata_opaque or claim.has_producer or claim.handoff_bundle:
+                continue
+            parsed = tracking.parse_claim_ref(claim.ref)
+            if parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.project:
+                continue
+            if not is_proven_local_machine_alias(parsed.machine, rec):
+                continue
+            child_path = _local_record_path(parsed.project, parsed.worktree_id)
+            if child_path is None or not child_path.is_file() or _is_reparse_or_symlink(child_path):
+                continue
+            try:
+                child = tracking.load_record(child_path, copy_result=False)
+            except Exception:
+                continue
+            at_rest, reason = _child_positively_at_rest(child)
+            if at_rest:
+                findings.append(
+                    CloseoutFinding(
+                        worktree_id=rec.worktree_id,
+                        repo=rec.repo,
+                        status=rec.status,
+                        kind="settled-child-worktree-claim",
+                        repairable=True,
+                        detail=reason,
+                        target_ref=claim.ref,
+                        claim_refs=(claim.ref,),
+                    )
+                )
+
+        # 4. Terminal local controller relations
+        if not rec.controller_metadata_opaque:
+            for relation in rec.controllers or ():
+                if relation.state != "active" or relation.kind != "worktree" or not relation.controller_ref:
+                    continue
+                parsed = tracking.parse_claim_ref(relation.controller_ref)
+                if parsed is None or not parsed.is_qualified or not parsed.machine or not parsed.project:
+                    continue
+                if not is_proven_local_machine_alias(parsed.machine, rec):
+                    continue
+                ctrl_path = _local_record_path(parsed.project, parsed.worktree_id)
+                if ctrl_path is None or not ctrl_path.is_file() or _is_reparse_or_symlink(ctrl_path):
+                    continue
+                try:
+                    controller = tracking.load_record(ctrl_path, copy_result=False)
+                except Exception:
+                    continue
+                term_ok, reason = _controller_positively_terminal(controller, rec)
+                if term_ok:
+                    findings.append(
+                        CloseoutFinding(
+                            worktree_id=rec.worktree_id,
+                            repo=rec.repo,
+                            status=rec.status,
+                            kind="terminal-controller-relation",
+                            repairable=True,
+                            detail=reason,
+                            target_ref=relation.controller_ref,
+                            session_id=relation.controller_session_id,
+                        )
+                    )
+
+    return findings
+
+
+def _write_backup_and_audit(
+    yaml_path: Path,
+    original_bytes: bytes,
+    *,
+    action: str,
+    detail: str,
+    worktree_id: str,
+) -> dict[str, str]:
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    digest = hashlib.sha256(original_bytes).hexdigest()[:12]
+    audit_dir = yaml_path.parent / worktree_id / "closeout-reconcile-audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = audit_dir / f"{stamp}-{digest}.yaml.bak"
+    backup_path.write_bytes(original_bytes)
+    entry = {
+        "schema": SCHEMA,
+        "at": now.isoformat(),
+        "worktree_id": worktree_id,
+        "action": action,
+        "detail": detail,
+        "backup": str(backup_path),
+        "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
+    }
+    audit_log = audit_dir / "audit.jsonl"
+    with audit_log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    return {"backup": str(backup_path), "audit_log": str(audit_log)}
+
+
+def _lock_ordered(stack: ExitStack, *paths: Path) -> None:
+    ordered = sorted({p.resolve() for p in paths}, key=lambda p: os.path.normcase(str(p)))
+    for lock_target in ordered:
+        stack.enter_context(tracking._RecordLock(lock_target, require_sidecar=True))
+
+
+def _apply_finding(
+    finding: CloseoutFinding,
+    *,
+    yaml_path: Path,
+    session_state_dir: Path,
+    now: float | None = None,
+) -> dict[str, Any]:
+    if finding.kind == "finalized-self-session-claims" and finding.session_id:
+        with tracking._RecordLock(yaml_path, require_sidecar=True):
+            rec = tracking.load_record(yaml_path)
+            try:
+                execution_spaces.require_project_record_mutation(rec)
+            except execution_spaces.ExecutionSpaceError as exc:
+                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+            groups = {
+                sid: (claims, repairable, reason)
+                for sid, claims, repairable, reason in _finalized_self_session_groups(
+                    rec, session_state_dir=session_state_dir, now=now,
+                )
+            }
+            group = groups.get(finding.session_id)
+            if group is None or not group[1]:
+                return {
+                    "worktree_id": finding.worktree_id,
+                    "kind": finding.kind,
+                    "applied": False,
+                    "reason": group[2] if group is not None else "self-session claim group no longer qualifies",
+                }
+            original = yaml_path.read_bytes()
+            audit = _write_backup_and_audit(
+                yaml_path, original, action=finding.kind,
+                detail=f"release {len(group[0])} finalized self-session claim(s) for {finding.session_id}",
+                worktree_id=rec.worktree_id,
+            )
+            for claim in group[0]:
+                claim.state = obligations.RELEASED
+            tracking.save_record(rec, yaml_path)
+            return {
+                "worktree_id": rec.worktree_id,
+                "kind": finding.kind,
+                "applied": True,
+                "released_count": len(group[0]),
+                **audit,
+            }
+
+    if finding.kind == "cached-terminal-pr-claims":
+        with tracking._RecordLock(yaml_path, require_sidecar=True):
+            rec = tracking.load_record(yaml_path)
+            try:
+                execution_spaces.require_project_record_mutation(rec)
+            except execution_spaces.ExecutionSpaceError as exc:
+                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+            original = yaml_path.read_bytes()
+            released = terminal_claim_reconcile.release_cached_terminal_pr_claims(rec)
+            if not released:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "no terminal PR claims remained"}
+            audit = _write_backup_and_audit(
+                yaml_path, original, action=finding.kind,
+                detail=f"release cached terminal PR claim(s): {', '.join(released)}",
+                worktree_id=rec.worktree_id,
+            )
+            tracking.save_record(rec, yaml_path)
+            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "released": released, **audit}
+
+    if finding.kind == "settled-child-worktree-claim" and finding.target_ref:
+        parsed = tracking.parse_claim_ref(finding.target_ref)
+        child_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
+        if parsed is None or child_path is None or not child_path.is_file() or _is_reparse_or_symlink(child_path):
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "child record absent"}
+        with ExitStack() as stack:
+            _lock_ordered(stack, yaml_path, child_path)
+            rec = tracking.load_record(yaml_path)
+            try:
+                execution_spaces.require_project_record_mutation(rec)
+            except execution_spaces.ExecutionSpaceError as exc:
+                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+            child = tracking.load_record(child_path)
+            at_rest, reason = _child_positively_at_rest(child)
+            if not at_rest:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+            target_claims = [
+                c for c in rec.resources
+                if c.kind == "worktree" and c.ref == finding.target_ref and c.is_unsettled
+                and not (c.metadata_opaque or c.has_producer or c.handoff_bundle)
+            ]
+            if not target_claims:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "claim already settled"}
+            original = yaml_path.read_bytes()
+            audit = _write_backup_and_audit(
+                yaml_path, original, action=finding.kind,
+                detail=f"settle local child worktree claim {finding.target_ref}",
+                worktree_id=rec.worktree_id,
+            )
+            for claim in target_claims:
+                claim.state = obligations.RELEASED
+            tracking.save_record(rec, yaml_path)
+            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
+
+    if finding.kind == "terminal-controller-relation" and finding.target_ref:
+        parsed = tracking.parse_claim_ref(finding.target_ref)
+        ctrl_path = _local_record_path(parsed.project, parsed.worktree_id) if parsed else None
+        if parsed is None or ctrl_path is None or not ctrl_path.is_file() or _is_reparse_or_symlink(ctrl_path):
+            return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller record absent"}
+        with ExitStack() as stack:
+            _lock_ordered(stack, yaml_path, ctrl_path)
+            rec = tracking.load_record(yaml_path)
+            try:
+                execution_spaces.require_project_record_mutation(rec)
+            except execution_spaces.ExecutionSpaceError as exc:
+                return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": str(exc)}
+            if rec.controller_metadata_opaque:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller metadata opaque"}
+            controller = tracking.load_record(ctrl_path)
+            term_ok, reason = _controller_positively_terminal(controller, rec)
+            if not term_ok:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": reason}
+            active_match = any(
+                r.state == "active" and r.controller_ref == finding.target_ref
+                for r in (rec.controllers or ())
+            )
+            if not active_match:
+                return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": False, "reason": "controller relation already ended"}
+            original = yaml_path.read_bytes()
+            audit = _write_backup_and_audit(
+                yaml_path, original, action=finding.kind,
+                detail=f"end terminal controller relation {finding.target_ref}",
+                worktree_id=rec.worktree_id,
+            )
+            ctrl.end_controller_relation(
+                rec,
+                controller_ref=finding.target_ref,
+                controller_session_id=finding.session_id,
+                save=False,
+            )
+            tracking.save_record(rec, yaml_path)
+            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
+
+    return {"worktree_id": finding.worktree_id, "kind": finding.kind, "applied": False, "reason": "unsupported finding"}
+
+
+def _load_all_local_records(project_hint: str | None) -> list[tracking.WorktreeRecord]:
+    seen: set[str] = set()
+    records: list[tracking.WorktreeRecord] = []
+    project_names: list[str] = []
+    if project_hint:
+        project_names.append(project_hint)
+    try:
+        reg = inst.read_projects_registry()
+        for name in sorted((reg.get("projects") or {}).keys()):
+            if isinstance(name, str) and cfg._PROJECT_NAME_RE.fullmatch(name) and name not in project_names:
+                project_names.append(name)
+    except Exception:
+        pass
+    for proj in project_names:
+        try:
+            tdir = cfg.project_dir(proj) / "worktrees"
+        except Exception:
+            continue
+        if not tdir.is_dir():
+            continue
+        key = str(tdir.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            records.extend(tracking.list_records(tdir))
+        except Exception:
+            continue
+    return records
+
+
+def run_closeout_reconcile(
+    *,
+    project: str | None = None,
+    worktree_id: str | None = None,
+    apply: bool = False,
+    session_state_dir: Path | None = None,
+    records: list[tracking.WorktreeRecord] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    state_dir = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
+    loaded = records if records is not None else _load_all_local_records(project)
+    by_key = {(rec.repo, rec.worktree_id): rec for rec in loaded if rec.status != "archived"}
+    findings = audit_closeout(loaded, worktree_id=worktree_id, session_state_dir=state_dir, now=now)
+
+    actions: list[dict[str, Any]] = []
+    if apply:
+        for finding in findings:
+            if not finding.repairable:
+                continue
+            rec = by_key.get((finding.repo, finding.worktree_id))
+            if rec is None or not rec.yaml_path:
+                actions.append({
+                    "worktree_id": finding.worktree_id,
+                    "kind": finding.kind,
+                    "applied": False,
+                    "reason": "tracking record path unavailable",
+                })
+                continue
+            actions.append(
+                _apply_finding(finding, yaml_path=Path(rec.yaml_path), session_state_dir=state_dir, now=now)
+            )
+
+    return {
+        "schema": SCHEMA,
+        "mode": "fix" if apply else "report",
+        "worktree_id": worktree_id,
+        "findings": [f.to_dict() for f in findings],
+        "repairable_count": sum(1 for f in findings if f.repairable),
+        "applied_count": sum(1 for a in actions if a.get("applied")),
+        "actions": actions,
+    }
+
+
+def targeted_doctor(args: argparse.Namespace) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    if not getattr(args, "reconcile_closeout", False):
+        msg = "--closeout-worktree requires --reconcile-closeout"
+        if json_mode:
+            output._json_output({"schema": SCHEMA, "ok": False, "error": msg})
+        else:
+            output.err(msg)
+        return 1
+    for field in _OTHER_PASSES:
+        val = getattr(args, field, None)
+        if val is not None and val is not False:
+            msg = f"--reconcile-closeout cannot be combined with --{field.replace('_', '-')}"
+            if json_mode:
+                output._json_output({"schema": SCHEMA, "ok": False, "error": msg})
+            else:
+                output.err(msg)
+            return 1
+    try:
+        proj = cfg.project_name()
+    except Exception:
+        proj = None
+    report = run_closeout_reconcile(
+        project=proj,
+        worktree_id=getattr(args, "closeout_worktree", None),
+        apply=bool(getattr(args, "fix", False)),
+    )
+    if json_mode:
+        output._json_output(report)
+    else:
+        print(f"Closeout reconciliation doctor ({report['mode']})")
+        findings = report["findings"]
+        if not findings:
+            print("  \u2713 No closeout reconciliation findings.")
+        else:
+            print(
+                f"  ! Findings: {len(findings)} total, {report['repairable_count']} repairable"
+                + (f", {report['applied_count']} applied" if report["mode"] == "fix" else "")
+            )
+            for item in findings:
+                tag = "repairable" if item["repairable"] else "report-only"
+                print(f"    - [{item['kind']}] {item['repo']}/{item['worktree_id']} ({tag}): {item['detail']}")
+    return 0
