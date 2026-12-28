@@ -246,8 +246,13 @@ def test_uncovered_warm_server_refuses_dehydration(
     assert before.probes_ok and before.mux_live and before.mux_clients == 1
     parser = argparse.ArgumentParser()
     cli.add_parsers(parser.add_subparsers(dest="command", required=True))
-    details = ("pid 303", "uncovered warm-pool server '__warm__'",
-               "superseded by registered pid 202", "Stop-Process -Id 303")
+    details = (
+        "pid 303",
+        "launched with 'server -s __warm__'",
+        "another registered '__warm__' server is pid 202",
+        "claimed session missing its registration",
+        "inspect the process and its children",
+    )
     for plan in (True, False):
         for as_json in (False, True):
             argv = ["dehydrate", WT_ID]

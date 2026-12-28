@@ -130,7 +130,13 @@ def servers() -> dict[int, str]:
 
 
 def classify_uncovered_server(pid: int, expected_start_time: str) -> str | None:
-    """Identify an exact warm-pool standby without changing inventory coverage."""
+    """Identify warm-pool launch provenance without changing inventory coverage.
+
+    PSMux retains ``server -s __warm__`` on the process command line even after
+    a standby server is claimed by a live session, so a ``"__warm__"`` result
+    reports launch provenance only, never proof that the process is still an
+    idle standby or safe to terminate.
+    """
     try:
         if locks.process_start_time(pid) != expected_start_time:
             return None

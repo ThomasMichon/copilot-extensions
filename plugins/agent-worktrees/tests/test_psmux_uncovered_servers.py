@@ -15,7 +15,7 @@ _GENERIC = "A live mux server is missing its registration: pid "
 
 
 @pytest.mark.parametrize("replacement", [False, True])
-def test_uncovered_warm_server_stays_unavailable(
+def test_uncovered_warm_launch_server_reports_provenance_and_stays_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: bool,
 ) -> None:
     servers = {303: "3003"}
@@ -34,9 +34,12 @@ def test_uncovered_warm_server_stays_unavailable(
     with pytest.raises(MuxObservationUnavailable) as caught:
         reader.observe(data_dir=tmp_path)
     message = str(caught.value)
-    assert message.startswith(_GENERIC + "303 (uncovered warm-pool server '__warm__'")
-    assert ("superseded by registered pid 202" in message) is replacement
-    assert "Stop-Process -Id 303" in message
+    assert message.startswith(_GENERIC + "303 (launched with 'server -s __warm__'")
+    assert ("another registered '__warm__' server is pid 202" in message) is replacement
+    assert "claimed session missing its registration" in message
+    assert "inspect the process and its children" in message
+    assert "superseded" not in message.lower()
+    assert "Stop-Process" not in message
 
 
 def test_mixed_uncovered_servers_only_label_warm(
@@ -50,9 +53,53 @@ def test_mixed_uncovered_servers_only_label_warm(
     with pytest.raises(MuxObservationUnavailable) as caught:
         reader.observe(data_dir=tmp_path)
     assert str(caught.value) == (
-        _GENERIC + "303 (uncovered warm-pool server '__warm__'); pid 404; "
-        "inspect the uncovered server process(es) before stopping any orphan warm-pool server"
+        _GENERIC
+        + "303 (launched with 'server -s __warm__'; may be an orphan standby or a claimed session "
+        "missing its registration); pid 404; inspect each uncovered server process and its children "
+        "to confirm it is not hosting active work before taking recovery action"
     )
+
+
+@pytest.mark.parametrize(("exhaust_after_checks", "expected_inspected"), [(0, []), (1, [303])])
+def test_uncovered_server_classification_respects_observation_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exhaust_after_checks: int,
+    expected_inspected: list[int],
+) -> None:
+    servers = {303: "3003", 404: "4004"}
+    inspected: list[int] = []
+    # _observe calls time.monotonic() once to compute deadline (start=100.0, deadline=105.0),
+    # then _registrations skips scanning when empty (registrations has no files), then
+    # _uncovered_servers_detail checks time.monotonic() before each missing PID.
+    # Use a controlled clock that advances past the deadline after the requested number of checks.
+    calls = 0
+
+    def fake_monotonic() -> float:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 100.0
+        # Calls >= 2 happen inside _uncovered_servers_detail (after _remaining in _registrations if any)
+        # Keep calls <= 1 + exhaust_after_checks within budget, then exceed deadline=105.0.
+        return 101.0 if calls <= 1 + exhaust_after_checks else 106.0
+
+    def classify(pid: int, _start_time: str) -> str | None:
+        inspected.append(pid)
+        return "__warm__"
+
+    monkeypatch.setattr(reader.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(native, "servers", lambda: servers)
+    monkeypatch.setattr(native, "classify_uncovered_server", classify)
+    with pytest.raises(MuxObservationUnavailable) as caught:
+        reader.observe(data_dir=tmp_path)
+    assert inspected == expected_inspected
+    message = str(caught.value)
+    if not expected_inspected:
+        assert message == _GENERIC + "303, 404"
+    else:
+        assert "pid 303 (launched with 'server -s __warm__'" in message
+        assert "; pid 404;" in message
 
 
 @pytest.mark.parametrize("command", [
