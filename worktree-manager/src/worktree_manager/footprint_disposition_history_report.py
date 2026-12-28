@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +9,7 @@ from . import footprint_convergence as convergence
 from . import footprint_migration_state as states
 from . import footprint_reconciliation_records as records
 
-_HISTORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.history\.jsonl")
+_HISTORY_SUFFIX = ".history.jsonl"
 
 
 def _is_worktrees_app(home: Path, entry: dict[str, Any], roots: list[Any]) -> bool:
@@ -54,7 +53,10 @@ def inspect(
         if pair is None:
             continue
         legacy, selected, rel = pair
-        if len(rel.parts) != 2 or rel.parts[0] != "worktrees" or not _HISTORY.fullmatch(rel.name):
+        if (
+            len(rel.parts) != 2 or rel.parts[0] != "worktrees"
+            or not rel.name.endswith(_HISTORY_SUFFIX) or not rel.name.removesuffix(_HISTORY_SUFFIX)
+        ):
             continue
         if entry.get("rootKind") != "project" and not _is_worktrees_app(home, entry, roots):
             continue

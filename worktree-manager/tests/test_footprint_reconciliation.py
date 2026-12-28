@@ -146,7 +146,7 @@ def test_disposition_history_is_observed_but_not_authorized_for_reconciliation(
 ) -> None:
     legacy, selected, _ = _paths(home)
     track = Path("worktrees/example.yaml")
-    history = Path("worktrees/example.history.jsonl")
+    history = Path("worktrees/build.example-linux-20261227-230000-abcd.history.jsonl")
     unseen = Path("worktrees/new-history.history.jsonl")
     write(legacy / track, "initial tracking\n")
     write(legacy / history, '{"summary":"original"}\n')
