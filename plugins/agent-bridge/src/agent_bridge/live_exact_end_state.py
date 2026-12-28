@@ -62,6 +62,9 @@ def live_end_fence_active(session_id: str | None) -> bool:
     """Whether an exact CLI/mux retirement is fencing ``session_id``."""
     if not session_id:
         return False
+    from .live_exact_end_exec import settle_unresolved_cleanups
+
+    settle_unresolved_cleanups(session_id=session_id)
     with _FENCE_LOCK:
         return _SESSION_FENCES.get(session_id, 0) > 0
 
@@ -70,6 +73,9 @@ def live_end_worktree_fence_active(worktree_id: str | None) -> bool:
     """Whether an exact CLI/mux retirement is fencing ``worktree_id``."""
     if not worktree_id:
         return False
+    from .live_exact_end_exec import settle_unresolved_cleanups
+
+    settle_unresolved_cleanups(worktree_id=worktree_id)
     with _FENCE_LOCK:
         return _WORKTREE_FENCES.get(worktree_id, 0) > 0
 

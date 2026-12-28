@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import sys
 from typing import Any
 
@@ -24,6 +25,7 @@ def _persist_unresolved_cleanup(
     worktree_id: str,
     proc: asyncio.subprocess.Process,
     *,
+    job: Any = None,
     owned_pgid: int | None,
     leader_start: str | None,
     fence_cm: Any = None,
@@ -33,6 +35,8 @@ def _persist_unresolved_cleanup(
     _UNRESOLVED_CLEANUPS[(session_id, worktree_id)] = {
         "session_id": session_id,
         "worktree_id": worktree_id,
+        "proc": proc,
+        "job": job,
         "pid": pid if isinstance(pid, int) else None,
         "owned_pgid": owned_pgid,
         "leader_start": leader_start,
@@ -56,6 +60,73 @@ def _persist_unresolved_cleanup(
             )
 
 
+def _posix_group_confirmed_gone(owned_pgid: int, leader_start: str | None) -> bool:
+    """Return True only when the POSIX process group is positively confirmed empty."""
+    if isinstance(leader_start, str) and leader_start:
+        from .hosted_cleanup_pending import group_gone
+
+        return bool(group_gone(owned_pgid, leader_start))
+    killpg = getattr(os, "killpg", None)
+    if not callable(killpg):
+        return False
+    try:
+        killpg(owned_pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def settle_unresolved_cleanups(
+    *, session_id: str | None = None, worktree_id: str | None = None,
+) -> int:
+    """Observe unresolved deferred cleanups and release fences once helpers are confirmed gone."""
+    if not _UNRESOLVED_CLEANUPS:
+        return 0
+    settled = 0
+    for key, entry in list(_UNRESOLVED_CLEANUPS.items()):
+        sid, wid = key
+        if session_id is not None and sid != session_id:
+            continue
+        if worktree_id is not None and wid != worktree_id:
+            continue
+        proc = entry.get("proc")
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            continue
+        owned_pgid = entry.get("owned_pgid")
+        leader_start = entry.get("leader_start")
+        if sys.platform != "win32" and isinstance(owned_pgid, int) and owned_pgid > 1:
+            if not _posix_group_confirmed_gone(owned_pgid, leader_start):
+                continue
+        elif sys.platform == "win32":
+            job = entry.get("job")
+            if job is None:
+                continue
+            with contextlib.suppress(Exception):
+                job.close()
+        removed = _UNRESOLVED_CLEANUPS.pop(key, None)
+        if removed is None:
+            continue
+        if (
+            sys.platform != "win32"
+            and isinstance(owned_pgid, int)
+            and owned_pgid > 1
+            and isinstance(leader_start, str)
+            and leader_start
+        ):
+            with contextlib.suppress(Exception):
+                from . import hosted_cleanup_pending
+
+                hosted_cleanup_pending.release(sid, f"live-end-{owned_pgid}")
+        fence_cm = removed.get("fence_cm")
+        if fence_cm is not None:
+            with contextlib.suppress(Exception):
+                fence_cm.__exit__(None, None, None)
+        settled += 1
+    return settled
+
+
 async def cleanup_end_subprocess(
     proc: asyncio.subprocess.Process,
     job: Any,
@@ -66,46 +137,39 @@ async def cleanup_end_subprocess(
 ) -> bool:
     """Terminate and reap an owned ``end-session`` subprocess tree.
 
-    Returns ``True`` only when both the process group (on POSIX) and the
-    direct child process are positively confirmed exited. Returns ``False``
-    when ``kill_pinned_group`` refuses, ``group_gone`` is still ``False``, or
-    reaping the direct child fails/times out.
+    Returns ``True`` only when both the process group (on POSIX) / Job Object
+    (on Windows) and the direct child process are positively confirmed exited.
     """
     from .hosted_cleanup_pending import group_gone
     from .procgroup import kill_pinned_group
-    from .routes._worktree_exec_cleanup import kill_windows_process_tree
 
     try:
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        pid = getattr(proc, "pid", None)
         if sys.platform == "win32":
-            if proc.returncode is None and isinstance(pid, int) and pid > 0:
-                await asyncio.to_thread(kill_windows_process_tree, pid)
+            if job is None:
+                # Without kill-on-close Job containment we cannot prove descendants exited.
+                return False
         else:
-            # Identity-bound POSIX group teardown: kill_pinned_group verifies
-            # process_start_time(owned_pgid) == leader_start and refuses reused PGIDs.
-            # When kill_pinned_group returns False OR group_gone is still False, do NOT
-            # kill the leader alone (that would orphan surviving descendants); return False
-            # so deferred retry retains fence ownership until the entire group is gone.
-            if (
-                isinstance(owned_pgid, int)
-                and owned_pgid > 1
-                and isinstance(leader_start, str)
-                and leader_start
-            ):
-                cleaned = False
-                for attempt in range(3):
-                    signaled = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
-                    gone = bool(await asyncio.to_thread(group_gone, owned_pgid, leader_start)) if signaled else False
-                    if signaled and gone:
-                        cleaned = True
-                        break
-                    if attempt < 2:
-                        await asyncio.sleep(0.1)
-                if not cleaned:
-                    return False
+            if isinstance(owned_pgid, int) and owned_pgid > 1:
+                if isinstance(leader_start, str) and leader_start:
+                    cleaned = False
+                    for attempt in range(3):
+                        signaled = bool(await asyncio.to_thread(kill_pinned_group, owned_pgid, leader_start))
+                        gone = bool(await asyncio.to_thread(group_gone, owned_pgid, leader_start)) if signaled else False
+                        if signaled and gone:
+                            cleaned = True
+                            break
+                        if attempt < 2:
+                            await asyncio.sleep(0.1)
+                    if not cleaned:
+                        return False
+                else:
+                    # Without a leader birth token we must NOT blind-signal the PGID,
+                    # and we must NOT report success while the group still has live members.
+                    if not await asyncio.to_thread(_posix_group_confirmed_gone, owned_pgid, None):
+                        return False
         if proc.returncode is None:
             try:
                 proc.kill()
@@ -170,6 +234,7 @@ def schedule_deferred_cleanup(
                 session_id,
                 worktree_id,
                 proc,
+                job=job,
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
                 fence_cm=fence_cm,
@@ -223,15 +288,23 @@ async def invoke_worktrees_end_session(
     if force:
         argv.append("--force")
     spawn_fn = spawner if spawner is not None else spawn_in_kill_on_close_job
-    proc, job = await spawn_fn(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-        env=_agent_worktrees_environment(),
-        **no_window_kwargs(),
-    )
+    try:
+        proc, job = await spawn_fn(
+            *argv,
+            require_job=True,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            env=_agent_worktrees_environment(),
+            **no_window_kwargs(),
+        )
+    except (OSError, RuntimeError) as exc:
+        return {
+            "ok": False,
+            "code": "native_end_owner_unavailable",
+            "error": f"Could not launch Job-contained agent-worktrees helper: {exc}",
+        }
     owned_pgid: int | None = None
     leader_start: str | None = None
     if sys.platform != "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:

@@ -1100,14 +1100,54 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         )
     ) is False
 
-    # 2. Without a verified leader_start (e.g. launcher already vanished/reused), no blind group kill runs.
+    # 2. Without a verified leader_start (e.g. birth query failed) and a still-live group,
+    # no blind group kill runs AND cleanup returns False (retaining fence ownership!).
     pinned_calls.clear()
-    asyncio.run(
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.killpg", lambda _pgid, _sig: None, raising=False)
+    assert asyncio.run(
         live_exec.cleanup_end_subprocess(
             exited_proc, _FakeJob(), owned_pgid=5555, leader_start=None,  # type: ignore[arg-type]
         )
-    )
+    ) is False
     assert pinned_calls == []
+    # Once os.killpg(5555, 0) raises ProcessLookupError (group confirmed gone), cleanup succeeds.
+    def _gone_killpg(_pgid: int, _sig: int) -> None:
+        raise ProcessLookupError()
+
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.os.killpg", _gone_killpg, raising=False)
+    assert asyncio.run(
+        live_exec.cleanup_end_subprocess(
+            exited_proc, _FakeJob(), owned_pgid=5555, leader_start=None,  # type: ignore[arg-type]
+        )
+    ) is True
+
+    # 2b. On Windows, require_job=True failure returns native_end_owner_unavailable without resuming helper.
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "win32")
+    saw_require_job: list[bool] = []
+
+    async def failing_job_spawn(*_args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        saw_require_job.append(bool(kwargs.get("require_job")))
+        raise OSError("AssignProcessToJobObject failed")
+
+    monkeypatch.setattr(
+        "agent_bridge.session_lifecycle_cli._agent_worktrees_launch_prefix",
+        lambda: ["agent-worktrees"],
+    )
+    job_fail = asyncio.run(
+        live_exec.invoke_worktrees_end_session(
+            project=None,
+            worktree_id="wt-job",
+            session_id="s-job",
+            dry_run=False,
+            force=False,
+            timeout=5.0,
+            spawner=failing_job_spawn,
+        )
+    )
+    assert job_fail["ok"] is False
+    assert job_fail["code"] == "native_end_owner_unavailable"
+    assert saw_require_job == [True]
+    monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
     # 3. When kill_pinned_group returns False, do NOT kill the leader alone and keep the fence held
     # via schedule_deferred_cleanup until a subsequent retry succeeds!
@@ -1158,9 +1198,17 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert live_state.live_end_fence_active("s-def") is False
         assert leader_killed[0] is True
 
-        # 4. Retry exhaustion transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held!
+        # 4. Retry exhaustion transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held,
+        # and once the helper and group later exit, settle_unresolved_cleanups releases the fence!
         monkeypatch.setattr("agent_bridge.procgroup.kill_pinned_group", lambda _p, _b: False)
         monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.hold", lambda *_a, **_kw: None)
+        released_nonces: list[tuple[str, str]] = []
+
+        def _record_release(sid: str, nonce: str) -> bool:
+            released_nonces.append((sid, nonce))
+            return True
+
+        monkeypatch.setattr("agent_bridge.hosted_cleanup_pending.release", _record_release)
         exhaust_proc: Any = SimpleNamespace(pid=7777, returncode=None, kill=lambda: None, wait=hang_wait)
         live_exec.schedule_deferred_cleanup(
             "s-exh",
@@ -1178,10 +1226,11 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
             await asyncio.sleep(0.02)
         assert ("s-exh", "wt-exh") in live_exec._UNRESOLVED_CLEANUPS
         assert live_state.live_end_fence_active("s-exh") is True
-        # Clean up test-only fence entry so module state stays spotless.
-        live_exec._UNRESOLVED_CLEANUPS.pop(("s-exh", "wt-exh"), None)
-        live_state._SESSION_FENCES.pop("s-exh", None)
-        live_state._WORKTREE_FENCES.pop("wt-exh", None)
+        # Now simulate the helper exiting later: live_end_fence_active settles and releases the fence!
+        exhaust_proc.returncode = -9
+        assert live_state.live_end_fence_active("s-exh") is False
+        assert ("s-exh", "wt-exh") not in live_exec._UNRESOLVED_CLEANUPS
+        assert released_nonces == [("s-exh", "live-end-7777")]
 
         # 5. Task cancellation also transfers ownership to _UNRESOLVED_CLEANUPS and keeps fence held!
         cancel_proc: Any = SimpleNamespace(pid=8888, returncode=None, kill=lambda: None, wait=hang_wait)
