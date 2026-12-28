@@ -1,0 +1,204 @@
+"""PickerScreen mixin for checkout dehydration controls (Phase 5, #13785)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ... import picker_review
+from .. import context as _context
+from . import hydration_controls
+from .engine_dialogs import SubMenuScreen
+
+_SUBMENU_GROUPS: dict[str, int] = {
+    "Open": 0, "Resume": 0, "Restore": 0, "Launch in new window": 0,
+    "Stop": 1, "Repair": 1, "Reclaim": 1, "Dispose hosted session": 1,
+    "Messages": 2, "Sessions": 2, "Doctor": 2,
+    "Sync": 4, "Cleanup": 4, "Finalize": 4,
+    "Dehydrate": 4, "Rehydrate": 4, "Reconcile hydration": 4,
+    "Hold dehydration": 4, "Clear dehydration hold": 4, "Dehydration policy…": 4,
+    "Refresh": 5, "View details": 6,
+}
+
+
+class PickerScreenHydrationMixin:
+    """Wire dehydration capability probing, submenu verbs and execution into PickerScreen."""
+
+    def _open_submenu(self) -> None:
+        super()._open_submenu()  # type: ignore[misc]
+        eng: Any = self
+        if not getattr(eng, "real_ops", False):
+            return
+        menu = getattr(eng.app, "screen", None)
+        if not isinstance(menu, SubMenuScreen):
+            return
+        rec = getattr(menu, "_rec", None)
+        if not isinstance(rec, dict) or rec.get("source_kind", "machine-ssh") != "machine-ssh":
+            return
+        try:
+            project = _context.project()
+        except RuntimeError:
+            return
+        epoch = getattr(eng, "_wt_submenu_epoch", 0)
+        source = eng.src
+        setup_epoch = getattr(eng, "_setup_epoch", None)
+
+        def _probe() -> dict[str, Any]:
+            return hydration_controls.probe_for_submenu(rec, eng, project)
+
+        def _done(caps: dict[str, Any] | None) -> None:
+            if (
+                caps is None
+                or getattr(eng.app, "screen", None) is not menu
+                or getattr(eng, "_wt_submenu_epoch", 0) != epoch
+                or eng.src is not source
+                or getattr(eng, "_setup_epoch", None) != setup_epoch
+            ):
+                return
+            rec["_hydration_capabilities"] = caps
+            eng._refresh_wt_submenu(rec, screen=menu)
+
+        eng._run_bg("Hydration capabilities", _probe, _done, quiet=True)
+
+    def _wt_submenu_verbs(self, rec: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+        acts, ext = super()._wt_submenu_verbs(rec)  # type: ignore[misc]
+        extra = hydration_controls.hydration_menu_verbs(rec, rec.get("_hydration_capabilities"))
+        if not extra:
+            return acts, ext
+        merged = list(acts)
+        for verb in extra:
+            if verb not in merged:
+                merged.append(verb)
+        return sorted(merged, key=lambda action: _SUBMENU_GROUPS.get(action, 3)), ext
+
+    def _wt_submenu_dispatch(
+        self,
+        rec: dict[str, Any],
+        result: Any,
+        *,
+        ext: dict[str, Any] | None = None,
+        workers: dict[str, Any] | None = None,
+    ) -> None:
+        if result is not None:
+            cur = result[0]
+            eng: Any = self
+            refused = hydration_controls.check_dehydrated_entry(eng, rec, cur)
+            if refused:
+                eng.debug = refused
+                return
+            if hydration_controls.dispatch_hydration_verb(eng, rec, cur):
+                return
+        super()._wt_submenu_dispatch(rec, result, ext=ext, workers=workers)  # type: ignore[misc]
+
+    def _run_hydration_progress(
+        self, verb: str, op: str, rec: dict[str, Any], *, armed: bool, reason: str | None = None,
+    ) -> None:
+        eng: Any = self
+        if picker_review.refuse(eng):
+            return
+        items = [{
+            "key": eng._row_key(rec),
+            "id4": rec.get("id4"),
+            "title": rec.get("title", ""),
+            "machine_env": rec.get("machine_env", ""),
+            "state": "pending",
+        }]
+        eng.progress = {
+            "verb": verb, "op": op, "scope": rec.get("id4", ""),
+            "items": items, "recs": [rec], "picked": [],
+            "ticks": 0, "steps": 3, "done": False, "armed": armed,
+            "include_unused": False, "include_conversations": False,
+            "reason": reason,
+        }
+        if armed:
+            eng._start_progress()
+        eng._open_progress()
+
+    def _start_dehydrate(self, rec: dict[str, Any]) -> None:
+        self._run_hydration_progress("Dehydrate", "dehydrate", rec, armed=False)
+
+    def _start_rehydrate(self, rec: dict[str, Any]) -> None:
+        self._run_hydration_progress("Rehydrate", "rehydrate", rec, armed=True)
+
+    def _start_reconcile_hydration(self, rec: dict[str, Any]) -> None:
+        self._run_hydration_progress("Reconcile hydration", "reconcile_hydration", rec, armed=True)
+
+    def _start_hold_dehydration(self, rec: dict[str, Any]) -> None:
+        eng: Any = self
+        if picker_review.refuse(eng):
+            return
+
+        def _after(reason: str | None) -> None:
+            if reason:
+                self._run_hydration_progress(
+                    "Hold dehydration", "hold_dehydration", rec, armed=True, reason=reason,
+                )
+
+        eng.app.push_screen(hydration_controls.HoldReasonScreen(rec), _after)
+
+    def _start_clear_dehydration_hold(self, rec: dict[str, Any]) -> None:
+        self._run_hydration_progress("Clear dehydration hold", "clear_dehydration_hold", rec, armed=True)
+
+    def _start_dehydration_policy(self, rec: dict[str, Any]) -> None:
+        eng: Any = self
+        if picker_review.refuse(eng):
+            return
+        is_local = SubMenuScreen.record_is_local(rec, eng)
+        target_label = str(rec.get("machine_env") or rec.get("machine") or "local")
+        project = _context.project()
+
+        def _load() -> dict[str, Any]:
+            return hydration_controls.run_hydration_op(
+                "hydration_policy", None, project=project, is_local=is_local,
+                machine=rec.get("machine"), env=rec.get("env"), source_id=rec.get("source_id"),
+            )
+
+        def _loaded(policy: dict[str, Any] | None) -> None:
+            def _picked(mode: str | None) -> None:
+                if mode not in ("manual", "automatic"):
+                    return
+
+                def _save() -> dict[str, Any]:
+                    return hydration_controls.run_hydration_op(
+                        "set_hydration_mode", None, project=project, is_local=is_local,
+                        machine=rec.get("machine"), env=rec.get("env"), source_id=rec.get("source_id"),
+                        mode=mode,
+                    )
+
+                def _saved(res: dict[str, Any] | None) -> None:
+                    eng.debug = hydration_controls.format_policy_notice(res or {}, target_label)
+                    eng.refresh()
+
+                eng._run_bg("Dehydration policy", _save, _saved, quiet=True)
+
+            eng.app.push_screen(hydration_controls.DehydrationPolicyScreen(target_label, policy), _picked)
+
+        eng._run_bg("Dehydration policy", _load, _loaded, quiet=True)
+
+    def _start_progress(self) -> None:
+        eng: Any = self
+        p = getattr(eng, "progress", None)
+        if not isinstance(p, dict) or p.get("op") not in hydration_controls.HYDRATION_OPS:
+            super()._start_progress()  # type: ignore[misc]
+            return
+        if picker_review.refuse(eng) or not getattr(eng, "real_ops", False):
+            return
+        from . import maintenance
+
+        tasks = maintenance.build_tasks(
+            p["op"], p["recs"], eng.src,
+            local=eng._src_local(),
+            reason=p.get("reason"),
+        )
+        executor = maintenance.MaintenanceExecutor(p["op"], tasks)
+        eng.executor = executor
+        executor.start()
+
+    def _poll_executor(self) -> None:
+        super()._poll_executor()  # type: ignore[misc]
+        eng: Any = self
+        p = getattr(eng, "progress", None)
+        ex = getattr(eng, "executor", None)
+        if isinstance(p, dict) and ex is not None and p.get("op") in hydration_controls.HYDRATION_OPS:
+            for it in p["items"]:
+                key = it.get("key", it["id4"])
+                it["result"] = ex.result(key)

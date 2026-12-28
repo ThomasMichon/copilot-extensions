@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import Any, cast
 
 from rich.text import Text
-from textual.app import ComposeResult  # type: ignore[import-not-found]
-from textual.binding import Binding  # type: ignore[import-not-found]
-from textual.containers import Vertical  # type: ignore[import-not-found]
-from textual.screen import ModalScreen  # type: ignore[import-not-found]
-from textual.widgets import OptionList, RadioSet, SelectionList, Static  # type: ignore[import-not-found]
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import OptionList, RadioSet, SelectionList, Static
 
 from .engine_focus import FocusGroup, _ScopeSelectionList
 from .model_slot_field import compose_model_selector, read_selected_slot
@@ -31,7 +31,7 @@ from .worktree_details_screen import WtDetailsScreen as WtDetailsScreen
 from .actions_prompt import ActionsPromptMixin
 from .worktree_detail_queries import published_locality, verify_liveness
 
-class QuitConfirmScreen(ModalScreen[bool]):  # type: ignore[misc]
+class QuitConfirmScreen(ModalScreen[bool]):
     """Native modal confirm for Esc/q on a top-level picker view (#88 F4;
     native-focus internals NF1).
 
@@ -87,7 +87,7 @@ class QuitConfirmScreen(ModalScreen[bool]):  # type: ignore[misc]
     def action_stay(self) -> None:
         self.dismiss(False)
 
-class ProfConfirmScreen(ModalScreen[bool]):  # type: ignore[misc]
+class ProfConfirmScreen(ModalScreen[bool]):
     """Native modal confirm for a Profiles *Apply* (#88 F4; native-focus
     internals NF1).
 
@@ -194,7 +194,7 @@ class ProfConfirmScreen(ModalScreen[bool]):  # type: ignore[misc]
     def action_cancel(self) -> None:
         self.dismiss(False)
 
-class TaskMenuScreen(ModalScreen[int]):  # type: ignore[misc]
+class TaskMenuScreen(ModalScreen[int]):
     """Native modal action sub-menu for a registered-pivot task (#88 F4;
     native-focus internals NF1).
 
@@ -280,7 +280,7 @@ class TaskMenuScreen(ModalScreen[int]):  # type: ignore[misc]
     def action_cancel(self) -> None:
         self.dismiss(None)
 
-class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):  # type: ignore[misc]
+class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):
     """Native modal per-worktree action menu (#88 F4; native-focus internals NF1).
 
     Renders the focused worktree's header (title + meta) and its available
@@ -381,7 +381,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):  # type: 
         self._verification_status = ""
         self._engine = engine
         self._foot_frame = 0
-        self._spin_timer = None
+        self._spin_timer: Any = None
         # The No-mux modifier rides the primary launch verb -- Open (live mux /
         # sessionless) OR Resume (stopped session) -- so the toggle row is offered
         # whenever either is available (#4043), at the end of the OptionList.
@@ -436,13 +436,15 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):  # type: 
     def _header(self) -> Text:
         rec = self._rec
         meta1 = (f" {rec.get('id4')} · {rec.get('machine')} · {rec.get('env')}"
-                 f" · {rec.get('state')}")
+                 f" · {rec.get('state_display') or rec.get('state')}")
         meta2 = (f" age {rec.get('age')} · sess {rec.get('sess')}"
                  f" · turns {rec.get('turns')} · PR {rec.get('pr')}")
         t = Text()
         t.append(f" {rec.get('title', '')}\n", style="bold")
         t.append(meta1 + "\n", style=C_DIM)
         t.append(meta2, style=C_DIM)
+        from . import hydration_display
+        hydration_display.append_header_lines(t, rec)
         relation = (rec.get("reciprocal_relation") or {}).get("state")
         if relation and relation != "unbound":
             t.append(f"\n relation {relation}", style=C_DIM)
@@ -576,12 +578,16 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):  # type: 
                 ACTION_DESC.get(self._actions[i], ""))
 
     def _toggle_nomux(self) -> None:
+        if self._nomux_index is None:
+            return
         self._no_mux = not self._no_mux
         ol = self.query_one("#sub-list", OptionList)
         ol.replace_option_prompt_at_index(self._nomux_index, self._nomux_prompt())
         self._set_desc(self._nomux_index)
 
     def _toggle_ahp(self) -> None:
+        if self._ahp_index is None:
+            return
         self._ahp = not self._ahp
         ol = self.query_one("#sub-list", OptionList)
         ol.replace_option_prompt_at_index(self._ahp_index, self._ahp_prompt())
@@ -632,7 +638,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):  # type: 
         if self.app.screen is self:
             self.dismiss(None)
 
-class ScopeDlgScreen(ModalScreen[bool]):  # type: ignore[misc]
+class ScopeDlgScreen(ModalScreen[bool]):
     """Native modal scope dialog for Clean/Sync and New-worktree options (#88 F4).
 
     Shared by ``cleanup`` (Clean/Sync) and ``optmenu`` (New-worktree options):
@@ -811,7 +817,7 @@ class ScopeDlgScreen(ModalScreen[bool]):  # type: ignore[misc]
         self.query_one("#scope-impact", Static).update(body)
 
     def on_selection_list_selected_changed(
-            self, event: SelectionList.SelectedChanged) -> None:
+            self, event: SelectionList.SelectedChanged[Any]) -> None:
         self._sync_from_selection()
 
     def _advance_focus(self, widget: Any) -> None:
@@ -865,7 +871,7 @@ class ScopeDlgScreen(ModalScreen[bool]):  # type: ignore[misc]
         if self.app.screen is self:
             self.dismiss(False)
 
-class CfgMenuScreen(ModalScreen[int]):  # type: ignore[misc]
+class CfgMenuScreen(ModalScreen[int]):
     """Native modal ⚙ Configuration menu (#88 F4; native-focus internals #88 NF1).
 
     Lists the config-hosted pivots (Profiles) plus any contributed
@@ -925,7 +931,7 @@ class CfgMenuScreen(ModalScreen[int]):  # type: ignore[misc]
     def action_cancel(self) -> None:
         self.dismiss(None)
 
-class MaintMenuScreen(ModalScreen[int]):  # type: ignore[misc]
+class MaintMenuScreen(ModalScreen[int]):
     """Native modal Maintenance actions menu (#88 F4; native-focus internals NF1).
 
     Lists the maintenance actions available for the selected worktree set

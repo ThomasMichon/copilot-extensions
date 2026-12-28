@@ -19,7 +19,7 @@ from rich.cells import cell_len
 from ...worktree_reporting_contract import row_identity
 
 from .. import prune
-from . import reciprocal
+from . import hydration_display, reciprocal
 from .controller_workspaces import managed_child, sessionless as _sessionless
 from .publication_display import cached_landed_label, publication_state
 from . import source_identity
@@ -121,6 +121,7 @@ _STATE_LABEL = {
     "unused": "UNUSED",
     "orphan": "ORPHAN",
     "active": "ACTIVE",
+    "dehydrated": "DEHYDRATED",
     "gone": "GONE",
     "unknown": "?",
 }
@@ -186,7 +187,7 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
         publication == "PR" or publication is None and interpreted["label"] == "PR"
     ):
         return "PR"
-    if interpreted.get("finalized_display") and relation_label != "HANDOFF":
+    if interpreted.get("finalized_display") and relation_label != "HANDOFF" and st != "dehydrated":
         return "FINAL"
     lock_observed = "session_lock_live" in w
     if _session_live(w):
@@ -195,6 +196,8 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
         return "UNKNOWN"
     if relation_label == "HANDOFF":
         return "HANDOFF"
+    if st == "dehydrated" or hydration_display.normalize_hydration(w)["is_dehydrated"]:
+        return hydration_display.resolve_dehydrated_state(w, interpreted, publication)
     if st:
         if st == "active" and lock_observed:
             return "UNKNOWN"
@@ -556,8 +559,8 @@ def _bucket_from_raw(w: dict[str, Any]) -> str:
         return "unknown"
     if st == "active":
         return "active"
-    if st == "gone":
-        return "gone"
+    if st in ("gone", "dehydrated") or hydration_display.normalize_hydration(w)["is_dehydrated"]:
+        return "dehydrated" if st == "dehydrated" or hydration_display.normalize_hydration(w)["is_dehydrated"] else "gone"
     if st == "dirty":
         return "dirty"
     if st == "orphan":
@@ -582,7 +585,7 @@ def _ff_from_raw(w: dict[str, Any]) -> bool:
     ``git_ops.can_fast_forward`` (clean, no local commits ahead, strictly
     behind) plus "no live session".
     """
-    if w.get("session_lock_observation_unavailable"):
+    if w.get("session_lock_observation_unavailable") or hydration_display.normalize_hydration(w)["is_dehydrated"]:
         return False
     if "ff_eligible" in w:
         return bool(w["ff_eligible"])
@@ -605,7 +608,7 @@ BUCKET_DISPO = {
     "closed-unmerged": "REVIEW", "gone": "REVIEW",
     "dirty": "UNSAFE", "wip": "UNSAFE",
     "unmerged": "UNSAFE", "orphan": "UNSAFE",
-    "active": "UNSAFE",
+    "active": "UNSAFE", "dehydrated": "UNSAFE",
     "open-pr": "", "unknown": "",
 }
 
@@ -619,6 +622,7 @@ BUCKET_REASON = {
     "held-claims-cross-machine": "claim(s) on a worktree hosted remotely",
     "closed-unmerged": "PR closed unmerged",
     "gone": "dir missing",
+    "dehydrated": "checkout dehydrated; rehydrate first",
     "dirty": "uncommitted work",
     "wip": "unmerged commits",
     "unmerged": "commits not on default branch",
@@ -790,6 +794,7 @@ def norm(
         "kind": kind,
         "tracking": w.get("status", ""),
         "state": state,
+        **hydration_display.record_fields(w, state),
         "pr_session_active": state == "PR" and (
             _session_live(w) or w.get("state") == "active" and "session_lock_live" not in w
         ),
@@ -829,6 +834,7 @@ def norm(
         "sync_eligible": _ff_from_raw(w) or (
             bool(pair_id) and w.get("state") in {"unused", "convo", "completed"}
             and state not in ("ACTIVE", "PR")
+            and not hydration_display.normalize_hydration(w)["is_dehydrated"]
             and w.get("dirty") == 0 and w.get("ahead") == 0
         ),
         "attached": bool(w.get("mux_attached")) and not _mux_observation_unknown(w),

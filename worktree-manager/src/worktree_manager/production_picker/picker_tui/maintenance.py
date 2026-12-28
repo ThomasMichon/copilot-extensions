@@ -101,6 +101,10 @@ def _result_ok(op: str, res: dict[str, Any]) -> bool:
         # validate_and_finalize / `finalize --json`: ``success`` is authoritative
         # A refusal is expected on unsettled work, not an invitation to force.
         return res.get("success") is True
+    from . import hydration_controls
+
+    if op in hydration_controls.HYDRATION_OPS:
+        return hydration_controls.hydration_result_ok(op, res)
     # sync: a no-op that was already current is success; a real skip is not.
     from ...engine_sync import result_ok
 
@@ -161,6 +165,7 @@ def build_tasks(op: str, items: list[dict[str, Any]], src: Any, *, project: str 
                 include_conversations: bool = False,
                 local: tuple[str | None, str | None] | None = None,
                 on_progress: Callable[[TaskKey, Result], None] | None = None, cancelled: threading.Event | None = None,
+                reason: str | None = None,
                 ) -> list[tuple[TaskKey, Task]]:
     """Build ``(key, callable)`` tasks for *items* under data source *src*.
 
@@ -197,6 +202,7 @@ def build_tasks(op: str, items: list[dict[str, Any]], src: Any, *, project: str 
             refusal=refusal,
             report=partial(on_progress, key) if on_progress else None,
             cancelled=cancelled,
+            reason=reason,
         )))
     return tasks
 
@@ -204,6 +210,8 @@ def build_tasks(op: str, items: list[dict[str, Any]], src: Any, *, project: str 
 def _finalize_blocker(row: dict[str, Any]) -> str | None:
     if row.get("managed_child"):
         return "controller-owned workspace: return to its controller"
+    if row.get("dehydrated"):
+        return "checkout is dehydrated: rehydrate it before finalizing"
     if row.get("session_lock_observation_unavailable"):
         return "Copilot observation unavailable: refresh qualified status before finalizing"
     if row.get("mux_observation_unknown"):
@@ -220,12 +228,20 @@ def _finalize_blocker(row: dict[str, Any]) -> str | None:
 def _make_task(op: str, wt_id: str | None, machine: str | None, env: str | None, is_local: bool, *, project: str, source_id: str | None = None,
                include_unused: bool = False, include_conversations: bool = False, refusal: str | None = None,
                report: Callable[[dict[str, Any]], None] | None = None,
-               cancelled: threading.Event | None = None) -> Callable[[], dict[str, Any]]:
+               cancelled: threading.Event | None = None,
+               reason: str | None = None) -> Callable[[], dict[str, Any]]:
     def _run() -> dict[str, Any]:
         if refusal:
             return {"success": False, "reason": refusal}
         if not wt_id:
             return {"ok": False, "reason": "no worktree id"}
+        from . import hydration_controls
+
+        if op in hydration_controls.HYDRATION_OPS:
+            return hydration_controls.run_hydration_op(
+                op, wt_id, project=project, is_local=is_local,
+                machine=machine, env=env, source_id=source_id, reason=reason,
+            )
         if is_local:
             if op == "sync":
                 from ... import engine_sync

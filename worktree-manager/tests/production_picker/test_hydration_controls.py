@@ -1,0 +1,478 @@
+"""Worktree Manager UI consumer tests for reversible checkout dehydration (#13785)."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from textual.app import App, ComposeResult
+
+from worktree_manager import engine_client
+from worktree_manager.production_picker.picker_tui import (
+    derive,
+    hydration_controls,
+    hydration_display,
+    maintenance,
+)
+from worktree_manager.production_picker.picker_tui.engine_dialogs import SubMenuScreen
+from worktree_manager.production_picker.picker_tui.engine_helpers import LIST_SPECS, fit, row_text
+from worktree_manager.production_picker.picker_tui.engine_legend import LegendScreen
+from worktree_manager.production_picker.picker_tui.engine_worktree_actions import (
+    PickerScreenWorktreeActionsMixin,
+)
+from worktree_manager.production_picker.picker_tui.worktree_details_screen import WtDetailsScreen
+
+
+def _raw_row(
+    wt_id: str = "sample-win-20261228-100000-abcd",
+    *,
+    state: str = "dehydrated",
+    status: str = "active",
+    turn_count: int = 0,
+    cleanup_bucket: str | None = "dehydrated",
+    hydration: dict[str, Any] | None = None,
+    closure: dict[str, Any] | None = None,
+    pr: dict[str, Any] | None = None,
+    last_session_id: str | None = "sess-1",
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": wt_id,
+        "branch": f"worktree/{wt_id}",
+        "path": f"C:/worktrees/{wt_id}",
+        "repo": "sample",
+        "status": status,
+        "state": state,
+        "turn_count": turn_count,
+        "session_count": 1 if last_session_id else 0,
+        "last_session_id": last_session_id,
+        "title": "Hydration test row",
+    }
+    if cleanup_bucket is not None:
+        row["cleanup_bucket"] = cleanup_bucket
+    if hydration is not None:
+        row["hydration"] = hydration
+    if closure is not None:
+        row["closure"] = closure
+    if pr is not None:
+        row["pr"] = pr
+    return row
+
+
+def _final_closure(label: str = "FINAL") -> dict[str, Any]:
+    from worktree_manager.production_picker import prune
+
+    is_final = label == "FINAL"
+    compact = label if is_final else f"{label} F1"
+    style = "final" if is_final else "merged-blocked"
+    return {
+        "version": prune.DESCRIPTOR_VERSION,
+        "label": label,
+        "style": style,
+        "compact": compact,
+        "closure": {"final": is_final},
+        "action": {"disposition": "safe" if is_final else "review"},
+        "claims": {"held": 0},
+        "follow_ups": {"open": 0 if is_final else 1},
+    }
+
+
+def _phase5_caps() -> dict[str, Any]:
+    return hydration_controls.parse_capabilities({
+        "schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA,
+        "version": 1,
+        "operations": [
+            "dehydrate", "rehydrate", "reconcile", "recover", "release-recovery-hold",
+            "hold", "clear-hold", "policy", "set-mode",
+        ],
+        "automatic": True,
+        "entry_hydration": True,
+        "holds": True,
+        "policy_control": True,
+        "list_projection": True,
+    })
+
+
+def test_dehydrated_state_display_suffixes_and_non_gone_classification() -> None:
+    # CONVO (D): unused base_state with conversation turns.
+    convo = derive.norm(
+        _raw_row(turn_count=4, hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "unused"}),
+        "cloud4", "Win",
+    )
+    assert convo["state"] == "CONVO"
+    assert convo["state_display"] == "CONVO (D)"
+    assert convo["dehydrated"] is True
+    assert convo["cleanup_bucket"] == "dehydrated"
+    assert convo["ff_eligible"] is False
+    assert convo["sync_eligible"] is False
+    assert derive.BUCKET_DISPO["dehydrated"] == "UNSAFE"
+    cleanable: Any = PickerScreenWorktreeActionsMixin._cleanable
+    assert cleanable(convo) is False
+
+    # WIP (D): unpushed commits, even if durable status was previously finalized (stamp-reopened).
+    wip = derive.norm(
+        _raw_row(
+            status="finalized",
+            closure=_final_closure("FINAL"),
+            hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"},
+        ),
+        "cloud4", "Win",
+    )
+    assert wip["state"] == "WIP"
+    assert wip["state_display"] == "WIP (D)"
+
+    # MERGED (D) and FINAL (D): respect closure descriptor, never blindly FINAL.
+    merged = derive.norm(
+        _raw_row(
+            status="finalized",
+            closure=_final_closure("MERGED"),
+            hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "completed"},
+        ),
+        "cloud4", "Win",
+    )
+    assert merged["state"] == "MERGED"
+    assert merged["state_display"] == "MERGED (D)"
+
+    final = derive.norm(
+        _raw_row(
+            status="finalized",
+            closure=_final_closure("FINAL"),
+            hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "completed"},
+        ),
+        "cloud4", "Win",
+    )
+    assert final["state"] == "FINAL"
+    assert final["state_display"] == "FINAL (D)"
+
+    # Older Phase 3/4 provider with state="dehydrated" and no hydration.base_state:
+    # never classified as GONE or falsely FINAL/MERGED.
+    legacy = derive.norm(_raw_row(cleanup_bucket=None, hydration=None), "cloud4", "Win")
+    assert legacy["state"] == "DEHYDRATED"
+    assert legacy["state_display"] == "DEHYDRATED"
+    assert legacy["cleanup_bucket"] == "dehydrated"
+
+    # Bucket grouping keeps WIP/CONVO in Recent and MERGED/FINAL in Completed.
+    active, recent, completed = derive.bucket([convo, wip, merged, final, legacy])
+    assert active == []
+    assert {r["state_display"] for r in recent} == {"CONVO (D)", "WIP (D)", "DEHYDRATED"}
+    assert {r["state_display"] for r in completed} == {"MERGED (D)", "FINAL (D)"}
+
+    # Row rendering fits "MERGED (D)" without truncation in LIST_SPECS.
+    cols = fit(LIST_SPECS, 100, "__no_flex__", 0)
+    rendered = row_text(merged, cols, 100, selected=False).plain
+    assert "MERGED (D)" in rendered
+
+
+def test_interrupted_transitions_and_holds_render_in_row_details_header_and_legend() -> None:
+    interrupted = derive.norm(
+        _raw_row(
+            hydration={"state": "rehydrating", "stage": "rehydrating", "base_state": "wip"},
+        ),
+        "cloud4", "Win",
+    )
+    assert interrupted["state_display"] == "WIP (D…)"
+    assert interrupted["hydration_interrupted"] is True
+    assert interrupted["hydration_needs_attention"] is True
+
+    held_catalog = derive.norm(
+        _raw_row(
+            hydration={
+                "state": "hold",
+                "catalog_error": "corrupt snapshot json",
+                "hold": {"reason": "keep local cache warm", "set_at": "2026-12-28T10:00:00Z"},
+            },
+        ),
+        "cloud4", "Win",
+    )
+    assert held_catalog["state_display"] == "DEHYD (D!)"
+    details = WtDetailsScreen(held_catalog)._body().plain
+    assert "DEHYD (D!)" in details
+    assert "corrupt snapshot json" in details
+    assert "keep local cache warm" in details
+
+    submenu = SubMenuScreen(held_catalog, ["Reconcile hydration", "View details"])
+    header = submenu._header().plain
+    assert "DEHYD (D!)" in header
+    assert "keep local cache warm" in header
+
+    legend = LegendScreen()._body().plain
+    assert "(D)" in legend and "(D…)" in legend and "(D!)" in legend
+
+
+def test_capability_discovery_gating_older_provider_refusal_and_ordinary_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hydration_controls.clear_capability_cache()
+    phase5 = _phase5_caps()
+    phase4 = hydration_controls.parse_capabilities({
+        "schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA,
+        "version": 1,
+        "operations": ["dehydrate", "rehydrate", "reconcile"],
+        "entry_hydration": True,
+    })
+    old_provider = hydration_controls.parse_capabilities({"ok": False, "error": "unrecognized arguments"})
+
+    # Hydrated stopped worktree: Phase 5 shows Dehydrate, Hold dehydration, Policy;
+    # Phase 4 shows Dehydrate only; old provider hides all hydration verbs.
+    hydrated = derive.norm(
+        _raw_row(state="wip", cleanup_bucket="wip", hydration=None), "cloud4", "Win",
+    )
+    assert hydration_controls.hydration_menu_verbs(hydrated, phase5) == [
+        "Dehydrate", "Hold dehydration", "Dehydration policy…",
+    ]
+    assert hydration_controls.hydration_menu_verbs(hydrated, phase4) == ["Dehydrate"]
+    assert hydration_controls.hydration_menu_verbs(hydrated, old_provider) == []
+    # Older provider retains existing hydrated behavior.
+    assert hydration_controls.check_dehydrated_entry(SimpleNamespace(real_ops=True), hydrated, "Resume") is None
+
+    # Hydrated worktree with an active hold offers Clear dehydration hold;
+    # manual Dehydrate still delegates to provider (no override flag).
+    held = derive.norm(
+        _raw_row(
+            state="wip", cleanup_bucket="wip",
+            hydration={"state": "hydrated", "hold": {"reason": "active repro"}},
+        ),
+        "cloud4", "Win",
+    )
+    assert "Clear dehydration hold" in hydration_controls.hydration_menu_verbs(held, phase5)
+
+    # Dehydrated worktree still offers ordinary Resume (hydrates even in manual mode),
+    # offers Rehydrate (never Dehydrate), and refuses Resume honestly on an old provider.
+    dehydrated = derive.norm(
+        _raw_row(hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"}),
+        "cloud4", "Win",
+    )
+    assert "Resume" in PickerScreenWorktreeActionsMixin._session_action_verbs(dehydrated)
+    assert "Cleanup" not in PickerScreenWorktreeActionsMixin._session_action_verbs(dehydrated)
+    assert hydration_controls.hydration_menu_verbs(dehydrated, phase5) == [
+        "Rehydrate", "Hold dehydration", "Dehydration policy…",
+    ]
+    dehydrated["_hydration_capabilities"] = phase5
+    assert hydration_controls.check_dehydrated_entry(SimpleNamespace(real_ops=True), dehydrated, "Resume") is None
+    dehydrated["_hydration_capabilities"] = old_provider
+    refusal = hydration_controls.check_dehydrated_entry(SimpleNamespace(real_ops=True), dehydrated, "Resume")
+    assert refusal is not None and "does not support rehydrating dehydrated checkouts" in refusal
+
+    # Interrupted dehydrated worktree offers Reconcile hydration.
+    interrupted = derive.norm(
+        _raw_row(hydration={"state": "removing", "stage": "removing", "base_state": "wip"}),
+        "cloud4", "Win",
+    )
+    assert "Reconcile hydration" in hydration_controls.hydration_menu_verbs(interrupted, phase5)
+
+    # Finalize blocker explains dehydrated checkouts cleanly.
+    blocker = maintenance._finalize_blocker(dehydrated)
+    assert blocker is not None and "rehydrate" in blocker.lower()
+
+
+def test_run_hydration_op_local_remote_and_hold_refusal_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hydration_controls.clear_capability_cache()
+    calls: list[list[str]] = []
+
+    def _fake_run_json(project: str, args: list[str], **_kwargs: Any) -> dict[str, Any]:
+        calls.append(list(args))
+        if args == ["dehydrate", "--capabilities"]:
+            return {
+                "schema": hydration_controls.HYDRATION_CAPABILITY_SCHEMA,
+                "version": 1,
+                "operations": ["dehydrate", "rehydrate", "reconcile", "hold", "clear-hold", "policy", "set-mode"],
+                "entry_hydration": True,
+                "holds": True,
+                "policy_control": True,
+            }
+        if args[0] == "dehydrate":
+            return {
+                "complete": False,
+                "code": "dehydration-hold",
+                "error": "dehydration hold active: keeping build cache",
+                "hold": {"reason": "keeping build cache"},
+            }
+        if args[:2] == ["hydration", "--hold"]:
+            return {"complete": True, "held": True, "hold": {"reason": args[4]}}
+        if args[:2] == ["hydration", "--set-mode"]:
+            return {"complete": True, "mode": args[2], "key": "checkout_dehydration.mode"}
+        return {"complete": True, "state": "hydrated"}
+
+    monkeypatch.setattr(engine_client, "run_json", _fake_run_json)
+
+    # Manual Dehydrate never passes any hold-override flag and surfaces the hold refusal cleanly.
+    dehyd = hydration_controls.run_hydration_op("dehydrate", "wt-1", project="sample", is_local=True)
+    assert hydration_controls.hydration_result_ok("dehydrate", dehyd) is False
+    assert ["dehydrate", "wt-1", "--json"] in calls
+    diags = hydration_display.hydration_diagnostics(dehyd)
+    assert diags and "dehydration-hold" in diags[0] and "keeping build cache" in diags[0]
+
+    held = hydration_controls.run_hydration_op(
+        "hold_dehydration", "wt-1", project="sample", is_local=True, reason="  local   repro  ",
+    )
+    assert hydration_controls.hydration_result_ok("hold_dehydration", held) is True
+    assert ["hydration", "--hold", "wt-1", "--reason", "local repro", "--json"] in calls
+
+    mode_res = hydration_controls.run_hydration_op(
+        "set_hydration_mode", None, project="sample", is_local=True, mode="automatic",
+    )
+    assert "automatic" in hydration_controls.format_policy_notice(mode_res, "cloud4 Win")
+
+    # Older provider fails closed with structured unsupported-provider refusal before running hold/policy.
+    hydration_controls.clear_capability_cache()
+    monkeypatch.setattr(
+        engine_client, "run_json",
+        lambda _p, _a, **_k: {"ok": False, "error": "unrecognized arguments: --capabilities"},
+    )
+    unsupported = hydration_controls.run_hydration_op(
+        "hold_dehydration", "wt-1", project="sample", is_local=True, reason="test",
+    )
+    assert unsupported["complete"] is False and unsupported["code"] == "unsupported-provider"
+
+
+def test_hold_reason_and_policy_modal_screens() -> None:
+    rec = derive.norm(_raw_row(state="wip", cleanup_bucket="wip"), "cloud4", "Win")
+    captured: list[Any] = []
+
+    class _Harness(App[None]):
+        def compose(self) -> ComposeResult:
+            return []
+
+    async def _run() -> None:
+        app = _Harness()
+        async with app.run_test() as pilot:
+            app.push_screen(hydration_controls.HoldReasonScreen(rec), captured.append)
+            await pilot.pause()
+            # Blank submission stays open with validation message.
+            await pilot.press("enter")
+            await pilot.pause()
+            assert captured == []
+            # Non-empty reason submits cleaned text.
+            inp = app.screen.query_one("#hold-reason")
+            inp.value = "  keep   cache  "  # type: ignore[attr-defined]
+            await pilot.press("enter")
+            await pilot.pause()
+            assert captured == ["keep cache"]
+
+            captured.clear()
+            policy = {"mode": "manual", "configured": False, "malformed": False}
+            app.push_screen(
+                hydration_controls.DehydrationPolicyScreen("cloud4 Win", policy),
+                captured.append,
+            )
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert captured == ["automatic"]
+
+    asyncio.run(_run())
+
+
+def test_real_git_end_to_end_dehydrate_rehydrate_projection_and_byte_savings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disposable real-Git fixture qualifying provider->Manager projection, byte savings, and restore."""
+    from agent_worktrees import __main__ as aw_main
+    from agent_worktrees import checkout_hydration as hydration
+    from agent_worktrees import checkout_hydration_controls as aw_controls
+    from agent_worktrees import config as aw_cfg
+    from agent_worktrees import execution_spaces, procs, sessions, tracking, worktree_git_facts
+
+    base = tmp_path.resolve()
+    monkeypatch.setattr(aw_cfg, "_home", lambda: base / "home")
+    records = base / "proj" / "worktrees"
+    records.mkdir(parents=True)
+    monkeypatch.setattr(aw_cfg, "tracking_dir", lambda _repo=None: records)
+    monkeypatch.setattr(aw_cfg, "project_dir", lambda _project=None: records.parent)
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: SimpleNamespace(probes_ok=True, active=False),
+    )
+    monkeypatch.setattr(procs, "checkout_retirement_blocker", lambda *_a, **_k: None)
+    monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda *_a, **_k: None)
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    anchor = base / "anchor"
+    anchor.mkdir()
+    _git(anchor, "init", "-q", "-b", "main")
+    _git(anchor, "config", "user.email", "t@example.invalid")
+    _git(anchor, "config", "user.name", "t")
+    (anchor / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (anchor / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(anchor, "add", ".")
+    _git(anchor, "commit", "-q", "-m", "init")
+    _git(anchor, "update-ref", "refs/remotes/origin/main", _git(anchor, "rev-parse", "HEAD"))
+
+    wt_id = "fixture-win-20261228-100000-e2e1"
+    root = base / "worktrees"
+    root.mkdir()
+    checkout = root / wt_id
+    branch = f"worktree/{wt_id}"
+    _git(anchor, "worktree", "add", "-q", "-b", branch, str(checkout))
+    _git(checkout, "config", "user.email", "t@example.invalid")
+    _git(checkout, "config", "user.name", "t")
+    payload = checkout / "feature.bin"
+    payload.write_bytes(b"X" * 32768)
+    _git(checkout, "add", "feature.bin")
+    _git(checkout, "commit", "-q", "-m", "wip feature")
+    (checkout / "build").mkdir()
+    (checkout / "build" / "cache.bin").write_bytes(b"Y" * 32768)
+
+    ledger = records / f"{wt_id}.yaml"
+    rec = tracking.WorktreeRecord(
+        worktree_id=wt_id, branch=branch, worktree_path=str(checkout), repo="sample",
+        machine="fixture", platform="windows", started_at="2026-12-28T10:00:00Z",
+        last_resumed_at="2026-12-28T10:00:00Z", resume_count=0, title="Real Git UI test",
+        status="active", completed_at=None,
+    )
+    tracking.save_record(rec, ledger)
+    repo_cfg: Any = SimpleNamespace(
+        anchor=str(anchor), worktree_root=str(root), remote="origin", default_branch="main",
+    )
+    config = SimpleNamespace(repo_name="sample", default_repo=repo_cfg)
+
+    before_bytes = sum(p.stat().st_size for p in checkout.rglob("*") if p.is_file())
+    assert before_bytes >= 65536
+
+    # Persist a hold, verify Manager projection surfaces hold and manual dehydrate refuses.
+    aw_controls.set_hold(wt_id, "pinned for UI test", config)
+    held_raw = aw_main._worktree_to_dict(rec, state_info=worktree_git_facts.compute(
+        rec, repo=repo_cfg, fetch=False, active_paths=None,
+    ))
+    held_norm = derive.norm(held_raw, "fixture", "Win")
+    assert held_norm["hydration_hold"]["reason"] == "pinned for UI test"
+    with pytest.raises(hydration.HydrationRefused) as held_exc:
+        hydration.dehydrate(wt_id, config)
+    assert held_exc.value.code == "dehydration-hold"
+
+    # Clear hold, dehydrate, measure reclaimed checkout bytes, verify Manager renders "WIP (D)".
+    aw_controls.clear_hold(wt_id, config)
+    hydration.dehydrate(wt_id, config)
+    assert not checkout.exists()
+    after_bytes = 0
+    assert before_bytes - after_bytes >= 65536
+
+    dehyd_raw = aw_main._worktree_to_dict(rec, state_info=worktree_git_facts.compute(
+        rec, repo=repo_cfg, fetch=False, active_paths=None,
+    ))
+    dehyd_norm = derive.norm(dehyd_raw, "fixture", "Win")
+    assert dehyd_norm["state"] == "WIP"
+    assert dehyd_norm["state_display"] == "WIP (D)"
+    assert dehyd_norm["cleanup_bucket"] == "dehydrated"
+    assert not checkout.exists()  # passive normalization never hydrates
+
+    # Rehydrate restores tracked feature.bin intact and clears "(D)".
+    hydration.rehydrate(wt_id, config)
+    assert payload.read_bytes() == b"X" * 32768
+    assert not (checkout / "build").exists()
+    restored_raw = aw_main._worktree_to_dict(rec, state_info=worktree_git_facts.compute(
+        rec, repo=repo_cfg, fetch=False, active_paths=None,
+    ))
+    restored_norm = derive.norm(restored_raw, "fixture", "Win")
+    assert restored_norm["state_display"] == "WIP"
+    assert restored_norm["dehydrated"] is False

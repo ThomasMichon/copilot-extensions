@@ -18,10 +18,10 @@ import threading
 import time
 from typing import Any
 
-from textual import events  # type: ignore[import-not-found]
-from textual.app import App, ComposeResult  # type: ignore[import-not-found]
-from textual.binding import Binding  # type: ignore[import-not-found]
-from textual.widget import Widget  # type: ignore[import-not-found]
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.widget import Widget
 
 from .engine_action_confirm import ActionConfirmScreen
 from .engine_dialogs import (
@@ -196,9 +196,11 @@ __all__ = [
 
 
 from .engine_configuration import PickerConfigurationMixin
+from .hydration_mixin import PickerScreenHydrationMixin
 
 
 class PickerScreen(  # type: ignore[misc]
+    PickerScreenHydrationMixin,
     PickerScreenWorktreeSteerMixin,
     PickerScreenOmniboxMixin,
     PickerConfigurationMixin,
@@ -214,7 +216,7 @@ class PickerScreen(  # type: ignore[misc]
     PickerScreenSessionsActionsMixin,
     PickerScreenWorkerActionsMixin,
     PickerScreenPivotActionsMixin,
-    Widget,  # type: ignore[misc]
+    Widget,
 ):
     can_focus = True
     BINDINGS = [
@@ -414,7 +416,7 @@ class PickerScreen(  # type: ignore[misc]
         # never triggered implicitly. See _resolve_mock_mode: entered via
         # `picker mock`, AGENT_WORKTREES_PICKER_MOCK=1, or the deprecated
         # AGENT_WORKTREES_PICKER_REAL_OPS=0.
-        self.mock_mode = picker_review.active() or _resolve_mock_mode(mock_mode)  # type: ignore[no-untyped-call]
+        self.mock_mode = picker_review.active() or _resolve_mock_mode(mock_mode)
         self.real_ops = not self.mock_mode
         self.last_pr = 0              # remembered Profiles grid row (Tab in/out)
         self.btn_idx = 0              # active button within the current group
@@ -451,91 +453,113 @@ class PickerScreen(  # type: ignore[misc]
 
     @property
     def maint_sel(self) -> Any:
-        return self.maintenance_view.maint_sel
+        view: Any = self.maintenance_view
+        return view.maint_sel
 
     @maint_sel.setter
     def maint_sel(self, value: Any) -> None:
-        self.maintenance_view.maint_sel = value
+        view: Any = self.maintenance_view
+        view.maint_sel = value
 
     @property
     def grid(self) -> Any:
-        return self.profiles_view.grid
+        view: Any = self.profiles_view
+        return view.grid
 
     @grid.setter
     def grid(self, value: Any) -> None:
-        self.profiles_view.grid = value
+        view: Any = self.profiles_view
+        view.grid = value
 
     @property
     def applied(self) -> Any:
-        return self.profiles_view.applied
+        view: Any = self.profiles_view
+        return view.applied
 
     @applied.setter
     def applied(self, value: Any) -> None:
-        self.profiles_view.applied = value
+        view: Any = self.profiles_view
+        view.applied = value
 
     @property
     def pcol(self) -> Any:
-        return self.profiles_view.pcol
+        view: Any = self.profiles_view
+        return view.pcol
 
     @pcol.setter
     def pcol(self, value: Any) -> None:
-        self.profiles_view.pcol = value
+        view: Any = self.profiles_view
+        view.pcol = value
 
     @property
     def targets(self) -> Any:
-        return self.profiles_view.targets
+        view: Any = self.profiles_view
+        return view.targets
 
     @targets.setter
     def targets(self, value: Any) -> None:
-        self.profiles_view.targets = value
+        view: Any = self.profiles_view
+        view.targets = value
 
     @property
     def host_cols(self) -> Any:
-        return self.profiles_view.host_cols
+        view: Any = self.profiles_view
+        return view.host_cols
 
     @host_cols.setter
     def host_cols(self, value: Any) -> None:
-        self.profiles_view.host_cols = value
+        view: Any = self.profiles_view
+        view.host_cols = value
 
     @property
     def _prof_unavailable(self) -> Any:
-        return self.profiles_view._prof_unavailable
+        view: Any = self.profiles_view
+        return view._prof_unavailable
 
     @_prof_unavailable.setter
     def _prof_unavailable(self, value: Any) -> None:
-        self.profiles_view._prof_unavailable = value
+        view: Any = self.profiles_view
+        view._prof_unavailable = value
 
     @property
     def _prof_load(self) -> Any:
-        return self.profiles_view._prof_load
+        view: Any = self.profiles_view
+        return view._prof_load
 
     @_prof_load.setter
     def _prof_load(self, value: Any) -> None:
-        self.profiles_view._prof_load = value
+        view: Any = self.profiles_view
+        view._prof_load = value
 
     @property
     def _prof_apply(self) -> Any:
-        return self.profiles_view._prof_apply
+        view: Any = self.profiles_view
+        return view._prof_apply
 
     @_prof_apply.setter
     def _prof_apply(self, value: Any) -> None:
-        self.profiles_view._prof_apply = value
+        view: Any = self.profiles_view
+        view._prof_apply = value
 
     @property
     def _prof_loading(self) -> Any:
-        return self.profiles_view._prof_loading
+        view: Any = self.profiles_view
+        return view._prof_loading
 
     @_prof_loading.setter
     def _prof_loading(self, value: Any) -> None:
-        self.profiles_view._prof_loading = value
+        view: Any = self.profiles_view
+        view._prof_loading = value
 
     @property
     def _prof_loaded(self) -> Any:
-        return self.profiles_view._prof_loaded
+        view: Any = self.profiles_view
+        return view._prof_loaded
 
     @_prof_loaded.setter
     def _prof_loaded(self, value: Any) -> None:
-        self.profiles_view._prof_loaded = value
+        view: Any = self.profiles_view
+        view._prof_loaded = value
 
     def action_pivot_next(self) -> None:
         self._switch_pivot(1)  # type: ignore[no-untyped-call]
@@ -569,7 +593,7 @@ class PickerScreen(  # type: ignore[misc]
         self.refresh()
 
 
-class PickerApp(App):  # type: ignore[misc]
+class PickerApp(App[Any]):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         Binding("ctrl+p", "open_omnibox", "omnibox", show=False, priority=True),
