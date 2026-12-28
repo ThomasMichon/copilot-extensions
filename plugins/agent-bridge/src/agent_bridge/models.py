@@ -490,6 +490,8 @@ class LiveSessionInfo(BaseModel):
     status: str = "live"
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
+    turn_state_source: Literal["registry"] | None = None
+    undelivered_inbox_depth: int | None = None
     last_activity_at: float | None = None
     #: Timestamp of the most recent observed root ``assistant.turn_end``,
     #: tracked separately from inbound-message ``last_activity_at``.
