@@ -178,12 +178,18 @@ top-level `stale_pending_cooldown_seconds` (`60`..`86400`, requiring
 backoff window before re-probing.
 
 When that history is full, the stopped-owner recovery API can explicitly
-archive it before recording a new `outcome-unknown` receipt. The archive is
-bounded, reread before replacement, and searchable by original recovery ID.
-It preserves the active ledger's existing schema and record limit for rollback.
-Neither automatic recovery nor ordinary explicit recovery archives history.
-An interrupted replacement may leave the original receipts in both places;
-only the identical retained archive may be reused on retry.
+archive it before recording a new `outcome-unknown` receipt. Generation 1 uses
+`snapshot-query-recoveries.json` and keeps the active ledger at metadata
+version 2 for legacy rollback compatibility. Once a second or subsequent full
+ledger is archived (`snapshot-query-recoveries.2.json` ..
+`snapshot-query-recoveries.64.json`, up to `MAX_ARCHIVE_GENERATIONS`), each
+generation is published without clobbering earlier archives and committed in
+`watch-replay.json` at metadata version 3 with per-generation SHA-256 digests so
+missing or tampered archives fail closed and older v2-only images refuse rather
+than silently missing generation 2+ receipts. Neither automatic recovery nor
+ordinary explicit recovery archives history. An interrupted replacement may
+leave the original receipts in both the active ledger and the newest archive;
+only the identical full retained archive may be reused on retry.
 
 ### Optional read allowance
 
