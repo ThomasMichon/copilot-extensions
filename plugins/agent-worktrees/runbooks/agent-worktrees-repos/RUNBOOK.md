@@ -42,7 +42,7 @@ three into one list — so keep them straight:
 | Axis | Field · home | Answers | Values |
 |------|--------------|---------|--------|
 | **class** | `class` · repos registry (this skill) | *How is the checkout edited?* | `reference` \| `singleton` \| `worktree` |
-| **role** | `role` · `related.yaml` ([`agent-worktrees-related`](../agent-worktrees-related/SKILL.md)) | *What is this repo to another repo?* | `product` \| `dependency` \| `consumer` \| `tooling` \| `docs` \| `sibling` |
+| **role** | `role` · `related.yaml` ([`agent-worktrees-related`](../agent-worktrees-related/RUNBOOK.md)) | *What is this repo to another repo?* | `product` \| `dependency` \| `consumer` \| `tooling` \| `docs` \| `sibling` |
 | **locus + delegate** | `locus` / `delegate` · `related.yaml` | *Where does work happen, and who is handed it?* | locus `local` \| `machine:<k>` \| `codespace` \| `container`; delegate `agent-bridge` \| `agent-codespaces` \| `agent-containers` \| `none` |
 
 The two words that most often get mistaken for classes are **not** classes:

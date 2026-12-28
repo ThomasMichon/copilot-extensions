@@ -1,6 +1,6 @@
 # Protected publication
 
-Reference for the [`session-sync-setup`](../SKILL.md) skill: the opt-in
+Reference for the [`session-sync-setup`](../RUNBOOK.md) skill: the opt-in
 `sync.redact_secrets` and `sync.session_files` settings of the `local` and
 `onedrive` targets.
 

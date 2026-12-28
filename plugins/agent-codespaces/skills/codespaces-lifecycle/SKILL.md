@@ -712,3 +712,7 @@ by agent-codespaces.
   `499b84ac-1321-427f-aa17-267ca6975798` and `https://storage.azure.com/`
   unless the target repo's own `.copilot-extensions/agent-codespaces/config.yaml`
   grants more) -- test against one of those first.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`borrowing-codespaces`](../../runbooks/borrowing-codespaces/RUNBOOK.md), [`cleaning-codespaces`](../../runbooks/cleaning-codespaces/RUNBOOK.md), [`codespaces-setup`](../../runbooks/codespaces-setup/RUNBOOK.md), [`recovering-codespaces`](../../runbooks/recovering-codespaces/RUNBOOK.md).

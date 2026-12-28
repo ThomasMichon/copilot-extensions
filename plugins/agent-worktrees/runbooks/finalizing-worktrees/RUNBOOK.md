@@ -6,9 +6,9 @@ description: 'Close out a worktree''s completed objective and outbound resource 
 # Finalizing worktrees
 
 Use the selected installation's exact command from the session catalog.
-Read the [worktree guide](../worktree/SKILL.md), especially Two-Phase Sign-Off
+Read the [worktree guide](../../skills/worktree/SKILL.md), especially Two-Phase Sign-Off
 and outbound obligations, before invoking its completion flow.
-The [closeout distinction](../worktree/references/closeout-and-reclamation.md)
+The [closeout distinction](../../skills/worktree/references/closeout-and-reclamation.md)
 owns logical finalization, retained resources and compatibility limits.
 
 Verify the parent objective, required publication/merge gates, artifact

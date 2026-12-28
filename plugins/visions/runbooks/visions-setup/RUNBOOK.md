@@ -8,7 +8,7 @@ description: 'Adopt or revise the visions/ system in a repo (scaffold README/TEM
 One-time adoption and convention management for the visions system. For
 day-to-day work (create/revise a vision, derive the delta into efforts), see the
 `envisioning` skill. The canonical pattern lives in that skill and its
-[reference guide](../envisioning/references/visions.md); this skill wires a repo
+[reference guide](../../skills/envisioning/references/visions.md); this skill wires a repo
 into it. The visions plugin is payload-only and standalone: enabling it is the
 install, and a repo does not need to be registered with `agent-worktrees` to use
 the `visions/` layout.

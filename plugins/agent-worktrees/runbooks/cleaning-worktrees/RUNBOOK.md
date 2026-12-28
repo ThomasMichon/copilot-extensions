@@ -6,9 +6,9 @@ description: 'Plan and run scoped cleanup of stale or finalized-retained worktre
 # Cleaning worktrees
 
 Use the selected installation's exact command from the session catalog.
-Read the [worktree guide](../worktree/SKILL.md), Cleanup Procedure, and the
-[cleanup guidebook](../worktree/references/cleanup-details.md) before effects.
-The [closeout distinction](../worktree/references/closeout-and-reclamation.md)
+Read the [worktree guide](../../skills/worktree/SKILL.md), Cleanup Procedure, and the
+[cleanup guidebook](../../skills/worktree/references/cleanup-details.md) before effects.
+The [closeout distinction](../../skills/worktree/references/closeout-and-reclamation.md)
 owns retained resources and cross-repository cleanup reporting.
 
 Select and preview the scope; reconcile source, live use, artifact/history

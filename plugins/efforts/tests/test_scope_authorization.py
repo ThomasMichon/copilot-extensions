@@ -9,7 +9,7 @@ _SKILL = _PLUGIN / "skills/planning-efforts/SKILL.md"
 _REFERENCE = _SKILL.parent / "references/efforts.md"
 
 
-def test_template_preserves_core_and_optional_approval_section():
+def test_template_preserves_core_and_optional_approval_section() -> None:
     template = (_SKILL.parent / "assets/TEMPLATE.md").read_text()
     for heading in ("Guiding Intent", "Request", "Plan", "Validation Plan", "Journal"):
         assert f"## {heading}" in template
@@ -22,7 +22,7 @@ def test_template_preserves_core_and_optional_approval_section():
     assert "current holds/revocations" in charter
 
 
-def test_capture_is_immediate_source_bound_and_lean():
+def test_capture_is_immediate_source_bound_and_lean() -> None:
     skill = _SKILL.read_text()
     assert len(skill.splitlines()) < 500
     assert "references/request-capture.md" in skill
@@ -48,11 +48,11 @@ def test_capture_is_immediate_source_bound_and_lean():
     "before effects",
     "does not create permission",
 ])
-def test_record_reuse_does_not_change_adoption_or_effect_authority(clause):
+def test_record_reuse_does_not_change_adoption_or_effect_authority(clause: str) -> None:
     assert clause in " ".join(_REFERENCE.read_text().split())
 
 
-def test_deferred_process_is_explicit_optional_and_carries_current_decisions():
+def test_deferred_process_is_explicit_optional_and_carries_current_decisions() -> None:
     skill = (_PLUGIN / "skills/driving-effort-agendas/SKILL.md").read_text()
     assert "references/deferred-branches.md" in skill
     assert "Parking is not a successful return" in " ".join(skill.split())

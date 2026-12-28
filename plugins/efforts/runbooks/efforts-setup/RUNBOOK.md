@@ -8,7 +8,7 @@ description: 'Adopt or revise the efforts/ planning system in a repo (scaffold R
 One-time adoption and convention management for the efforts planning system.
 For day-to-day work (start/plan/resume/archive an effort), see the
 `planning-efforts` skill. The canonical pattern lives in that skill and its
-[reference guide](../planning-efforts/references/efforts.md); this skill wires a
+[reference guide](../../skills/planning-efforts/references/efforts.md); this skill wires a
 repo into it. The plugin itself has no runtime setup; this skill only scaffolds
 repo-local effort state and adoption policy; the minimal always-on completion
 gate ships with the plugin as the plugin rule `rules/completion-gate.mdc`.
@@ -69,7 +69,7 @@ efforts/
 └── active/        # in-flight efforts (add a .gitkeep so the dir is tracked)
 ```
 
-- Copy `../planning-efforts/assets/TEMPLATE.md` to `efforts/TEMPLATE.md`,
+- Copy `../../skills/planning-efforts/assets/TEMPLATE.md` to `efforts/TEMPLATE.md`,
   adjusting it to match the addendum (e.g. rename `Participants` → the repo's
   label, or omit optional sections the repo won't use).
 - `efforts/README.md` is the repo's effort landing page: a one-paragraph

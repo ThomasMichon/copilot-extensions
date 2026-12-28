@@ -47,7 +47,7 @@ knowledge relationship into its registered anchor.
 > third, orthogonal axis. Don't collapse "worktree / owner / delegate" into one
 > taxonomy: `worktree` is a class, "owner" is a landing policy, and `delegate` is
 > a locus/handoff. See
-> [`agent-worktrees-repos` § Class is not role, locus, or delegate](../agent-worktrees-repos/SKILL.md).
+> [`agent-worktrees-repos` § Class is not role, locus, or delegate](../agent-worktrees-repos/RUNBOOK.md).
 
 > To actually *work* on a related repo as a good citizen (honor class, locus,
 > and delegation), use the **`working-cross-repo`** skill, which builds on

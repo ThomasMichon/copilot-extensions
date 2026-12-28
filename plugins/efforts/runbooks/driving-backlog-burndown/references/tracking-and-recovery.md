@@ -1,6 +1,6 @@
 # Tracking and recovery
 
-Companion to [driving-backlog-burndown](../SKILL.md). Use its charter and
+Companion to [driving-backlog-burndown](../RUNBOOK.md). Use its charter and
 dashboard assets; this reference defines how their state survives a long
 campaign without becoming another orchestration runtime.
 

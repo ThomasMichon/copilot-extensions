@@ -273,3 +273,7 @@ profile, manages the managed Include, and verifies reachability.
 `agent-ssh emit-profile` and `agent-ssh verify` do not run transport setup
 scripts. Use the relevant transport skill (`setting-up-ssh-host`,
 `setting-up-ssh-client`, or provider-owned docs) for install/provision steps.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`setting-up-ssh-client`](../../runbooks/setting-up-ssh-client/RUNBOOK.md), [`setting-up-ssh-host`](../../runbooks/setting-up-ssh-host/RUNBOOK.md), [`sharing-ssh-keys`](../../runbooks/sharing-ssh-keys/RUNBOOK.md), [`troubleshooting-devtunnel-ssh`](../../runbooks/troubleshooting-devtunnel-ssh/RUNBOOK.md).
