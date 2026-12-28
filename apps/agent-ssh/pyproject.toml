@@ -7,82 +7,170 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "src/agent_ssh/**/*.json" },
     { file = "src/agent_ssh/**/*.py" },
+
+{ file = "src/agent_cli_core/LICENSE" },
+{ file = "src/agent_cli_core/__init__.py" },
+{ file = "src/agent_cli_core/_job_models.py" },
+{ file = "src/agent_cli_core/_job_recovery.py" },
+{ file = "src/agent_cli_core/job_cli.py" },
+{ file = "src/agent_cli_core/jobs.py" },
+{ file = "src/agent_cli_core/planes.py" },
+{ file = "src/agent_cli_core/streams.py" },
+{ file = "src/agent_killswitch/LICENSE" },
+{ file = "src/agent_killswitch/__init__.py" },
+{ file = "src/agent_killswitch/_cli.py" },
+{ file = "src/configuration_context/LICENSE" },
+{ file = "src/configuration_context/__init__.py" },
+{ file = "src/configuration_context/footprint.py" },
+{ file = "src/configuration_context/readiness.py" },
+{ file = "src/configuration_context/runtime.py" },
+{ file = "src/configuration_layers/LICENSE" },
+{ file = "src/configuration_layers/__init__.py" },
+{ file = "src/configuration_layers/service_federation.py" },
+{ file = "src/dropin_registry/LICENSE" },
+{ file = "src/dropin_registry/__init__.py" },
+{ file = "src/dropin_registry/model.py" },
+{ file = "src/dropin_registry/scan.py" },
+{ file = "src/dropin_registry/warnings.py" },
+{ file = "src/fleet_contracts/LICENSE" },
+{ file = "src/fleet_contracts/__init__.py" },
+{ file = "src/fleet_contracts/records.py" },
+{ file = "src/fleet_contracts/responses.py" },
+{ file = "src/machine_transport/LICENSE" },
+{ file = "src/machine_transport/__init__.py" },
+{ file = "src/machine_transport/control_plane.py" },
+{ file = "src/machine_transport/execution_identity.py" },
+{ file = "src/machine_transport/execution_platform.py" },
+{ file = "src/machine_transport/identity.py" },
+{ file = "src/machine_transport/local_execution.py" },
+{ file = "src/machine_transport/machine_environment.py" },
+{ file = "src/machine_transport/registry.py" },
+{ file = "src/machine_transport/transport.py" },
+{ file = "src/plugin_resolve/LICENSE" },
+{ file = "src/plugin_resolve/__init__.py" },
+{ file = "src/plugin_resolve/conventions.py" },
+{ file = "src/plugin_resolve/environment.py" },
+{ file = "src/plugin_resolve/execution.py" },
+{ file = "src/plugin_resolve/git.py" },
+{ file = "src/plugin_resolve/inventory.py" },
+{ file = "src/plugin_resolve/marketplace.py" },
+{ file = "src/plugin_resolve/payload.py" },
+{ file = "src/plugin_resolve/plugin_auth.py" },
+{ file = "src/plugin_resolve/preparation.py" },
+{ file = "src/plugin_resolve/promoted_lease.py" },
+{ file = "src/plugin_resolve/promoted_override.py" },
+{ file = "src/plugin_resolve/receiver.py" },
+{ file = "src/plugin_resolve/reflection.py" },
+{ file = "src/plugin_resolve/registration.py" },
+{ file = "src/plugin_resolve/remote_identity.py" },
+{ file = "src/plugin_resolve/resolve.py" },
+{ file = "src/plugin_resolve/settings.py" },
+{ file = "src/plugin_resolve/target.py" },
+{ file = "src/remote_login_shell/LICENSE" },
+{ file = "src/remote_login_shell/__init__.py" },
+{ file = "src/single_instance_lease/LICENSE" },
+{ file = "src/single_instance_lease/__init__.py" },
+{ file = "src/single_instance_lease/lease.py" },
+{ file = "src/single_instance_lease/operation.ps1" },
+{ file = "src/single_instance_lease/operation.py" },
+{ file = "src/single_instance_lease/operation.sh" },
+{ file = "src/single_instance_lease/reaper.py" },
+{ file = "src/single_instance_lease/supersession.py" },
+{ file = "src/ssh_manager/LICENSE" },
+{ file = "src/ssh_manager/__init__.py" },
+{ file = "src/ssh_manager/brokered_launch.py" },
+{ file = "src/ssh_manager/carrier.py" },
+{ file = "src/ssh_manager/carrier_lifecycle.py" },
+{ file = "src/ssh_manager/carrier_persistent.py" },
+{ file = "src/ssh_manager/carrier_protocol.py" },
+{ file = "src/ssh_manager/carrier_requests.py" },
+{ file = "src/ssh_manager/carrier_server.py" },
+{ file = "src/ssh_manager/carrier_subscriptions.py" },
+{ file = "src/ssh_manager/carrier_transport.py" },
+{ file = "src/ssh_manager/codespace_source.py" },
+{ file = "src/ssh_manager/command_retry.py" },
+{ file = "src/ssh_manager/config_sources.py" },
+{ file = "src/ssh_manager/confirmed_forwards.py" },
+{ file = "src/ssh_manager/connection_info.py" },
+{ file = "src/ssh_manager/dial_log.py" },
+{ file = "src/ssh_manager/forward.py" },
+{ file = "src/ssh_manager/forward_failure.py" },
+{ file = "src/ssh_manager/forward_keeper.py" },
+{ file = "src/ssh_manager/forward_ownership.py" },
+{ file = "src/ssh_manager/generated_profile.py" },
+{ file = "src/ssh_manager/health.py" },
+{ file = "src/ssh_manager/keeper_holds.py" },
+{ file = "src/ssh_manager/local_endpoint.py" },
+{ file = "src/ssh_manager/locks.py" },
+{ file = "src/ssh_manager/manager.py" },
+{ file = "src/ssh_manager/manager_redaction.py" },
+{ file = "src/ssh_manager/platform.py" },
+{ file = "src/ssh_manager/private_forward.py" },
+{ file = "src/ssh_manager/process.py" },
+{ file = "src/ssh_manager/profile_probe.py" },
+{ file = "src/ssh_manager/proxy.py" },
+{ file = "src/ssh_manager/proxy_client.py" },
+{ file = "src/ssh_manager/proxy_jump.py" },
+{ file = "src/ssh_manager/redaction.py" },
+{ file = "src/ssh_manager/relay_channel.py" },
+{ file = "src/ssh_manager/relay_preflight.py" },
+{ file = "src/ssh_manager/reverse_candidates.py" },
+{ file = "src/ssh_manager/self_contained_launch.py" },
+{ file = "src/update_driver/LICENSE" },
+{ file = "src/update_driver/__init__.py" },
+{ file = "src/update_driver/__main__.py" },
+{ file = "src/update_driver/_continuation.py" },
+{ file = "src/update_driver/_directory.py" },
+{ file = "src/update_driver/_explicit.py" },
+{ file = "src/update_driver/_invocation.py" },
+{ file = "src/update_driver/_runner.py" },
+{ file = "src/update_driver/_self_wait.py" },
+{ file = "src/update_driver/authority.py" },
+{ file = "src/update_driver/automatic_updates.py" },
+{ file = "src/update_driver/boot.py" },
+{ file = "src/update_driver/core.py" },
+{ file = "src/update_driver/directory.ps1" },
+{ file = "src/update_driver/disposition.py" },
+{ file = "src/update_driver/first_use.py" },
+{ file = "src/update_driver/foundation-source.sh" },
+{ file = "src/update_driver/foundation.ps1" },
+{ file = "src/update_driver/foundation.sh" },
+{ file = "src/update_driver/foundation_admission.py" },
+{ file = "src/update_driver/foundation_inputs.py" },
+{ file = "src/update_driver/foundation_linux.py" },
+{ file = "src/update_driver/foundation_state.py" },
+{ file = "src/update_driver/json-query.awk" },
+{ file = "src/update_driver/participant.ps1" },
+{ file = "src/update_driver/participant.py" },
+{ file = "src/update_driver/pending_updates.py" },
+{ file = "src/update_driver/recovery.py" },
+{ file = "src/update_driver/windows_broker.py" },
+{ file = "src/venue_copilot/LICENSE" },
+{ file = "src/venue_copilot/__init__.py" },
+{ file = "src/venue_copilot/detached.py" },
+{ file = "src/venue_copilot/models.py" },
+{ file = "src/venue_copilot/portable_mux.py" },
+{ file = "src/venue_copilot/refs.py" },
+{ file = "src/venue_copilot/resume_claim.py" },
+{ file = "src/venue_copilot/supervisor.py" }
 ]
 exclude-newer = "7 days"
 
 [project]
-name = "agent-ssh"
-version = "0.9.44-dev1"
-description = "SSH profile emitter, verifier, and transport-provider contract for the agent fabric"
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-cli-core",
-    "agent-killswitch",
-    "agent-configuration-layers",
-    "pyyaml>=6.0.3",
-    "agent-ssh-manager",
-    "agent-venue-copilot",
-    "agent-zdd",
-    "agent-procutil",
-    "agent-dropin-registry",
-    "agent-remote-login-shell",
-    "agent-fleet-contracts",
-    "agent-machine-transport",
-    "agent-plugin-resolve",
-    "agent-update-driver",
-]
+"name" = "agent-ssh"
+"version" = "0.9.45-dev1"
+"description" = "SSH profile emitter, verifier, and transport-provider contract for the agent fabric"
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["pyyaml>=6.0.3", "agent-procutil", "agent-zdd", "agent-zdd; sys_platform == 'win32'"]
+"scripts" = { "agent-ssh" = "agent_ssh.__main__:main" }
+"optional-dependencies" = { "fleet" = [], "dev" = ["pytest>=9.1.1", "jsonschema>=4.26.0", "setuptools>=83.0.0", "wheel"] }
 
 [tool.uv.sources]
-agent-cli-core = { path = "libs/cli-core" }
-agent-killswitch = { path = "libs/killswitch" }
-agent-configuration-layers = { path = "libs/configuration-layers" }
-agent-update-driver = { path = "libs/update-driver" }
-agent-plugin-resolve = { path = "libs/plugin-resolve" }
-agent-machine-transport = { path = "libs/machine-transport" }
-agent-fleet-contracts = { path = "libs/fleet-contracts" }
-# Shared Windows-headless / detached process-spawn kwargs. This is a
-# `uv`-editable canonical reference (vendor-pointer-generalization effort,
-# Phase 1 -- converted early as a prerequisite for `ssh-manager`'s own
-# conversion, which depends on it): `path` escapes this plugin's own root
-# and resolves live to `libs/agent-procutil`, so this `dev`-branch
-# checkout has nothing to keep manually in sync -- only a real
-# `main`-branch release (tools/materialize_main.py) ever gets a real
-# local copy.
-agent-procutil = { path = "libs/agent-procutil" }
-# Tri-state managed-fragment scans and bounded operational warnings.
-agent-dropin-registry = { path = "libs/dropin-registry" }
-# Shared OpenSSH process/config primitives. This is a `uv`-editable
-# canonical reference (vendor-pointer-generalization effort, Phase 1):
-# `path` escapes this plugin's own root and resolves live to
-# `libs/ssh-manager`, so this `dev`-branch checkout has nothing to keep
-# manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-ssh-manager = { path = "libs/ssh-manager" }
-# Provider-agnostic detached CLI-mode reservation/launch helpers. This is
-# a `uv`-editable canonical reference (vendor-pointer-generalization
-# effort, Phase 1): `path` escapes this plugin's own root and resolves
-# live to `libs/venue-copilot`, so this `dev`-branch checkout has nothing
-# to keep manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-venue-copilot = { path = "libs/venue-copilot" }
-# Routing-table reader used by venue-copilot for host bridge discovery.
-agent-zdd = { path = "libs/zdd" }
-# Shared POSIX login-shell command wrapping for remote SSH exec (module
-# ``remote_login_shell``, copilot-extensions#5207). This is a `uv`-editable
-# canonical reference (vendor-pointer-generalization effort, Phase 1): `path`
-# escapes this plugin's own root and resolves live to
-# `libs/remote-login-shell`, so this `dev`-branch checkout has nothing to
-# keep manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-remote-login-shell = { path = "libs/remote-login-shell" }
-
-[project.scripts]
-agent-ssh = "agent_ssh.__main__:main"
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-zdd" = { "path" = "libs/zdd" }
 
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
@@ -91,15 +179,24 @@ fleet-manager = "standalone:fleet-manager"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_ssh = ["health-observation-v1.json"]
+"agent_ssh" = ["health-observation-v1.json"]
+"agent_cli_core" = ["LICENSE"]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"dropin_registry" = ["LICENSE"]
+"fleet_contracts" = ["LICENSE"]
+"agent_killswitch" = ["LICENSE"]
+"machine_transport" = ["LICENSE"]
+"plugin_resolve" = ["LICENSE"]
+"remote_login_shell" = ["LICENSE"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+"ssh_manager" = ["LICENSE"]
+"update_driver" = ["LICENSE", "directory.ps1", "foundation-source.sh", "foundation.ps1", "foundation.sh", "json-query.awk", "participant.ps1"]
+"venue_copilot" = ["LICENSE"]
 
 [tool.ruff]
 target-version = "py310"
 line-length = 99
-
-[project.optional-dependencies]
-"fleet" = []
-"dev" = ["pytest>=9.1.1", "jsonschema>=4.26.0", "setuptools>=83.0.0", "wheel"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
@@ -111,3 +208,4 @@ select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 markers = [
     "guard: fast structural and contract checks",
 ]
+
