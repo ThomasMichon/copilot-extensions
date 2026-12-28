@@ -59,6 +59,30 @@ def _ensure_settlement_worker() -> None:
         t.start()
 
 
+def _decrement_active_acquisitions(
+    manager: Any, loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
+    """Decrement ``manager._active_acquisitions`` on the owning event loop when live."""
+    if manager is None:
+        return
+
+    def _dec() -> None:
+        manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+
+    if loop is not None and not loop.is_closed():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not loop:
+            try:
+                loop.call_soon_threadsafe(_dec)
+                return
+            except RuntimeError:
+                pass
+    _dec()
+
+
 def _persist_unresolved_cleanup(
     session_id: str,
     worktree_id: str,
@@ -70,6 +94,7 @@ def _persist_unresolved_cleanup(
     leader_start: str | None,
     fence_cm: Any = None,
     manager: Any = None,
+    loop: asyncio.AbstractEventLoop | None = None,
 ) -> None:
     """Transfer unresolved helper cleanup (fence + drain count) to durable lifecycle ownership."""
     pid = getattr(proc, "pid", None)
@@ -84,6 +109,7 @@ def _persist_unresolved_cleanup(
         "leader_start": leader_start,
         "fence_cm": fence_cm,
         "manager": manager,
+        "loop": loop,
         "lock": threading.Lock(),
     }
     if (
@@ -192,8 +218,7 @@ def settle_unresolved_cleanups(
 
                     hosted_cleanup_pending.release(sid, f"live-end-{owned_pgid}")
             mgr = removed.get("manager")
-            if mgr is not None:
-                mgr._active_acquisitions = max(0, getattr(mgr, "_active_acquisitions", 1) - 1)
+            _decrement_active_acquisitions(mgr, removed.get("loop"))
             fence_cm = removed.get("fence_cm")
             if fence_cm is not None:
                 with contextlib.suppress(Exception):
@@ -321,6 +346,10 @@ def schedule_deferred_cleanup(
         except asyncio.CancelledError:
             raise
 
+    owning_loop: asyncio.AbstractEventLoop | None = None
+    with contextlib.suppress(RuntimeError):
+        owning_loop = asyncio.get_running_loop()
+
     def _on_done(done_task: asyncio.Task[None]) -> None:
         _DEFERRED_CLEANUP_TASKS.discard(done_task)
         if not resolved_flag[0]:
@@ -334,13 +363,13 @@ def schedule_deferred_cleanup(
                 leader_start=leader_start,
                 fence_cm=fence_cm,
                 manager=manager,
+                loop=owning_loop,
             )
             return
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        if manager is not None:
-            manager._active_acquisitions = max(0, getattr(manager, "_active_acquisitions", 1) - 1)
+        _decrement_active_acquisitions(manager, owning_loop)
         fence_cm.__exit__(None, None, None)
 
     task = asyncio.create_task(_runner())
@@ -513,54 +542,87 @@ async def invoke_worktrees_end_session(
         leader_start = _zdd_start_time(owned_pgid)
     cleanup_state: dict[str, bool] = {"job_settled": False}
     deferred = False
+
+    async def _run_cleanup_safely() -> None:
+        nonlocal deferred
+        cleanup_task: asyncio.Task[bool] = asyncio.create_task(
+            cleanup_end_subprocess(
+                proc,
+                job,
+                owned_pgid=owned_pgid,
+                leader_start=leader_start,
+                cleanup_state=cleanup_state,
+            )
+        )
+        try:
+            cleaned = await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            # Caller was cancelled while cleanup_task is still running: NEVER let our
+            # finally block close job concurrently or release fence/drain count early!
+            deferred = True
+            pending_fence = live_end_fence_scope(session_id, worktree_id)
+            pending_fence.__enter__()
+            if manager is not None:
+                manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
+
+            def _on_cleanup_done(done_cleanup: asyncio.Task[bool]) -> None:
+                try:
+                    ok = (
+                        not done_cleanup.cancelled()
+                        and done_cleanup.exception() is None
+                        and bool(done_cleanup.result())
+                    )
+                    if ok:
+                        if job is not None:
+                            with contextlib.suppress(Exception):
+                                job.close()
+                    else:
+                        schedule_deferred_cleanup(
+                            session_id,
+                            worktree_id,
+                            proc,
+                            job,
+                            owned_pgid=owned_pgid,
+                            leader_start=leader_start,
+                            manager=manager,
+                            cleanup_state=cleanup_state,
+                        )
+                finally:
+                    _decrement_active_acquisitions(manager, loop)
+                    pending_fence.__exit__(None, None, None)
+
+            if cleanup_task.done():
+                _on_cleanup_done(cleanup_task)
+            else:
+                cleanup_task.add_done_callback(_on_cleanup_done)
+            raise
+        if not cleaned:
+            deferred = True
+            schedule_deferred_cleanup(
+                session_id,
+                worktree_id,
+                proc,
+                job,
+                owned_pgid=owned_pgid,
+                leader_start=leader_start,
+                manager=manager,
+                cleanup_state=cleanup_state,
+            )
+
     comm_rem = deadline - loop.time()
     try:
         if comm_rem <= 0:
             raise TimeoutError("Request deadline expired immediately after helper spawn")
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=comm_rem)
     except (TimeoutError, asyncio.TimeoutError):
-        cleaned = await asyncio.shield(
-            cleanup_end_subprocess(
-                proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
-                cleanup_state=cleanup_state,
-            ),
-        )
-        if not cleaned:
-            deferred = True
-            schedule_deferred_cleanup(
-                session_id,
-                worktree_id,
-                proc,
-                job,
-                owned_pgid=owned_pgid,
-                leader_start=leader_start,
-                manager=manager,
-                cleanup_state=cleanup_state,
-            )
+        await _run_cleanup_safely()
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
             "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
         }
     except asyncio.CancelledError:
-        cleaned = await asyncio.shield(
-            cleanup_end_subprocess(
-                proc, job, owned_pgid=owned_pgid, leader_start=leader_start,
-                cleanup_state=cleanup_state,
-            ),
-        )
-        if not cleaned:
-            deferred = True
-            schedule_deferred_cleanup(
-                session_id,
-                worktree_id,
-                proc,
-                job,
-                owned_pgid=owned_pgid,
-                leader_start=leader_start,
-                manager=manager,
-                cleanup_state=cleanup_state,
-            )
+        await _run_cleanup_safely()
         raise
     finally:
         if job is not None and not deferred:

@@ -1364,6 +1364,86 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert live_state.live_end_fence_active("s-slowerr") is False
         assert spawn_mgr._active_acquisitions == 0
 
+        # 2f. Cancellation DURING timeout cleanup must NOT close Job early or drop fence/drain count!
+        cleanup_entered = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        mid_job = _SingleCloseJob()
+
+        async def hang_comm() -> tuple[bytes, bytes]:
+            await asyncio.sleep(30)
+            return b"", b""
+
+        mid_proc: Any = SimpleNamespace(pid=5561, returncode=None, communicate=hang_comm, kill=lambda: None)
+
+        async def mid_spawn(*_a: Any, **_kw: Any) -> tuple[Any, Any]:
+            return mid_proc, mid_job
+
+        real_cleanup = live_exec.cleanup_end_subprocess
+
+        async def slow_cleanup(*_a: Any, **_kw: Any) -> bool:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            return True
+
+        monkeypatch.setattr(live_exec, "cleanup_end_subprocess", slow_cleanup)
+        try:
+            mid_task = asyncio.create_task(
+                live_exec.invoke_worktrees_end_session(
+                    project=None,
+                    worktree_id="wt-midcan",
+                    session_id="s-midcan",
+                    dry_run=False,
+                    force=False,
+                    timeout=0.05,
+                    manager=spawn_mgr,
+                    spawner=mid_spawn,
+                )
+            )
+            await asyncio.wait_for(cleanup_entered.wait(), 2.0)
+            mid_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await mid_task
+            # Job must NOT be closed yet and fence + drain count MUST remain held!
+            assert mid_job.closed is False
+            assert live_state.live_end_fence_active("s-midcan") is True
+            assert spawn_mgr._active_acquisitions == 1
+            release_cleanup.set()
+            for _ in range(50):
+                if not live_state.live_end_fence_active("s-midcan"):
+                    break
+                await asyncio.sleep(0.02)
+            assert mid_job.closed is True
+            assert live_state.live_end_fence_active("s-midcan") is False
+            assert spawn_mgr._active_acquisitions == 0
+        finally:
+            monkeypatch.setattr(live_exec, "cleanup_end_subprocess", real_cleanup)
+
+        # 2g. Off-loop settlement marshals _active_acquisitions decrement back to the owning loop,
+        # so a concurrent event-loop increment is never overwritten with zero!
+        loop_mgr = SimpleNamespace(_active_acquisitions=1)
+        loop_fence = live_state.live_end_fence_scope("s-loopdec", "wt-ld")
+        loop_fence.__enter__()
+        live_exec._UNRESOLVED_CLEANUPS[("s-loopdec", "wt-ld")] = {
+            "session_id": "s-loopdec",
+            "worktree_id": "wt-ld",
+            "proc": SimpleNamespace(pid=5562, returncode=0),
+            "job": _SingleCloseJob(),
+            "job_settled": True,
+            "pid": 5562,
+            "owned_pgid": None,
+            "leader_start": None,
+            "fence_cm": loop_fence,
+            "manager": loop_mgr,
+            "loop": asyncio.get_running_loop(),
+            "lock": _th.Lock(),
+        }
+        # Simulate another helper starting on the event loop concurrently with off-loop settlement.
+        loop_mgr._active_acquisitions += 1
+        await asyncio.to_thread(live_exec.settle_unresolved_cleanups, session_id="s-loopdec")
+        await asyncio.sleep(0)  # Let call_soon_threadsafe callback run on the event loop.
+        assert loop_mgr._active_acquisitions == 1
+        assert live_state.live_end_fence_active("s-loopdec") is False
+
     asyncio.run(exercise_slow_spawn())
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
