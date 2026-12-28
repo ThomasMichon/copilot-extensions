@@ -1043,6 +1043,369 @@ def test_pushed_only_reconciliation_refuses_unsafe_or_unverified_cases(
     assert pushed_sha  # keep lint clean on unpacked value
 
 
+@pytest.mark.parametrize("record_state", ["closed", "cancelled"])
+def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finalize(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    git_only_mux: None,
+    record_state: str,
+) -> None:
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+
+    # Simulate a closed/cancelled unnumbered phase=publishing record whose remote PR head is absent.
+    git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+    record.pr.state = record_state
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    before_bytes = path.read_bytes()
+    # Without caller opt-in (e.g., an older frontend), absent-head MUST refuse before mutation.
+    unnegotiated = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should require --allow-absent-head",
+        confirm=True,
+    )
+    assert unnegotiated["success"] is False
+    assert "--allow-absent-head" in unnegotiated["error"]
+    assert path.read_bytes() == before_bytes
+
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=False,
+        dry_run=True,
+        allow_absent_head=True,
+    )
+    assert preview["success"] is True, preview
+    assert preview["dry_run"] is True
+    assert preview["would_reconcile"] is True
+    assert preview["publication_outcome"] == "absent-head"
+    assert preview["remote_branch_absent"] is True
+    assert path.read_bytes() == before_bytes
+
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert confirmed["success"] is True, confirmed
+    assert confirmed["creation_reconciled"] is True
+    assert confirmed["publication_outcome"] == "absent-head"
+    assert confirmed["remote_branch_absent"] is True
+    assert confirmed["state"] == "abandoned"
+
+    # Idempotent replay preserves exact bytes.
+    saved = path.read_bytes()
+    again = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert again["success"] is True and again["already_reconciled"] is True
+    assert again["publication_outcome"] == "absent-head"
+    assert path.read_bytes() == saved
+
+    # Retained finalization now succeeds cleanly.
+    fresh = tracking.load_record(path)
+    assert reconcile.retired(fresh.prs[0])
+    assert fresh.prs[0].creation["recovery_outcome"] == "absent-head"
+    assert fresh.prs[0].state == "abandoned"
+    assert finalize_open_pr_gate.assert_no_live_pr(fresh, config, wid)
+    assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is True
+    assert tracking.load_record(path).status == "finalized"
+    assert pushed_sha
+
+
+def test_absent_head_cli_parser_handler_and_pr_status_capability_negotiation(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees.pr_state_cli import cmd_pr_reconcile_creation
+
+    config, wid, _wt, remote, path, record, _pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+    record.pr.state = "closed"
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    # pr-status advertises absent-head in creation_reconciliation_outcomes
+    status_payload = pr_ops.pr_status(wid, config=config, live=False)
+    assert status_payload["creation_reconciliation_contract"] == reconcile.CONTRACT
+    assert "absent-head" in status_payload["creation_reconciliation_outcomes"]
+
+    before_bytes = path.read_bytes()
+    capfd.readouterr()
+    # CLI parser + handler WITHOUT --allow-absent-head refuses before mutating ledger (old-frontend path)
+    args_no_opt = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "CLI unnegotiated check",
+        "--confirm", "--json",
+    ])
+    assert cmd_pr_reconcile_creation(args_no_opt) == 1
+    out_no_opt = json.loads(capfd.readouterr().out)
+    assert out_no_opt["success"] is False
+    assert "--allow-absent-head" in out_no_opt["error"]
+    assert path.read_bytes() == before_bytes
+
+    # CLI parser + handler WITH --allow-absent-head succeeds cleanly (negotiated path)
+    args_opt = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "CLI negotiated check",
+        "--confirm", "--allow-absent-head", "--json",
+    ])
+    assert cmd_pr_reconcile_creation(args_opt) == 0
+    out_opt = json.loads(capfd.readouterr().out)
+    assert out_opt["success"] is True
+    assert out_opt["publication_outcome"] == "absent-head"
+    assert out_opt["remote_branch_absent"] is True
+    assert out_opt["state"] == "abandoned"
+
+    # Prior-reader rollback regression check: simulate a pre-change backend whose retired()
+    # only recognized unknown/pushed-only receipts; replaying confirmation against the
+    # persisted absent-head receipt refuses conservatively rather than losing or misclassifying proof.
+    persisted = tracking.load_record(path).prs[0]
+    assert persisted.state == "abandoned"
+    assert persisted.creation["recovery_outcome"] == "absent-head"
+    assert reconcile.retired(persisted) is True
+    real_retired = reconcile.retired
+    monkeypatch.setattr(
+        reconcile,
+        "retired",
+        lambda pr_item: real_retired(pr_item) and pr_item.creation.get("recovery_outcome") in ("unknown", "pushed-only"),
+    )
+    rollback_replay = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=persisted.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="CLI negotiated check",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert rollback_replay["success"] is False
+    assert tracking.load_record(path).prs[0].creation["recovery_outcome"] == "absent-head"
+
+
+def test_absent_head_preserves_retired_receipt_during_numberless_healing_and_distinct_push_head_finalize(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    git_only_mux: None,
+) -> None:
+    from agent_worktrees import pr_reconcile
+
+    config, wid, wt, remote, path, record, prepared_sha = _create_pushed_only_attempt(
+        pr_repo, monkeypatch, land_independently=True,
+    )
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    default_branch = config.default_repo.default_branch
+    upstream = f"refs/remotes/origin/{default_branch}"
+
+    # Create a distinct rewritten head_sha whose tree ALSO landed independently on upstream,
+    # while leaving the local branch pr_branch at the original prepared_sha (push_head),
+    # which is NOT an ancestor of rewritten_sha or upstream.
+    base_sha = git_ops.git("rev-parse", f"origin/{default_branch}", cwd=str(wt)).stdout.strip()
+    rewritten_sha = git_ops.git(
+        "-c", "user.name=Author", "-c", "user.email=author@example.test",
+        "commit-tree", "--no-gpg-sign", f"{prepared_sha}^{{tree}}", "-p", base_sha,
+        "-m", "Rewritten attempt head", cwd=str(wt),
+    ).stdout.strip()
+    git_ops.git("branch", "-f", pr_branch, prepared_sha, cwd=str(wt))
+    git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+
+    # Add a known terminal sibling PR #5055 sharing the same branch, then close the unnumbered attempt
+    # with distinct head_sha != creation['push_head'] while local branch remains at prepared_sha.
+    sibling_pr = tracking.PRRecord(
+        pr_id="sibling-merged-5055",
+        number=5055,
+        url="https://github.com/example/repo/pull/5055",
+        branch=pr_branch,
+        state="merged",
+        provider="github",
+        repo="example/repo",
+        opened_at="2026-12-19T00:00:00",
+        closed_at="2026-12-19T01:00:00",
+        provider_confirmed_terminal=True,
+    )
+    record.prs.insert(0, sibling_pr)
+    attempt = record.prs[1]
+    attempt.state = "closed"
+    attempt.closed_at = "2026-12-20T00:00:00"
+    attempt.head_sha = rewritten_sha
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    attempt = record.prs[1]
+
+    merged_provider = SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=lambda *a, **k: SimpleNamespace(
+            number=5055,
+            url="https://github.com/example/repo/pull/5055",
+            state="closed",
+            merged=True,
+        ),
+        confirm_no_pull_by_head_v1=lambda *a, **k: True,
+        get_pull=lambda *a, **k: SimpleNamespace(
+            number=5055,
+            url="https://github.com/example/repo/pull/5055",
+            state="closed",
+            merged=True,
+            draft=False,
+            head_sha=rewritten_sha,
+        ),
+    )
+    monkeypatch.setattr(providers, "get_provider", lambda *a: merged_provider)
+
+    # Confirm retirement succeeds with local branch at prepared_sha (push_head) != rewritten_sha (head_sha)
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=attempt.pr_id,
+        expected_revision=attempt.pr_revision,
+        reason="Distinct rewritten head and prepared head both landed",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert confirmed["success"] is True, confirmed
+    assert confirmed["publication_outcome"] == "absent-head"
+
+    # Both commits landed and are excluded from extra unmerged history even though local branch is at push_head
+    fresh = tracking.load_record(path)
+    retired_attempt = fresh.prs[1]
+    assert reconcile.retired(retired_attempt) is True
+    assert reconcile.retired_pushed_only_landed(retired_attempt, upstream, str(wt)) is True
+
+    # Numberless active PR healing MUST NOT copy sibling #5055 onto the retired absent-head receipt
+    assert pr_reconcile.heal_numberless_active_pr(fresh, config) is False
+    after_heal = tracking.load_record(path)
+    assert after_heal.prs[1].number is None
+    assert after_heal.prs[1].url == ""
+    assert after_heal.prs[1].state == "abandoned"
+    assert reconcile.retired(after_heal.prs[1]) is True
+
+    # Idempotent replay still succeeds after healing attempt
+    replay = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=attempt.pr_id,
+        expected_revision=attempt.pr_revision,
+        reason="Distinct rewritten head and prepared head both landed",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert replay["success"] is True and replay["already_reconciled"] is True
+
+    # Retained finalization succeeds and leaves the retired receipt intact
+    assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is True
+    finalized = tracking.load_record(path)
+    assert finalized.status == "finalized"
+    assert finalized.prs[1].number is None
+    assert finalized.prs[1].state == "abandoned"
+    assert reconcile.retired(finalized.prs[1]) is True
+
+
+@pytest.mark.parametrize("failure_mode", [
+    "remote-head-still-present",
+    "remote-tip-unknown",
+    "missing-push-head-object",
+    "unlanded-push-head",
+    "provider-open-pr",
+    "local-branch-moved",
+])
+def test_absent_head_refuses_unsafe_or_unverified_cases(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    land = failure_mode != "unlanded-push-head"
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(
+        pr_repo, monkeypatch, land_independently=land,
+    )
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    default_branch = config.default_repo.default_branch
+
+    if failure_mode != "remote-head-still-present":
+        git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+
+    record.pr.state = "closed"
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    if failure_mode == "missing-push-head-object":
+        fake_sha = "f" * 40
+        record.pr.head_sha = fake_sha
+        record.pr.creation = {**record.pr.creation, "push_head": fake_sha}
+        record.pr.creation["push_binding"] = state._publication_binding(record.pr)
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    if failure_mode == "remote-tip-unknown":
+        real_tip = pr_publish._tip
+
+        def tip_for_branch(remote_name: str, branch: str, cwd: str) -> str | None:
+            if branch == pr_branch:
+                return None
+            return real_tip(remote_name, branch, cwd)
+
+        monkeypatch.setattr(pr_publish, "_tip", tip_for_branch)
+    elif failure_mode == "unlanded-push-head":
+        git_ops.git("reset", "--hard", f"origin/{default_branch}", cwd=str(wt))
+    elif failure_mode == "provider-open-pr":
+        monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+            authority_endpoint=lambda *a: "github.com",
+            find_pull_by_head=lambda *a, **k: SimpleNamespace(number=101, state="open"),
+            confirm_no_pull_by_head_v1=lambda *a, **k: False,
+        ))
+    elif failure_mode == "local-branch-moved":
+        other_sha = git_ops.git("rev-parse", f"origin/{default_branch}", cwd=str(wt)).stdout.strip()
+        git_ops.git("branch", "-f", pr_branch, other_sha, cwd=str(wt))
+
+    before = path.read_bytes()
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=False,
+        dry_run=True,
+        allow_absent_head=True,
+    )
+    assert preview["success"] is False, (failure_mode, preview)
+    if failure_mode == "remote-tip-unknown":
+        assert "Cannot confirm remote PR head" in preview["error"]
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=True,
+        allow_absent_head=True,
+    )
+    assert confirmed["success"] is False, (failure_mode, confirmed)
+    assert path.read_bytes() == before
+    assert pushed_sha
+
+
 def test_confirm_only_known_terminal_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.providers import github_head_absence
     from agent_worktrees.providers.github import GitHubProvider
