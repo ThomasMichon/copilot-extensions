@@ -58,6 +58,12 @@ changed legacy file. It checks at most 128 pairs and only ordinary files up to
 partial or empty result does not prove that no legacy writer remains. This
 preview does not reconcile anything or report newly created files or databases.
 
+The explicit `footprint reconcile` preview also reports journaled Worktrees
+disposition-history pairs separately as `dispositionHistory`. It observes
+bounded file evidence without showing contents or including histories in
+reconciliation approval, settlement, or writes. The native history writer can
+trim old entries, so histories are not merged as append-only logs.
+
 On Linux or WSL with the new footprint selected, add `--inspect-posix-autostart`
 to compare the primary Vault, Bridge, Dispatch coordinator and Dispatch
 supervisor user-systemd registrations with their selected application launchers.

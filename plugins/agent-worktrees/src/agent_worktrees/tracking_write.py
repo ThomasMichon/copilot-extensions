@@ -227,6 +227,7 @@ _VERB_MODULES: tuple[str, ...] = (
     "agent_worktrees.tracking_session_lifecycle_write",
     "agent_worktrees.tracking_session_registration_write",
     "agent_worktrees.tracking_session_deregistration_write",
+    "agent_worktrees.session_cwd_guard",
     "agent_worktrees.launch_seed_state",
     "agent_worktrees.launch_request",
     "agent_worktrees.launch_attempt",
@@ -239,6 +240,7 @@ _VERB_MODULES: tuple[str, ...] = (
 
 # Finite native boundaries need only their canonical writer, not every CLI verb.
 _DIRECT_VERB_MODULES = {
+    "session_reconcile_foreign": "agent_worktrees.session_cwd_guard",
     "launch_attempt_execution": "agent_worktrees.launch_execution",
     "launch_recovery_compare_and_swap": "agent_worktrees.launch_recovery_store",
     "launch_execution_decision_append": "agent_worktrees.launch_execution_permit",

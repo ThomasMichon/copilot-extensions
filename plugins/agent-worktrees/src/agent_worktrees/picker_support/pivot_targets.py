@@ -275,9 +275,55 @@ def _owned_pointer_identity(existing: object) -> tuple[str, str] | None:
         return None
     if set(existing) == _MANAGED_BRIDGE_KEYS:
         return existing["plugin"], existing["template"]
-    if existing.get("schema_version") in _MIGRATABLE_SCHEMA_VERSIONS:
+    schema = existing.get("schema_version")
+    if type(schema) is int and schema in _MIGRATABLE_SCHEMA_VERSIONS:
         return existing["plugin"], existing["template"]
     return None
+
+
+def _has_canonical_replacement(
+    entry: Path,
+    *,
+    source: str,
+    template_name: str,
+) -> bool:
+    """Return True when ``entry`` is non-canonical and a valid distinct canonical entry exists for the same ``(source, template_name)``."""
+    if entry.name == template_name or "\x00" in template_name:
+        return False
+    canonical = entry.parent / template_name
+    try:
+        entry_info = entry.lstat()
+        info = canonical.lstat()
+        if (
+            os.path.samestat(entry_info, info)
+            or not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or _is_reparse(info)
+        ):
+            return False
+        existing = _read_json(canonical)
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(existing, dict):
+        return False
+    if set(existing) == _MANAGED_BRIDGE_KEYS:
+        return _owned_pointer_identity(existing) == (source, template_name)
+    schema = existing.get("schema_version")
+    if type(schema) is not int or schema not in _MIGRATABLE_SCHEMA_VERSIONS:
+        return False
+    if _owned_pointer_identity(existing) != (source, template_name):
+        return False
+    raw_root = existing.get("plugin_root")
+    if not isinstance(raw_root, str) or not raw_root.strip():
+        return False
+    try:
+        if not Path(raw_root).expanduser().is_absolute():
+            return False
+    except (OSError, ValueError):
+        return False
+    if schema == MANAGED_SCHEMA_VERSION:
+        return set(existing) == {"schema_version", "plugin", "plugin_root", "template"}
+    return schema == 2
 
 
 def _publish_managed_pointer(

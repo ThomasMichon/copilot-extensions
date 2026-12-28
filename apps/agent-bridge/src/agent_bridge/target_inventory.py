@@ -384,6 +384,7 @@ async def inventory(
     from .live_delivery_state import OBSERVATION_TTL
     from .routes import worktrees
     from .routes.live_sessions import _to_info
+    from .registry_inbox_counts import registry_inbox_depths
     from .routes.sessions import _session_info
 
     manager = request.app.state.session_manager
@@ -487,6 +488,7 @@ async def inventory(
     observed_process_map: dict[str, Any] = {}
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
+        depths = registry_inbox_depths(manager.db, registrations)
         raw_registrations = {row["session_id"]: row for row in registrations}
         delivery_state = getattr(request.app.state, "live_delivery_state", None)
         if delivery_state is not None:
@@ -504,7 +506,7 @@ async def inventory(
         for row in registrations:
             targets.append({
                 "kind": "live", "handle": row["session_id"], "sources": ["extension"],
-                "registration": _to_info(row).model_dump(mode="json"),
+                "registration": _to_info(row, depths.get(row["session_id"])).model_dump(mode="json"),
                 **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}

@@ -290,6 +290,30 @@ def read_result(path: Path, code: int, argv: list[str]) -> dict[str, Any]:
     return cast(dict[str, Any], result)
 
 
+def ordinary_install(args: argparse.Namespace, install: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    from runtime_install_governance import ordinary_profile_route
+
+    options = {
+        "uv": args.uv, "base_python": args.base_python,
+        "wait_timeout": args.wait_timeout, "child_timeout": args.child_timeout,
+        "expected_source_identity": args.expected_source_identity, "frontend": args.frontend,
+        "recover_adopted_manager": args.recover_adopted_manager,
+    }
+    route = ordinary_profile_route(args.root, args.payload)
+    if route is None:
+        return install(args.root, args.plugin, payload=args.payload, **options)
+    from runtime_install_admission import install_ordinary_profile
+    from runtime_install_governance import InstallationRefused
+    import versioned_runtime_source as source
+
+    package_version = source.payload_package_version(args.plugin, "agent-worktrees")
+    frontend_source = source.read_source_identity(args.plugin, package_version, plugin="agent-worktrees")
+    if frontend_source is None or source.manifest_fields(frontend_source) != args.expected_source_identity:
+        raise InstallationRefused("Profile installation requires the exact attributed frontend source")
+    installation, policy = route
+    return install_ordinary_profile(installation=installation, policy=policy, **options)
+
+
 def adopt_broker(root: Path, slot: Path) -> None:
     """Adopt before publication or callbacks, with the complete slot retained."""
     if os.name != "nt" or os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") == "1":

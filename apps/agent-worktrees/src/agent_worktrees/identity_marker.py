@@ -301,7 +301,7 @@ def load_identity_keys() -> tuple[bytes, ...]:
     4. Legacy OneDrive shared file discovery.
     """
     from . import identity_github
-    from .identity_vault import ARGV_ENV, load_cached_vault_keys
+    from .identity_vault import legacy_argv_override, load_cached_vault_keys
     from .identity_vault_settings import configured as vault_configured
 
     explicit = os.environ.get(KEY_ENV_VAR)
@@ -309,7 +309,7 @@ def load_identity_keys() -> tuple[bytes, ...]:
         if identity_github.configured():
             cached = identity_github.load_cached_github_keyring()
             return identity_github.ordered_keys(*cached) if cached is not None else ()
-        if ARGV_ENV in os.environ or vault_configured():
+        if legacy_argv_override() is not None or vault_configured():
             return load_cached_vault_keys()
     path = identity_key_path()
     if path is None:
@@ -345,7 +345,7 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     under the old key (they would stop decrypting, with no warning).
     """
     from . import identity_github
-    from .identity_vault import ARGV_ENV
+    from .identity_vault import legacy_argv_override
     from .identity_vault_settings import configured
 
     if identity_github.configured():
@@ -353,7 +353,7 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
             "GitHub-backed identity uses one shared private-repo keyring; "
             "provision it with `agent-worktrees identity-github setup`, not a machine file"
         )
-    if ARGV_ENV in os.environ or configured():
+    if legacy_argv_override() is not None or configured():
         raise IdentityMarkerError(
             "vault-backed identity uses one shared owner key; provision it in the vault, "
             "not as a new machine file"
@@ -497,7 +497,7 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
     candidate_keys = (key,) if key is not None else load_identity_keys()
     if not candidate_keys:
         from . import identity_github
-        from .identity_vault import ARGV_ENV
+        from .identity_vault import legacy_argv_override
         from .identity_vault_settings import configured
 
         if not os.environ.get(KEY_ENV_VAR) and identity_github.configured():
@@ -505,8 +505,9 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
                 "configured GitHub identity key unavailable -- run "
                 "`agent-worktrees identity-github refresh` to populate the local cache"
             )
-        if not os.environ.get(KEY_ENV_VAR) and (ARGV_ENV in os.environ or configured()):
-            if ARGV_ENV not in os.environ:
+        override = legacy_argv_override()
+        if not os.environ.get(KEY_ENV_VAR) and (override is not None or configured()):
+            if override is None:
                 raise IdentityMarkerError(
                     "configured shared vault key unavailable -- run agent-worktrees "
                     "identity-vault setup to refresh its selected protected cache"

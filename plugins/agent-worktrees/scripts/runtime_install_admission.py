@@ -9,11 +9,13 @@ import re
 import subprocess
 import sys
 import time
+from types import ModuleType
 from urllib.parse import urlsplit
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
+    from installer_engine import FrozenInputs
     from installer_packaging_seed import SeedLimits
     from installer_wheel_acquisition import AcquisitionLimits
     from installer_wheel_inputs import WheelLimits
@@ -35,13 +37,23 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 import runtime_input_verifier as verification
-from runtime_install_governance import InstallationRefused, SourceDescriptorOptions
+from runtime_install_governance import InstallationRefused, SourceDescriptorOptions, ordinary_profile_route
 
 
 def _activate() -> None:
     import _runtime_admission
 
     _runtime_admission.activate()
+
+
+class _FrozenProcessEngine(Protocol):
+    def _procutil(self, inputs: FrozenInputs) -> ModuleType: ...
+
+
+def _frozen_process_owner(engine: ModuleType, payload: Path) -> ModuleType:
+    """Use the selected engine's loader for the separately retained distribution."""
+    inputs = engine.FrozenInputs(payload, engine._package_roots(payload), "")
+    return cast(_FrozenProcessEngine, engine)._procutil(inputs)
 
 
 def _producer(origin: AuthenticatedSource) -> tuple[Path, str]:
@@ -68,16 +80,44 @@ def _producer(origin: AuthenticatedSource) -> tuple[Path, str]:
     return acquired.checkout, repository
 
 
+def install_ordinary_profile(
+    *, installation: dict[str, Any], policy: dict[str, Any], uv: Path, base_python: Path,
+    expected_source_identity: dict[str, Any] | None, wait_timeout: float, child_timeout: float,
+    frontend: dict[str, str] | None, recover_adopted_manager: bool,
+) -> dict[str, Any]:
+    if not expected_source_identity:
+        raise InstallationRefused("Standalone Worktrees profile installation requires an attributed frontend source")
+    _activate()
+    from installer_packaging_seed import SeedLimits
+    from installer_wheel_acquisition import AcquisitionLimits
+    from installer_wheel_inputs import WheelLimits
+
+    return run(
+        installation=installation, uv=uv, base_python=base_python, deadline=time.monotonic() + 600,
+        seed_limits=SeedLimits(16 << 20, 128 << 20, 64 << 20),
+        acquisition_limits=AcquisitionLimits(
+            max_packages=200, max_requests=1000, max_redirects=10, max_candidates_per_project=4096,
+            max_index_bytes=16 << 20, max_total_metadata_bytes=64 << 20,
+            max_wheel_bytes=128 << 20, max_closure_bytes=512 << 20, max_temporary_bytes=2 << 30,
+        ),
+        wheel_limits=WheelLimits(128 << 20, 1 << 30, 128 << 20, 16 << 20, 100000, 10000, 4 << 20),
+            max_subject_bytes=1 << 20, max_lock_bytes=16 << 20, max_snapshot_bytes=2 << 30,
+        wait_timeout=wait_timeout, child_timeout=child_timeout, frontend=frontend,
+        expected_source_identity=expected_source_identity, expected_policy=policy,
+        recover_adopted_manager=recover_adopted_manager,
+    )
+
+
 def run(
     *, installation: dict[str, Any], uv: Path, base_python: Path, deadline: float,
     seed_limits: SeedLimits, acquisition_limits: AcquisitionLimits, wheel_limits: WheelLimits, max_subject_bytes: int,
     max_lock_bytes: int, max_snapshot_bytes: int,
     wait_timeout: float, child_timeout: float, frontend: dict[str, str] | None = None,
-    expected_source_identity: dict[str, Any] | None = None,
+    expected_source_identity: dict[str, Any] | None = None, expected_policy: dict[str, Any] | None = None,
+    recover_adopted_manager: bool = False,
 ) -> dict[str, Any]:
     """Keep acquisition and the restricted seed alive through native settlement.
 
-    This qualification entry point is not enabled by the ordinary manifest.
     No receipt substitutes for either live verifier or managed publication custody.
     """
     if base_python.resolve(strict=True) != Path(sys.executable).resolve():
@@ -88,27 +128,39 @@ def run(
     from runtime_admission_bootstrap import retain_origin_tooling
     from runtime_source_authentication import retain_installation_origin
 
+    def verify_route() -> None:
+        if expected_policy is not None and ordinary_profile_route(
+            installation["legacy_root"], installation["payload_root"],
+        ) != (installation, expected_policy):
+            raise InstallationRefused("Standalone Worktrees profile policy changed during admission")
+
+    verify_route()
     with retain_installation_origin(installation=installation, deadline=deadline) as origin:
+        policy = origin.policy()
+        if expected_policy is not None and policy != expected_policy:
+            raise InstallationRefused("Standalone Worktrees profile policy changed during source acquisition")
         checkout, repository = _producer(origin)
         verification.require_source_contract(origin.payload)
         if expected_source_identity is not None and (
             engine.runtime_source.manifest_fields(origin.identity) != expected_source_identity
         ):
             raise InstallationRefused("Admission source differs from the selected frontend source")
-        procutil = engine._procutil(engine.FrozenInputs(
-            origin.payload, engine._package_roots(origin.payload), "",
-        ))
+        procutil = _frozen_process_owner(engine, origin.payload)
+        def verify_tooling() -> None:
+            verify_route()
+            ready.verify()
+
         with retain_origin_tooling(
             origin, installation=installation, uv=uv, python=base_python,
             deadline=deadline, limits=seed_limits,
             acquisition_limits=acquisition_limits, wheel_limits=wheel_limits,
             procutil=procutil,
         ) as ready, verification.LiveInputVerifier(
-            ready.verify, deadline=deadline,
+            verify_tooling, deadline=deadline,
         ) as guard, dependencies._temporary_inputs(None) as temporary:
             result_path = dependencies._private_retained_root(Path(temporary)) / "result.json"
             request = {
-                "version": 1, "origin": origin.record(), "policy": origin.policy(),
+                "version": 1, "origin": origin.record(), "policy": policy,
                 "payload": str(origin.payload), "checkout": str(checkout),
                 "repository": repository, "installation": {
                     key: str(value) if isinstance(value, Path) else value
@@ -121,6 +173,7 @@ def run(
                 "max_snapshot_bytes": max_snapshot_bytes,
                 "wait_timeout": wait_timeout, "child_timeout": child_timeout,
                 "frontend": frontend, "verifier": guard.identity, "result": str(result_path),
+                "recover_adopted_manager": recover_adopted_manager,
             }
             python = ready.slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             executable = engine._native_retained_path(python)
@@ -139,6 +192,9 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
     """Borrow the original acquisition; never reacquire its exclusive lease."""
     if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1:
         raise InstallationRefused("Unsupported native admission invocation")
+    recover_adopted_manager = request.get("recover_adopted_manager", False)
+    if type(recover_adopted_manager) is not bool:
+        raise InstallationRefused("Invalid Manager recovery selection for native admission")
     client = verification.current_client(request["verifier"])
     client.check()
     _activate()
@@ -195,9 +251,7 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
         if plan.release_selection is not None:
             inputs_owner = retain_artifact_runtime_inputs(
                 plan, origin, directory, source_checkout=Path(request["checkout"]),
-                procutil=runtime_install.engine._procutil(runtime_install.engine.FrozenInputs(
-                    payload, runtime_install.engine._package_roots(payload), "",
-                )), **common,
+                procutil=_frozen_process_owner(runtime_install.engine, payload), **common,
             )
         else:
             inputs_owner = retain_source_runtime_inputs(
@@ -215,6 +269,7 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
                 wait_timeout=min(request["wait_timeout"], deadline - time.monotonic()),
                 child_timeout=min(request["child_timeout"], deadline - time.monotonic()),
                 frontend=request["frontend"], input_verifier=guard,
+                recover_adopted_manager=recover_adopted_manager,
                 **cast(SourceDescriptorOptions, {"source_descriptor": installation["source_descriptor"]}
                    if installation.get("source_descriptor") is not None else {}),
             )

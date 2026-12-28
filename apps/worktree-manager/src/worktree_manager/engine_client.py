@@ -579,7 +579,7 @@ def resolve_launch_plan(
     copilot_args: Sequence[str] | None = None,
     launch_attempt_id: str | None = None,
     defer_new_seed: bool | None = None,
-    defer_projections: bool = False,
+    defer_projections: bool = False, defer_retained_warning: bool = False,
     timeout: int | None = None,
 ) -> LaunchPlan:
     """Fetch a launch plan via ``agent-worktrees resolve --json`` (process boundary).
@@ -672,17 +672,17 @@ def resolve_launch_plan(
     if resolved_copilot_args:
         args += ["--", *resolved_copilot_args]
 
+    needs_env = defer_projections or retained_seed_plans or defer_retained_warning
     try:
         obj = run_json(
-            project, args,
-            timeout=timeout,
-            stream_progress=True,
+            project, args, timeout=timeout, stream_progress=True,
             environment={
                 **os.environ,
                 **({"AGENT_WORKTREES_DEFER_PROJECTIONS": "1"} if defer_projections else {}),
                 **({"AGENT_WORKTREES_RETAINED_SEED_PLANS": "1"} if retained_seed_plans else {}),
-            } if defer_projections or retained_seed_plans else None,
-            engine_command=engine_base_command() if defer_projections or retained_seed_plans else None,
+                **({"AGENT_WORKTREES_DEFER_RETAINED_WARNING": "1"} if defer_retained_warning else {}),
+            } if needs_env else None,
+            engine_command=engine_base_command() if needs_env else None,
         )
     except EngineError as e:
         detail = _engine_error_detail(e)
@@ -701,6 +701,7 @@ def resolve_launch_plan(
                 launch_attempt_id=launch_attempt_id,
                 defer_new_seed=defer_new_seed,
                 defer_projections=defer_projections,
+                defer_retained_warning=defer_retained_warning,
                 bare_resume=False, timeout=timeout)
         if base and launch_attempt_id is None and (
             "--base" in detail

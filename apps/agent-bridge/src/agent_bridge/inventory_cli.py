@@ -413,8 +413,8 @@ def _live_session_summary_line(s: dict[str, Any]) -> str:
     driver = s.get("driven_by")
     driven = f" driven-by={driver}" if driver else ""
     status = s.get("status") or "live"
-    liveness = s.get("liveness")
-    turn = f" turn={liveness}" if liveness else ""
+    observed = s.get("turn_state") if s.get("turn_state_source") == "registry" else None
+    turn = f" turn={observed or 'unknown'}"
     updated = s.get("updated_at")
     age = ""
     if isinstance(updated, (int, float)):

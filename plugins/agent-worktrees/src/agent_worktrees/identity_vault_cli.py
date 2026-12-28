@@ -167,9 +167,10 @@ def _overrides(selected: dict[str, Any] | None) -> list[str]:
     conflicts = []
     if os.environ.get(identity_marker.KEY_ENV_VAR):
         conflicts.append(identity_marker.KEY_ENV_VAR)
-    if identity_vault.ARGV_ENV in os.environ:
+    encoded = identity_vault.legacy_argv_override()
+    if encoded is not None:
         try:
-            matches = selected is not None and json.loads(os.environ[identity_vault.ARGV_ENV]) == selected["argv"]
+            matches = selected is not None and json.loads(encoded) == selected["argv"]
         except (ValueError, TypeError):
             matches = False
         if not matches:
