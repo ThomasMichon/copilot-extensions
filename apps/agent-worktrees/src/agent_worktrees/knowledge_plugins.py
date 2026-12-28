@@ -193,6 +193,7 @@ def compose(
     knowledge = Path(knowledge_path).resolve()
     _ensure_distinct_checkouts(harness, knowledge)
     output_path = harness / ".github" / "copilot" / "settings.local.json"
+    origin_slug = overlay.prepare_checkout_origin(harness, knowledge)
 
     with _overlay_transaction(output_path):
         from .copilot_plugin_profile import validate_marker
@@ -203,6 +204,7 @@ def compose(
             pair_kind=pair_kind,
             legacy_knowledge_path=legacy_knowledge_path,
             validate_tool=validate_marker,
+            origin_slug=origin_slug,
         )
 
 

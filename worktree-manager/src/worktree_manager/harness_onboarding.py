@@ -169,10 +169,11 @@ def compose_checkout(harness: Path, companion: Path, *, enabled: bool = True) ->
     overlay = import_module("._runtime_assets.scripts.runtime-source-tools.knowledge_composition.knowledge_overlay", __package__)
     output = harness.resolve() / ".github" / "copilot" / "settings.local.json"
     runtime_source_repository._ordinary(output)
+    origin_slug = overlay.prepare_checkout_origin(harness, companion) if enabled else None
     lock = overlay._overlay_lock_target(output).with_suffix(".lock")
     with retained_sidecar_lock(lock, timeout=30):
         if enabled:
-            overlay._compose_locked(harness, companion)
+            overlay._compose_locked(harness, companion, origin_slug=origin_slug)
         else:
             overlay.retire_composed_locked(output)
 
