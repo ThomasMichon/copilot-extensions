@@ -73,6 +73,50 @@ class SessionStopClientMixin(_Base):
             request_timeout=request_timeout,
         )
 
+    def end_live_exact(
+        self,
+        session_id: str,
+        worktree_id: str,
+        *,
+        if_idle: bool = False,
+        force: bool = False,
+        dry_run: bool = False,
+        request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """End one exact local represented CLI/mux session, without fallback."""
+        from .client_live_exact_end import end
+
+        return end(
+            self,
+            session_id,
+            worktree_id,
+            if_idle=if_idle,
+            force=force,
+            dry_run=dry_run,
+            request_timeout=request_timeout,
+        )
+
+    def stop_live_exact(
+        self,
+        session_id: str,
+        worktree_id: str,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Stop one exact local represented CLI/mux session, without fallback."""
+        from .client_live_exact_end import stop
+
+        return stop(
+            self,
+            session_id,
+            worktree_id,
+            force=force,
+            dry_run=dry_run,
+            request_timeout=request_timeout,
+        )
+
     def list_pending_queue(self, session_id: str) -> list[dict[str, Any]]:
         """GET /api/v1/sessions/{id}/queue -- the durable pending prompts, FIFO."""
         return list((self._request("GET", f"/api/v1/sessions/{session_id}/queue") or {}).get("pending") or [])

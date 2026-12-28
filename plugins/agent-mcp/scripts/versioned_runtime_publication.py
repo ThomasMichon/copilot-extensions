@@ -1,7 +1,7 @@
 """Created-object publication proofs and native-domain recovery (stdlib only)."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 import errno
 import hashlib
@@ -9,13 +9,15 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import stat
 import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Callable, Iterator
+from types import ModuleType
+from typing import Any, Callable, Iterator, cast
 
 SCHEMA = "copilot-extensions.publication-proof"
 CONTEXT_SCHEMA = "copilot-extensions.publication-context"
@@ -26,8 +28,7 @@ _leases: Any = None
 class PublicationProofError(ValueError):
     """Required evidence is absent, invalid, or does not authorize this object."""
 
-
-def _selector_kernel(ctypes, wintypes):
+def _selector_kernel(ctypes: ModuleType, wintypes: ModuleType) -> Any:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
@@ -37,7 +38,6 @@ def _selector_kernel(ctypes, wintypes):
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     return kernel
-
 
 def read_selector(path: Path) -> str:
     """Share Windows deletes; retain legacy POSIX read-error fallback."""
@@ -49,14 +49,13 @@ def read_selector(path: Path) -> str:
     import ctypes
     import msvcrt
     from ctypes import wintypes
-
     kernel = _selector_kernel(ctypes, wintypes)
     # GENERIC_READ with read, write, and delete sharing.
     handle = kernel.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
     try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        fd = getattr(msvcrt, "open_osfhandle")(handle, os.O_RDONLY | getattr(os, "O_BINARY"))
     except BaseException:
         kernel.CloseHandle(handle)
         raise
@@ -67,7 +66,6 @@ def read_selector(path: Path) -> str:
         raise
     with stream:
         return stream.read()
-
 
 def _rename_selector_windows(source: Path, destination: Path) -> None:
     import ctypes
@@ -85,7 +83,7 @@ def _rename_selector_windows(source: Path, destination: Path) -> None:
     # Open the staged name itself rather than following a substituted reparse point.
     handle = kernel.CreateFileW(str(source), 0x10000, 0x7, None, 3, 0x00200080, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
     try:
         name = str(destination.absolute()).encode("utf-16-le", errors="surrogatepass")
         offset = RenameInfo.FileName.offset
@@ -95,13 +93,12 @@ def _rename_selector_windows(source: Path, destination: Path) -> None:
         info.FileNameLength = len(name)
         ctypes.memmove(ctypes.addressof(buffer) + offset, name, len(name))
         if not kernel.SetFileInformationByHandle(handle, 22, buffer, len(buffer)):  # FileRenameInfoEx
-            error = ctypes.WinError(ctypes.get_last_error())
+            error = getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
             if error.winerror in {50, 120}:
-                error.selector_rename_unsupported = True
+                setattr(error, "selector_rename_unsupported", True)
             raise error
     finally:
         kernel.CloseHandle(handle)
-
 
 def replace_selector(source: Path, destination: Path) -> None:
     """Atomically replace a selector, with bounded Windows sharing retries."""
@@ -124,7 +121,6 @@ def replace_selector(source: Path, destination: Path) -> None:
 def absolute(path: Path) -> Path:
     return Path(os.path.abspath(path))
 
-
 def _pairs(values: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in values:
@@ -133,17 +129,14 @@ def _pairs(values: list[tuple[str, Any]]) -> dict[str, Any]:
         result[key] = value
     return result
 
-
 def _windows_owned(fd: int) -> bool:
-    return lease_component().windows_owned_file(fd)
-
+    return cast(bool, lease_component().windows_owned_file(fd))
 
 def _created_file(path: Path) -> int:
     _plain_parents(path)
     if os.name == "nt":
-        return lease_component().windows_private_created_file(path)
+        return cast(int, lease_component().windows_private_created_file(path))
     return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-
 
 def _temporary_file(parent: Path, prefix: str) -> tuple[int, str]:
     if os.name != "nt":
@@ -155,7 +148,6 @@ def _temporary_file(parent: Path, prefix: str) -> tuple[int, str]:
         except FileExistsError:
             continue
     raise PublicationProofError("Private publication stage could not obtain a fresh name")
-
 
 def _plain_parents(path: Path) -> None:
     for parent in (path.parent, *path.parent.parents):
@@ -190,7 +182,7 @@ def state_fd(fd: int, *, owned: bool = True, max_bytes: int | None = None) -> Ph
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise PublicationProofError("Proof requires a single-link ordinary file")
-    if owned and not (_windows_owned(fd) if os.name == "nt" else before.st_uid == os.getuid()):
+    if owned and not (_windows_owned(fd) if os.name == "nt" else before.st_uid == getattr(os, "getuid")()):
         raise PublicationProofError("Proof object is not owned by this principal")
     if max_bytes is not None and before.st_size > max_bytes:
         raise PublicationProofError("Proof object exceeds the size limit")
@@ -198,8 +190,7 @@ def state_fd(fd: int, *, owned: bool = True, max_bytes: int | None = None) -> Ph
     previous_mode = None
     if os.name == "nt":
         import msvcrt
-
-        previous_mode = msvcrt.setmode(fd, os.O_BINARY)
+        previous_mode = getattr(msvcrt, "setmode")(fd, getattr(os, "O_BINARY"))
     digest = hashlib.sha256()
     try:
         os.lseek(fd, 0, os.SEEK_SET)
@@ -212,14 +203,13 @@ def state_fd(fd: int, *, owned: bool = True, max_bytes: int | None = None) -> Ph
     finally:
         os.lseek(fd, position, os.SEEK_SET)
         if previous_mode is not None:
-            msvcrt.setmode(fd, previous_mode)
+            getattr(msvcrt, "setmode")(fd, previous_mode)
     after = os.fstat(fd)
     fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_nlink")
     if any(getattr(before, key) != getattr(after, key) for key in fields):
         raise PublicationProofError("Created object changed during proof capture")
     return PhysicalState(after.st_dev, after.st_ino, after.st_mode,
                          after.st_size, after.st_mtime_ns, digest.hexdigest())
-
 
 def state_path(
     path: Path, *, private: bool = False, owned: bool = True, max_bytes: int | None = None,
@@ -245,7 +235,6 @@ def state_path(
     finally:
         os.close(fd)
 
-
 def _protect_incoming_helper(path: Path, *, max_bytes: int) -> PhysicalState | None:
     original = state_path(path, max_bytes=max_bytes)
     if original is None:
@@ -256,7 +245,7 @@ def _protect_incoming_helper(path: Path, *, max_bytes: int) -> PhysicalState | N
         try:
             if state_fd(fd, max_bytes=max_bytes) != original:
                 raise PublicationProofError("Retained runtime helper changed before protection")
-            os.fchmod(fd, stat.S_IMODE(original.mode) & ~0o022)
+            getattr(os, "fchmod")(fd, stat.S_IMODE(original.mode) & ~0o022)
             protected = state_fd(fd, max_bytes=max_bytes)
             if protected != replace(original, mode=original.mode & ~0o022):
                 raise PublicationProofError("Retained runtime helper changed during protection")
@@ -302,14 +291,12 @@ def prepare_retained_generation(slot: Path) -> None:
     if state_path(path, private=True, max_bytes=64) != before or re.fullmatch(b"[0-9a-f]{32}", content.strip()) is None:
         raise PublicationProofError("Retained runtime generation is invalid or changed")
 
-
 def group(root: Path, target: Path) -> str:
     if target.name.lower() in ("payload-dir", "stamped-version", "payload-origin"):
         return "redirects"
     if target.name.lower() in ("current-version", "last-known-good"):
         return "selectors"
     return "artifact." + hashlib.sha256(str(target).lower().encode()).hexdigest()
-
 
 def lease_component() -> Any:
     global _leases
@@ -345,30 +332,53 @@ def target_leases(root: Path, targets: list[Path], *,
         yield
 
 
+_LINUX_RENAMEAT2_SYSCALLS = {
+    8: {"x86_64": 316, "amd64": 316, "aarch64": 276, "arm64": 276,
+        "riscv64": 276, "loongarch64": 276, "ppc64le": 357, "ppc64": 357, "s390x": 347},
+    4: {"i386": 353, "i486": 353, "i586": 353, "i686": 353, "x86": 353,
+        "armv7l": 382, "armv6l": 382, "arm": 382, "riscv32": 276, "ppc": 357, "s390": 347},
+}
+
 def _publish_receipt(source: Path, target: Path) -> None:
     if os.name == "nt":
         os.rename(source, target)
         return
     import ctypes
-
+    unavailable = "Atomic no-replace receipt publication is unavailable"
     library = ctypes.CDLL(None, use_errno=True)
-    if sys.platform.startswith("linux"):
+    arguments: tuple[int | bytes, ...]
+    system = sys.platform
+    if system.startswith("linux"):
         rename = getattr(library, "renameat2", None)
-        if rename is None:
-            raise OSError(errno.ENOTSUP, "Atomic no-replace receipt publication is unavailable")
-        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
         arguments = (-100, os.fsencode(source), -100, os.fsencode(target), 1)
-    elif sys.platform == "darwin":
+        rename_types = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        if rename is None:
+            # The kernel machine name alone does not identify the process ABI.
+            numbers = _LINUX_RENAMEAT2_SYSCALLS.get(ctypes.sizeof(ctypes.c_void_p), {})
+            number = numbers.get(platform.machine().lower())
+            rename = getattr(library, "syscall", None)
+            if number is None or rename is None:
+                raise OSError(errno.ENOTSUP, unavailable)
+            rename.argtypes = (ctypes.c_long, *rename_types)
+            rename.restype = ctypes.c_long
+            arguments = (number, *arguments)
+        else:
+            rename.argtypes = rename_types
+            rename.restype = ctypes.c_int
+    elif system == "darwin":
         rename = getattr(library, "renamex_np", None)
         if rename is None:
-            raise OSError(errno.ENOTSUP, "Atomic no-replace receipt publication is unavailable")
+            raise OSError(errno.ENOTSUP, unavailable)
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
         arguments = (os.fsencode(source), os.fsencode(target), 0x00000004)
     else:
-        raise OSError(errno.ENOTSUP, "Atomic no-replace receipt publication is unavailable")
-    rename.restype = ctypes.c_int
+        raise OSError(errno.ENOTSUP, unavailable)
+    ctypes.set_errno(0)
     if rename(*arguments) != 0:
         error = ctypes.get_errno()
+        if error == 0:
+            raise OSError(errno.ENOTSUP, unavailable)
         raise OSError(error, os.strerror(error), str(target))
 
 
@@ -395,7 +405,7 @@ class Receipt:
             self.stream.close()
             _publish_receipt(temporary, self.path)
             if os.name != "nt":
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                directory = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY"))
                 try:
                     os.fsync(directory)
                 finally:
@@ -448,7 +458,6 @@ class Receipt:
         self._append({"kind": "noop", "sequence": self.sequence,
                       "target": str(target), "state": asdict(state)})
 
-
 def _read_json(path: Path, *, lines: bool = False, recovery_only: bool = False) -> Any:
     before = state_path(path, private=True)
     if before is None or before.size > MAX_BYTES:
@@ -457,7 +466,7 @@ def _read_json(path: Path, *, lines: bool = False, recovery_only: bool = False) 
     try:
         if state_fd(fd) != before:
             raise PublicationProofError(f"Proof binding changed before read: {path}")
-        blocks = []
+        blocks: list[bytes] = []
         while block := os.read(fd, min(65536, MAX_BYTES + 1 - sum(map(len, blocks)))):
             blocks.append(block)
             if sum(map(len, blocks)) > MAX_BYTES:
@@ -480,13 +489,11 @@ def _read_json(path: Path, *, lines: bool = False, recovery_only: bool = False) 
     except (ValueError, UnicodeError) as error:
         raise PublicationProofError(f"Invalid proof data: {path}") from error
 
-
 def read_receipt(
     path: Path, root: Path, allowed: set[Path], *, recovery_only: bool = False,
 ) -> dict[Path, list[PhysicalState]]:
     """Read created-object proofs; a recovery-only prefix never certifies publication."""
     return _read_receipt(path, root, allowed, recovery_only=recovery_only)[0]
-
 
 def _read_receipt(path: Path, root: Path, allowed: set[Path], *,
                   recovery_only: bool = False) -> tuple[dict[Path, list[PhysicalState]], str]:
@@ -516,7 +523,7 @@ def _read_receipt(path: Path, root: Path, allowed: set[Path], *,
     finish = records[-1] if isinstance(records[-1], dict) and records[-1].get("kind") == "finish" else None
     if finish is None and not recovery_only:
         raise PublicationProofError("Required proof is incomplete")
-    result = {Path(value): [] for value in targets}
+    result: dict[Path, list[PhysicalState]] = {Path(value): [] for value in targets}
     for sequence, record in enumerate(records[1:-1] if finish is not None else records[1:], 1):
         if isinstance(record, dict) and record.get("kind") == "noop":
             if header["producer"] != "files" or set(record) != {"kind", "sequence", "target", "state"} or (
@@ -539,7 +546,6 @@ def _read_receipt(path: Path, root: Path, allowed: set[Path], *,
     )):
         raise PublicationProofError("Required proof is incomplete")
     return result, header["producer"]
-
 
 def create_context(path: Path, root: Path, bindings: list[list[str]]) -> None:
     entries: list[dict[str, Any]] = []
@@ -564,7 +570,6 @@ def create_context(path: Path, root: Path, bindings: list[list[str]]) -> None:
         stream.write((json.dumps(document, sort_keys=True) + "\n").encode())
         stream.flush()
         os.fsync(stream.fileno())
-
 
 def read_context(path: Path) -> tuple[Path, dict[Path, tuple[Path | None, PhysicalState | None]]]:
     document = _read_json(path)
@@ -596,8 +601,11 @@ def read_context(path: Path) -> tuple[Path, dict[Path, tuple[Path | None, Physic
     return root, result
 
 
+_RecoveryEntries = dict[Path, tuple[Path | None, PhysicalState | None]]
+_PublicationProofs = dict[Path, list[PhysicalState]]
+
 def _proofs(
-    receipts: list[Path], root: Path, entries: dict, expected: list[list[str]], *,
+    receipts: list[Path], root: Path, entries: _RecoveryEntries, expected: list[list[str]], *,
     recovery_only: bool = False, selector_proofs: dict[Path, list[PhysicalState]] | None = None,
 ) -> dict[Path, list[PhysicalState]]:
     result: dict[Path, list[PhysicalState]] = {}
@@ -611,14 +619,13 @@ def _proofs(
         raise PublicationProofError("Required producer receipts are missing or duplicated")
     for path in receipts:
         records, producer = _read_receipt(path, root, set(entries), recovery_only=recovery_only)
-        for target, values in records.items():
-            if any(value.digest not in digests[target] for value in values):
-                raise PublicationProofError(f"Producer bytes were not declared by its caller: {target}")
-            result.setdefault(target, []).extend(values)
+        for record_target, values in records.items():
+            if any(value.digest not in digests[record_target] for value in values):
+                raise PublicationProofError(f"Producer bytes were not declared by its caller: {record_target}")
+            result.setdefault(record_target, []).extend(values)
             if producer == "activate" and selector_proofs is not None:
-                selector_proofs.setdefault(target, []).extend(values)
+                selector_proofs.setdefault(record_target, []).extend(values)
     return result
-
 
 def check_owned(context: Path, receipts: list[Path], required: list[Path], expected: list[list[str]]) -> None:
     root, entries = read_context(context)
@@ -632,7 +639,6 @@ def check_owned(context: Path, receipts: list[Path], required: list[Path], expec
             if current is None or current not in proofs.get(path, ()):
                 raise PublicationProofError(f"Not a producer-created publication object: {path}")
 
-
 def cleanup_proofs(context: Path, receipts: list[Path], expected: list[list[str]]) -> None:
     root, entries = read_context(context)
     _proofs(receipts, root, entries, expected)
@@ -644,7 +650,6 @@ def cleanup_proofs(context: Path, receipts: list[Path], expected: list[list[str]
             path.unlink()
         except (OSError, PublicationProofError) as error:
             print(f"Publication proof cleanup warning; retained {path}: {error}", file=sys.stderr)
-
 
 def _stage(root: Path, target: Path, data: bytes, mode: int, receipt: Receipt, *, phase: str = "recovery") -> tuple[Path, PhysicalState]:
     fd, name = _temporary_file(target.parent, f".{target.name}.owned-")
@@ -661,7 +666,6 @@ def _stage(root: Path, target: Path, data: bytes, mode: int, receipt: Receipt, *
         # A stage that could not be durably proved is retained, never guessed away.
         raise
 
-
 def recover_owned(context: Path, receipts: list[Path], required: list[Path], output: Path, expected: list[list[str]]) -> None:
     root, entries = read_context(context)
     required = [absolute(path) for path in required]
@@ -677,9 +681,8 @@ def recover_owned(context: Path, receipts: list[Path], required: list[Path], out
             result.finish("error")
             raise
 
-
 def _recover_locked(
-    root: Path, entries: dict, proofs: dict, required: list[Path], result: Receipt, *,
+    root: Path, entries: _RecoveryEntries, proofs: _PublicationProofs, required: list[Path], result: Receipt, *,
     selector_proofs: dict[Path, list[PhysicalState]] | None = None,
 ) -> None:
     try:
@@ -699,7 +702,7 @@ def _recover_locked(
                 if state_path(path) is not None:
                     raise PublicationProofError(f"Owned removal failed: {path}")
             else:
-                if state_path(backup) != before:
+                if before is None or state_path(backup) != before:
                     raise PublicationProofError(f"Recovery backup changed: {backup}")
                 data = backup.read_bytes()
                 temporary, created = _stage(root, path, data, before.mode, result)
@@ -716,7 +719,6 @@ def _recover_locked(
     except BaseException:
         result.finish("error")
         raise
-
 
 def recover_uncontested(
     context: Path, receipts: list[Path], output: Path, expected: list[list[str]],
@@ -739,9 +741,9 @@ def recover_uncontested(
         return _recover_uncontested_locked(root, entries, proofs, output, baseline,
                                           selector_proofs=selector_proofs)
 
-
 def _recover_uncontested_locked(
-    root: Path, entries: dict, proofs: dict, output: Path, baseline: dict, *,
+    root: Path, entries: _RecoveryEntries, proofs: _PublicationProofs, output: Path,
+    baseline: dict[Path, PhysicalState | None], *,
     selector_proofs: dict[Path, list[PhysicalState]] | None = None,
 ) -> list[Path]:
     owned, foreign = [], []
@@ -807,9 +809,7 @@ class CopyPublication:
         self.outputs: dict[Path, PhysicalState] = {}
         self._custody: ExitStack | None = None
 
-    def _hold(self):
-        from contextlib import nullcontext
-
+    def _hold(self) -> nullcontext[None]:
         if self._custody is not None:
             raise PublicationProofError("Copy publication custody is already held")
         self._custody = ExitStack()
@@ -876,7 +876,8 @@ class CopyPublication:
                     before = self.baseline[item.target]
                     if item.normalized_noop and before is not None:
                         old = self._bytes(item.target, before)
-                        normalize = lambda value: value.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+                        def normalize(value: bytes) -> str:
+                            return value.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
                         if normalize(old) == normalize(data):
                             receipt.noop(item.target, before)
                             self.outputs[item.target] = before
@@ -889,9 +890,9 @@ class CopyPublication:
                     os.replace(stage, item.target)
                     if state_path(item.target) != created:
                         raise PublicationProofError(f"Copy lost its created object: {item.target}")
-                for source, (before, _data) in sources.items():
-                    if state_path(source, owned=False) != before:
-                        raise PublicationProofError(f"Copy source changed during publication: {source}")
+                for source_path, (before, _data) in sources.items():
+                    if state_path(source_path, owned=False) != before:
+                        raise PublicationProofError(f"Copy source changed during publication: {source_path}")
                 self.validate_inputs()
                 self.verify()
                 receipt.finish("success")
@@ -966,7 +967,6 @@ class CopyPublication:
             print(f"Copy evidence retained after settlement: {self.workspace}: {error}", file=sys.stderr)
         finally:
             self._release()
-
 
 def publish_selectors(
     root: Path, version: str, receipt_path: Path | None, last_good: Any,

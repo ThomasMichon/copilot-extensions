@@ -67,7 +67,7 @@ def capabilities() -> dict[str, Any]:
         "refuses": [
             "anchor-or-unmanaged", "missing-checkout", "branch-mismatch", "detached-head",
             "operation-in-progress", "submodules", "sparse-checkout", "dirty-checkout",
-            "hidden-index-flags", "retained-data", "live-session", "mutation-refused",
+            "hidden-index-flags", "retained-data", "live-session", "probes-unavailable", "mutation-refused",
             "entry-pending", "dehydration-hold", "hold-unreadable",
         ],
         "ignored_files": "removed-without-force",
@@ -395,8 +395,22 @@ def _inspect(record: Any, checkout: Path, anchor: Path) -> dict[str, Any]:
     _require_clean(checkout)
     _require_no_credential_config(checkout)
     verdict = sessions.verify_worktree_active(record, strict=True)
-    if not verdict.probes_ok or verdict.active:
+    if verdict.active or getattr(verdict, "mux_live", False):
         raise HydrationRefused("live-session", "dehydration requires confirmed inactive sessions")
+    if not verdict.probes_ok:
+        observations = [
+            item.strip()
+            for item in (getattr(verdict, "unavailable_observations", None) or ())
+            if isinstance(item, str) and item.strip()
+        ]
+        detail = "; ".join(observations)
+        message = (
+            f"dehydration could not confirm inactive sessions ({detail})"
+            if detail
+            else "dehydration could not confirm inactive sessions; liveness probes are unavailable"
+        )
+        details: dict[str, Any] = {"observations": observations} if observations else {}
+        raise HydrationRefused("probes-unavailable", message, **details)
     blocker = procs.checkout_retirement_blocker(str(checkout))
     if blocker:
         raise HydrationRefused("live-process", blocker)

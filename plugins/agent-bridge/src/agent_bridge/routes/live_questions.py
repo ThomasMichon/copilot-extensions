@@ -65,8 +65,12 @@ async def poll_questions(
     from ..status_producers import question_snapshot
     question_snapshot(db, session_id, body)
     _backfill.on_registration(request, row)
-    controls = db.claim_live_controls(
-        session_id, time.time(), CONTROL_MAX_AGE_SECONDS, questions_only=True,
+    import asyncio
+    from ..live_exact_end_state import claim_live_controls_fenced
+
+    controls = await asyncio.to_thread(
+        claim_live_controls_fenced, db, session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
+        questions_only=True,
     )
     return {"controls": [
         {"id": c["id"], "body": json.loads(c["body"]), "sender": c["sender"]}
