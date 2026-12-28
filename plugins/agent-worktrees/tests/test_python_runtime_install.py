@@ -2398,19 +2398,6 @@ def test_real_installer_returns_before_resident_owned_monitor_drain(
         "--root", str(root), "--plugin", str(plugin), "--payload", str(plugin),
         "--base-python", sys.executable, "--result", str(result), "--uv", uv,
     ]
-    if os.name != "nt":
-        # Native command ownership checks the account profile, not $HOME.
-        environment["WSL_DISTRO_NAME"] = "worktrees-fixture"
-        argv[3:3] = [
-            "-c",
-            "import pwd,runpy,sys\n"
-            "home=sys.argv.pop(1)\n"
-            "pwd.getpwuid=lambda uid: pwd.struct_passwd("
-            "('fixture','x',uid,uid,'fixture',home,'/bin/sh'))\n"
-            "sys.argv.pop(0)\n"
-            "runpy.run_path(sys.argv[0],run_name='__main__')\n",
-            str(home),
-        ]
     log = tmp_path / "installer.log"
     with log.open("w", encoding="utf-8") as stream:
         try:
