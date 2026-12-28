@@ -13,6 +13,9 @@ def dispatch_targeted(args: argparse.Namespace) -> int | None:
     ):
         from .agenda_doctor import targeted_doctor
         return targeted_doctor(args)
+    if getattr(args, "stitch_ownership", False):
+        from .ownership_doctor import targeted_doctor
+        return targeted_doctor(args)
     if getattr(args, "repair_orphaned_owner", None) is not None:
         from .orphaned_owner_repair import targeted_doctor
         return targeted_doctor(args)

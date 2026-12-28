@@ -402,14 +402,20 @@ def derive_legacy_controller_relations(
         or record.controller_raw_entries_present
     ):
         return []
-    if not (record.owner_ref or record.caller_worktree or record.parent_session):
+    own_sessions = {entry.session_id for entry in (record.sessions or ()) if entry.session_id}
+    effective_parent = (
+        record.parent_session
+        if record.parent_session and record.parent_session not in own_sessions
+        else None
+    )
+    if not (record.owner_ref or record.caller_worktree or effective_parent):
         return []
     relations, _revision = _derive_initial_controller_relations(
         machine=record.execution_machine,
         project=record.repo,
         owner_ref=record.owner_ref,
         caller_worktree=record.caller_worktree,
-        parent_session=record.parent_session,
+        parent_session=effective_parent,
         created_at=record.started_at,
     )
     return relations

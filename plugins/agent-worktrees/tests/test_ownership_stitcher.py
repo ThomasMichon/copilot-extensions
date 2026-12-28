@@ -1,0 +1,722 @@
+"""Tests for session-bound vs bare ownership stitching and creation hardening."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import (
+    config as cfg,
+    doctor_cli_parser,
+    doctor_dispatch,
+    ownership_doctor,
+    ownership_stitcher as stitcher,
+    session_cwd_guard,
+    tracking,
+    tracking_controller_relations as ctrl,
+)
+
+
+def _write_record(
+    tracking_dir: Path,
+    *,
+    worktree_id: str,
+    repo: str,
+    worktree_path: Path,
+    machine: str = "host-a",
+    status: str = "active",
+    owner_ref: str | None = None,
+    parent_session: str | None = None,
+    pair_id: str | None = None,
+    pair_role: str | None = None,
+    pair_ref: str | None = None,
+    pair_kind: str | None = None,
+    creation_nonce: str | None = "nonce-0001",
+    sessions_list: list[tracking.SessionEntry] | None = None,
+    controllers: list[tracking.ControllerRelation] | None = None,
+    head_session: str | None = None,
+) -> tracking.WorktreeRecord:
+    worktree_path.mkdir(parents=True, exist_ok=True)
+    tracking_dir.mkdir(parents=True, exist_ok=True)
+    yaml_path = tracking_dir / f"{worktree_id}.yaml"
+    rec = tracking.WorktreeRecord(
+        worktree_id=worktree_id,
+        branch=f"worktree/{worktree_id}",
+        worktree_path=str(worktree_path),
+        repo=repo,
+        machine=machine,
+        platform="linux",
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="2026-12-01T00:00:00",
+        resume_count=0,
+        title=None,
+        completed_at=None,
+        status=status,  # type: ignore[arg-type]
+        owner_ref=owner_ref,
+        parent_session=parent_session,
+        pair_id=pair_id,
+        pair_role=pair_role,
+        pair_ref=pair_ref,
+        pair_kind=pair_kind,
+        creation_nonce=creation_nonce,
+        sessions=list(sessions_list or []),
+        controllers=list(controllers or []),
+        controller_revision=max((c.relation_revision for c in (controllers or ())), default=0),
+    )
+    if head_session:
+        rec.head_session_id = head_session
+        rec.head_revision = 1
+        rec.head_transitions = [
+            tracking.HeadTransition(
+                revision=1,
+                session_id=head_session,
+                reason="initial",
+                at="2026-12-01T00:00:00",
+            )
+        ]
+    tracking.save_record(rec, yaml_path)
+    return tracking.load_record(yaml_path)
+
+
+def _write_session_state(
+    state_dir: Path,
+    session_id: str,
+    *,
+    cwd: Path | None = None,
+    branch: str | None = None,
+    binding: dict[str, Any] | None = None,
+    events: dict[str, list[dict[str, Any]]] | None = None,
+) -> Path:
+    sdir = state_dir / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    if cwd is not None:
+        lines = [f"id: {session_id}", f"cwd: {cwd}"]
+        if branch:
+            lines.append(f"branch: {branch}")
+        (sdir / "workspace.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if binding is not None:
+        (sdir / "worktree-binding.json").write_text(
+            json.dumps(binding), encoding="utf-8"
+        )
+    for fname, items in (events or {}).items():
+        (sdir / fname).write_text(
+            "\n".join(json.dumps(item) for item in items) + "\n",
+            encoding="utf-8",
+        )
+    return sdir
+
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    home = tmp_path / "home"
+    home.mkdir()
+    state_dir = home / ".copilot" / "session-state"
+    state_dir.mkdir(parents=True)
+    wt_root = tmp_path / "worktrees"
+    anchor_root = tmp_path / "anchors"
+    wt_root.mkdir()
+    anchor_root.mkdir()
+
+    def _project_dir(name: str) -> Path:
+        return home / f".{name}"
+
+    monkeypatch.setattr(cfg, "project_dir", _project_dir)
+    monkeypatch.setattr(
+        ownership_doctor.execution_spaces,
+        "require_project_record_mutation",
+        lambda _rec: None,
+    )
+    monkeypatch.setattr(
+        session_cwd_guard.execution_spaces,
+        "require_project_record_mutation",
+        lambda _rec: None,
+    )
+    return {
+        "home": home,
+        "state_dir": state_dir,
+        "wt_root": wt_root,
+        "anchor_root": anchor_root,
+    }
+
+
+def _snapshot_for(
+    records: list[tracking.WorktreeRecord],
+    anchors: list[tuple[str, Path]] = (),
+) -> session_cwd_guard.OwnershipSnapshot:
+    wts = []
+    for rec in records:
+        norm = session_cwd_guard._normalize_path(rec.worktree_path)
+        wts.append((len(norm), norm, rec.repo, rec.worktree_id, rec.worktree_path))
+    wts.sort(key=lambda item: item[0], reverse=True)
+    anc = []
+    for repo_name, path in anchors:
+        path.mkdir(parents=True, exist_ok=True)
+        norm = session_cwd_guard._normalize_path(str(path))
+        anc.append((len(norm), norm, repo_name, str(path)))
+    anc.sort(key=lambda item: item[0], reverse=True)
+    return session_cwd_guard.OwnershipSnapshot(tuple(wts), tuple(anc), {})
+
+
+def test_classify_session_bound_vs_bare(isolated_env: dict[str, Path]) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    bound = _write_record(
+        tdir,
+        worktree_id="wt-bound",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-bound",
+        sessions_list=[tracking.SessionEntry(session_id="sess-1", started_at="2026-12-01T00:00:00")],
+        head_session="sess-1",
+    )
+    bare = _write_record(
+        tdir,
+        worktree_id="wt-bare",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-bare",
+    )
+    assert stitcher.classify_worktree_ownership(bound) == "session-bound"
+    assert stitcher.classify_worktree_ownership(bare) == "bare"
+
+
+def test_paired_knowledge_reciprocal_stitch_and_non_reciprocal_refusal(
+    isolated_env: dict[str, Path],
+) -> None:
+    harness_tdir = isolated_env["home"] / ".harness" / "worktrees"
+    know_tdir = isolated_env["home"] / ".knowledge" / "worktrees"
+
+    harness = _write_record(
+        harness_tdir,
+        worktree_id="wt-pair-1",
+        repo="harness",
+        worktree_path=isolated_env["wt_root"] / "wt-pair-1",
+        pair_id="pair-1",
+        pair_role="harness",
+        pair_ref="host-a/knowledge/wt-pair-1-k",
+        pair_kind="worktree",
+        sessions_list=[tracking.SessionEntry(session_id="sess-h1", started_at="2026-12-01T00:00:00")],
+        head_session="sess-h1",
+    )
+    companion = _write_record(
+        know_tdir,
+        worktree_id="wt-pair-1-k",
+        repo="knowledge",
+        worktree_path=isolated_env["wt_root"] / "wt-pair-1-k",
+        pair_id="pair-1",
+        pair_role="knowledge",
+        pair_ref="host-a/harness/wt-pair-1",
+        pair_kind="worktree",
+    )
+    non_recip = _write_record(
+        know_tdir,
+        worktree_id="wt-orphan-k",
+        repo="knowledge",
+        worktree_path=isolated_env["wt_root"] / "wt-orphan-k",
+        pair_id="pair-2",
+        pair_role="knowledge",
+        pair_ref="host-a/harness/wt-pair-1",
+        pair_kind="worktree",
+    )
+
+    records = [harness, companion, non_recip]
+    snap = _snapshot_for(records)
+    findings, summary, _stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    assert summary["session_bound"] == 1
+    assert summary["bare_total"] == 2
+    assert summary["bare_missing_owner"] == 2
+
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-pair-1-k"].kind == "paired-missing-owner"
+    assert by_wt["wt-pair-1-k"].repairable is True
+    assert by_wt["wt-orphan-k"].kind == "unresolved-bare"
+    assert by_wt["wt-orphan-k"].repairable is False
+
+    report = ownership_doctor.run_stitch_ownership(
+        records=records,
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert report["applied_count"] == 1
+    reloaded = tracking.load_record(know_tdir / "wt-pair-1-k.yaml")
+    assert reloaded.owner_ref is not None
+    assert reloaded.owner_ref.endswith("/harness/wt-pair-1")
+    assert any(c.source == "owner-ref" and c.state == "active" for c in reloaded.controllers)
+    assert tracking.load_record(know_tdir / "wt-orphan-k.yaml").owner_ref is None
+    audit_dir = know_tdir / "wt-pair-1-k" / "ownership-stitch-audit"
+    assert (audit_dir / "audit.jsonl").is_file()
+
+
+def test_parent_session_stitches_worktree_owner_and_reports_anchor_only(
+    isolated_env: dict[str, Path],
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_wt = _write_record(
+        tdir,
+        worktree_id="wt-owner",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-owner",
+        sessions_list=[tracking.SessionEntry(session_id="sess-owner", started_at="2026-12-01T00:00:00")],
+        head_session="sess-owner",
+    )
+    child_wt = _write_record(
+        tdir,
+        worktree_id="wt-child",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-child",
+        parent_session="sess-owner",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="session",
+                source="parent-session",
+                controller_ref=None,
+                controller_session_id="sess-owner",
+                state="active",
+                relation_revision=1,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    anchor_child = _write_record(
+        tdir,
+        worktree_id="wt-from-anchor",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-from-anchor",
+        parent_session="sess-anchor",
+    )
+    anchor_path = isolated_env["anchor_root"] / "app"
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-owner",
+        cwd=isolated_env["wt_root"] / "wt-owner",
+        binding={"worktreeId": "wt-owner", "project": "app", "worktreeDir": str(isolated_env["wt_root"] / "wt-owner")},
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-anchor",
+        cwd=anchor_path,
+        branch="main",
+    )
+
+    records = [owner_wt, child_wt, anchor_child]
+    snap = _snapshot_for(records, anchors=[("app", anchor_path)])
+    findings, _summary, _stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-child"].kind == "parent-session-missing-owner"
+    assert by_wt["wt-child"].repairable is True
+    assert by_wt["wt-from-anchor"].kind == "anchor-hosted-parent-session"
+    assert by_wt["wt-from-anchor"].repairable is False
+
+    report = ownership_doctor.run_stitch_ownership(
+        records=records,
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert report["applied_count"] == 1
+    reloaded = tracking.load_record(tdir / "wt-child.yaml")
+    assert reloaded.owner_ref is not None
+    assert reloaded.owner_ref.endswith("/app/wt-owner#sess-owner")
+    active_parent = [c for c in reloaded.controllers if c.source == "parent-session" and c.state == "active"]
+    active_owner = [c for c in reloaded.controllers if c.source == "owner-ref" and c.state == "active"]
+    assert active_parent == []
+    assert len(active_owner) == 1
+    assert active_owner[0].controller_ref is not None
+    assert active_owner[0].controller_ref.endswith("/app/wt-owner#sess-owner")
+    assert tracking.load_record(tdir / "wt-from-anchor.yaml").owner_ref is None
+
+
+def test_self_referential_parent_session_ended_and_not_rederived(
+    isolated_env: dict[str, Path],
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    self_ref = _write_record(
+        tdir,
+        worktree_id="wt-self",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-self",
+        parent_session="sess-self",
+        sessions_list=[tracking.SessionEntry(session_id="sess-self", started_at="2026-12-01T00:00:00")],
+        head_session="sess-self",
+        controllers=[
+            tracking.ControllerRelation(
+                kind="session",
+                source="parent-session",
+                controller_ref=None,
+                controller_session_id="sess-self",
+                state="active",
+                relation_revision=1,
+                created_at="2026-12-01T00:00:00",
+            )
+        ],
+    )
+    report = ownership_doctor.run_stitch_ownership(
+        records=[self_ref],
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert report["applied_count"] == 1
+    reloaded = tracking.load_record(tdir / "wt-self.yaml")
+    assert len(reloaded.controllers) == 1
+    assert reloaded.controllers[0].state == "ended"
+
+    # Legacy controller derivation must also ignore self-referential parent_session
+    legacy_rec = _write_record(
+        tdir,
+        worktree_id="wt-legacy-self",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-legacy-self",
+        parent_session="sess-own",
+        sessions_list=[tracking.SessionEntry(session_id="sess-own", started_at="2026-12-01T00:00:00")],
+    )
+    assert ctrl.derive_legacy_controller_relations(legacy_rec) == []
+
+
+def test_rotated_events_corroborated_creation_vs_audit_optout_truncated_ambiguous(
+    isolated_env: dict[str, Path],
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_a = _write_record(
+        tdir,
+        worktree_id="wt-owner-a",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-owner-a",
+        sessions_list=[tracking.SessionEntry(session_id="sess-a", started_at="2026-12-01T00:00:00")],
+        head_session="sess-a",
+    )
+    owner_b = _write_record(
+        tdir,
+        worktree_id="wt-owner-b",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-owner-b",
+        sessions_list=[tracking.SessionEntry(session_id="sess-b", started_at="2026-12-01T00:00:00")],
+        head_session="sess-b",
+    )
+    bare_good = _write_record(
+        tdir,
+        worktree_id="wt-good-bare",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-good-bare",
+        creation_nonce="nonce-good-7777",
+    )
+    bare_audit_only = _write_record(
+        tdir,
+        worktree_id="wt-audit-only",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-audit-only",
+        creation_nonce="nonce-audit-8888",
+    )
+    bare_opt_out = _write_record(
+        tdir,
+        worktree_id="wt-opt-out",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-opt-out",
+        creation_nonce="nonce-opt-9999",
+    )
+    bare_ambiguous = _write_record(
+        tdir,
+        worktree_id="wt-ambiguous",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-ambiguous",
+        creation_nonce="nonce-amb-4444",
+    )
+
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-a",
+        cwd=isolated_env["wt_root"] / "wt-owner-a",
+        binding={"worktreeId": "wt-owner-a", "project": "app"},
+        events={
+            "events.1.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "call-1",
+                        "toolName": "powershell",
+                        "arguments": {"command": "agent-worktrees -p app create --json"},
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "call-1",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-good-bare","creation_nonce":"nonce-good-7777"}'},
+                    },
+                },
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "call-2",
+                        "toolName": "powershell",
+                        "arguments": {"command": "agent-worktrees -p app create --no-owner --json"},
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "call-2",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-opt-out","creation_nonce":"nonce-opt-9999"}'},
+                    },
+                },
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "call-3",
+                        "toolName": "powershell",
+                        "arguments": {"command": "agent-worktrees -p app create --json"},
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "call-3",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-ambiguous","creation_nonce":"nonce-amb-4444"}'},
+                    },
+                },
+            ],
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "call-audit",
+                        "toolName": "view",
+                        "arguments": {"path": str(isolated_env["wt_root"] / "wt-audit-only" / "README.md")},
+                    },
+                },
+            ],
+        },
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-b",
+        cwd=isolated_env["wt_root"] / "wt-owner-b",
+        binding={"worktreeId": "wt-owner-b", "project": "app"},
+        events={
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "call-b1",
+                        "toolName": "powershell",
+                        "arguments": {"command": "agent-worktrees -p app create --json"},
+                    },
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {
+                        "toolCallId": "call-b1",
+                        "success": True,
+                        "result": {"content": '{"id":"wt-ambiguous","creation_nonce":"nonce-amb-4444"}'},
+                    },
+                },
+            ]
+        },
+    )
+
+    records = [owner_a, owner_b, bare_good, bare_audit_only, bare_opt_out, bare_ambiguous]
+    snap = _snapshot_for(records)
+    findings, _summary, stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    assert stats.complete is True
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-good-bare"].kind == "transcript-corroborated-owner"
+    assert by_wt["wt-good-bare"].repairable is True
+    assert by_wt["wt-good-bare"].evidence[0].file == "events.1.jsonl"
+    assert by_wt["wt-audit-only"].kind == "transcript-candidate-only"
+    assert by_wt["wt-audit-only"].repairable is False
+    assert by_wt["wt-opt-out"].kind == "transcript-candidate-only"
+    assert by_wt["wt-opt-out"].repairable is False
+    assert by_wt["wt-ambiguous"].kind == "ambiguous-owner"
+    assert by_wt["wt-ambiguous"].repairable is False
+
+    # Truncated scan (max_sessions=1) MUST refuse auto-fix even for wt-good-bare!
+    trunc_findings, _s2, trunc_stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+        max_sessions=1,
+    )
+    assert trunc_stats.complete is False
+    trunc_by_wt = {f.worktree_id: f for f in trunc_findings}
+    assert trunc_by_wt["wt-good-bare"].repairable is False
+    assert trunc_by_wt["wt-good-bare"].scan_complete is False
+
+    # Full scan --fix applies ONLY wt-good-bare and leaves the others untouched
+    report = ownership_doctor.run_stitch_ownership(
+        records=records,
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert report["applied_count"] == 1
+    assert tracking.load_record(tdir / "wt-good-bare.yaml").owner_ref is not None
+    assert tracking.load_record(tdir / "wt-audit-only.yaml").owner_ref is None
+    assert tracking.load_record(tdir / "wt-opt-out.yaml").owner_ref is None
+    assert tracking.load_record(tdir / "wt-ambiguous.yaml").owner_ref is None
+
+
+def test_duplicate_occupied_head_disambiguated_and_reconciled(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    wt_real = _write_record(
+        tdir,
+        worktree_id="wt-real",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-real",
+        sessions_list=[tracking.SessionEntry(session_id="sess-dup", started_at="2026-12-01T00:00:00")],
+        head_session="sess-dup",
+    )
+    wt_foreign = _write_record(
+        tdir,
+        worktree_id="wt-foreign",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-foreign",
+        sessions_list=[tracking.SessionEntry(session_id="sess-dup", started_at="2026-12-01T00:00:00")],
+        head_session="sess-dup",
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-dup",
+        cwd=isolated_env["wt_root"] / "wt-real",
+        branch="worktree/wt-real",
+    )
+    records = [wt_real, wt_foreign]
+    snap = _snapshot_for(records)
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
+
+    findings, summary, _stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    assert summary["duplicate_heads"] == 1
+    dup_findings = [f for f in findings if f.kind == "duplicate-occupied-head"]
+    assert len(dup_findings) == 1
+    assert dup_findings[0].worktree_id == "wt-foreign"
+    assert dup_findings[0].winning_worktree_id == "wt-real"
+    assert dup_findings[0].repairable is True
+
+    report = ownership_doctor.run_stitch_ownership(
+        records=records,
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert report["applied_count"] == 1
+    assert tracking.load_record(tdir / "wt-foreign.yaml").resolved_head_session is None
+    assert tracking.load_record(tdir / "wt-real.yaml").resolved_head_session == "sess-dup"
+
+
+def test_duplicate_head_without_workspace_evidence_fails_closed(
+    isolated_env: dict[str, Path],
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    wt_1 = _write_record(
+        tdir,
+        worktree_id="wt-1",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-1",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ghost", started_at="2026-12-01T00:00:00")],
+        head_session="sess-ghost",
+    )
+    wt_2 = _write_record(
+        tdir,
+        worktree_id="wt-2",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-2",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ghost", started_at="2026-12-01T00:00:00")],
+        head_session="sess-ghost",
+    )
+    records = [wt_1, wt_2]
+    snap = _snapshot_for(records)
+    findings, _summary, _stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    dup = [f for f in findings if f.kind == "duplicate-occupied-head"]
+    assert len(dup) == 2
+    assert all(not f.repairable for f in dup)
+
+
+def test_resolve_session_owner_ref_fallback_and_checkout_boundary(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_wt = _write_record(
+        tdir,
+        worktree_id="wt-calling",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-calling",
+        sessions_list=[tracking.SessionEntry(session_id="sess-call", started_at="2026-12-01T00:00:00")],
+        head_session="sess-call",
+    )
+    other_wt = _write_record(
+        tdir,
+        worktree_id="wt-other",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-other",
+    )
+    anchor_dir = isolated_env["anchor_root"] / "app"
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-call",
+        cwd=isolated_env["wt_root"] / "wt-calling",
+        binding={"worktreeId": "wt-calling", "project": "app"},
+    )
+    from types import SimpleNamespace
+
+    snap = _snapshot_for([owner_wt, other_wt], anchors=[("app", anchor_dir)])
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(cfg, "load_config", lambda project=None: SimpleNamespace(machine="host-a", repo_name=project or "app"))
+    monkeypatch.setattr(stitcher.worktree_identity, "reference_machine", lambda *_a, **_kw: "host-a")
+
+    # Neutral CWD outside any worktree/anchor falls back to COPILOT_AGENT_SESSION_ID owner
+    neutral = isolated_env["home"]
+    ref = stitcher.resolve_session_owner_ref(
+        "sess-call",
+        invocation_cwd=neutral,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert ref == "host-a/app/wt-calling#sess-call"
+
+    # CWD inside a positively identified anchor or distinct worktree must NOT be overridden
+    assert stitcher.resolve_session_owner_ref(
+        "sess-call",
+        invocation_cwd=anchor_dir,
+        session_state_dir=isolated_env["state_dir"],
+    ) is None
+    assert stitcher.resolve_session_owner_ref(
+        "sess-call",
+        invocation_cwd=isolated_env["wt_root"] / "wt-other",
+        session_state_dir=isolated_env["state_dir"],
+    ) is None
+
+
+def test_doctor_cli_parser_and_dispatch_conflict_rejection(capfd: pytest.CaptureFixture[str]) -> None:
+    root = argparse.ArgumentParser()
+    sub = root.add_subparsers(dest="cmd")
+    doctor_cli_parser.add_parser(sub)
+    parsed = root.parse_args([
+        "doctor", "--stitch-ownership", "--worktree-id", "wt-1", "--gc-sessions", "--json",
+    ])
+    rc = doctor_dispatch.dispatch_targeted(parsed)
+    assert rc == 1
+    out = json.loads(capfd.readouterr().out)
+    assert out["ok"] is False
+    assert "gc-sessions" in out["error"]
