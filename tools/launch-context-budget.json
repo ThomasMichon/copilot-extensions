@@ -2,14 +2,14 @@
   "baselines": {
     "all_plugins": {
       "agents_chars": 2325,
-      "rules_bytes": 24514,
+      "rules_bytes": 22908,
       "skills_formatted_chars": 15452,
-      "total_bytes": 42291
+      "total_bytes": 40685
     },
     "default_enabled": {
-      "rules_bytes": 20066,
+      "rules_bytes": 18863,
       "skills_formatted_chars": 14134,
-      "total_bytes": 35285
+      "total_bytes": 34082
     },
     "plugins": {
       "agent-conduct-guidance": {
@@ -21,27 +21,26 @@
         "agents_chars": 1085
       },
       "agent-pull-requests": {
-        "rules_bytes": 1864
+        "rules_bytes": 1602
       },
       "agent-roles": {
-        "rules_bytes": 918,
         "skills_formatted_chars": 1578
       },
       "agent-worktrees": {
-        "rules_bytes": 2903,
+        "rules_bytes": 2429,
         "skills_formatted_chars": 1531,
-        "total_bytes": 4434
+        "total_bytes": 3960
       },
       "ai-attribution": {
-        "rules_bytes": 1324
+        "rules_bytes": 887
       },
       "copilot-extensions-maintainer": {
         "agents_chars": 1240,
-        "rules_bytes": 2395,
-        "total_bytes": 4701
+        "rules_bytes": 2254,
+        "total_bytes": 4560
       },
       "efforts": {
-        "rules_bytes": 1062
+        "rules_bytes": 896
       }
     }
   },
