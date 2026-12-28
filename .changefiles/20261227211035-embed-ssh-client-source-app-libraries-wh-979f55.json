@@ -1,0 +1,17 @@
+{
+  "comment": "Embed SSH client source-app libraries while preserving the separate service source",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
