@@ -1,0 +1,21 @@
+{
+  "comment": "Preserve SDK event timestamps in the existing Bridge extension producer",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}

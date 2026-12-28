@@ -770,6 +770,8 @@ export async function activateBridgeExtension({
         // agent), so the bridge never mistakes background sub-agent activity
         // for the session's own turn.
         const forwarded = { type, id: eventId ?? null, data: event.data ?? {} };
+        const timestamp = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+        if (Number.isFinite(timestamp)) forwarded.timestamp = timestamp / 1_000;
         if (event.agentId) forwarded.agentId = event.agentId;
         enqueueEvents([forwarded]);
       }

@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from threading import Thread
 import time
 
+from agent_procutil import no_window_kwargs
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from agent_bridge.bridge_inventory import project_bridges
 from agent_bridge.bridge_merge import merge_rows
@@ -15,6 +24,61 @@ from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.registered_turn import RegisteredTurns
 from agent_bridge.routes import live_sessions
 from test_bridge_inventory import registration, sources, workspace
+
+
+def test_actual_node_extension_publishes_qualified_event_times(
+    tmp_db: Database, tmp_path: Path,
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node not installed")
+    app = FastAPI()
+    app.include_router(live_sessions.router)
+    app.state.db = tmp_db
+    app.state.live_event_store = LiveEventStore()
+    sid = "node-registered-fixture"
+
+    with TestClient(app) as client:
+        class Relay(BaseHTTPRequestHandler):
+            def forward(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                response = client.request(
+                    self.command, self.path, content=body, headers={"Content-Type": "application/json"},
+                )
+                self.send_response(response.status_code)
+                self.send_header("Content-Length", str(len(response.content)))
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(response.content)
+
+            do_GET = do_POST = forward
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                port = server.server_port
+                (tmp_path / "active.json").write_text(json.dumps({"active": {"port": port}}))
+                (tmp_path / "auth.yaml").write_text("token: fixture-only\n")
+                environment = {
+                    **{key: os.environ[key] for key in ("SystemRoot", "ComSpec") if key in os.environ},
+                    "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "COPILOT_HOME": str(tmp_path),
+                    "PATH": str(tmp_path), "SESSION_ID": sid, "AGENT_BRIDGE_CONFIG_DIR": str(tmp_path),
+                    "AGENT_BRIDGE_DELIVERY": "0",
+                }
+                fixture = Path(__file__).with_name("fixtures") / "registered-turn-extension.mjs"
+                result = subprocess.run(
+                    [node, str(fixture), f"http://127.0.0.1:{port}", sid], cwd=tmp_path,
+                    env=environment, capture_output=True, text=True, timeout=22, **no_window_kwargs(),
+                )
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+            assert not thread.is_alive()
+    assert result.returncode == 0, result.stderr
 
 
 def test_actual_registered_http_events_not_ack_activate_the_conversation(tmp_db: Database) -> None:

@@ -62,18 +62,18 @@ class RegisteredTurns:
 
     def capture(
         self, row: dict[str, Any], events: list[dict[str, Any]], *, now: float,
-        already_seen: frozenset[str],
+        already_seen: frozenset[str], replay: bool = False,
     ) -> None:
         key = _identity(row)
         if key is None or not live_session_is_fresh(row, now):
             return
         floor = key[2] if key[2] is not None else key[3]
         current: tuple[float, _State | None] | None = None
+        missing = False
         for event in events:
             kind, stamp = event.get("type"), _seconds(event.get("timestamp"))
             if (
-                not isinstance(kind, str) or stamp is None or not floor <= stamp <= now
-                or is_subagent_event(event) or (
+                not isinstance(kind, str) or is_subagent_event(event) or (
                     isinstance(event_id := event.get("id"), str) and event_id in already_seen
                 )
             ):
@@ -86,8 +86,17 @@ class RegisteredTurns:
                 state = None
             else:
                 continue
+            if stamp is None:
+                if not replay:
+                    missing, current = True, None
+                continue
+            if not floor <= stamp <= now:
+                continue
             if current is None or stamp >= current[0]:
                 current = stamp, state
+                missing = False
+        if missing:
+            current = now, None
         if current is None:
             return
         with self._lock:

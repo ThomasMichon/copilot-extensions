@@ -604,7 +604,7 @@ async def ingest_live_events(
     ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
     record_consumption(db, ingress_session_id, raw)
     if session_id == ingress_session_id and (not replay or accepted):
-        store.registered_turns.capture(registration, raw, now=time.time(), already_seen=already_seen)
+        store.registered_turns.capture(registration, raw, now=time.time(), already_seen=already_seen, replay=replay)
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
         apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
