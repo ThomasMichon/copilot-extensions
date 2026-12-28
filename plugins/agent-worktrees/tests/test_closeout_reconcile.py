@@ -1496,6 +1496,15 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     assert ok_unreg2 is False
     assert "unregistered live session" in reason_unreg2
 
+    # Live lock holder without usable workspace.yaml/worktree-binding.json MUST fail closed (incomplete scan)
+    no_meta_root = env_setup["home"] / ".copilot" / "session-state-nometa"
+    no_meta_sdir = no_meta_root / "sess-nometa"
+    no_meta_sdir.mkdir(parents=True, exist_ok=True)
+    (no_meta_sdir / "inuse.88888.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda _sid: "live")
+    complete_nm, _cwds_nm, _ids_nm = closeout_locality.scan_live_session_bindings(no_meta_root)
+    assert complete_nm is False
+
     # 9. checkout_strictly_clean detects untracked files even when status.showUntrackedFiles=no
     real_git_wt = env_setup["wt_root"] / "wt-git-untracked"
     real_git_wt.mkdir(parents=True, exist_ok=True)

@@ -384,7 +384,9 @@ def scan_live_session_bindings(
                 if not safe_token(sid):
                     continue
                 sdir = Path(entry.path)
-                if is_reparse_or_symlink(sdir) or not sdir.is_dir():
+                if is_reparse_or_symlink(sdir):
+                    return False, live_cwds, live_wt_ids
+                if not sdir.is_dir():
                     continue
                 try:
                     has_lock = any(
@@ -402,6 +404,7 @@ def scan_live_session_bindings(
                 lv_str = str(lv if isinstance(lv, str) else getattr(lv, "state", "") or "").strip().lower()
                 if lv_str == "dead":
                     continue
+                identified = False
                 ws = sdir / "workspace.yaml"
                 if ws.exists() or ws.is_symlink():
                     if is_reparse_or_symlink(ws):
@@ -412,6 +415,7 @@ def scan_live_session_bindings(
                         return False, live_cwds, live_wt_ids
                     if isinstance(data, dict) and isinstance(data.get("cwd"), str) and data["cwd"].strip():
                         live_cwds.add(_norm_checkout_path(data["cwd"].strip()))
+                        identified = True
                 bind = sdir / "worktree-binding.json"
                 if bind.exists() or bind.is_symlink():
                     if is_reparse_or_symlink(bind):
@@ -424,9 +428,13 @@ def scan_live_session_bindings(
                         wt_id = bdata.get("worktreeId")
                         if isinstance(wt_id, str) and wt_id.strip():
                             live_wt_ids.add(wt_id.strip())
+                            identified = True
                         wt_dir = bdata.get("worktreeDir")
                         if isinstance(wt_dir, str) and wt_dir.strip():
                             live_cwds.add(_norm_checkout_path(wt_dir.strip()))
+                            identified = True
+                if not identified:
+                    return False, live_cwds, live_wt_ids
     except OSError:
         return False, live_cwds, live_wt_ids
     return True, live_cwds, live_wt_ids
