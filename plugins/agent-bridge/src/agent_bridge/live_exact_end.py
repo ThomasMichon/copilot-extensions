@@ -234,6 +234,7 @@ async def _resolve_local_project(
 
 from .live_exact_end_exec import (
     invoke_worktrees_end_session as _invoke_worktrees_end_session_impl,
+    receiver_process_confirmed_gone as _receiver_process_confirmed_gone_impl,
 )
 
 
@@ -396,6 +397,12 @@ async def _check_busy_and_idle(
         known_aliases=known_aliases,
     )
     await _check_transcript_busy_async(session_id, verb=verb, deadline=deadline)
+
+
+def _receiver_process_confirmed_gone(
+    pid: int | None, started_at: float | None,
+) -> tuple[bool, str | None]:
+    return _receiver_process_confirmed_gone_impl(pid, started_at)
 
 
 async def _retire_live_exact(
@@ -717,6 +724,33 @@ async def _retire_live_exact_counted(
             # Missing PID or process_started_at prevents verifying live process identity:
             # allow confirmed-absence cleanup ONLY, never signaling a replacement pane.
             helper_absent_only = True
+
+        if helper_absent_only:
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before confirming receiver exit for {session_id}",
+                )
+            try:
+                receiver_gone, receiver_reason = await asyncio.wait_for(
+                    asyncio.to_thread(_receiver_process_confirmed_gone, row_pid, row_started),
+                    timeout=rem,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Timed out verifying receiver exit for {session_id}",
+                ) from exc
+            if not receiver_gone:
+                raise _refuse(
+                    verb,
+                    "native_end_owner_unsupported",
+                    receiver_reason
+                    or f"Registered receiver process for {session_id} could not be confirmed exited",
+                )
 
         # When standalone Host presence is live or unverified, run a read-only preflight
         # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.

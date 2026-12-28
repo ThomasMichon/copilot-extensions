@@ -1486,6 +1486,32 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert loop_mgr._active_acquisitions == 1
         assert live_state.live_end_fence_active("s-loopdec") is False
 
+        # 2h. OSError from proc.communicate() routes through _run_cleanup_safely() and returns unconfirmed!
+        oserr_job = _SingleCloseJob()
+
+        async def broken_pipe_comm() -> tuple[bytes, bytes]:
+            raise OSError("broken pipe")
+
+        oserr_proc: Any = SimpleNamespace(
+            pid=5563, returncode=0, communicate=broken_pipe_comm, kill=lambda: None,
+        )
+
+        async def oserr_spawn(*_a: Any, **_kw: Any) -> tuple[Any, Any]:
+            return oserr_proc, oserr_job
+
+        res_oserr = await live_exec.invoke_worktrees_end_session(
+            project=None,
+            worktree_id="wt-oserr",
+            session_id="s-oserr",
+            dry_run=False,
+            force=False,
+            timeout=2.0,
+            spawner=oserr_spawn,
+        )
+        assert res_oserr["ok"] is False
+        assert res_oserr["code"] == "native_end_unconfirmed"
+        assert oserr_job.closed is True
+
     asyncio.run(exercise_slow_spawn())
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")
 
@@ -2357,9 +2383,12 @@ def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnatio
         for k in seen_kwargs
     )
 
-    # 1b. Stale registration (local_copilot_process returns None) passes absent_only=True so a
-    # same-ID resumed replacement process is NEVER signaled or killed!
+    # 1b. Stale registration (local_copilot_process returns None):
+    # - When the registered receiver PID is confirmed exited -> passes absent_only=True.
+    # - When the registered receiver PID is STILL ALIVE -> refuses 409 native_end_owner_unsupported
+    #   BEFORE invoking helper or releasing assignment!
     seen_kwargs.clear()
+    monkeypatch.setattr(live_end, "_receiver_process_confirmed_gone", lambda _p, _s: (True, None))
     _register_live(
         tmp_db, session_id="s-stale-reg", worktree_id="wt-sr", pid=99991, started_at=1700009999.0, turn_state="idle",
     )
@@ -2370,7 +2399,21 @@ def test_retirement_shares_worktree_resume_lock_and_forwards_expected_incarnatio
     assert seen_kwargs[0]["absent_only"] is True
     assert seen_kwargs[0]["expected_pid"] is None
 
-    # 1b-2. Missing pid OR missing process_started_at ALSO enforces absent_only=True!
+    # Live registered receiver PID with failed ancestor lookup refuses without calling helper!
+    seen_kwargs.clear()
+    monkeypatch.setattr(
+        live_end,
+        "_receiver_process_confirmed_gone",
+        lambda pid, _s: (False, f"Registered receiver process PID {pid} is still running"),
+    )
+    with TestClient(_make_app(tmp_db)) as api:
+        r_live_rcv = api.post("/api/v1/live-sessions/s-stale-reg/end/exact", json={"worktree_id": "wt-sr", "force": True})
+    assert r_live_rcv.status_code == 409
+    assert r_live_rcv.json()["detail"]["code"] == "native_end_owner_unsupported"
+    assert seen_kwargs == []
+
+    # 1b-2. Missing pid OR missing process_started_at ALSO enforces absent_only=True (when receiver gone)!
+    monkeypatch.setattr(live_end, "_receiver_process_confirmed_gone", lambda _p, _s: (True, None))
     for sid_m, wid_m, p_m, s_m in (
         ("s-nopid", "wt-np", None, 1700009999.0),
         ("s-nostart", "wt-ns", 43210, None),

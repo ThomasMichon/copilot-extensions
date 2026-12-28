@@ -1612,3 +1612,20 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
         )
     monkeypatch.setattr(Path, "unlink", real_unlink)
     assert not stop_path.exists()
+
+    # 12. On Linux, stale inuse.<pid>.lock / PID reuse where session_process_hold_state returns
+    # "absent" refuses with expected_native_mismatch BEFORE persisting Stop intent or killing pane!
+    import platform
+    from agent_worktrees import session_liveness
+
+    state["exists"] = True
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        session_liveness,
+        "session_process_hold_state",
+        lambda _sid, _pid, _start: "absent",
+    )
+    r_linux_stale = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_linux_stale["ok"] is False
+    assert r_linux_stale["code"] == "expected_native_mismatch"
+    assert not stop_path.exists()

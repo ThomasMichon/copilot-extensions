@@ -665,3 +665,37 @@ def expected_incarnation_still_alive(
         if type(exc).__name__ == "NoSuchProcess":
             return False, None
         return True, f"Could not confirm exit of pinned process PID {expected_pid}: {exc}"
+
+
+def corroborate_linux_session_ownership(
+    session_id: str,
+    copilot_pid: int,
+    copilot_start: str,
+    *,
+    expected_pid: int | None,
+) -> str | None:
+    """On Linux, verify open ``inuse.<pid>.hold`` ownership to reject stale lock / PID reuse."""
+    import platform
+
+    if platform.system() != "Linux":
+        return None
+    from . import session_liveness
+
+    try:
+        hold_state = session_liveness.session_process_hold_state(
+            session_id, copilot_pid, copilot_start,
+        )
+    except ValueError:
+        # Non-UUID synthetic test session ID: cannot run UUID-validated hold probe.
+        return None
+    if hold_state == "absent":
+        return (
+            f"Live process PID {copilot_pid} does not hold native session {session_id} "
+            "(stale lock or PID reuse)"
+        )
+    if expected_pid is None and hold_state != "held":
+        return (
+            f"Could not corroborate native session {session_id} hold ownership for "
+            f"PID {copilot_pid} (state={hold_state})"
+        )
+    return None

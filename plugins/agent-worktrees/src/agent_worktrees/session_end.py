@@ -22,6 +22,7 @@ from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
     copilot_still_alive as _copilot_still_alive,
+    corroborate_linux_session_ownership,
     expected_incarnation_still_alive,
     finalize_lock_for_record,
     finite_timeout as _finite_timeout,
@@ -618,19 +619,22 @@ def _end_locked(
     if pin.get("already_exited"):
         return _confirm_absent_without_mux()
 
-    # Validate caller-supplied registered process incarnation BEFORE Stop write or signaling.
+    # Validate caller-supplied registered process incarnation and Linux hold ownership
+    # BEFORE persisting Stop intent or signaling.
     inc_err = verify_expected_incarnation(
         int(pin["copilot_pid"]),
         expected_pid=expected_pid,
         expected_started_at=expected_started_at,
+    ) or corroborate_linux_session_ownership(
+        session_id,
+        int(pin["copilot_pid"]),
+        str(pin["copilot_start_time"]),
+        expected_pid=expected_pid,
     )
     if inc_err is not None:
         return _fail(
-            "expected_native_mismatch",
-            inc_err,
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
+            "expected_native_mismatch", inc_err,
+            worktree_id=worktree_id, session_id=session_id, dry_run=dry_run,
         )
 
     # Owning-boundary transcript quiescence verification (NEVER bypassed by force).
@@ -715,18 +719,13 @@ def _end_locked(
             worktree_id=worktree_id, session_id=session_id, dry_run=False,
         )
     post_stop_pin, post_stop_err = _verify_live_pin(
-        expected_pid=copilot_pid,
-        expected_start=copilot_start,
-        expected_pane_id=pane_id,
-        expected_incarnation=incarnation,
+        expected_pid=copilot_pid, expected_start=copilot_start,
+        expected_pane_id=pane_id, expected_incarnation=incarnation,
     )
     if post_stop_err is not None:
         restore_prior_stop_state(
-            worktree_id,
-            active_project,
-            prior_stop=prior_stop,
-            attempt_token=attempt_token,
-            prior_live=prior_live,
+            worktree_id, active_project,
+            prior_stop=prior_stop, attempt_token=attempt_token, prior_live=prior_live,
         )
         return post_stop_err
     if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):

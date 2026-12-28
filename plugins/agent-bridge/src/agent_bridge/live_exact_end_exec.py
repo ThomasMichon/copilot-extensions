@@ -422,6 +422,29 @@ def schedule_deferred_cleanup(
     task.add_done_callback(_on_done)
 
 
+def receiver_process_confirmed_gone(
+    pid: int | None, started_at: float | None,
+) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` only when the registered receiver PID is positively gone."""
+    if pid is None:
+        return False, "Registered receiver PID is unavailable; cannot confirm receiver exit"
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return True, None
+        if started_at is not None:
+            observed = float(proc.create_time())
+            if abs(observed - started_at) >= 2.0:
+                return True, None
+        return False, f"Registered receiver process PID {pid} is still running"
+    except Exception as exc:
+        if type(exc).__name__ == "NoSuchProcess":
+            return True, None
+        return False, f"Could not verify exit of registered receiver PID {pid}: {exc}"
+
+
 async def invoke_worktrees_end_session(
     *,
     project: str | None,
@@ -667,12 +690,12 @@ async def invoke_worktrees_end_session(
         if comm_rem <= 0:
             raise TimeoutError("Request deadline expired immediately after helper spawn")
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=comm_rem)
-    except (TimeoutError, asyncio.TimeoutError):
+    except (TimeoutError, asyncio.TimeoutError, OSError):
         await _run_cleanup_safely()
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
-            "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
+            "error": "Owning agent-worktrees end-session timed out or failed I/O; outcome is unconfirmed",
         }
     except asyncio.CancelledError:
         await _run_cleanup_safely()
