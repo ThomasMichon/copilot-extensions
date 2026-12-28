@@ -1,4 +1,4 @@
-"""Opt-in exact bridge end over the negotiated local managed end provider."""
+"""Opt-in exact bridge end over the negotiated local managed or CLI/mux end provider."""
 
 from __future__ import annotations
 
@@ -8,6 +8,24 @@ import sys
 from typing import Any, NoReturn
 
 _END_TIMEOUT_SECONDS = 30.0
+_CURRENT_SELECTOR_KEYS = (
+    "handle",
+    "worktree_id",
+    "session_id",
+    "managed_session_id",
+    "registered_session_id",
+)
+
+
+def _matches_current_identity(row: dict[str, Any], target: str) -> bool:
+    return any(row.get(key) == target for key in _CURRENT_SELECTOR_KEYS)
+
+
+def _is_represented_cli(row: dict[str, Any], native: str) -> bool:
+    registered = row.get("registered_session_id")
+    if isinstance(registered, str) and registered:
+        return registered == native
+    return row.get("control") == "registered"
 
 
 def selected(args: argparse.Namespace) -> bool:
@@ -19,36 +37,39 @@ def selected(args: argparse.Namespace) -> bool:
         raise argparse.ArgumentTypeError(
             "--all-projects, --machine and --namespace require explicit --bridge selection",
         )
-    if enabled and getattr(args, "force", False):
-        raise argparse.ArgumentTypeError(
-            "--bridge end does not support --force; "
-            "use legacy end without --bridge for forced teardown",
-        )
     return enabled
 
 
 def end(args: argparse.Namespace) -> None:
-    """Resolve one exact local managed bridge and submit one negotiated exact end."""
+    """Resolve one exact local bridge and submit one negotiated exact end."""
     from . import __main__ as core
     from .bridge_listing_cli import _scope
     from .client import BridgeClientError, BridgeConnectionError
     from .client_read_budget import ReadDeadlineExpired, command_deadline, remaining
 
     target = args.session_id
+    force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    if_idle = bool(getattr(args, "if_idle", False))
     identity: dict[str, Any] = {"requested_target": target}
 
-    def fail(reason: str, detail: Any) -> NoReturn:
+    def fail(reason: str, detail: Any, *, exit_code: int = 1) -> NoReturn:
         if getattr(args, "json", False):
             core._json_out({**identity, "reason": reason, "error": detail})
         else:
             print(f"[FAIL] Could not end {target}: {detail}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(exit_code)
 
     try:
         scope = _scope(args)
         with command_deadline(_END_TIMEOUT_SECONDS):
             client = core._get_client(propagate_errors=True)
             row = client.resolve_bridge(target, local_only=True, **scope)["bridge"]
+            if not _matches_current_identity(row, target):
+                fail(
+                    "expected_native_mismatch",
+                    "Selected target is a retired or historical alias, not the current conversation identity",
+                )
             native = row.get("session_id")
             managed = row.get("managed_session_id")
             if not isinstance(native, str) or not native:
@@ -57,19 +78,48 @@ def end(args: argparse.Namespace) -> None:
                     "Selected bridge has no exact native conversation identity",
                 )
             identity["native_session_id"] = native
-            if not isinstance(managed, str) or not managed:
+            if isinstance(managed, str) and managed:
+                identity["session_id"] = managed
+                if force:
+                    fail(
+                        "bridge_end_force_unsupported",
+                        "--bridge end does not support --force for managed ACP sessions; "
+                        "use legacy end without --bridge for forced teardown",
+                        exit_code=2,
+                    )
+                if dry_run:
+                    fail(
+                        "bridge_end_dry_run_unsupported",
+                        "--bridge end --dry-run is not supported for managed ACP sessions",
+                    )
+                result = client.end_managed_exact(
+                    managed,
+                    native,
+                    if_idle=if_idle,
+                    request_timeout=remaining(),
+                )
+            elif _is_represented_cli(row, native):
+                identity["session_id"] = native
+                worktree_id = row.get("worktree_id")
+                if not isinstance(worktree_id, str) or not worktree_id:
+                    fail(
+                        "native_end_owner_unsupported",
+                        "Selected CLI session has no local worktree mux owner",
+                    )
+                identity["worktree_id"] = worktree_id
+                result = client.end_live_exact(
+                    native,
+                    worktree_id,
+                    if_idle=if_idle,
+                    force=force,
+                    dry_run=dry_run,
+                    request_timeout=remaining(),
+                )
+            else:
                 fail(
                     "bridge_end_unavailable",
-                    "Selected bridge has no local managed end owner "
-                    "(CLI/mux sessions are not managed-ended)",
+                    "Selected bridge has no local managed or registered CLI/mux end owner",
                 )
-            identity["session_id"] = managed
-            result = client.end_managed_exact(
-                managed,
-                native,
-                if_idle=bool(getattr(args, "if_idle", False)),
-                request_timeout=remaining(),
-            )
     except BridgeClientError as exc:
         detail = exc.detail
         reason = (
@@ -81,6 +131,16 @@ def end(args: argparse.Namespace) -> None:
         fail("bridge_end_unavailable", str(exc))
     if getattr(args, "json", False):
         core._json_out(result)
+    elif result.get("dry_run"):
+        action = (
+            "already gone (no-op)"
+            if result.get("already_gone")
+            else f"would end ({result.get('method') or 'graceful'})"
+        )
+        print(
+            f"[DRY-RUN] Session {result['session_id']} "
+            f"(native {result['native_session_id']}): {action}",
+        )
     else:
         print(
             f"[OK] Session {result['session_id']} "

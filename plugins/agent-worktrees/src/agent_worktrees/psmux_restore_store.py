@@ -189,21 +189,52 @@ def save_last_live(snapshot: dict[str, Any]) -> None:
             return
         target = _live_snapshot_path(project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, **snapshot, "project": project}
-        fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=str(target.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(payload, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, target)
-        finally:
+        with tracking._RecordLock(target, require_sidecar=True):
+            payload = {"version": 1, **snapshot, "project": project}
+            fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=str(target.parent))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     except Exception:
         pass
+
+
+def restore_last_live_if_absent(snapshot: dict[str, Any]) -> bool:
+    """Conditionally restore a prior last-live snapshot ONLY if no newer snapshot exists."""
+    try:
+        worktree_id = str(snapshot.get("worktree_id") or "")
+        project = str(snapshot.get("project") or "") or cfg.project_name()
+        if not worktree_id:
+            return False
+        target = _live_snapshot_path(project, worktree_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tracking._RecordLock(target, require_sidecar=True):
+            if target.exists():
+                return False
+            payload = {"version": 1, **snapshot, "project": project}
+            fd, tmp = tempfile.mkstemp(prefix=".live-restore-", suffix=".tmp", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            return True
+    except Exception:
+        return False
 
 
 def load_last_live(worktree_id: str, *, project: str | None = None) -> dict[str, Any] | None:
@@ -241,30 +272,82 @@ def record_explicit_stop(
     project: str | None = None,
     head_session_id: str | None = None,
     strict: bool = False,
+    attempt_token: str | None = None,
+    prior_out: dict[str, Any] | None = None,
 ) -> None:
     """Record durable operator Stop intent separate from observed mux absence."""
     try:
         effective_project = project or cfg.project_name()
         target = _stop_marker_path(effective_project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
+        live_target = _live_snapshot_path(effective_project, worktree_id)
+        live_target.parent.mkdir(parents=True, exist_ok=True)
         with tracking._RecordLock(target, require_sidecar=True):
-            payload = {
-                "version": 1, "worktree_id": worktree_id, "project": effective_project,
-                "head_session_id": head_session_id, "stopped_at": time.time(),
-            }
-            fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                    json.dump(payload, handle, sort_keys=True)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, target)
-            finally:
+            # Acquire live-snapshot lock inside the Stop lock (matching rollback's Stop->live
+            # lock order) so save_last_live cannot interleave between capture and deletion.
+            with tracking._RecordLock(live_target, require_sidecar=True):
                 try:
-                    os.unlink(tmp)
+                    prior_stop_bytes: bytes | None = target.read_bytes()
                 except OSError:
-                    pass
-        clear_last_live(worktree_id, project=effective_project)
+                    prior_stop_bytes = None
+                if prior_out is not None:
+                    prior_out["prior_stop"] = prior_stop_bytes
+                    prior_out["prior_live"] = load_last_live(worktree_id, project=effective_project)
+                payload: dict[str, Any] = {
+                    "version": 1, "worktree_id": worktree_id, "project": effective_project,
+                    "head_session_id": head_session_id, "stopped_at": time.time(),
+                }
+                if attempt_token is not None:
+                    payload["attempt_token"] = attempt_token
+                fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                        json.dump(payload, handle, sort_keys=True)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, target)
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                try:
+                    live_target.unlink(missing_ok=True)
+                except Exception:
+                    # Roll back the Stop marker we just wrote (while still holding the Stop lock)
+                    # so a live-snapshot deletion failure never leaves stale Stop intent behind.
+                    should_revert = True
+                    if attempt_token is not None:
+                        try:
+                            cur_stop = json.loads(target.read_text(encoding="utf-8"))
+                            should_revert = (
+                                isinstance(cur_stop, dict)
+                                and cur_stop.get("attempt_token") == attempt_token
+                            )
+                        except (OSError, ValueError):
+                            should_revert = False
+                    if should_revert:
+                        if prior_stop_bytes is None:
+                            try:
+                                target.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        else:
+                            rfd, rtmp = tempfile.mkstemp(
+                                prefix=".stop-revert-", suffix=".tmp", dir=str(target.parent),
+                            )
+                            try:
+                                with os.fdopen(rfd, "wb") as rhandle:
+                                    rhandle.write(prior_stop_bytes)
+                                    rhandle.flush()
+                                    os.fsync(rhandle.fileno())
+                                os.replace(rtmp, target)
+                            except OSError:
+                                try:
+                                    os.unlink(rtmp)
+                                except OSError:
+                                    pass
+                    raise
     except Exception:
         if strict:
             raise

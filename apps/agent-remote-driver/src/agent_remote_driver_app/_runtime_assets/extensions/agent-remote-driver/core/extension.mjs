@@ -92,6 +92,9 @@ export async function activateBridgeExtension({
     "session.idle",
     "permission.requested",
     ...QUESTION_TYPES,
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
     "session.compaction_start",
     "session.compaction_complete",
   ]);

@@ -37,6 +37,7 @@ SCHEMA = "agent-worktrees.ownership-stitch.v1"
 _OTHER_PASSES = (
     "agenda", "agenda_source_home", "agenda_export_home", "agenda_lane",
     "agenda_store_id", "agenda_operation_id", "agenda_expected_revision",
+    "reconcile_closeout", "closeout_worktree",
     "repair_orphaned_owner", "repair_foreign_session", "session_id", "new_head",
     "recovery_report", "repair_machine_record", "from_machine", "to_machine",
     "guest_distribution", "repair_creation", "seed_id", "repair_record",

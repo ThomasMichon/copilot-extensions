@@ -259,7 +259,10 @@ class CleanupDisposition:
 
 
 def _count_cross_machine_worktree_claims(
-    held_claims: list[ResourceClaim], this_machine: str,
+    held_claims: list[ResourceClaim],
+    this_machine: str,
+    *,
+    record: tracking.WorktreeRecord | None = None,
 ) -> int:
     """How many of ``held_claims`` (outbound claims THIS record holds) are
     ``worktree``-kind claims whose qualified ref names a worktree hosted on
@@ -290,6 +293,11 @@ def _count_cross_machine_worktree_claims(
         if parsed is None or not parsed.is_qualified:
             continue
         if parsed.machine != this_machine:
+            if record is not None:
+                from . import closeout_reconcile
+
+                if closeout_reconcile.target_worktree_is_proven_local(parsed, record):
+                    continue
             count += 1
     return count
 
@@ -300,7 +308,10 @@ def cross_machine_claim_count(rec: tracking.WorktreeRecord) -> int:
     :func:`assemble_closure_descriptor` caller shares.
     """
     return _count_cross_machine_worktree_claims(
-        [c for c in rec.resources if c.is_live or c.is_unsettled], rec.execution_machine)
+        [c for c in rec.resources if c.is_live or c.is_unsettled],
+        rec.execution_machine,
+        record=rec,
+    )
 
 
 def cleanup_disposition(
@@ -392,7 +403,7 @@ def cleanup_disposition(
         # kind of claim (see _count_cross_machine_worktree_claims's
         # docstring) -- this bucket only names WHERE the target lives, not
         # that it needs no further look.
-        xm = _count_cross_machine_worktree_claims(held_claims, rec.execution_machine)
+        xm = _count_cross_machine_worktree_claims(held_claims, rec.execution_machine, record=rec)
         if xm == len(held_claims):
             return CleanupDisposition(
                 False, "held-claims-cross-machine",
