@@ -407,6 +407,31 @@ def _store_frontdoor_proof(path: Path, publication: ModuleType, record: dict[str
         stage.unlink(missing_ok=True)
 
 
+def _strip_windows_extended_path(path: Path) -> Path:
+    if os.name != "nt":
+        return path
+    value = str(path)
+    if not value.startswith("\\\\?\\"):
+        return path
+    if value[:8].casefold() == "\\\\?\\unc\\":
+        rest = value[8:]
+        return Path("\\\\" + rest) if rest and not rest.startswith("\\") else path
+    if len(value) >= 7 and value[4].isalpha() and value[5] == ":" and value[6] == "\\":
+        return Path(value[4:])
+    return path
+
+
+def _same_root_path(recorded: object, expected: Path) -> bool:
+    if not isinstance(recorded, str) or not recorded or "\x00" in recorded:
+        return False
+    candidate = Path(recorded)
+    if str(candidate) == str(expected):
+        return True
+    if os.name != "nt":
+        return False
+    return str(_strip_windows_extended_path(candidate)) == str(_strip_windows_extended_path(expected))
+
+
 def _read_frontdoor_proof(root: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:
     path = root / FRONTDOOR_PROOF
     state = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
@@ -421,7 +446,7 @@ def _read_frontdoor_proof(root: Path, publication: ModuleType) -> tuple[Any, dic
         not isinstance(data, dict)
         or set(data) - {"omitted"} != {"schema", "version", "root", "generation", "frontdoors"}
         or data["schema"] != FRONTDOOR_SCHEMA or type(data["version"]) is not int or data["version"] != 1
-        or data["root"] != str(root) or not isinstance(data["generation"], str)
+        or not _same_root_path(data["root"], root) or not isinstance(data["generation"], str)
         or not isinstance(data["frontdoors"], dict)
         or not isinstance(omitted := data.get("omitted", {}), dict)
         or set(omitted) - OPTIONAL_FRONTDOORS or set(omitted) & data["frontdoors"].keys()

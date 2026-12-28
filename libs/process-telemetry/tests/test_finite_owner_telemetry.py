@@ -43,7 +43,12 @@ def _readback(root: Path) -> list[dict[str, Any]]:
 
 
 def test_registry_pairs_each_owner_with_one_schema() -> None:
-    assert SOURCES["agent-bridge"] == ("bridge.lifecycle.v1",)
+    assert SOURCES["agent-bridge"] == ("bridge.lifecycle.v1", "bridge.anomaly.v1")
+    assert SinkSlot().configure_commands(source="agent-bridge").source_schema == "bridge.lifecycle.v1"
+    anomaly_owner = SinkSlot().configure_commands(
+        source="agent-bridge", source_schema="bridge.anomaly.v1",
+    )
+    assert (anomaly_owner.source, anomaly_owner.source_schema) == ("agent-bridge", "bridge.anomaly.v1")
     assert SOURCES["agent-dispatch"] == ("dispatch.lifecycle.v1",)
     owner = SinkSlot().configure_commands(source="agent-worktrees", source_schema="hook.lifecycle.v1")
     assert (owner.source, owner.source_schema) == ("agent-worktrees", "hook.lifecycle.v1")

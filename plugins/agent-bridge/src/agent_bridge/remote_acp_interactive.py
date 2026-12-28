@@ -204,6 +204,8 @@ async def _readonly_event_stream(
             yield _error_envelope(_bridge_error(exc))
             return
         except (BridgeConnectionError, OSError) as exc:
+            from . import anomaly_telemetry
+            anomaly_telemetry.emit("transport", "transport_disconnected", "remote_bridge_unavailable", kind="error", http_status=503, retryable=True)
             yield _error_envelope(
                 RemoteBridgeError(503, "remote_bridge_unavailable", str(exc), reconnectable=True)
             )
@@ -698,6 +700,8 @@ class RemoteAcpInteractiveMixin:
         except CarrierRemoteError as exc:
             raise RemoteBridgeError.from_carrier(exc) from exc
         except CarrierUnavailable as exc:
+            from . import anomaly_telemetry
+            anomaly_telemetry.emit("transport", "transport_disconnected", "carrier_unavailable", kind="error", http_status=503, retryable=exc.reconnectable)
             raise RemoteBridgeError(503, "carrier_unavailable", str(exc), reconnectable=exc.reconnectable) from exc
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise RemoteBridgeError(504, "remote_operation_timeout", "the remote event subscription timed out", reconnectable=True) from exc
