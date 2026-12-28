@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import logging
 import threading
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -17,6 +16,7 @@ from machine_transport import AmbiguousMachineError, find_machine_entry
 from .agent_registry_common import (
     AgentConfig,
     AmbiguousAgentError,
+    coalesced_provider_refresh,
     parse_worktree_capability,
 )
 from .agent_registry_discovery import DiscoveryResult, _ProviderDiscoveryMixin
@@ -64,6 +64,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         self._last_incomplete_namespaces: list[str] = []
         self._provider_scan_ts: float = 0.0
         self._provider_scan_ttl: float = 10.0
+        self._provider_refresh_task: asyncio.Task[DiscoveryResult] | None = None
         self._provider_entries: dict[str, ProviderManifest] = {}
         self._provider_manifests: dict[str, ProviderManifest] = {}
         self._provider_namespaces: set[str] = set()
@@ -296,10 +297,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         return self._resolve_static(agent_name)
 
     async def refresh_provider_resolvers_async(self, *, force: bool = False) -> DiscoveryResult:
-        if not force and (time.monotonic() - self._provider_scan_ts) < self._provider_scan_ttl:
-            return DiscoveryResult(ok=True)
-        outcome = await asyncio.to_thread(self._scan_provider_report, force=force)
-        return outcome if isinstance(outcome, DiscoveryResult) else self._apply_provider_report(*outcome)
+        return await coalesced_provider_refresh(self, force=force)
 
     async def resolve_async(
         self, agent_name: str, sender_repo: str | None = None,

@@ -979,3 +979,61 @@ def test_cached_resolve_async_bypasses_occupied_executor(
                 await blocker
 
     assert asyncio.run(exercise()) == "demo"
+
+
+def test_concurrent_expired_ttl_resolve_async_coalesces_single_scan_across_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent expired-TTL callers share one in-flight provider scan, do not
+    mark the TTL fresh early, and survive one caller cancelling its wait."""
+    import asyncio
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.agent_registry_discovery import DiscoveryResult
+    from agent_bridge.agent_registry_resolver import AgentResolver
+
+    resolver = AgentResolver({"demo": AgentConfig(name="demo", project="demo", cwd=".")}, {})
+    resolver._provider_scan_ts = 0.0
+    resolver._provider_scan_ttl = 60.0
+
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    scan_calls = 0
+
+    def slow_scan(*, force: bool = False) -> DiscoveryResult:
+        nonlocal scan_calls
+        scan_calls += 1
+        scan_entered.set()
+        assert release_scan.wait(timeout=5.0)
+        resolver._provider_scan_ts = time.monotonic()
+        return DiscoveryResult(ok=True)
+
+    monkeypatch.setattr(resolver, "_scan_provider_report", slow_scan)
+
+    async def exercise() -> tuple[int, list[str | None]]:
+        first = asyncio.create_task(resolver.resolve_async("demo"))
+        for _ in range(200):
+            if scan_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert scan_entered.is_set()
+        # TTL must still be expired while the scan is in flight.
+        assert resolver._provider_scan_ts == 0.0
+
+        second = asyncio.create_task(resolver.resolve_async("demo"))
+        third = asyncio.create_task(resolver.resolve_async("demo"))
+        await asyncio.sleep(0.02)
+
+        # Cancelling the first waiter must not cancel the shared scan for peers.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        release_scan.set()
+        results = await asyncio.gather(second, third)
+        return scan_calls, [target.project for target in results]
+
+    calls, projects = asyncio.run(exercise())
+    assert calls == 1
+    assert projects == ["demo", "demo"]
+    assert resolver._provider_refresh_task is None

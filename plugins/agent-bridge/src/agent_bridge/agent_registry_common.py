@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .agent_registry_discovery import DiscoveryResult
 
 _PROJECTS_YAML_DEFAULT = (
     "~/.agent-worktrees/projects.yaml"  # marketplace-isolation: allow registry
@@ -97,3 +102,40 @@ class AmbiguousAgentError(Exception):
 
 class AgentRegistryLoadError(ValueError):
     """A configured explicit agent registry is missing or invalid."""
+
+
+async def coalesced_provider_refresh(
+    resolver: Any, *, force: bool = False,
+) -> DiscoveryResult:
+    """Coalesce concurrent non-forced provider scans without cancelling peers."""
+    from .agent_registry_discovery import DiscoveryResult
+
+    if not force and (time.monotonic() - resolver._provider_scan_ts) < resolver._provider_scan_ttl:
+        return DiscoveryResult(ok=True)
+
+    async def _run(forced: bool) -> DiscoveryResult:
+        outcome = await asyncio.to_thread(resolver._scan_provider_report, force=forced)
+        if isinstance(outcome, DiscoveryResult):
+            return outcome
+        applied: DiscoveryResult = resolver._apply_provider_report(*outcome)
+        return applied
+
+    if force:
+        return await _run(True)
+
+    loop = asyncio.get_running_loop()
+    task: asyncio.Task[DiscoveryResult] | None = resolver._provider_refresh_task
+    if task is None or task.done() or task.get_loop() is not loop:
+        async def _shared() -> DiscoveryResult:
+            try:
+                return await _run(False)
+            finally:
+                if resolver._provider_refresh_task is current:
+                    resolver._provider_refresh_task = None
+
+        current: asyncio.Task[DiscoveryResult] = asyncio.create_task(_shared())
+        resolver._provider_refresh_task = current
+        current.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        task = current
+
+    return await asyncio.shield(task)
