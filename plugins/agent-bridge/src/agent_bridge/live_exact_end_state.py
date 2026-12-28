@@ -494,14 +494,18 @@ def live_custody_and_inflight_check(
     return None, None, self_reservation_id
 
 
-def count_exact_pending_live_messages(db: Database, session_id: str) -> int:
-    """Count exact-row undelivered/unconsumed non-control inbox messages without alias resolution."""
+def count_exact_pending_live_messages(
+    db: Database, session_id: str, *, known_aliases: tuple[str, ...] = (),
+) -> int:
+    """Count exact-row undelivered/unconsumed non-control inbox messages across current and rollover aliases."""
+    scope_ids = tuple(dict.fromkeys((session_id, *(a for a in known_aliases if a))))
+    placeholders = ",".join("?" * len(scope_ids))
     rows = db.execute_read(
-        "SELECT COUNT(*) AS n FROM live_messages "
-        "WHERE session_id=? AND consumed_at IS NULL AND disposition_json IS NULL "
+        f"SELECT COUNT(*) AS n FROM live_messages "
+        f"WHERE session_id IN ({placeholders}) AND consumed_at IS NULL AND disposition_json IS NULL "
         "AND (delivered_at IS NULL OR consumption_tracked=1) "
         "AND kind NOT LIKE 'control:%'",
-        (session_id,),
+        scope_ids,
     )
     return int(rows[0]["n"]) if rows else 0
 

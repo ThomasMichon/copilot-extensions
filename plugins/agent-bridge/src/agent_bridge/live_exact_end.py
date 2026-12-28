@@ -377,6 +377,7 @@ def _check_represented_busy_and_idle_sync(
     if_idle: bool,
     verb: Literal["end", "stop"],
     now: float,
+    known_aliases: tuple[str, ...] = (),
 ) -> None:
     """Synchronous zero-await check of exact live row and represented obligations."""
     status = str(row.get("status") or "")
@@ -437,7 +438,7 @@ def _check_represented_busy_and_idle_sync(
                 f"Session {session_id} has not confirmed an idle turn boundary (turn_state={turn_state!r})",
             )
     if if_idle or verb == "stop":
-        if count_exact_pending_live_messages(db, session_id) > 0:
+        if count_exact_pending_live_messages(db, session_id, known_aliases=known_aliases) > 0:
             raise _refuse(
                 verb,
                 "native_end_pending_prompts",
@@ -488,10 +489,12 @@ async def _check_busy_and_idle(
     verb: Literal["end", "stop"],
     now: float,
     deadline: float,
+    known_aliases: tuple[str, ...] = (),
 ) -> None:
     """Enforce live-use and ``--if-idle`` quiescence (busy/stale checks NEVER bypassed by force)."""
     _check_represented_busy_and_idle_sync(
         request, db, row, session_id, if_idle=if_idle, verb=verb, now=now,
+        known_aliases=known_aliases,
     )
     await _check_transcript_busy_async(session_id, verb=verb, deadline=deadline)
 
@@ -671,7 +674,8 @@ async def _retire_live_exact_counted(
                 raise _refuse(verb, "native_end_custody_held", managed_host_err)
 
         await _check_busy_and_idle(
-            request, db, row, session_id, if_idle=if_idle, verb=verb, now=now, deadline=deadline,
+            request, db, row, session_id, if_idle=if_idle, verb=verb, now=now,
+            deadline=deadline, known_aliases=known_aliases,
         )
 
         rem = deadline - asyncio.get_running_loop().time()
@@ -772,7 +776,8 @@ async def _retire_live_exact_counted(
                     f"Registered session {session_id} changed worktree before {verb}",
                 )
             _check_represented_busy_and_idle_sync(
-                request, db, fresh_row, session_id, if_idle=if_idle, verb=verb, now=time.time(),
+                request, db, fresh_row, session_id, if_idle=if_idle, verb=verb,
+                now=time.time(), known_aliases=known_aliases,
             )
 
         rem = deadline - asyncio.get_running_loop().time()

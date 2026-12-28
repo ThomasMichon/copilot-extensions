@@ -1545,6 +1545,33 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
         assert r_alias.status_code == 409
         assert r_alias.json()["detail"]["code"] == "native_end_custody_held"
 
+        # 1b. Queued plain prompt retained under predecessor alias blocks end --if-idle and stop.
+        tmp_db.create_cli_mode_reservation("wt-rpend", now=time.time())
+        _register_live(
+            tmp_db, session_id="s-rpend-old", worktree_id="wt-rpend", cwd="/tmp/wt-rpend",
+            pid=6061, started_at=1700002010.0, turn_state="idle",
+        )
+        p_id = tmp_db.enqueue_live_message("s-rpend-old", sender="peer", body="queued", now=time.time())
+        tmp_db.execute_write("UPDATE live_messages SET exact_session=1 WHERE id=?", (p_id,))
+        assert live_state.register_live_session_fenced(
+            tmp_db, "s-rpend-new", machine="box-local", cwd="/tmp/wt-rpend", worktree_id="wt-rpend",
+            repo="example", branch="worktree/wt-rpend", pid=6061, role="worker",
+            now=time.time(), process_started_at=1700002010.0, local_machine="box-local",
+        ) == "live"
+        tmp_db.update_live_turn_state("s-rpend-new", turn_state="idle", last_activity_at=time.time())
+        r_p_end = api.post(
+            "/api/v1/live-sessions/s-rpend-new/end/exact",
+            json={"worktree_id": "wt-rpend", "if_idle": True},
+        )
+        assert r_p_end.status_code == 409
+        assert r_p_end.json()["detail"]["code"] == "native_end_pending_prompts"
+        r_p_stop = api.post(
+            "/api/v1/live-sessions/s-rpend-new/stop/exact",
+            json={"worktree_id": "wt-rpend"},
+        )
+        assert r_p_stop.status_code == 409
+        assert r_p_stop.json()["detail"]["code"] == "native_stop_pending_prompts"
+
         # 2. Claimed legacy control with unknown outcome blocks end, and /controls returns [] while fenced.
         _register_live(tmp_db, session_id="s-lctrl", worktree_id="wt-lctrl", turn_state="idle")
         c_id = tmp_db.enqueue_live_message(

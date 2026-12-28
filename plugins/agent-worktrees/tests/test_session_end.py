@@ -1052,3 +1052,44 @@ def test_non_finite_or_negative_settle_timeout_refused_before_locking(
     res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=bad_timeout)
     assert res["ok"] is False
     assert res["code"] == "expected_native_mismatch"
+
+
+def test_already_gone_head_change_during_stop_write_refuses_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    state["exists"] = False
+    monkeypatch.setattr(reclaim, "resolve_bound_copilots", lambda **_kw: [])
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+    yaml_path = cfg.tracking_dir() / "wt-alpha.yaml"
+
+    def advance_head_during_absent_stop(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        assert stop_path.exists()
+        rec = tracking.load_record(yaml_path)
+        rec.head_session = "sess-successor"
+        assert rec.sessions is not None
+        rec.sessions.append(
+            tracking.SessionEntry(
+                session_id="sess-successor",
+                started_at="2026-12-28T06:20:00",
+                state="active",
+            )
+        )
+        tracking.save_record(rec, yaml_path)
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", advance_head_during_absent_stop)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=False)
+    assert res["ok"] is False
+    assert res["code"] == "expected_native_mismatch"
+    assert not stop_path.exists()
+    restored = psmux_restore_store.load_last_live("wt-alpha", project="example")
+    assert restored is not None and restored["head_session_id"] == "sess-alpha"

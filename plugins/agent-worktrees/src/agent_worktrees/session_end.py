@@ -420,20 +420,66 @@ def _end_locked(
                 "pane_id": None,
                 "method": "already_gone",
             }
-        if rec.resolved_head_session == session_id and (
-            psmux_restore_store.load_last_live(worktree_id, project=active_project) is not None
+        fresh_rec, fresh_err = _load_and_check_record_custody()
+        if fresh_err is not None:
+            return fresh_err
+        assert fresh_rec is not None
+        live_snap = psmux_restore_store.load_last_live(worktree_id, project=active_project)
+        snap_head = live_snap.get("head_session_id") if isinstance(live_snap, dict) else None
+        if (
+            fresh_rec.resolved_head_session == session_id
+            and live_snap is not None
+            and (snap_head is None or snap_head == session_id)
         ):
+            prior_state: dict[str, Any] = {}
+            attempt_token = secrets.token_hex(16)
             try:
                 psmux_restore_store.record_explicit_stop(
                     worktree_id,
                     project=active_project,
                     head_session_id=session_id,
                     strict=True,
+                    attempt_token=attempt_token,
+                    prior_out=prior_state,
                 )
             except Exception as exc:
                 return _fail(
                     "native_end_unconfirmed",
                     f"Could not persist generation-scoped stop intent for absent head: {exc}",
+                    worktree_id=worktree_id,
+                    session_id=session_id,
+                    dry_run=False,
+                )
+            prior_stop = prior_state.get("prior_stop") if isinstance(prior_state.get("prior_stop"), bytes) else None
+            prior_live = prior_state.get("prior_live") if isinstance(prior_state.get("prior_live"), dict) else None
+            post_rec, post_err = _load_and_check_record_custody()
+            if post_err is not None or post_rec is None or post_rec.resolved_head_session != session_id:
+                restore_prior_stop_state(
+                    worktree_id,
+                    active_project,
+                    prior_stop=prior_stop,
+                    attempt_token=attempt_token,
+                    prior_live=prior_live,
+                )
+                return post_err or _fail(
+                    "expected_native_mismatch",
+                    f"Worktree {worktree_id} head changed while persisting stop intent",
+                    worktree_id=worktree_id,
+                    session_id=session_id,
+                    dry_run=False,
+                )
+            post_mux = _observe_mux()
+            if post_mux is None or post_mux.exists:
+                restore_prior_stop_state(
+                    worktree_id,
+                    active_project,
+                    prior_stop=prior_stop,
+                    attempt_token=attempt_token,
+                    prior_live=prior_live,
+                )
+                return _fail(
+                    "expected_native_mismatch" if post_mux is not None else "native_end_owner_unavailable",
+                    f"Mux state changed for {worktree_id} while persisting stop intent",
                     worktree_id=worktree_id,
                     session_id=session_id,
                     dry_run=False,
