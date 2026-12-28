@@ -1,0 +1,9 @@
+{
+  "comment": "Treat blank identity Vault command overrides as unset.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
