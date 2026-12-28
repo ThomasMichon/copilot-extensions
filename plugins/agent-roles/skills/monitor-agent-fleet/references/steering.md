@@ -44,8 +44,10 @@ Use the bounded steer shape in [interventions](interventions.md#a-bounded-nudge)
 **Direct prompt-and-read protocol (no worker ping-backs required).** Do not ask
 or wait for agents to send ping-back messages to the steward to report status
 or deliver completed packets. Prompt the target agent directly and read its
-user-oriented responses directly via the bridge (`result` / `read`) to verify
-it received the right message, acted on it, and produced its deliverable.
+user-oriented responses directly through the selected messaging owner (Bridge
+`result` / `read` for Bridge-backed targets, or native response/history access
+otherwise) to verify it received the right message, acted on it, and produced
+its deliverable.
 
 ## After sending
 
@@ -78,9 +80,10 @@ Receipt stages `admitted` and `sdk_accepted` are delivery; `consumed` is
 consumption, proving the message reached the recipient's agent loop, not that
 the requested action ran. Confirm consumption and acceptance by directly
 reading the recipient's user-oriented responses and tool history through the
-bridge (`result` / `read`) rather than waiting for a ping-back. A message to a
-recipient whose turn is running or stalled can stay `admitted` or
-`sdk_accepted` for hours: record the stage and observation time, reobserve,
+selected messaging owner (Bridge `result` / `read` for Bridge-backed targets, or
+native response/history access otherwise) rather than waiting for a ping-back.
+A message to a recipient whose turn is running or stalled can stay `admitted`
+or `sdk_accepted` for hours: record the stage and observation time, reobserve,
 never replay. Inspect live turn state / mux status when `last_activity_at` does
 not advance (to catch a stalled inbox consumer or idle pane).
 

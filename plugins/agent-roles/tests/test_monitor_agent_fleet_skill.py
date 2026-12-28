@@ -984,7 +984,7 @@ def test_alive_vs_busy_core_ownership_and_direct_prompt_read_protocol() -> None:
 
     for term in (
         "Direct prompt-and-read protocol (no worker ping-backs required).",
-        "read its user-oriented responses directly via the bridge",
+        "read its user-oriented responses directly through the selected messaging owner (Bridge `result` / `read` for Bridge-backed targets, or native response/history access otherwise)",
         "Inspect live turn state / mux status when `last_activity_at` does not advance",
     ):
         assert term in steering, term
