@@ -32,8 +32,8 @@ _DECLARATION = "application-source.json"
 _APPLICATION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HELPER = "_standalone_runtime_build.py"
 _OUTSIDE = "application source requires first-party projects outside its source closure: "
-_EMBEDDED_SOURCE_APPS = {"agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
-                         "agent-index", "agent-logger", "agent-pull-requests", "agent-remote-driver", "agent-ssh"}
+_EMBEDDED_SOURCE_APPS = {"agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch", "agent-index",
+                         "agent-logger", "agent-machines", "agent-pull-requests", "agent-remote-driver", "agent-ssh"}
 
 
 class ApplicationOmitted(ValueError):

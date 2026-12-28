@@ -113,7 +113,19 @@ owning call sites.
 The selected executing package carries
 `agent_worktrees/metadata/consumer-telemetry-contract.json`, advertising
 `consumer-telemetry-command` version 1 over `command-jsonl-v1` with **only**
-`worktrees.lifecycle.v1` and `hook.lifecycle.v1`. Missing or older metadata
+`worktrees.lifecycle.v1`, `worktrees.lifecycle.v2`, and `hook.lifecycle.v1`.
+`worktrees.lifecycle.v1` remains the default command route for backward
+compatibility; setting `AGENT_WORKTREES_TELEMETRY_SCHEMA=worktrees.lifecycle.v2`
+opts into the expanded v2 stages (`worktree_resume`, `worktree_init`,
+`worktree_update`, `worktree_rollback`, `marketplace_reconcile`,
+`roster_publish`) and closed failure reasons (`native_seed_timeout`,
+`setup_script_failed`, `git_index_lock`, `rollback_journal_error`,
+`marketplace_fetch_failed`, `lock_busy`, `project_cleanup_pending`,
+`update_failed`). When `<install dir>/telemetry.json` explicitly opts into a
+preprovisioned `retained_spool` directory, Python and PowerShell failure
+boundaries append content-free `worktrees.lifecycle.v2` records to separate
+retained files (`agent-worktrees-telemetry.jsonl` and
+`agent-worktrees-shell-telemetry.jsonl`) without subprocesses or lock races. Missing or older metadata
 means unknown support. Admit those exact schemas in the receiver before
 configuring the route. Older
 runtimes do not read the admission file; withdraw it before selecting one.

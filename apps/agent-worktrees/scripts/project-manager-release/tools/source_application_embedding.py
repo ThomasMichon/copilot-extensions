@@ -33,6 +33,7 @@ _APPLICATION_METADATA_OWNERS = {
     "agent-remote-driver": ("agent-repository-policy",),
 }
 _APPLICATION_NOTICE_GAPS = {"agent-pull-requests": ("agent-pr-filters",)}
+_APPLICATION_FLAT_OWNERS = {"agent-machines": ("agent-installation-context",)}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
@@ -233,6 +234,7 @@ def _retained_source_closure(libraries: dict[str, Path], application: str) -> se
     pending = [
         _INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ()),
         *_APPLICATION_NOTICE_GAPS.get(application, ()),
+        *_APPLICATION_FLAT_OWNERS.get(application, ()),
     ]
     retained: set[str] = set()
     while pending:
@@ -243,6 +245,21 @@ def _retained_source_closure(libraries: dict[str, Path], application: str) -> se
         manifest = tomllib.loads((libraries[name] / "pyproject.toml").read_text(encoding="utf-8"))
         pending.extend(canonicalize_name(key) for key in manifest.get("tool", {}).get("uv", {}).get("sources", {}))
     return retained
+
+
+def _reserve_flat_modules(directory: Path, settings: dict[str, Any], taken: set[str]) -> None:
+    from uv_editable_ref import has_canonical_python_sources
+
+    if (
+        set(settings) != {"py-modules"} or (directory / "src").exists()
+        or not has_canonical_python_sources(directory)
+    ):
+        raise ValueError("retained flat library must declare canonical ordinary modules")
+    for module in settings["py-modules"]:
+        key = module.casefold()
+        if key in taken:
+            raise ValueError(f"retained library module collides: {module}")
+        taken.add(key)
 
 
 def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str, Path]) -> EmbeddedLibraries:
@@ -259,6 +276,7 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     _same_sources(source, uv.get("sources", {}), libraries, application=True)
     # Keep owners whose consumers require distribution identity, along with their source closures.
     retained = _retained_source_closure(libraries, application["name"])
+    flat = _APPLICATION_FLAT_OWNERS.get(application["name"], ())
     package_data = dict(setuptools.get("package-data", {}))
     projects: dict[str, Any] = {}
     members: dict[str, Path] = {}
@@ -272,13 +290,14 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
         project = _project(metadata)
         settings = metadata.get("tool", {}).get("setuptools", {})
         if (
-            canonicalize_name(project["name"]) != name or settings.get("packages") != _SRC_FINDER
+            canonicalize_name(project["name"]) != name
+            or (name not in flat and settings.get("packages") != _SRC_FINDER)
             or not isinstance(project.get("version"), str) or not project["version"]
         ):
             raise ValueError(f"embedded library identity or package finder differs: {name}")
         if (
             set(project) & {"scripts", "gui-scripts", "entry-points", "dynamic"}
-            or set(settings) - {"packages", "package-data"}
+            or set(settings) - ({"py-modules"} if name in flat else {"packages", "package-data"})
             or _custom_setup(directory)
             or any((directory / filename).exists() for filename in ("setup.cfg", "MANIFEST.in"))
             or project["requires-python"] != application["requires-python"]
@@ -288,7 +307,10 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
             raise ValueError(f"application setuptools minimum is too low for embedded library: {name}")
         _same_sources(directory, metadata.get("tool", {}).get("uv", {}).get("sources", {}), libraries)
         if name in retained:
-            _reserve_import_roots(directory / "src", taken)
+            if name in flat:
+                _reserve_flat_modules(directory, settings, taken)
+            else:
+                _reserve_import_roots(directory / "src", taken)
             continue
         projects[name] = project
         _add_members(directory, project, settings, taken, members, package_data)
