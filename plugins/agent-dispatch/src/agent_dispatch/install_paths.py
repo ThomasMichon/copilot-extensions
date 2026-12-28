@@ -434,6 +434,7 @@ def capture_supervisor_environment(
     base: Mapping[str, str] | None = None,
     service_env: dict[str, str] | None = None,
     coordinator_identity: str | None = None,
+    expand_profile_values: bool = True,
 ) -> dict[str, str]:
     """Build supervisor env from clean base + shared client pins + captured profile values."""
     original = dict(os.environ if base is None else base)
@@ -452,7 +453,10 @@ def capture_supervisor_environment(
     if profile_values is not None:
         for k, value in profile_values.items():
             _record_pre_overlay(pre_overlay, original, k)
-            _set_env_key(effective, k, _expand_service_env_value(value, effective))
+            _set_env_key(
+                effective, k, _expand_service_env_value(value, effective)
+                if expand_profile_values else value,
+            )
         _set_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV, profile_name)
     if pre_overlay:
         _set_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV, json.dumps(pre_overlay, sort_keys=True))

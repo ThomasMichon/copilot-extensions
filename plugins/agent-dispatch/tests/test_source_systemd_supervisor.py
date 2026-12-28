@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,7 +51,9 @@ def test_render_then_start_named_lane_without_loading_peers(
 ) -> None:
     root, profile = selected
     (profile.parent / "unrelated.env").write_text("not valid or selected\n", encoding="utf-8")
-    calls: list[tuple[list[str], str, str, str]] = []
+    with profile.open("a", encoding="utf-8") as stream:
+        stream.write('SYNTHETIC_LITERAL="$HOME-testing"\n')
+    calls: list[tuple[list[str], str, str, str, str]] = []
 
     def launch(args: argparse.Namespace) -> int:
         import os
@@ -58,6 +61,7 @@ def test_render_then_start_named_lane_without_loading_peers(
         calls.append((
             args.label, os.environ[lane.PROFILE_ENV], os.environ[lane.GENERATION_ENV],
             os.environ["AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT"],
+            os.environ["SYNTHETIC_LITERAL"],
         ))
         return 0
 
@@ -80,11 +84,22 @@ def test_render_then_start_named_lane_without_loading_peers(
     assert "ingest" not in body and "curate" not in body and "EnvironmentFile=" not in body
     assert not calls
 
+    (root.parent.parent / "maintenance.json").write_text(json.dumps({
+        "version": 1, "status": "complete", "ownerSessionId": "fixture",
+        "startedAt": "2026-01-01T00:00:00Z", "summary": "fixture",
+    }), encoding="utf-8")
     assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 0
     assert calls == [(
         ["ingest", "curate"], str(profile), hashlib.sha256(profile.read_bytes()).hexdigest(),
-        native._scoped_names(root, "alpha")[1],
+        native._scoped_names(root, "alpha")[1], "$HOME-testing",
     )]
+    def superseded(_args: argparse.Namespace) -> int:
+        assert lane.RESTART_NATIVE_LANE.get()
+        raise lane.LaneSuperseded()
+
+    monkeypatch.setattr(supervise_cli, "_cmd_supervise", superseded)
+    assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 75
+    assert not lane.RESTART_NATIVE_LANE.get()
     monkeypatch.setattr(supervisor_native_lifecycle, "native_restart_unit", lambda: None)
     assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 78
     assert len(calls) == 1

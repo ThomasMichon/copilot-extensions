@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import math
 import os
 import re
@@ -21,10 +22,28 @@ _MAX_PROFILE = 64 * 1024
 
 def _held(root: Path) -> bool:
     suite = root.parent.parent
-    return any(os.path.lexists(marker) for marker in (
-        suite / "maintenance", suite / "maintenance.json",
-        suite / "footprint-migration" / "fence", root / "maintenance",
-    ))
+    markers = (suite / "maintenance", suite / "footprint-migration" / "fence", root / "maintenance")
+    if any(os.path.lexists(marker) for marker in markers):
+        return True
+    notice = suite / "maintenance.json"
+    try:
+        info = notice.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_PROFILE:
+            return True
+        with notice.open("rb") as stream:
+            raw = stream.read(_MAX_PROFILE + 1)
+        data = json.loads(raw) if len(raw) <= _MAX_PROFILE else None
+    except FileNotFoundError:
+        return any(os.path.lexists(marker) for marker in markers)
+    except (OSError, ValueError):
+        return True
+    return not (
+        isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
+        and data.get("status") == "complete"
+        and all(isinstance(data.get(key), str) and data[key].strip() for key in (
+            "ownerSessionId", "startedAt", "summary",
+        ))
+    ) or any(os.path.lexists(marker) for marker in markers)
 
 
 def _scoped_names(root: Path, name: str) -> tuple[str, str]:
@@ -147,7 +166,12 @@ def command(argv: list[str]) -> int:
         if decision.inhibited or decision.error:
             return 78
         from .config import load_config
-        from .supervisor_lane_status import GENERATION_ENV, PROFILE_ENV
+        from .supervisor_lane_status import (
+            GENERATION_ENV,
+            PROFILE_ENV,
+            RESTART_NATIVE_LANE,
+            LaneSuperseded,
+        )
         from .supervisor_native_lifecycle import native_restart_unit
 
         service = capture_service_environment(root)
@@ -157,7 +181,7 @@ def command(argv: list[str]) -> int:
         _, name = _scoped_names(root, args.profile)
         effective = capture_supervisor_environment(
             root, profile_values=values, profile_name=str(path), service_env=service,
-            coordinator_identity=identity,
+            coordinator_identity=identity, expand_profile_values=False,
         )
         effective.update({
             PROFILE_ENV: str(path), GENERATION_ENV: digest,
@@ -174,5 +198,11 @@ def command(argv: list[str]) -> int:
         print("agent-dispatch: named systemd supervisor could not be qualified", file=sys.stderr)
         return 78
     sys.argv[1:] = arguments
-    with temporary_environment(effective):
-        return int(parsed.func(parsed))
+    native = RESTART_NATIVE_LANE.set(True)
+    try:
+        with temporary_environment(effective):
+            return int(parsed.func(parsed))
+    except LaneSuperseded:
+        return 75
+    finally:
+        RESTART_NATIVE_LANE.reset(native)

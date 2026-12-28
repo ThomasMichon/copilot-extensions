@@ -238,3 +238,16 @@ def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(set
     assert rendered == ["older-payload"]
     assert (sd.wants / legacy.name).resolve(strict=True) == legacy
     assert not selected.exists()
+
+
+def test_foreign_enabled_selected_unit_does_not_invoke_old_payload_renderer(setup: _Setup) -> None:
+    _, sd, rendered, execute = setup
+    sd.legacy("older-payload")
+    selected = sd.selected("older-payload")
+    write(selected, "[Service]\nExecStart=/bin/false\n")
+    link = sd.wants / selected.name
+    link.symlink_to(f"../{selected.name}")
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "applied", reply
+    assert rendered == [] and link.resolve(strict=True) == selected
+    assert selected.read_text() == "[Service]\nExecStart=/bin/false\n"

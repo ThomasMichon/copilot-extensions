@@ -243,6 +243,13 @@ def reconcile(
             ):
                 result["status"] = "preserved-existing"
                 continue
+            fragment = backend.unit_dir / target
+            if new_state["LoadState"] == "loaded" and (
+                new_state["FragmentPath"] != str(fragment) or not _ordinary(fragment)
+                or not _read(fragment).startswith(_MARKER.encode("ascii"))
+            ):
+                result["status"] = "preserved-existing"
+                continue
             config = Path("supervisors") / f"{profile}.env"
             if _read(root / config) != _read(old / config):
                 raise ValueError("the selected profile differs from its held legacy profile")
