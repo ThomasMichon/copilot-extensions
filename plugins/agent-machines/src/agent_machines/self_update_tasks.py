@@ -12,6 +12,7 @@ drift reconciliation) never branch on platform themselves.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -137,6 +138,22 @@ def _task_command_parts(
     if machine:
         parts.extend(["--machine", machine])
     return parts
+
+
+_SAFE_WINDOWS_MACHINE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:@+-]*$")
+
+
+def is_safe_windows_machine_selector(machine: str | None) -> bool:
+    """Return True when ``machine`` can be passed literally through ``cmd.exe /c``."""
+    return not machine or bool(_SAFE_WINDOWS_MACHINE_RE.fullmatch(machine))
+
+
+def require_safe_windows_machine_selector(machine: str | None) -> None:
+    if not is_safe_windows_machine_selector(machine):
+        raise ValueError(
+            f"machine selector {machine!r} contains characters that cannot be passed "
+            "safely as a literal Windows Scheduled Task cmd.exe argument"
+        )
 
 
 def task_description(tier: str) -> str:
@@ -279,6 +296,7 @@ def register_scheduled_task(
     resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
 ) -> CommandOutcome:
+    require_safe_windows_machine_selector(machine)
     tasks = _modules[__name__]
     snapshot = query_scheduled_task(
         tier, runner=runner, resolve_binary=resolve_binary,
@@ -690,6 +708,8 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
     snapshot = None
     changed = False
     try:
+        if desired_present:
+            require_safe_windows_machine_selector(machine)
         snapshot = query_scheduled_task(
             tier, machine=machine, runner=runner, resolve_binary=resolve_binary, home=home,
         )

@@ -1496,8 +1496,19 @@ def test_reconcile_task_removes_opted_out_task_without_retry_prompt(monkeypatch:
         ),
     )
 
-    def unregister(tier: str, *, runner: SchedulerRunner | None=None, resolve_binary: Callable[[str], str | None] | None=None, machine: str | None=None, home: Path | None=None) -> self_update_types.CommandResult:
+    allow_unscoped_calls: list[bool] = []
+
+    def unregister(
+        tier: str,
+        *,
+        runner: SchedulerRunner | None = None,
+        resolve_binary: Callable[[str], str | None] | None = None,
+        machine: str | None = None,
+        home: Path | None = None,
+        allow_unscoped: bool = False,
+    ) -> self_update_types.CommandResult:
         calls.append(tier)
+        allow_unscoped_calls.append(allow_unscoped)
         return self_update_types.CommandResult(["pwsh"], 0, "", "")
 
     monkeypatch.setattr(self_update_tasks, "unregister_scheduled_task", unregister)
@@ -1505,6 +1516,7 @@ def test_reconcile_task_removes_opted_out_task_without_retry_prompt(monkeypatch:
     assert result.status == "changed"
     assert result.changed is True
     assert calls == ["sweep"]
+    assert allow_unscoped_calls == [True]
     assert "elevated PowerShell" not in result.detail
 
 
