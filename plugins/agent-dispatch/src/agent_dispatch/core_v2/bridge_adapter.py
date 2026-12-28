@@ -798,32 +798,32 @@ class HttpKeyedBridgeClient:
         """Fail closed before resuming or marking delivery if Bridge lacks ``durable_managed_messages``."""
         self._require_managed_messages_capability()
 
+    @staticmethod
+    def _managed_message_request_digest(
+        prompt: str,
+        *,
+        caller_id: str | None = None,
+        expected_native_session_id: str | None = None,
+    ) -> str:
+        from .bridge_resume import managed_message_request_digest
+        return managed_message_request_digest(
+            prompt, caller_id=caller_id, expected_native_session_id=expected_native_session_id
+        )
+
     def get_managed_message_receipt(
         self,
         bridge_session_id: str,
         *,
         idempotency_key: str,
+        prompt: str | None = None,
+        caller_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Read an existing durable managed-message receipt without enqueueing new input."""
-        quoted = urllib.parse.quote(bridge_session_id, safe="")
-        query = urllib.parse.urlencode({"idempotency_key": idempotency_key})
-        code, body = self._request_json(
-            "GET",
-            f"/api/v1/sessions/{quoted}/messages/receipt?{query}",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+        from .bridge_resume import get_managed_message_receipt
+        return get_managed_message_receipt(
+            self, bridge_session_id, idempotency_key=idempotency_key,
+            prompt=prompt, caller_id=caller_id,
         )
-        if code == 404:
-            return None
-        if not isinstance(body, dict):
-            return None
-        delivery_state = str(body.get("delivery_state") or "").lower()
-        if delivery_state in {"removed", "target_changed"}:
-            raise BridgeDeliveryTerminalError(
-                f"agent-bridge message {idempotency_key!r} on {bridge_session_id!r} "
-                f"ended in terminal-undelivered state {delivery_state!r}"
-            )
-        return body
 
     def submit_prompt(
         self,

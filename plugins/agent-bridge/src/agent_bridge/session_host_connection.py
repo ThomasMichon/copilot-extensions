@@ -399,14 +399,14 @@ class _SessionHostConnectionMixin(
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
                 **client_opts,
             )
-            # Surface a mid-session transport drop (loopback socket down, host +
-            # child alive) as ``disconnected`` so the reattach driver fires (P1).
+            if resume_preferences:
+                from .resume_preferences import bound_resume_preferences_timeout
+                bound_resume_preferences_timeout(client, self._timeouts.session_new)
+            # Surface mid-session transport drop (loopback down, host+child alive) as disconnected (P1).
             streams.on_transport_lost = client.mark_transport_lost
             stderr_log = getattr(spawner, "stderr_log", None) if hosted_launch is not None else None
             on_child_exit = child_exit_handler(client, stderr_log, on_acp_event)
             streams.on_child_exit = on_child_exit
-            # Retain the host control channel so the manager can push STATUS
-            # (reapable) / DETACH (graceful) for host self-reap (#51).
             client.session_host_client = sock
             if acquisition_launch is not None:
                 acquisition_launch.retain_client(client)

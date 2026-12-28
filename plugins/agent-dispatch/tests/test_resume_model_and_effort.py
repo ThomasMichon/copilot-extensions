@@ -353,6 +353,7 @@ def test_v1_resume_worker_keyed_reconciles_existing_receipt_before_idle_preferen
     from agent_dispatch import bridge_continuation_cli as cli
 
     seen_cmds: list[list[str]] = []
+    good_digest = cli._managed_message_request_digest("follow-up prompt", caller_id="agent-dispatch")
 
     def fake_capture(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
         del timeout
@@ -366,6 +367,7 @@ def test_v1_resume_worker_keyed_reconciles_existing_receipt_before_idle_preferen
                     "idempotency_key": "k-1",
                     "delivery_state": "handoff_committed",
                     "duplicate": True,
+                    "request_digest": good_digest,
                 }),
                 stderr="",
             )
@@ -395,3 +397,69 @@ def test_v1_resume_worker_keyed_reconciles_existing_receipt_before_idle_preferen
     assert ok is True
     assert any("--managed-message-receipt" in cmd for cmd in seen_cmds)
     assert not any("resume" in cmd for cmd in seen_cmds)
+
+    # Reusing the same key with a DIFFERENT prompt MUST fail with payload-digest conflict.
+    with pytest.raises(RuntimeError, match="managed_message_key_conflict"):
+        cli.resume_worker_keyed(
+            ["agent-bridge"],
+            "s1",
+            "DIFFERENT prompt payload",
+            idempotency_key="k-1",
+            policy=StartupTimeouts(communication=10.0, process=30.0),
+            run_startup_fn=fail_startup,
+            unavailable_exc=RuntimeError,
+            model="gpt-6.2-sol",
+            effort="high",
+        )
+
+
+def test_v2_receipt_lookup_disables_cutover_settlement_validates_digest_and_restores_idle_liveness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    adapter = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:9999", token="t",
+        model="gpt-6.2-sol", effort="high",
+    )
+
+    def spy_request(method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+        calls.append({"method": method, "path": path, **kwargs})
+        if "idempotency_key=missing" in path:
+            return 404, {"detail": {"code": "managed_message_receipt_missing"}}
+        if "idempotency_key=conflict" in path:
+            return 409, {"detail": {"code": "managed_message_key_conflict"}}
+        digest = adapter._managed_message_request_digest("hello", caller_id="c1")
+        return 200, {
+            "session_id": "s1",
+            "idempotency_key": "ok-1",
+            "delivery_state": "queued",
+            "request_digest": digest,
+        }
+
+    monkeypatch.setattr(adapter, "_request_json", spy_request)
+    assert adapter.get_managed_message_receipt("s1", idempotency_key="missing", prompt="hello", caller_id="c1") is None
+    assert calls[-1]["settle_404_on_discovered"] is False
+
+    with pytest.raises(BridgeAdapterError, match="409"):
+        adapter.get_managed_message_receipt("s1", idempotency_key="conflict", prompt="different", caller_id="c1")
+
+    rec = adapter.get_managed_message_receipt("s1", idempotency_key="ok-1", prompt="hello", caller_id="c1")
+    assert rec is not None and rec["delivery_state"] == "queued"
+
+    # Idle recipient during queued receipt recovery MUST verify/restore liveness without resending.
+    class _DummySup(_SupervisorRoundsMixin):
+        def __init__(self) -> None:
+            self._bridge = MagicMock()
+            self._bridge._model = "gpt-6.2-sol"
+            self._bridge._effort = "high"
+            self._bridge.get_managed_message_receipt = MagicMock(return_value=rec)
+            self._bridge.resume_session = MagicMock(return_value=BridgeSessionRef(session_id="s1", state="idle"))
+            self._bridge.submit_prompt = MagicMock(side_effect=AssertionError("must not resend"))
+
+    sup = _DummySup()
+    eff_sid, ret_sid = sup._deliver_with_receipt_reconciliation(
+        "s1", "idle", "hello", delivery_key="ok-1", caller_id="c1",
+    )
+    assert (eff_sid, ret_sid) == ("s1", "s1")
+    sup._bridge.resume_session.assert_called_once()
+    sup._bridge.submit_prompt.assert_not_called()

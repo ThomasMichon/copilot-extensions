@@ -305,30 +305,6 @@ class _SupervisorRoundsMixin:
                 return raw_sid.strip()
         return current_sid if current_sid != bridge_session_id else None
 
-    def _reconcile_existing_delivery_receipt(
-        self,
-        bridge_session_id: str,
-        *,
-        delivery_key: str,
-    ) -> tuple[bool, str | None]:
-        """Return ``(True, session_id)`` when ``delivery_key`` already has an accepted Bridge receipt."""
-        sup = cast("SupervisorV2", self)
-        lookup_fn = getattr(sup._bridge, "get_managed_message_receipt", None)
-        if not callable(lookup_fn):
-            return False, None
-        receipt = lookup_fn(bridge_session_id, idempotency_key=delivery_key)
-        if not isinstance(receipt, dict):
-            return False, None
-        delivery_state = str(receipt.get("delivery_state") or "").lower()
-        if delivery_state in _TERMINAL_DELIVERY_STATES:
-            raise BridgeDeliveryTerminalError(
-                f"message {delivery_key!r} on {bridge_session_id!r} ended in "
-                f"terminal-undelivered state {delivery_state!r}"
-            )
-        raw_sid = receipt.get("session_id")
-        resolved_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else bridge_session_id
-        return True, resolved_sid
-
     def _deliver_with_receipt_reconciliation(
         self,
         bridge_session_id: str,
@@ -339,20 +315,22 @@ class _SupervisorRoundsMixin:
         caller_id: str,
     ) -> tuple[str, str | None]:
         """Reconcile an already-accepted receipt before gating new delivery on idle preference checks."""
-        found, receipt_sid = self._reconcile_existing_delivery_receipt(
-            bridge_session_id, delivery_key=delivery_key
-        )
-        if found:
-            resolved_sid = receipt_sid or bridge_session_id
-            if bridge_state.lower() in _NEEDS_RESUME_STATES:
-                resolved_sid = self._ensure_live_transport_for_delivery(resolved_sid, bridge_state)
-            return resolved_sid, resolved_sid
+        from .bridge_resume import reconcile_existing_delivery_receipt
+
+        sup = cast("SupervisorV2", self)
+        if getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None):
+            found, receipt_sid = reconcile_existing_delivery_receipt(
+                sup._bridge, bridge_session_id,
+                delivery_key=delivery_key, prompt=prompt, caller_id=caller_id,
+            )
+            if found:
+                resolved_sid = receipt_sid or bridge_session_id
+                if bridge_state.lower() not in {"running", "busy", "starting"}:
+                    resolved_sid = self._ensure_live_transport_for_delivery(resolved_sid, bridge_state)
+                return resolved_sid, resolved_sid
         effective_sid = self._ensure_live_transport_for_delivery(bridge_session_id, bridge_state)
         returned_sid = self._submit_idempotent_prompt(
-            effective_sid,
-            prompt,
-            delivery_key=delivery_key,
-            caller_id=caller_id,
+            effective_sid, prompt, delivery_key=delivery_key, caller_id=caller_id,
         )
         return effective_sid, returned_sid
 

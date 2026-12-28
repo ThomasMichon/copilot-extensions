@@ -145,8 +145,31 @@ class _FakeBridge:
         bridge_session_id: str,
         *,
         idempotency_key: str,
+        prompt: str | None = None,
+        caller_id: str | None = None,
     ) -> dict[str, Any] | None:
-        return self.receipts.get((bridge_session_id, idempotency_key))
+        receipt = self.receipts.get((bridge_session_id, idempotency_key))
+        if receipt is None:
+            return None
+        if prompt is not None:
+            import hashlib
+
+            expected = hashlib.sha256(
+                json.dumps(
+                    {
+                        "caller_id": caller_id,
+                        "expected_native_session_id": None,
+                        "prompt": prompt,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            if receipt.get("request_digest") != expected:
+                models = _mod("agent_dispatch.core_v2.models")
+                raise models.BridgeAdapterError("managed_message_key_conflict")
+        return receipt
 
     def submit_prompt(
         self,
@@ -157,7 +180,21 @@ class _FakeBridge:
         queue: bool = True,
         caller_id: str | None = None,
     ) -> None:
+        import hashlib
+
         types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+        digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "caller_id": caller_id,
+                    "expected_native_session_id": None,
+                    "prompt": prompt,
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
         if self.send_error_once is not None:
             err = self.send_error_once
             self.send_error_once = None
@@ -169,6 +206,7 @@ class _FakeBridge:
                         "idempotency_key": idempotency_key,
                         "delivery_state": "handoff_committed",
                         "duplicate": True,
+                        "request_digest": digest,
                     }
                 self.send_calls.append((bridge_session_id, prompt))
                 self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
@@ -185,6 +223,7 @@ class _FakeBridge:
                 "idempotency_key": idempotency_key,
                 "delivery_state": "handoff_committed",
                 "duplicate": False,
+                "request_digest": digest,
             }
         self.send_calls.append((bridge_session_id, prompt))
         self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(

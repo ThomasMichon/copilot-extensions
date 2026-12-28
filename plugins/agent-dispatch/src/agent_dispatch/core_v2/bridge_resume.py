@@ -163,3 +163,121 @@ def resume_session(
         resume_queued=bool(body.get("resume_queued")),
         state=resolved_state,
     )
+
+
+def managed_message_request_digest(
+    prompt: str,
+    *,
+    caller_id: str | None = None,
+    expected_native_session_id: str | None = None,
+) -> str:
+    """Compute Bridge's canonical SHA-256 request digest for a managed message."""
+    import hashlib
+    import json
+
+    payload = {
+        "caller_id": caller_id,
+        "expected_native_session_id": expected_native_session_id,
+        "prompt": prompt,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def get_managed_message_receipt(
+    client: HttpKeyedBridgeClient,
+    bridge_session_id: str,
+    *,
+    idempotency_key: str,
+    prompt: str | None = None,
+    caller_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Read an existing durable managed-message receipt without enqueueing new input."""
+    from .models import BridgeDeliveryTerminalError
+
+    quoted = urllib.parse.quote(bridge_session_id, safe="")
+    params: dict[str, str] = {"idempotency_key": idempotency_key}
+    expected_digest: str | None = None
+    if prompt is not None:
+        expected_digest = managed_message_request_digest(prompt, caller_id=caller_id)
+        params["request_digest"] = expected_digest
+    query = urllib.parse.urlencode(params)
+    code, body = client._request_json(
+        "GET",
+        f"/api/v1/sessions/{quoted}/messages/receipt?{query}",
+        allow_statuses=frozenset({404, 409}),
+        settle_404_on_discovered=False,
+    )
+    if code == 404:
+        return None
+    if code == 409:
+        detail = body.get("detail") if isinstance(body, dict) else body
+        raise BridgeAdapterError(
+            f"agent-bridge receipt lookup conflict for {idempotency_key!r} on "
+            f"{bridge_session_id!r} (409): {detail}"
+        )
+    if not isinstance(body, dict):
+        return None
+    if expected_digest is not None:
+        actual_digest = body.get("request_digest")
+        if not isinstance(actual_digest, str) or actual_digest != expected_digest:
+            raise BridgeAdapterError(
+                f"agent-bridge receipt lookup conflict for {idempotency_key!r} on "
+                f"{bridge_session_id!r}: payload digest mismatch"
+            )
+    delivery_state = str(body.get("delivery_state") or "").lower()
+    if delivery_state in {"removed", "target_changed"}:
+        raise BridgeDeliveryTerminalError(
+            f"agent-bridge message {idempotency_key!r} on {bridge_session_id!r} "
+            f"ended in terminal-undelivered state {delivery_state!r}"
+        )
+    return body
+
+
+def reconcile_existing_delivery_receipt(
+    bridge: Any,
+    bridge_session_id: str,
+    *,
+    delivery_key: str,
+    prompt: str,
+    caller_id: str,
+) -> tuple[bool, str | None]:
+    """Return ``(True, session_id)`` when ``delivery_key`` already has a matching Bridge receipt."""
+    import inspect
+    from collections.abc import Mapping
+    from .models import BridgeDeliveryTerminalError
+
+    lookup_fn = getattr(bridge, "get_managed_message_receipt", None)
+    if not callable(lookup_fn):
+        return False, None
+    params: Mapping[str, inspect.Parameter] = {}
+    try:
+        params = inspect.signature(lookup_fn).parameters
+    except (TypeError, ValueError):
+        pass
+    kwargs: dict[str, Any] = {"idempotency_key": delivery_key}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "prompt" in params or has_var_kw:
+        kwargs["prompt"] = prompt
+    if "caller_id" in params or has_var_kw:
+        kwargs["caller_id"] = caller_id
+    receipt = lookup_fn(bridge_session_id, **kwargs)
+    if not isinstance(receipt, dict):
+        return False, None
+    expected_digest = managed_message_request_digest(prompt, caller_id=caller_id)
+    actual_digest = receipt.get("request_digest")
+    if actual_digest is not None and actual_digest != expected_digest:
+        raise BridgeAdapterError(
+            f"managed_message_key_conflict: receipt {delivery_key!r} on "
+            f"{bridge_session_id!r} does not match intended prompt/caller payload"
+        )
+    delivery_state = str(receipt.get("delivery_state") or "").lower()
+    if delivery_state in {"removed", "target_changed"}:
+        raise BridgeDeliveryTerminalError(
+            f"message {delivery_key!r} on {bridge_session_id!r} ended in "
+            f"terminal-undelivered state {delivery_state!r}"
+        )
+    raw_sid = receipt.get("session_id")
+    resolved_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else bridge_session_id
+    return True, resolved_sid

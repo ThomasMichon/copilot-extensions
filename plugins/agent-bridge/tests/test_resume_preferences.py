@@ -851,3 +851,43 @@ async def test_fresh_child_resume_bounds_hanging_preference_rpc_as_preference_er
     assert len(fallback_events) == 1
     fallbacks = fallback_events[0]["fallbacks"]
     assert isinstance(fallbacks, list) and fallbacks[0]["reason"] == "rpc-timeout"
+
+
+@pytest.mark.asyncio
+async def test_hosted_resume_bounds_preference_rpc_within_short_startup_budget() -> None:
+    from agent_bridge.connect import ConnectError, ConnectStage
+    from agent_bridge.resume_preferences import (
+        bound_resume_preferences_timeout,
+        unwrap_preference_error,
+    )
+
+    async def hanging_set_config_option(
+        *, config_id: str, session_id: str, value: str,
+    ) -> Any:
+        del config_id, session_id, value
+        await asyncio.sleep(5.0)
+        return None
+
+    client, _events, conn = _make_client(
+        confirmed={"model": "gemini-4-neon", "reasoning_effort": "low"},
+        resume_preferences={"model": "gpt-6.2-sol"},
+    )
+    conn.set_config_option = hanging_set_config_option  # type: ignore[method-assign]
+    short_startup_timeout = 0.2
+    bound_resume_preferences_timeout(client, short_startup_timeout)
+
+    initial = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "low", ["low", "high"]),
+    ]
+
+    # Must raise PreferenceApplicationError BEFORE the outer short_startup_timeout fires,
+    # and survive ConnectError wrapping so the route returns terminal 409 (not 504).
+    with pytest.raises(PreferenceApplicationError, match="timed out with unknown live effects") as exc_info:
+        await asyncio.wait_for(
+            client._apply_model_config(initial, resuming=True),
+            timeout=short_startup_timeout,
+        )
+    wrapped = ConnectError(ConnectStage.LAUNCH_ACP, "hosted load failed", cause=exc_info.value)
+    wrapped.__cause__ = exc_info.value
+    assert unwrap_preference_error(wrapped) is exc_info.value

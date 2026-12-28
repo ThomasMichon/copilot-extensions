@@ -12,13 +12,20 @@ from .session_status import SessionStatus
 
 class PromptClientMixin(_Base):
     def get_managed_message_receipt(
-        self, session_id: str, *, idempotency_key: str,
+        self,
+        session_id: str,
+        *,
+        idempotency_key: str,
+        request_digest: str | None = None,
     ) -> dict[str, Any] | None:
         """Read an existing durable managed-message receipt without enqueueing new input."""
         from urllib.parse import quote, urlencode
         from .client import BridgeClientError
 
-        query = urlencode({"idempotency_key": idempotency_key})
+        params: dict[str, str] = {"idempotency_key": idempotency_key}
+        if request_digest is not None:
+            params["request_digest"] = request_digest
+        query = urlencode(params)
         try:
             result = self._request(
                 "GET", f"/api/v1/sessions/{quote(session_id, safe='')}/messages/receipt?{query}",

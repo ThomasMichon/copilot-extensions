@@ -267,6 +267,24 @@ def _ensure_continuation_recipient_awake(
     )
 
 
+def _managed_message_request_digest(
+    prompt: str,
+    *,
+    caller_id: str | None = "agent-dispatch",
+    expected_native_session_id: str | None = None,
+) -> str:
+    import hashlib
+
+    payload = {
+        "caller_id": caller_id,
+        "expected_native_session_id": expected_native_session_id,
+        "prompt": prompt,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def _probe_managed_message_receipt(
     exe: list[str],
     session_id: str,
@@ -321,6 +339,26 @@ def resume_worker_keyed(
             timeout=min(policy.communication, policy.process),
         )
         if existing is not None:
+            actual_digest = existing.get("request_digest")
+            native_sid = existing.get("native_session_id")
+            expected_digests = {
+                _managed_message_request_digest(
+                    prompt,
+                    caller_id="agent-dispatch",
+                    expected_native_session_id=native_sid if isinstance(native_sid, str) else None,
+                ),
+                _managed_message_request_digest(
+                    prompt,
+                    caller_id="agent-dispatch",
+                    expected_native_session_id=None,
+                ),
+            }
+            if not isinstance(actual_digest, str) or actual_digest not in expected_digests:
+                raise unavailable_exc(
+                    f"Bridge continuation receipt {idempotency_key!r} on {session_id} has a "
+                    "mismatched payload digest (managed_message_key_conflict); "
+                    "replacement is not authorized"
+                )
             delivery_state = existing.get("delivery_state")
             if delivery_state in {"queued", "handoff_committed"}:
                 _ensure_continuation_recipient_awake(
