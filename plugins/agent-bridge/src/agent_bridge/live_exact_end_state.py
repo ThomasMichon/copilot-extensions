@@ -243,6 +243,7 @@ def register_live_session_fenced(
                     "DELETE FROM live_stopped_incarnations WHERE session_id=?",
                     (session_id,),
                 )
+            incarnation_changed = False
             if prior is not None:
                 prior_pid = prior.get("pid")
                 prior_started = prior.get("process_started_at")
@@ -256,7 +257,33 @@ def register_live_session_fenced(
                 )
                 if incarnation_changed:
                     clear_live_subagents(session_id)
+            if not incarnation_changed:
+                # Same-process session-ID rollover aliases retired ID(s) -> current ID:
+                # transfer active and seen sub-agent bookkeeping onto the new ID.
+                for alias_id in db.live_session_aliases_to(session_id):
+                    alias_live_subagents(alias_id, session_id)
         return status
+
+
+def alias_live_subagents(old_id: str, new_id: str) -> None:
+    """Transfer active sub-agent and seen-event bookkeeping across a same-process rollover."""
+    if not old_id or not new_id or old_id == new_id:
+        return
+    with _SUBAGENT_LOCK:
+        old_active = _ACTIVE_SUBAGENTS.pop(old_id, None)
+        if old_active:
+            _ACTIVE_SUBAGENTS.setdefault(new_id, set()).update(old_active)
+        old_seen = _SEEN_SUBAGENT_EVENT_IDS.pop(old_id, None)
+        old_order = _SEEN_SUBAGENT_ORDER.pop(old_id, None)
+        if old_seen and old_order:
+            new_seen = _SEEN_SUBAGENT_EVENT_IDS.setdefault(new_id, set())
+            new_order = _SEEN_SUBAGENT_ORDER.setdefault(new_id, [])
+            for eid in old_order:
+                if eid not in new_seen:
+                    new_seen.add(eid)
+                    new_order.append(eid)
+            while len(new_order) > _MAX_SEEN_SUBAGENT_IDS:
+                new_seen.discard(new_order.pop(0))
 
 
 def record_live_subagent_events(
@@ -419,6 +446,20 @@ def live_custody_and_inflight_check(
         return (
             "native_end_busy",
             f"Session {session_id} has in-flight delivered inbox input awaiting consumption",
+            None,
+        )
+
+    started_controls = db.execute_read(
+        "SELECT 1 FROM live_messages WHERE session_id=? "
+        "AND disposition_json IS NOT NULL "
+        "AND json_valid(disposition_json) "
+        "AND json_extract(disposition_json, '$.state') = 'started' LIMIT 1",
+        (session_id,),
+    )
+    if started_controls:
+        return (
+            "native_end_busy",
+            f"Session {session_id} has a started retained control still executing",
             None,
         )
 

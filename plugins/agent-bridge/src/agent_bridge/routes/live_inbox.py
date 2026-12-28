@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import asyncio
 import ipaddress
@@ -355,40 +355,45 @@ def disposition(
     session_id: str, body: InboxDispositionRequest, request: Request,
 ) -> dict[str, object]:
     """Record the current receiver's disposition on the original message."""
+    from ..live_exact_end_state import live_inbox_custody_guard, raise_if_live_end_fenced
     from ..message_contracts import dispose
 
-    with _refusals():
-        consumer = _consumer(session_id, body)
-        now = time.time()
-        if _native_receiving(request, body):
-            db = _serving_database(request)
-            _compatible_binding(body)
+    guard_cm = live_inbox_custody_guard(session_id) if body.state == "started" else nullcontext()
+    with guard_cm:
+        if body.state == "started":
+            raise_if_live_end_fenced(session_id=session_id)
+        with _refusals():
+            consumer = _consumer(session_id, body)
+            now = time.time()
+            if _native_receiving(request, body):
+                db = _serving_database(request)
+                _compatible_binding(body)
+                with db._runtime_transaction(write=True) as conn:
+                    compatible_inbox.require_live(
+                        conn, session_id, now, native_only=body.receiving_api is None,
+                    )
+                    compatible_inbox.require_current(conn, consumer)
+                    if body.state == "started":
+                        original = conn.execute(
+                            "SELECT * FROM live_messages WHERE id=? AND session_id=?",
+                            (body.message_id, session_id),
+                        ).fetchone()
+                        if original is None:
+                            raise RuntimeCustodyError("Original message is unavailable")
+                        if original["kind"] in ("control:set-mode", "control:set-mode-ready"):
+                            compatible_inbox.require_control_admission(db, conn, original)
+                    return dispose(
+                        conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
+                    )
+            db, governance, runtime = _current_owners(request)
+            installation, admission = runtime._context(db, governance, binding=body.binding.observation())
             with db._runtime_transaction(write=True) as conn:
-                compatible_inbox.require_live(
-                    conn, session_id, now, native_only=body.receiving_api is None,
-                )
-                compatible_inbox.require_current(conn, consumer)
-                if body.state == "started":
-                    original = conn.execute(
-                        "SELECT * FROM live_messages WHERE id=? AND session_id=?",
-                        (body.message_id, session_id),
-                    ).fetchone()
-                    if original is None:
-                        raise RuntimeCustodyError("Original message is unavailable")
-                    if original["kind"] in ("control:set-mode", "control:set-mode-ready"):
-                        compatible_inbox.require_control_admission(db, conn, original)
+                identity = db._runtime_installation(installation)
+                db._inbox_admission(conn, identity, admission)
+                db._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
                 return dispose(
                     conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
                 )
-        db, governance, runtime = _current_owners(request)
-        installation, admission = runtime._context(db, governance, binding=body.binding.observation())
-        with db._runtime_transaction(write=True) as conn:
-            identity = db._runtime_installation(installation)
-            db._inbox_admission(conn, identity, admission)
-            db._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
-            return dispose(
-                conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
-            )
 
 
 @router.post("/outcome", response_model=InboxOutcomeResult)

@@ -1403,3 +1403,97 @@ def test_stalled_registration_or_custody_guard_respects_request_deadline_and_rel
     finally:
         release_cust.set()
         t2.join(2.0)
+
+
+def test_subagent_rollover_transfer_and_started_control_disposition_fencing(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.routes import live_inbox as inbox_routes
+
+    # 1. Same-process session-ID rollover transfers active & seen sub-agent bookkeeping.
+    tmp_db.create_cli_mode_reservation("wt-roll", now=time.time())
+    _register_live(
+        tmp_db, session_id="s-roll-old", worktree_id="wt-roll", cwd="/tmp/wt-roll",
+        pid=5050, started_at=1700001000.0, turn_state="idle",
+    )
+    live_state.record_live_subagent_events(
+        "s-roll-old", [{"id": "ev-roll-1", "type": "subagent.started", "agentId": "sub-roll"}],
+    )
+    assert live_state.register_live_session_fenced(
+        tmp_db, "s-roll-new", machine="box-local", cwd="/tmp/wt-roll", worktree_id="wt-roll",
+        repo="example", branch="worktree/wt-roll", pid=5050, role="worker",
+        now=time.time(), process_started_at=1700001000.0, local_machine="box-local",
+    ) == "live"
+    tmp_db.update_live_turn_state("s-roll-new", turn_state="idle", last_activity_at=time.time())
+    assert live_state.active_live_subagents("s-roll-new") == ["sub-roll"]
+
+    app = _make_app(tmp_db)
+    app.state.ready = True
+    app.state.shutting_down = False
+    app.state.config = type("Cfg", (), {"bind": "127.0.0.1"})()
+    app.include_router(inbox_routes.router)
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(return_value={"ok": True, "dry_run": True, "would_end": True, "already_gone": False, "method": "graceful"}),
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as api:
+        # Busy under rolled-over ID until subagent completes.
+        busy = api.post(
+            "/api/v1/live-sessions/s-roll-new/end/exact",
+            json={"worktree_id": "wt-roll", "force": True, "dry_run": True},
+        )
+        assert busy.status_code == 409
+        assert busy.json()["detail"]["code"] == "native_end_busy"
+
+        live_state.record_live_subagent_events(
+            "s-roll-new", [{"id": "ev-roll-2", "type": "subagent.completed", "agentId": "sub-roll"}],
+        )
+        # Redelivered old start ID after rollover stays deduplicated!
+        live_state.record_live_subagent_events(
+            "s-roll-new", [{"id": "ev-roll-1", "type": "subagent.started", "agentId": "sub-roll"}],
+        )
+        assert live_state.active_live_subagents("s-roll-new") == []
+        ok = api.post(
+            "/api/v1/live-sessions/s-roll-new/end/exact",
+            json={"worktree_id": "wt-roll", "if_idle": True, "dry_run": True},
+        )
+        assert ok.status_code == 200
+
+        # 2. A retained control with disposition_json.state='started' refuses end/stop as native_end_busy.
+        _register_live(tmp_db, session_id="s-ctrl", worktree_id="wt-ctrl", turn_state="idle")
+        msg_id = tmp_db.enqueue_live_message(
+            "s-ctrl", sender="peer", body="mode", kind="control:set-mode", now=time.time(),
+        )
+        tmp_db.execute_write(
+            "UPDATE live_messages SET disposition_json=? WHERE id=?",
+            (json.dumps({"state": "started"}), msg_id),
+        )
+        ctrl_busy = api.post(
+            "/api/v1/live-sessions/s-ctrl/end/exact",
+            json={"worktree_id": "wt-ctrl", "force": True},
+        )
+        assert ctrl_busy.status_code == 409
+        assert ctrl_busy.json()["detail"]["code"] == "native_end_busy"
+
+        # 3. /retained-inbox/disposition with state='started' refuses 409 session_teardown_active while fenced.
+        with live_state.live_end_fence_scope("s-ctrl", "wt-ctrl"):
+            disp_resp = api.post(
+                "/api/v1/live-sessions/s-ctrl/retained-inbox/disposition",
+                json={
+                    "contract": "retained-inbox-v1",
+                    "binding": {"installation": "native-sdk-v1", "epoch": 1},
+                    "consumer": {
+                        "session_id": "s-ctrl",
+                        "pid": 12345,
+                        "process_started_at": 1700000000.0,
+                        "incarnation": "inc-1",
+                    },
+                    "message_id": msg_id,
+                    "state": "started",
+                    "code": "mode_change",
+                    "reason": "starting control",
+                },
+            )
+        assert disp_resp.status_code == 409
+        assert disp_resp.json()["detail"]["code"] == "session_teardown_active"
