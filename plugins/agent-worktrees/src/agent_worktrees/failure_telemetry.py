@@ -28,6 +28,7 @@ CONFIG_FILENAME = "telemetry.json"
 RETAINED_FILENAME = "agent-worktrees-telemetry.jsonl"
 _MAX_RETAINED_FILE_BYTES = 16 * 1024 * 1024
 _DEFAULT_DAEMON_COOLDOWN_S = 60.0
+_DAEMON_CONFIG_REFRESH_S = 60.0
 
 V1_STAGES: frozenset[str] = frozenset({
     "account_resolution", "claim", "lease", "worktree_create", "session_bind",
@@ -54,7 +55,8 @@ _daemon_lock = threading.Lock()
 _daemon_last_emitted: dict[tuple[str, str], float] = {}
 _daemon_writer: BufferedSink | None = None
 _daemon_writer_config: Path | None = None
-_daemon_writer_checked: bool = False
+_daemon_writer_target: Path | None = None
+_daemon_writer_checked_at: float | None = None
 
 
 def note_failure_reason(reason: str) -> str | None:
@@ -154,35 +156,64 @@ def emit_retained_event(
         return False
 
 
-def _get_daemon_writer(config_path: Path | None) -> BufferedSink | None:
-    """Return an owned bounded background writer ONLY when retained telemetry is opted in."""
-    global _daemon_writer, _daemon_writer_config, _daemon_writer_checked
+def _drain_and_close_writer(writer: BufferedSink, timeout: float = 0.25) -> None:
+    try:
+        writer.drain(min(0.25, max(0.0, timeout)))
+    except Exception:
+        pass
+    writer.close()
+    writer.join(timeout=max(0.0, min(5.0, timeout)))
+
+
+def _get_daemon_writer(
+    config_path: Path | None, *, now: float, refresh_seconds: float = _DAEMON_CONFIG_REFRESH_S,
+) -> BufferedSink | None:
+    """Return an owned bounded writer ONLY when retained telemetry is opted in.
+
+    Refreshes the opt-in target at most once per ``refresh_seconds`` (or when
+    ``config_path`` changes), closing any stale writer on opt-out or target change.
+    """
+    global _daemon_writer, _daemon_writer_config, _daemon_writer_target, _daemon_writer_checked_at
+    stale_writer: BufferedSink | None = None
     with _daemon_lock:
-        if _daemon_writer_checked and _daemon_writer_config == config_path:
+        fresh = (
+            _daemon_writer_checked_at is not None
+            and _daemon_writer_config == config_path
+            and (now - _daemon_writer_checked_at) < refresh_seconds
+        )
+        if fresh:
             if _daemon_writer is not None and not _daemon_writer.closed:
                 return _daemon_writer
-            if _daemon_writer is None:
+            if _daemon_writer_target is None:
                 return None
-        if _daemon_writer is not None and not _daemon_writer.closed:
-            _daemon_writer.close()
-        _daemon_writer = None
-        _daemon_writer_config = config_path
-        _daemon_writer_checked = True
+
         target = _retained_spool_target(config_path)
-        if target is None:
-            return None
-        try:
-            from process_telemetry.buffer import BufferedSink
+        _daemon_writer_config = config_path
+        _daemon_writer_checked_at = now
+        if target == _daemon_writer_target and _daemon_writer is not None and not _daemon_writer.closed:
+            return _daemon_writer
 
-            def _sink(event: dict[str, Any]) -> None:
-                _append_projected_to_target(target, event)
+        if _daemon_writer is not None and not _daemon_writer.closed:
+            stale_writer = _daemon_writer
+        _daemon_writer = None
+        _daemon_writer_target = target
+        if target is not None:
+            try:
+                from process_telemetry.buffer import BufferedSink
 
-            writer = BufferedSink(_sink, capacity=32, batch_size=8, max_bytes=4096)
-            writer.start()
-            _daemon_writer = writer
-            return writer
-        except Exception:
-            return None
+                def _sink(event: dict[str, Any]) -> None:
+                    _append_projected_to_target(target, event)
+
+                writer = BufferedSink(_sink, capacity=32, batch_size=8, max_bytes=4096)
+                writer.start()
+                _daemon_writer = writer
+            except Exception:
+                _daemon_writer = None
+        active = _daemon_writer
+
+    if stale_writer is not None:
+        _drain_and_close_writer(stale_writer, timeout=0.25)
+    return active
 
 
 def emit_daemon_failure(
@@ -197,43 +228,38 @@ def emit_daemon_failure(
     """Enqueue one rate-limited daemon failure off the sweep thread; fail open."""
     if stage not in (V1_STAGES | V2_EXTRA_STAGES) or reason not in V2_FAILURE_REASONS:
         return False
-    writer = _get_daemon_writer(config_path)
+    now = time.monotonic() if monotonic is None else float(monotonic())
+    writer = _get_daemon_writer(config_path, now=now)
     if writer is None:
         return False
-    now = time.monotonic() if monotonic is None else float(monotonic())
     key = (stage, reason)
     with _daemon_lock:
         last = _daemon_last_emitted.get(key)
         if last is not None and (now - last) < cooldown_seconds:
             return False
-    try:
-        if writer.offer({
-            "kind": "stage", "stage": stage, "outcome": outcome,
-            "reason": reason, "attempt": 1,
-        }) != "accepted":
+        try:
+            if writer.offer({
+                "kind": "stage", "stage": stage, "outcome": outcome,
+                "reason": reason, "attempt": 1,
+            }) != "accepted":
+                return False
+        except Exception:
             return False
-    except Exception:
-        return False
-    with _daemon_lock:
         _daemon_last_emitted[key] = now
     return True
 
 
 def flush_daemon_writer(timeout: float = 2.0) -> None:
     """Drain, close, and join the owned daemon writer (intended for shutdown/tests)."""
-    global _daemon_writer, _daemon_writer_config, _daemon_writer_checked
+    global _daemon_writer, _daemon_writer_config, _daemon_writer_target, _daemon_writer_checked_at
     with _daemon_lock:
         writer = _daemon_writer
         _daemon_writer = None
         _daemon_writer_config = None
-        _daemon_writer_checked = False
+        _daemon_writer_target = None
+        _daemon_writer_checked_at = None
     if writer is not None:
-        try:
-            writer.drain(min(0.25, max(0.0, timeout)))
-        except Exception:
-            pass
-        writer.close()
-        writer.join(timeout=max(0.0, min(5.0, timeout)))
+        _drain_and_close_writer(writer, timeout=timeout)
 
 
 def clear_daemon_cooldowns() -> None:

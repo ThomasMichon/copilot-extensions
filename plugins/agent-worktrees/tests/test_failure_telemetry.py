@@ -206,6 +206,15 @@ def test_daemon_failure_emission_respects_cooldown_and_fails_open(
     assert len(rows) == 2
     assert all(r["stage"] == "roster_publish" and r["reason"] == "project_cleanup_pending" for r in rows)
 
+    # Deleting telemetry.json closes the daemon writer once the refresh interval elapses.
+    (install / "telemetry.json").unlink()
+    clock[0] = 240.0
+    assert failure_telemetry.emit_daemon_failure(
+        "roster_publish", "project_cleanup_pending",
+        cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
+    ) is False
+    assert failure_telemetry._daemon_writer is None
+
     # Unconfigured / missing config fails open and starts no daemon writer thread.
     failure_telemetry.clear_daemon_cooldowns()
     assert failure_telemetry.emit_daemon_failure(
