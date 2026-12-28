@@ -196,8 +196,9 @@ repo's account or assume ambient `gh auth` applies:
 
 Full account/source mechanics (the `account_map` decoupled-identity layer,
 the accounts catalog, repo-scoped identity resolution) live in the
-**`agent-worktrees-repos`** skill -- read it before your first cross-repo
-identity operation on an unfamiliar target.
+[**`agent-worktrees-repos` runbook**](../../runbooks/agent-worktrees-repos/RUNBOOK.md).
+Read that file relative to this skill before your first cross-repo identity
+operation on an unfamiliar target.
 
 ## End-to-end shape
 

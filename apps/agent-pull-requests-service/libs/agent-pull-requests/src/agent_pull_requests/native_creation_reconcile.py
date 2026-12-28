@@ -76,7 +76,15 @@ def _discovery(body: Any, args: Any) -> None:
         )
 
 
-def _confirmed(body: Any, args: Any, *, dry_run: bool = False) -> bool:
+def _supports_absent_head(body: Any) -> bool:
+    outcomes = body.get("creation_reconciliation_outcomes") if isinstance(body, dict) else None
+    return isinstance(outcomes, list) and "absent-head" in outcomes
+
+
+def _confirmed(
+    body: Any, args: Any, *, dry_run: bool = False, allow_absent_head: bool = False,
+) -> bool:
+    allowed = ("unknown", "pushed-only", "absent-head") if allow_absent_head else ("unknown", "pushed-only")
     if not (
         isinstance(body, dict) and not body.get("error")
         and body.get("contract") == CONTRACT
@@ -84,7 +92,8 @@ def _confirmed(body: Any, args: Any, *, dry_run: bool = False) -> bool:
         and body.get("success") is True
         and type(body.get("pr_revision")) is int
         and type(body.get("already_reconciled")) is bool
-        and body.get("publication_outcome") in ("unknown", "pushed-only")
+        and body.get("publication_outcome") in allowed
+        and (body.get("publication_outcome") != "absent-head" or body.get("remote_branch_absent") is True)
         and body.get("provider_closed") is False and body.get("claim_released") is False
     ):
         return False
@@ -150,16 +159,22 @@ def run(
         if response.returncode:
             raise ValueError(_stderr(response, "Worktrees reconciliation discovery failed"))
         _discovery(body, args)
+        allow_absent_head = _supports_absent_head(body)
         body = None
         dispatched = not dry_run
         mode_flag = "--dry-run" if dry_run else "--confirm"
-        response = run_command([
+        cmd = [
             *prefix, "pr-reconcile-creation", args.worktree, f"--creation={args.creation}",
             f"--expected-revision={args.expected_revision}", f"--reason={args.reason}",
             mode_flag, "--json",
-        ], timeout=90.0, **run_kwargs)
+        ]
+        if allow_absent_head:
+            cmd.append("--allow-absent-head")
+        response = run_command(cmd, timeout=90.0, **run_kwargs)
         body = _decode(response)
-        if response.returncode or not _confirmed(body, args, dry_run=dry_run):
+        if response.returncode or not _confirmed(
+            body, args, dry_run=dry_run, allow_absent_head=allow_absent_head,
+        ):
             raise ValueError(_stderr(response, "Worktrees reconciliation result is unconfirmed"))
         assert isinstance(body, dict)
         frontend = body.get("frontend")
