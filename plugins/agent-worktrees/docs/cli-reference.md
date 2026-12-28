@@ -4,6 +4,11 @@
 agent-worktrees <subcommand> [options]
 ```
 
+If stdout fails, the byte count describes output delivery, not the operation's
+outcome. Retry a read-only command in a fresh terminal. For a command that
+may have changed state, inspect or reconcile its original result or receipt
+before retrying, even if no output bytes arrived.
+
 ## Legacy management launchers
 
 Legacy global management launchers select external Python bytecode through the
