@@ -73,9 +73,13 @@ def test_command_wrapper_yields_only_until_the_proof_is_stale(
     # Echoing the complete payload also catches corruption while forwarding a
     # consumed prefix to the fallback, including text after the first 200 chars.
     (scripts / "hook_client.py").write_text("import sys\nsys.stdout.write(sys.stdin.read())\n")
+    native_entry = (SCRIPTS / "pre-tool-hook.ps1").read_text(encoding="utf-8")
+    admission = "    $admission = "
+    assert native_entry.count(admission) == 1
     (scripts / "pre-tool-hook.ps1").write_text(
-        "param([string]$Raw)\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        "[Console]::Out.Write($Raw)\n", encoding="utf-8")
+        native_entry.replace(admission, "    [Console]::Out.Write($raw)\n    exit 0\n" + admission),
+        encoding="utf-8",
+    )
     (scripts / "post-tool-hook.ps1").write_text(
         "function Invoke-PostToolHook { param([string]$Raw) [Console]::Out.Write($Raw) }\n",
         encoding="utf-8")
