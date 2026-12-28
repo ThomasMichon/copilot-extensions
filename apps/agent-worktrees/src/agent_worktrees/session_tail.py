@@ -305,5 +305,5 @@ def run_session_transcript(args: Any) -> int:
     if tail is not None and tail <= 0:
         return output._json_error("--tail must be a positive integer")
     events = sessions.read_session_transcript(session_id, tail=tail)
-    output._json_output({"session_id": session_id, "events": events})
+    output._json_output({"session_id": session_id, "events": events}, read_only=True)
     return 0
