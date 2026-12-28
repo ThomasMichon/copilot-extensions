@@ -1,0 +1,9 @@
+{
+  "comment": "Accept absent-head publication_outcome in reconcile-creation frontend",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

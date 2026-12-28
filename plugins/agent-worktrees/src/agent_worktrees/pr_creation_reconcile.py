@@ -76,7 +76,13 @@ def _pushed_only_expected_sha(pr: tracking.PRRecord) -> str:
 def _pushed_only_publishing(
     pr: tracking.PRRecord, record: tracking.WorktreeRecord | None = None,
 ) -> bool:
-    """Recognize an unnumbered, pushed-only publishing attempt with intact proof."""
+    """Recognize an unnumbered publishing attempt with intact first-push proof.
+
+    Covers both live (``creating``/``open``) and locally closed/cancelled
+    (``closed``/``cancelled``) unnumbered ``phase=publishing`` records; live
+    remote-head observation later distinguishes ``pushed-only`` (remote tip
+    matches ``push_head``) from ``absent-head`` (remote tip positively absent).
+    """
     keys = set(pr.creation)
     if keys not in (
         state._RESERVATION_KEYS | state._PUBLICATION_KEYS,
@@ -97,16 +103,19 @@ def _pushed_only_publishing(
     if (
         pr.number is not None
         or pr.url
-        or pr.closed_at
         or pr.head_observed_at
         or pr.head_observed_api_base
         or pr.attribution_head
-        or pr.state not in ("creating", "open")
+        or pr.state not in ("creating", "open", "closed", "cancelled")
     ):
+        return False
+    if pr.state in ("creating", "open") and pr.closed_at:
         return False
     if pr.state == "creating":
         return pr_publication_state.unpublished(pr)
-    if not _is_hex_sha(pr.head_sha.strip().lower()):
+    if pr.state == "open" and not _is_hex_sha(pr.head_sha.strip().lower()):
+        return False
+    if pr.head_sha and not _is_hex_sha(pr.head_sha.strip().lower()):
         return False
     if pr.remote and pr.remote != pr.creation["remote"]:
         return False
@@ -127,7 +136,7 @@ def _reconcile_outcome(
     if _legacy_publishing(pr, record):
         return "unknown"
     if _pushed_only_publishing(pr, record):
-        return "pushed-only"
+        return "absent-head" if pr.state in ("closed", "cancelled") else "pushed-only"
     return None
 
 
@@ -143,7 +152,7 @@ def retired(pr: tracking.PRRecord) -> bool:
         and pr_publication_state.unpublished(replace(pr, state="creating", closed_at=""))
     )
     pushed_only_shape = (
-        outcome == "pushed-only"
+        outcome in ("pushed-only", "absent-head")
         and keys in (
             state._RESERVATION_KEYS | state._PUBLICATION_KEYS | _RECOVERY_KEYS,
             state._RESERVATION_KEYS | state._PUBLICATION_KEYS | {"push_backup"} | _RECOVERY_KEYS,
@@ -173,8 +182,8 @@ def retired(pr: tracking.PRRecord) -> bool:
 
 
 def retired_pushed_only_landed(pr: tracking.PRRecord, upstream: str, cwd: str) -> bool:
-    """True iff *pr* is a retired pushed-only attempt whose pushed head landed and branch has no extra unmerged commits."""
-    if not (retired(pr) and pr.creation.get("recovery_outcome") == "pushed-only"):
+    """True iff *pr* is a retired pushed-only/absent-head attempt whose pushed head landed and branch has no extra unmerged commits."""
+    if not (retired(pr) and pr.creation.get("recovery_outcome") in ("pushed-only", "absent-head")):
         return False
     pushed_sha = _pushed_only_expected_sha(pr)
     if not _is_hex_sha(pushed_sha):
@@ -206,6 +215,8 @@ def _result(base: dict[str, Any], pr: tracking.PRRecord, *, already: bool) -> di
     }
     if outcome == "pushed-only":
         payload["remote_branch_preserved"] = True
+    elif outcome == "absent-head":
+        payload["remote_branch_absent"] = True
     return payload
 
 
@@ -366,7 +377,7 @@ def _verify_remote_and_provider(
     *,
     deadline: float,
     pushed_only: bool = False,
-) -> None:
+) -> str:
     from .git_push_transport import pinned_destination
 
     prcfg = config.default_repo.pr
@@ -393,7 +404,9 @@ def _verify_remote_and_provider(
         destinations = tuple(urls.stdout.splitlines())
         settings = pr_publish._transport_settings(remote, cwd=cwd)
     local = _git(cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{pr.branch}", check=False)
+    resolved_outcome = "unknown"
     if pushed_only:
+        is_closed_or_cancelled = pr.state in ("closed", "cancelled")
         expected_sha = _pushed_only_expected_sha(pr)
         if local.returncode == 0:
             local_tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{pr.branch}^{{commit}}", check=False)
@@ -407,16 +420,25 @@ def _verify_remote_and_provider(
             tip = pr_publish._tip(remote, pr.branch, cwd)
         if tip is None:
             raise ValueError("Cannot confirm remote PR head; reconciliation refused.")
-        if not tip:
-            raise ValueError(
-                "Remote PR head is absent; pushed-only reconciliation requires the exact "
-                "recorded remote branch and commit."
-            )
-        if tip.lower() != expected_sha:
-            raise ValueError(
-                "Remote PR head differs from the recorded pushed commit; "
-                "inspect or reconcile it instead of retiring locally."
-            )
+        if is_closed_or_cancelled:
+            if tip:
+                raise ValueError(
+                    "Remote PR head still exists for a closed or cancelled publishing record; "
+                    "inspect or reconcile it instead of retiring locally."
+                )
+            resolved_outcome = "absent-head"
+        else:
+            if not tip:
+                raise ValueError(
+                    "Remote PR head is absent; pushed-only reconciliation requires the exact "
+                    "recorded remote branch and commit."
+                )
+            if tip.lower() != expected_sha:
+                raise ValueError(
+                    "Remote PR head differs from the recorded pushed commit; "
+                    "inspect or reconcile it instead of retiring locally."
+                )
+            resolved_outcome = "pushed-only"
     else:
         if local.returncode != 1:
             raise ValueError("Local PR-head absence is not confirmed; reconciliation refused.")
@@ -456,6 +478,7 @@ def _verify_remote_and_provider(
         absence_ok = confirm_absence(pr.repo, pr.branch, api_base=prcfg.api_base, token=token)
     if absence_ok is not True:
         raise ValueError("Provider PR-head absence is not confirmed; reconciliation refused.")
+    return resolved_outcome
 
 
 def _settle(
@@ -473,13 +496,29 @@ def _settle(
 ) -> dict[str, Any]:
     with tracking._RecordLock(path, timeout=min(2.0, _remaining_deadline(deadline)), require_sidecar=True):
         fresh = tracking.load_record(path)
-        current = pr_publish._publication_pr(fresh, pr)
+        matches = [p for p in fresh.prs if p.pr_id == pr.pr_id]
+        current = matches[0] if len(matches) == 1 else None
+        current_outcome = _reconcile_outcome(current, fresh) if current is not None else None
+        outcome_valid = (
+            current_outcome == "unknown"
+            if outcome == "unknown"
+            else (
+                current_outcome in ("pushed-only", "absent-head")
+                and not (outcome == "pushed-only" and current is not None and current.state in ("closed", "cancelled"))
+            )
+        )
+        authority_unchanged = (
+            current is not None
+            and pr_publication_state.authority(current) == pr_publication_state.authority(pr)
+            if outcome == "absent-head"
+            else pr_publication_state.matches(current, pr)
+        )
         if (
             current is None
             or state.owner(fresh) != state.owner(record)
-            or not pr_publication_state.matches(current, pr)
+            or not authority_unchanged
             or current.pr_revision != expected_revision
-            or _reconcile_outcome(current, fresh) != outcome
+            or not outcome_valid
         ):
             raise ValueError("Creation authority changed during observation; reconciliation refused.")
         at = tracking._now_iso()
@@ -530,6 +569,8 @@ def _dry_run_result(
     }
     if resolved_outcome == "pushed-only":
         payload["remote_branch_preserved"] = True
+    elif resolved_outcome == "absent-head":
+        payload["remote_branch_absent"] = True
     return payload
 
 
@@ -604,7 +645,7 @@ def reconcile_creation(
                     "No qualified ambiguous publishing reservation: numbered, prepared, changed, "
                     "or owner-mismatched attempts cannot be locally retired by this contract."
                 )
-            pushed_only = outcome == "pushed-only"
+            pushed_only = outcome in ("pushed-only", "absent-head")
             extra_commits: tuple[str, ...] = ()
             if pushed_only:
                 expected_sha = _pushed_only_expected_sha(pr)
@@ -613,12 +654,12 @@ def reconcile_creation(
             head_sha, upstream_ref = _verify_clean_and_landed(
                 record, config, deadline=deadline, extra_commits=extra_commits,
             )
-            _verify_remote_and_provider(
+            resolved_outcome = _verify_remote_and_provider(
                 record, pr, config, deadline=deadline, pushed_only=pushed_only,
             )
             if dry_run:
                 return _dry_run_result(
-                    base, pr, already=False, outcome=outcome,
+                    base, pr, already=False, outcome=resolved_outcome,
                     head_sha=head_sha, upstream_ref=upstream_ref,
                 )
             with pr_publish.publish_lock(record.worktree_path, acquire_timeout=_remaining_deadline(deadline)):
@@ -645,7 +686,7 @@ def reconcile_creation(
                         raise ValueError("Cannot inspect local PR branch during settlement; reconciliation refused.")
                 return _settle(
                     base, path, record, pr, expected_revision, reason, head_sha, upstream_ref,
-                    outcome=outcome, deadline=deadline,
+                    outcome=resolved_outcome, deadline=deadline,
                 )
     except OwnedCleanupError:
         raise

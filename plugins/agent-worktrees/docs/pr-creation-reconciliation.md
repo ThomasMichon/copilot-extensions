@@ -8,7 +8,11 @@ retires either:
   fields or provider PR number; or
 - an unnumbered, pushed-only `publishing` attempt (`recovery_outcome:
   pushed-only`) whose branch and exact commit were pushed before provider PR
-  creation stopped without opening a PR.
+  creation stopped without opening a PR; or
+- an unnumbered `closed`/`cancelled` `publishing` attempt (`recovery_outcome:
+  absent-head`) with intact first-push proof whose remote PR head branch is
+  positively absent while both worktree `HEAD` and the recorded pushed
+  commit(s) have independently landed on live upstream.
 
 It requires explicit operator confirmation for that exact attempt and a concrete
 reason. It never closes a provider PR, fabricates a merge, deletes the remote

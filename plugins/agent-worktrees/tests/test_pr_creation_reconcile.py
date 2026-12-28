@@ -1043,6 +1043,147 @@ def test_pushed_only_reconciliation_refuses_unsafe_or_unverified_cases(
     assert pushed_sha  # keep lint clean on unpacked value
 
 
+@pytest.mark.parametrize("record_state", ["closed", "cancelled"])
+def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finalize(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    git_only_mux: None,
+    record_state: str,
+) -> None:
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+
+    # Simulate a closed/cancelled unnumbered phase=publishing record whose remote PR head is absent.
+    git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+    record.pr.state = record_state
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    before_bytes = path.read_bytes()
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=False,
+        dry_run=True,
+    )
+    assert preview["success"] is True, preview
+    assert preview["dry_run"] is True
+    assert preview["would_reconcile"] is True
+    assert preview["publication_outcome"] == "absent-head"
+    assert preview["remote_branch_absent"] is True
+    assert path.read_bytes() == before_bytes
+
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=True,
+    )
+    assert confirmed["success"] is True, confirmed
+    assert confirmed["creation_reconciled"] is True
+    assert confirmed["publication_outcome"] == "absent-head"
+    assert confirmed["remote_branch_absent"] is True
+    assert confirmed["state"] == "abandoned"
+
+    # Idempotent replay preserves exact bytes.
+    saved = path.read_bytes()
+    again = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Closed unnumbered publishing attempt with absent remote head; work landed",
+        confirm=True,
+    )
+    assert again["success"] is True and again["already_reconciled"] is True
+    assert again["publication_outcome"] == "absent-head"
+    assert path.read_bytes() == saved
+
+    # Retained finalization now succeeds cleanly.
+    fresh = tracking.load_record(path)
+    assert reconcile.retired(fresh.prs[0])
+    assert finalize_open_pr_gate.assert_no_live_pr(fresh, config, wid)
+    assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is True
+    assert tracking.load_record(path).status == "finalized"
+    assert pushed_sha
+
+
+@pytest.mark.parametrize("failure_mode", [
+    "remote-head-still-present",
+    "remote-tip-unknown",
+    "missing-push-head-object",
+    "unlanded-push-head",
+    "provider-open-pr",
+    "local-branch-moved",
+])
+def test_absent_head_refuses_unsafe_or_unverified_cases(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    land = failure_mode != "unlanded-push-head"
+    config, wid, wt, remote, path, record, pushed_sha = _create_pushed_only_attempt(
+        pr_repo, monkeypatch, land_independently=land,
+    )
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    default_branch = config.default_repo.default_branch
+
+    if failure_mode != "remote-head-still-present":
+        git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+
+    record.pr.state = "closed"
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    if failure_mode == "missing-push-head-object":
+        fake_sha = "f" * 40
+        record.pr.head_sha = fake_sha
+        record.pr.creation = {**record.pr.creation, "push_head": fake_sha}
+        record.pr.creation["push_binding"] = state._publication_binding(record.pr)
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    if failure_mode == "remote-tip-unknown":
+        monkeypatch.setattr(pr_publish, "_tip", lambda *_a, **_k: None)
+    elif failure_mode == "unlanded-push-head":
+        git_ops.git("reset", "--hard", f"origin/{default_branch}", cwd=str(wt))
+    elif failure_mode == "provider-open-pr":
+        monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+            authority_endpoint=lambda *a: "github.com",
+            find_pull_by_head=lambda *a, **k: SimpleNamespace(number=101, state="open"),
+            confirm_no_pull_by_head_v1=lambda *a, **k: False,
+        ))
+    elif failure_mode == "local-branch-moved":
+        other_sha = git_ops.git("rev-parse", f"origin/{default_branch}", cwd=str(wt)).stdout.strip()
+        git_ops.git("branch", "-f", pr_branch, other_sha, cwd=str(wt))
+
+    before = path.read_bytes()
+    preview = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=False,
+        dry_run=True,
+    )
+    assert preview["success"] is False, (failure_mode, preview)
+    confirmed = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should refuse",
+        confirm=True,
+    )
+    assert confirmed["success"] is False, (failure_mode, confirmed)
+    assert path.read_bytes() == before
+    assert pushed_sha
+
+
 def test_confirm_only_known_terminal_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.providers import github_head_absence
     from agent_worktrees.providers.github import GitHubProvider

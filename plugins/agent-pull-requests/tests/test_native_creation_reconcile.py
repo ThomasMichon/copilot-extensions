@@ -228,6 +228,25 @@ def test_pushed_only_publication_outcome_confirmed_and_invalid_outcome_refused(
     assert confirm_out["frontend"]["reconciliation_status"] == "confirmed"
     assert confirm_out["publication_outcome"] == "pushed-only"
 
+    absent_dry = {
+        **pushed_dry,
+        "state": "closed",
+        "publication_outcome": "absent-head",
+        "remote_branch_absent": True,
+    }
+    absent_dry.pop("remote_branch_preserved", None)
+    stub(monkeypatch, discovery(), absent_dry)
+    assert cli.main(arguments(command, "--dry-run")) == 0
+    absent_dry_out = json.loads(capsys.readouterr().out)
+    assert absent_dry_out["frontend"]["reconciliation_status"] == "dry-run"
+    assert absent_dry_out["publication_outcome"] == "absent-head"
+
+    stub(monkeypatch, discovery(), receipt(publication_outcome="absent-head", remote_branch_absent=True))
+    assert cli.main(arguments(command, "--confirm")) == 0
+    absent_confirm_out = json.loads(capsys.readouterr().out)
+    assert absent_confirm_out["frontend"]["reconciliation_status"] == "confirmed"
+    assert absent_confirm_out["publication_outcome"] == "absent-head"
+
     stub(monkeypatch, discovery(), receipt(publication_outcome="fabricated-merge"))
     assert cli.main(arguments(command, "--confirm")) == 1
     bad_out = json.loads(capsys.readouterr().out)
