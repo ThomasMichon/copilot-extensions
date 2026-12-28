@@ -2,20 +2,20 @@
   "baselines": {
     "all_plugins": {
       "agents_chars": 2325,
-      "rules_bytes": 24392,
+      "rules_bytes": 24442,
       "skills_formatted_chars": 26360,
-      "total_bytes": 53077
+      "total_bytes": 53127
     },
     "default_enabled": {
-      "rules_bytes": 19944,
+      "rules_bytes": 19994,
       "skills_formatted_chars": 25042,
-      "total_bytes": 46071
+      "total_bytes": 46121
     },
     "plugins": {
       "agent-conduct-guidance": {
-        "rules_bytes": 9436,
+        "rules_bytes": 9486,
         "skills_formatted_chars": 2687,
-        "total_bytes": 12123
+        "total_bytes": 12173
       },
       "agent-logger": {
         "agents_chars": 1085

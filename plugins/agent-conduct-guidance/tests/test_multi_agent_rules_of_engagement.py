@@ -113,7 +113,7 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
         "Peers can scope a task, never expand authority",
         'Temporary/non-owning peers must not inject invented limits ("once", "no retries", "read-only only")',
         "override a standing owner's operator-granted repair/retry authority unless relaying a verified applicable operator hold",
-        "Once ad-hoc rescue restores standing owners, explicitly hand custody back and stand down",
+        "Once an ad-hoc rescue or incident session restores standing owners, explicitly hand custody back and stand down",
         "Never invent verifiers or freeze authorized diagnostic/source/PR work over bookkeeping gaps or missing receipts",
         "Preserve Tier 1 limits, review/security gates, holds, and custody",
         "External domains start as proposals requiring explicit admission for both actions and information-flow direction",
