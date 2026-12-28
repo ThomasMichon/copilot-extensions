@@ -641,3 +641,101 @@ def test_review_regressions_nonblocking_remote_probe_liveness_order_and_modal_re
     assert "does not support rehydrating dehydrated checkouts" in eng3.debug
     # Sanity check PickerScreen inherits our mixin ahead of WorktreeActionsMixin.
     assert PickerScreenHydrationMixin in PickerScreen.__mro__
+
+
+def test_review2_regressions_interrupted_pr_legacy_finalized_direct_probe_and_running_esc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers review #2 findings: interrupted hydration with open PR retains base_state,
+    missing base_state never infers MERGED/FINAL, direct Resume triggers off-thread
+    discovery, and Esc keeps running hydration operations observable."""
+    from worktree_manager.production_picker import context as picker_context
+    from worktree_manager.production_picker.picker_tui.hydration_mixin import PickerScreenHydrationMixin
+
+    # 1. Interrupted hydration (state="wip", hydration.state="removing", open PR) -> WIP (D…), not PR (D…).
+    interrupted_pr = derive.norm(
+        _raw_row(
+            state="wip",
+            cleanup_bucket="dehydrated",
+            pr={"number": 42, "state": "open"},
+            hydration={"state": "removing", "stage": "removing", "base_state": "wip"},
+        ),
+        "cloud4", "Win",
+    )
+    assert interrupted_pr["state"] == "WIP"
+    assert interrupted_pr["state_display"] == "WIP (D…)"
+
+    # 2. Older provider without hydration.base_state never infers MERGED/FINAL from stale finalized/PR fields.
+    legacy_finalized = derive.norm(
+        _raw_row(
+            status="finalized",
+            pr={"number": 12, "state": "merged"},
+            closure=_final_closure("FINAL"),
+            hydration=None,
+        ),
+        "cloud4", "Win",
+    )
+    assert legacy_finalized["state"] == "DEHYDRATED"
+    assert legacy_finalized["state_display"] == "DEHYDRATED"
+    _, recent, completed = derive.bucket([legacy_finalized])
+    assert legacy_finalized in recent and completed == []
+
+    # 3. Direct _resume_decision with empty cache schedules off-thread discovery; subsequent retry succeeds.
+    hydration_controls.clear_capability_cache()
+    phase5 = _phase5_caps()
+    monkeypatch.setattr(picker_context, "project", lambda: "sample")
+    monkeypatch.setattr(hydration_controls, "probe_for_submenu", lambda *_a, **_k: phase5)
+    bg_runs: list[tuple[str, Any, Any]] = []
+
+    class _Base:
+        def __init__(self) -> None:
+            self.real_ops = True
+            self.src = SimpleNamespace(LOCAL=("cloud4", "Win"))
+            self.data: list[dict[str, Any]] = []
+            self.debug = ""
+            self.progress: dict[str, Any] | None = None
+            self.executor: Any = None
+            self.key_progress_calls: list[str] = []
+
+        def _run_bg(self, label: str, work: Any, done: Any, quiet: bool = True) -> None:
+            bg_runs.append((label, work, done))
+
+        def _resume_decision(
+            self, rec: dict[str, Any], no_mux: bool = False, ahp: bool = False, seed_prompt: str = "",
+        ) -> dict[str, Any]:
+            return {"action": "resume", "worktree_id": rec["id"], "machine": rec["machine"], "env": rec["env"]}
+
+        def _key_progress(self, key: str) -> None:
+            self.key_progress_calls.append(key)
+
+    class _Eng(PickerScreenHydrationMixin, _Base):
+        pass
+
+    eng = _Eng()
+    dehyd = derive.norm(
+        _raw_row(hydration={"state": "dehydrated", "stage": "dehydrated", "base_state": "wip"}),
+        "cloud4", "Win",
+    )
+    first = eng._resume_decision(dehyd)
+    assert first["deferred"] is True and "still loading" in first["reason"]
+    assert len(bg_runs) == 1
+    # Calling again while in-flight deduplicates the background probe.
+    eng._resume_decision(dehyd)
+    assert len(bg_runs) == 1
+    # Complete the background probe -> retry succeeds immediately.
+    _lbl, work_fn, done_fn = bg_runs[0]
+    done_fn(work_fn())
+    second = eng._resume_decision(dehyd)
+    assert not second.get("deferred")
+
+    # 4. Pressing Esc while a real hydration op is running keeps progress & executor intact.
+    eng.progress = {"verb": "Dehydrate", "op": "dehydrate", "armed": True, "done": False, "items": []}
+    eng.executor = object()
+    eng._key_progress("escape")
+    assert eng.progress is not None and eng.executor is not None
+    assert "still running" in eng.debug
+    assert eng.key_progress_calls == []
+    # Once settled (done=True), Esc delegates normally to close and refresh.
+    eng.progress["done"] = True
+    eng._key_progress("escape")
+    assert eng.key_progress_calls == ["escape"]

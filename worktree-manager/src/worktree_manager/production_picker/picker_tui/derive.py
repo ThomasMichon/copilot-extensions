@@ -181,13 +181,14 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
     computation."""
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     st = (w.get("state") or "").lower()
+    dehydrated = st == "dehydrated" or hydration_display.normalize_hydration(w)["is_dehydrated"]
     # Actions can replace associations without reclassifying the checkout.
     publication = publication_state(w)
-    if st not in ("gone", "dehydrated", "unknown") and not w.get("branch_drift") and (
+    if not dehydrated and st not in ("gone", "unknown") and not w.get("branch_drift") and (
         publication == "PR" or publication is None and interpreted["label"] == "PR"
     ):
         return "PR"
-    if interpreted.get("finalized_display") and relation_label != "HANDOFF" and st != "dehydrated":
+    if not dehydrated and interpreted.get("finalized_display") and relation_label != "HANDOFF":
         return "FINAL"
     lock_observed = "session_lock_live" in w
     if _session_live(w):
@@ -196,7 +197,7 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
         return "UNKNOWN"
     if relation_label == "HANDOFF":
         return "HANDOFF"
-    if st == "dehydrated" or hydration_display.normalize_hydration(w)["is_dehydrated"]:
+    if dehydrated:
         return hydration_display.resolve_dehydrated_state(w, interpreted, publication)
     if st:
         if st == "active" and lock_observed:

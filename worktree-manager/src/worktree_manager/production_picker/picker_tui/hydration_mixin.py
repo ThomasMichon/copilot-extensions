@@ -57,41 +57,61 @@ class PickerScreenHydrationMixin:
         store[self._hydration_cap_key(rec)] = dict(caps)
         rec["_hydration_capabilities"] = dict(caps)
 
-    def _open_submenu(self) -> None:
-        super()._open_submenu()  # type: ignore[misc]
+    def _schedule_hydration_caps_probe(self, rec: dict[str, Any], *, menu: Any = None) -> None:
+        """Start one deduplicated off-thread capability probe for ``rec``'s source."""
         eng: Any = self
         if not getattr(eng, "real_ops", False):
             return
-        menu = getattr(eng.app, "screen", None)
-        if not isinstance(menu, SubMenuScreen):
+        if rec.get("source_kind", "machine-ssh") != "machine-ssh":
             return
-        rec = getattr(menu, "_rec", None)
-        if not isinstance(rec, dict) or rec.get("source_kind", "machine-ssh") != "machine-ssh":
+        if not hasattr(eng, "_run_bg"):
             return
         try:
             project = _context.project()
         except RuntimeError:
             return
+        key = self._hydration_cap_key(rec)
+        inflight: set[tuple[Any, ...]] | None = getattr(eng, "_hydration_caps_inflight", None)
+        if not isinstance(inflight, set):
+            inflight = set()
+            eng._hydration_caps_inflight = inflight
+        if key in inflight:
+            return
+        inflight.add(key)
         epoch = getattr(eng, "_wt_submenu_epoch", 0)
-        source = eng.src
+        source = getattr(eng, "src", None)
         setup_epoch = getattr(eng, "_setup_epoch", None)
 
         def _probe() -> dict[str, Any]:
             return hydration_controls.probe_for_submenu(rec, eng, project)
 
         def _done(caps: dict[str, Any] | None) -> None:
+            inflight.discard(key)
             if (
                 caps is None
-                or getattr(eng.app, "screen", None) is not menu
-                or getattr(eng, "_wt_submenu_epoch", 0) != epoch
-                or eng.src is not source
+                or getattr(eng, "src", None) is not source
                 or getattr(eng, "_setup_epoch", None) != setup_epoch
             ):
                 return
             self._store_hydration_caps(rec, caps)
-            eng._refresh_wt_submenu(rec, screen=menu)
+            if (
+                menu is not None
+                and getattr(getattr(eng, "app", None), "screen", None) is menu
+                and getattr(eng, "_wt_submenu_epoch", 0) == epoch
+            ):
+                eng._refresh_wt_submenu(rec, screen=menu)
 
         eng._run_bg("Hydration capabilities", _probe, _done, quiet=True)
+
+    def _open_submenu(self) -> None:
+        super()._open_submenu()  # type: ignore[misc]
+        eng: Any = self
+        menu = getattr(getattr(eng, "app", None), "screen", None)
+        if not isinstance(menu, SubMenuScreen):
+            return
+        rec = getattr(menu, "_rec", None)
+        if isinstance(rec, dict):
+            self._schedule_hydration_caps_probe(rec, menu=menu)
 
     def _wt_submenu_verbs(self, rec: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
         acts, ext = super()._wt_submenu_verbs(rec)  # type: ignore[misc]
@@ -116,6 +136,8 @@ class PickerScreenHydrationMixin:
         )
         refused = hydration_controls.check_dehydrated_entry(self, rec, "Resume")
         if refused and not decision.get("deferred"):
+            if self._hydration_caps_for(rec) is None:
+                self._schedule_hydration_caps_probe(rec)
             return {
                 **decision,
                 "deferred": True,
@@ -146,6 +168,8 @@ class PickerScreenHydrationMixin:
                 if match is not None:
                     refused = hydration_controls.check_dehydrated_entry(self, match, "Resume")
                     if refused:
+                        if self._hydration_caps_for(match) is None:
+                            self._schedule_hydration_caps_probe(match)
                         eng.debug = refused
                         eng.refresh()
                         return False
@@ -283,3 +307,19 @@ class PickerScreenHydrationMixin:
             for it in p["items"]:
                 key = it.get("key", it["id4"])
                 it["result"] = ex.result(key)
+
+    def _key_progress(self, key: str) -> None:
+        eng: Any = self
+        p = getattr(eng, "progress", None)
+        if (
+            isinstance(p, dict)
+            and p.get("op") in hydration_controls.HYDRATION_OPS
+            and p.get("armed", True)
+            and not p.get("done")
+            and getattr(eng, "executor", None) is not None
+            and key in ("escape", "q")
+        ):
+            verb = str(p.get("verb") or "Hydration")
+            eng.debug = f"{verb} is still running; wait for it to settle rather than cancelling mid-operation."
+            return
+        super()._key_progress(key)  # type: ignore[misc]

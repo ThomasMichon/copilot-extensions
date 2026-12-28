@@ -92,13 +92,8 @@ def resolve_dehydrated_state(
         if interpreted.get("supported") and interpreted.get("label") in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
             return str(interpreted["label"])
         return "MERGED"
-    # Older provider (no hydration.base_state): only use explicit merged/finalized evidence.
-    pr_raw = w.get("pr")
-    pr = pr_raw if isinstance(pr_raw, Mapping) else {}
-    if publication == "MERGED" or pr.get("state") == "merged" or w.get("status") == "finalized":
-        if interpreted.get("supported") and interpreted.get("label") in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
-            return str(interpreted["label"])
-        return "MERGED"
+    # Older provider without hydration.base_state: historical finalization or PR
+    # metadata does not prove the retained branch has no newer unlanded commits.
     return "DEHYDRATED"
 
 
