@@ -56,32 +56,39 @@ def test_bridge_anomaly_projection_is_closed_and_keeps_v1_strict() -> None:
         }))
 
 
-def test_anomaly_telemetry_emits_only_to_owned_buffered_sink_with_cooldown() -> None:
+def test_anomaly_telemetry_emits_only_to_retained_buffered_sink_with_cooldown(
+    tmp_path: Any,
+) -> None:
     anomaly_telemetry.clear_cooldowns()
     telemetry.clear_telemetry_sink()
 
     # Unconfigured -> no-op.
     assert anomaly_telemetry.emit("roster", "roster_stale", "watchdog_restart") is False
 
-    # Synchronous legacy sink -> untouched (callerless anomalies require owned BufferedSink).
+    # Synchronous legacy sink -> untouched.
     sync_seen: list[dict[str, Any]] = []
     telemetry.set_telemetry_sink(sync_seen.append)
     assert anomaly_telemetry.emit("roster", "roster_stale", "watchdog_restart") is False
     assert sync_seen == []
     telemetry.clear_telemetry_sink()
 
-    # Owned BufferedSink -> emits with cooldown and suppressed_count tracking.
-    from threading import Event
+    # Arbitrary non-retained BufferedSink -> untouched (retained-only boundary).
+    custom_seen: list[dict[str, Any]] = []
+    custom_writer = telemetry.set_buffered_telemetry_sink(custom_seen.append)
+    try:
+        assert anomaly_telemetry.emit("roster", "roster_stale", "watchdog_restart") is False
+    finally:
+        telemetry.clear_telemetry_sink()
+        custom_writer.join(timeout=5.0)
+    assert custom_seen == []
 
-    buffered_seen: list[dict[str, Any]] = []
-    received_two = Event()
+    # RetainedSpool-backed BufferedSink -> emits with cooldown, suppressed_count, and full-buffer recovery.
+    from pathlib import Path
 
-    def _sink(event: dict[str, Any]) -> None:
-        buffered_seen.append(event)
-        if len(buffered_seen) == 2:
-            received_two.set()
-
-    writer = telemetry.set_buffered_telemetry_sink(_sink)
+    bucket = Path(tmp_path) / "buckets"
+    (bucket / "retained").mkdir(parents=True)
+    spool = telemetry.make_retained_spool_sink(bucket)
+    writer = telemetry.set_buffered_telemetry_sink(spool, capacity=8, batch_size=1)
     clock = [100.0]
     try:
         assert anomaly_telemetry.emit(
@@ -101,17 +108,36 @@ def test_anomaly_telemetry_emits_only_to_owned_buffered_sink_with_cooldown() -> 
             kind="error", http_status=503, retryable=True,
             cooldown_seconds=30.0, monotonic=lambda: clock[0],
         ) is False
+        # Simulate a full/rejected offer: must return False without advancing cooldown or clearing suppressed_count.
+        orig_offer = writer.offer
+        writer.offer = lambda _rec: "dropped_full"  # type: ignore[method-assign]
         clock[0] = 135.0
         assert anomaly_telemetry.emit(
             "http", "http_503", "roster_incomplete",
             kind="error", http_status=503, retryable=True,
             cooldown_seconds=30.0, monotonic=lambda: clock[0],
+        ) is False
+        # Once buffer recovers, the next call emits immediately and preserves suppressed_count == 2.
+        writer.offer = orig_offer  # type: ignore[method-assign]
+        clock[0] = 136.0
+        assert anomaly_telemetry.emit(
+            "http", "http_503", "roster_incomplete",
+            kind="error", http_status=503, retryable=True,
+            cooldown_seconds=30.0, monotonic=lambda: clock[0],
         ) is True
-        assert received_two.wait(timeout=5.0)
+        import time as _time
+        deadline = _time.monotonic() + 5.0
+        target = bucket / "retained" / "agent-bridge-telemetry.jsonl"
+        while _time.monotonic() < deadline:
+            if target.exists() and len([ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]) >= 2:
+                break
+            _time.sleep(0.05)
     finally:
         telemetry.clear_telemetry_sink()
         writer.join(timeout=5.0)
 
+    target = bucket / "retained" / "agent-bridge-telemetry.jsonl"
+    buffered_seen = [json.loads(ln) for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(buffered_seen) == 2
     assert buffered_seen[0]["source_schema"] == "bridge.anomaly.v1"
     assert buffered_seen[0]["event"] == "http_503"

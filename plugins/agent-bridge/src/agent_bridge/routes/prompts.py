@@ -98,6 +98,7 @@ async def accept_managed_message(
     except ValueError as exc:
         raise _managed_reject_http_error(session_id, exc) from exc
     except sqlite3.Error as exc:
+        anomaly_telemetry.emit("send", "send_failed", "write_unconfirmed", kind="error", http_status=503, retryable=True)
         raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
     if (
         session is not None

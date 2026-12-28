@@ -67,7 +67,15 @@ async def acquire_session(body: RequestEnvelope, request: Request) -> Acquisitio
     try:
         return await runtime.acquire(req)
     except AcquisitionRefused as exc:
-        anomaly_telemetry.emit("acquisition", "acquisition_failed", "acquisition_refused", kind="error", http_status=409, retryable=False)
+        retryable: bool | None = (
+            True if exc.code in {"acquisition_draining", "acquisition_pending", "launch_gate_held"}
+            else False if exc.code in {"unsupported_acquisition_protocol", "invalid_request"}
+            else None
+        )
+        anomaly_telemetry.emit(
+            "acquisition", "acquisition_failed", "acquisition_refused",
+            kind="error", http_status=409, retryable=retryable,
+        )
         raise HTTPException(409, detail={
             "code": exc.code, "message": str(exc), "delivery_id": req.delivery_id,
             **({"effect": exc.effect} if exc.effect is not None else {}),

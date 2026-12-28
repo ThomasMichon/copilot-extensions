@@ -31,19 +31,22 @@ _suppressed: dict[tuple[str, str, str], int] = {}
 
 
 def _buffer() -> BufferedSink | None:
-    """Return the active daemon-owned BufferedSink, or None when unconfigured."""
+    """Return the active retained-spool BufferedSink, or None when unconfigured."""
     slot = telemetry._slot
     writer = getattr(slot, "_owned_buffer", None)
     if writer is None:
         return None
     try:
         from process_telemetry.buffer import BufferedSink
+        from process_telemetry.configured_spool import _ConfiguredSpool
+        from process_telemetry.retained_spool import RetainedSpool
     except ImportError:
         return None
     if (
         isinstance(writer, BufferedSink)
         and writer is slot.sink
         and getattr(writer, "closed", True) is False
+        and isinstance(getattr(writer, "_sink", None), (_ConfiguredSpool, RetainedSpool))
     ):
         return writer
     return None
@@ -84,14 +87,12 @@ def emit(
 
     now = time.monotonic() if monotonic is None else float(monotonic())
     key = (name, event, reason)
-    suppressed_count = 0
     with _cooldown_lock:
         last = _last_emitted.get(key)
         if last is not None and cooldown_seconds > 0 and (now - last) < cooldown_seconds:
             _suppressed[key] = _suppressed.get(key, 0) + 1
             return False
-        _last_emitted[key] = now
-        suppressed_count = _suppressed.pop(key, 0)
+        suppressed_count = _suppressed.get(key, 0)
 
     record: dict[str, Any] = {
         "source": SOURCE,
@@ -101,10 +102,20 @@ def emit(
     if suppressed_count > 0:
         record["suppressed_count"] = suppressed_count
     try:
-        writer(record)
-        return True
+        if writer.offer(record) != "accepted":
+            return False
     except Exception:
         return False
+
+    with _cooldown_lock:
+        _last_emitted[key] = now
+        if suppressed_count > 0:
+            remaining = _suppressed.get(key, 0) - suppressed_count
+            if remaining > 0:
+                _suppressed[key] = remaining
+            else:
+                _suppressed.pop(key, None)
+    return True
 
 
 def clear_cooldowns() -> None:

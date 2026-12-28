@@ -59,6 +59,7 @@ async def list_agents(
     topology_ready = getattr(request.app.state, "topology_ready", True)
     if not topology_ready:
         if require_complete:
+            anomaly_telemetry.emit("http", "http_503", "roster_unavailable", kind="error", http_status=503, retryable=True)
             raise HTTPException(status_code=503, detail="agent roster not yet available")
         agents = await _list_uncached(resolver, project)
         return {
@@ -80,6 +81,7 @@ async def list_agents(
             # never silently degrade to serving a possibly-stale/partial
             # roster as if it were a pre-3b daemon that never promised
             # completeness in the first place.
+            anomaly_telemetry.emit("http", "http_503", "roster_unavailable", kind="error", http_status=503, retryable=True)
             raise HTTPException(status_code=503, detail="agent roster not yet available")
         # No background cache wired up for this resolver (an older startup
         # path, or a test driving the resolver directly), or a stale cache
