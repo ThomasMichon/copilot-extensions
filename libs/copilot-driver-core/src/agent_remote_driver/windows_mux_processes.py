@@ -14,6 +14,9 @@ _IMAGES = {"psmux.exe", "pmux.exe", "tmux.exe"}
 _COMMAND = re.compile(
     r'^(?:"[^"]+"|[^\s"]+)\s+(?:("-L"|-L)\s+(?:"[^"]+"|[^\s"]+)\s+)?("[^"]+"|[^\s"]+)(?:\s|$)',
 )
+_WARM_STANDBY = re.compile(
+    r'(?:"[^"]+"|[^\s"]+)[ \t]+(?:"server"|server)[ \t]+(?:"-s"|-s)[ \t]+(?:"__warm__"|__warm__)[ \t]*',
+)
 _CLIENTS = {
     "attach-session", "attach", "at", "a", "new-session", "new",
     "set-option", "set", "display-message", "display", "has-session", "has",
@@ -124,3 +127,18 @@ def servers() -> dict[int, str]:
             # Unknown/global-option forms might be servers; never omit them.
             raise MuxObservationUnavailable(f"Native mux process mode is unconfirmed: pid {pid}")
     return result
+
+
+def classify_uncovered_server(pid: int, expected_start_time: str) -> str | None:
+    """Identify an exact warm-pool standby without changing inventory coverage."""
+    try:
+        if locks.process_start_time(pid) != expected_start_time:
+            return None
+        command = windows_process_census.command_line(pid)
+        if locks.process_start_time(pid) != expected_start_time:
+            return None
+    except (OSError, AttributeError, RuntimeError, ValueError):
+        return None
+    if command is not None and _WARM_STANDBY.fullmatch(command):
+        return "__warm__"
+    return None

@@ -143,6 +143,33 @@ def _query_membership(port: int, key: str, deadline: float) -> tuple[str, int, i
     return name, len(clients), int(pid), f"{session}:{created}"
 
 
+def _uncovered_servers_detail(
+    missing_pids: list[int], servers: dict[int, str], covered_by_name: dict[str, list[int]],
+) -> str:
+    parts = []
+    warm_pids = []
+    replacements = sorted(covered_by_name.get("__warm__", ()))
+    replaced = (
+        f", superseded by registered pid {', '.join(str(pid) for pid in replacements)}" if replacements else ""
+    )
+    for pid in missing_pids:
+        if windows_mux_processes.classify_uncovered_server(pid, servers[pid]) == "__warm__":
+            warm_pids.append(pid)
+            parts.append(f"pid {pid} (uncovered warm-pool server '__warm__'{replaced})")
+        else:
+            parts.append(f"pid {pid}")
+    prefix = "A live mux server is missing its registration: "
+    if not warm_pids:
+        return prefix + f"pid {', '.join(str(pid) for pid in missing_pids)}"
+    detail = prefix + "; ".join(parts)
+    if len(warm_pids) == len(missing_pids):
+        return (
+            f"{detail}; inspect or stop the uncovered warm-pool server process(es) "
+            f"(for example, 'Stop-Process -Id {warm_pids[0]}') to restore native mux observation"
+        )
+    return f"{detail}; inspect the uncovered server process(es) before stopping any orphan warm-pool server"
+
+
 def _observe(
     query: Callable[[int, str, float], tuple[str, int, int, _T]], *,
     timeout: float, data_dir: Path | None, parallel: bool = False,
@@ -157,7 +184,8 @@ def _observe(
         servers = windows_mux_processes.servers()
         registrations = _registrations(root, servers, deadline)
         result = {}
-        covered = set()
+        covered: set[int] = set()
+        covered_by_name: dict[str, list[int]] = {}
 
         def read(
             item: tuple[str, tuple[int, str, tuple[int, str] | None]],
@@ -193,11 +221,11 @@ def _observe(
             if reported_pid in covered:
                 raise MuxObservationUnavailable("Native mux registration identity is ambiguous")
             covered.add(reported_pid)
+            covered_by_name.setdefault(name, []).append(reported_pid)
             result[base] = (name, clients, detail)
         if covered != servers.keys():
-            missing = ", ".join(str(pid) for pid in sorted(servers.keys() - covered))
             raise MuxObservationUnavailable(
-                f"A live mux server is missing its registration: pid {missing}",
+                _uncovered_servers_detail(sorted(servers.keys() - covered), servers, covered_by_name),
             )
         if (
             windows_mux_processes.servers() != servers
