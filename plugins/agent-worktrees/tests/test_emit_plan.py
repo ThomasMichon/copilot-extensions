@@ -22,7 +22,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -165,4 +167,41 @@ def test_write_real_stdout_rejects_invalid_write_count(
     assert excinfo.value.code == 1
     _out, err = capfd.readouterr()
     assert "invalid stdout write byte count" in err.lower()
+
+
+def test_write_real_stdout_delivers_large_unescaped_utf8_over_subprocess_pipe() -> None:
+    """Exercise ``write_real_stdout`` over a real OS stdout pipe with >200 KiB
+    of unescaped multibyte UTF-8 (2-, 3-, and 4-byte codepoints straddling the
+    real 16 KiB chunk boundaries) and verify byte-exact delivery."""
+    # Construct a deterministic payload where 3-byte '€' and 4-byte '😀'
+    # straddle every 16,384-byte boundary.
+    block = ("a" * 16382) + "€" + ("b" * 16381) + "😀" + "é\n"
+    expected = block * 7
+    expected_bytes = expected.encode("utf-8")
+    assert len(expected_bytes) > 200_000
+
+    env = os.environ.copy()
+    plugin_src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = (
+        plugin_src + os.pathsep + env["PYTHONPATH"]
+        if env.get("PYTHONPATH")
+        else plugin_src
+    )
+    script = (
+        "from agent_worktrees import output\n"
+        "block = ('a' * 16382) + '\\u20ac' + ('b' * 16381) + '\\U0001f600' + '\\u00e9\\n'\n"
+        "output.write_real_stdout(block * 7)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert any(byte >= 0x80 for byte in proc.stdout)
+    assert proc.stdout == expected_bytes
+    assert proc.stdout.decode("utf-8") == expected
+
 

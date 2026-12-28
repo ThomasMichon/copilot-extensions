@@ -113,11 +113,11 @@ def test_read_renderable_transcript_tail_handles_multi_chunk_single_record(
     assert tail[0]["data"]["content"] == huge_payload
 
 
-def test_session_transcript_cli_delivers_large_utf8_json_over_subprocess_pipe(
+def test_session_transcript_cli_delivers_large_json_over_subprocess_pipe(
     tmp_path: Path,
 ) -> None:
     """Exercise ``session-transcript --json`` over a real OS stdout pipe with a
-    synthetic >200 KiB UTF-8 payload (above typical 64 KiB/100 KiB pipe and
+    synthetic >200 KiB JSON payload (above typical 64 KiB/100 KiB pipe and
     Windows console thresholds) and verify complete, valid JSON framing."""
     session_id = "33333333-4444-5555-6666-777777777777"
     home, anchor = tmp_path / "home", tmp_path / "anchor"
