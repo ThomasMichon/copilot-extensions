@@ -114,6 +114,8 @@ def test_retained_spool_records_v2_failures_without_touching_v1_receivers(
         ["reconcile-plugins"],
         ["reconcile-plugins", "--peek"],
         ["reconcile-plugins", "--check-update"],
+        ["embody", "--dry"],
+        ["embody", "--dry-run"],
         ["repair"],
         ["reconcile"],
         ["reconcile-marketplaces"],
@@ -204,7 +206,13 @@ def test_daemon_failure_emission_respects_cooldown_and_fails_open(
     assert len(rows) == 2
     assert all(r["stage"] == "roster_publish" and r["reason"] == "project_cleanup_pending" for r in rows)
 
-    # Unconfigured / missing config fails open and writes nothing.
+    # Unconfigured / missing config fails open and starts no daemon writer thread.
+    failure_telemetry.clear_daemon_cooldowns()
+    assert failure_telemetry.emit_daemon_failure(
+        "roster_publish", "project_cleanup_pending",
+        config_path=tmp_path / "missing-telemetry.json",
+    ) is False
+    assert failure_telemetry._daemon_writer is None
     assert failure_telemetry.emit_retained_event(
         {"kind": "stage", "stage": "roster_publish", "outcome": "failure", "reason": "project_cleanup_pending"},
         config_path=tmp_path / "missing-telemetry.json",

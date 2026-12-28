@@ -54,6 +54,7 @@ _daemon_lock = threading.Lock()
 _daemon_last_emitted: dict[tuple[str, str], float] = {}
 _daemon_writer: BufferedSink | None = None
 _daemon_writer_config: Path | None = None
+_daemon_writer_checked: bool = False
 
 
 def note_failure_reason(reason: str) -> str | None:
@@ -111,16 +112,11 @@ def _retained_spool_target(config_path: Path | None = None) -> Path | None:
         return None
 
 
-def emit_retained_event(
-    event: dict[str, Any],
-    *,
-    config_path: Path | None = None,
-    ts_ms: int | None = None,
+def _append_projected_to_target(
+    target: Path, event: dict[str, Any], *, ts_ms: int | None = None,
 ) -> bool:
-    """Validate and append one closed ``worktrees.lifecycle.v2`` event; fail open."""
     try:
-        target = _retained_spool_target(config_path)
-        if target is None:
+        if target.is_symlink() or (target.exists() and not target.is_file()):
             return False
         if target.exists() and target.stat().st_size >= _MAX_RETAINED_FILE_BYTES:
             return False
@@ -142,28 +138,48 @@ def emit_retained_event(
         return False
 
 
+def emit_retained_event(
+    event: dict[str, Any],
+    *,
+    config_path: Path | None = None,
+    ts_ms: int | None = None,
+) -> bool:
+    """Validate and append one closed ``worktrees.lifecycle.v2`` event; fail open."""
+    try:
+        target = _retained_spool_target(config_path)
+        if target is None:
+            return False
+        return _append_projected_to_target(target, event, ts_ms=ts_ms)
+    except Exception:
+        return False
+
+
 def _get_daemon_writer(config_path: Path | None) -> BufferedSink | None:
-    """Return an owned bounded background writer for resident daemon sweeps."""
-    global _daemon_writer, _daemon_writer_config
+    """Return an owned bounded background writer ONLY when retained telemetry is opted in."""
+    global _daemon_writer, _daemon_writer_config, _daemon_writer_checked
     with _daemon_lock:
-        if (
-            _daemon_writer is not None
-            and not _daemon_writer.closed
-            and _daemon_writer_config == config_path
-        ):
-            return _daemon_writer
+        if _daemon_writer_checked and _daemon_writer_config == config_path:
+            if _daemon_writer is not None and not _daemon_writer.closed:
+                return _daemon_writer
+            if _daemon_writer is None:
+                return None
         if _daemon_writer is not None and not _daemon_writer.closed:
             _daemon_writer.close()
+        _daemon_writer = None
+        _daemon_writer_config = config_path
+        _daemon_writer_checked = True
+        target = _retained_spool_target(config_path)
+        if target is None:
+            return None
         try:
             from process_telemetry.buffer import BufferedSink
 
             def _sink(event: dict[str, Any]) -> None:
-                emit_retained_event(event, config_path=config_path)
+                _append_projected_to_target(target, event)
 
             writer = BufferedSink(_sink, capacity=32, batch_size=8, max_bytes=4096)
             writer.start()
             _daemon_writer = writer
-            _daemon_writer_config = config_path
             return writer
         except Exception:
             return None
@@ -181,36 +197,43 @@ def emit_daemon_failure(
     """Enqueue one rate-limited daemon failure off the sweep thread; fail open."""
     if stage not in (V1_STAGES | V2_EXTRA_STAGES) or reason not in V2_FAILURE_REASONS:
         return False
+    writer = _get_daemon_writer(config_path)
+    if writer is None:
+        return False
     now = time.monotonic() if monotonic is None else float(monotonic())
     key = (stage, reason)
     with _daemon_lock:
         last = _daemon_last_emitted.get(key)
         if last is not None and (now - last) < cooldown_seconds:
             return False
-        _daemon_last_emitted[key] = now
-    writer = _get_daemon_writer(config_path)
-    if writer is None:
-        return False
     try:
-        writer({
+        if writer.offer({
             "kind": "stage", "stage": stage, "outcome": outcome,
             "reason": reason, "attempt": 1,
-        })
-        return True
+        }) != "accepted":
+            return False
     except Exception:
         return False
+    with _daemon_lock:
+        _daemon_last_emitted[key] = now
+    return True
 
 
 def flush_daemon_writer(timeout: float = 2.0) -> None:
-    """Close and join the owned daemon writer (intended for shutdown/tests)."""
-    global _daemon_writer, _daemon_writer_config
+    """Drain, close, and join the owned daemon writer (intended for shutdown/tests)."""
+    global _daemon_writer, _daemon_writer_config, _daemon_writer_checked
     with _daemon_lock:
         writer = _daemon_writer
         _daemon_writer = None
         _daemon_writer_config = None
+        _daemon_writer_checked = False
     if writer is not None:
+        try:
+            writer.drain(min(0.25, max(0.0, timeout)))
+        except Exception:
+            pass
         writer.close()
-        writer.join(timeout=timeout)
+        writer.join(timeout=max(0.0, min(5.0, timeout)))
 
 
 def clear_daemon_cooldowns() -> None:

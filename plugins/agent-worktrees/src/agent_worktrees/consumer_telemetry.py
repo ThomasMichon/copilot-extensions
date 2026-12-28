@@ -237,7 +237,8 @@ def classify(argv: list[str]) -> tuple[str, str] | None:
         for token in rest:
             if token == "--":
                 break
-            if token.split("=", 1)[0] == "--dry-run":
+            flag = token.split("=", 1)[0]
+            if len(flag) >= 4 and "--dry-run".startswith(flag):
                 return None
     elif verb == "update":
         for token in rest:

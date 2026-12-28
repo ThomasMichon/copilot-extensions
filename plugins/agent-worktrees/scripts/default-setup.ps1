@@ -162,12 +162,12 @@ function Resolve-SetupInstallRoot {
 
 function Write-AwSetupFailureTelemetry {
     param([string]$Reason = 'setup_script_failed', [string]$Stage = 'worktree_init')
-    $resolvedRoot = Resolve-SetupInstallRoot
-    if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
-        Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
-        return
-    }
     try {
+        $resolvedRoot = Resolve-SetupInstallRoot
+        if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
+            Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
+            return
+        }
         if (-not $resolvedRoot -or -not [IO.Path]::IsPathRooted($resolvedRoot)) { return }
         $configPath = Join-Path $resolvedRoot 'telemetry.json'
         if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
