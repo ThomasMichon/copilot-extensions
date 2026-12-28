@@ -764,10 +764,12 @@ project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
 The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
-`agent-containers`, `agent-dispatch`, `agent-index`, and `agent-logger`:
+`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, and `agent-pull-requests`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
+If an app declares explicit uv cache keys, its emitted manifest adds the copied
+library inputs, including non-Python package data, without changing legacy keys.
 It retains `agent-procutil` as a declared, contained source distribution in
 `libs/agent-procutil`, not a duplicate import package under the application's
 `src/`, and retains the owner's own local source closure alongside it. The
@@ -781,6 +783,9 @@ their receiving-policy archives use its installed license metadata, as does Brid
 Containers keeps its SSH provider implementation's optional `provider-exec` extra separate from the base install.
 Dispatch keeps its `mcp` dependency optional. Its client-only opt-in does not
 change the separate coordinator service's flat carried source.
+The Pull Requests client opt-in likewise leaves the subscription service's
+carried source and fleet role unchanged. `agent-pr-filters` stays a separate
+contained source until it has a project-local license notice for embedding.
 This does not change how the application or its libraries build standalone.
 Index's emitted base keeps the client dependencies; the third-party indexing
 and server requirements remain in their existing optional roles.
