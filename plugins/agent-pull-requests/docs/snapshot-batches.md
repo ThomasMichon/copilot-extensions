@@ -134,6 +134,17 @@ primary points. These are local observations, not raw provider output or
 proof that a query did or did not reach GitHub. Use the existing recovery
 procedure; the diagnostic is never authority to clear a fence.
 
+When the native batch command proves no query in the batch reached HTTP
+transport (for example, pre-send credential acquisition failed before invoking
+`curl`), it reports `stop_reason: "no-query-launched"` with
+`query_attempts == 1`, `credential_acquisitions` in `{0, 1}`,
+`validated_primary_points == 0`, absent `quota`/`backoff`/`read_deferral`, and
+every member `unavailable`. This settles only the current proven-unsent query
+reservation (preserving prior holds and applying normal local read-failure
+backoff) without recording an `outcome-unknown` fence; any contradictory
+evidence or post-launch transport error (`credential-or-transport-unavailable`)
+remains unresolved.
+
 A trusted selected prefix can report `owner-prelaunch-refused` in the same
 version-1 result envelope when its local allowance or admission prevents the
 native query operation from starting. Every member must be unavailable with
