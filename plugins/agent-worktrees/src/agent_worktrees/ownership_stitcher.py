@@ -119,6 +119,8 @@ def _resolve_session_owning_worktree(
     by_session: dict[str, list[tracking.WorktreeRecord]],
     ownership: session_cwd_guard.OwnershipSnapshot,
     session_state_dir: Path | None = None,
+    meta_cache: dict[str, SessionMetadata | None] | None = None,
+    read_errors: list[str] | None = None,
 ) -> tuple[
     Literal["worktree", "anchor", "ambiguous", "unknown"],
     tracking.WorktreeRecord | None,
@@ -126,7 +128,12 @@ def _resolve_session_owning_worktree(
     list[EvidenceCitation],
 ]:
     """Resolve the owning local session-bound worktree (or anchor) for ``session_id``."""
-    meta = read_session_metadata(session_id, session_state_dir=session_state_dir)
+    meta = read_session_metadata(
+        session_id,
+        session_state_dir=session_state_dir,
+        cache=meta_cache,
+        read_errors=read_errors,
+    )
     candidates: dict[tuple[str, str], tracking.WorktreeRecord] = {}
     citations: list[EvidenceCitation] = []
 
@@ -166,8 +173,15 @@ def _resolve_session_owning_worktree(
                     detail=f"workspace cwd belongs to repository anchor '{owner_name}'",
                 )
             )
-            if not candidates:
-                return "anchor", None, f"anchor '{owner_name}' ({owner_path})", citations
+            if candidates:
+                names = ", ".join(sorted(f"{p}/{w}" for p, w in candidates))
+                return (
+                    "ambiguous",
+                    None,
+                    f"workspace cwd is anchor '{owner_name}' but worktree-binding.json points to {names}",
+                    citations,
+                )
+            return "anchor", None, f"anchor '{owner_name}' ({owner_path})", citations
         elif owner_kind == "worktree":
             ws_rec: tracking.WorktreeRecord | None = None
             if owner_proj:
@@ -232,20 +246,37 @@ def _reciprocal_pair_owner(
     record: tracking.WorktreeRecord,
     by_key: dict[tuple[str, str], tracking.WorktreeRecord],
 ) -> tuple[tracking.WorktreeRecord | None, str]:
-    """Validate that a paired knowledge record's harness sibling reciprocates."""
+    """Validate reciprocal pair identity, kind, locality, and session-bound ownership."""
     if not record.is_paired or record.pair_role != "knowledge" or not record.pair_ref:
         return None, ""
+    if record.pair_kind and record.pair_kind != "worktree":
+        return None, f"pair_kind is {record.pair_kind!r}, not 'worktree'"
     parsed = tracking.parse_claim_ref(record.pair_ref)
-    if parsed is None or not parsed.project or not parsed.worktree_id:
+    if parsed is None or not parsed.is_qualified or not parsed.project or not parsed.worktree_id:
         return None, "pair_ref is not a qualified worktree reference"
     sibling = by_key.get((parsed.project, parsed.worktree_id))
     if sibling is None:
         return None, f"paired harness record {parsed.project}/{parsed.worktree_id} not found locally"
     if sibling.pair_role != "harness" or not sibling.pair_ref:
         return None, f"sibling {sibling.worktree_id} does not declare pair_role=harness"
+    if sibling.pair_kind and sibling.pair_kind != "worktree":
+        return None, f"sibling {sibling.worktree_id} pair_kind is {sibling.pair_kind!r}"
+    if record.pair_id and sibling.pair_id and record.pair_id != sibling.pair_id:
+        return None, f"pair_id mismatch ({record.pair_id!r} vs {sibling.pair_id!r})"
     sib_ref = tracking.parse_claim_ref(sibling.pair_ref)
-    if sib_ref is None or sib_ref.project != record.repo or sib_ref.worktree_id != record.worktree_id:
+    if (
+        sib_ref is None
+        or not sib_ref.is_qualified
+        or sib_ref.project != record.repo
+        or sib_ref.worktree_id != record.worktree_id
+    ):
         return None, f"sibling {sibling.worktree_id} pair_ref does not point back to {record.worktree_id}"
+    from . import record_reporting
+
+    if not record_reporting.same_reporter(record, sibling):
+        return None, f"sibling {sibling.worktree_id} belongs to a different execution space"
+    if classify_worktree_ownership(sibling) != "session-bound":
+        return None, f"paired harness {sibling.worktree_id} is itself bare (not session-bound)"
     return sibling, ""
 
 
@@ -330,6 +361,8 @@ def audit_ownership(
 
     findings: list[OwnershipFinding] = []
     need_transcript_sweep: list[tracking.WorktreeRecord] = []
+    meta_cache: dict[str, SessionMetadata | None] = {}
+    meta_errors: list[str] = []
 
     # 1. Self-referential parent-session controllers
     for rec in selected:
@@ -417,8 +450,15 @@ def audit_ownership(
                 by_session=by_session,
                 ownership=ownership,
                 session_state_dir=state_dir,
+                meta_cache=meta_cache,
+                read_errors=meta_errors,
             )
-            if outcome == "worktree" and owner_rec is not None and owner_rec.worktree_id != rec.worktree_id:
+            if (
+                outcome == "worktree"
+                and owner_rec is not None
+                and owner_rec.worktree_id != rec.worktree_id
+                and classify_worktree_ownership(owner_rec) == "session-bound"
+            ):
                 owner_ref = _format_owner_ref(owner_rec, rec.parent_session)
                 findings.append(
                     OwnershipFinding(
@@ -432,6 +472,21 @@ def audit_ownership(
                         target_owner_ref=owner_ref,
                         target_session_id=rec.parent_session,
                         detail=f"bare worktree has parent_session {rec.parent_session} bound to {desc}",
+                        evidence=tuple(cites),
+                    )
+                )
+            elif outcome == "worktree" and owner_rec is not None:
+                findings.append(
+                    OwnershipFinding(
+                        worktree_id=rec.worktree_id,
+                        repo=rec.repo,
+                        status=rec.status,
+                        ownership_class="bare",
+                        kind="unresolved-bare",
+                        severity="warning",
+                        repairable=False,
+                        target_session_id=rec.parent_session,
+                        detail=f"parent_session {rec.parent_session} points to {desc}, which is itself bare",
                         evidence=tuple(cites),
                     )
                 )
@@ -480,6 +535,8 @@ def audit_ownership(
         max_bytes_per_file=max_bytes_per_file,
         max_total_bytes=max_total_bytes,
     )
+    if meta_errors:
+        sweep_stats.read_errors.extend(meta_errors)
     for rec in need_transcript_sweep:
         per_session = sweep_matches.get(rec.worktree_id, {})
         corroborated_owners: dict[tuple[str, str], tuple[tracking.WorktreeRecord, str, list[EvidenceCitation]]] = {}
@@ -497,12 +554,15 @@ def audit_ownership(
                 by_session=by_session,
                 ownership=ownership,
                 session_state_dir=state_dir,
+                meta_cache=meta_cache,
+                read_errors=sweep_stats.read_errors,
             )
             if (
                 tmatch.corroborated_creation
                 and outcome == "worktree"
                 and owner_rec is not None
                 and owner_rec.worktree_id != rec.worktree_id
+                and classify_worktree_ownership(owner_rec) == "session-bound"
             ):
                 key = (owner_rec.repo, owner_rec.worktree_id)
                 existing = corroborated_owners.get(key)
@@ -515,7 +575,7 @@ def audit_ownership(
                 advisory_cites.extend(tmatch.citations)
                 advisory_cites.extend(owner_cites)
 
-        if opted_out_cites and not corroborated_owners:
+        if opted_out_cites:
             findings.append(
                 OwnershipFinding(
                     worktree_id=rec.worktree_id,
@@ -715,8 +775,13 @@ def resolve_session_owner_ref(
     if not _safe_session_id(session_id):
         return None
     assert session_id is not None
-    meta = read_session_metadata(session_id, session_state_dir=session_state_dir)
-    if meta is None:
+    meta_errors: list[str] = []
+    meta = read_session_metadata(
+        session_id,
+        session_state_dir=session_state_dir,
+        read_errors=meta_errors,
+    )
+    if meta is None or meta_errors:
         return None
     try:
         ownership = session_cwd_guard.build_ownership_snapshot(cfg.active_project() or None)
@@ -734,7 +799,7 @@ def resolve_session_owner_ref(
         ws_kind, ws_proj, ws_name, _ws_path = ownership.owner_of(meta.workspace_cwd)
         if ws_kind == "worktree" and ws_proj and ws_name:
             candidates.add((ws_proj, ws_name))
-        elif ws_kind == "anchor" and not candidates:
+        elif ws_kind == "anchor":
             return None
 
     if len(candidates) != 1:
@@ -745,7 +810,7 @@ def resolve_session_owner_ref(
         if not owner_yaml.is_file() or _is_reparse_or_symlink(owner_yaml):
             return None
         owner_rec = tracking.load_record(owner_yaml)
-        if owner_rec.status == "archived":
+        if owner_rec.status == "archived" or classify_worktree_ownership(owner_rec) != "session-bound":
             return None
         owner_cfg = cfg.load_config(project=owner_project)
         machine = worktree_identity.reference_machine(

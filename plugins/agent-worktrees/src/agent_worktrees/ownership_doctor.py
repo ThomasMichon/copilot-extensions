@@ -31,7 +31,9 @@ from . import (
 
 SCHEMA = "agent-worktrees.ownership-stitch.v1"
 _OTHER_PASSES = (
-    "agenda", "repair_orphaned_owner", "repair_foreign_session",
+    "agenda", "agenda_source_home", "agenda_export_home", "agenda_lane",
+    "agenda_store_id", "agenda_operation_id", "agenda_expected_revision",
+    "repair_orphaned_owner", "repair_foreign_session", "session_id", "new_head",
     "recovery_report", "repair_machine_record", "from_machine", "to_machine",
     "guest_distribution", "repair_creation", "seed_id", "repair_record",
     "bound_agent_end_field", "gc_sessions", "prune_pivots", "apply_daemon_health",
@@ -56,13 +58,13 @@ def add_doctor_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--stitch-max-sessions",
         type=int,
-        default=stitcher.DEFAULT_MAX_SESSIONS,
+        default=None,
         help=f"Maximum session-state directories to sweep (default: {stitcher.DEFAULT_MAX_SESSIONS}).",
     )
     parser.add_argument(
         "--stitch-max-bytes-mb",
         type=int,
-        default=stitcher.DEFAULT_MAX_TOTAL_BYTES // (1024 * 1024),
+        default=None,
         help="Maximum total MiB of events*.jsonl bytes to scan (default: 256).",
     )
 
@@ -132,7 +134,7 @@ def _apply_owner_stitch(
     finding: stitcher.OwnershipFinding,
     *,
     yaml_path: Path,
-    all_records_by_key: dict[tuple[str, str], tracking.WorktreeRecord],
+    audited_rec: tracking.WorktreeRecord,
 ) -> dict[str, Any]:
     target_owner_ref = finding.target_owner_ref
     if not target_owner_ref:
@@ -155,20 +157,42 @@ def _apply_owner_stitch(
             return {"applied": False, "reason": f"worktree already has owner_ref '{record.owner_ref}'"}
         if record.controller_metadata_opaque:
             return {"applied": False, "reason": "controller metadata is opaque"}
+        if (
+            record.creation_nonce != audited_rec.creation_nonce
+            or record.parent_session != audited_rec.parent_session
+            or (record.pair_id, record.pair_role, record.pair_ref, record.pair_kind)
+            != (audited_rec.pair_id, audited_rec.pair_role, audited_rec.pair_ref, audited_rec.pair_kind)
+        ):
+            return {"applied": False, "reason": "target worktree identity or relationship fields changed since audit"}
 
-        # Verify target owner still exists locally and is non-archived
+        # Verify target owner still exists locally, is non-archived, and is session-bound
         owner_yaml = cfg.project_dir(parsed_owner.project) / "worktrees" / f"{parsed_owner.worktree_id}.yaml"
         if not owner_yaml.is_file() or sweep.is_reparse_or_symlink(owner_yaml):
             return {"applied": False, "reason": f"owner record {parsed_owner.project}/{parsed_owner.worktree_id} is absent"}
         owner_rec = tracking.load_record(owner_yaml)
         if owner_rec.status == "archived":
             return {"applied": False, "reason": f"owner record {owner_rec.worktree_id} is archived"}
+        if stitcher.classify_worktree_ownership(owner_rec) != "session-bound":
+            return {"applied": False, "reason": f"owner record {owner_rec.worktree_id} is not session-bound"}
         if finding.kind == "paired-missing-owner":
+            from . import record_reporting
+
             if owner_rec.pair_role != "harness" or not owner_rec.pair_ref:
                 return {"applied": False, "reason": "reciprocal harness pair_role no longer holds"}
+            if owner_rec.pair_kind and owner_rec.pair_kind != "worktree":
+                return {"applied": False, "reason": "reciprocal harness pair_kind is not worktree"}
+            if record.pair_id and owner_rec.pair_id and record.pair_id != owner_rec.pair_id:
+                return {"applied": False, "reason": "reciprocal pair_id no longer matches"}
             sib_ref = tracking.parse_claim_ref(owner_rec.pair_ref)
-            if sib_ref is None or sib_ref.project != record.repo or sib_ref.worktree_id != record.worktree_id:
+            if (
+                sib_ref is None
+                or not sib_ref.is_qualified
+                or sib_ref.project != record.repo
+                or sib_ref.worktree_id != record.worktree_id
+            ):
                 return {"applied": False, "reason": "reciprocal pair_ref no longer matches"}
+            if not record_reporting.same_reporter(record, owner_rec):
+                return {"applied": False, "reason": "reciprocal harness belongs to a different execution space"}
 
         original_bytes = yaml_path.read_bytes()
         audit = _write_backup_and_audit(
@@ -300,25 +324,37 @@ def run_stitch_ownership(
             ):
                 actions.append(
                     _apply_owner_stitch(
-                        finding, yaml_path=yaml_path, all_records_by_key=by_key,
+                        finding, yaml_path=yaml_path, audited_rec=rec,
                     )
                 )
             elif finding.kind == "self-referential-parent-session":
                 actions.append(_apply_end_self_controller(finding, yaml_path=yaml_path))
             elif finding.kind == "duplicate-occupied-head" and finding.target_session_id:
                 try:
+                    pre_bytes = yaml_path.read_bytes()
                     res = session_cwd_guard.reconcile_foreign_session_registration(
                         yaml_path,
                         finding.target_session_id,
                         session_state_dir=state_dir,
                     )
+                    reconciled = bool(res.get("reconciled"))
+                    audit: dict[str, str] = {}
+                    if reconciled:
+                        audit = _write_backup_and_audit(
+                            yaml_path,
+                            pre_bytes,
+                            action=finding.kind,
+                            detail=f"reconcile duplicate occupied head session {finding.target_session_id}",
+                            worktree_id=finding.worktree_id,
+                        )
                     actions.append({
                         "worktree_id": finding.worktree_id,
                         "kind": finding.kind,
-                        "applied": bool(res.get("reconciled")),
+                        "applied": reconciled,
                         "session_id": finding.target_session_id,
                         "winning_worktree_id": finding.winning_worktree_id,
                         "result": res,
+                        **audit,
                     })
                 except ValueError as exc:
                     actions.append({
@@ -384,8 +420,15 @@ def _render_report(report: dict[str, Any]) -> None:
 
 def targeted_doctor(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
+    if not getattr(args, "stitch_ownership", False):
+        msg = "--worktree-id and --stitch-max-* require --stitch-ownership"
+        if json_mode:
+            output._json_output({"schema": SCHEMA, "ok": False, "error": msg})
+        else:
+            output.err(msg)
+        return 1
     for field in _OTHER_PASSES:
-        if getattr(args, field, None):
+        if getattr(args, field, None) is not None and getattr(args, field, None) is not False:
             msg = f"--stitch-ownership cannot be combined with --{field.replace('_', '-')}"
             if json_mode:
                 output._json_output({"schema": SCHEMA, "ok": False, "error": msg})
@@ -398,8 +441,10 @@ def targeted_doctor(args: argparse.Namespace) -> int:
     except Exception:
         proj = None
 
-    max_sessions = max(1, int(getattr(args, "stitch_max_sessions", stitcher.DEFAULT_MAX_SESSIONS)))
-    max_bytes_mb = max(1, int(getattr(args, "stitch_max_bytes_mb", 256)))
+    raw_max_sessions = getattr(args, "stitch_max_sessions", None)
+    raw_max_bytes_mb = getattr(args, "stitch_max_bytes_mb", None)
+    max_sessions = max(1, int(raw_max_sessions if raw_max_sessions is not None else stitcher.DEFAULT_MAX_SESSIONS))
+    max_bytes_mb = max(1, int(raw_max_bytes_mb if raw_max_bytes_mb is not None else (stitcher.DEFAULT_MAX_TOTAL_BYTES // (1024 * 1024))))
     report = run_stitch_ownership(
         project=proj,
         worktree_id=getattr(args, "worktree_id", None),

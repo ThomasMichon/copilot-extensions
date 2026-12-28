@@ -100,8 +100,9 @@ def _write_session_state(
             lines.append(f"branch: {branch}")
         (sdir / "workspace.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     if binding is not None:
+        payload = {"sessionId": session_id, **binding}
         (sdir / "worktree-binding.json").write_text(
-            json.dumps(binding), encoding="utf-8"
+            json.dumps(payload), encoding="utf-8"
         )
     for fname, items in (events or {}).items():
         (sdir / fname).write_text(
@@ -716,3 +717,138 @@ def test_doctor_cli_parser_and_dispatch_conflict_rejection(capfd: pytest.Capture
     out = json.loads(capfd.readouterr().out)
     assert out["ok"] is False
     assert "gc-sessions" in out["error"]
+
+    # Ownership-only selectors without --stitch-ownership must be rejected before routing
+    bare_wt = root.parse_args(["doctor", "--worktree-id", "wt-1", "--fix", "--json"])
+    assert doctor_dispatch.dispatch_targeted(bare_wt) == 1
+    assert "require --stitch-ownership" in json.loads(capfd.readouterr().out)["error"]
+
+    # Conflicting agenda / foreign-session selectors with --stitch-ownership must be rejected
+    agenda_conflict = root.parse_args(["doctor", "--stitch-ownership", "--agenda", "wt-1", "--json"])
+    assert doctor_dispatch.dispatch_targeted(agenda_conflict) == 1
+    assert "agenda" in json.loads(capfd.readouterr().out)["error"]
+
+    sess_conflict = root.parse_args(["doctor", "--stitch-ownership", "--session-id", "s1", "--json"])
+    assert doctor_dispatch.dispatch_targeted(sess_conflict) == 1
+    assert "session-id" in json.loads(capfd.readouterr().out)["error"]
+
+
+def test_review_hardening_optout_malformed_jsonl_binding_mismatch_and_anchor_conflict(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner_a = _write_record(
+        tdir,
+        worktree_id="wt-ra",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-ra",
+        sessions_list=[tracking.SessionEntry(session_id="sess-ra", started_at="2026-12-01T00:00:00")],
+        head_session="sess-ra",
+    )
+    owner_b = _write_record(
+        tdir,
+        worktree_id="wt-rb",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-rb",
+        sessions_list=[tracking.SessionEntry(session_id="sess-rb", started_at="2026-12-01T00:00:00")],
+        head_session="sess-rb",
+    )
+    bare_opt_conflict = _write_record(
+        tdir,
+        worktree_id="wt-opt-conflict",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-opt-conflict",
+        creation_nonce="nonce-opt-c",
+    )
+    bare_anchor_conflict = _write_record(
+        tdir,
+        worktree_id="wt-anc-conflict",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-anc-conflict",
+        parent_session="sess-conflict",
+    )
+    anchor_dir = isolated_env["anchor_root"] / "app"
+
+    # Session A has corroborated create, Session B has explicit --no-owner opt-out: opt-out MUST win (report-only)
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-ra",
+        cwd=isolated_env["wt_root"] / "wt-ra",
+        binding={"worktreeId": "wt-ra", "project": "app"},
+        events={
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "c1", "toolName": "powershell", "arguments": {"command": "agent-worktrees -p app create --json"}},
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "c1", "success": True, "result": {"content": '{"id":"wt-opt-conflict","creation_nonce":"nonce-opt-c"}'}},
+                },
+            ]
+        },
+    )
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-rb",
+        cwd=isolated_env["wt_root"] / "wt-rb",
+        binding={"worktreeId": "wt-rb", "project": "app"},
+        events={
+            "events.jsonl": [
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "c2", "toolName": "powershell", "arguments": {"command": "agent-worktrees -p app create --no-owner --json"}},
+                },
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "c2", "success": True, "result": {"content": '{"id":"wt-opt-conflict","creation_nonce":"nonce-opt-c"}'}},
+                },
+            ]
+        },
+    )
+    # Anchor workspace cwd vs stale worktree-binding.json must be treated as ambiguous
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-conflict",
+        cwd=anchor_dir,
+        binding={"worktreeId": "wt-ra", "project": "app"},
+    )
+    # Mismatched sessionId in worktree-binding.json must be ignored
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-mismatch",
+        binding={"sessionId": "other-session", "worktreeId": "wt-ra", "project": "app"},
+    )
+
+    records = [owner_a, owner_b, bare_opt_conflict, bare_anchor_conflict]
+    snap = _snapshot_for(records, anchors=[("app", anchor_dir)])
+    findings, _summary, _stats = stitcher.audit_ownership(
+        records,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-opt-conflict"].repairable is False
+    assert by_wt["wt-anc-conflict"].kind == "ambiguous-owner"
+    assert by_wt["wt-anc-conflict"].repairable is False
+
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
+    assert stitcher.resolve_session_owner_ref(
+        "sess-conflict", invocation_cwd=isolated_env["home"], session_state_dir=isolated_env["state_dir"]
+    ) is None
+    assert stitcher.resolve_session_owner_ref(
+        "sess-mismatch", invocation_cwd=isolated_env["home"], session_state_dir=isolated_env["state_dir"]
+    ) is None
+
+    # Malformed JSONL line must mark sweep incomplete and refuse transcript auto-fix
+    malformed_dir = isolated_env["state_dir"] / "sess-bad"
+    malformed_dir.mkdir(parents=True, exist_ok=True)
+    (malformed_dir / "events.jsonl").write_text("{not valid json\n", encoding="utf-8")
+    _f2, _s2, bad_stats = stitcher.audit_ownership(
+        [owner_a, bare_opt_conflict],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=snap,
+    )
+    assert bad_stats.complete is False
+    assert any("malformed JSONL" in err for err in bad_stats.read_errors)

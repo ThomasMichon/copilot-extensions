@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import re
 import stat
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -24,11 +24,14 @@ DEFAULT_MAX_SESSIONS = 512
 DEFAULT_MAX_FILES_PER_SESSION = 32
 DEFAULT_MAX_BYTES_PER_FILE = 32 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_METADATA_BYTES = 128 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _ROTATED_EVENTS_RE = re.compile(r"^events\.(\d+)\.jsonl$")
-_CREATE_CMD_RE = re.compile(
-    r"(?:agent-worktrees|\bworktrees\b|\bcreate\b).*?\bcreate\b",
-    re.IGNORECASE | re.DOTALL,
+_SHELL_TOOLS = frozenset({"powershell", "pwsh", "bash", "sh", "shell", "cmd", "run_in_terminal"})
+_CREATE_STATEMENT_RE = re.compile(
+    r"^\s*(?:&\s+)?(?:['\"][^'\"]*(?:agent-worktrees|worktrees)[^'\"]*['\"]|agent-worktrees|[A-Za-z0-9._-]+)"
+    r"(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?:\s|$)",
+    re.IGNORECASE,
 )
 _NO_OWNER_OPT_RE = re.compile(r"(?:^|\s)--(?:no-owner|system)(?:\s|$)")
 _EXPLICIT_OWNER_OPT_RE = re.compile(r"(?:^|\s)--owner-ref(?:=|\s+)(['\"]?)(\S+)\1")
@@ -126,23 +129,34 @@ def safe_session_id(session_id: str | None) -> bool:
     )
 
 
-def event_files_in_order(session_dir: Path) -> list[Path]:
+def event_files_in_order(
+    session_dir: Path,
+    *,
+    read_errors: list[str] | None = None,
+) -> list[Path]:
     """Return rotated ``events.<n>.jsonl`` segments before current ``events.jsonl``."""
     rotated: list[tuple[int, Path]] = []
     current: Path | None = None
     try:
         entries = list(session_dir.iterdir())
-    except OSError:
+    except OSError as exc:
+        if read_errors is not None:
+            read_errors.append(f"{session_dir.name}: cannot enumerate session directory: {exc}")
         return []
     for entry in entries:
-        if is_reparse_or_symlink(entry) or not entry.is_file():
-            continue
-        if entry.name == "events.jsonl":
-            current = entry
-            continue
-        match = _ROTATED_EVENTS_RE.match(entry.name)
-        if match is not None:
-            rotated.append((int(match.group(1)), entry))
+        if entry.name == "events.jsonl" or _ROTATED_EVENTS_RE.match(entry.name):
+            if is_reparse_or_symlink(entry):
+                if read_errors is not None:
+                    read_errors.append(f"{session_dir.name}/{entry.name}: symlink/reparse refused")
+                continue
+            if not entry.is_file():
+                continue
+            if entry.name == "events.jsonl":
+                current = entry
+            else:
+                match = _ROTATED_EVENTS_RE.match(entry.name)
+                if match is not None:
+                    rotated.append((int(match.group(1)), entry))
     rotated.sort(key=lambda item: item[0])
     ordered = [path for _, path in rotated]
     if current is not None:
@@ -150,58 +164,99 @@ def event_files_in_order(session_dir: Path) -> list[Path]:
     return ordered
 
 
+def _read_bounded_text(path: Path, *, max_bytes: int = MAX_METADATA_BYTES) -> tuple[str | None, str | None]:
+    if is_reparse_or_symlink(path):
+        return None, f"{path.name}: symlink/reparse refused"
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        return None, f"{path.name}: read error: {exc}"
+    if len(raw) > max_bytes:
+        return None, f"{path.name}: exceeds {max_bytes} byte cap"
+    return raw.decode("utf-8", errors="replace"), None
+
+
 def read_session_metadata(
     session_id: str,
     *,
     session_state_dir: Path | None = None,
+    cache: dict[str, SessionMetadata | None] | None = None,
+    read_errors: list[str] | None = None,
 ) -> SessionMetadata | None:
     """Read bounded ``workspace.yaml`` and ``worktree-binding.json`` for one session."""
     if not safe_session_id(session_id):
         return None
+    if cache is not None and session_id in cache:
+        return cache[session_id]
     root = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
     if not root.is_dir() or is_reparse_or_symlink(root):
+        if cache is not None:
+            cache[session_id] = None
         return None
     session_dir = root / session_id
     if not session_dir.is_dir() or is_reparse_or_symlink(session_dir):
+        if cache is not None:
+            cache[session_id] = None
         return None
 
     ws_cwd: str | None = None
     ws_branch: str | None = None
     ws_path = session_dir / "workspace.yaml"
-    if ws_path.is_file() and not is_reparse_or_symlink(ws_path):
-        try:
-            ws_data = yaml.safe_load(ws_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            ws_data = None
-        if isinstance(ws_data, dict):
-            raw_cwd = ws_data.get("cwd")
-            if isinstance(raw_cwd, str) and raw_cwd.strip():
-                ws_cwd = raw_cwd.strip()
-            raw_branch = ws_data.get("branch")
-            if isinstance(raw_branch, str) and raw_branch.strip():
-                ws_branch = raw_branch.strip()
+    if ws_path.exists():
+        ws_text, ws_err = _read_bounded_text(ws_path)
+        if ws_err:
+            if read_errors is not None:
+                read_errors.append(f"{session_id}/{ws_err}")
+        elif ws_text is not None:
+            try:
+                ws_data = yaml.safe_load(ws_text)
+            except Exception as exc:
+                ws_data = None
+                if read_errors is not None:
+                    read_errors.append(f"{session_id}/workspace.yaml: parse error: {exc}")
+            if isinstance(ws_data, dict):
+                raw_cwd = ws_data.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    ws_cwd = raw_cwd.strip()
+                raw_branch = ws_data.get("branch")
+                if isinstance(raw_branch, str) and raw_branch.strip():
+                    ws_branch = raw_branch.strip()
 
     bind_wt: str | None = None
     bind_proj: str | None = None
     bind_dir: str | None = None
     bind_path = session_dir / "worktree-binding.json"
-    if bind_path.is_file() and not is_reparse_or_symlink(bind_path):
-        try:
-            raw_bind = json.loads(bind_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            raw_bind = None
-        if isinstance(raw_bind, dict):
-            wt_id = raw_bind.get("worktreeId")
-            proj = raw_bind.get("project")
-            wt_dir = raw_bind.get("worktreeDir")
-            if isinstance(wt_id, str) and wt_id.strip():
-                bind_wt = wt_id.strip()
-            if isinstance(proj, str) and proj.strip():
-                bind_proj = proj.strip()
-            if isinstance(wt_dir, str) and wt_dir.strip():
-                bind_dir = wt_dir.strip()
+    if bind_path.exists():
+        bind_text, bind_err = _read_bounded_text(bind_path)
+        if bind_err:
+            if read_errors is not None:
+                read_errors.append(f"{session_id}/{bind_err}")
+        elif bind_text is not None:
+            try:
+                raw_bind = json.loads(bind_text)
+            except Exception as exc:
+                raw_bind = None
+                if read_errors is not None:
+                    read_errors.append(f"{session_id}/worktree-binding.json: parse error: {exc}")
+            if isinstance(raw_bind, dict):
+                bound_sid = raw_bind.get("sessionId")
+                if isinstance(bound_sid, str) and bound_sid.strip() == session_id:
+                    wt_id = raw_bind.get("worktreeId")
+                    proj = raw_bind.get("project")
+                    wt_dir = raw_bind.get("worktreeDir")
+                    if isinstance(wt_id, str) and wt_id.strip():
+                        bind_wt = wt_id.strip()
+                    if isinstance(proj, str) and proj.strip():
+                        bind_proj = proj.strip()
+                    if isinstance(wt_dir, str) and wt_dir.strip():
+                        bind_dir = wt_dir.strip()
+                elif read_errors is not None:
+                    read_errors.append(
+                        f"{session_id}/worktree-binding.json: sessionId mismatch or absent"
+                    )
 
-    return SessionMetadata(
+    result = SessionMetadata(
         session_id=session_id,
         session_dir=session_dir,
         workspace_cwd=ws_cwd,
@@ -210,6 +265,54 @@ def read_session_metadata(
         binding_project=bind_proj,
         binding_worktree_dir=bind_dir,
     )
+    if cache is not None:
+        cache[session_id] = result
+    return result
+
+
+def _is_create_command(tool_name: str, cmd_text: str) -> bool:
+    """Conservatively require a supported shell tool executing a worktree ``create`` command."""
+    if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
+        return False
+    for raw_line in cmd_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        for segment in re.split(r"(?:&&|\|\||;)", line):
+            if _CREATE_STATEMENT_RE.search(segment.strip()):
+                return True
+    return False
+
+
+def _corroborates_creation_result(
+    rec: tracking.WorktreeRecord,
+    result_txt: str,
+) -> Literal["nonce", "branch-path", "none"]:
+    """Require structured JSON creation output matching exact allocation identity."""
+    if not result_txt or rec.worktree_id not in result_txt:
+        return "none"
+    # Extract the JSON object from command stdout (create --json may prefix stderr/progress lines).
+    start = result_txt.find("{")
+    end = result_txt.rfind("}")
+    if start < 0 or end <= start:
+        return "none"
+    try:
+        parsed = json.loads(result_txt[start : end + 1])
+    except json.JSONDecodeError:
+        return "none"
+    if not isinstance(parsed, dict):
+        return "none"
+    wt_obj = parsed.get("worktree") if isinstance(parsed.get("worktree"), dict) else parsed
+    if not isinstance(wt_obj, dict) or wt_obj.get("id") != rec.worktree_id:
+        return "none"
+    if rec.creation_nonce and wt_obj.get("creation_nonce") == rec.creation_nonce:
+        return "nonce"
+    if (
+        rec.branch and wt_obj.get("branch") == rec.branch
+        and rec.worktree_path and wt_obj.get("path") == rec.worktree_path
+    ):
+        return "branch-path"
+    return "none"
 
 
 def _command_text_from_args(args: Any) -> str:
@@ -277,7 +380,7 @@ def sweep_events_for_targets(
             break
         sid = sdir.name
         stats.sessions_scanned += 1
-        ev_files = event_files_in_order(sdir)
+        ev_files = event_files_in_order(sdir, read_errors=stats.read_errors)
         if len(ev_files) > max_files_per_session:
             stats.truncated = True
             ev_files = ev_files[:max_files_per_session]
@@ -305,29 +408,39 @@ def sweep_events_for_targets(
             try:
                 with ef.open("r", encoding="utf-8", errors="replace") as handle:
                     for line_no, line in enumerate(handle, 1):
-                        if '"tool.execution_start"' in line and "create" in line:
-                            try:
-                                event = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            if event.get("type") == "tool.execution_start":
-                                data = event.get("data") or {}
-                                call_id = data.get("toolCallId")
-                                tool_name = str(data.get("toolName") or "")
-                                cmd_text = _command_text_from_args(data.get("arguments"))
-                                if isinstance(call_id, str) and call_id and _CREATE_CMD_RE.search(cmd_text):
-                                    pending_creates[call_id] = (tool_name, cmd_text, line_no, ef.name)
-
-                        hit_ids = [wt_id for wt_id in needles if wt_id in line]
-                        if not hit_ids:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        is_start_hint = '"tool.execution_start"' in stripped and "create" in stripped
+                        hit_ids = [wt_id for wt_id in needles if wt_id in stripped]
+                        if not is_start_hint and not hit_ids:
+                            # Still validate malformed non-JSON lines so partially written logs fail closed.
+                            if not (stripped.startswith("{") and stripped.endswith("}")):
+                                stats.read_errors.append(f"{sid}/{ef.name}:{line_no}: malformed JSONL record")
                             continue
                         try:
-                            event = json.loads(line)
+                            event = json.loads(stripped)
                         except json.JSONDecodeError:
+                            stats.read_errors.append(f"{sid}/{ef.name}:{line_no}: malformed JSONL record")
+                            continue
+                        if not isinstance(event, dict):
+                            stats.read_errors.append(f"{sid}/{ef.name}:{line_no}: non-object JSONL record")
                             continue
                         ev_type = str(event.get("type") or "")
                         data = event.get("data")
                         if not isinstance(data, dict):
+                            if ev_type in ("tool.execution_start", "tool.execution_complete"):
+                                stats.read_errors.append(f"{sid}/{ef.name}:{line_no}: malformed event data")
+                            continue
+
+                        if ev_type == "tool.execution_start":
+                            call_id = data.get("toolCallId")
+                            tool_name = str(data.get("toolName") or "")
+                            cmd_text = _command_text_from_args(data.get("arguments"))
+                            if isinstance(call_id, str) and call_id and _is_create_command(tool_name, cmd_text):
+                                pending_creates[call_id] = (tool_name, cmd_text, line_no, ef.name)
+
+                        if not hit_ids:
                             continue
 
                         for wt_id in hit_ids:
@@ -344,14 +457,7 @@ def sweep_events_for_targets(
                                         _NO_OWNER_OPT_RE.search(cmd_text)
                                         or _EXPLICIT_OWNER_OPT_RE.search(cmd_text)
                                     )
-                                    nonce_match = bool(rec.creation_nonce and rec.creation_nonce in result_txt)
-                                    branch_and_path = bool(
-                                        rec.branch and rec.branch in result_txt
-                                        and rec.worktree_path and (
-                                            rec.worktree_path in result_txt
-                                            or rec.worktree_path.replace("\\", "\\\\") in result_txt
-                                        )
-                                    )
+                                    corr = _corroborates_creation_result(rec, result_txt)
                                     if opted_out:
                                         entry.disqualified_opt_out = True
                                         entry.citations.append(
@@ -365,7 +471,7 @@ def sweep_events_for_targets(
                                                 detail="create invocation passed --no-owner, --system, or explicit --owner-ref",
                                             )
                                         )
-                                    elif nonce_match or branch_and_path:
+                                    elif corr in ("nonce", "branch-path"):
                                         entry.corroborated_creation = True
                                         entry.citations.append(
                                             EvidenceCitation(
@@ -376,7 +482,7 @@ def sweep_events_for_targets(
                                                 tool_name=tool_name or None,
                                                 match_kind=(
                                                     "creation-nonce-corroborated"
-                                                    if nonce_match
+                                                    if corr == "nonce"
                                                     else "creation-branch-path-corroborated"
                                                 ),
                                                 detail=f"correlated create start ({start_file}:{start_line}) and completion for {wt_id}",
