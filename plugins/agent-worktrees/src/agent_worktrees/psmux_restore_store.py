@@ -189,21 +189,52 @@ def save_last_live(snapshot: dict[str, Any]) -> None:
             return
         target = _live_snapshot_path(project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, **snapshot, "project": project}
-        fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=str(target.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(payload, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, target)
-        finally:
+        with tracking._RecordLock(target, require_sidecar=True):
+            payload = {"version": 1, **snapshot, "project": project}
+            fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=str(target.parent))
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     except Exception:
         pass
+
+
+def restore_last_live_if_absent(snapshot: dict[str, Any]) -> bool:
+    """Conditionally restore a prior last-live snapshot ONLY if no newer snapshot exists."""
+    try:
+        worktree_id = str(snapshot.get("worktree_id") or "")
+        project = str(snapshot.get("project") or "") or cfg.project_name()
+        if not worktree_id:
+            return False
+        target = _live_snapshot_path(project, worktree_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tracking._RecordLock(target, require_sidecar=True):
+            if target.exists():
+                return False
+            payload = {"version": 1, **snapshot, "project": project}
+            fd, tmp = tempfile.mkstemp(prefix=".live-restore-", suffix=".tmp", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(payload, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            return True
+    except Exception:
+        return False
 
 
 def load_last_live(worktree_id: str, *, project: str | None = None) -> dict[str, Any] | None:

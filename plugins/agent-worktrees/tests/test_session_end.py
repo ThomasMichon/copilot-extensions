@@ -1457,3 +1457,36 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert r_pin3["ok"] is False
     assert r_pin3["code"] == "native_end_busy"
     assert len(sent3) == 2  # Never sent 3rd Ctrl-C!
+
+    # 6. Pre-signal rollback preserves a newer last_live snapshot published concurrently by
+    # the hibernate observer instead of overwriting it with the predecessor's snapshot!
+    stop_path.unlink(missing_ok=True)
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+
+    def publish_newer_live_during_persist(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        # Hibernate observer publishes a newer snapshot after Stop cleared the old one,
+        # and then a concurrent client attaches to force pre-signal rollback!
+        psmux_restore_store.save_last_live({
+            "worktree_id": "wt-alpha",
+            "project": "example",
+            "head_session_id": "sess-observer-newer",
+        })
+        state["clients"] = 1
+
+    monkeypatch.setattr(session_end, "_list_session_panes", real_panes)
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", publish_newer_live_during_persist)
+    r_obs = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_obs["ok"] is False
+    assert r_obs["code"] == "native_end_attached"
+    assert not stop_path.exists()
+    preserved = psmux_restore_store.load_last_live("wt-alpha", project="example")
+    assert preserved is not None and preserved["head_session_id"] == "sess-observer-newer"

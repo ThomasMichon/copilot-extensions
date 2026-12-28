@@ -207,7 +207,7 @@ def enqueue_message(
                     raise_if_live_end_fenced(session_id=target_sid, worktree_id=target_wt)
                     with _refusals():
                         result = db.enqueue_live_message_if_fresh(
-                            session_id if body.exact_session else target_sid,
+                            session_id,
                             sender=body.sender, body=body.body, now=now,
                             reply_to=body.reply_to, kind=kind, delivery=body.delivery,
                             expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,

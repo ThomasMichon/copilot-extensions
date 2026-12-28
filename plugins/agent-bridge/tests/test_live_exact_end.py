@@ -2123,6 +2123,18 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
             assert r_reg_alias.json()["detail"]["code"] == "session_teardown_active"
             still_bound = live_state.get_live_session_exact(tmp_db, "s-rpend-new")
             assert still_bound is not None and still_bound["worktree_id"] == "wt-rpend"
+        # Keyed retry through old alias preserves original target identity (no idempotency_conflict!).
+        r_key1 = api.post(
+            "/api/v1/live-sessions/s-rpend-old/messages",
+            json={"sender": "peer", "body": "idemp-retry", "idempotency_key": "k-alias-1"},
+        )
+        assert r_key1.status_code == 200
+        r_key2 = api.post(
+            "/api/v1/live-sessions/s-rpend-old/messages",
+            json={"sender": "peer", "body": "idemp-retry", "idempotency_key": "k-alias-1"},
+        )
+        assert r_key2.status_code == 200
+        assert r_key2.json()["message_id"] == r_key1.json()["message_id"]
         tmp_db.execute_write(
             "UPDATE live_messages SET claimed_at=? WHERE id=?", (time.time(), c_id),
         )

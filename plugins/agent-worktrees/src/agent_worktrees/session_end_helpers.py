@@ -229,7 +229,7 @@ def restore_prior_stop_state(
                     except OSError:
                         pass
             if prior_live is not None:
-                psmux_restore_store.save_last_live(prior_live)
+                psmux_restore_store.restore_last_live_if_absent(prior_live)
     except Exception:
         pass
 
