@@ -148,6 +148,7 @@ def test_invoke_start_skips_over_forwarded_route(tmp_path: Path) -> None:
         """
 function Get-RunningProcess { throw 'must not inspect or stop forwarded route' }
 function Test-HealthOnce { throw 'must not probe forwarded route' }
+function Get-BridgeScheduledTask { throw 'must not query scheduling for a forwarded route' }
 Invoke-Start
 """,
     )

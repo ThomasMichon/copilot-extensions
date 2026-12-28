@@ -95,6 +95,8 @@ def test_automatic_bootstrap_keeps_scheduling_explicit(
         "function Register-ScheduledTask_ { [IO.File]::AppendAllText($taskFlag,\"registered`n\") }\n"
         "function Write-Ok { param($m) }; function Write-Skip { param($m) }\n"
         + function("Get-WindowsScheduledTaskPolicy")
+        + function("Test-BridgeTaskDisabled")
+        + function("Get-BridgeScheduledTask")
         + function("Get-SchedulingPolicyTask")
         + function("Ensure-ScheduledTask")
         + "\nEnsure-ScheduledTask\n",
