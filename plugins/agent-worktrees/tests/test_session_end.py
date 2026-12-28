@@ -1528,19 +1528,39 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     r_bg_done = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
     assert r_bg_done["ok"] is True and r_bg_done["would_end"] is True
 
-    # 9. Armed manage_schedule blocks across session.idle even with --force until stopped/cleared!
+    # 9. Armed manage_schedule (both text and structured dict/list results) blocks across
+    # session.idle even with --force until stopped or reconciled empty!
     sc_events = [
         {"type": "session.start"},
         {"type": "tool.execution_start", "data": {"toolCallId": "sc-1", "toolName": "manage_schedule", "arguments": {"action": "create", "interval": "5m", "prompt": "poll"}}},
-        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-1", "success": True, "result": {"content": "Created schedule id: 42"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-1", "success": True, "result": {"id": 42}}},
         {"type": "session.idle"},
     ]
     events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
     r_sc = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
     assert r_sc["ok"] is False and r_sc["code"] == "native_end_busy"
+    # Structured stop(id=42) clears the structured create(id=42), and structured list discovers/clears schedules!
     sc_events.extend([
-        {"type": "tool.execution_start", "data": {"toolCallId": "sc-2", "toolName": "manage_schedule", "arguments": {"action": "list"}}},
-        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-2", "success": True, "result": {"content": "No active schedules."}}},
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-stop", "toolName": "manage_schedule", "arguments": {"action": "stop", "id": 42}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-stop", "success": True, "result": {"ok": True}}},
+        {"type": "session.idle"},
+    ])
+    events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    r_sc_stopped = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", dry_run=True)
+    assert r_sc_stopped["ok"] is True and r_sc_stopped["would_end"] is True
+    # Structured nonempty list discovers an active schedule -> refuses!
+    sc_events.extend([
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-l1", "toolName": "manage_schedule", "arguments": {"action": "list"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-l1", "success": True, "result": {"schedules": [{"id": 99}]}}},
+        {"type": "session.idle"},
+    ])
+    events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")
+    r_sc_disc = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert r_sc_disc["ok"] is False and r_sc_disc["code"] == "native_end_busy"
+    # Structured empty list clears active schedules -> eligible!
+    sc_events.extend([
+        {"type": "tool.execution_start", "data": {"toolCallId": "sc-l2", "toolName": "manage_schedule", "arguments": {"action": "list"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "sc-l2", "success": True, "result": {"schedules": []}}},
         {"type": "session.idle"},
     ])
     events_path.write_text("\n".join(json.dumps(e) for e in sc_events) + "\n", encoding="utf-8")

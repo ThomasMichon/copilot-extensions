@@ -62,6 +62,52 @@ _NO_ACTIVE_SCHEDULES_FULL_RE = re.compile(
 )
 
 
+def _ids_from_schedule_list(items: list[Any]) -> set[str] | None:
+    if not items:
+        return set()
+    ids: set[str] = set()
+    for item in items:
+        raw_id: Any = item.get("id") if isinstance(item, dict) else item
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            ids.add(str(raw_id))
+        elif isinstance(raw_id, str) and raw_id.strip():
+            ids.add(raw_id.strip())
+        else:
+            return None
+    return ids
+
+
+def _parse_schedule_list_ids(text: str, raw_output: Any) -> set[str] | None:
+    if isinstance(raw_output, list):
+        return _ids_from_schedule_list(raw_output)
+    if isinstance(raw_output, dict):
+        for key in ("schedules", "items", "active_schedules"):
+            val = raw_output.get(key)
+            if isinstance(val, list):
+                return _ids_from_schedule_list(val)
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped):
+        return set()
+    if stripped.startswith(("[", "{")):
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            return _ids_from_schedule_list(parsed)
+        if isinstance(parsed, dict):
+            for key in ("schedules", "items", "active_schedules"):
+                val = parsed.get(key)
+                if isinstance(val, list):
+                    return _ids_from_schedule_list(val)
+    found: set[str] = set()
+    for pat in _SCHEDULE_ID_RES:
+        found.update(pat.findall(text))
+    return found if found else None
+
+
 def _update_schedules(
     open_schedules: set[str],
     tool_call_id: str,
@@ -79,9 +125,11 @@ def _update_schedules(
     text = _extract_result_text(result_raw)
 
     def _find_id() -> str | None:
-        raw_id = tool_args.get("id")
-        if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool) and str(raw_id).strip():
-            return str(raw_id).strip()
+        for src in (result_raw, tool_args):
+            if isinstance(src, dict):
+                raw_id = src.get("id")
+                if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool) and str(raw_id).strip():
+                    return str(raw_id).strip()
         for pat in _SCHEDULE_ID_RES:
             m = pat.search(text)
             if m:
@@ -95,16 +143,10 @@ def _update_schedules(
         if sid is not None:
             open_schedules.discard(sid)
     elif action == "list":
-        stripped = text.strip()
-        if stripped and _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped):
+        listed = _parse_schedule_list_ids(text, result_raw)
+        if listed is not None:
             open_schedules.clear()
-        elif stripped:
-            found: set[str] = set()
-            for pat in _SCHEDULE_ID_RES:
-                found.update(pat.findall(stripped))
-            if found:
-                open_schedules.clear()
-                open_schedules.update(found)
+            open_schedules.update(listed)
 
 
 def _extract_result_text(raw: Any) -> str:
