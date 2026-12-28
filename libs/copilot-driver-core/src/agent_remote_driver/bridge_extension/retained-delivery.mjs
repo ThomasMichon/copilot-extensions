@@ -451,6 +451,11 @@ export function createRetainedInbox({
   // as consumed) so drain may submit it again through a recorded attempt.
   async function recoverManaged(sid, response, attempts) {
     const retryable = (row) => row.stage !== "sdk_accepted" && row.delivery !== "interrupt";
+    // Older daemons omit `delivery` on recovery receipts, so they cannot prove
+    // an unsubmitted row is not an interrupt excluded by /poll. Keep legacy
+    // queue/steer re-attempts working while withholding pending notices unless
+    // `delivery` is explicitly present.
+    const noticeEligible = (row) => retryable(row) && typeof row.delivery === "string";
     const unsubmitted = attempts.filter(retryable);
     for (const row of attempts) {
       if (row.stage !== "sdk_accepted" && row.delivery === "interrupt") {
@@ -461,7 +466,10 @@ export function createRetainedInbox({
     const canReattempt = reattemptSupported
       && (negotiation === null || context?.consumer?.message_base === 1);
     if (canReattempt) {
-      onPending(sid, unsubmitted.map((row) => ({ id: row.message_id })));
+      onPending(sid, unsubmitted.filter(noticeEligible).map((row) => ({ id: row.message_id })));
+      for (const row of unsubmitted) {
+        if (!noticeEligible(row)) onHeld(sid, row.message_id);
+      }
     } else {
       // Without bridge re-attempt support these cannot be submitted again here.
       for (const row of unsubmitted) onSubmitted(sid, row.message_id);
@@ -553,11 +561,7 @@ export function createRetainedInbox({
     }
     if (episode?.id === idleAt && !episode.swept) {
       // Accumulate every recovery page; the nudge waits for the whole sweep.
-      for (const row of receipts) {
-        if (!TERMINAL.has(row.stage) && !(row.handoff_started_at !== null && row.delivery === "interrupt")) {
-          episode.awaiting.add(row.message_id);
-        }
-      }
+      for (const row of receipts) if (!TERMINAL.has(row.stage)) episode.awaiting.add(row.message_id);
       if (!managed && response.next_after === null) episode.swept = true;
     }
     if (nativeInputOverflow) {

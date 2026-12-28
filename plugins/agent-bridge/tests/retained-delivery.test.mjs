@@ -1405,6 +1405,71 @@ for (const stage of ["sending", "unknown"]) {
   });
 }
 
+test("unknown started interrupt blocks premature RESUME_NUDGE when another queue receipt is redundant", async () => {
+  const f = managedFixture();
+  f.capabilities.native_consumption_inbox = 1;
+  const redundantQueue = f.started("unknown");
+  const unknownInterrupt = f.started("unknown");
+  unknownInterrupt.delivery = "interrupt";
+  f.events = [f.history(redundantQueue)];
+  const inbox = f.managed();
+  f.idle();
+  await inbox.tick(sid);
+  await inbox.tick(sid);
+  assert.equal(redundantQueue.handoff_stage, "consumed");
+  assert.equal(unknownInterrupt.handoff_stage, "unknown");
+  assert.equal(f.nudges(), 0, "unresolved interrupt must block RESUME_NUDGE");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.notice.pending.size, 0);
+});
+
+test("older daemon omitting delivery on recovery withholds notices without breaking legacy queue re-attempts", async () => {
+  // 1. Legacy daemon omits delivery on recovery for an interrupt: never advertised, never re-attempted.
+  {
+    const f = managedFixture();
+    f.capabilities.native_consumption_inbox = 1;
+    const baseReceipt = f.receipt;
+    f.receipt = (row) => {
+      const r = baseReceipt(row);
+      delete r.delivery;
+      return r;
+    };
+    const row = f.started("unknown");
+    row.delivery = "interrupt";
+    const inbox = f.managed();
+    f.run();
+    await inbox.tick(sid);
+    assert.equal(f.notice.pending.size, 0);
+    f.idle();
+    await inbox.tick(sid);
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 0);
+    assert.equal(f.notice.pending.size, 0);
+  }
+
+  // 2. Legacy daemon omits delivery on recovery for a queue message: still re-attempted once idle.
+  {
+    const f = managedFixture();
+    const baseReceipt = f.receipt;
+    f.receipt = (row) => {
+      const r = baseReceipt(row);
+      delete r.delivery;
+      return r;
+    };
+    const row = f.started("unknown");
+    const inbox = f.managed();
+    f.run();
+    await inbox.tick(sid);
+    assert.equal(f.notice.pending.size, 0);
+    f.idle();
+    await inbox.tick(sid);
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 1);
+    assert.equal(row.handoff_stage, "sdk_accepted");
+    assert.equal(f.notice.pending.size, 0);
+  }
+});
+
 test("unmanaged recovery of unknown or sending receipts never produces a pending notice", async () => {
   for (const stage of ["unknown", "sending"]) {
     const f = fixture();
