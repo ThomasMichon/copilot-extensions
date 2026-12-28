@@ -933,7 +933,38 @@ _ensure_uv_index() {
 # line (empty when the registry is absent). Used only to give `agent-worktrees
 # get machine` a project so it can resolve the machine registry from any CWD.
 _adopted_projects() {
-    local reg="$HOME/.agent-worktrees/projects.yaml"
+    local reg home suite selector selected root="${INSTALL_DIR:-}"
+    if [[ -n "${AGENT_WORKTREES_PROJECTS_YAML:-}" ]]; then
+        reg="$AGENT_WORKTREES_PROJECTS_YAML"
+    elif [[ -n "${AGENT_WORKTREES_HOME:-}" ]]; then
+        reg="$AGENT_WORKTREES_HOME/projects.yaml"
+    elif [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" || -n "${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]]; then
+        return 0
+    elif [[ "$root" == /*/apps/agent-dispatch ]] &&
+        [[ "${root%/apps/agent-dispatch}" != "${HOME:-}/.copilot-extensions" ]]; then
+        reg="${root%/apps/agent-dispatch}/registry/projects.yaml"
+    else
+        home="${AGENT_HOME:-${HOME:-}}"
+        [[ "$home" == /* && -d "$home" && -x "$home" ]] || return 0
+        suite="$home/.copilot-extensions"
+        selector="$suite/install-footprint"
+        [[ ! -L "$suite" && ! -L "$selector" ]] || return 0
+        if [[ -e "$suite" ]]; then
+            [[ -d "$suite" && -x "$suite" ]] || return 0
+        fi
+        if [[ ! -e "$selector" ]]; then
+            selected=legacy
+        else
+            [[ -f "$selector" && -r "$selector" ]] || return 0
+            # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
+            IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 0
+        fi
+        case "$selected" in
+            new|$'new\n'|$'new\r\n') reg="$suite/registry/projects.yaml" ;;
+            legacy|$'legacy\n'|$'legacy\r\n') reg="$home/.agent-worktrees/projects.yaml" ;;
+            *) return 0 ;;
+        esac
+    fi
     [[ -f "$reg" ]] || return 0
     awk '
         /^projects:[[:space:]]*$/ { inp = 1; next }

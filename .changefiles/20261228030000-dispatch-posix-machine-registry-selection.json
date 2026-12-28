@@ -1,0 +1,6 @@
+{
+  "comment": "Resolve adopted projects for the Dispatch POSIX installer from the selected Worktrees registry, preserving explicit registry inputs.",
+  "changes": [
+    {"plugin": "agent-dispatch", "type": "patch"}
+  ]
+}
