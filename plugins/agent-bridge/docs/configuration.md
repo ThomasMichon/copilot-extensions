@@ -46,11 +46,14 @@ wrapping), not an owned path forwarded to a foreign script.
 Repair assessment and elevation retain the selected installation's exact task
 name; an available installed task-name binding must agree with that selection.
 
-A disabled existing task retains an independent startup hold: provisioning
-does not enable it, installer startup does not bypass it, and absence refuses to erase
-that intent. Deliberately clear the disabled intent before task retirement;
-absence is not a service-disable switch. Maintenance/automatic-update holds
-retain their existing owner and scope. No replacement supervisor is installed.
+A disabled task retains its startup hold. Provisioning does not enable it,
+installer startup does not bypass it, and `absent` does not remove it. If no
+local daemon is running, install and update can select a runtime without
+starting the service. If an update would have to stop and restart a running
+daemon, it refuses to stop it while the task is disabled. Enable the task
+explicitly to permit startup or task retirement. `absent` does not disable the
+service. Maintenance and automatic-update holds remain separate.
+No replacement supervisor is installed.
 
 ## Files and selectors
 
