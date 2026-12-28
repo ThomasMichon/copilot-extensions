@@ -1,6 +1,7 @@
 ---
 name: performing-machine-maintenance
 description: 'Queue maintenance for unreachable machines via declarative auto-update state + machine-scoped issues, and drain/verify that queue locally.'
+disable-model-invocation: true
 ---
 
 # Performing Machine Maintenance

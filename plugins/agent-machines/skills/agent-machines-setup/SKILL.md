@@ -1,6 +1,7 @@
 ---
 name: agent-machines-setup
 description: 'Install, repair, or author desired machine configuration packages (.copilot-extensions/agent-machines/) across machines. Use restore-machinestate to apply.'
+disable-model-invocation: true
 ---
 
 # agent-machines setup

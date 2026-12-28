@@ -1,6 +1,7 @@
 ---
 name: efforts-setup
 description: 'Adopt or revise the efforts/ planning system in a repo (scaffold README/TEMPLATE and bindings addendum). Use planning-efforts for daily effort work.'
+disable-model-invocation: true
 ---
 
 # Efforts Setup

@@ -35,6 +35,26 @@ def _receipt(row: sqlite3.Row, *, duplicate: bool) -> dict[str, Any]:
     }
 
 
+def lookup_receipt(
+    db: Database,
+    session_id: str,
+    idempotency_key: str,
+    *,
+    expected_digest: str | None = None,
+) -> dict[str, Any] | None:
+    """Read an existing durable managed-message receipt without inserting or mutating state."""
+    with db._runtime_transaction(write=False) as conn:
+        saved = conn.execute(
+            "SELECT * FROM managed_message_receipts WHERE session_id=? AND idempotency_key=?",
+            (session_id, idempotency_key),
+        ).fetchone()
+        if saved is None:
+            return None
+        if expected_digest is not None and saved["request_digest"] != expected_digest:
+            raise ValueError("managed_message_key_conflict")
+        return {**_receipt(saved, duplicate=True), "request_digest": saved["request_digest"]}
+
+
 def accept(
     db: Database,
     session_id: str,

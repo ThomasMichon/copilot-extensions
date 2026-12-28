@@ -30,6 +30,7 @@ _APPLICATION_METADATA_OWNERS = {
     "agent-bridge": ("agent-repository-policy",),
     "agent-codespaces": ("agent-repository-policy",),
     "agent-containers": ("agent-repository-policy",),
+    "agent-remote-driver": ("agent-repository-policy",),
 }
 _APPLICATION_NOTICE_GAPS = {"agent-pull-requests": ("agent-pr-filters",)}
 

@@ -40,9 +40,16 @@ def keyed_continuation_arguments(
     ]
 
 
-def strict_resume_arguments(session_id: str) -> list[str]:
+def strict_resume_arguments(
+    session_id: str, *, model: str | None = None, effort: str | None = None,
+) -> list[str]:
     """Exact-session legacy strict resume arguments (no --all-projects without --bridge)."""
-    return ["--json", "resume", session_id, "--require-agent-hosting", "--strict"]
+    argv = ["--json", "resume", session_id, "--require-agent-hosting", "--strict"]
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
+    return argv
 
 
 def observation_environment() -> dict[str, str]:
@@ -169,13 +176,18 @@ def _session_has_proven_live_client(payload: dict[str, object]) -> bool:
 
 
 def strict_resume_dormant_session(
-    exe: list[str], session_id: str, *, timeout: float
+    exe: list[str],
+    session_id: str,
+    *,
+    timeout: float,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> Literal["resumed", "ambiguous", "refused"]:
     """Wake an exact dormant ACP session in place without permitting replacement."""
     from .procutil import run_background_capture
 
     resumed = run_background_capture(
-        [*exe, *strict_resume_arguments(session_id)],
+        [*exe, *strict_resume_arguments(session_id, model=model, effort=effort)],
         timeout=timeout,
     )
     if resumed is None:
@@ -203,6 +215,8 @@ def _ensure_continuation_recipient_awake(
     *,
     policy: StartupTimeouts,
     unavailable_exc: type[Exception],
+    model: str | None = None,
+    effort: str | None = None,
 ) -> None:
     """Ensure a session holding an accepted continuation receipt has a running client and is not stopping."""
     payload = _probe_session_status(
@@ -225,7 +239,7 @@ def _ensure_continuation_recipient_awake(
         status == "idle" and (client_running is False or _session_is_disconnected_idle(payload))
     ):
         wake = strict_resume_dormant_session(
-            exe, session_id, timeout=min(policy.process, 180.0),
+            exe, session_id, timeout=min(policy.process, 180.0), model=model, effort=effort,
         )
         if wake == "resumed":
             return
@@ -253,6 +267,54 @@ def _ensure_continuation_recipient_awake(
     )
 
 
+def _managed_message_request_digest(
+    prompt: str,
+    *,
+    caller_id: str | None = "agent-dispatch",
+    expected_native_session_id: str | None = None,
+) -> str:
+    import hashlib
+
+    payload = {
+        "caller_id": caller_id,
+        "expected_native_session_id": expected_native_session_id,
+        "prompt": prompt,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _probe_managed_message_receipt(
+    exe: list[str],
+    session_id: str,
+    *,
+    idempotency_key: str,
+    timeout: float,
+) -> dict[str, object] | None:
+    """Read an existing durable managed-message receipt without enqueueing new input."""
+    from .procutil import run_background_capture
+
+    probed = run_background_capture(
+        [*exe, "--json", "status", session_id, "--managed-message-receipt", idempotency_key],
+        timeout=timeout,
+    )
+    if probed is None or probed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(probed.stdout or "")
+    except ValueError:
+        return None
+    if (
+        isinstance(payload, dict)
+        and payload.get("found") is True
+        and payload.get("session_id") == session_id
+        and payload.get("idempotency_key") == idempotency_key
+    ):
+        return payload
+    return None
+
+
 def resume_worker_keyed(
     exe: list[str],
     session_id: str,
@@ -262,9 +324,60 @@ def resume_worker_keyed(
     policy: StartupTimeouts,
     run_startup_fn: Callable[..., subprocess.CompletedProcess[str]],
     unavailable_exc: type[Exception],
+    model: str | None = None,
+    effort: str | None = None,
 ) -> bool:
     """Deliver a continuation prompt via Bridge's durable keyed managed-message queue."""
     from .launch_debug import begin
+
+    has_pref_override = bool(model or effort)
+    if has_pref_override:
+        existing = _probe_managed_message_receipt(
+            exe,
+            session_id,
+            idempotency_key=idempotency_key,
+            timeout=min(policy.communication, policy.process),
+        )
+        if existing is not None:
+            actual_digest = existing.get("request_digest")
+            native_sid = existing.get("native_session_id")
+            expected_digests = {
+                _managed_message_request_digest(
+                    prompt,
+                    caller_id="agent-dispatch",
+                    expected_native_session_id=native_sid if isinstance(native_sid, str) else None,
+                ),
+                _managed_message_request_digest(
+                    prompt,
+                    caller_id="agent-dispatch",
+                    expected_native_session_id=None,
+                ),
+            }
+            if not isinstance(actual_digest, str) or actual_digest not in expected_digests:
+                raise unavailable_exc(
+                    f"Bridge continuation receipt {idempotency_key!r} on {session_id} has a "
+                    "mismatched payload digest (managed_message_key_conflict); "
+                    "replacement is not authorized"
+                )
+            delivery_state = existing.get("delivery_state")
+            if delivery_state in {"queued", "handoff_committed"}:
+                _ensure_continuation_recipient_awake(
+                    exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
+                    model=model, effort=effort,
+                )
+                return True
+            raise unavailable_exc(
+                f"Bridge continuation receipt {idempotency_key!r} on {session_id} ended in "
+                f"terminal state {delivery_state!r}; replacement is not authorized"
+            )
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0), model=model, effort=effort,
+        )
+        if wake != "resumed":
+            raise unavailable_exc(
+                f"Bridge resume preference verification ({wake}) failed before keyed send "
+                f"for session {session_id}; replacement is not authorized"
+            )
 
     argv = keyed_continuation_arguments(session_id, idempotency_key=idempotency_key)
 
@@ -290,6 +403,7 @@ def resume_worker_keyed(
             return False
         _ensure_continuation_recipient_awake(
             exe, session_id, policy=policy, unavailable_exc=unavailable_exc,
+            model=model, effort=effort,
         )
         return True
 
@@ -298,9 +412,10 @@ def resume_worker_keyed(
         return True
     if is_keyed_session_stopped(completed):
         wake = strict_resume_dormant_session(
-            exe, session_id, timeout=min(policy.process, 180.0),
+            exe, session_id, timeout=min(policy.process, 180.0), model=model, effort=effort,
         )
-        if wake in {"resumed", "ambiguous"}:
+        allowed_wakes = {"resumed"} if has_pref_override else {"resumed", "ambiguous"}
+        if wake in allowed_wakes:
             completed = _send_once()
             if _accept(completed):
                 return True

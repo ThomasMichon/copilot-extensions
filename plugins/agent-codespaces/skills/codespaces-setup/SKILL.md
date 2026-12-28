@@ -1,6 +1,7 @@
 ---
 name: codespaces-setup
 description: 'First-time GitHub Codespaces adoption and .copilot-extensions/agent-codespaces/config.yaml setup (split repos, devcontainers, ADO hosts). Not day-to-day ops.'
+disable-model-invocation: true
 ---
 
 # Codespaces Setup

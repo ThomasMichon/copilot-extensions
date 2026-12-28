@@ -1,6 +1,7 @@
 ---
 name: resolving-state-home
 description: 'Resolve the writable paired knowledge/state repository from a stateless harness and enforce the paired-worktree boundary for personal state.'
+disable-model-invocation: true
 ---
 
 # Resolving the state home

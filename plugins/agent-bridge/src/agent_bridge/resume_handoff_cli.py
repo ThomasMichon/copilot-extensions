@@ -83,6 +83,8 @@ def run_resume(
     worktree_only: bool = False,
     worktree_writer: dict[str, Any] | None = None,
     retained_recovery: dict[str, Any] | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> None:
     """Implementation of ``agent-bridge resume`` with singleton fallback.
 
@@ -179,6 +181,8 @@ def run_resume(
                 request_timeout=startup_request_timeout(resume=True),
                 **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),
                 **({"retained_recovery": retained_recovery} if retained_recovery is not None else {}),
+                **({"model": model} if model is not None else {}),
+                **({"effort": effort} if effort is not None else {}),
             )
             if worktree_writer is not None and (
                 result.get("session_id") != target
@@ -209,7 +213,7 @@ def run_resume(
                     print(f"[OK] Session {target} resumed ({status})")
             return
         except BridgeClientError as exc:
-            if exc.status != 404 or worktree_writer is not None:
+            if exc.status != 404 or worktree_writer is not None or model is not None or effort is not None:
                 _fail(f"Could not resume session {target}: {exc.detail}")
 
     attempts: list[tuple[str, str, str]] = [("Worktree", target, target)]

@@ -82,9 +82,14 @@ def _identity(value: object, size: int) -> bool:
 
 def validate(value: object, *, version: int = 1) -> None:
     """Validate the selected historical or recovery-aware batch layout."""
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError("unsupported snapshot batch state revision")
-    fields = {"scopes"} if version == 1 else {"scopes", "recoveries"}
+    if version == 1:
+        fields = {"scopes"}
+    elif version == 2:
+        fields = {"scopes", "recoveries"}
+    else:
+        fields = {"scopes", "recoveries", "archived_generations"}
     if not isinstance(value, dict) or set(value) != fields or (
         not isinstance(value["scopes"], list) or len(value["scopes"]) > MAX_SCOPES
     ):
@@ -100,9 +105,11 @@ def validate(value: object, *, version: int = 1) -> None:
         ):
             raise ValueError("invalid snapshot batch admission")
         scopes[row["key"]] = row
-    if version == 2:
-        from .snapshot_batch_recovery import validate_records
+    if version in (2, 3):
+        from .snapshot_batch_recovery import validate_archived_generations, validate_records
         validate_records(value["recoveries"], scopes)
+        if version == 3:
+            validate_archived_generations(value["archived_generations"])
 
 
 def validate_extension(document: Document, *, selected: bool) -> set[str]:
@@ -113,7 +120,7 @@ def validate_extension(document: Document, *, selected: bool) -> set[str]:
         raise ReplayStoreInvalid("snapshot batch reader unavailable for adopted owner")
     if not present:
         return set()
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ReplayStoreInvalid("snapshot batch reader unavailable for adopted owner")
     validate(document.get(STATE_FIELD), version=version)
     return {VERSION_FIELD, STATE_FIELD}

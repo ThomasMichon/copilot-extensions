@@ -1,6 +1,7 @@
 ---
 name: process-backlog
 description: 'Generate local Markdown logs for a backlog of unlogged Copilot sessions via a batch manifest and session-log-writer without requiring a service.'
+disable-model-invocation: true
 ---
 
 # Process Backlog (local, no service)

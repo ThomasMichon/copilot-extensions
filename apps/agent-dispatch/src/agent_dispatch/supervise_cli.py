@@ -702,6 +702,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
+    from .spawn_factories import make_local_resume
     from .supervisor import (  # type: ignore[attr-defined]
         Supervisor,
         make_embody_spawn,
@@ -962,6 +963,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
                     disposable_cli_labels=disposable_cli_labels,
                     idle_nudge_exempt_labels=idle_nudge_exempt_labels,
                     idle_nudge_interval=getattr(args, "idle_nudge_interval", None),
+                    local_resume_fn=make_local_resume(
+                        model=getattr(args, "model", None),
+                        reasoning_effort=getattr(args, "reasoning_effort", None),
+                    ),
                     wake_filter_fn=wake_filter_fn, capacity_gate=eff_capacity_gate,
                     evaluator=evaluator, redrive_fn=redrive_fn,
                     evaluator_ref=getattr(args, "evaluator_ref", None),

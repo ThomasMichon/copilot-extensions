@@ -209,7 +209,7 @@ def _require_legacy_state(root: Path | None) -> None:
 
 def _atomic_write_json(
     path: Path, data: object, *, before_replace: Callable[[], None] | None = None,
-    create_parent: bool = True,
+    create_parent: bool = True, no_clobber: bool = False,
 ) -> None:
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +226,10 @@ def _atomic_write_json(
         with _ATOMIC_REPLACE_LOCK:
             if before_replace is not None:
                 before_replace()
-            tmp.replace(path)
+            if no_clobber:
+                os.link(tmp, path)
+            else:
+                tmp.replace(path)
             if os.name != "nt":
                 try:
                     directory = os.open(path.parent, os.O_RDONLY)

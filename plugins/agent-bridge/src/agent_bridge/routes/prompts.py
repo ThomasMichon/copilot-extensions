@@ -45,6 +45,28 @@ def _managed_reject_http_error(session_id: str, exc: ValueError) -> HTTPExceptio
     return HTTPException(409, detail={"code": code})
 
 
+@router.get("/{session_id}/messages/receipt")
+async def get_managed_message_receipt(
+    session_id: str,
+    idempotency_key: str,
+    request: Request,
+    request_digest: str | None = None,
+) -> dict[str, Any]:
+    """Read an existing durable managed-message receipt without enqueueing new input."""
+    from ..managed_messages import lookup_receipt
+
+    manager: SessionManager = request.app.state.session_manager
+    try:
+        receipt = lookup_receipt(
+            manager.db, session_id, idempotency_key, expected_digest=request_digest,
+        )
+    except ValueError as exc:
+        raise _managed_reject_http_error(session_id, exc) from exc
+    if receipt is None:
+        raise HTTPException(404, detail={"code": "managed_message_receipt_missing"})
+    return receipt
+
+
 @router.post("/{session_id}/messages", status_code=202)
 async def accept_managed_message(
     session_id: str, req: ManagedMessage, request: Request, background_tasks: BackgroundTasks,

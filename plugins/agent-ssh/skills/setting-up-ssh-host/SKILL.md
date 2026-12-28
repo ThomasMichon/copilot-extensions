@@ -1,6 +1,7 @@
 ---
 name: setting-up-ssh-host
 description: 'Set up inbound Windows SSH through Microsoft Dev Tunnels via dtssh and reach WSL/loopback targets via ProxyJump as the real interactive user.'
+disable-model-invocation: true
 ---
 
 # Setting Up an SSH Host (dtssh)
