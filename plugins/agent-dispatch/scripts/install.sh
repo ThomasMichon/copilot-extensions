@@ -934,6 +934,7 @@ _ensure_uv_index() {
 # get machine` a project so it can resolve the machine registry from any CWD.
 _adopted_projects() {
     local reg home suite selector selected root="${INSTALL_DIR:-}"
+    while [[ "$root" == */ && "$root" != / ]]; do root="${root%/}"; done
     if [[ -n "${AGENT_WORKTREES_PROJECTS_YAML:-}" ]]; then
         reg="$AGENT_WORKTREES_PROJECTS_YAML"
     elif [[ -n "${AGENT_WORKTREES_HOME:-}" ]]; then
@@ -942,7 +943,10 @@ _adopted_projects() {
         return 0
     elif [[ "$root" == /*/apps/agent-dispatch ]] &&
         [[ "${root%/apps/agent-dispatch}" != "${HOME:-}/.copilot-extensions" ]]; then
-        reg="${root%/apps/agent-dispatch}/registry/projects.yaml"
+        suite="${root%/apps/agent-dispatch}"
+        [[ ! -L "$suite" ]] || return 0
+        reg="$suite/registry/projects.yaml"
+        [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 0
     else
         home="${AGENT_HOME:-${HOME:-}}"
         [[ "$home" == /* && -d "$home" && -x "$home" ]] || return 0
@@ -964,6 +968,7 @@ _adopted_projects() {
             legacy|$'legacy\n'|$'legacy\r\n') reg="$home/.agent-worktrees/projects.yaml" ;;
             *) return 0 ;;
         esac
+        [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 0
     fi
     [[ -f "$reg" ]] || return 0
     awk '

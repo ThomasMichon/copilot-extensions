@@ -42,6 +42,12 @@ def test_installer_uses_only_the_selected_default_registry(tmp_path: Path) -> No
     assert _read(tmp_path, INSTALL_DIR=str(suite / "apps" / "agent-dispatch")) == ["new-project"]
     projects.unlink()
     assert _read(tmp_path) == []
+    projects.symlink_to(legacy)
+    assert _read(tmp_path) == []
+    projects.unlink()
+    projects.parent.rmdir()
+    projects.parent.symlink_to(legacy.parent, target_is_directory=True)
+    assert _read(tmp_path) == []
     selector.write_bytes(b"new\0")
     assert _read(tmp_path) == []
     if hasattr(os, "getuid") and os.getuid() != 0:
@@ -72,6 +78,7 @@ def test_installer_preserves_explicit_and_scoped_registry_boundaries(tmp_path: P
     _projects(explicit, "explicit-project")
     scoped = str(suite / "apps" / "agent-dispatch")
     assert _read(tmp_path, INSTALL_DIR=scoped) == ["scoped-project"]
+    assert _read(tmp_path, INSTALL_DIR=scoped + "//") == ["scoped-project"]
     assert _read(tmp_path, AGENT_HOME=str(alternate)) == ["alternate-project"]
     assert _read(tmp_path, INSTALL_DIR=scoped, COPILOT_EXTENSIONS_CONTEXT="cell") == []
     assert _read(tmp_path, AGENT_WORKTREES_HOME=str(worktrees)) == ["directory-project"]
@@ -79,4 +86,9 @@ def test_installer_preserves_explicit_and_scoped_registry_boundaries(tmp_path: P
         tmp_path, AGENT_WORKTREES_HOME=str(worktrees),
         AGENT_WORKTREES_PROJECTS_YAML=str(explicit),
     ) == ["explicit-project"]
+    scoped_projects = suite / "registry" / "projects.yaml"
+    scoped_projects.unlink()
+    scoped_projects.symlink_to(explicit)
+    assert _read(tmp_path, INSTALL_DIR=scoped) == []
+    assert _read(tmp_path, AGENT_WORKTREES_PROJECTS_YAML=str(scoped_projects)) == ["explicit-project"]
     assert _read(tmp_path, AGENT_WORKTREES_PROJECTS_YAML=str(explicit.with_suffix(".absent"))) == []
