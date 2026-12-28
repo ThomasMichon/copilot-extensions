@@ -1058,3 +1058,70 @@ def test_startup_readiness_waiter_refused_after_retirement_fence_activates(
             assert live_state.count_exact_pending_live_messages(tmp_db, "s-ready") == 0
 
     asyncio.run(exercise())
+
+
+def test_incarnation_change_clears_stale_subagents_while_heartbeat_preserves_them_and_preflight_protects_host_and_budget(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Crash/resume incarnation change clears stale _ACTIVE_SUBAGENTS; same-PID heartbeat keeps them.
+    _register_live(
+        tmp_db, session_id="s-crash", worktree_id="wt-crash",
+        pid=1001, started_at=1700000000.0, turn_state="idle",
+    )
+    live_state.record_live_subagent_events(
+        "s-crash", [{"id": "sub-c1", "type": "subagent.started", "agentId": "orphan-sub"}],
+    )
+    assert live_state.active_live_subagents("s-crash") == ["orphan-sub"]
+    # Ordinary heartbeat with same pid/start preserves active subagent.
+    assert live_state.register_live_session_fenced(
+        tmp_db, "s-crash", machine="box-local", cwd="/tmp/wt-crash", worktree_id="wt-crash",
+        repo="example", branch="worktree/wt-crash", pid=1001, role="worker",
+        now=time.time(), process_started_at=1700000000.0,
+    ) == "live"
+    assert live_state.active_live_subagents("s-crash") == ["orphan-sub"]
+    # Simulate dead prior process (expired) resumed under a new process incarnation (pid=2002).
+    tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='s-crash'")
+    assert live_state.register_live_session_fenced(
+        tmp_db, "s-crash", machine="box-local", cwd="/tmp/wt-crash", worktree_id="wt-crash",
+        repo="example", branch="worktree/wt-crash", pid=2002, role="worker",
+        now=time.time(), process_started_at=1700000500.0,
+    ) == "live"
+    assert live_state.active_live_subagents("s-crash") == []
+
+    # 2. Standalone Host + absent mux refuses via dry_run=True preflight without invoking mutating end-session.
+    _register_live(tmp_db, session_id="s-host", worktree_id="wt-host", turn_state="idle")
+    monkeypatch.setattr(
+        live_end, "_observe_matching_standalone_hosts", lambda *_a: ([(8888, "b8888")], True),
+    )
+    invocations: list[bool] = []
+
+    async def record_wt(**kw: Any) -> dict[str, Any]:
+        invocations.append(bool(kw["dry_run"]))
+        return {"ok": True, "dry_run": kw["dry_run"], "already_gone": True, "method": "already_gone"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", record_wt)
+    with TestClient(_make_app(tmp_db)) as api:
+        r = api.post("/api/v1/live-sessions/s-host/end/exact", json={"worktree_id": "wt-host"})
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "native_end_owner_unsupported"
+    assert invocations == [True]  # Only read-only preflight ran; mutating dry_run=False never ran!
+
+    # 3. Exhausted request deadline refuses before invoking agent-worktrees.
+    monkeypatch.setattr(live_end, "_observe_matching_standalone_hosts", lambda *_a: ([], True))
+    monkeypatch.setattr(live_end, "_LIVE_END_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(side_effect=AssertionError("must not invoke end-session after deadline expired")),
+    )
+    with TestClient(_make_app(tmp_db)) as api:
+        expired = api.post("/api/v1/live-sessions/s-host/end/exact", json={"worktree_id": "wt-host"})
+    assert expired.status_code == 409
+    assert expired.json()["detail"]["code"] == "native_end_lifecycle_busy"
+
+    # 4. Transcript OSError fails closed in live_exact_end_state.
+    tx = tmp_path / "session-state" / "s-err"
+    tx.mkdir(parents=True, exist_ok=True)
+    (tx / "events.jsonl").write_text(json.dumps({"type": "session.start"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
+    assert live_state.transcript_busy_reason("s-err") == "transcript unreadable"

@@ -132,8 +132,12 @@ class TranscriptFold:
                     if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
                         if not subagent:
                             self._busy = etype in _BUSY_EVENT_TYPES
+        except FileNotFoundError:
+            if not self._saw_any:
+                return None
+            return "transcript unreadable"
         except OSError:
-            return None
+            return "transcript unreadable"
         if trailing_incomplete:
             return "incomplete trailing transcript record"
         if not self._saw_any:

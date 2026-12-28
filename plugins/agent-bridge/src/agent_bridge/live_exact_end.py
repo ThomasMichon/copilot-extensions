@@ -572,11 +572,86 @@ async def _retire_live_exact(
             request, db, row, session_id, if_idle=if_idle, verb=verb, now=now, deadline=deadline,
         )
 
-        standalone_hosts, host_obs_complete = await asyncio.to_thread(
-            _observe_matching_standalone_hosts, session_id, norm_cwd,
-        )
-        project = await _resolve_local_project(request, worktree_id, row)
-        rem = max(1.0, deadline - asyncio.get_running_loop().time())
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Request deadline expired before observing standalone hosts for {session_id}",
+            )
+        try:
+            standalone_hosts, host_obs_complete = await asyncio.wait_for(
+                asyncio.to_thread(_observe_matching_standalone_hosts, session_id, norm_cwd),
+                timeout=rem,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Standalone host observation timed out for {session_id}",
+            ) from exc
+
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Request deadline expired before resolving project for {worktree_id}",
+            )
+        try:
+            project = await asyncio.wait_for(
+                _resolve_local_project(request, worktree_id, row),
+                timeout=rem,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Project discovery timed out for {worktree_id}",
+            ) from exc
+
+        # When standalone Host presence is live or unverified, run a read-only preflight
+        # first so an absent-mux target refuses BEFORE any Stop marker or snapshot mutation.
+        if not dry_run and (standalone_hosts or not host_obs_complete):
+            rem = deadline - asyncio.get_running_loop().time()
+            if rem <= 0:
+                raise _refuse(
+                    verb,
+                    "native_end_lifecycle_busy",
+                    f"Request deadline expired before dry-run host preflight for {session_id}",
+                )
+            preflight = await _invoke_worktrees_end_session(
+                project=project,
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=True,
+                force=force,
+                timeout=rem,
+            )
+            if preflight.get("ok") is not True:
+                raw_code = str(preflight.get("code") or "native_end_unconfirmed")
+                err_msg = str(preflight.get("error") or raw_code)
+                raise _refuse(
+                    verb, raw_code, err_msg, status=502 if raw_code == "native_end_unconfirmed" else 409,
+                )
+            if bool(preflight.get("already_gone", False)):
+                raise _refuse(
+                    verb,
+                    "native_end_owner_unsupported" if standalone_hosts else "native_end_owner_unavailable",
+                    (
+                        f"Session {session_id} is held by a live standalone Session Host outside a local mux session"
+                        if standalone_hosts
+                        else "Standalone Session Host inventory is incomplete; cannot confirm absence"
+                    ),
+                )
+
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            raise _refuse(
+                verb,
+                "native_end_lifecycle_busy",
+                f"Request deadline expired before invoking agent-worktrees for {session_id}",
+            )
         wt_result = await _invoke_worktrees_end_session(
             project=project,
             worktree_id=worktree_id,

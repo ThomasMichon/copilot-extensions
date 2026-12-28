@@ -150,9 +150,26 @@ def register_live_session_fenced(
     """Run ``db.register_live_session`` coordinated with active retirement fences."""
     worktree_id = kwargs.get("worktree_id")
     wt_str = worktree_id if isinstance(worktree_id, str) and worktree_id else None
+    new_pid = kwargs.get("pid")
+    new_started = kwargs.get("process_started_at")
     with live_registration_guard(session_id, wt_str):
         raise_if_live_end_fenced(session_id=session_id, worktree_id=wt_str)
-        return db.register_live_session(session_id, **kwargs)
+        prior = get_live_session_exact(db, session_id)
+        status = db.register_live_session(session_id, **kwargs)
+        if status == "live" and prior is not None:
+            prior_pid = prior.get("pid")
+            prior_started = prior.get("process_started_at")
+            incarnation_changed = (
+                (isinstance(new_pid, int) and isinstance(prior_pid, int) and new_pid != prior_pid)
+                or (
+                    isinstance(new_started, (int, float))
+                    and isinstance(prior_started, (int, float))
+                    and abs(float(new_started) - float(prior_started)) >= PROCESS_START_TOLERANCE_SECONDS
+                )
+            )
+            if incarnation_changed:
+                clear_live_subagents(session_id)
+        return status
 
 
 def record_live_subagent_events(
@@ -429,8 +446,10 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                 if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
                     if not subagent:
                         busy = etype in _BUSY_EVENT_TYPES
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError:
+        return "transcript unreadable"
     if trailing_incomplete:
         return "incomplete trailing transcript record"
     if not saw_any:

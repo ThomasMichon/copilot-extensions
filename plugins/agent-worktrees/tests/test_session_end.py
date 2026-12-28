@@ -160,6 +160,11 @@ def _wire_live_mux(
         lambda pid: copilot_start if (pid == copilot_pid and state["alive"]) else None,
     )
     monkeypatch.setattr(
+        locks,
+        "pid_alive",
+        lambda pid: bool(pid == copilot_pid and state["alive"]),
+    )
+    monkeypatch.setattr(
         psmux_restore_store,
         "record_explicit_stop",
         lambda wid, **kw: state["stop_intents"].append((wid, kw)),
@@ -766,3 +771,22 @@ def test_stale_finalize_lock_warning_goes_to_stderr_in_json_mode(
     payload = json.loads(captured.out)
     assert payload["ok"] is True
     assert payload["method"] == "hard"
+
+
+def test_transcript_read_oserror_fails_closed_instead_of_allowing_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.session_end_helpers import TranscriptFold
+
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n"
+        + json.dumps({"type": "subagent.started", "agentId": "sub-io"}) + "\n",
+        encoding="utf-8",
+    )
+    fold = TranscriptFold(events_path)
+    assert fold.refresh() == "active background sub-agent in transcript"
+    # Subsequent OSError on stat/open must fail closed rather than discarding busyness.
+    monkeypatch.setattr(Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
+    assert fold.refresh() == "transcript unreadable"
