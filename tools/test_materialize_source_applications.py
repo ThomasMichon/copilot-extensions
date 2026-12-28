@@ -665,6 +665,41 @@ def emitted_machines(candidate: Path) -> Path:
 
 
 @pytest.fixture
+def emitted_mcp(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-mcp")
+
+
+def test_mcp_relocation_keeps_headed_driver_separate(
+    candidate: Path, emitted_mcp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-mcp"
+    emitted_mcp.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    manifest = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    project = manifest["project"]
+    assert project["optional-dependencies"]["headed"] == ["agent-copilot-driver-core"]
+    assert "agent-copilot-driver-core" not in project["dependencies"]
+    assert "agent-procutil[retirement-custody]" in project["dependencies"]
+    assert set(manifest["tool"]["uv"]["sources"]) == {
+        "agent-copilot-driver-core", "agent-procutil", "agent-repository-policy",
+        "agent-single-instance-lease", "agent-zdd",
+    }
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_mcp/decorators/harness.js",
+            "agent_mcp/incoming-contract.json",
+            "configuration_layers/__init__.py",
+            "credential_relay/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_remote_driver/", "repository_policy/", "agent_procutil/")) for name in names)
+
+
+@pytest.fixture
 def emitted_vault(candidate: Path) -> Path:
     fleet = candidate / "fleet-manager/pyproject.toml"
     shutil.copyfile(ROOT / "fleet-manager/pyproject.toml", fleet)
@@ -1109,7 +1144,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
     "emitted_dispatch", "emitted_machines", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
-    "emitted_vault",
+    "emitted_vault", "emitted_mcp",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -1121,8 +1156,10 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
 
         monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
         retained = source_application_embedding._retained_source_closure
+        # The separately retained Driver also points at procutil in the MCP fixture.
+        omitted = {"agent-procutil", "agent-zdd", "agent-copilot-driver-core"}
         monkeypatch.setattr(source_application_embedding, "_retained_source_closure",
-                            lambda *args: retained(*args) - {"agent-procutil", "agent-zdd"})
+                            lambda *args: retained(*args) - omitted)
     emitted: Path = request.getfixturevalue(emitter)
     relocated = tmp_path / emitted.name
     emitted.rename(relocated)
@@ -1213,6 +1250,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
     ("agent-machines", "emitted_machines", "QUALIFY_MACHINES_SOURCE_STAGE"),
+    ("agent-mcp", "emitted_mcp", "QUALIFY_MCP_SOURCE_STAGE"),
     ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
     ("agent-remote-driver", "emitted_remote_driver", "QUALIFY_REMOTE_DRIVER_SOURCE_STAGE"),
     ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
@@ -1373,6 +1411,32 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert local.returncode == 0, local.stderr
+    if name == "agent-mcp":
+        base = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c",
+             "from importlib.util import find_spec; assert find_spec('agent_remote_driver') is None"],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert base.returncode == 0, base.stderr
+        headed = home / "headed-env"
+        extra_environment = {**environment, "UV_PROJECT_ENVIRONMENT": str(headed)}
+        synced = processes.run(
+            [uv, "sync", "--project", str(slot), "--python", str(slot / ".venv/bin/python"),
+             "--no-dev", "--extra", "headed"],
+            cwd=home, env=extra_environment, text=True, deadline=time.monotonic() + 120,
+        )
+        assert synced.returncode == 0, synced.stderr
+        import_only = processes.run(
+            [str(headed / "bin/python"), "-I", "-c", (
+                "from importlib.metadata import distribution; from pathlib import Path; "
+                "from agent_remote_driver.headed import launcher; "
+                "owner = distribution('agent-copilot-driver-core'); "
+                "assert Path(launcher.__file__).resolve() == "
+                "Path(owner.locate_file('agent_remote_driver/headed/launcher.py')).resolve()"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert import_only.returncode == 0, import_only.stderr
     if name == "agent-remote-driver":
         local = processes.run(
             [str(slot / ".venv/bin/python"), "-I", "-c", (

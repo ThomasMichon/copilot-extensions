@@ -764,7 +764,7 @@ project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
 The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
-`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-machines`, `agent-pull-requests`,
+`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`, `agent-pull-requests`,
 `agent-remote-driver`, `agent-ssh`, and `agent-vault`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
@@ -784,6 +784,8 @@ as a separate source distribution: receiving-policy archives and Session Host bu
 use its installed license metadata. Remote Driver keeps its SDK dependency optional.
 Machines retains its noneditable flat `agent-installation-context` distribution
 instead of copying its top-level modules into the application package layout.
+MCP retains the Driver core and its source closure as separate distributions
+so the `headed` extra does not make Driver imports available to base installs.
 Vault keeps the installer process owner's `retirement-custody` extra and
 its own credential helper and extension entry points.
 Containers keeps its SSH provider implementation's optional `provider-exec` extra separate from the base install.
