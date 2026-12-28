@@ -188,9 +188,10 @@ Keep `fleet-steward-ledger` focused on steward prose and governance — themes,
 root goals, next steps, analyzed dependencies, blocking info, grants/holds,
 threads, and steers — rather than reimplementing mechanical process/turn/mux
 state tracking. All idle, turn, live, status, and mux readings come fresh from
-`agent-worktrees` and `agent-bridge` (with mux presence treated strictly as
-*alive*, never *busy*, and read-only mux scanning used when turn state is
-unset or in doubt). Consumer adapters should carry only assertiveness
+`agent-worktrees` and `agent-bridge` (requiring current core-service liveness
+evidence separately from busy state, never equating mux or cache presence with
+busy or live work, and using read-only mux scanning when turn state is unset or
+in doubt). Consumer adapters should carry only assertiveness
 overrides (such as drive posture, standing grants/holds, and capacity bounds)
 and venue-specific inventory (such as extra hosts or services to manage), not
 custom state management duplicating these defaults.

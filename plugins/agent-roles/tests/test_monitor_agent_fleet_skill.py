@@ -968,12 +968,14 @@ def test_alive_vs_busy_core_ownership_and_direct_prompt_read_protocol() -> None:
 
     for term in (
         "Alive is not busy; read fresh state from core services.",
+        "Require current core-service liveness evidence separately from busy/idle turn state",
         "Prompt directly and read responses directly — no ping-backs.",
     ):
         assert term in skill, term
 
     for term in (
-        "mux presence proves only that the agent process is *alive*, not that it is *busy*",
+        "fleet caches retain dormant/finalized rows and Worktrees retains failed mux panes",
+        "Require current core-service liveness evidence separately from busy/idle turn state",
         "inspect the mux pane read-only for final status",
         "Core-service ownership of runtime state:",
         "Do not build parallel runtime state machines in `fleet-steward-ledger` or consumer adapters",
@@ -990,6 +992,7 @@ def test_alive_vs_busy_core_ownership_and_direct_prompt_read_protocol() -> None:
     for term in (
         "The ledger tracks steward prose; core services own fresh runtime state.",
         "All idle, turn, live, status, and mux readings come fresh from `agent-worktrees` and `agent-bridge`",
+        "requiring current core-service liveness evidence separately from busy state",
         "Consumer adapters should carry only assertiveness overrides",
     ):
         assert term in ledger_ref, term

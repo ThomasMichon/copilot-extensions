@@ -64,12 +64,14 @@ deadline are unobserved, not empty or offline.
 
 Live work is rows whose derived `state == "active"`. Do not use lifecycle
 `status == "active"`, a nonempty `live_session_ids`, `--glance`, or mux
-presence alone as proof of busy work: mux presence proves only that the agent
-process is *alive*, not that it is *busy* (an agent loaded in a mux pane can be
-sitting idle, paused at a continuation limit, or stopped on an error). Read
-fresh idle/active/turn/mux status directly from `agent-bridge` and
-`agent-worktrees`, and inspect the mux pane read-only for final status whenever
-turn state is unset, unregistered, or in doubt. Keep each row's `live_rest`,
+presence alone as proof of liveness or busy work: fleet caches retain
+dormant/finalized rows and Worktrees retains failed mux panes, so presence can
+misclassify dead or idle agents as live/busy (an agent loaded in a mux pane can
+also be sitting idle, paused at a continuation limit, or stopped on an error).
+Require current core-service liveness evidence separately from busy/idle turn
+state from `agent-bridge` and `agent-worktrees`, and inspect the mux pane
+read-only for final status whenever turn state is unset, unregistered, or in
+doubt. Keep each row's `live_rest`,
 `fact_provenance` and `observed_at`, and each read's `availability` and
 `projection.observed_at`, so busy, live-idle, awaiting-operator and saved work
 stay distinct. Count a paired sibling (shared `pair_id`) or a session that
@@ -158,14 +160,16 @@ When the selected Bridge client/service has a documented no-wake read path:
 ```
 
 **Core-service ownership of runtime state:** `agent-bridge list --fleet --json`
-(`live: true`, `status: "running"`) and open mux panes indicate only that a
-session is *alive*, not *busy*. Obtain fresh idle/active, `turn_state`,
-`last_activity_at`, and mux status from the core `agent-bridge` and
-`agent-worktrees` services (and scan the mux pane read-only for final status
-when turn state is `null`, unregistered, or in doubt). Do not build parallel
-runtime state machines in `fleet-steward-ledger` or consumer adapters: the
-ledger tracks steward prose (themes, next steps, analyzed dependencies,
-blocking info), while live runtime state comes fresh from core services.
+(`live: true`, `status: "running"`) and open mux panes do not prove busy work
+and can even misclassify dead or finalized sessions when cached rows or failed
+mux panes persist. Require current core-service liveness evidence separately
+from busy/idle turn state (`turn_state`, `last_activity_at`, and mux status)
+from the core `agent-bridge` and `agent-worktrees` services (and scan the mux
+pane read-only for final status when turn state is `null`, unregistered, or in
+doubt). Do not build parallel runtime state machines in `fleet-steward-ledger`
+or consumer adapters: the ledger tracks steward prose (themes, next steps,
+analyzed dependencies, blocking info), while live runtime state comes fresh
+from core services.
 
 **Central fleet status caches (sync into the ledger every tick):** both
 `agent-worktrees` (`worktree-status-cache.sqlite3`, queried passively via
