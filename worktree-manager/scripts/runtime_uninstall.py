@@ -425,11 +425,11 @@ def _same_root_path(recorded: object, expected: Path) -> bool:
     if not isinstance(recorded, str) or not recorded or "\x00" in recorded:
         return False
     candidate = Path(recorded)
-    if candidate == expected:
+    if str(candidate) == str(expected):
         return True
     if os.name != "nt":
         return False
-    return _strip_windows_extended_path(candidate) == _strip_windows_extended_path(expected)
+    return str(_strip_windows_extended_path(candidate)) == str(_strip_windows_extended_path(expected))
 
 
 def _read_frontdoor_proof(root: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:

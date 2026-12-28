@@ -11,7 +11,7 @@ from types import ModuleType
 from typing import Any, Literal
 import uuid
 
-from ._windows_paths import same_extended_path, strip_extended_path
+from ._windows_paths import extended_path_key, same_extended_path, strip_extended_path
 
 SELECTORS = ("current-version", "last-known-good")
 Disposition = Literal["commit", "rollback", "resume"]
@@ -107,7 +107,7 @@ def _recover_selector_receipts(
     publication: ModuleType, resume_cutover: Callable[[], bool], *, commit_only: bool,
 ) -> Disposition:
     context_workspace, bound, entries = _read_selector_context(workspace, publication)
-    if strip_extended_path(bound) != strip_extended_path(root):
+    if extended_path_key(bound) != extended_path_key(root):
         raise ValueError("Manager selector recovery context changed")
     paths = {name: bound / name for name in SELECTORS}
     if set(entries) != set(paths.values()):
@@ -118,7 +118,7 @@ def _recover_selector_receipts(
         if (state is None) != (original is None) or (
             original is not None and (
                 backup is None
-                or strip_extended_path(backup) != strip_extended_path(context_workspace / f"before.{SELECTORS.index(name)}")
+                or extended_path_key(backup) != extended_path_key(context_workspace / f"before.{SELECTORS.index(name)}")
                 or state.digest != original.digest or state.size != original.size
             )
         ):

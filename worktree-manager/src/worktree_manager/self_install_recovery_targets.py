@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from ._windows_paths import same_extended_path, strip_extended_path
+from ._windows_paths import extended_path_key, same_extended_path
 
 MANAGER_COMMANDS = ("worktree-manager", "worktree-manager-install")
 _LAUNCHER_SUFFIXES = ("", ".cmd", ".ps1", ".sh")
@@ -58,9 +58,9 @@ def pending_installation(
     check_parents: Callable[[Path], None],
 ) -> tuple[Path, dict[Path, dict[str, Any]]]:
     records: dict[Path, dict[str, Any]] = {}
-    roots: dict[Path, Path] = {}
-    supported_keys = {strip_extended_path(item) for item in supported}
-    requested_key = strip_extended_path(requested)
+    roots: dict[str, Path] = {}
+    supported_keys = {extended_path_key(item) for item in supported}
+    requested_key = extended_path_key(requested)
     for path in targets:
         _, record = load_journal(path, publication)
         if not record:
@@ -69,11 +69,11 @@ def pending_installation(
         if not isinstance(raw_root, str) or not raw_root or "\x00" in raw_root:
             raise ValueError("Manager launcher journal names an unsupported installation root")
         root = Path(raw_root)
-        root_key = strip_extended_path(root)
+        root_key = extended_path_key(root)
         if root_key not in supported_keys:
             raise ValueError("Manager launcher journal names an unsupported installation root")
         check_parents(root / "current-version")
-        if strip_extended_path(root.resolve(strict=True)) != root_key or not root.is_dir():
+        if extended_path_key(root.resolve(strict=True)) != root_key or not root.is_dir():
             raise ValueError("Manager launcher journal installation is indirect")
         roots.setdefault(root_key, requested if root_key == requested_key else root)
         records[path] = record

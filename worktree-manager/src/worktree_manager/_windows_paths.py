@@ -44,16 +44,21 @@ def strip_extended_path(path: _PathT) -> _PathT:
     return path
 
 
+def extended_path_key(path: PurePath) -> str:
+    """Return a case-preserving path string with canonical Windows ``\\?\\`` stripped."""
+    return str(strip_extended_path(path))
+
+
 def same_extended_path(recorded: object, expected: PurePath) -> bool:
-    """Compare a serialized path string against *expected*, normalizing Windows ``\\?\\``."""
+    """Compare a serialized path string against *expected*, normalizing only Windows ``\\?\\``."""
     if not isinstance(recorded, str) or not recorded or "\x00" in recorded:
         return False
     candidate = type(expected)(recorded)
-    if candidate == expected:
+    if str(candidate) == str(expected):
         return True
     if not isinstance(expected, PureWindowsPath):
         return False
-    return strip_extended_path(candidate) == strip_extended_path(expected)
+    return extended_path_key(candidate) == extended_path_key(expected)
 
 
 def sqlite_file_uri(

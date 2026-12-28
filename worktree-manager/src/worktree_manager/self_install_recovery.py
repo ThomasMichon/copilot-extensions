@@ -19,7 +19,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 import uuid
 
-from ._windows_paths import same_extended_path, strip_extended_path
+from ._windows_paths import extended_path_key, same_extended_path
 from .self_install_frontdoor_files import open_transaction_stage
 from .self_install_selector_recovery import Disposition, SELECTORS, selector_disposition
 
@@ -620,7 +620,7 @@ class FrontdoorTransaction:
     def _proven_linked_original(self, path: Path, original: Any) -> bool:
         from .self_install import local_bin
 
-        if self.root is None or strip_extended_path(path.parent) != strip_extended_path(local_bin()):
+        if self.root is None or extended_path_key(path.parent) != extended_path_key(local_bin()):
             return False
         proof = self.root / ".manager-frontdoors.json"
         state = self.publication.state_path(proof, private=True, max_bytes=64 << 10)
@@ -884,7 +884,7 @@ def settle_pending_manager_publication(
         return None
     if any(record.get("project_attempt") != project_attempt for record in records.values()) or (
         recover_generation is not None and (
-            strip_extended_path(bound_root) != strip_extended_path(root)
+            extended_path_key(bound_root) != extended_path_key(root)
             or any(record.get("generation") != recover_generation for record in records.values())
         )
     ):
@@ -898,7 +898,7 @@ def settle_pending_manager_publication(
                 load_journal=_load_journal, check_parents=check_provider_registry_parents,
             )
             if (
-                strip_extended_path(actual_root) != strip_extended_path(bound_root)
+                extended_path_key(actual_root) != extended_path_key(bound_root)
                 or local_pending_targets(bound_root, check_provider_registry_parents) != extra
                 or {path: record for path, record in all_records.items() if path in seed} != records
                 or seed != targets and any(path in targets for path in all_records)
@@ -922,7 +922,7 @@ def settle_pending_manager_publication(
             def cold_takeover(refused: _UnreadyCutover) -> bool:
                 if (
                     authorize_cold_takeover is None
-                    or strip_extended_path(bound_root) != strip_extended_path(root)
+                    or extended_path_key(bound_root) != extended_path_key(root)
                     or refused.endpoint is None
                 ):
                     return False
@@ -936,7 +936,7 @@ def settle_pending_manager_publication(
                 pending.settle(record_settlement, "reconciled")
                 pending.discard()
     if pending.resumed and (
-        strip_extended_path(bound_root) != strip_extended_path(root) or pending.generation != incoming
+        extended_path_key(bound_root) != extended_path_key(root) or pending.generation != incoming
     ):
         generation = pending.generation
         assert generation is not None
@@ -950,7 +950,7 @@ def settle_pending_manager_publication(
         previous = generation
     if recover_generation is not None and pending.has_rollback([*targets, *extra]):
         raise ValueError("Manager recovery left frontdoor custody unsettled")
-    return (before, previous) if strip_extended_path(bound_root) == strip_extended_path(root) else None
+    return (before, previous) if extended_path_key(bound_root) == extended_path_key(root) else None
 
 
 def _verified_recovery_slot(runtime: ModuleType, root: Path, generation: object) -> Path:

@@ -39,8 +39,10 @@ def test_same_extended_path_normalizes_canonical_windows_prefixes() -> None:
     assert same_extended_path(str(extended), plain)
     assert same_extended_path(str(plain), extended)
     assert same_extended_path(str(extended), extended)
-    assert same_extended_path(r"\\?\c:\users\ALICE\.local\bin\worktree-manager.cmd", plain)
     assert same_extended_path("//?/C:/Users/alice/.local/bin/worktree-manager.cmd", plain)
+    # Case-distinct spellings stay fail-closed for case-sensitive Windows directories.
+    assert not same_extended_path(r"\\?\C:\Users\ALICE\.local\bin\worktree-manager.cmd", plain)
+    assert not same_extended_path(r"C:\Users\ALICE\.local\bin\worktree-manager.cmd", plain)
 
     unc_plain = PureWindowsPath(r"\\server\share\apps\worktree-manager")
     unc_ext = PureWindowsPath(r"\\?\UNC\server\share\apps\worktree-manager")
@@ -424,5 +426,69 @@ def test_real_selector_context_and_receipts_settle_across_mixed_extended_prefixe
         assert caller_target.read_bytes() == b"@echo old\r\n"
         assert (plain_root / "current-version").read_bytes() == old_bytes
         assert (plain_root / "last-known-good").read_bytes() == old_bytes
+
+
+def test_pending_installation_does_not_substitute_case_distinct_requested_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Case-distinct installation roots must never be folded onto the requested
+    root under case-preserving comparison (protects Windows case-sensitive dirs)."""
+    requested = PureWindowsPath(r"C:\apps\manager")
+    recorded_owner = PureWindowsPath(r"C:\apps\Manager")
+    target = PureWindowsPath(r"C:\Users\alice\.local\bin\worktree-manager.cmd")
+    fake_record = {
+        "schema": recovery._ESCROW_SCHEMA,
+        "target": str(target),
+        "backup": None,
+        "original": None,
+        "root": str(recorded_owner),
+        "generation": "0.20.80-dev1",
+    }
+
+    class _FakePath(PureWindowsPath):
+        def resolve(self, *, strict: bool = False) -> _FakePath:
+            _ = strict
+            return self
+
+        def is_dir(self) -> bool:
+            return True
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, PureWindowsPath) and str(self) == str(other)
+
+        def __hash__(self) -> int:
+            return hash(str(self))
+
+    monkeypatch.setattr(targets, "Path", _FakePath)
+    fake_requested = _FakePath(str(requested))
+    fake_owner = _FakePath(str(recorded_owner))
+    fake_target = _FakePath(str(target))
+    assert len({fake_requested, fake_owner}) == 2
+
+    # When only the differently-cased requested root is supported, reject the journal.
+    with pytest.raises(ValueError, match="unsupported installation root"):
+        targets.pending_installation(
+            fake_requested,  # type: ignore[arg-type]
+            [fake_target],  # type: ignore[list-item]
+            {fake_requested},  # type: ignore[arg-type]
+            runtime._runtime_component("versioned_runtime_publication"),
+            load_journal=lambda _p, _pub: (object(), fake_record),
+            check_parents=lambda _p: None,
+        )
+
+    # Even if both roots are in supported, preserve the exact recorded owner root
+    # rather than substituting fake_requested.
+    bound_root, records = targets.pending_installation(
+        fake_requested,  # type: ignore[arg-type]
+        [fake_target],  # type: ignore[list-item]
+        {fake_requested, fake_owner},  # type: ignore[arg-type]
+        runtime._runtime_component("versioned_runtime_publication"),
+        load_journal=lambda _p, _pub: (object(), fake_record),
+        check_parents=lambda _p: None,
+    )
+    assert str(bound_root) == str(recorded_owner)
+    assert str(bound_root) != str(requested)
+    assert list(records) == [fake_target]
+
 
 
