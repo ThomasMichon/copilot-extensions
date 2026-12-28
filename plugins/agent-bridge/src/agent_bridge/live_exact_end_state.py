@@ -24,11 +24,15 @@ if TYPE_CHECKING:
 _FENCE_LOCK = threading.Lock()
 _SESSION_FENCES: dict[str, int] = {}
 _WORKTREE_FENCES: dict[str, int] = {}
+_CUSTODY_LOCKS_GUARD = threading.Lock()
+_CUSTODY_LOCKS: dict[str, threading.RLock] = {}
 
 _SUBAGENT_LOCK = threading.Lock()
 _ACTIVE_SUBAGENTS: dict[str, set[str]] = {}
+_SEEN_SUBAGENT_EVENT_IDS: dict[str, set[str]] = {}
+_SEEN_SUBAGENT_ORDER: dict[str, list[str]] = {}
+_MAX_SEEN_SUBAGENT_IDS = 4096
 
-_TRANSCRIPT_TAIL_BYTES = 262_144
 _BUSY_EVENT_TYPES = frozenset({
     "user.message",
     "assistant.turn_start",
@@ -94,20 +98,48 @@ def live_end_fence_scope(session_id: str, worktree_id: str) -> Iterator[None]:
                 _WORKTREE_FENCES[worktree_id] = wc
 
 
-def record_live_subagent_events(session_id: str, raw_events: list[dict[str, Any]]) -> None:
+@contextlib.contextmanager
+def live_inbox_custody_guard(session_id: str) -> Iterator[None]:
+    """Coordinate inbox poll/begin custody writes with retirement fence and custody checks."""
+    with _CUSTODY_LOCKS_GUARD:
+        lock = _CUSTODY_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.RLock()
+            _CUSTODY_LOCKS[session_id] = lock
+    with lock:
+        yield
+
+
+def record_live_subagent_events(
+    session_id: str,
+    raw_events: list[dict[str, Any]],
+    *,
+    already_seen: frozenset[str] = frozenset(),
+) -> None:
     """Track active background sub-agents observed on represented SDK event batches."""
     if not session_id or not raw_events:
         return
     with _SUBAGENT_LOCK:
         active = _ACTIVE_SUBAGENTS.get(session_id)
+        seen = _SEEN_SUBAGENT_EVENT_IDS.setdefault(session_id, set())
+        order = _SEEN_SUBAGENT_ORDER.setdefault(session_id, [])
         for ev in raw_events:
+            eid = ev.get("id")
+            if isinstance(eid, str) and eid:
+                if eid in already_seen or eid in seen:
+                    continue
+                seen.add(eid)
+                order.append(eid)
+                while len(order) > _MAX_SEEN_SUBAGENT_IDS:
+                    seen.discard(order.pop(0))
             etype = ev.get("type")
             raw_data = ev.get("data")
             data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
             sub_id = ev.get("agentId") or data.get("agentId")
             call_id = data.get("toolCallId")
+            subagent = bool(sub_id or data.get("parentToolCallId"))
             if etype == "subagent.started":
-                marker = str(sub_id or call_id or ev.get("id") or "")
+                marker = str(sub_id or call_id or eid or "")
                 if marker:
                     if active is None:
                         active = set()
@@ -120,7 +152,7 @@ def record_live_subagent_events(session_id: str, raw_events: list[dict[str, Any]
                 if not active:
                     _ACTIVE_SUBAGENTS.pop(session_id, None)
                     active = None
-            elif etype == "session.shutdown":
+            elif etype == "session.shutdown" and not subagent:
                 _ACTIVE_SUBAGENTS.pop(session_id, None)
                 active = None
 
@@ -134,6 +166,8 @@ def active_live_subagents(session_id: str) -> list[str]:
 def clear_live_subagents(session_id: str) -> None:
     with _SUBAGENT_LOCK:
         _ACTIVE_SUBAGENTS.pop(session_id, None)
+        _SEEN_SUBAGENT_EVENT_IDS.pop(session_id, None)
+        _SEEN_SUBAGENT_ORDER.pop(session_id, None)
 
 
 def get_live_session_exact(db: Database, session_id: str) -> dict[str, Any] | None:
@@ -249,87 +283,85 @@ def _session_state_dir() -> Path:
 
 
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
-    """Corroborate busyness from Copilot's local transcript tail (never proves idle alone)."""
+    """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else _session_state_dir()
     events_path = root / session_id / "events.jsonl"
     try:
         if not events_path.is_file():
             return None
-        size = events_path.stat().st_size
+        open_tools: set[str] = set()
+        open_subagents: set[str] = set()
+        pending_permissions: set[str] = set()
+        pending_inputs: set[str] = set()
+        busy = False
+        saw_any = False
         with events_path.open("rb") as handle:
-            if size > _TRANSCRIPT_TAIL_BYTES:
-                handle.seek(size - _TRANSCRIPT_TAIL_BYTES)
-                handle.readline()
-            raw_lines = handle.read().decode("utf-8", errors="replace").splitlines()
+            for raw_line in handle:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                saw_any = True
+                etype = ev.get("type")
+                raw_data = ev.get("data")
+                data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                sub_id = ev.get("agentId") or data.get("agentId")
+                subagent = bool(sub_id or data.get("parentToolCallId"))
+                if etype in _BOUNDARY_EVENT_TYPES and not subagent:
+                    open_tools.clear()
+                    open_subagents.clear()
+                    pending_permissions.clear()
+                    pending_inputs.clear()
+                    busy = False
+                call_id = data.get("toolCallId")
+                req_id = data.get("requestId")
+                if etype == "subagent.started":
+                    marker = str(sub_id or call_id or ev.get("id") or "")
+                    if marker:
+                        open_subagents.add(marker)
+                elif etype in {"subagent.completed", "subagent.failed"}:
+                    for key in (sub_id, call_id):
+                        if key:
+                            open_subagents.discard(str(key))
+                elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+                    if data.get("toolName") == "ask_user" and not subagent:
+                        pending_inputs.add(call_id)
+                    else:
+                        open_tools.add(call_id)
+                elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
+                    open_tools.discard(call_id)
+                    pending_inputs.discard(call_id)
+                elif etype == "permission.requested":
+                    pending_permissions.add(str(req_id or ev.get("id") or "permission"))
+                elif etype == "permission.completed" and req_id:
+                    pending_permissions.discard(str(req_id))
+                elif etype in _INPUT_REQUESTED_TYPES and not subagent:
+                    pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
+                elif etype in _INPUT_COMPLETED_TYPES and not subagent:
+                    for key in (req_id, call_id):
+                        if key:
+                            pending_inputs.discard(str(key))
+                elif etype in _INPUT_CLEARED_TYPES and not subagent:
+                    if etype == "session.shutdown":
+                        open_tools.clear()
+                        open_subagents.clear()
+                        pending_permissions.clear()
+                        pending_inputs.clear()
+                        busy = False
+                        continue
+                    pending_inputs.clear()
+                if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
+                    if not subagent:
+                        busy = etype in _BUSY_EVENT_TYPES
     except OSError:
         return None
-    events: list[dict[str, Any]] = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            events.append(parsed)
-    if not events:
+    if not saw_any:
         return None
-    start = 0
-    for idx, ev in enumerate(events):
-        if ev.get("type") in _BOUNDARY_EVENT_TYPES:
-            start = idx
-    open_tools: set[str] = set()
-    open_subagents: set[str] = set()
-    pending_permissions: set[str] = set()
-    pending_inputs: set[str] = set()
-    busy = False
-    for ev in events[start:]:
-        etype = ev.get("type")
-        raw_data = ev.get("data")
-        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-        sub_id = ev.get("agentId") or data.get("agentId")
-        subagent = bool(sub_id or data.get("parentToolCallId"))
-        call_id = data.get("toolCallId")
-        req_id = data.get("requestId")
-        if etype == "subagent.started":
-            marker = str(sub_id or call_id or ev.get("id") or "")
-            if marker:
-                open_subagents.add(marker)
-        elif etype in {"subagent.completed", "subagent.failed"}:
-            for key in (sub_id, call_id):
-                if key:
-                    open_subagents.discard(str(key))
-        elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
-            if data.get("toolName") == "ask_user" and not subagent:
-                pending_inputs.add(call_id)
-            else:
-                open_tools.add(call_id)
-        elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
-            open_tools.discard(call_id)
-            pending_inputs.discard(call_id)
-        elif etype == "permission.requested":
-            pending_permissions.add(str(req_id or ev.get("id") or "permission"))
-        elif etype == "permission.completed" and req_id:
-            pending_permissions.discard(str(req_id))
-        elif etype in _INPUT_REQUESTED_TYPES and not subagent:
-            pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
-        elif etype in _INPUT_COMPLETED_TYPES and not subagent:
-            for key in (req_id, call_id):
-                if key:
-                    pending_inputs.discard(str(key))
-        elif etype in _INPUT_CLEARED_TYPES:
-            if etype == "session.shutdown":
-                open_tools.clear()
-                open_subagents.clear()
-                pending_permissions.clear()
-                pending_inputs.clear()
-                busy = False
-                continue
-            pending_inputs.clear()
-        if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
-            if not subagent:
-                busy = etype in _BUSY_EVENT_TYPES
     if open_subagents:
         return "active background sub-agent in transcript"
     if pending_permissions or pending_inputs:

@@ -608,7 +608,7 @@ async def ingest_live_events(
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     from ..status_producers import represented
-    record_live_subagent_events(session_id, raw)
+    record_live_subagent_events(session_id, raw, already_seen=already_seen)
     represented(db, session_id, raw)
     apply_live_turn_state(
         db, store, session_id, raw, now=time.time(), already_seen=already_seen

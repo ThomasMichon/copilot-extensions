@@ -685,7 +685,6 @@
       "fm:gateway_transport.py::_addresses::Popen": 1,
       "b:acquisition_authority.py::_run_worktree_command::create_subprocess_exec": 1,
       "b:bridge_lock.py::write::create_subprocess_exec": 1,
-      "b:live_exact_end.py::_invoke_worktrees_end_session::create_subprocess_exec": 1,
       "b:core_v2/local_driver_transport.py::LocalDriverVenueTransport._run_bundle::create_subprocess_exec": 1,
       "b:procgroup.py::terminate_windows_tree::create_subprocess_exec": 1,
       "b:reader_command.py::OwnedReaderCommand.run::Popen": 1,

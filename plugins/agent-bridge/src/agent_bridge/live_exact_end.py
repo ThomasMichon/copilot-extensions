@@ -7,10 +7,12 @@ import contextlib
 import json
 import logging
 import os
+import signal
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
@@ -22,6 +24,7 @@ from .live_exact_end_state import (
     get_live_session_exact,
     live_custody_and_inflight_check,
     live_end_fence_scope,
+    live_inbox_custody_guard,
     retire_live_session_exact,
     transcript_busy_reason,
 )
@@ -214,6 +217,32 @@ async def _resolve_local_project(
     return None
 
 
+async def _cleanup_end_subprocess(
+    proc: asyncio.subprocess.Process, job: Any, *, grace: float = 2.0,
+) -> None:
+    """Terminate and reap an owned ``end-session`` subprocess tree before releasing fences."""
+    from .procgroup import safe_killpg
+    from .routes._worktree_exec_cleanup import kill_windows_process_tree
+
+    try:
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
+        if proc.returncode is None:
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                if sys.platform == "win32":
+                    await asyncio.to_thread(kill_windows_process_tree, pid)
+                else:
+                    safe_killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+    except Exception:
+        log.debug("Failed cleaning up end-session subprocess", exc_info=True)
+
+
 async def _invoke_worktrees_end_session(
     *,
     project: str | None,
@@ -247,21 +276,31 @@ async def _invoke_worktrees_end_session(
         argv.append("--dry-run")
     if force:
         argv.append("--force")
-    proc = await asyncio.create_subprocess_exec(
+    proc, job = await spawn_in_kill_on_close_job(
         *argv,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
         env=_agent_worktrees_environment(),
         **no_window_kwargs(),
     )
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout))
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(0.05, timeout))
     except (TimeoutError, asyncio.TimeoutError):
+        await asyncio.shield(_cleanup_end_subprocess(proc, job))
         return {
             "ok": False,
             "code": "native_end_unconfirmed",
             "error": "Owning agent-worktrees end-session timed out; outcome is unconfirmed",
         }
+    except asyncio.CancelledError:
+        await asyncio.shield(_cleanup_end_subprocess(proc, job))
+        raise
+    finally:
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
     stdout = (stdout_b or b"").decode("utf-8", errors="replace").strip()
     stderr = (stderr_b or b"").decode("utf-8", errors="replace").strip()
     if stdout:
@@ -450,9 +489,13 @@ async def _retire_live_exact(
                 f"Registered session {session_id} does not belong to worktree {worktree_id}",
             )
 
-        custody_code, custody_msg, self_reservation_id = live_custody_and_inflight_check(
-            db, session_id, worktree_id, now=now,
-        )
+        # Coordinate with inbox poll/begin custody writes after setting the fence
+        # so any in-flight poll completes before custody is read, and later polls see the fence.
+        def _checked_custody() -> tuple[str | None, str | None, str | None]:
+            with live_inbox_custody_guard(session_id):
+                return live_custody_and_inflight_check(db, session_id, worktree_id, now=now)
+
+        custody_code, custody_msg, self_reservation_id = await asyncio.to_thread(_checked_custody)
         if custody_code is not None:
             raise _refuse(verb, custody_code, custody_msg or custody_code)
 

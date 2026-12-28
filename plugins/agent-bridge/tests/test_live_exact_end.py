@@ -595,3 +595,243 @@ def test_client_live_exact_end_negotiates_capability_and_normalizes_post_attempt
         client.end_live_exact("cli-native-1", "wt-cli-1")
     assert dropped.value.status == 502
     assert dropped.value.detail["code"] == "native_end_unconfirmed"
+
+
+def test_subagent_tracker_deduplicates_redelivered_event_ids_and_streaming_transcript_fold(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_live(tmp_db, session_id="s-dedup", worktree_id="wt-dedup", turn_state="idle")
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(return_value={"ok": True, "dry_run": True, "would_end": True, "already_gone": False, "method": "graceful"}),
+    )
+    app = _make_app(tmp_db)
+    with TestClient(app) as api:
+        # Ingest started -> completed -> redelivered started with same SDK event id.
+        r1 = api.post(
+            "/api/v1/live-sessions/s-dedup/events",
+            json={"events": [{"id": "ev-start-1", "type": "subagent.started", "agentId": "sub-1"}]},
+        )
+        assert r1.status_code == 200
+        assert live_state.active_live_subagents("s-dedup") == ["sub-1"]
+
+        r2 = api.post(
+            "/api/v1/live-sessions/s-dedup/events",
+            json={"events": [{"id": "ev-done-1", "type": "subagent.completed", "agentId": "sub-1"}]},
+        )
+        assert r2.status_code == 200
+        assert live_state.active_live_subagents("s-dedup") == []
+
+        r3 = api.post(
+            "/api/v1/live-sessions/s-dedup/events",
+            json={"events": [{"id": "ev-start-1", "type": "subagent.started", "agentId": "sub-1"}]},
+        )
+        assert r3.status_code == 200
+        assert live_state.active_live_subagents("s-dedup") == []
+
+        # Dry-run succeeds (not permanently stuck busy!).
+        preview = api.post(
+            "/api/v1/live-sessions/s-dedup/end/exact",
+            json={"worktree_id": "wt-dedup", "if_idle": True, "dry_run": True},
+        )
+        assert preview.status_code == 200
+
+    # Streaming transcript fold catches a sub-agent started >256 KiB before EOF (e.g., after restart)
+    # and ignores nested sub-agent shutdown/idle events.
+    tx_dir = tmp_path / "session-state" / "s-dedup"
+    tx_dir.mkdir(parents=True, exist_ok=True)
+    padding = json.dumps({"type": "assistant.message", "data": {"content": "y" * 2048}})
+    (tx_dir / "events.jsonl").write_text(
+        "\n".join([
+            json.dumps({"type": "session.start"}),
+            json.dumps({"type": "subagent.started", "agentId": "old-sub"}),
+            *(padding for _ in range(160)),
+            json.dumps({"type": "assistant.turn_end"}),
+            json.dumps({"type": "session.shutdown", "agentId": "nested-sub"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert live_state.transcript_busy_reason("s-dedup") == "active background sub-agent in transcript"
+
+
+def test_invoke_worktrees_end_session_cleans_up_delayed_child_on_timeout_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_procutil
+    import psutil
+    import sys
+
+    spawned_pids: list[int] = []
+    real_spawn = agent_procutil.spawn_in_kill_on_close_job
+
+    async def recording_spawn(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        proc, job = await real_spawn(*args, **kwargs)
+        spawned_pids.append(proc.pid)
+        return proc, job
+
+    monkeypatch.setattr("agent_bridge.live_exact_end.spawn_in_kill_on_close_job", recording_spawn)
+    monkeypatch.setattr(
+        "agent_bridge.session_lifecycle_cli._agent_worktrees_launch_prefix",
+        lambda: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+
+    async def exercise() -> None:
+        # 1. Timeout terminates & reaps child before returning unconfirmed.
+        res = await live_end._invoke_worktrees_end_session(
+            project=None,
+            worktree_id="wt-timeout",
+            session_id="s-timeout",
+            dry_run=False,
+            force=False,
+            timeout=0.15,
+        )
+        assert res["ok"] is False
+        assert res["code"] == "native_end_unconfirmed"
+        assert len(spawned_pids) == 1
+        assert not psutil.pid_exists(spawned_pids[0])
+
+        # 2. Cancellation terminates & reaps child before propagating CancelledError.
+        task = asyncio.create_task(
+            live_end._invoke_worktrees_end_session(
+                project=None,
+                worktree_id="wt-cancel",
+                session_id="s-cancel",
+                dry_run=False,
+                force=False,
+                timeout=10.0,
+            )
+        )
+        while len(spawned_pids) < 2:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not psutil.pid_exists(spawned_pids[1])
+
+    asyncio.run(exercise())
+
+
+def test_long_poll_wakeup_and_inflight_poll_coordinate_with_retirement_fence(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from agent_bridge.routes import live_inbox as inbox_routes
+
+    _register_live(tmp_db, session_id="s-poll", worktree_id="wt-poll", turn_state="idle")
+    app = _make_app(tmp_db)
+    app.state.ready = True
+    app.state.shutting_down = False
+    app.include_router(inbox_routes.router)
+
+    # 1. An already-running poll holding live_inbox_custody_guard completes its custody write
+    # before retirement's custody check runs, so retirement refuses rather than stranding input.
+    poll_entered = threading.Event()
+    release_poll = threading.Event()
+    wt_called = False
+
+    async def fail_if_wt(**_kw: Any) -> dict[str, Any]:
+        nonlocal wt_called
+        wt_called = True
+        return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
+
+    monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", fail_if_wt)
+
+    def simulated_inflight_poll() -> None:
+        with live_state.live_inbox_custody_guard("s-poll"):
+            poll_entered.set()
+            release_poll.wait(2.0)
+            tmp_db.enqueue_live_message("s-poll", sender="peer", body="claimed", now=time.time())
+            tmp_db.execute_write(
+                "UPDATE live_messages SET claimed_at=? WHERE session_id=?",
+                (time.time(), "s-poll"),
+            )
+
+    async def exercise_inflight() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            poller = threading.Thread(target=simulated_inflight_poll, daemon=True)
+            poller.start()
+            assert poll_entered.wait(2.0)
+            ending = asyncio.create_task(
+                api.post(
+                    "/api/v1/live-sessions/s-poll/end/exact",
+                    json={"worktree_id": "wt-poll", "if_idle": False, "force": True},
+                )
+            )
+            await asyncio.sleep(0.05)
+            release_poll.set()
+            poller.join(2.0)
+            resp = await asyncio.wait_for(ending, 2.0)
+            assert resp.status_code == 409
+            assert resp.json()["detail"]["code"] == "native_end_busy"
+            assert wt_called is False
+
+    asyncio.run(exercise_inflight())
+
+    # 2. A waking long-poll sees the retirement fence inside _run_poll and returns empty messages.
+    _register_live(tmp_db, session_id="s-wake", worktree_id="wt-wake", turn_state="idle")
+    wake_event = asyncio.Event()
+    poll_calls = [0]
+
+    class _FakeWakeup:
+        def snapshot(self, _sid: str) -> int:
+            return 0
+
+        async def wait(self, _sid: str, *, since: int, timeout: float) -> None:
+            await wake_event.wait()
+
+        def notify_all(self) -> None:
+            return None
+
+    tmp_db.live_inbox_wakeup = _FakeWakeup()  # type: ignore[assignment]
+    monkeypatch.setattr(inbox_routes, "_native_receiving", lambda _req, _body: True)
+    monkeypatch.setattr(inbox_routes, "_compatible_binding", lambda _body: None)
+    monkeypatch.setattr(inbox_routes, "_consumer", lambda _sid, _body: object())
+
+    def fake_compat_poll(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        poll_calls[0] += 1
+        return []
+
+    from agent_bridge import compatible_inbox
+
+    monkeypatch.setattr(compatible_inbox, "poll", fake_compat_poll)
+    monkeypatch.setattr(
+        compatible_inbox,
+        "session_has_pending_readiness_controls",
+        lambda _db, _sid: False,
+    )
+
+    async def exercise_wakeup() -> None:
+        from agent_bridge.live_inbox_models import InboxBindingInfo, InboxConsumerInfo, InboxPollRequest
+
+        body = InboxPollRequest(
+            contract="retained-inbox-v1",
+            binding=InboxBindingInfo(installation="native-sdk-v1", epoch=1),
+            consumer=InboxConsumerInfo(
+                session_id="s-wake", pid=12345, process_started_at=1700000000.0, incarnation="inc-1",
+            ),
+            wait_ms=5000,
+        )
+        req = httpx.Request("POST", "http://127.0.0.1/api/v1/live-sessions/s-wake/retained-inbox/poll")
+        _ = req
+
+        class _FakeReq:
+            def __init__(self) -> None:
+                self.app = app
+                self.client = type("C", (), {"host": "127.0.0.1"})()
+                self.headers: dict[str, str] = {}
+
+        app.state.config = type("Cfg", (), {"bind": "127.0.0.1"})()
+        poller = asyncio.create_task(inbox_routes.poll("s-wake", body, _FakeReq()))  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        assert poll_calls[0] == 1
+        with live_state.live_end_fence_scope("s-wake", "wt-wake"):
+            wake_event.set()
+            result = await asyncio.wait_for(poller, 2.0)
+        assert result.messages == []
+        # Second _run_poll short-circuited on the retirement fence without calling compatible_inbox.poll again!
+        assert poll_calls[0] == 1
+
+    asyncio.run(exercise_wakeup())

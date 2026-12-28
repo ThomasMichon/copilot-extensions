@@ -386,3 +386,83 @@ def test_dry_run_previews_live_and_already_gone_without_mutating_state(
     unavail = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
     assert unavail["ok"] is False
     assert unavail["code"] == "native_end_owner_unavailable"
+
+
+def test_transcript_stream_preserves_subagent_beyond_256k_and_ignores_nested_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    _wire_live_mux(monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+    padding = json.dumps({"type": "assistant.message", "data": {"content": "x" * 2048}})
+    # Sub-agent started >300 KiB before EOF, followed by parent idle + nested sub-agent shutdown.
+    lines = [
+        json.dumps({"type": "session.start"}),
+        json.dumps({"type": "subagent.started", "agentId": "long-sub-1"}),
+        *(padding for _ in range(160)),
+        json.dumps({"type": "assistant.turn_end"}),
+        json.dumps({"type": "session.shutdown", "agentId": "other-sub-2"}),
+        json.dumps({"type": "assistant.idle", "agentId": "other-sub-2"}),
+    ]
+    events_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Active sub-agent started before 256 KiB tail still refuses even with force=True.
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_busy"
+
+    # Nested sub-agent shutdown/idle never clears parent busy turn or parent ask_user input.
+    nested_lines = [
+        json.dumps({"type": "session.start"}),
+        json.dumps({"type": "user.message", "data": {"content": "parent working"}}),
+        json.dumps({
+            "type": "tool.execution_start",
+            "data": {"toolCallId": "ask-1", "toolName": "ask_user"},
+        }),
+        json.dumps({"type": "session.shutdown", "agentId": "child-sub"}),
+        json.dumps({"type": "assistant.idle", "agentId": "child-sub"}),
+    ]
+    events_path.write_text("\n".join(nested_lines) + "\n", encoding="utf-8")
+    assert session_end.transcript_busy_reason("sess-alpha") == "unanswered permission or user input in transcript"
+
+
+def test_revalidates_live_target_after_record_explicit_stop_before_signaling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+
+    def attach_during_stop_persist(_wid: str, **_kw: Any) -> None:
+        state["clients"] = 1
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", attach_during_stop_persist)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_send_keys_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not send keys after attach during stop persist")),
+    )
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane after attach during stop persist")),
+    )
+
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_attached"
+
+
+def test_lazy_cli_dispatch_invokes_end_session_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: Any,
+) -> None:
+    from agent_worktrees import __main__ as wt_main
+
+    _seed_record(tmp_path, monkeypatch)
+    _wire_live_mux(monkeypatch)
+    rc = wt_main.main(["end-session", "wt-alpha", "--session-id", "sess-alpha", "--dry-run", "--json"])
+    assert rc == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["dry_run"] is True
+    assert payload["would_end"] is True
+    assert payload["session_id"] == "sess-alpha"

@@ -113,7 +113,7 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     rp.add_argument("--json", action="store_true", help="Emit JSON output")
     from . import session_end
 
-    session_end.add_parser(sub)
+    session_end.add_parsers(sub)
 
 
 def cmd_restore_mux(args: argparse.Namespace) -> int:

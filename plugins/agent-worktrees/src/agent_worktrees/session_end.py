@@ -19,7 +19,6 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
-_TRANSCRIPT_TAIL_BYTES = 262_144
 _BUSY_EVENT_TYPES = frozenset({
     "user.message",
     "assistant.turn_start",
@@ -99,87 +98,85 @@ def _list_session_panes(session_name: str, mux_bin: str) -> list[dict[str, Any]]
 
 
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
-    """Corroborate busyness from Copilot's local transcript tail (never proves idle alone)."""
+    """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else sessions._session_state_dir()
     events_path = root / session_id / "events.jsonl"
     try:
         if not events_path.is_file():
             return None
-        size = events_path.stat().st_size
+        open_tools: set[str] = set()
+        open_subagents: set[str] = set()
+        pending_permissions: set[str] = set()
+        pending_inputs: set[str] = set()
+        busy = False
+        saw_any = False
         with events_path.open("rb") as handle:
-            if size > _TRANSCRIPT_TAIL_BYTES:
-                handle.seek(size - _TRANSCRIPT_TAIL_BYTES)
-                handle.readline()
-            raw_lines = handle.read().decode("utf-8", errors="replace").splitlines()
+            for raw_line in handle:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                saw_any = True
+                etype = ev.get("type")
+                raw_data = ev.get("data")
+                data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                sub_id = ev.get("agentId") or data.get("agentId")
+                subagent = bool(sub_id or data.get("parentToolCallId"))
+                if etype in _BOUNDARY_EVENT_TYPES and not subagent:
+                    open_tools.clear()
+                    open_subagents.clear()
+                    pending_permissions.clear()
+                    pending_inputs.clear()
+                    busy = False
+                call_id = data.get("toolCallId")
+                req_id = data.get("requestId")
+                if etype == "subagent.started":
+                    marker = str(sub_id or call_id or ev.get("id") or "")
+                    if marker:
+                        open_subagents.add(marker)
+                elif etype in {"subagent.completed", "subagent.failed"}:
+                    for key in (sub_id, call_id):
+                        if key:
+                            open_subagents.discard(str(key))
+                elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+                    if data.get("toolName") == "ask_user" and not subagent:
+                        pending_inputs.add(call_id)
+                    else:
+                        open_tools.add(call_id)
+                elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
+                    open_tools.discard(call_id)
+                    pending_inputs.discard(call_id)
+                elif etype == "permission.requested":
+                    pending_permissions.add(str(req_id or ev.get("id") or "permission"))
+                elif etype == "permission.completed" and req_id:
+                    pending_permissions.discard(str(req_id))
+                elif etype in _INPUT_REQUESTED_TYPES and not subagent:
+                    pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
+                elif etype in _INPUT_COMPLETED_TYPES and not subagent:
+                    for key in (req_id, call_id):
+                        if key:
+                            pending_inputs.discard(str(key))
+                elif etype in _INPUT_CLEARED_TYPES and not subagent:
+                    if etype == "session.shutdown":
+                        open_tools.clear()
+                        open_subagents.clear()
+                        pending_permissions.clear()
+                        pending_inputs.clear()
+                        busy = False
+                        continue
+                    pending_inputs.clear()
+                if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
+                    if not subagent:
+                        busy = etype in _BUSY_EVENT_TYPES
     except OSError:
         return None
-    events: list[dict[str, Any]] = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict):
-            events.append(parsed)
-    if not events:
+    if not saw_any:
         return None
-    start = 0
-    for idx, ev in enumerate(events):
-        if ev.get("type") in _BOUNDARY_EVENT_TYPES:
-            start = idx
-    open_tools: set[str] = set()
-    open_subagents: set[str] = set()
-    pending_permissions: set[str] = set()
-    pending_inputs: set[str] = set()
-    busy = False
-    for ev in events[start:]:
-        etype = ev.get("type")
-        raw_data = ev.get("data")
-        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-        sub_id = ev.get("agentId") or data.get("agentId")
-        subagent = bool(sub_id or data.get("parentToolCallId"))
-        call_id = data.get("toolCallId")
-        req_id = data.get("requestId")
-        if etype == "subagent.started":
-            marker = str(sub_id or call_id or ev.get("id") or "")
-            if marker:
-                open_subagents.add(marker)
-        elif etype in {"subagent.completed", "subagent.failed"}:
-            for key in (sub_id, call_id):
-                if key:
-                    open_subagents.discard(str(key))
-        elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
-            if data.get("toolName") == "ask_user" and not subagent:
-                pending_inputs.add(call_id)
-            else:
-                open_tools.add(call_id)
-        elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
-            open_tools.discard(call_id)
-            pending_inputs.discard(call_id)
-        elif etype == "permission.requested":
-            pending_permissions.add(str(req_id or ev.get("id") or "permission"))
-        elif etype == "permission.completed" and req_id:
-            pending_permissions.discard(str(req_id))
-        elif etype in _INPUT_REQUESTED_TYPES and not subagent:
-            pending_inputs.add(str(req_id or call_id or ev.get("id") or "input"))
-        elif etype in _INPUT_COMPLETED_TYPES and not subagent:
-            for key in (req_id, call_id):
-                if key:
-                    pending_inputs.discard(str(key))
-        elif etype in _INPUT_CLEARED_TYPES:
-            if etype == "session.shutdown":
-                open_tools.clear()
-                open_subagents.clear()
-                pending_permissions.clear()
-                pending_inputs.clear()
-                busy = False
-                continue
-            pending_inputs.clear()
-        if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
-            if not subagent:
-                busy = etype in _BUSY_EVENT_TYPES
     if open_subagents:
         return "active background sub-agent in transcript"
     if pending_permissions or pending_inputs:
@@ -644,6 +641,16 @@ def _end_locked(
             dry_run=False,
         )
 
+    # Revalidate live target AFTER record_explicit_stop (lock/fsync window) before signaling.
+    post_stop_pin, post_stop_err = _verify_live_pin(
+        expected_pid=copilot_pid,
+        expected_start=copilot_start,
+        expected_pane_id=pane_id,
+        expected_incarnation=incarnation,
+    )
+    if post_stop_err is not None:
+        return post_stop_err
+
     def _confirmed_gone() -> bool:
         cur = _observe_mux()
         if cur is None or cur.exists:
@@ -659,44 +666,53 @@ def _end_locked(
         return _confirmed_gone()
 
     method = "hard" if force else "graceful"
-    if force:
-        # Hard teardown targets ONLY the pinned sole pane after all safety checks passed.
-        _mux_kill_pane_pinned(pinned_target, mux_bin)
-        gone = _wait_gone(1.5)
+    if post_stop_pin is not None and post_stop_pin.get("already_exited"):
+        gone = _wait_gone(1.0)
     else:
-        # Graceful double/conditional-triple Ctrl-C; NEVER silently hard-kills on timeout.
-        if not _mux_send_keys_pinned(pinned_target, mux_bin, "C-c"):
-            gone = _confirmed_gone()
+        assert post_stop_pin is not None
+        pinned_target = str(post_stop_pin["pinned_target"])
+        if force:
+            # Hard teardown targets ONLY the freshly verified pinned sole pane.
+            _mux_kill_pane_pinned(pinned_target, mux_bin)
+            gone = _wait_gone(1.5)
         else:
-            time.sleep(0.5)
-            recheck, re_err = _verify_live_pin(
-                expected_pid=copilot_pid,
-                expected_start=copilot_start,
-                expected_pane_id=pane_id,
-                expected_incarnation=incarnation,
-            )
-            if re_err is not None:
-                return re_err
-            if recheck is not None and recheck.get("already_exited"):
-                gone = _wait_gone(1.0)
+            # Graceful double/conditional-triple Ctrl-C; NEVER silently hard-kills on timeout.
+            if not _mux_send_keys_pinned(pinned_target, mux_bin, "C-c"):
+                gone = _confirmed_gone()
             else:
-                _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                first_window = min(1.5, settle_timeout)
-                gone = _wait_gone(first_window)
-                if not gone:
-                    recheck2, re_err2 = _verify_live_pin(
-                        expected_pid=copilot_pid,
-                        expected_start=copilot_start,
-                        expected_pane_id=pane_id,
-                        expected_incarnation=incarnation,
-                    )
-                    if re_err2 is not None:
-                        return re_err2
-                    if recheck2 is not None and recheck2.get("already_exited"):
-                        gone = _wait_gone(1.0)
-                    else:
-                        _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                        gone = _wait_gone(max(settle_timeout - first_window, 0.0))
+                time.sleep(0.5)
+                recheck, re_err = _verify_live_pin(
+                    expected_pid=copilot_pid,
+                    expected_start=copilot_start,
+                    expected_pane_id=pane_id,
+                    expected_incarnation=incarnation,
+                )
+                if re_err is not None:
+                    return re_err
+                if recheck is not None and recheck.get("already_exited"):
+                    gone = _wait_gone(1.0)
+                else:
+                    assert recheck is not None
+                    pinned_target = str(recheck["pinned_target"])
+                    _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
+                    first_window = min(1.5, settle_timeout)
+                    gone = _wait_gone(first_window)
+                    if not gone:
+                        recheck2, re_err2 = _verify_live_pin(
+                            expected_pid=copilot_pid,
+                            expected_start=copilot_start,
+                            expected_pane_id=pane_id,
+                            expected_incarnation=incarnation,
+                        )
+                        if re_err2 is not None:
+                            return re_err2
+                        if recheck2 is not None and recheck2.get("already_exited"):
+                            gone = _wait_gone(1.0)
+                        else:
+                            assert recheck2 is not None
+                            pinned_target = str(recheck2["pinned_target"])
+                            _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
+                            gone = _wait_gone(max(settle_timeout - first_window, 0.0))
 
     if not gone:
         return _fail(
@@ -747,7 +763,7 @@ def _end_locked(
     }
 
 
-def add_parser(sub: argparse._SubParsersAction[Any]) -> None:
+def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser(
         "end-session",
         help="Safely retire one exact detached CLI/mux session while preserving workspace and history",
@@ -758,6 +774,9 @@ def add_parser(sub: argparse._SubParsersAction[Any]) -> None:
     p.add_argument("--force", action="store_true", help="Hard-kill pinned sole pane after all identity, custody, attachment, and busyness checks pass")
     p.add_argument("--settle-timeout", type=float, default=6.0, help="Seconds to wait for graceful Ctrl-C quit (default: 6.0)")
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
+
+
+add_parser = add_parsers
 
 
 def cmd_end_session(args: argparse.Namespace) -> int:

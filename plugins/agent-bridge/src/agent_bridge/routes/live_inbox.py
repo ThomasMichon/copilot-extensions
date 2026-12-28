@@ -249,41 +249,44 @@ def enroll(
 @router.post("/poll", response_model=InboxPollResult)
 async def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
     from .live_startup_controls import startup_readiness
-    from ..live_exact_end_state import live_end_fence_active
+    from ..live_exact_end_state import live_end_fence_active, live_inbox_custody_guard
     from ..message_contracts import project_offer
 
-    if live_end_fence_active(session_id):
-        return InboxPollResult(binding=body.binding, consumer=body.consumer, messages=[])
-
     def _run_poll() -> tuple[InboxPollResult, bool]:
-        if _native_receiving(request, body):
-            db = _serving_database(request)
-            with _refusals():
-                _compatible_binding(body)
-                rows = compatible_inbox.poll(
-                    db, _consumer(session_id, body), now=time.time(), limit=body.limit,
-                    native_only=body.receiving_api is None, reattempt=body.reattempt,
+        with live_inbox_custody_guard(session_id):
+            if live_end_fence_active(session_id):
+                return (
+                    InboxPollResult(binding=body.binding, consumer=body.consumer, messages=[]),
+                    False,
                 )
-        else:
-            db, governance, runtime = _current_owners(request)
-            with _refusals():
-                rows = runtime.poll(
-                    db, governance, _consumer(session_id, body), body.binding.observation(),
-                    now=time.time(), limit=body.limit,
-                )
-        readiness_pending = (
-            compatible_inbox.session_has_pending_readiness_controls(db, session_id)
-            if body.wait_ms is not None
-            else False
-        )
-        result = InboxPollResult(
-            binding=body.binding, consumer=body.consumer,
-            messages=[RetainedInboxMessage.model_validate(project_offer({
-                **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
-            })) for row in rows],
-            readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
-        )
-        return result, readiness_pending
+            if _native_receiving(request, body):
+                db = _serving_database(request)
+                with _refusals():
+                    _compatible_binding(body)
+                    rows = compatible_inbox.poll(
+                        db, _consumer(session_id, body), now=time.time(), limit=body.limit,
+                        native_only=body.receiving_api is None, reattempt=body.reattempt,
+                    )
+            else:
+                db, governance, runtime = _current_owners(request)
+                with _refusals():
+                    rows = runtime.poll(
+                        db, governance, _consumer(session_id, body), body.binding.observation(),
+                        now=time.time(), limit=body.limit,
+                    )
+            readiness_pending = (
+                compatible_inbox.session_has_pending_readiness_controls(db, session_id)
+                if body.wait_ms is not None
+                else False
+            )
+            result = InboxPollResult(
+                binding=body.binding, consumer=body.consumer,
+                messages=[RetainedInboxMessage.model_validate(project_offer({
+                    **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
+                })) for row in rows],
+                readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
+            )
+            return result, readiness_pending
 
     db_hint = getattr(request.app.state, "db", None)
     wakeup = getattr(db_hint, "live_inbox_wakeup", None)
@@ -295,6 +298,7 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
         and body.wait_ms
         and wakeup is not None
         and not getattr(request.app.state, "shutting_down", False)
+        and not live_end_fence_active(session_id)
     ):
         await wakeup.wait(session_id, since=wake_seq, timeout=body.wait_ms / 1000.0)
         mgr = getattr(request.app.state, "session_manager", None)
@@ -309,30 +313,31 @@ async def poll(session_id: str, body: InboxPollRequest, request: Request) -> Inb
 
 @router.post("/begin", response_model=InboxBeginResult)
 def begin(session_id: str, body: InboxHandoffRequest, request: Request) -> InboxBeginResult:
-    from ..live_exact_end_state import live_end_fence_active
+    from ..live_exact_end_state import live_end_fence_active, live_inbox_custody_guard
 
-    if live_end_fence_active(session_id):
-        return InboxBeginResult(begin=False)
-    if _native_receiving(request, body):
-        db = _serving_database(request)
+    with live_inbox_custody_guard(session_id):
+        if live_end_fence_active(session_id):
+            return InboxBeginResult(begin=False)
+        if _native_receiving(request, body):
+            db = _serving_database(request)
+            with _refusals():
+                _compatible_binding(body)
+                granted = compatible_inbox.begin(
+                    db, _consumer(session_id, body), body.message_id, body.handoff_id, now=time.time(),
+                    native_only=body.receiving_api is None, attempt=body.attempt,
+                )
+            if granted:
+                delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
+            return InboxBeginResult(begin=granted)
+        db, governance, runtime = _current_owners(request)
         with _refusals():
-            _compatible_binding(body)
-            granted = compatible_inbox.begin(
-                db, _consumer(session_id, body), body.message_id, body.handoff_id, now=time.time(),
-                native_only=body.receiving_api is None, attempt=body.attempt,
+            granted = runtime.begin(
+                db, governance, _consumer(session_id, body), body.binding.observation(),
+                body.message_id, body.handoff_id, now=time.time(),
             )
         if granted:
             delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
         return InboxBeginResult(begin=granted)
-    db, governance, runtime = _current_owners(request)
-    with _refusals():
-        granted = runtime.begin(
-            db, governance, _consumer(session_id, body), body.binding.observation(),
-            body.message_id, body.handoff_id, now=time.time(),
-        )
-    if granted:
-        delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
-    return InboxBeginResult(begin=granted)
 
 
 @router.post("/disposition")
