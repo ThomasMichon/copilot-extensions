@@ -787,6 +787,53 @@ def test_transcript_read_oserror_fails_closed_instead_of_allowing_end(
     )
     fold = TranscriptFold(events_path)
     assert fold.refresh() == "active background sub-agent in transcript"
-    # Subsequent OSError on stat/open must fail closed rather than discarding busyness.
-    monkeypatch.setattr(Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
+    # Subsequent OSError on open must fail closed rather than discarding busyness.
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
+        assert fold.refresh() == "transcript unreadable"
+    # Unlinking a previously observed transcript file also fails closed.
+    events_path.unlink()
     assert fold.refresh() == "transcript unreadable"
+
+
+def test_handoff_opened_during_stop_persistence_refuses_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    _wire_live_mux(monkeypatch)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+    yaml_path = cfg.tracking_dir() / "wt-alpha.yaml"
+
+    def open_handoff_during_persist(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        assert stop_path.exists()
+        rec = tracking.load_record(yaml_path)
+        rec.handoffs.append(
+            tracking.SessionHandoff(
+                ordinal=1,
+                token="tok-late",
+                predecessor="sess-alpha",
+                state="pending",
+                opened_at="2026-12-28T02:45:00",
+            )
+        )
+        tracking.save_record(rec, yaml_path)
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", open_handoff_during_persist)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill pane after handoff opened")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_custody_held"
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None

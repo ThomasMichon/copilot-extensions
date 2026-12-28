@@ -256,50 +256,69 @@ def _end_locked(
     settle_timeout: float,
     mux: str | None,
 ) -> dict[str, Any]:
-    if not yaml_path.is_file():
-        return _fail(
-            "native_end_owner_unsupported",
-            f"Worktree {worktree_id} record no longer exists",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
-        )
-    try:
-        rec = tracking.load_record(yaml_path)
-    except (OSError, ValueError) as exc:
-        return _fail(
-            "native_end_owner_unavailable",
-            f"Worktree record unreadable: {exc}",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
-        )
+    def _load_and_check_record_custody() -> tuple[tracking.WorktreeRecord | None, dict[str, Any] | None]:
+        """Reload worktree tracking record (under _RecordLock for mutations) and verify custody."""
+        rec_lock: Any = nullcontext() if dry_run else tracking._RecordLock(yaml_path)
+        try:
+            with rec_lock:
+                if not yaml_path.is_file():
+                    return None, _fail(
+                        "native_end_owner_unsupported",
+                        f"Worktree {worktree_id} record no longer exists",
+                        worktree_id=worktree_id,
+                        session_id=session_id,
+                        dry_run=dry_run,
+                    )
+                fresh_rec = tracking.load_record(yaml_path)
+        except (OSError, ValueError, TimeoutError) as exc:
+            return None, _fail(
+                "native_end_owner_unavailable",
+                f"Worktree record unreadable: {exc}",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=dry_run,
+            )
+        if fresh_rec.kind == "system":
+            return None, _fail(
+                "native_end_custody_held",
+                "Daemon-owned system worktree sessions cannot be ended via CLI/mux end",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=dry_run,
+            )
+        if fresh_rec.kind == "bridge":
+            return None, _fail(
+                "native_end_owner_unsupported",
+                "Bridge-managed ACP worktrees must be ended via managed exact end",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=dry_run,
+            )
+        if fresh_rec.pending_handoffs:
+            return None, _fail(
+                "native_end_custody_held",
+                f"Worktree {worktree_id} has a pending handoff cutover",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=dry_run,
+            )
+        head_sid = fresh_rec.resolved_head_session
+        if head_sid and head_sid != session_id:
+            head_entry = fresh_rec.session_entry(head_sid)
+            if head_entry is None or (not head_entry.ended_at and head_entry.state == "active"):
+                return None, _fail(
+                    "expected_native_mismatch",
+                    f"Worktree {worktree_id} head belongs to successor session {head_sid}",
+                    worktree_id=worktree_id,
+                    session_id=session_id,
+                    dry_run=dry_run,
+                )
+        return fresh_rec, None
 
-    # Custody checks (NEVER bypassed by force).
-    if rec.kind == "system":
-        return _fail(
-            "native_end_custody_held",
-            "Daemon-owned system worktree sessions cannot be ended via CLI/mux end",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
-        )
-    if rec.kind == "bridge":
-        return _fail(
-            "native_end_owner_unsupported",
-            "Bridge-managed ACP worktrees must be ended via managed exact end",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
-        )
-    if rec.pending_handoffs:
-        return _fail(
-            "native_end_custody_held",
-            f"Worktree {worktree_id} has a pending handoff cutover",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=dry_run,
-        )
+    rec, rec_err = _load_and_check_record_custody()
+    if rec_err is not None:
+        return rec_err
+    assert rec is not None
 
     mux_name = sessions.mux_session_name(worktree_id)
     mux_bin = sessions._mux_bin(mux)
@@ -316,19 +335,6 @@ def _end_locked(
             return _fail(
                 "expected_native_mismatch",
                 "Mux session mapping belongs to a different worktree or project",
-                worktree_id=worktree_id,
-                session_id=session_id,
-                dry_run=dry_run,
-            )
-
-    # Worktree head / successor guard (NEVER bypassed by force).
-    head_sid = rec.resolved_head_session
-    if head_sid and head_sid != session_id:
-        head_entry = rec.session_entry(head_sid)
-        if head_entry is None or (not head_entry.ended_at and head_entry.state == "active"):
-            return _fail(
-                "expected_native_mismatch",
-                f"Worktree {worktree_id} head belongs to successor session {head_sid}",
                 worktree_id=worktree_id,
                 session_id=session_id,
                 dry_run=dry_run,
@@ -604,6 +610,16 @@ def _end_locked(
         )
         return post_stop_err
     if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):
+        _fresh_rec, post_custody_err = _load_and_check_record_custody()
+        if post_custody_err is not None:
+            restore_prior_stop_state(
+                worktree_id,
+                active_project,
+                prior_stop=prior_stop,
+                written_stop=written_stop,
+                prior_live=prior_live,
+            )
+            return post_custody_err
         post_busy = transcript_fold.refresh()
         if post_busy is not None:
             restore_prior_stop_state(
@@ -707,6 +723,9 @@ def _end_locked(
                     if recheck is not None and recheck.get("already_exited"):
                         gone = _wait_gone(1.0)
                     else:
+                        _r2, mid_custody_err = _load_and_check_record_custody()
+                        if mid_custody_err is not None:
+                            return mid_custody_err
                         mid_busy = transcript_fold.refresh()
                         if mid_busy is not None:
                             return _fail(
@@ -739,6 +758,9 @@ def _end_locked(
                                 if recheck2 is not None and recheck2.get("already_exited"):
                                     gone = _wait_gone(1.0)
                                 else:
+                                    _r3, mid_custody_err2 = _load_and_check_record_custody()
+                                    if mid_custody_err2 is not None:
+                                        return mid_custody_err2
                                     mid_busy2 = transcript_fold.refresh()
                                     if mid_busy2 is not None:
                                         return _fail(

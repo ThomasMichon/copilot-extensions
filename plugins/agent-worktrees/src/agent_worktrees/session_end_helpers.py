@@ -49,7 +49,7 @@ class TranscriptFold:
     def refresh(self) -> str | None:
         try:
             if not self._path.is_file():
-                return None
+                return "transcript unreadable" if self._saw_any else None
             size = self._path.stat().st_size
             if size < self._offset:
                 self._offset = 0
