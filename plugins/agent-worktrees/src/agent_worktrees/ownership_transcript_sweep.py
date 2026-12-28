@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import shlex
 import stat
 from typing import Any, Literal
 
@@ -284,36 +285,81 @@ def read_session_metadata(
     return result
 
 
-def _is_create_command(
+def _parse_create_invocation(
     tool_name: str,
     cmd_text: str,
     *,
     known_binstubs: frozenset[str] = frozenset(),
-) -> bool:
-    """Require a supported shell tool executing ``agent-worktrees`` or a known project binstub ``create``."""
+) -> tuple[bool, bool]:
+    """Quote-aware parse returning ``(is_create, opted_out)``.
+
+    Uses ``shlex`` with POSIX quoting and punctuation tokens so quoted strings
+    (e.g. ``printf 'agent-worktrees create'``) never register as executed
+    commands, while quoted flags (e.g. ``"--no-owner"``) are still recognized
+    as explicit opt-outs. Unparseable shell lines return ``(False, False)``
+    so ambiguous scripts stay advisory-only.
+    """
     if tool_name.strip().lower() not in _SHELL_TOOLS or not cmd_text:
-        return False
-    binstub_re: re.Pattern[str] | None = None
-    if known_binstubs:
-        escaped = "|".join(re.escape(name) for name in sorted(known_binstubs) if name)
-        if escaped:
-            binstub_re = re.compile(
-                rf"^\s*(?:&\s+)?(?:['\"][^'\"]*(?:[/\\]|^)(?:{escaped})(?:\.(?:ps1|sh|exe|cmd|bat))?['\"]"
-                rf"|(?:\S*[/\\])?(?:{escaped})(?:\.(?:ps1|sh|exe|cmd|bat))?)"
-                r"(?:\s+(?:--project|-p)\s+\S+|\s+--\S+(?:=\S+)?)*\s+create(?=$|\s|[;|&)])",
-                re.IGNORECASE,
-            )
+        return False, False
+    allowed_execs = {"agent-worktrees"} | {name.casefold() for name in known_binstubs if name}
+    found_create = False
+    opted_out = False
     for raw_line in cmd_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("//"):
             continue
-        for segment in re.split(r"(?:&&|\|\||;)", line):
-            seg = segment.strip()
-            if _AGENT_WORKTREES_EXEC_RE.search(seg):
-                return True
-            if binstub_re is not None and binstub_re.search(seg):
-                return True
-    return False
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";|&")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        # Split token stream on unquoted shell operators
+        segments: list[list[str]] = []
+        current: list[str] = []
+        for tok in tokens:
+            if tok in (";", "&&", "||", "|", "&") and current:
+                if tok == "&" and not segments and len(current) == 0:
+                    continue
+                segments.append(current)
+                current = []
+            elif tok == "&" and not current:
+                # PowerShell call operator `& <exe> ...`
+                continue
+            else:
+                current.append(tok)
+        if current:
+            segments.append(current)
+
+        for seg in segments:
+            if not seg:
+                continue
+            exe = seg[0]
+            # Strip directory path and known script/executable suffixes
+            base = Path(exe.replace("\\", "/")).name.casefold()
+            for suffix in (".ps1", ".sh", ".exe", ".cmd", ".bat"):
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+                    break
+            if base not in allowed_execs:
+                continue
+            # Walk leading flags before the subcommand verb
+            idx = 1
+            while idx < len(seg):
+                tok = seg[idx]
+                if tok in ("-p", "--project") and idx + 1 < len(seg):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if idx < len(seg) and seg[idx].casefold() == "create":
+                found_create = True
+                for arg in seg[idx + 1 :]:
+                    if arg in ("--no-owner", "--system", "--owner-ref") or arg.startswith("--owner-ref="):
+                        opted_out = True
+    return found_create, opted_out
 
 
 def _corroborates_creation_result(
@@ -408,10 +454,15 @@ def sweep_events_for_targets(
         stats.read_errors.append(f"cannot list session-state root: {exc}")
         return matches, stats
 
-    session_dirs = [
-        entry for entry in raw_entries
-        if entry.is_dir() and not is_reparse_or_symlink(entry) and safe_session_id(entry.name)
-    ]
+    session_dirs: list[Path] = []
+    for entry in raw_entries:
+        if not safe_session_id(entry.name):
+            continue
+        if is_reparse_or_symlink(entry):
+            stats.read_errors.append(f"{entry.name}: symlink/reparse session directory refused")
+            continue
+        if entry.is_dir():
+            session_dirs.append(entry)
     if len(session_dirs) > max_sessions:
         stats.truncated = True
         session_dirs = session_dirs[:max_sessions]
@@ -427,7 +478,7 @@ def sweep_events_for_targets(
             stats.truncated = True
             ev_files = ev_files[:max_files_per_session]
 
-        pending_creates: dict[str, tuple[str, str, int, str]] = {}
+        pending_creates: dict[str, tuple[str, bool, int, str]] = {}
 
         for ef in ev_files:
             if stats.bytes_scanned >= max_total_bytes:
@@ -486,12 +537,12 @@ def sweep_events_for_targets(
                             call_id = data.get("toolCallId")
                             tool_name = str(data.get("toolName") or "")
                             cmd_text = _command_text_from_args(data.get("arguments"))
-                            if (
-                                isinstance(call_id, str)
-                                and call_id
-                                and _is_create_command(tool_name, cmd_text, known_binstubs=known_binstubs)
-                            ):
-                                pending_creates[call_id] = (tool_name, cmd_text, line_no, ef.name)
+                            if isinstance(call_id, str) and call_id:
+                                is_create, opted_out = _parse_create_invocation(
+                                    tool_name, cmd_text, known_binstubs=known_binstubs,
+                                )
+                                if is_create:
+                                    pending_creates[call_id] = (tool_name, opted_out, line_no, ef.name)
 
                         hit_ids = [wt_id for wt_id in needles if wt_id in stripped]
                         if not hit_ids:
@@ -500,22 +551,18 @@ def sweep_events_for_targets(
                         for wt_id in hit_ids:
                             for rec in targets_by_id[wt_id]:
                                 key = (rec.repo, rec.worktree_id)
-                                entry = matches[key].setdefault(sid, TranscriptMatch(session_id=sid))
+                                match_entry = matches[key].setdefault(sid, TranscriptMatch(session_id=sid))
                                 if ev_type == "tool.execution_complete":
                                     call_id = str(data.get("toolCallId") or "")
                                     ok = data.get("success") is True
                                     result_txt = _result_text(data)
                                     start_info = pending_creates.get(call_id)
                                     if start_info is not None and ok:
-                                        tool_name, cmd_text, start_line, start_file = start_info
-                                        opted_out = bool(
-                                            _NO_OWNER_OPT_RE.search(cmd_text)
-                                            or _EXPLICIT_OWNER_OPT_RE.search(cmd_text)
-                                        )
+                                        tool_name, opted_out, start_line, start_file = start_info
                                         corr = _corroborates_creation_result(rec, result_txt)
                                         if opted_out:
-                                            entry.disqualified_opt_out = True
-                                            entry.citations.append(
+                                            match_entry.disqualified_opt_out = True
+                                            match_entry.citations.append(
                                                 EvidenceCitation(
                                                     session_id=sid,
                                                     file=start_file,
@@ -527,8 +574,8 @@ def sweep_events_for_targets(
                                                 )
                                             )
                                         elif corr in ("nonce", "branch-path"):
-                                            entry.corroborated_creation = True
-                                            entry.citations.append(
+                                            match_entry.corroborated_creation = True
+                                            match_entry.citations.append(
                                                 EvidenceCitation(
                                                     session_id=sid,
                                                     file=ef.name,
@@ -544,7 +591,7 @@ def sweep_events_for_targets(
                                                 )
                                             )
                                         else:
-                                            entry.citations.append(
+                                            match_entry.citations.append(
                                                 EvidenceCitation(
                                                     session_id=sid,
                                                     file=ef.name,
@@ -555,8 +602,8 @@ def sweep_events_for_targets(
                                                     detail=f"create completion mentioned {wt_id} without matching allocation proof",
                                                 )
                                             )
-                                    elif len(entry.citations) < 4:
-                                        entry.citations.append(
+                                    elif len(match_entry.citations) < 4:
+                                        match_entry.citations.append(
                                             EvidenceCitation(
                                                 session_id=sid,
                                                 file=ef.name,
@@ -567,8 +614,8 @@ def sweep_events_for_targets(
                                                 detail=f"tool result referenced {wt_id}",
                                             )
                                         )
-                                elif ev_type == "tool.execution_start" and len(entry.citations) < 4:
-                                    entry.citations.append(
+                                elif ev_type == "tool.execution_start" and len(match_entry.citations) < 4:
+                                    match_entry.citations.append(
                                         EvidenceCitation(
                                             session_id=sid,
                                             file=ef.name,

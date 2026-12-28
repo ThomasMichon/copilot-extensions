@@ -144,10 +144,24 @@ def _resolve_session_owning_worktree(
         bound_rec: tracking.WorktreeRecord | None = None
         if meta.binding_project:
             bound_rec = by_key.get((meta.binding_project, meta.binding_worktree_id))
-        if bound_rec is None:
+            if bound_rec is None:
+                return (
+                    "ambiguous",
+                    None,
+                    f"worktree-binding.json names unavailable record {meta.binding_project}/{meta.binding_worktree_id}",
+                    citations,
+                )
+        else:
             matches = by_id.get(meta.binding_worktree_id, [])
             if len(matches) == 1:
                 bound_rec = matches[0]
+            elif len(matches) > 1:
+                return (
+                    "ambiguous",
+                    None,
+                    f"unqualified worktree-binding.json id {meta.binding_worktree_id!r} matches multiple projects",
+                    citations,
+                )
         if bound_rec is not None:
             if (
                 meta.binding_creation_nonce
@@ -200,10 +214,24 @@ def _resolve_session_owning_worktree(
             ws_rec: tracking.WorktreeRecord | None = None
             if owner_proj:
                 ws_rec = by_key.get((owner_proj, owner_name))
-            if ws_rec is None:
+                if ws_rec is None:
+                    return (
+                        "ambiguous",
+                        None,
+                        f"workspace cwd resolves to unavailable/archived record {owner_proj}/{owner_name}",
+                        citations,
+                    )
+            else:
                 matches = by_id.get(owner_name, [])
                 if len(matches) == 1:
                     ws_rec = matches[0]
+                elif len(matches) > 1:
+                    return (
+                        "ambiguous",
+                        None,
+                        f"workspace cwd id {owner_name!r} matches multiple projects",
+                        citations,
+                    )
             if ws_rec is not None:
                 candidates[(ws_rec.repo, ws_rec.worktree_id)] = ws_rec
                 citations.append(

@@ -207,6 +207,36 @@ def _apply_owner_stitch(
             if not record_reporting.same_reporter(record, owner_rec):
                 return {"applied": False, "reason": "reciprocal harness belongs to a different execution space"}
 
+        # Prepare and validate the child mutation in-memory BEFORE persisting either record.
+        record.owner_ref = target_owner_ref
+        if finding.target_session_id and not record.parent_session:
+            record.parent_session = finding.target_session_id
+        try:
+            for relation in list(record.controllers or ()):
+                if (
+                    relation.state == "active"
+                    and relation.source == "parent-session"
+                    and relation.controller_ref is None
+                    and (
+                        finding.target_session_id is None
+                        or relation.controller_session_id == finding.target_session_id
+                    )
+                ):
+                    ctrl.end_controller_relation(
+                        record,
+                        controller_session_id=relation.controller_session_id,
+                        save=False,
+                    )
+            ctrl.set_controller_relation(
+                record,
+                controller_ref=target_owner_ref,
+                controller_session_id=parsed_owner.session,
+                source="owner-ref",
+                save=False,
+            )
+        except tracking.ControllerRelationError as exc:
+            return {"applied": False, "reason": f"child controller mutation refused: {exc}"}
+
         original_bytes = yaml_path.read_bytes()
         audit = _write_backup_and_audit(
             yaml_path,
@@ -215,7 +245,7 @@ def _apply_owner_stitch(
             detail=f"stitch owner_ref={target_owner_ref}",
             worktree_id=record.worktree_id,
         )
-        # Restore the owner's reciprocal outbound worktree claim when missing and child is active
+        # Restore the owner's reciprocal outbound worktree claim when missing
         child_machine = record.execution_machine or record.machine or parsed_owner.machine or ""
         child_ref = tracking.format_claim_ref(child_machine, record.repo, record.worktree_id)
         has_reciprocal = any(
@@ -250,31 +280,6 @@ def _apply_owner_stitch(
             )
             tracking.save_record(owner_rec, owner_yaml)
 
-        record.owner_ref = target_owner_ref
-        if finding.target_session_id and not record.parent_session:
-            record.parent_session = finding.target_session_id
-        for relation in list(record.controllers or ()):
-            if (
-                relation.state == "active"
-                and relation.source == "parent-session"
-                and relation.controller_ref is None
-                and (
-                    finding.target_session_id is None
-                    or relation.controller_session_id == finding.target_session_id
-                )
-            ):
-                ctrl.end_controller_relation(
-                    record,
-                    controller_session_id=relation.controller_session_id,
-                    save=False,
-                )
-        ctrl.set_controller_relation(
-            record,
-            controller_ref=target_owner_ref,
-            controller_session_id=parsed_owner.session,
-            source="owner-ref",
-            save=False,
-        )
         tracking.save_record(record, yaml_path)
         return {
             "applied": True,

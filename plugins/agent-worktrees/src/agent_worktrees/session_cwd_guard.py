@@ -630,7 +630,7 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
 
 
 tracking_write.register_verb(
-    "session_reconcile_foreign", apply_session_reconcile_foreign, version=1,
+    "session_reconcile_foreign", apply_session_reconcile_foreign, version=2,
 )
 
 
@@ -761,6 +761,7 @@ def reconcile_foreign_session_registration(
             read_lock_data=lambda: locks.read_lock(status_monitor_runtime._monitor_lock_path()),
             ensure_monitor=None,
             boot_wait_s=0.0,
+            min_version=2 if audit_backup_dir is not None else 1,
         )
         if result.get("ok") is True:
             invalidate_ownership_snapshot_cache()
