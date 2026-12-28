@@ -19,9 +19,25 @@ Disposition = Literal["commit", "rollback", "resume"]
 _GENERATION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}")
 
 
+class UnsettledInstallationCustodyError(Exception):
+    """Installation failed without confirmed cleanup; caller must not continue."""
+
+
 def is_settled_custody_error(error: BaseException) -> bool:
     """True only for errors that cannot leave unsettled child-process custody behind."""
     return isinstance(error, (ValueError, ImportError, subprocess.CalledProcessError))
+
+
+def check_settled_custody_error(
+    error: Exception, *, custody_entered: bool, raise_errors: bool,
+) -> None:
+    """Re-raise *error* (wrapping unsettled live-custody failures) unless it is proven settled."""
+    if raise_errors:
+        raise error
+    if not is_settled_custody_error(error):
+        if custody_entered:
+            raise UnsettledInstallationCustodyError(str(error)) from error
+        raise error
 
 
 def _proven_incumbent_generation(

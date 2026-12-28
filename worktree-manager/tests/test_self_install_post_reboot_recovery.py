@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict
@@ -43,7 +45,10 @@ from worktree_manager import (
 from worktree_manager import (
     self_install_recovery as recovery,
 )
-from worktree_manager.self_install_selector_recovery import is_settled_custody_error
+from worktree_manager.self_install_selector_recovery import (
+    UnsettledInstallationCustodyError,
+    is_settled_custody_error,
+)
 
 si._runtime_installer()
 import versioned_runtime as runtime
@@ -496,7 +501,7 @@ def test_unsettled_self_install_failure_preserves_participant_custody_fence(
     monkeypatch.setattr(si, "self_update", _self_update)
     monkeypatch.setattr(ec, "run_engine_passthrough", _record_engine)
 
-    observed_refusal: list[str] = []
+    observed_unsettled: list[str] = []
 
     def execute(tx: Any) -> int:
         outer = borrowed_custody(root=queue_root, environ=tx.participant_env())
@@ -505,9 +510,9 @@ def test_unsettled_self_install_failure_preserves_participant_custody_fence(
             run = update_events.UpdateRun()
             try:
                 update_orchestration.run_update_steps([], run, version=_INCUMBENT)
-            except ParticipantError as error:
+            except UnsettledInstallationCustodyError as error:
                 run.abort(error)
-                observed_refusal.append(str(error))
+                observed_unsettled.append(str(error))
                 return 1
             except BaseException as error:
                 run.abort(error)
@@ -521,4 +526,106 @@ def test_unsettled_self_install_failure_preserves_participant_custody_fence(
     assert request.state == "interrupted"
     assert request.unresolved
     assert engine_called == []
-    assert observed_refusal and "refused custody" in observed_refusal[0]
+    assert observed_unsettled
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows self_install installation-custody boundary")
+def test_delayed_inner_disconnect_still_blocks_engine_update_on_unsettled_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if Witness._serve has not yet processed the inner disconnect, an unsettled
+    self_install failure must propagate through run_update/run_update_steps without
+    starting the engine update."""
+    from worktree_manager import runtime_source_self_update
+
+    participant_mod = importlib.import_module("update_driver.participant")
+
+    queue_root = _prepare_driver_queue(tmp_path)
+    root = tmp_path / "manager-root"
+    payload = tmp_path / "payload"
+    (payload / "src" / "worktree_manager").mkdir(parents=True)
+    (payload / "src" / "worktree_manager" / "__init__.py").write_text('__version__ = "0.20.80"\n', encoding="utf-8")
+    root.mkdir()
+    monkeypatch.delenv("COPILOT_EXTENSIONS_TEST_CONTAINED", raising=False)
+    monkeypatch.setattr(si, "needs_install", lambda *args, **kwargs: True)
+    monkeypatch.setattr(si, "current_version", lambda *args, **kwargs: _INCUMBENT)
+
+    def _guardian_failure(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("installer retention guardian did not confirm settlement (exit 1): ")
+
+    installer = SimpleNamespace(
+        _installation_custody=_make_scoped_custody_factory(queue_root),
+        candidate=_guardian_failure,
+    )
+    monkeypatch.setattr(si, "_runtime_installer", lambda: installer)
+
+    # Delay Witness._serve's EOF handling on the inner connection so Witness.unconfirmed_execution
+    # remains False until after run_update_steps unwinds.
+    release_disconnect = threading.Event()
+    disconnect_delayed = threading.Event()
+    real_receive = participant_mod._receive
+
+    def _delayed_eof_receive(connection: Any) -> Any:
+        try:
+            return real_receive(connection)
+        except (EOFError, OSError):
+            disconnect_delayed.set()
+            release_disconnect.wait(timeout=5.0)
+            raise
+
+    monkeypatch.setattr(participant_mod, "_receive", _delayed_eof_receive)
+
+    engine_called: list[bool] = []
+    monkeypatch.setattr(update_events, "_ut", None)
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        "worktree_manager.runtime_source_update.prepare_suite",
+        lambda *_a, **_kw: _PreparedSuite(),
+    )
+
+    def _fake_update(**_kwargs: Any) -> si.SelfUpdateResult:
+        res = si.self_install(payload, root=root, dry_run=False, _reconcile_instances=False)
+        return si.SelfUpdateResult(action="error", previous=_INCUMBENT, reason=res.reason)
+
+    monkeypatch.setattr(runtime_source_self_update, "_update", _fake_update)
+    monkeypatch.setattr(si, "self_update", lambda **kw: runtime_source_self_update.run_update(**kw))
+
+    def _record_engine(*_args: Any, **_kwargs: Any) -> int:
+        engine_called.append(True)
+        return 0
+
+    monkeypatch.setattr(ec, "run_engine_passthrough", _record_engine)
+
+    observed_unsettled: list[str] = []
+
+    def execute(tx: Any) -> int:
+        outer = borrowed_custody(root=queue_root, environ=tx.participant_env())
+        assert outer is not None
+        try:
+            with outer:
+                run = update_events.UpdateRun()
+                try:
+                    update_orchestration.run_update_steps([], run, version=_INCUMBENT)
+                except UnsettledInstallationCustodyError as error:
+                    run.abort(error)
+                    observed_unsettled.append(str(error))
+                    # Verify Witness has not yet processed the inner disconnect, proving
+                    # propagation (not polling timing) prevented engine execution.
+                    assert engine_called == []
+                    return 1
+                except BaseException as error:
+                    run.abort(error)
+                    raise
+                return run.finish(0)
+        finally:
+            release_disconnect.set()
+
+    with pytest.raises(ParticipantError, match="unclosed participants"):
+        drain(root=queue_root, executor=execute)
+
+    assert disconnect_delayed.is_set()
+    (request,) = update_driver.status(root=queue_root)
+    assert request.state == "interrupted"
+    assert request.unresolved
+    assert engine_called == []
+    assert observed_unsettled and "guardian did not confirm settlement" in observed_unsettled[0]

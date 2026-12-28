@@ -655,7 +655,7 @@ from .self_install_recovery import (
 )
 from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
 from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
-from .self_install_selector_recovery import is_settled_custody_error
+from .self_install_selector_recovery import check_settled_custody_error
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -1025,9 +1025,11 @@ def self_install(
             ("application", _application), ("native_wheel_inputs", _native_wheel_inputs),
         ) if value is not None}
         with ExitStack() as custody:
+            custody_entered = False
             if os.name == "nt" and os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") != "1":
                 if custody.enter_context(installer._installation_custody()) is None:
                     raise RuntimeError("Manager construction requires live installation custody")
+                custody_entered = True
             try:
                 with ExitStack() as resources:
                     if application_slot is not None:
@@ -1070,8 +1072,7 @@ def self_install(
                         transactional_activation=_transactional_activation,
                     )
             except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                if _raise_candidate_errors or not is_settled_custody_error(error):
-                    raise
+                check_settled_custody_error(error, custody_entered=custody_entered, raise_errors=_raise_candidate_errors)
                 return SelfInstallResult(version=version, action="error", root=str(r), slot=str(slot), reason=str(error))
     except (OSError, ImportError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         if _raise_candidate_errors or any(base.__name__ == "ParticipantError" for base in type(error).__mro__):
