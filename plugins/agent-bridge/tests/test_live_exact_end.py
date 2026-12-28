@@ -1841,6 +1841,25 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
     )
     assert live_state.transcript_busy_reason("s-bad-tx", state_dir=bad_tx) == "malformed transcript record"
 
+    # 5. Non-detached async background shell stays busy across session.idle until completion!
+    (bad_tx / "s-bgshell").mkdir(parents=True)
+    bg_path = bad_tx / "s-bgshell" / "events.jsonl"
+    bg_events = [
+        {"type": "tool.execution_start", "data": {"toolCallId": "tc-1", "toolName": "bash", "arguments": {"command": "make", "mode": "async"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "tc-1", "success": True, "result": {"content": "Command started in background with shellId: build-1"}}},
+        {"type": "session.idle"},
+    ]
+    bg_path.write_text("\n".join(json.dumps(e) for e in bg_events) + "\n", encoding="utf-8")
+    assert live_state.transcript_busy_reason("s-bgshell", state_dir=bad_tx) == "active background shell in transcript"
+    # Once read_bash reports completion, transcript clears cleanly.
+    bg_events.extend([
+        {"type": "tool.execution_start", "data": {"toolCallId": "tc-2", "toolName": "read_bash", "arguments": {"shellId": "build-1"}}},
+        {"type": "tool.execution_complete", "data": {"toolCallId": "tc-2", "success": True, "result": {"content": "<shellId: build-1 completed with exit code 0>"}}},
+        {"type": "session.idle"},
+    ])
+    bg_path.write_text("\n".join(json.dumps(e) for e in bg_events) + "\n", encoding="utf-8")
+    assert live_state.transcript_busy_reason("s-bgshell", state_dir=bad_tx) is None
+
 
 def test_pending_queue_reconcile_fenced_and_events_during_discovery_refuse_before_helper(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,

@@ -7,6 +7,7 @@ from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
+import re
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -593,6 +594,66 @@ def _session_state_dir() -> Path:
     return Path.home() / ".copilot" / "session-state"
 
 
+_BG_SHELL_NOTIFY_DONE_RE = re.compile(
+    r"\(shellId:\s*([A-Za-z0-9][\w.-]*)\)\s+has\s+(?:completed|exited|failed|stopped|been\s+stopped)",
+    re.IGNORECASE,
+)
+
+
+def _update_transcript_bg_shells(
+    open_bg_shells: set[str],
+    tool_name: str,
+    tool_args: Any,
+    result_raw: Any,
+    *,
+    failed: bool,
+) -> None:
+    from . import session_activity as sa
+
+    tok = sa._tool_token(tool_name)
+    is_launch = sa._is_shell_launch_tool(tool_name, tool_args)
+    is_stop = tok in {"stop_bash", "stop_powershell"}
+    is_status = tok in sa._BG_SHELL_STATUS_TOOLS_ONLY or sa._has_shell_control_input(tool_args)
+    if not (is_launch or is_stop or is_status):
+        return
+    if not failed and is_stop and isinstance(tool_args, dict):
+        sid = tool_args.get("shellId")
+        if isinstance(sid, str) and sid:
+            open_bg_shells.discard(sid)
+            return
+    if failed:
+        return
+    if isinstance(result_raw, str):
+        text = result_raw
+    elif isinstance(result_raw, dict):
+        text = "\n".join(
+            result_raw[k]
+            for k in ("content", "detailedContent", "output", "text", "stdout")
+            if isinstance(result_raw.get(k), str) and result_raw[k]
+        )
+    else:
+        text = ""
+    last_line = sa._last_nonempty_line(text)
+    if not last_line:
+        return
+    detached = isinstance(tool_args, dict) and tool_args.get("detach") is True
+    if is_launch:
+        for pat in sa._BG_SHELL_LAUNCH_LINE_RES:
+            m = pat.match(last_line)
+            if m:
+                sid = m.group(1)
+                if detached:
+                    open_bg_shells.discard(sid)
+                else:
+                    open_bg_shells.add(sid)
+                return
+    if is_status or is_stop:
+        if m := sa._BG_SHELL_DONE_LINE_RE.match(last_line):
+            open_bg_shells.discard(m.group(1))
+        if m := sa._BG_SHELL_STOPPED_LINE_RE.match(last_line):
+            open_bg_shells.discard(m.group(1))
+
+
 def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) -> str | None:
     """Corroborate busyness by streaming Copilot's local transcript (never proves idle alone)."""
     root = state_dir if state_dir is not None else _session_state_dir()
@@ -601,6 +662,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         if not events_path.is_file():
             return None
         open_tools: set[str] = set()
+        tool_meta: dict[str, tuple[str, Any]] = {}
+        open_bg_shells: set[str] = set()
         open_subagents: set[str] = set()
         pending_permissions: set[str] = set()
         pending_inputs: set[str] = set()
@@ -632,6 +695,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                 subagent = bool(sub_id or data.get("parentToolCallId"))
                 if etype in _BOUNDARY_EVENT_TYPES and not subagent:
                     open_tools.clear()
+                    tool_meta.clear()
+                    open_bg_shells.clear()
                     open_subagents.clear()
                     pending_permissions.clear()
                     pending_inputs.clear()
@@ -647,6 +712,9 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         if key:
                             open_subagents.discard(str(key))
                 elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+                    t_name = str(data.get("toolName") or data.get("name") or "")
+                    t_args = data.get("arguments") if "arguments" in data else data.get("input")
+                    tool_meta[call_id] = (t_name, t_args)
                     if data.get("toolName") == "ask_user" and not subagent:
                         pending_inputs.add(call_id)
                     else:
@@ -654,6 +722,23 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                 elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
                     open_tools.discard(call_id)
                     pending_inputs.discard(call_id)
+                    t_name, t_args = tool_meta.pop(call_id, ("", None))
+                    if not t_name:
+                        t_name = str(data.get("toolName") or data.get("name") or "")
+                    if t_args is None:
+                        t_args = data.get("arguments") if "arguments" in data else data.get("input")
+                    _update_transcript_bg_shells(
+                        open_bg_shells,
+                        t_name,
+                        t_args,
+                        data.get("result") if "result" in data else data.get("output"),
+                        failed=(data.get("success") is False),
+                    )
+                elif etype in {"user.message", "system.notification"} and not subagent:
+                    msg_val = data.get("content") or data.get("message") or ""
+                    if isinstance(msg_val, str) and msg_val:
+                        for m in _BG_SHELL_NOTIFY_DONE_RE.finditer(msg_val):
+                            open_bg_shells.discard(m.group(1))
                 elif etype == "permission.requested":
                     pending_permissions.add(str(req_id or ev.get("id") or "permission"))
                 elif etype == "permission.completed" and req_id:
@@ -667,6 +752,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                 elif etype in _INPUT_CLEARED_TYPES and not subagent:
                     if etype == "session.shutdown":
                         open_tools.clear()
+                        tool_meta.clear()
+                        open_bg_shells.clear()
                         open_subagents.clear()
                         pending_permissions.clear()
                         pending_inputs.clear()
@@ -688,6 +775,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
         return None
     if open_subagents:
         return "active background sub-agent in transcript"
+    if open_bg_shells:
+        return "active background shell in transcript"
     if pending_permissions or pending_inputs:
         return "unanswered permission or user input in transcript"
     if open_tools:

@@ -30,6 +30,99 @@ _BOUNDARY_EVENT_TYPES = frozenset({"session.start", "session.resume", "session.h
 _INPUT_REQUESTED_TYPES = frozenset({"elicitation.requested", "user_input.requested"})
 _INPUT_COMPLETED_TYPES = frozenset({"elicitation.completed", "user_input.completed"})
 _INPUT_CLEARED_TYPES = frozenset({"session.shutdown", "session.error", "session.idle", "assistant.idle"})
+_SHELL_LAUNCH_TOOLS = frozenset({"bash", "powershell", "pwsh", "shell", "run_in_terminal"})
+_SHELL_STOP_TOOLS = frozenset({"stop_bash", "stop_powershell"})
+_SHELL_STATUS_TOOLS = frozenset({
+    "read_bash", "read_powershell", "list_bash", "list_powershell", "stop_bash", "stop_powershell",
+})
+_BG_SHELL_LAUNCH_LINE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^<?(?:Command\s+)?started in background with shellId:\s*([A-Za-z0-9][\w.-]*)>?\.?$", re.IGNORECASE),
+    re.compile(r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)[^>]*>$", re.IGNORECASE),
+)
+_BG_SHELL_DONE_LINE_RE = re.compile(
+    r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)[^>]*>$",
+    re.IGNORECASE,
+)
+_BG_SHELL_STOPPED_LINE_RE = re.compile(
+    r"^(?:stopped|terminated|killed)\s+(?:background\s+)?shell(?:\s+session)?\s+([A-Za-z0-9][\w.-]*)\.?$",
+    re.IGNORECASE,
+)
+_BG_SHELL_NOTIFY_DONE_RE = re.compile(
+    r"\(shellId:\s*([A-Za-z0-9][\w.-]*)\)\s+has\s+(?:completed|exited|failed|stopped|been\s+stopped)",
+    re.IGNORECASE,
+)
+
+
+def _extract_result_text(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, dict):
+        parts = [
+            raw[k] for k in ("content", "detailedContent", "output", "text", "stdout")
+            if isinstance(raw.get(k), str) and raw[k]
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _tool_token(name: str) -> str:
+    s = name.strip().lower()
+    return s.split()[0].split(":")[0].split("/")[-1] if s else ""
+
+
+def _update_bg_shells(
+    open_bg_shells: set[str],
+    tool_name: str,
+    tool_args: Any,
+    result_raw: Any,
+    *,
+    failed: bool,
+) -> None:
+    tok = _tool_token(tool_name)
+    is_launch = tok in _SHELL_LAUNCH_TOOLS or (
+        not tok and isinstance(tool_args, dict) and isinstance(tool_args.get("command"), str)
+    )
+    is_stop = tok in _SHELL_STOP_TOOLS
+    is_status = tok in _SHELL_STATUS_TOOLS or (
+        isinstance(tool_args, dict) and isinstance(tool_args.get("shellId"), str) and "command" not in tool_args
+    )
+    if not (is_launch or is_stop or is_status):
+        return
+    if not failed and is_stop and isinstance(tool_args, dict):
+        sid = tool_args.get("shellId")
+        if isinstance(sid, str) and sid:
+            open_bg_shells.discard(sid)
+            return
+    if failed:
+        return
+    text = _extract_result_text(result_raw)
+    last_line = _last_nonempty_line(text)
+    if not last_line:
+        return
+    detached = isinstance(tool_args, dict) and tool_args.get("detach") is True
+    if is_launch:
+        for pat in _BG_SHELL_LAUNCH_LINE_RES:
+            m = pat.match(last_line)
+            if m:
+                sid = m.group(1)
+                if detached:
+                    open_bg_shells.discard(sid)
+                else:
+                    open_bg_shells.add(sid)
+                return
+    if is_status or is_stop:
+        if m := _BG_SHELL_DONE_LINE_RE.match(last_line):
+            open_bg_shells.discard(m.group(1))
+        if m := _BG_SHELL_STOPPED_LINE_RE.match(last_line):
+            open_bg_shells.discard(m.group(1))
 
 
 class TranscriptFold:
@@ -40,6 +133,8 @@ class TranscriptFold:
         self._require_quiescence = require_quiescence
         self._offset = 0
         self._open_tools: set[str] = set()
+        self._tool_meta: dict[str, tuple[str, Any]] = {}
+        self._open_bg_shells: set[str] = set()
         self._open_subagents: set[str] = set()
         self._pending_permissions: set[str] = set()
         self._pending_inputs: set[str] = set()
@@ -49,6 +144,8 @@ class TranscriptFold:
 
     def _reset(self) -> None:
         self._open_tools.clear()
+        self._tool_meta.clear()
+        self._open_bg_shells.clear()
         self._open_subagents.clear()
         self._pending_permissions.clear()
         self._pending_inputs.clear()
@@ -115,6 +212,9 @@ class TranscriptFold:
                             if key:
                                 self._open_subagents.discard(str(key))
                     elif etype == "tool.execution_start" and isinstance(call_id, str) and call_id:
+                        t_name = str(data.get("toolName") or data.get("name") or "")
+                        t_args = data.get("arguments") if "arguments" in data else data.get("input")
+                        self._tool_meta[call_id] = (t_name, t_args)
                         if data.get("toolName") == "ask_user" and not subagent:
                             self._pending_inputs.add(call_id)
                         else:
@@ -122,6 +222,22 @@ class TranscriptFold:
                     elif etype == "tool.execution_complete" and isinstance(call_id, str) and call_id:
                         self._open_tools.discard(call_id)
                         self._pending_inputs.discard(call_id)
+                        t_name, t_args = self._tool_meta.pop(call_id, ("", None))
+                        if not t_name:
+                            t_name = str(data.get("toolName") or data.get("name") or "")
+                        if t_args is None:
+                            t_args = data.get("arguments") if "arguments" in data else data.get("input")
+                        _update_bg_shells(
+                            self._open_bg_shells,
+                            t_name,
+                            t_args,
+                            data.get("result") if "result" in data else data.get("output"),
+                            failed=(data.get("success") is False),
+                        )
+                    elif etype in {"user.message", "system.notification"} and not subagent:
+                        msg_text = _extract_result_text(data.get("content") or data.get("message") or "")
+                        for m in _BG_SHELL_NOTIFY_DONE_RE.finditer(msg_text):
+                            self._open_bg_shells.discard(m.group(1))
                     elif etype == "permission.requested":
                         self._pending_permissions.add(str(req_id or ev.get("id") or "permission"))
                     elif etype == "permission.completed" and req_id:
@@ -160,6 +276,8 @@ class TranscriptFold:
             return "no transcript evidence of quiescence" if must_be_quiescent else None
         if self._open_subagents:
             return "active background sub-agent in transcript"
+        if self._open_bg_shells:
+            return "active background shell in transcript"
         if self._pending_permissions or self._pending_inputs:
             return "unanswered permission or user input in transcript"
         if self._open_tools:
