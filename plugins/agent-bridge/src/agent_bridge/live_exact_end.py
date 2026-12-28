@@ -249,6 +249,7 @@ async def _invoke_worktrees_end_session(
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
     absent_only: bool = False,
+    known_aliases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     return await _invoke_worktrees_end_session_impl(
         project=project,
@@ -262,6 +263,7 @@ async def _invoke_worktrees_end_session(
         expected_pid=expected_pid,
         expected_started_at=expected_started_at,
         absent_only=absent_only,
+        known_aliases=known_aliases,
     )
 
 
@@ -525,6 +527,12 @@ async def _retire_live_exact_counted(
                     "native_end_lifecycle_busy",
                     f"Timed out waiting for registration guard on {session_id}",
                 ) from exc
+            if known_aliases:
+                # Fence retained alias IDs too so an id-only heartbeat after graceful
+                # deregistration deletes live_session_aliases cannot recreate a live row.
+                stack.enter_context(
+                    live_end_fence_scope(session_id, None, extra_session_ids=known_aliases),
+                )
         else:
             row = get_live_session_exact(db, session_id)
             known_aliases = tuple(db.live_session_aliases_to(session_id))
@@ -778,6 +786,7 @@ async def _retire_live_exact_counted(
             expected_pid=helper_expected_pid,
             expected_started_at=helper_expected_started,
             absent_only=helper_absent_only,
+            known_aliases=known_aliases,
         )
         if wt_result.get("ok") is not True:
             raw_code = str(wt_result.get("code") or "native_end_unconfirmed")

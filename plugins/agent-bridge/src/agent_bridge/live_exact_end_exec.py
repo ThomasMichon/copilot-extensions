@@ -317,6 +317,7 @@ def schedule_deferred_cleanup(
     retry_interval: float = 0.25,
     max_attempts: int = 120,
     cleanup_state: dict[str, bool] | None = None,
+    extra_session_ids: tuple[str, ...] = (),
 ) -> None:
     """Hold the retirement fence and drain count continuously while retrying tree cleanup.
 
@@ -324,7 +325,9 @@ def schedule_deferred_cleanup(
     ownership is transferred to durable/persistent unresolved-cleanup custody and
     the retirement fence remains held so no overlapping lifecycle mutation can race.
     """
-    fence_cm = live_end_fence_scope(session_id, worktree_id)
+    fence_cm = live_end_fence_scope(
+        session_id, worktree_id, extra_session_ids=extra_session_ids,
+    )
     fence_cm.__enter__()
     if manager is not None:
         manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
@@ -390,6 +393,7 @@ async def invoke_worktrees_end_session(
     expected_pid: int | None = None,
     expected_started_at: float | None = None,
     absent_only: bool = False,
+    known_aliases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run local ``agent-worktrees end-session`` under one single absolute deadline."""
     from .session_lifecycle_cli import (
@@ -468,7 +472,9 @@ async def invoke_worktrees_end_session(
     def _handoff_pending_spawn() -> None:
         # Acquire replacement fence + drain count BEFORE caller exits its scope so
         # there is zero gap while spawn_task is still pending or cleaning up.
-        pending_fence = live_end_fence_scope(session_id, worktree_id)
+        pending_fence = live_end_fence_scope(
+            session_id, worktree_id, extra_session_ids=known_aliases,
+        )
         pending_fence.__enter__()
         if manager is not None:
             manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
@@ -501,6 +507,7 @@ async def invoke_worktrees_end_session(
                         leader_start=late_birth,
                         manager=manager,
                         retry_interval=0.05,
+                        extra_session_ids=known_aliases,
                     )
             finally:
                 if manager is not None:
@@ -560,7 +567,9 @@ async def invoke_worktrees_end_session(
             # Caller was cancelled while cleanup_task is still running: NEVER let our
             # finally block close job concurrently or release fence/drain count early!
             deferred = True
-            pending_fence = live_end_fence_scope(session_id, worktree_id)
+            pending_fence = live_end_fence_scope(
+                session_id, worktree_id, extra_session_ids=known_aliases,
+            )
             pending_fence.__enter__()
             if manager is not None:
                 manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
@@ -586,6 +595,7 @@ async def invoke_worktrees_end_session(
                             leader_start=leader_start,
                             manager=manager,
                             cleanup_state=cleanup_state,
+                            extra_session_ids=known_aliases,
                         )
                 finally:
                     _decrement_active_acquisitions(manager, loop)
@@ -607,6 +617,7 @@ async def invoke_worktrees_end_session(
                 leader_start=leader_start,
                 manager=manager,
                 cleanup_state=cleanup_state,
+                extra_session_ids=known_aliases,
             )
 
     comm_rem = deadline - loop.time()

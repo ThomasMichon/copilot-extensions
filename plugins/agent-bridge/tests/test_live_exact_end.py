@@ -1769,6 +1769,9 @@ def test_exact_stop_refuses_queued_prompts_and_aliases_stay_protected_after_end_
 
     async def deregister_during_end(**_kw: Any) -> dict[str, Any]:
         tmp_db.deregister_live_session("s-cur-end", pid=12345, process_started_at=1700000000.0)
+        # Even after graceful deregistration drops live_session_aliases, retired alias s-old-end
+        # MUST remain fenced through retirement commit so an id-only heartbeat cannot revive it!
+        assert live_state.live_end_fence_active("s-old-end") is True
         return {"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}
 
     monkeypatch.setattr(live_end, "_invoke_worktrees_end_session", deregister_during_end)

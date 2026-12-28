@@ -86,25 +86,35 @@ def raise_if_live_end_fenced(
 
 
 @contextlib.contextmanager
-def live_end_fence_scope(session_id: str, worktree_id: str) -> Iterator[None]:
+def live_end_fence_scope(
+    session_id: str,
+    worktree_id: str | None,
+    *,
+    extra_session_ids: tuple[str, ...] = (),
+) -> Iterator[None]:
     """Fence registration, reservations, enqueue, and inbox delivery during exact retirement."""
+    fenced_sids = tuple(dict.fromkeys((session_id, *(s for s in extra_session_ids if s))))
     with _FENCE_LOCK:
-        _SESSION_FENCES[session_id] = _SESSION_FENCES.get(session_id, 0) + 1
-        _WORKTREE_FENCES[worktree_id] = _WORKTREE_FENCES.get(worktree_id, 0) + 1
+        for sid in fenced_sids:
+            _SESSION_FENCES[sid] = _SESSION_FENCES.get(sid, 0) + 1
+        if worktree_id:
+            _WORKTREE_FENCES[worktree_id] = _WORKTREE_FENCES.get(worktree_id, 0) + 1
     try:
         yield
     finally:
         with _FENCE_LOCK:
-            sc = _SESSION_FENCES.get(session_id, 1) - 1
-            if sc <= 0:
-                _SESSION_FENCES.pop(session_id, None)
-            else:
-                _SESSION_FENCES[session_id] = sc
-            wc = _WORKTREE_FENCES.get(worktree_id, 1) - 1
-            if wc <= 0:
-                _WORKTREE_FENCES.pop(worktree_id, None)
-            else:
-                _WORKTREE_FENCES[worktree_id] = wc
+            for sid in fenced_sids:
+                sc = _SESSION_FENCES.get(sid, 1) - 1
+                if sc <= 0:
+                    _SESSION_FENCES.pop(sid, None)
+                else:
+                    _SESSION_FENCES[sid] = sc
+            if worktree_id:
+                wc = _WORKTREE_FENCES.get(worktree_id, 1) - 1
+                if wc <= 0:
+                    _WORKTREE_FENCES.pop(worktree_id, None)
+                else:
+                    _WORKTREE_FENCES[worktree_id] = wc
 
 
 @contextlib.contextmanager
