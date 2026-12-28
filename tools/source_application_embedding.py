@@ -5,6 +5,7 @@ from collections.abc import Iterable
 import ast
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from glob import escape
 from io import StringIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
@@ -313,9 +314,25 @@ def rewrite_embedded_source(
     libraries = {key: path for key, path in origins.items() if path.is_dir()}
     if not libraries or any(known.get(key) is None for key in libraries):
         raise ValueError("source application embedding requires known first-party libraries")
-    result = embed_libraries(source, tomllib.loads(text), libraries)
+    manifest = tomllib.loads(text)
+    result = embed_libraries(source, manifest, libraries)
+    uv = manifest.get("tool", {}).get("uv", {})
+    if result.members and "cache-keys" in uv:
+        keys = uv["cache-keys"]
+        if not isinstance(keys, list):
+            raise ValueError("application uv cache-keys must be a list")
+        paths = {item["file"] for item in keys if isinstance(item, dict) and isinstance(item.get("file"), str)}
+        # Key the copied inputs, not the build residue from recursive source globs.
+        added = {escape(path).replace("{", "[{]").replace("}", "[}]") for path in result.members}
+        uv = {**uv, "cache-keys": [*keys, *({"file": path} for path in sorted(added - paths))]}
+        uv.pop("sources", None)
+        if result.sources:
+            uv["sources"] = result.sources
+        text = table(text, "tool.uv", uv)
+    else:
+        text = table(text, "tool.uv.sources", result.sources)
     for name, value in (
-        ("project", result.project), ("tool.uv.sources", result.sources),
+        ("project", result.project),
         ("dependency-groups", result.groups), ("tool.setuptools.package-data", result.package_data),
     ):
         text = table(text, name, value)

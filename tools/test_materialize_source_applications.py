@@ -415,6 +415,79 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     assert _seal(embedding_app) == before
 
 
+def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
+    candidate: Path, embedding_app: Path, tmp_path: Path,
+) -> None:
+    from test_vendored_lib_cache_keys import _AMBIENT, _BACKEND, _write_project
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required")
+    manifest = embedding_app / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    uv_settings = tomllib.loads(text)["tool"]["uv"]
+    uv_settings["cache-keys"] = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
+    manifest.write_text(applications._table(text, "tool.uv", uv_settings), encoding="utf-8")
+    lib = embedding_app / "libs/alpha"
+    lib_manifest = lib / "pyproject.toml"
+    lib_manifest.write_text(
+        lib_manifest.read_text(encoding="utf-8") + '\n[tool.setuptools.package-data]\nalpha_lib = ["helper.sh"]\n',
+        encoding="utf-8",
+    )
+    _write(lib, "src/alpha_lib/helper.sh", "echo fixture\n")
+    before = _seal(embedding_app)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    assert _seal(embedding_app) == before
+
+    emitted = tmp_path / "agent_example"
+    (candidate / "apps/agent-example").rename(emitted)
+    manifest = emitted / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    project = tomllib.loads(text)["project"]
+    project["version"] = "0.1.0"
+    project["dependencies"] = []
+    text = applications._table(text, "project", project)
+    manifest.write_text(applications._table(text, "build-system", {
+        "requires": [], "build-backend": "_mini_backend", "backend-path": ["."],
+    }), encoding="utf-8")
+    _write(emitted, "_mini_backend.py", _BACKEND)
+    consumer = tmp_path / "consumer"
+    _write_project(consumer, (
+        '[project]\nname = "consumer"\nversion = "0.1.0"\ndependencies = ["agent-example"]\n'
+        '[tool.uv.sources]\nagent-example = { path = "../agent_example" }\n'
+    ))
+    _write(consumer, "_mini_backend.py", _BACKEND.replace(
+        '["cklib", "plainlib"] if NAME == "ckroot"', '["agent-example"] if NAME == "consumer"',
+    ))
+    environment = {key: value for key, value in os.environ.items() if key not in _AMBIENT}
+    environment.update(UV_CACHE_DIR=str(tmp_path / "uv-cache"), UV_NO_CONFIG="1")
+    python_rel = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+
+    def run(*command: str) -> str:
+        result = processes.run(
+            list(command), cwd=tmp_path, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def install(name: str) -> str:
+        venv = tmp_path / name
+        python = str(venv / python_rel)
+        run(uv, "venv", "--offline", "--python", sys.executable, str(venv))
+        run(uv, "pip", "install", "--offline", "--python", python, str(consumer))
+        return run(python, "-I", "-c", "import alpha_lib; print(alpha_lib.VALUE)").strip()
+
+    assert install("before") == "alpha"
+    embedded = emitted / "src/alpha_lib/__init__.py"
+    old = embedded.stat()
+    embedded.write_text("VALUE = 'updated'\n", encoding="utf-8")
+    os.utime(embedded, ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
+    assert install("after") == "updated"
+    keys = tomllib.loads(text)["tool"]["uv"]["cache-keys"]
+    assert keys[:2] == uv_settings["cache-keys"]
+    assert {"file": "src/alpha_lib/helper.sh"} in keys
+
+
 @pytest.mark.parametrize(("path", "value", "diagnostic"), [
     ("src/alpha_lib/__init__.py", "VALUE = 'app'\n", "package collides"),
     ("libs/alpha/setup.py", "from setuptools import setup\nsetup(cmdclass={})\n", "unsupported build"),

@@ -768,6 +768,8 @@ The source emitter also embeds ordinary local libraries for `agent-bridge`, `age
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
+If an app declares explicit uv cache keys, its emitted manifest adds the copied
+library inputs, including non-Python package data, without changing legacy keys.
 It retains `agent-procutil` as a declared, contained source distribution in
 `libs/agent-procutil`, not a duplicate import package under the application's
 `src/`, and retains the owner's own local source closure alongside it. The
