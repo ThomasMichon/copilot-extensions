@@ -42,3 +42,24 @@ def test_retained_presentation_projection_refuses_unqualified_effects(before: st
     assert before in source
     with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
         dynamic_loads(ast.parse(source.replace(before, after, 1)), _ACTOR_SOURCE)
+
+
+@pytest.mark.parametrize(("block", "anchor"), [
+    (
+        '        stderr = outcome["stderr"] if capture is None else '
+        'capture.with_presentation_notice(outcome["stderr"], _PRESENTATION_WARNING)\n',
+        "        guardian_python =",
+    ),
+    (
+        '            handle = getattr(args, "activity_handle", None)\n'
+        '            activity = None if handle is None else import_module(procutil.__name__ + ".streaming").WindowsOutputActivity(handle)\n'
+        '            reported = 0.0\n',
+        "        else:\n            while True:\n                if disconnected():",
+    ),
+])
+def test_retained_presentation_projection_refuses_reordered_insertions(block: str, anchor: str) -> None:
+    source = _actor_source()
+    assert source.count(block) == source.count(anchor) == 1
+    relocated = source.replace(block, "", 1).replace(anchor, block + anchor, 1)
+    with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
+        dynamic_loads(ast.parse(relocated), _ACTOR_SOURCE)

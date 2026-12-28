@@ -430,9 +430,9 @@ retained-source actor are recognized as external runtime loads, never as
 qualified repository helpers. The retained Windows presentation extension is
 qualified as a structural delta against the already admitted short-slot actor.
 The loader checks the event, activity observation, settlement and notice
-changes as AST data, then verifies that its projection matches the existing
-historical fingerprint. The candidate itself remains bound to its tested Git
-commit. This path adds no fingerprint for changed source; only bounded literal
+changes at their required AST sites, then verifies that its projection
+matches the existing historical fingerprint. The candidate itself remains
+bound to its tested Git commit. This path adds no fingerprint for changed source; only bounded literal
 notice text can vary within the extension. The projection never runs or
 modifies the original AST, and unknown changes still fail admission.
 Fingerprints omit empty definition `type_params` fields absent before Python

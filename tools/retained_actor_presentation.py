@@ -33,7 +33,7 @@ class _Projection:
 
     def _splice(
         self, scope: str, field: str, new: list[ast.AST], old: list[ast.AST],
-        *, owner: Callable[[ast.AST], bool] | None = None,
+        *, owner: Callable[[ast.AST], bool] | None = None, first: bool = False,
     ) -> None:
         expected = [self.key(node) for node in new]
         matches: list[tuple[list[ast.AST], int]] = []
@@ -43,7 +43,8 @@ class _Projection:
             values = getattr(node, field, None)
             if not isinstance(values, list):
                 continue
-            for index in range(len(values) - len(new) + 1):
+            positions = range(len(values) - len(new) + 1)
+            for index in positions[:1] if first else positions:
                 span = values[index:index + len(new)]
                 if all(type(got) is type(want) for got, want in zip(span, new, strict=True)) and [
                     self.key(item) for item in span
@@ -56,9 +57,9 @@ class _Projection:
 
     def statements(
         self, scope: str, new: str, old: str = "", *, arm: str = "body",
-        owner: Callable[[ast.AST], bool] | None = None,
+        owner: Callable[[ast.AST], bool] | None = None, first: bool = False,
     ) -> None:
-        self._splice(scope, arm, list(ast.parse(new).body), list(ast.parse(old).body), owner=owner)
+        self._splice(scope, arm, list(ast.parse(new).body), list(ast.parse(old).body), owner=owner, first=first)
 
     def keyword(self, scope: str, new: str, old: str = "") -> None:
         self._splice(scope, "keywords", _keywords(new), _keywords(old))
@@ -87,6 +88,11 @@ class _Projection:
             and node.targets[0].id == "_PRESENTATION_WARNING"
         ]
         if len(matches) != 1 or not isinstance(matches[0].value, ast.Constant):
+            raise _UnrecognizedPresentation
+        position = self.tree.body.index(matches[0])
+        if not position or self.key(self.tree.body[position - 1]) != self.key(
+            ast.parse("_DIAGNOSTICS_WARNED = False").body[0],
+        ):
             raise _UnrecognizedPresentation
         value = matches[0].value.value
         if not (
@@ -120,7 +126,7 @@ startup.lpAttributeList = {"handle_list": handles}
 if activity is not None:
     cast(Any, os).set_handle_inheritable(activity.handle, True)
 """, owner=lambda node: isinstance(node, ast.Try) and bool(node.finalbody)
-       and projection.key(node.finalbody[0]) == projection.key(ast.parse(release_owner).body[0]))
+       and projection.key(node.finalbody[0]) == projection.key(ast.parse(release_owner).body[0]), first=True)
     projection.statements(scope, f"""
 {release_owner}
 if activity is not None:
@@ -136,9 +142,13 @@ if activity is not None:
     prior = "deadline=execution_deadline, wait_for_eof=False"
     projection.keyword(scope, prior + ", activity_observer=activity.observe if activity is not None else None", prior)
     projection.statements(scope, "_diagnostics_warning(cast(ModuleType, procutil))", "_diagnostics_warning()")
+    launch_check = """\
+if outcome["launch_error"] is not None:
+    raise ChildLaunchError(f"Installer child could not start: {outcome['launch_error']}")
+"""
     projection.statements(
-        scope, 'stderr = outcome["stderr"] if capture is None else '
-        'capture.with_presentation_notice(outcome["stderr"], _PRESENTATION_WARNING)',
+        scope, launch_check + 'stderr = outcome["stderr"] if capture is None else '
+        'capture.with_presentation_notice(outcome["stderr"], _PRESENTATION_WARNING)', launch_check,
     )
     projection.keyword(
         scope, 'output=outcome["stdout"], stderr=stderr', 'output=outcome["stdout"], stderr=outcome["stderr"]',
@@ -251,13 +261,13 @@ handle = getattr(args, "activity_handle", None)
 activity = None if handle is None else import_module(procutil.__name__ + ".streaming").WindowsOutputActivity(handle)
 reported = 0.0
 """, owner=lambda node: isinstance(node, ast.If)
-       and projection.key(node.test) == projection.key(ast.parse("streaming or archive_fds", mode="eval").body))
+       and projection.key(node.test) == projection.key(ast.parse("streaming or archive_fds", mode="eval").body), first=True)
     disconnect = 'if disconnected():\n    raise _OwnerDisconnected("installer caller exited during child execution")\n'
     projection.statements(scope, "nonlocal reported\n" + disconnect + """
 if activity is not None and (progress := capture.raw_output_progress()) > reported:
     activity.notify()
     reported = progress
-""", disconnect, owner=lambda node: isinstance(node, ast.FunctionDef) and node.name == "observe_owner")
+""", disconnect, owner=lambda node: isinstance(node, ast.FunctionDef) and node.name == "observe_owner", first=True)
     projection.keyword(
         scope, "presentation_best_effort=True",
         'presentation_best_effort=getattr(args, "diagnostics_path", None) is not None',
