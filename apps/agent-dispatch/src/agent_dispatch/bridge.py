@@ -486,6 +486,8 @@ def spawn_or_resume_worker(
             prompt,
             wait=wait,
             timeout=timeout,
+            model=model,
+            reasoning_effort=reasoning_effort,
         ):
             return subprocess.CompletedProcess(
                 args=[],
@@ -615,6 +617,8 @@ def resume_worker(
     timeout: float | None = 30.0,
     startup_process: float = 300.0,
     idempotency_key: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> bool:
     """Send once; observe startup with renewable silence and a fixed startup cap.
 
@@ -649,7 +653,19 @@ def resume_worker(
             policy=policy,
             run_startup_fn=run_startup,
             unavailable_exc=BridgeUnavailable,
+            model=model,
+            effort=reasoning_effort,
         )
+    if model or reasoning_effort:
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
+            model=model, effort=reasoning_effort,
+        )
+        if wake != "resumed":
+            raise BridgeUnavailable(
+                f"Bridge resume preference verification ({wake}) failed before continuation "
+                f"for session {session_id}; replacement is not authorized"
+            )
     argv = continuation_arguments(
         session_id, wait=wait, communication=policy.communication, process=policy.process,
     )
@@ -673,6 +689,7 @@ def resume_worker(
     if completed.returncode == 69 and is_dormant_resume_required(completed):
         wake = strict_resume_dormant_session(
             exe, session_id, timeout=min(policy.process, 180.0),
+            model=model, effort=reasoning_effort,
         )
         if wake == "resumed":
             retry_trace = begin(

@@ -120,8 +120,8 @@ class _SessionHostConnectionMixin(
         remote_child_argv: list[str] | None = None,
         remote_cwd: str | None = None,
         load_session_id: str | None = None,
-        model: str | None = None,
-        effort: str | None = None,
+        model: str | None = None, effort: str | None = None,
+        resume_preferences: dict[str, str] | None = None,
         parity_fault_result: dict[str, Any] | None = None,
         prepared_local_launch: PreparedLocalLaunch | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
@@ -395,18 +395,15 @@ class _SessionHostConnectionMixin(
                 client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
             client = core.AcpClient(
                 on_event=on_acp_event, on_permission=permission_callback,
-                model_override=model, effort_override=effort,
+                model_override=model, effort_override=effort, resume_preferences=resume_preferences,
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
                 **client_opts,
             )
-            # Surface a mid-session transport drop (loopback socket down, host +
-            # child alive) as ``disconnected`` so the reattach driver fires (P1).
+            # Surface mid-session transport drop (loopback down, host+child alive) as disconnected (P1).
             streams.on_transport_lost = client.mark_transport_lost
             stderr_log = getattr(spawner, "stderr_log", None) if hosted_launch is not None else None
             on_child_exit = child_exit_handler(client, stderr_log, on_acp_event)
             streams.on_child_exit = on_child_exit
-            # Retain the host control channel so the manager can push STATUS
-            # (reapable) / DETACH (graceful) for host self-reap (#51).
             client.session_host_client = sock
             if acquisition_launch is not None:
                 acquisition_launch.retain_client(client)
@@ -464,6 +461,9 @@ class _SessionHostConnectionMixin(
                         session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
+                    if resume_preferences:
+                        from .resume_preferences import bound_resume_preferences_timeout
+                        bound_resume_preferences_timeout(client, self._timeouts.session_new)
                     if load_session_id:
                         step_started = time.monotonic()
                         if recovery_operation is not None:

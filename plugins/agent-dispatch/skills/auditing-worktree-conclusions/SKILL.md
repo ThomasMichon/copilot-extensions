@@ -1,6 +1,7 @@
 ---
 name: auditing-worktree-conclusions
 description: 'Run a bounded, report-only audit of explicit local worktree conclusions without cleaning up, finishing work, or enabling recurring runs.'
+disable-model-invocation: true
 ---
 
 # Audit worktree conclusions

@@ -1,6 +1,7 @@
 ---
 name: controlling-copilot-updates
 description: 'Control Copilot CLI auto-update preferences, inspect version pins, sweep stale pins across machines, or roll Copilot CLI versions forward/back.'
+disable-model-invocation: true
 ---
 
 # Controlling Copilot updates

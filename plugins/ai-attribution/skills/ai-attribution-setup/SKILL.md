@@ -1,6 +1,7 @@
 ---
 name: ai-attribution-setup
 description: 'Adopt or repair repository ai-attribution policy: validate fallback rules, configure host-qualified owned accounts, and verify hook-less paths.'
+disable-model-invocation: true
 ---
 
 # AI Attribution Setup

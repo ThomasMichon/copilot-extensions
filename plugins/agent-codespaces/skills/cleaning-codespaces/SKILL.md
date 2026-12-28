@@ -1,6 +1,7 @@
 ---
 name: cleaning-codespaces
 description: 'Safely retire completed GitHub CodeSpaces after auditing PRs, branches, dirty work, and active sessions, reclaiming only operator-approved resources.'
+disable-model-invocation: true
 ---
 
 # Cleaning CodeSpaces

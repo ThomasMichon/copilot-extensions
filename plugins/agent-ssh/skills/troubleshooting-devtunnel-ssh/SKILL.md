@@ -1,6 +1,7 @@
 ---
 name: troubleshooting-devtunnel-ssh
 description: 'Diagnose dtssh SSH failures over Microsoft Dev Tunnels (discover, expired tunnels, device-code/WAM login, host listener, ga_init user resolution).'
+disable-model-invocation: true
 ---
 
 # Troubleshooting dtssh (Dev Tunnel SSH)

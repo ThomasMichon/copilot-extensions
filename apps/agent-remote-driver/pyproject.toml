@@ -3,29 +3,15 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent-remote-driver"
-version = "0.3.66-dev1"
-description = "Independent Copilot execution core and reattachable Session Host"
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-dependencies = [
-    "agent-copilot-driver-core",
-    "agent-plugin-activation",
-]
-
-[project.scripts]
-agent-remote-driver = "agent_remote_driver_app:main"
-
-[project.optional-dependencies]
-sdk = [
-    "agent-copilot-driver-core[sdk]",
-]
-dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=0.24",
-    "setuptools>=83.0.0",
-]
+"name" = "agent-remote-driver"
+"version" = "0.3.67-dev1"
+"description" = "Independent Copilot execution core and reattachable Session Host"
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"dependencies" = ["agent-procutil", "agent-repository-policy", "agent-zdd", "websockets>=15,<16", "pyyaml>=6.0"]
+"scripts" = { "agent-remote-driver" = "agent_remote_driver_app:main" }
+"optional-dependencies" = { "sdk" = ["agent-procutil", "agent-repository-policy", "agent-zdd", "websockets>=15,<16", "github-copilot-sdk>=1.0.27,<1.0.28; python_version >= '3.11'"], "dev" = ["pytest>=9.1.1", "pytest-asyncio>=0.24", "setuptools>=83.0.0"] }
 
 [tool.uv]
 cache-keys = [
@@ -40,12 +26,144 @@ cache-keys = [
     { file = "../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/*.mjs" },
     { file = "../../libs/copilot-driver-core/src/agent_remote_driver/headed/*.mjs" },
     { file = "src/agent_remote_driver_app/**/*.py" },
+
+{ file = "src/agent_remote_driver/LICENSE" },
+{ file = "src/agent_remote_driver/__init__.py" },
+{ file = "src/agent_remote_driver/bridge_extension/__init__.py" },
+{ file = "src/agent_remote_driver/bridge_extension/announce.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/bridge-endpoint.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/delivery-state.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/delivery.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/extension.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/machine-context.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/metadata.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/native-connector.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/plugin-readiness.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/questions.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/remote-driver.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/retained-delivery.mjs" },
+{ file = "src/agent_remote_driver/bridge_extension/sdk-compat.mjs" },
+{ file = "src/agent_remote_driver/headed/__init__.py" },
+{ file = "src/agent_remote_driver/headed/acp-adapter.mjs" },
+{ file = "src/agent_remote_driver/headed/auth_child.py" },
+{ file = "src/agent_remote_driver/headed/auth_wait.py" },
+{ file = "src/agent_remote_driver/headed/backend.py" },
+{ file = "src/agent_remote_driver/headed/caller.py" },
+{ file = "src/agent_remote_driver/headed/connection.mjs" },
+{ file = "src/agent_remote_driver/headed/connector-extension.mjs" },
+{ file = "src/agent_remote_driver/headed/extension.mjs" },
+{ file = "src/agent_remote_driver/headed/host-client.mjs" },
+{ file = "src/agent_remote_driver/headed/launcher.py" },
+{ file = "src/agent_remote_driver/headed/native_handoff.py" },
+{ file = "src/agent_remote_driver/headed/receipt.py" },
+{ file = "src/agent_remote_driver/headed/recovery.py" },
+{ file = "src/agent_remote_driver/headed/recovery_codec.py" },
+{ file = "src/agent_remote_driver/headed/staging.py" },
+{ file = "src/agent_remote_driver/headed/survivor_wait.py" },
+{ file = "src/agent_remote_driver/mux_creation.py" },
+{ file = "src/agent_remote_driver/mux_inventory.py" },
+{ file = "src/agent_remote_driver/mux_observation.py" },
+{ file = "src/agent_remote_driver/mux_observation_types.py" },
+{ file = "src/agent_remote_driver/mux_process_identity.py" },
+{ file = "src/agent_remote_driver/mux_status.py" },
+{ file = "src/agent_remote_driver/native_arguments.py" },
+{ file = "src/agent_remote_driver/native_preferences.py" },
+{ file = "src/agent_remote_driver/preference_attestation.py" },
+{ file = "src/agent_remote_driver/preference_exec.py" },
+{ file = "src/agent_remote_driver/service.py" },
+{ file = "src/agent_remote_driver/session_host/__init__.py" },
+{ file = "src/agent_remote_driver/session_host/__main__.py" },
+{ file = "src/agent_remote_driver/session_host/acp_boundary.py" },
+{ file = "src/agent_remote_driver/session_host/boot_identity.py" },
+{ file = "src/agent_remote_driver/session_host/bundle.py" },
+{ file = "src/agent_remote_driver/session_host/child_io.py" },
+{ file = "src/agent_remote_driver/session_host/client.py" },
+{ file = "src/agent_remote_driver/session_host/entry.py" },
+{ file = "src/agent_remote_driver/session_host/host.py" },
+{ file = "src/agent_remote_driver/session_host/host_auth.py" },
+{ file = "src/agent_remote_driver/session_host/host_custody.py" },
+{ file = "src/agent_remote_driver/session_host/host_peer.py" },
+{ file = "src/agent_remote_driver/session_host/host_registration.py" },
+{ file = "src/agent_remote_driver/session_host/host_shutdown.py" },
+{ file = "src/agent_remote_driver/session_host/host_state.py" },
+{ file = "src/agent_remote_driver/session_host/inspection.py" },
+{ file = "src/agent_remote_driver/session_host/launch_v2.py" },
+{ file = "src/agent_remote_driver/session_host/launch_v2_host.py" },
+{ file = "src/agent_remote_driver/session_host/launcher.py" },
+{ file = "src/agent_remote_driver/session_host/launcher_scratch.py" },
+{ file = "src/agent_remote_driver/session_host/launcher_spawn.py" },
+{ file = "src/agent_remote_driver/session_host/legacy_launcher.py" },
+{ file = "src/agent_remote_driver/session_host/osutil.py" },
+{ file = "src/agent_remote_driver/session_host/preference_spawn.py" },
+{ file = "src/agent_remote_driver/session_host/protocol.py" },
+{ file = "src/agent_remote_driver/session_host/receiver_policy.py" },
+{ file = "src/agent_remote_driver/session_host/registered_inventory.py" },
+{ file = "src/agent_remote_driver/session_host/sdk_backend.py" },
+{ file = "src/agent_remote_driver/session_host/startup_admission.py" },
+{ file = "src/agent_remote_driver/session_host/strict_json.py" },
+{ file = "src/agent_remote_driver/session_host/support.py" },
+{ file = "src/agent_remote_driver/session_host/ws_transport.py" },
+{ file = "src/agent_remote_driver/session_preferences.py" },
+{ file = "src/agent_remote_driver/windows_env.py" },
+{ file = "src/agent_remote_driver/windows_mux_processes.py" },
+{ file = "src/agent_remote_driver/windows_mux_version.py" },
+{ file = "src/agent_remote_driver/winjob.py" },
+{ file = "src/dropin_registry/LICENSE" },
+{ file = "src/dropin_registry/__init__.py" },
+{ file = "src/dropin_registry/model.py" },
+{ file = "src/dropin_registry/scan.py" },
+{ file = "src/dropin_registry/warnings.py" },
+{ file = "src/plugin_activation/LICENSE" },
+{ file = "src/plugin_activation/__init__.py" },
+{ file = "src/plugin_activation/_config_io.py" },
+{ file = "src/plugin_activation/_findings.py" },
+{ file = "src/plugin_activation/_fs_candidates.py" },
+{ file = "src/plugin_activation/_installed_root.py" },
+{ file = "src/plugin_activation/_marketplace_root.py" },
+{ file = "src/plugin_activation/_memo.py" },
+{ file = "src/plugin_activation/_project_identity.py" },
+{ file = "src/plugin_activation/_project_roots.py" },
+{ file = "src/plugin_activation/_remote_identity.py" },
+{ file = "src/plugin_activation/bare_anchor.py" },
+{ file = "src/plugin_activation/declarations.py" },
+{ file = "src/plugin_activation/preservation.py" },
+{ file = "src/plugin_activation/resolver.py" },
+{ file = "src/plugin_activation/state.py" },
+{ file = "src/plugin_resolve/LICENSE" },
+{ file = "src/plugin_resolve/__init__.py" },
+{ file = "src/plugin_resolve/conventions.py" },
+{ file = "src/plugin_resolve/environment.py" },
+{ file = "src/plugin_resolve/execution.py" },
+{ file = "src/plugin_resolve/git.py" },
+{ file = "src/plugin_resolve/inventory.py" },
+{ file = "src/plugin_resolve/marketplace.py" },
+{ file = "src/plugin_resolve/payload.py" },
+{ file = "src/plugin_resolve/plugin_auth.py" },
+{ file = "src/plugin_resolve/preparation.py" },
+{ file = "src/plugin_resolve/promoted_lease.py" },
+{ file = "src/plugin_resolve/promoted_override.py" },
+{ file = "src/plugin_resolve/receiver.py" },
+{ file = "src/plugin_resolve/reflection.py" },
+{ file = "src/plugin_resolve/registration.py" },
+{ file = "src/plugin_resolve/remote_identity.py" },
+{ file = "src/plugin_resolve/resolve.py" },
+{ file = "src/plugin_resolve/settings.py" },
+{ file = "src/plugin_resolve/target.py" },
+{ file = "src/single_instance_lease/LICENSE" },
+{ file = "src/single_instance_lease/__init__.py" },
+{ file = "src/single_instance_lease/lease.py" },
+{ file = "src/single_instance_lease/operation.ps1" },
+{ file = "src/single_instance_lease/operation.py" },
+{ file = "src/single_instance_lease/operation.sh" },
+{ file = "src/single_instance_lease/reaper.py" },
+{ file = "src/single_instance_lease/supersession.py" }
 ]
 exclude-newer = "7 days"
 
 [tool.uv.sources]
-agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
-agent-plugin-activation = { path = "libs/plugin-activation" }
+"agent-procutil" = { "path" = "libs/agent-procutil" }
+"agent-repository-policy" = { "path" = "libs/repository-policy" }
+"agent-zdd" = { "path" = "libs/zdd" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -58,3 +176,13 @@ remove = "agent_remote_driver_app.application_removal:main"
 [tool.ruff]
 target-version = "py310"
 line-length = 99
+
+[tool.setuptools.package-data]
+"agent_remote_driver" = ["LICENSE"]
+"agent_remote_driver.headed" = ["*.mjs"]
+"agent_remote_driver.bridge_extension" = ["*.mjs"]
+"dropin_registry" = ["LICENSE"]
+"plugin_activation" = ["LICENSE"]
+"plugin_resolve" = ["LICENSE"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
+

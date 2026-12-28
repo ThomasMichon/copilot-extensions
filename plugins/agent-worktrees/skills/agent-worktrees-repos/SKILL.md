@@ -1,6 +1,7 @@
 ---
 name: agent-worktrees-repos
 description: 'Manage the repos registry: find, add, clone, register, sync, status-check, or migrate repositories and their reference/singleton/worktree class.'
+disable-model-invocation: true
 ---
 
 # Agent Worktrees Repos Registry

@@ -242,6 +242,18 @@ class ResumeSessionRequest(BaseModel):
 
     worktree_writer: WorktreeWriterRequirement | None = None
     retained_recovery: RetainedRecoveryRequest | None = None
+    model: str | None = None
+    effort: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_resume_preferences(self) -> ResumeSessionRequest:
+        from .resume_preferences import normalize_preference_value
+
+        self.model = normalize_preference_value(self.model, "model")
+        self.effort = normalize_preference_value(self.effort, "effort")
+        if self.retained_recovery is not None and (self.model is not None or self.effort is not None):
+            raise ValueError("Retained recovery cannot override model or effort")
+        return self
 
 
 class AnswerAskUserRequest(BaseModel):

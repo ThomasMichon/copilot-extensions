@@ -1,6 +1,7 @@
 ---
 name: authoring-harness-plugins
 description: 'Package a repository''s reusable operator skills as a portable harness plugin separating product consumption from optional source maintenance.'
+disable-model-invocation: true
 ---
 
 # Authoring Harness Plugins

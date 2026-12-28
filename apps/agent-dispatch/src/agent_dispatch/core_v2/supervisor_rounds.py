@@ -189,6 +189,14 @@ class _SupervisorRoundsMixin:
         """
         sup = cast("SupervisorV2", self)
         state = bridge_state.lower()
+        has_pref_override = bool(getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None))
+        if has_pref_override and (
+            state == "stopping" or (state not in _NEEDS_RESUME_STATES and state != "idle")
+        ):
+            raise BridgeSessionResumePendingError(
+                f"session {bridge_session_id!r} is {state!r}; deferring send until idle for model/effort verification",
+                session_id=bridge_session_id,
+            )
         if state not in _NEEDS_RESUME_STATES and state != "idle":
             return bridge_session_id
         self._require_resume_support(state)
@@ -296,6 +304,35 @@ class _SupervisorRoundsMixin:
             if isinstance(raw_sid, str) and raw_sid.strip():
                 return raw_sid.strip()
         return current_sid if current_sid != bridge_session_id else None
+
+    def _deliver_with_receipt_reconciliation(
+        self,
+        bridge_session_id: str,
+        bridge_state: str,
+        prompt: str,
+        *,
+        delivery_key: str,
+        caller_id: str,
+    ) -> tuple[str, str | None]:
+        """Reconcile an already-accepted receipt before gating new delivery on idle preference checks."""
+        from .bridge_resume import reconcile_existing_delivery_receipt
+
+        sup = cast("SupervisorV2", self)
+        if getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None):
+            found, receipt_sid = reconcile_existing_delivery_receipt(
+                sup._bridge, bridge_session_id,
+                delivery_key=delivery_key, prompt=prompt, caller_id=caller_id,
+            )
+            if found:
+                resolved_sid = receipt_sid or bridge_session_id
+                if bridge_state.lower() not in {"running", "busy", "starting"}:
+                    resolved_sid = self._ensure_live_transport_for_delivery(resolved_sid, bridge_state)
+                return resolved_sid, resolved_sid
+        effective_sid = self._ensure_live_transport_for_delivery(bridge_session_id, bridge_state)
+        returned_sid = self._submit_idempotent_prompt(
+            effective_sid, prompt, delivery_key=delivery_key, caller_id=caller_id,
+        )
+        return effective_sid, returned_sid
 
     def _has_pending_receiver_work(
         self,
@@ -637,11 +674,9 @@ class _SupervisorRoundsMixin:
             wake_prompt = persisted.pending_delivery_prompt or wake_prompt
             delivery_inbox_ids = persisted.pending_delivery_inbox_ids
 
-            effective_sid = self._ensure_live_transport_for_delivery(
-                bridge_session_id, cur_status.state
-            )
-            returned_sid = self._submit_idempotent_prompt(
-                effective_sid,
+            effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                cur_status.state,
                 wake_prompt,
                 delivery_key=delivery_key,
                 caller_id=delivery_key,
@@ -828,11 +863,9 @@ class _SupervisorRoundsMixin:
             )
             eff_key = persisted.pending_closeout_delivery_key or closeout_key
             eff_text = persisted.pending_closeout_delivery_prompt or closeout_text
-            effective_sid = self._ensure_live_transport_for_delivery(
-                bridge_session_id, status.state
-            )
-            returned_sid = self._submit_idempotent_prompt(
-                effective_sid,
+            effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                status.state,
                 eff_text,
                 delivery_key=eff_key,
                 caller_id=eff_key,

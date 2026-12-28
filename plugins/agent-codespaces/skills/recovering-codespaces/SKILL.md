@@ -1,6 +1,7 @@
 ---
 name: recovering-codespaces
 description: 'Diagnose disconnected vs corrupted GitHub CodeSpaces, preserve recoverable work, and rebuild only after explicit operator confirmation.'
+disable-model-invocation: true
 ---
 
 # Recovering CodeSpaces

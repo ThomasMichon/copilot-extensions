@@ -1,6 +1,7 @@
 ---
 name: troubleshooting-agent-dispatch
 description: 'Diagnose stalled, dead-lettered, self-excluded, or silently starved agent-dispatch task queues and supervisors without destroying queue state.'
+disable-model-invocation: true
 ---
 
 # Troubleshooting agent-dispatch

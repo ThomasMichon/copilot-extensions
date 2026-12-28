@@ -1,6 +1,7 @@
 ---
 name: setting-up-release-pipeline
 description: 'Set up or audit a dev-to-main promotion pipeline with stable releases, changefiles, and validation gates for a marketplace or multi-component repo.'
+disable-model-invocation: true
 ---
 
 # Setting Up a Release Pipeline

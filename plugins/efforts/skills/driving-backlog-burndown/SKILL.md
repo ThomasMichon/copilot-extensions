@@ -1,6 +1,7 @@
 ---
 name: driving-backlog-burndown
 description: 'Drive a scoped issue backlog or aged PR queue to a completion gate with durable charter, oldest-first ledger, and resumable checkpoints. Not bulk-close.'
+disable-model-invocation: true
 ---
 
 # Driving Backlog Burndown

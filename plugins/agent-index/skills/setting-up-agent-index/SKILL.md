@@ -1,6 +1,7 @@
 ---
 name: setting-up-agent-index
 description: 'Configure or repair layered agent-index settings (repo defaults, machine overlay, bound knowledge corpus overlay, indexer role) and verify health.'
+disable-model-invocation: true
 ---
 
 # Setting up agent-index

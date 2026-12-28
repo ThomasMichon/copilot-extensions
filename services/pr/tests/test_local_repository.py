@@ -268,6 +268,65 @@ def test_recovery_requires_executing_core_support_before_owner_or_state_access(
     assert not config.root.exists() and not log.exists()
 
 
+def test_transition_adapter_archives_and_reads_multiple_recovery_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery as core_recovery
+    from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
+    from agent_pull_requests_service import snapshot_batch_transition as transition
+
+    path, value, _state, _log = configuration(tmp_path)
+    path.write_text(json.dumps(value | {"github_snapshot_batches": True}))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    config.provision()
+    assert transition.archive_generations_contract() == core_recovery.ARCHIVE_GENERATIONS_PROTOCOL
+
+    monkeypatch.setattr(core_recovery, "MAX_RECOVERIES", 1)
+    identity = config.observations[0].repository_identity
+    assert identity is not None and identity.provider == "github"
+    key = scope(identity)
+    store = config.store()
+    expires_at = int(time.time()) + 120
+
+    def next_selection(rid_char: str) -> core_recovery.RecoverySelection:
+        pending = BatchAdmission(store).begin(key, expires_at=expires_at)
+        assert pending is not None
+        return core_recovery.RecoverySelection(key, pending, rid_char * 32, "retain-unknown")
+
+    s1 = next_selection("1")
+    r1 = transition.recover(config, s1, owner_checkpoint=lambda: None, expires_at=expires_at)
+    s2 = next_selection("2")
+    r2 = transition.recover(
+        config, s2, owner_checkpoint=lambda: None, expires_at=expires_at, archive_full_history=True,
+    )
+    s3 = next_selection("3")
+    r3 = transition.recover(
+        config, s3, owner_checkpoint=lambda: None, expires_at=expires_at, archive_full_history=True,
+    )
+
+    assert (config.root / core_recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    assert core_recovery.archive_path_for_generation(config.root, 2).is_file()
+    assert transition.read_recovery(config, s1, expires_at=expires_at) == r1
+    assert transition.read_recovery(config, s2, expires_at=expires_at) == r2
+    assert transition.read_recovery(config, s3, expires_at=expires_at) == r3
+
+
+def test_local_config_parses_without_multigen_core_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery as core_recovery
+
+    monkeypatch.delattr(core_recovery, "is_recovery_archive_filename", raising=False)
+    path, value, _state, _log = configuration(tmp_path)
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and not config.github_snapshot_batches
+    value["repository_cache"]["socket"] = str(Path(value["root"]) / "snapshot-query-recoveries.2.json")
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="collides"):
+        load_service_config(path)
+
+
 def test_local_adoption_rechecks_private_serving_user_root_without_repair(tmp_path: Path) -> None:
     path, _value, _state, log = configuration(tmp_path)
     config = load_service_config(path)
@@ -288,7 +347,8 @@ def test_local_adoption_rechecks_private_serving_user_root_without_repair(tmp_pa
 
 @pytest.mark.parametrize("name", [
     "service-status.json", "watch-replay.json", "watch-replay.lock", "watch-subscriptions.json",
-    "agent-pull-requests-watch.lock",
+    "agent-pull-requests-watch.lock", "snapshot-query-recoveries.json",
+    "snapshot-query-recoveries.2.json", "snapshot-query-recoveries.02.json",
 ])
 def test_local_socket_cannot_collide_with_existing_readiness_or_store_owner(
     tmp_path: Path, name: str,

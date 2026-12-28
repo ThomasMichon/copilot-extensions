@@ -1,6 +1,7 @@
 ---
 name: cleaning-worktrees
 description: 'Plan and run scoped cleanup of stale or finalized-retained worktrees through their managed owner while preserving live owners and unlanded work.'
+disable-model-invocation: true
 ---
 
 # Cleaning worktrees

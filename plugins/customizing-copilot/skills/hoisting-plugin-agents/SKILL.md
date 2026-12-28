@@ -1,6 +1,7 @@
 ---
 name: hoisting-plugin-agents
 description: 'Generate, verify, or retire a repository agent fallback when nested/delegated Copilot sessions cannot discover directory-marketplace agents.'
+disable-model-invocation: true
 ---
 
 # Hoisting Plugin Agents

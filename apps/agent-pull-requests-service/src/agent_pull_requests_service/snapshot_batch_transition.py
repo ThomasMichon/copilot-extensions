@@ -68,6 +68,12 @@ def recovery_contract() -> str:
     return str(_recovery_core().RECOVERY_PROTOCOL)
 
 
+def archive_generations_contract() -> str | None:
+    """Report executing Core support for multi-generation recovery archives, if present."""
+    protocol = getattr(_recovery_core(), "ARCHIVE_GENERATIONS_PROTOCOL", None)
+    return str(protocol) if isinstance(protocol, str) and protocol else None
+
+
 def _require_scope(config: LocalHostConfig, selection: RecoverySelection) -> None:
     from agent_pull_requests.snapshot_batch_state import scope
 

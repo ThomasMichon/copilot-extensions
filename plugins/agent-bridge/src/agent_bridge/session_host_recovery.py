@@ -740,6 +740,7 @@ class _SessionHostRecoveryMixin:
         on_acp_event: Any,
         permission_callback: Any | None,
         load_existing: bool = True,
+        resume_preferences: dict[str, str] | None = None,
     ) -> tuple[AcpClient, str] | None:
         """Replace a dead remote Host and load/create its ACP session."""
         self = cast("SessionManager", self)
@@ -836,11 +837,9 @@ class _SessionHostRecoveryMixin:
                         remote_cwd=remote_cwd if target.subdir else None,
                     ),
                     remote_cwd=remote_cwd,
-                    load_session_id=(
-                        session.acp_session_id if load_existing else None
-                    ),
-                    model=session.model_override,
-                    effort=session.effort_override,
+                    load_session_id=(session.acp_session_id if load_existing else None),
+                    model=session.model_override, effort=session.effort_override,
+                    resume_preferences=resume_preferences,
                 )
             except Exception as exc:
                 if isinstance(exc, RemoteSpawnCleanupPendingError):
@@ -933,8 +932,8 @@ class _SessionHostRecoveryMixin:
                 remote_child_argv=["bash", "-lc", relay_prelude + acp_command],
                 remote_cwd=remote_cwd,
                 load_session_id=(session.acp_session_id if load_existing else None),
-                model=session.model_override,
-                effort=session.effort_override,
+                model=session.model_override, effort=session.effort_override,
+                resume_preferences=resume_preferences,
             )
         except BaseException as exc:
             if isinstance(exc, RemoteSpawnCleanupPendingError):

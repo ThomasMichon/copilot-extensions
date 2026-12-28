@@ -1,6 +1,7 @@
 ---
 name: diagnosing-copilot-cli-startup
 description: 'Diagnose a Copilot CLI session wedged on Loading/Resuming read-only across mux pane, process tree, session-state events, extension/MCP logs, and Bridge.'
+disable-model-invocation: true
 ---
 
 # Diagnosing Copilot CLI startup

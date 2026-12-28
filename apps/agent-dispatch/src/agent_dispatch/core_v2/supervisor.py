@@ -592,11 +592,9 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     )
                                     eff_key = persisted.pending_delivery_key or steer_key
                                     eff_text = persisted.pending_delivery_prompt or steer_text
-                                    effective_sid = self._ensure_live_transport_for_delivery(
-                                        att.bridge_session_id, bridge_state
-                                    )
-                                    returned_sid = self._submit_idempotent_prompt(
-                                        effective_sid,
+                                    effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                                        att.bridge_session_id,
+                                        bridge_state,
                                         eff_text,
                                         delivery_key=eff_key,
                                         caller_id=eff_key,

@@ -27,38 +27,55 @@ class SessionStartClientMixin(_Base):
         self, session_id: str, *, request_timeout: float | None = None,
         worktree_writer: dict[str, Any] | None = None,
         retained_recovery: dict[str, Any] | None = None,
+        model: str | None = None, effort: str | None = None,
     ) -> dict[str, Any]:
         from .startup_observation import current
 
         send = self._request
-        body: tuple[dict[str, Any], ...] = ()
+        payload: dict[str, Any] = {}
+        capabilities: dict[str, int] = {}
         if worktree_writer is not None:
             from .acquisition_contract import WorktreeWriterRequirement
-            from .client_protocol_floor import protocol_floored_request
             from .creation_worktree_writer import RESUME_CAPABILITY
-            from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
-            body = ({"worktree_writer": WorktreeWriterRequirement.model_validate(
+            payload["worktree_writer"] = WorktreeWriterRequirement.model_validate(
                 worktree_writer,
-            ).model_dump()},)
-            send = protocol_floored_request(
-                self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities={RESUME_CAPABILITY: 1},
-            )
+            ).model_dump()
+            capabilities[RESUME_CAPABILITY] = 1
         if retained_recovery is not None:
             from .models import RetainedRecoveryRequest
-            from .client_protocol_floor import protocol_floored_request
             from .retained_session_recovery import CAPABILITY
-            from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
             if worktree_writer is None:
                 raise ValueError("Retained recovery requires its original Worktrees writer")
-            body = ({**body[0], "retained_recovery": RetainedRecoveryRequest.model_validate(
+            payload["retained_recovery"] = RetainedRecoveryRequest.model_validate(
                 retained_recovery,
-            ).model_dump()},)
-            send = protocol_floored_request(
-                self, PLUGIN_READINESS_PROTOCOL_VERSION,
-                capabilities={RESUME_CAPABILITY: 1, CAPABILITY: 1},
+            ).model_dump()
+            capabilities[CAPABILITY] = 1
+        if model is not None or effort is not None:
+            from .resume_preferences import (
+                CAPABILITY as RESUME_PREFERENCES_CAPABILITY,
+                CAPABILITY_VERSION as RESUME_PREFERENCES_VERSION,
+                normalize_preference_value,
             )
+
+            if retained_recovery is not None:
+                raise ValueError("Retained recovery cannot override model or effort")
+            norm_model = normalize_preference_value(model, "model")
+            norm_effort = normalize_preference_value(effort, "effort")
+            if norm_model is not None:
+                payload["model"] = norm_model
+            if norm_effort is not None:
+                payload["effort"] = norm_effort
+            capabilities[RESUME_PREFERENCES_CAPABILITY] = RESUME_PREFERENCES_VERSION
+        if capabilities:
+            from .client_protocol_floor import protocol_floored_request
+            from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
+
+            send = protocol_floored_request(
+                self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities=capabilities,
+            )
+        body: tuple[dict[str, Any], ...] = (payload,) if payload else ()
         observation = current()
         if observation is not None and not observation.clock.ready:
             return observation.request(

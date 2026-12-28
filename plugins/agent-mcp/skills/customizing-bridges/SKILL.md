@@ -1,6 +1,7 @@
 ---
 name: customizing-bridges
 description: 'Tune an existing local agent-mcp bridge (exposed tools, decorators, auth/headers, timeouts) via a machine-local override without editing plugin source.'
+disable-model-invocation: true
 ---
 
 # customizing-bridges
