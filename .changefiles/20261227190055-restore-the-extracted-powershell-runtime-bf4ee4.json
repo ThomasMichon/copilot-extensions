@@ -1,0 +1,9 @@
+{
+  "comment": "Restore the extracted PowerShell runtime bootstrap fixture for streaming diagnostics",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
