@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import __main__ as cli, config, repos
+from agent_worktrees import __main__ as cli, config, related, repos
 from agent_worktrees.invocation_project import resolve_invocation_project
 from agent_worktrees.project_routing import _is_no_project_invocation
 
@@ -79,35 +79,73 @@ def test_projectless_capabilities_refuse_missing_or_ambiguous_bindings(
     assert "operations" not in payload
 
 
-def test_projectless_capabilities_refuse_broken_override_over_enabled_base(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
-) -> None:
+@pytest.fixture
+def layered_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     anchor = tmp_path / "anchor"
     anchor.mkdir()
     repo_config = config.inrepo_config_path(anchor)
     repo_config.parent.mkdir(parents=True)
     repo_config.write_text("pr: {enabled: true, provider: gitea, repository: owner/widget}\n", "utf-8")
     state = tmp_path / "state"
-    state.mkdir()
+    (state / "widget").mkdir(parents=True)
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "machines.yaml").write_text("control_plane: {project: control}\n", "utf-8")
     registry = tmp_path / "repos.yaml"
-    registry.write_text(json.dumps({"repos": {"widget": {
-        "remote": _REMOTE, "class": "worktree",
-        "wsl": str(anchor), "linux": str(anchor), "windows": str(anchor),
-    }}}), "utf-8")
+    registry.write_text(json.dumps({"repos": {
+        "control": {"class": "worktree", **dict.fromkeys(("wsl", "linux", "windows"), str(control))},
+        "widget": {"remote": _REMOTE, "class": "worktree",
+                   **dict.fromkeys(("wsl", "linux", "windows"), str(anchor))},
+    }}), "utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "_ACTIVE_PROJECT", None)
     monkeypatch.setattr(cli, "_resolve_active_project", lambda _explicit: (None, None))
-    monkeypatch.setattr(config, "project_dir", lambda _name=None: state)
+    monkeypatch.setattr(config, "project_dir", lambda name=None: state / (name or config.project_name()))
     monkeypatch.setattr(config, "global_config_path", lambda: tmp_path / "global.yaml")
     monkeypatch.setattr(repos, "_repos_yaml_path", lambda: registry)
+    monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda: [])
+    overlay = related.legacy_related_path(control)
+    overlay.parent.mkdir(parents=True)
+    return state / "widget" / "config.yaml", overlay
+
+
+def test_projectless_capabilities_do_not_advertise_fallthrough_from_broken_override(
+    layered_policy: tuple[Path, Path], capfd: pytest.CaptureFixture[str],
+) -> None:
+    machine, _ = layered_policy
     assert cli.main(_ARGS) == 0
     assert json.loads(capfd.readouterr().out)["operations"]["qualified-create"] is True
 
-    (state / "config.yaml").write_text("repos: [\n", "utf-8")
-    assert cli.main(_ARGS) == 1
+    machine.write_text("repos: [\n", "utf-8")
+    assert cli.main(_ARGS) == 0
     refused = json.loads(capfd.readouterr().out)
-    assert refused["error"] == "Registered PR target policy is unavailable or invalid"
-    assert "operations" not in refused
+    assert refused["policy_evidence"] == "incomplete"
+    assert refused["provider"] is None and not any(refused["operations"].values())
+
+
+def test_projectless_capabilities_keep_the_effective_control_plane_policy(
+    layered_policy: tuple[Path, Path], capfd: pytest.CaptureFixture[str],
+) -> None:
+    machine, overlay = layered_policy
+    overlay.write_text(
+        "related: {widget: {pr: {enabled: false, provider: github, repository: owner/widget}}}\n",
+        "utf-8",
+    )
+    assert cli.main(_ARGS) == 0
+    controlled = json.loads(capfd.readouterr().out)
+    assert controlled["provider"] == "github"
+    assert controlled["operations"]["qualified-create"] is False
+    assert "policy_evidence" not in controlled
+
+    machine.write_text("repos: {widget: {pr: {enabled: true}}}\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    local = json.loads(capfd.readouterr().out)
+    assert local["provider"] == "github" and local["operations"]["qualified-create"] is True
+
+    overlay.write_text("related: [\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    refused = json.loads(capfd.readouterr().out)
+    assert refused["policy_evidence"] == "incomplete" and not any(refused["operations"].values())
 
 
 def test_explicit_unavailable_project_cannot_fall_back_to_target_only_discovery() -> None:

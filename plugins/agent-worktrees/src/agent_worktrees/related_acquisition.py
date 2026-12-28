@@ -102,12 +102,14 @@ def parse_file(
 
 def base_path(anchor: Path, observations: list[SourceObservation] | None = None) -> Path | None:
     from . import related as r
+    from .config_acquisition import current_observations
 
+    diagnostics = observations if observations is not None else current_observations()
     for candidate in (anchor / r.CANONICAL_RELATED_DIR / r.RELATED_FILENAME, r.legacy_related_path(anchor)):
-        if observations is None:
+        if diagnostics is None:
             present = candidate.exists()
         else:
-            present = probe_source(candidate, "exists", observations, "related-candidate")
+            present = probe_source(candidate, "exists", diagnostics, "related-candidate")
         if present:
             return candidate
     return None
@@ -138,7 +140,7 @@ def overlay_path(anchor: Path, observations: list[SourceObservation] | None = No
         return None
     observe(observations, source, "installation-context", ScanAuthority.COMPLETE, owner=marketplace_id)
     candidate = anchor / r.MARKETPLACE_OVERLAYS_DIR / marketplace_id / r.RELATED_FILENAME
-    present = candidate.exists() if observations is None else probe_source(candidate, "exists", observations, "related-candidate")
+    present = candidate.exists() if diagnostics is None else probe_source(candidate, "exists", diagnostics, "related-candidate")
     if present:
         return candidate
     return None
@@ -242,13 +244,12 @@ def installed(
     project_root: Path | None = None,
 ) -> list[str]:
     from . import related as r
-
-    override = os.environ.get(r.INSTALLED_PLUGINS_ENV)
-    if root is not None or override:
-        return filesystem_anchors(root or r.installed_plugins_root(), observations)
     from .config_acquisition import current_observations
 
     diagnostics = observations if observations is not None else current_observations()
+    override = os.environ.get(r.INSTALLED_PLUGINS_ENV)
+    if root is not None or override:
+        return filesystem_anchors(root or r.installed_plugins_root(), diagnostics)
     try:
         if report is None:
             override = os.environ.get("COPILOT_HOME", "").strip()

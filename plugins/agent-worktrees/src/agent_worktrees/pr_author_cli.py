@@ -12,6 +12,13 @@ from . import git_ops, output, pr_config, pr_publication_labels_cli, repos
 from .providers.base import ProviderError
 
 SCHEMA = "agent-worktrees.pr-author-capabilities"
+_PROJECTLESS_POLICY_STAGES = frozenset({
+    "config-yaml", "config-dropins", "config-dropin-entry", "inrepo-file",
+    "inrepo-yaml", "marketplace-config", "related-file", "related-candidate",
+    "control-plane-discovery", "control-plane-related-pr", "config-source-anchors",
+    "installation-context", "plugin-activation", "plugin-contribution", "plugin-directory",
+    "repository-registry",
+})
 
 
 def load_author_config(path: str | Path | None, repository: str, *,
@@ -168,20 +175,21 @@ def _projectless_capabilities(repository: str) -> dict[str, Any]:
         with capture_config_observations() as observations:
             config = cfg.load_config(
                 cfg.project_dir(name) / "config.yaml", project=name,
-                include_control_plane_related_pr=False, include_knowledge_preferences=False,
+                include_knowledge_preferences=False,
                 strict_inrepo_config=True,
             )
     except (OSError, ValueError) as exc:
         raise ValueError("Registered PR target policy is unavailable or invalid") from exc
     if any(
         observation.authority is ScanAuthority.INDETERMINATE
-        and observation.stage in (
-            "config-yaml", "config-dropins", "config-dropin-entry",
-            "inrepo-file", "inrepo-yaml", "marketplace-config",
-        )
+        and observation.stage in _PROJECTLESS_POLICY_STAGES
         for observation in observations
     ):
-        raise ValueError("Registered PR target policy is unavailable or invalid")
+        result = _advertisement(cfg.PRConfig(), repository)
+        result["operations"] = dict.fromkeys(result["operations"], False)
+        result["provider"] = None
+        result["policy_evidence"] = "incomplete"
+        return result
     target = config.repos.get(name)
     if target is None or target.pr.repository not in ("", repository):
         raise ValueError("Registered project does not provide the requested PR binding")
