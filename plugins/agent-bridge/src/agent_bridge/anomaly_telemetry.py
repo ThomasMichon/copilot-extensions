@@ -93,28 +93,20 @@ def emit(
             _suppressed[key] = _suppressed.get(key, 0) + 1
             return False
         suppressed_count = _suppressed.get(key, 0)
-
-    record: dict[str, Any] = {
-        "source": SOURCE,
-        "source_schema": SOURCE_SCHEMA,
-        **projected,
-    }
-    if suppressed_count > 0:
-        record["suppressed_count"] = suppressed_count
-    try:
-        if writer.offer(record) != "accepted":
-            return False
-    except Exception:
-        return False
-
-    with _cooldown_lock:
-        _last_emitted[key] = now
+        record: dict[str, Any] = {
+            "source": SOURCE,
+            "source_schema": SOURCE_SCHEMA,
+            **projected,
+        }
         if suppressed_count > 0:
-            remaining = _suppressed.get(key, 0) - suppressed_count
-            if remaining > 0:
-                _suppressed[key] = remaining
-            else:
-                _suppressed.pop(key, None)
+            record["suppressed_count"] = suppressed_count
+        try:
+            if writer.offer(record) != "accepted":
+                return False
+        except Exception:
+            return False
+        _last_emitted[key] = now
+        _suppressed.pop(key, None)
     return True
 
 

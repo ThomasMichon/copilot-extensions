@@ -57,7 +57,7 @@ def test_bridge_anomaly_projection_is_closed_and_keeps_v1_strict() -> None:
 
 
 def test_anomaly_telemetry_emits_only_to_retained_buffered_sink_with_cooldown(
-    tmp_path: Any,
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     anomaly_telemetry.clear_cooldowns()
     telemetry.clear_telemetry_sink()
@@ -109,8 +109,10 @@ def test_anomaly_telemetry_emits_only_to_retained_buffered_sink_with_cooldown(
             cooldown_seconds=30.0, monotonic=lambda: clock[0],
         ) is False
         # Simulate a full/rejected offer: must return False without advancing cooldown or clearing suppressed_count.
-        orig_offer = writer.offer
-        writer.offer = lambda _rec: "dropped_full"  # type: ignore[method-assign]
+        def _reject_full(event: dict[str, Any]) -> str:
+            return "full"
+
+        monkeypatch.setattr(writer, "offer", _reject_full)
         clock[0] = 135.0
         assert anomaly_telemetry.emit(
             "http", "http_503", "roster_incomplete",
@@ -118,7 +120,7 @@ def test_anomaly_telemetry_emits_only_to_retained_buffered_sink_with_cooldown(
             cooldown_seconds=30.0, monotonic=lambda: clock[0],
         ) is False
         # Once buffer recovers, the next call emits immediately and preserves suppressed_count == 2.
-        writer.offer = orig_offer  # type: ignore[method-assign]
+        monkeypatch.undo()
         clock[0] = 136.0
         assert anomaly_telemetry.emit(
             "http", "http_503", "roster_incomplete",
