@@ -83,12 +83,15 @@ The parent retains a matching child outcome as diagnostic evidence alongside the
 native interrupted state and null native exit; it does not convert that receipt
 into cleanup, completion or replay authority.
 If recovery reports an unresolved request or a fenced queue, inspect it with
-`worktree-manager update --recovery-status --json`. After reboot, use
-`worktree-manager update --recover-after-restart` to settle eligible work. On the
-same boot, `worktree-manager update --recover-for-repair` explicitly releases
-the fence without cleanup proof and does not replay the interrupted request.
-Fresh-source installation is a direct writer and cannot bypass configured
-project update authority.
+`worktree-manager update --recovery-status --json`. For request-queue fences,
+use `worktree-manager update --recover-after-restart` after reboot to settle
+eligible work, or `worktree-manager update --recover-for-repair` on the same
+boot to explicitly release the fence without cleanup proof (neither command
+replays the interrupted request). If `--recovery-status --json` reports a
+native foundation-construction fence (`native_foundation_recovery_required`),
+both queue-settlement commands refuse it and native foundation recovery is
+required before retrying. Fresh-source installation is a direct writer and
+cannot bypass configured project update authority.
 
 ## Native composition
 

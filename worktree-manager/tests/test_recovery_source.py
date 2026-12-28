@@ -1134,6 +1134,34 @@ def test_admitted_apply_reports_queue_recovery_when_outcome_is_unavailable(
         assert "driver_request" not in report and "child_observation_error" not in report
 
 
+def test_admitted_apply_distinguishes_foundation_fence_from_queue_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core, foundation_state
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    root.mkdir(parents=True)
+    (root / foundation_state.FILENAME).write_text(
+        json.dumps({
+            "schema": 1, "operation_id": "op-1", "state": "interrupted",
+            "phase": "prepare", "started_at": 1.0, "updated_at": 1.0,
+            "boot_id": "win:fixture", "error": "interrupted foundation",
+        }),
+        encoding="utf-8",
+    )
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    report: dict[str, Any] = {"selection": {}, "manager_root": str(tmp_path / "manager")}
+    with pytest.raises(core.InterruptedError, match="foundation"):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    assert report["recovery_hint"] == recovery.FOUNDATION_RECOVERY_HINT
+    assert "native foundation recovery" in report["recovery_hint"]
+    assert "driver_request" not in report
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows native installation participants")
 def test_source_recovery_runs_both_windows_native_installers_in_one_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

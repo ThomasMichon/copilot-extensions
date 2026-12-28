@@ -40,6 +40,11 @@ RECOVERY_HINT = (
     "then settle with '--recover-after-restart' after reboot or "
     "'--recover-for-repair' on the same boot (explicit release without cleanup proof; does not replay)."
 )
+FOUNDATION_RECOVERY_HINT = (
+    "Native foundation construction is fenced; inspect with "
+    "'worktree-manager update --recovery-status --json' and complete native foundation recovery "
+    "before retrying (--recover-after-restart and --recover-for-repair refuse foundation fences)."
+)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> Document:
@@ -724,7 +729,17 @@ def admitted_apply(
             except Exception as observation_error:
                 report["child_observation_error"] = type(observation_error).__name__
         elif isinstance(error, driver.InterruptedError):
-            report["recovery_hint"] = RECOVERY_HINT
+            foundation_fenced = False
+            probe = getattr(driver, "foundation_status", None)
+            if callable(probe):
+                try:
+                    foundation = probe()
+                    foundation_fenced = bool(foundation is not None and getattr(foundation, "fenced", False))
+                except Exception:
+                    foundation_fenced = False
+            if not foundation_fenced and "foundation" in str(error).lower():
+                foundation_fenced = True
+            report["recovery_hint"] = FOUNDATION_RECOVERY_HINT if foundation_fenced else RECOVERY_HINT
         raise
     report["driver_request"] = result.id
     report["native_exit_code"] = result.exit_code
