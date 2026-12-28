@@ -137,6 +137,15 @@ function Write-AwFailureTelemetry {
             }
         }
         if (-not $base -or -not [IO.Path]::IsPathRooted($base) -or $base.StartsWith('\\') -or $base.StartsWith('//')) { return }
+        if ($null -ne $script:AwTelemetryInFlight) {
+            if ($script:AwTelemetryInFlight.Async.IsCompleted) {
+                try { $null = $script:AwTelemetryInFlight.Ps.EndInvoke($script:AwTelemetryInFlight.Async) } catch {}
+                try { $script:AwTelemetryInFlight.Ps.Dispose() } catch {}
+                $script:AwTelemetryInFlight = $null
+            } else {
+                return
+            }
+        }
         $ps = [powershell]::Create()
         $null = $ps.AddScript({
             param($BaseDir, $StageName, $ReasonName, $OutcomeName)
@@ -176,6 +185,9 @@ function Write-AwFailureTelemetry {
         $async = $ps.BeginInvoke()
         if ($async.AsyncWaitHandle.WaitOne(500)) {
             try { $null = $ps.EndInvoke($async) } finally { $ps.Dispose() }
+        } else {
+            $script:AwTelemetryInFlight = @{ Ps = $ps; Async = $async }
+            try { $null = $ps.BeginStop($null, $null) } catch {}
         }
     } catch {}
 }
