@@ -750,12 +750,58 @@ def test_exception_fences_without_replay(area: Path, repair: bool) -> None:
     assert status(request.id, root=root) == prior
 
 
+def test_queue_fence_guidance_distinguishes_pending_work(area: Path) -> None:
+    root = area / "state"
+    first = sample(area)
+    pending = sample(area, argv=("pending",))
+    spec = RequestSpec("source-recovery", ("install", "a" * 40, "b" * 40))
+
+    def explicit() -> Request:
+        return run_explicit(
+            spec, runner=first.runner, root=root,
+            executor=lambda _tx: pytest.fail("unadmitted work executed"),
+        )
+
+    with pytest.raises(StateError, match="requires an idle, unfenced queue; nothing replayed") as refusal:
+        explicit()
+    assert "--recovery-status" not in str(refusal.value)
+
+    def interrupt(_tx: Transaction) -> int:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        drain(root=root, executor=interrupt)
+    assert status(first.id, root=root).unresolved
+    operations = (
+        (lambda: enqueue(spec, runner=first.runner, root=root), "installation queue fenced;"),
+        (lambda: ensure_worker(first.runner.argv, root=root), "installation queue fenced;"),
+        (explicit, "installation queue fenced by unsettled prior work;"),
+    )
+    for operation, prefix in operations:
+        with pytest.raises(InterruptedError) as fenced:
+            operation()
+        message = str(fenced.value)
+        assert message.startswith(prefix)
+        for route in ("--recovery-status --json", "--recover-after-restart", "--recover-for-repair"):
+            assert route in message
+        assert not hasattr(fenced.value, "request_id")
+    assert status(pending.id, root=root).state == "pending"
+    assert [row.id for row in status(root=root)] == [first.id, pending.id]
+
+
 def test_abandoned_running_fences_only_under_new_custody(area: Path) -> None:
     request = sample(area)
     root = area / "state"
     with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
         db.execute("UPDATE requests SET state='running' WHERE id=?", (request.id,))
     assert status(request.id, root=root).state == "running"
+    with pytest.raises(InterruptedError, match="installation queue has unsettled running work") as refusal:
+        run_explicit(
+            request.spec, runner=request.runner, root=root,
+            executor=lambda _tx: pytest.fail("unsettled work replayed"),
+        )
+    for route in ("--recovery-status --json", "--recover-after-restart", "--recover-for-repair"):
+        assert route in str(refusal.value)
     with pytest.raises(InterruptedError):
         drain(root=root)
     result = wait(request.id, root=root, timeout=1)

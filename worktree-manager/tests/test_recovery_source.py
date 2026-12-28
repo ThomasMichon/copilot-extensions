@@ -1,6 +1,7 @@
 """Fresh toolkit selection and native handoff, with no installed dispatch."""
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -1084,6 +1085,109 @@ def test_native_admission_binds_one_selection_without_peer_queue_work(tmp_path: 
     assert "--execute-plan" in runner.argv
     assert report["effects"] == outcome["effects"]
     assert report["driver_request"] == result.id
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_admitted_apply_reports_queue_recovery_when_outcome_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,
+) -> None:
+    from update_driver import core
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    report = {"selection": {}, "manager_root": str(tmp_path / "manager")}
+    run_explicit = core.run_explicit
+
+    def interrupt(_transaction: core.Transaction) -> int:
+        raise core.InterruptedError("fixture lost execution custody")
+
+    if not admitted:
+        core.enqueue(
+            core.RequestSpec("synthetic"),
+            runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)), root=root,
+        )
+        with pytest.raises(core.InterruptedError):
+            core.drain(root=root, executor=interrupt)
+
+    def run(spec: core.RequestSpec, *, runner: core.TrustedRunner) -> core.Request:
+        return run_explicit(spec, runner=runner, root=root, executor=interrupt)
+
+    def observe_outcome(*args: Any, **kwargs: Any) -> None:
+        assert "recovery_hint" in report
+        raise FileNotFoundError("fixture has no child outcome")
+
+    monkeypatch.setattr(core, "run_explicit", run)
+    monkeypatch.setattr(recovery, "child_outcome", observe_outcome)
+    with pytest.raises(core.InterruptedError):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    for route in ("--recovery-status --json", "--recover-after-restart", "--recover-for-repair"):
+        assert route in str(report["recovery_hint"])
+    assert len(core.status(root=root)) == 1
+    if admitted:
+        assert report["native_state"] == "interrupted"
+        assert report["child_observation_error"] == "FileNotFoundError"
+    else:
+        assert "driver_request" not in report and "child_observation_error" not in report
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native installation participants")
+def test_source_recovery_runs_both_windows_native_installers_in_one_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core
+
+    shell = shutil.which("powershell.exe")
+    assert shell is not None
+    queue = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: queue)
+    installers = []
+    for name, entry, options in (
+        ("worktrees", REPOSITORY / "plugins/agent-worktrees/scripts/runtime_install_driver.py", {}),
+        ("plugin", REPOSITORY / "libs/installer-engine/installer_driver.py",
+         {"plugin": "agent-vault", "options": [], "remove_broker": False}),
+    ):
+        loader = importlib.util.spec_from_file_location(f"_recovery_native_{name}", entry)
+        assert loader is not None and loader.loader is not None
+        driver = importlib.util.module_from_spec(loader)
+        monkeypatch.syspath_prepend(str(entry.parent))
+        loader.loader.exec_module(driver)
+        payload = tmp_path / name
+        scripts = payload / "scripts"
+        scripts.mkdir(parents=True)
+        marker = tmp_path / f"{name}.txt"
+        (scripts / "install.ps1").write_text(
+            "param([string]$Action, [string]$InstallDir)\n"
+            "if (-not $env:UPDATE_DRIVER_WITNESS) { exit 1 }\n"
+            "[IO.File]::WriteAllText($InstallDir, $Action)\n",
+            encoding="utf-8",
+        )
+        args = argparse.Namespace(
+            payload=payload, root=marker, shell=Path(shell), action="install",
+            check_native=False, **options,
+        )
+        installers.append((driver._execute if name == "worktrees" else driver.execute, args, marker))
+
+    def execute(transaction: core.Transaction) -> int:
+        for installer, args, marker in installers:
+            for key, value in transaction.participant_env().items():
+                monkeypatch.setenv(key, value)
+            assert installer(args) == 0
+            assert marker.read_text(encoding="utf-8") == "install"
+        return 0
+
+    result = core.run_explicit(
+        core.RequestSpec("source-recovery", ("install", "a" * 40, "b" * 40)),
+        runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)),
+        root=queue, executor=execute,
+    )
+    assert result.state == "completed" and result.exit_code == 0
+    assert core.status(root=queue) == (result,)
+    with core._database(queue) as db:
+        assert not core._has_fence(db, queue)
 
 
 def test_internal_execution_plan_cannot_grant_itself_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

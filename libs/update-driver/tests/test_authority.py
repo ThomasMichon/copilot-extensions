@@ -28,7 +28,7 @@ def area(tmp_path_factory):
     return tmp_path_factory.mktemp("authority").resolve()
 
 
-def _runner(area):
+def _runner(area: Path) -> TrustedRunner:
     import sys
 
     return TrustedRunner((sys.executable, "-c", "pass"), str(area))
@@ -418,6 +418,37 @@ def test_direct_native_writer_is_restored_after_return_to_standalone(area):
     assert request.spec.authority == "standalone"
     assert drain(root=root, executor=lambda _transaction: 0) == 0
     assert status(request.id, root=root).exit_code == 0
+
+
+@pytest.mark.parametrize("mode", ["unconfigured", "standalone", "project"])
+def test_source_recovery_uses_direct_writer_authority(area: Path, mode: str) -> None:
+    from update_driver import core
+
+    root = area / "state"
+    if mode != "unconfigured":
+        change_authority(
+            mode, project="example" if mode == "project" else "", root=root,
+            timeout=1, verify_capabilities=lambda _deadline: True,
+        )
+    spec = RequestSpec("source-recovery", ("install", "a" * 40, "b" * 40))
+
+    def execute(transaction: core.Transaction) -> int:
+        assert transaction.request.spec.authority == ("standalone" if mode == "standalone" else "")
+        return 0
+
+    if mode == "project":
+        with pytest.raises(StateError, match="direct installation is disabled by project update authority") as refusal:
+            core.run_explicit(
+                spec, runner=_runner(area), root=root,
+                executor=lambda _transaction: pytest.fail("project authority allowed a direct write"),
+            )
+        assert not hasattr(refusal.value, "request_id")
+        assert status(root=root) == ()
+    else:
+        result = core.run_explicit(spec, runner=_runner(area), root=root, executor=execute)
+        assert result.state == "completed" and result.exit_code == 0
+    with core._database(root) as db:
+        assert not core._has_fence(db, root)
 
 
 def test_cell_authority_fences_direct_writers_only_in_that_cell(area):

@@ -35,6 +35,11 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 UPSTREAM = "https://github.com/ThomasMichon/copilot-extensions.git"
 REQUEST_SCHEMA = "copilot-extensions.recovery-request"
 RESULT_SCHEMA = "copilot-extensions.recovery-result"
+RECOVERY_HINT = (
+    "Inspect with 'worktree-manager update --recovery-status --json', "
+    "then settle with '--recover-after-restart' after reboot or "
+    "'--recover-for-repair' on the same boot (explicit release without cleanup proof; does not replay)."
+)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> Document:
@@ -710,12 +715,16 @@ def admitted_apply(
                 failed = driver.status(request_id)
                 report["native_state"] = failed.state
                 report["native_exit_code"] = failed.exit_code
+                if failed.unresolved:
+                    report["recovery_hint"] = RECOVERY_HINT
                 outcome = child_outcome(failed, report["selection"], completed=False)
                 report["child_outcome"] = {
                     key: outcome[key] for key in ("stage", "error", "exit_code", "effects") if key in outcome
                 }
             except Exception as observation_error:
                 report["child_observation_error"] = type(observation_error).__name__
+        elif isinstance(error, driver.InterruptedError):
+            report["recovery_hint"] = RECOVERY_HINT
         raise
     report["driver_request"] = result.id
     report["native_exit_code"] = result.exit_code

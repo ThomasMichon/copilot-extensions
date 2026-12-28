@@ -82,6 +82,13 @@ An exception escaping native execution custody still leaves cleanup unconfirmed.
 The parent retains a matching child outcome as diagnostic evidence alongside the
 native interrupted state and null native exit; it does not convert that receipt
 into cleanup, completion or replay authority.
+If recovery reports an unresolved request or a fenced queue, inspect it with
+`worktree-manager update --recovery-status --json`. After reboot, use
+`worktree-manager update --recover-after-restart` to settle eligible work. On the
+same boot, `worktree-manager update --recover-for-repair` explicitly releases
+the fence without cleanup proof and does not replay the interrupted request.
+Fresh-source installation is a direct writer and cannot bypass configured
+project update authority.
 
 ## Native composition
 
