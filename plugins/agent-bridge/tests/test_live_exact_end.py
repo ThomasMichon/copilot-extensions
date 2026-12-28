@@ -2032,6 +2032,17 @@ def test_predecessor_alias_custody_legacy_claimed_controls_and_nonblocking_enque
             )
             assert r_enq_alias.status_code == 409
             assert r_enq_alias.json()["detail"]["code"] == "session_teardown_active"
+
+            # ID-only registration for retired alias with clear_targeting_metadata=True while
+            # canonical successor is fenced must ALSO refuse 409 without clearing its worktree!
+            r_reg_alias = api.post(
+                "/api/v1/live-sessions",
+                json={"session_id": "s-rpend-old", "clear_targeting_metadata": True},
+            )
+            assert r_reg_alias.status_code == 409
+            assert r_reg_alias.json()["detail"]["code"] == "session_teardown_active"
+            still_bound = live_state.get_live_session_exact(tmp_db, "s-rpend-new")
+            assert still_bound is not None and still_bound["worktree_id"] == "wt-rpend"
         tmp_db.execute_write(
             "UPDATE live_messages SET claimed_at=? WHERE id=?", (time.time(), c_id),
         )

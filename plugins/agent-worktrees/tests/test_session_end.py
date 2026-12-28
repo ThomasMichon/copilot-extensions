@@ -1429,3 +1429,31 @@ def test_absent_only_refuses_live_replacement_and_transcript_reset_during_persis
     assert r_pin_race["code"] == "native_end_busy"
     assert not stop_path.exists()
     assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
+
+    # 5. Work starting DURING the 3rd-signal _verify_live_pin probe aborts before Ctrl-C #3!
+    events_path.write_text(
+        json.dumps({"type": "session.start"}) + "\n" + json.dumps({"type": "session.idle"}) + "\n",
+        encoding="utf-8",
+    )
+    sent3: list[str] = []
+    pin3_calls = [0]
+
+    def inject_busy_on_third_signal_pin(name: str, mux_bin: str) -> list[dict[str, Any]] | None:
+        pin3_calls[0] += 1
+        # Pin calls: 1=initial, 2=post-stop, 3=pre-Ctrl-C-#2, 4=pre-Ctrl-C-#3.
+        if pin3_calls[0] == 4:
+            with events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "subagent.started", "agentId": "sub-3rd-pin"}) + "\n")
+        return real_panes(name, mux_bin)
+
+    monkeypatch.setattr(session_end, "_list_session_panes", inject_busy_on_third_signal_pin)
+    def _rec_send(_t: str, _b: str, k: str) -> bool:
+        sent3.append(k)
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", _rec_send)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    r_pin3 = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=False, settle_timeout=0.5)
+    assert r_pin3["ok"] is False
+    assert r_pin3["code"] == "native_end_busy"
+    assert len(sent3) == 2  # Never sent 3rd Ctrl-C!

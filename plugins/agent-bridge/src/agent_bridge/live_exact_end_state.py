@@ -223,46 +223,101 @@ def _stopped_incarnation_status(
 def register_live_session_fenced(
     db: Database, session_id: str, **kwargs: Any,
 ) -> str:
-    """Run ``db.register_live_session`` coordinated with active retirement fences."""
+    """Run ``db.register_live_session`` coordinated with active retirement fences.
+
+    Resolves aliases to the canonical live row and its retained worktree so an
+    id-only registration (including ``clear_targeting_metadata=True``) for a
+    retired alias cannot bypass the canonical row's retirement fence.
+    """
     worktree_id = kwargs.get("worktree_id")
     wt_str = worktree_id if isinstance(worktree_id, str) and worktree_id else None
     new_pid = kwargs.get("pid")
     new_started = kwargs.get("process_started_at")
-    with live_registration_guard(session_id, wt_str):
-        raise_if_live_end_fenced(session_id=session_id, worktree_id=wt_str)
-        rejected, has_stopped_marker = _stopped_incarnation_status(
-            db, session_id, new_pid, new_started,
+    for _ in range(3):
+        resolved = db.get_live_session(session_id)
+        canonical_sid = str(resolved["session_id"]) if resolved is not None else session_id
+        retained_wt = (
+            str(resolved["worktree_id"])
+            if resolved is not None
+            and isinstance(resolved.get("worktree_id"), str)
+            and resolved.get("worktree_id")
+            else None
         )
-        if rejected:
-            return "taken-over"
-        prior = get_live_session_exact(db, session_id)
-        status = db.register_live_session(session_id, **kwargs)
-        if status == "live":
-            if has_stopped_marker:
-                db.execute_write(
-                    "DELETE FROM live_stopped_incarnations WHERE session_id=?",
-                    (session_id,),
-                )
-            incarnation_changed = False
-            if prior is not None:
-                prior_pid = prior.get("pid")
-                prior_started = prior.get("process_started_at")
-                incarnation_changed = (
-                    (isinstance(new_pid, int) and isinstance(prior_pid, int) and new_pid != prior_pid)
-                    or (
-                        isinstance(new_started, (int, float))
-                        and isinstance(prior_started, (int, float))
-                        and abs(float(new_started) - float(prior_started)) >= PROCESS_START_TOLERANCE_SECONDS
+        # Lock every involved worktree then every involved session in sorted order
+        # (consistent with live_registration_guard) so no deadlock is possible.
+        wt_ids = sorted({w for w in (wt_str, retained_wt) if w})
+        sid_ids = sorted({s for s in (session_id, canonical_sid) if s})
+        locks_to_hold: list[threading.RLock] = []
+        with _REG_LOCKS_GUARD:
+            for wid in wt_ids:
+                lk = _REG_WORKTREE_LOCKS.get(wid)
+                if lk is None:
+                    lk = threading.RLock()
+                    _REG_WORKTREE_LOCKS[wid] = lk
+                locks_to_hold.append(lk)
+            for sid in sid_ids:
+                lk = _REG_SESSION_LOCKS.get(sid)
+                if lk is None:
+                    lk = threading.RLock()
+                    _REG_SESSION_LOCKS[sid] = lk
+                locks_to_hold.append(lk)
+        with contextlib.ExitStack() as stack:
+            for lk in locks_to_hold:
+                stack.enter_context(lk)
+            re = db.get_live_session(session_id)
+            re_sid = str(re["session_id"]) if re is not None else session_id
+            re_wt = (
+                str(re["worktree_id"])
+                if re is not None and isinstance(re.get("worktree_id"), str) and re.get("worktree_id")
+                else None
+            )
+            if re_sid != canonical_sid or re_wt != retained_wt:
+                continue
+            for wid in wt_ids:
+                raise_if_live_end_fenced(worktree_id=wid)
+            for sid in sid_ids:
+                raise_if_live_end_fenced(session_id=sid)
+            rejected_orig, has_marker_orig = _stopped_incarnation_status(
+                db, session_id, new_pid, new_started,
+            )
+            rejected_canon, has_marker_canon = (
+                _stopped_incarnation_status(db, canonical_sid, new_pid, new_started)
+                if canonical_sid != session_id
+                else (False, False)
+            )
+            if rejected_orig or rejected_canon:
+                return "taken-over"
+            prior = get_live_session_exact(db, canonical_sid)
+            status = db.register_live_session(session_id, **kwargs)
+            if status == "live":
+                for sid, has_m in ((session_id, has_marker_orig), (canonical_sid, has_marker_canon)):
+                    if has_m:
+                        db.execute_write(
+                            "DELETE FROM live_stopped_incarnations WHERE session_id=?",
+                            (sid,),
+                        )
+                incarnation_changed = False
+                if prior is not None:
+                    prior_pid = prior.get("pid")
+                    prior_started = prior.get("process_started_at")
+                    incarnation_changed = (
+                        (isinstance(new_pid, int) and isinstance(prior_pid, int) and new_pid != prior_pid)
+                        or (
+                            isinstance(new_started, (int, float))
+                            and isinstance(prior_started, (int, float))
+                            and abs(float(new_started) - float(prior_started)) >= PROCESS_START_TOLERANCE_SECONDS
+                        )
                     )
-                )
-                if incarnation_changed:
-                    clear_live_subagents(session_id)
-            if not incarnation_changed:
-                # Same-process session-ID rollover aliases retired ID(s) -> current ID:
-                # transfer active and seen sub-agent bookkeeping onto the new ID.
-                for alias_id in db.live_session_aliases_to(session_id):
-                    alias_live_subagents(alias_id, session_id)
-        return status
+                    if incarnation_changed:
+                        clear_live_subagents(canonical_sid)
+                if not incarnation_changed:
+                    for alias_id in db.live_session_aliases_to(canonical_sid):
+                        alias_live_subagents(alias_id, canonical_sid)
+            return status
+    raise HTTPException(
+        status_code=409,
+        detail={"code": "session_teardown_active", "message": "Session alias changed repeatedly during registration"},
+    )
 
 
 def alias_live_subagents(old_id: str, new_id: str) -> None:

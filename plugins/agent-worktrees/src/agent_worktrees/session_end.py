@@ -693,28 +693,20 @@ def _end_locked(
     _fresh_rec, post_custody_err = _load_and_check_record_custody()
     if post_custody_err is not None:
         restore_prior_stop_state(
-            worktree_id,
-            active_project,
-            prior_stop=prior_stop,
-            attempt_token=attempt_token,
-            prior_live=prior_live,
+            worktree_id, active_project,
+            prior_stop=prior_stop, attempt_token=attempt_token, prior_live=prior_live,
         )
         return post_custody_err
     post_busy = transcript_fold.refresh()
     if post_busy is not None:
         restore_prior_stop_state(
-            worktree_id,
-            active_project,
-            prior_stop=prior_stop,
-            attempt_token=attempt_token,
-            prior_live=prior_live,
+            worktree_id, active_project,
+            prior_stop=prior_stop, attempt_token=attempt_token, prior_live=prior_live,
         )
         return _fail(
             "native_end_busy",
             f"Session {session_id} became busy before signaling ({post_busy})",
-            worktree_id=worktree_id,
-            session_id=session_id,
-            dry_run=False,
+            worktree_id=worktree_id, session_id=session_id, dry_run=False,
         )
     post_stop_pin, post_stop_err = _verify_live_pin(
         expected_pid=copilot_pid,
@@ -840,23 +832,25 @@ def _end_locked(
                     if gap_remaining > 0.0:
                         time.sleep(gap_remaining)
                     recheck, re_err = _verify_live_pin(
-                        expected_pid=copilot_pid,
-                        expected_start=copilot_start,
-                        expected_pane_id=pane_id,
-                        expected_incarnation=incarnation,
+                        expected_pid=copilot_pid, expected_start=copilot_start,
+                        expected_pane_id=pane_id, expected_incarnation=incarnation,
                     )
                     if re_err is not None:
                         return re_err
                     if recheck is not None and recheck.get("already_exited"):
                         gone = _wait_gone(1.0)
                     else:
+                        mid_busy_pin = transcript_fold.refresh()
+                        if mid_busy_pin is not None:
+                            return _fail(
+                                "native_end_busy",
+                                f"Session {session_id} became busy during graceful quit ({mid_busy_pin})",
+                                worktree_id=worktree_id, session_id=session_id, dry_run=False,
+                            )
                         assert recheck is not None
                         pinned_target = str(recheck["pinned_target"])
                         t_ctrl_c_2 = time.monotonic()
                         _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                        # If probe latency pushed Ctrl-C #2 past Copilot's 300-800ms window,
-                        # Ctrl-C #2 acted as a fresh first interrupt: immediately pair it
-                        # within 350ms (after revalidating identity/custody) instead of waiting 1.5s.
                         window_missed = (t_ctrl_c_2 - t_ctrl_c_1) > 0.75
                         first_window = 0.0 if window_missed else min(1.5, settle_timeout)
                         gone = _confirmed_gone() if window_missed else _wait_gone(first_window)
@@ -875,25 +869,28 @@ def _end_locked(
                                     return _fail(
                                         "native_end_busy",
                                         f"Session {session_id} became busy during graceful quit ({mid_busy2})",
-                                        worktree_id=worktree_id,
-                                        session_id=session_id,
-                                        dry_run=False,
+                                        worktree_id=worktree_id, session_id=session_id, dry_run=False,
                                     )
                                 if window_missed:
                                     pair_gap = 0.35 - (time.monotonic() - t_ctrl_c_2)
                                     if pair_gap > 0.0:
                                         time.sleep(pair_gap)
                                 recheck2, re_err2 = _verify_live_pin(
-                                    expected_pid=copilot_pid,
-                                    expected_start=copilot_start,
-                                    expected_pane_id=pane_id,
-                                    expected_incarnation=incarnation,
+                                    expected_pid=copilot_pid, expected_start=copilot_start,
+                                    expected_pane_id=pane_id, expected_incarnation=incarnation,
                                 )
                                 if re_err2 is not None:
                                     return re_err2
                                 if recheck2 is not None and recheck2.get("already_exited"):
                                     gone = _wait_gone(1.0)
                                 else:
+                                    mid_busy_pin2 = transcript_fold.refresh()
+                                    if mid_busy_pin2 is not None:
+                                        return _fail(
+                                            "native_end_busy",
+                                            f"Session {session_id} became busy during graceful quit ({mid_busy_pin2})",
+                                            worktree_id=worktree_id, session_id=session_id, dry_run=False,
+                                        )
                                     assert recheck2 is not None
                                     pinned_target = str(recheck2["pinned_target"])
                                     _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
