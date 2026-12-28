@@ -290,6 +290,8 @@ def precheck(
         return None
     # Another git process owns the index; every check below would misreport.
     if (git_dir / "index.lock").exists():
+        from . import failure_telemetry
+        failure_telemetry.note_failure_reason("git_index_lock")
         return INDEX_LOCKED
     matched = _match_index_base(path, git_dir, old, branch=branch, no_hooks=no_hooks)
     if matched is None:

@@ -106,6 +106,92 @@ function Get-AwNativeSeedPhaseTimeout {
     return 10000
 }
 
+function Write-AwFailureTelemetry {
+    param(
+        [string]$Stage,
+        [string]$Reason,
+        [string]$Outcome = 'failure',
+        [string]$ConfigRoot = ''
+    )
+    try {
+        $allowedStages = @('worktree_resume', 'worktree_init', 'worktree_create', 'worktree_update', 'worktree_rollback')
+        $allowedOutcomes = @('failure', 'timeout')
+        $allowedReasons = @('native_seed_timeout', 'setup_script_failed', 'lock_busy', 'other')
+        if ($Stage -notin $allowedStages -or $Outcome -notin $allowedOutcomes -or $Reason -notin $allowedReasons) { return }
+        $base = if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+            $env:AGENT_WORKTREES_CONFIG_DIR
+        } elseif ($ConfigRoot -and [IO.Path]::IsPathRooted($ConfigRoot)) {
+            $ConfigRoot
+        } else {
+            $_fpHelper = @(
+                (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+                (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+            ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($_fpHelper) {
+                . $_fpHelper
+                Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+            } elseif ($env:USERPROFILE) {
+                Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+            } else {
+                Join-Path $HOME '.agent-worktrees' # footprint-path: allow standalone-fallback
+            }
+        }
+        if (-not $base -or -not [IO.Path]::IsPathRooted($base) -or $base.StartsWith('\\') -or $base.StartsWith('//')) { return }
+        if ($null -ne $script:AwTelemetryInFlight) {
+            if ($script:AwTelemetryInFlight.Async.IsCompleted) {
+                try { $null = $script:AwTelemetryInFlight.Ps.EndInvoke($script:AwTelemetryInFlight.Async) } catch {}
+                try { $script:AwTelemetryInFlight.Ps.Dispose() } catch {}
+                $script:AwTelemetryInFlight = $null
+            } else {
+                return
+            }
+        }
+        $ps = [powershell]::Create()
+        $null = $ps.AddScript({
+            param($BaseDir, $StageName, $ReasonName, $OutcomeName)
+            try {
+                try {
+                    $bRoot = [IO.Path]::GetPathRoot($BaseDir)
+                    if ($IsWindows -and $bRoot -and [IO.DriveInfo]::new($bRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $configPath = Join-Path $BaseDir 'telemetry.json'
+                if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
+                $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
+                if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
+                $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
+                if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
+                $bucketDir = [string]$parsed.retained_spool.directory
+                if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir) -or $bucketDir.StartsWith('\\') -or $bucketDir.StartsWith('//')) { return }
+                try {
+                    $dRoot = [IO.Path]::GetPathRoot($bucketDir)
+                    if ($IsWindows -and $dRoot -and [IO.DriveInfo]::new($dRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $retainedDir = Join-Path $bucketDir 'retained'
+                if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
+                $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
+                if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+                $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
+                if (Test-Path -LiteralPath $target) {
+                    $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
+                    if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+                }
+                $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                $line = ('{"attempt":1,"kind":"stage","outcome":"' + $OutcomeName + '","reason":"' + $ReasonName +
+                    '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $StageName +
+                    '","ts":' + $ts + '}' + "`n")
+                [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
+            } catch {}
+        }).AddArgument($base).AddArgument($Stage).AddArgument($Reason).AddArgument($Outcome)
+        $async = $ps.BeginInvoke()
+        if ($async.AsyncWaitHandle.WaitOne(500)) {
+            try { $null = $ps.EndInvoke($async) } finally { $ps.Dispose() }
+        } else {
+            $script:AwTelemetryInFlight = @{ Ps = $ps; Async = $async }
+            try { $null = $ps.BeginStop($null, $null) } catch {}
+        }
+    } catch {}
+}
+
 function Write-AwNativeSeedPhaseDiagnostic {
     param([string]$Message, [hashtable]$Diagnostics)
     if ($null -ne $Diagnostics) { $Diagnostics['stderr'] = $Message }
@@ -159,11 +245,12 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
             }
+            Stop-AwNativeSeedPhaseProcess -Process $process
+            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
             )
-            Stop-AwNativeSeedPhaseProcess -Process $process
             return $null
         }
         if (-not [Threading.Tasks.Task]::WaitAll(
@@ -173,6 +260,7 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_kind'] = 'drain'
             }
+            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase output drain timed out; " +
                 "handoff is unconfirmed; do not automatically retry.`n"

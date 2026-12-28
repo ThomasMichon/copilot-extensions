@@ -8,79 +8,148 @@ cache-keys = [
     { file = "readiness-isolation.json" },
     { file = "src/agent_machines/**/*.json" },
     { file = "src/agent_machines/**/*.py" },
+
+{ file = "src/agent_cli_core/LICENSE" },
+{ file = "src/agent_cli_core/__init__.py" },
+{ file = "src/agent_cli_core/_job_models.py" },
+{ file = "src/agent_cli_core/_job_recovery.py" },
+{ file = "src/agent_cli_core/job_cli.py" },
+{ file = "src/agent_cli_core/jobs.py" },
+{ file = "src/agent_cli_core/planes.py" },
+{ file = "src/agent_cli_core/streams.py" },
+{ file = "src/agent_killswitch/LICENSE" },
+{ file = "src/agent_killswitch/__init__.py" },
+{ file = "src/agent_killswitch/_cli.py" },
+{ file = "src/configuration_context/LICENSE" },
+{ file = "src/configuration_context/__init__.py" },
+{ file = "src/configuration_context/footprint.py" },
+{ file = "src/configuration_context/readiness.py" },
+{ file = "src/configuration_context/runtime.py" },
+{ file = "src/configuration_layers/LICENSE" },
+{ file = "src/configuration_layers/__init__.py" },
+{ file = "src/configuration_layers/service_federation.py" },
+{ file = "src/dropin_registry/LICENSE" },
+{ file = "src/dropin_registry/__init__.py" },
+{ file = "src/dropin_registry/model.py" },
+{ file = "src/dropin_registry/scan.py" },
+{ file = "src/dropin_registry/warnings.py" },
+{ file = "src/installer_readiness/LICENSE" },
+{ file = "src/installer_readiness/__init__.py" },
+{ file = "src/installer_readiness/discovery.py" },
+{ file = "src/installer_readiness/graph.py" },
+{ file = "src/installer_readiness/manifest.py" },
+{ file = "src/installer_readiness/model.py" },
+{ file = "src/installer_readiness/planning.py" },
+{ file = "src/installer_readiness/readiness.py" },
+{ file = "src/installer_readiness/settings.py" },
+{ file = "src/machine_transport/LICENSE" },
+{ file = "src/machine_transport/__init__.py" },
+{ file = "src/machine_transport/control_plane.py" },
+{ file = "src/machine_transport/execution_identity.py" },
+{ file = "src/machine_transport/execution_platform.py" },
+{ file = "src/machine_transport/identity.py" },
+{ file = "src/machine_transport/local_execution.py" },
+{ file = "src/machine_transport/machine_environment.py" },
+{ file = "src/machine_transport/registry.py" },
+{ file = "src/machine_transport/transport.py" },
+{ file = "src/plugin_activation/LICENSE" },
+{ file = "src/plugin_activation/__init__.py" },
+{ file = "src/plugin_activation/_config_io.py" },
+{ file = "src/plugin_activation/_findings.py" },
+{ file = "src/plugin_activation/_fs_candidates.py" },
+{ file = "src/plugin_activation/_installed_root.py" },
+{ file = "src/plugin_activation/_marketplace_root.py" },
+{ file = "src/plugin_activation/_memo.py" },
+{ file = "src/plugin_activation/_project_identity.py" },
+{ file = "src/plugin_activation/_project_roots.py" },
+{ file = "src/plugin_activation/_remote_identity.py" },
+{ file = "src/plugin_activation/bare_anchor.py" },
+{ file = "src/plugin_activation/declarations.py" },
+{ file = "src/plugin_activation/preservation.py" },
+{ file = "src/plugin_activation/resolver.py" },
+{ file = "src/plugin_activation/state.py" },
+{ file = "src/plugin_resolve/LICENSE" },
+{ file = "src/plugin_resolve/__init__.py" },
+{ file = "src/plugin_resolve/conventions.py" },
+{ file = "src/plugin_resolve/environment.py" },
+{ file = "src/plugin_resolve/execution.py" },
+{ file = "src/plugin_resolve/git.py" },
+{ file = "src/plugin_resolve/inventory.py" },
+{ file = "src/plugin_resolve/marketplace.py" },
+{ file = "src/plugin_resolve/payload.py" },
+{ file = "src/plugin_resolve/plugin_auth.py" },
+{ file = "src/plugin_resolve/preparation.py" },
+{ file = "src/plugin_resolve/promoted_lease.py" },
+{ file = "src/plugin_resolve/promoted_override.py" },
+{ file = "src/plugin_resolve/receiver.py" },
+{ file = "src/plugin_resolve/reflection.py" },
+{ file = "src/plugin_resolve/registration.py" },
+{ file = "src/plugin_resolve/remote_identity.py" },
+{ file = "src/plugin_resolve/resolve.py" },
+{ file = "src/plugin_resolve/settings.py" },
+{ file = "src/plugin_resolve/target.py" },
+{ file = "src/process_telemetry/LICENSE" },
+{ file = "src/process_telemetry/__init__.py" },
+{ file = "src/process_telemetry/_otlp_transport.py" },
+{ file = "src/process_telemetry/append.py" },
+{ file = "src/process_telemetry/bridge_projection.py" },
+{ file = "src/process_telemetry/buffer.py" },
+{ file = "src/process_telemetry/buffered_logs.py" },
+{ file = "src/process_telemetry/canary.py" },
+{ file = "src/process_telemetry/command.py" },
+{ file = "src/process_telemetry/command_config.py" },
+{ file = "src/process_telemetry/command_entry.py" },
+{ file = "src/process_telemetry/command_errors.py" },
+{ file = "src/process_telemetry/command_errors_assets.py" },
+{ file = "src/process_telemetry/configured_spool.py" },
+{ file = "src/process_telemetry/diagnostic_logs.py" },
+{ file = "src/process_telemetry/dispatch_projection.py" },
+{ file = "src/process_telemetry/emission.py" },
+{ file = "src/process_telemetry/finite_owner.py" },
+{ file = "src/process_telemetry/hook_journal.py" },
+{ file = "src/process_telemetry/hourly.py" },
+{ file = "src/process_telemetry/hourly_scan.py" },
+{ file = "src/process_telemetry/measurement.py" },
+{ file = "src/process_telemetry/native/command-causes.tsv" },
+{ file = "src/process_telemetry/native/command-errors.ps1" },
+{ file = "src/process_telemetry/native/command-errors.sh" },
+{ file = "src/process_telemetry/otlp.py" },
+{ file = "src/process_telemetry/otlp_signals.py" },
+{ file = "src/process_telemetry/policy.py" },
+{ file = "src/process_telemetry/report.py" },
+{ file = "src/process_telemetry/retained_config.py" },
+{ file = "src/process_telemetry/retained_spool.py" },
+{ file = "src/process_telemetry/signals.py" },
+{ file = "src/process_telemetry/stage_projection.py" },
+{ file = "src/remote_login_shell/LICENSE" },
+{ file = "src/remote_login_shell/__init__.py" },
+{ file = "src/single_instance_lease/LICENSE" },
+{ file = "src/single_instance_lease/__init__.py" },
+{ file = "src/single_instance_lease/lease.py" },
+{ file = "src/single_instance_lease/operation.ps1" },
+{ file = "src/single_instance_lease/operation.py" },
+{ file = "src/single_instance_lease/operation.sh" },
+{ file = "src/single_instance_lease/reaper.py" },
+{ file = "src/single_instance_lease/supersession.py" }
 ]
 exclude-newer = "7 days"
 
 [project]
-name = "agent-machines"
-version = "0.7.40-dev1"
-description = "Portable machine setup and restore for Copilot CLI."
-readme = "README.md"
-license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Thomas Michon" }
-]
-dependencies = [
-    "agent-cli-core",
-    "agent-killswitch",
-    "dbus-fast>=5.2.0,<6; sys_platform == 'linux'",
-    "agent-configuration-layers",
-    "pyyaml>=6.0.3",
-    "agent-dropin-registry",
-    "agent-plugin-activation",
-    "agent-plugin-resolve",
-    "agent-procutil",
-    "agent-machine-transport",
-    "agent-remote-login-shell",
-    "agent-installer-readiness",
-    "agent-installation-context",
-    "agent-process-telemetry",
-    "agent-zdd",
-]
+"name" = "agent-machines"
+"version" = "0.7.41-dev1"
+"description" = "Portable machine setup and restore for Copilot CLI."
+"readme" = "README.md"
+"license" = "MIT"
+"requires-python" = ">=3.11"
+"authors" = [{ "name" = "Thomas Michon" }]
+"dependencies" = ["dbus-fast>=5.2.0,<6; sys_platform == 'linux'", "pyyaml>=6.0.3", "pyyaml>=6.0", "agent-procutil", "agent-installation-context", "agent-zdd"]
+"optional-dependencies" = { "dev" = ["pytest>=9.1.1"] }
+"scripts" = { "agent-machines" = "agent_machines.__main__:main" }
 
 [tool.uv.sources]
-agent-cli-core = { path = "libs/cli-core" }
-agent-killswitch = { path = "libs/killswitch" }
-agent-zdd = { path = "libs/zdd" }
-agent-configuration-layers = { path = "libs/configuration-layers" }
-agent-process-telemetry = { path = "libs/process-telemetry" }
-agent-remote-login-shell = { path = "libs/remote-login-shell" }
-agent-installer-readiness = { path = "libs/installer-readiness" }
-# Flat-module metadata must remain retained, not an unsupported live editable.
-agent-installation-context = { path = "libs/installation-context" }
-# Copilot CLI + Claude plugin resolution -- marketplaces, plugins, repo settings
-# (module ``plugin_resolve``). Vendored byte-identical from libs/plugin-resolve;
-# shared with agent-worktrees / agent-bridge / agent-codespaces.
-agent-plugin-resolve = { path = "libs/plugin-resolve" }
-# Strict plugin inventory and activation inspection, removal, and snapshots
-# (module ``plugin_activation``). Vendored byte-identically from
-# libs/plugin-activation.
-agent-plugin-activation = { path = "libs/plugin-activation" }
-# Resilient scan authority and decision types required by plugin-activation.
-agent-dropin-registry = { path = "libs/dropin-registry" }
-# `path` escapes this plugin's own root and resolves live to
-# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
-# manually in sync -- only a real `main`-branch release
-# (tools/materialize_main.py) ever gets a real local copy.
-agent-procutil = { path = "libs/agent-procutil" }
-# Shared machines.yaml registry parsing, ambiguity-checked execution
-# identity, and local-vs-SSH transport resolution (module
-# ``machine_transport``). This is a `uv`-editable canonical reference
-# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
-# plugin's own root and resolves live to `libs/machine-transport`, so this
-# `dev`-branch checkout has nothing to keep manually in sync -- only a real
-# `main`-branch release (tools/materialize_main.py) ever gets a real local
-# copy.
-agent-machine-transport = { path = "libs/machine-transport" }
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=9.1.1",
-]
-
-[project.scripts]
-agent-machines = "agent_machines.__main__:main"
+"agent-zdd" = { "path" = "libs/zdd" }
+"agent-installation-context" = { "path" = "libs/installation-context" }
+"agent-procutil" = { "path" = "libs/agent-procutil" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -89,7 +158,19 @@ where = ["src"]
 "share/copilot-extensions/agent_machines" = ["readiness-isolation.json"]
 
 [tool.setuptools.package-data]
-agent_machines = ["installation-repair-v1.json", "health-collection-v1.json", "preferences-repositories-v1.json"]
+"agent_machines" = ["installation-repair-v1.json", "health-collection-v1.json", "preferences-repositories-v1.json"]
+"agent_cli_core" = ["LICENSE"]
+"configuration_context" = ["LICENSE"]
+"configuration_layers" = ["LICENSE"]
+"dropin_registry" = ["LICENSE"]
+"installer_readiness" = ["LICENSE"]
+"agent_killswitch" = ["LICENSE"]
+"machine_transport" = ["LICENSE"]
+"plugin_activation" = ["LICENSE"]
+"plugin_resolve" = ["LICENSE"]
+"process_telemetry" = ["LICENSE", "native/*.ps1", "native/*.sh", "native/*.tsv"]
+"remote_login_shell" = ["LICENSE"]
+"single_instance_lease" = ["LICENSE", "operation.ps1", "operation.sh"]
 
 [tool.ruff]
 target-version = "py310"
@@ -107,3 +188,4 @@ select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 
 [tool.pytest.ini_options]
 markers = ["guard: bounded source and structural contract checks"]
+

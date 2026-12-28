@@ -393,6 +393,8 @@ def update_target(name: str) -> int:
                 if not _can_update_payload(before):
                     raise ValueError(before.status)
                 if not cast(Any, update_runtime._refresh_marketplace)(reconcile.MARKETPLACE, cwd=acq_cwd):
+                    from . import failure_telemetry
+                    failure_telemetry.note_failure_reason("marketplace_fetch_failed")
                     raise ValueError("Selected marketplace refresh failed; resolve its reported source/authentication failure and retry")
                 status = (
                     update_acquisition.acquire(

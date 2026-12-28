@@ -660,6 +660,47 @@ def emitted_containers(candidate: Path) -> Path:
 
 
 @pytest.fixture
+def emitted_machines(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-machines")
+
+
+def test_machines_relocation_retains_flat_context_and_embeds_readiness(
+    candidate: Path, emitted_machines: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-machines"
+    emitted_machines.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "installation-context", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "agent-installation-context" in project["project"]["dependencies"]
+    assert project["tool"]["uv"]["sources"]["agent-installation-context"]["path"] == "libs/installation-context"
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_machines/health-collection-v1.json",
+            "agent_machines/installation-repair-v1.json",
+            "installer_readiness/graph.py",
+            "machine_transport/__init__.py",
+        } <= names
+        assert "installation_context.py" not in names
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
+
+
+def test_machines_rejects_collision_with_retained_flat_module(candidate: Path) -> None:
+    app = _materialized_plugin(candidate, "agent-machines")
+    _write(app, "src/installation_context/__init__.py", "")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "module collides: installation_context" in line for line in report), report
+    assert not (candidate / "apps/agent-machines/pyproject.toml").exists()
+
+
+@pytest.fixture
 def emitted_remote_driver(candidate: Path) -> Path:
     return _emit_materialized_plugin(candidate, "agent-remote-driver", packaged_assets=True)
 
@@ -1028,7 +1069,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
 
 @pytest.mark.parametrize("emitter", [
     "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
-    "emitted_dispatch", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
+    "emitted_dispatch", "emitted_machines", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
 ])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
@@ -1131,6 +1172,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
     ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
     ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
+    ("agent-machines", "emitted_machines", "QUALIFY_MACHINES_SOURCE_STAGE"),
     ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
     ("agent-remote-driver", "emitted_remote_driver", "QUALIFY_REMOTE_DRIVER_SOURCE_STAGE"),
     ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
@@ -1266,6 +1308,19 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
                 "assert parse_repo_slug('example/project') == ('example', 'project'); "
                 "assert canonical_provider_authority('github', 'https://api.github.com') == 'https://github.com'; "
                 "assert all(find_spec(p) is None for p in ('agent_pull_requests_service', 'fleet_manager'))"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+    if name == "agent-machines":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.metadata import distribution; from pathlib import Path; "
+                "import installation_context; from installer_readiness import graph; "
+                "owner = distribution('agent-installation-context'); "
+                "expected = owner.locate_file('installation_context.py'); "
+                "assert Path(installation_context.__file__).resolve() == Path(expected).resolve(); "
+                "assert graph.normalize_source is installation_context.normalize_source"
             )],
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
