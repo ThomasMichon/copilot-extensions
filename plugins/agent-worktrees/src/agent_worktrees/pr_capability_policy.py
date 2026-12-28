@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from dropin_registry import ScanAuthority
@@ -68,7 +69,7 @@ def acquire(entry: RepoEntry) -> cfg.PRConfig | None:
             if not isinstance(anchor, str) or not anchor:
                 return None
             base = _pr_block(cfg._load_inrepo_config(anchor, strict=True))
-            overlays = cast(dict[str, dict[str, Any]], control_plane_pr_map())
+            overlays = cast(Callable[[], dict[str, dict[str, Any]]], control_plane_pr_map)()
             related = _pr_block({"pr": overlays.get(name, {})})
             policy = cfg._parse_pr(cfg._deep_merge(cfg._deep_merge(base, related), _pr_block(selected)))
     except (OSError, ValueError, RuntimeError):
