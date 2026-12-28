@@ -838,8 +838,10 @@ def _apply_finding(
                 detail=f"end terminal controller relation {finding.target_ref}",
                 worktree_id=rec.worktree_id,
             )
-            tracking.save_record(rec, yaml_path)
-            return {"worktree_id": rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
+            tracking._save_record_unlocked(rec, yaml_path)
+            saved_rec = rec
+        tracking._flush_session_projections(saved_rec)
+        return {"worktree_id": saved_rec.worktree_id, "kind": finding.kind, "applied": True, "target_ref": finding.target_ref, **audit}
 
     return _unapplied(finding, "unsupported finding")
 

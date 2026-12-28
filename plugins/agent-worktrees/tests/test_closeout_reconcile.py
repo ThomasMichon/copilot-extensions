@@ -78,6 +78,7 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
 
     monkeypatch.setattr(cfg, "project_dir", lambda name: home / f".{name}")
     monkeypatch.setattr(execution_spaces, "project_record_config", lambda _rec: SimpleNamespace(machine="alias-host"))
+    monkeypatch.setattr(execution_spaces, "registry_for_config", lambda _cfg: {})
     monkeypatch.setattr(execution_spaces, "require_record_mutation", lambda _rec, _cfg=None: None)
     monkeypatch.setattr(execution_spaces, "require_project_record_mutation", lambda _rec: None)
     monkeypatch.setattr(

@@ -117,26 +117,27 @@ def is_proven_local_machine_alias(
     if not norm:
         return False
     reg_info = _project_registry_cached(record, use_cache=use_cache)
-    if reg_info is not None:
-        receiving, entries = reg_info
-        if entries:
-            try:
-                from machine_transport import find_machine_entry
+    if reg_info is None:
+        return False
+    receiving, entries = reg_info
+    if entries:
+        try:
+            from machine_transport import find_machine_entry
 
-                matched = find_machine_entry(entries, machine, reject_ambiguous=True)
-            except ValueError:
-                return False
-            except Exception:
-                matched = None
-            if matched is not None:
-                try:
-                    return bool(
-                        execution_spaces.require_owner_identity(
-                            machine, receiving, canonical_ref=False,
-                        )
+            matched = find_machine_entry(entries, machine, reject_ambiguous=True)
+        except ValueError:
+            return False
+        except Exception:
+            return False
+        if matched is not None:
+            try:
+                return bool(
+                    execution_spaces.require_owner_identity(
+                        machine, receiving, canonical_ref=False,
                     )
-                except (execution_spaces.ExecutionSpaceError, ValueError):
-                    return False
+                )
+            except (execution_spaces.ExecutionSpaceError, ValueError):
+                return False
     if record.execution_machine and norm == record.execution_machine.casefold():
         return True
     if record.machine and norm == record.machine.casefold():
