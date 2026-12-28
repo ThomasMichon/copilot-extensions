@@ -1235,7 +1235,7 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
 
     single_job = _SingleCloseJob()
     slow_child: Any = SimpleNamespace(pid=5557, returncode=None, kill=lambda: None, wait=hang_wait)
-    c_state: dict[str, bool] = {"job_settled": False}
+    c_state: dict[str, Any] = {"job_settled": False}
     assert asyncio.run(
         live_exec.cleanup_end_subprocess(slow_child, single_job, grace=0.05, cleanup_state=c_state)
     ) is False
@@ -1511,6 +1511,64 @@ def test_cleanup_end_subprocess_uses_identity_bound_kill_pinned_group_and_refuse
         assert res_oserr["ok"] is False
         assert res_oserr["code"] == "native_end_unconfirmed"
         assert oserr_job.closed is True
+
+        # 2i. Cancelling a deferred retry task DURING job.terminate_and_wait() preserves
+        # job_settled=True once the in-flight worker completes, so settle_unresolved_cleanups
+        # never calls terminate_and_wait on the already-closed Job handle!
+        term_entered = _th.Event()
+        term_release = _th.Event()
+        mid_term_calls = [0]
+
+        class _MidCancelJob:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def terminate_and_wait(self, _timeout: float) -> None:
+                if self.closed:
+                    raise RuntimeError("JobHandle already closed")
+                mid_term_calls[0] += 1
+                term_entered.set()
+                term_release.wait(2.0)
+                self.closed = True
+
+            def close(self) -> None:
+                self.closed = True
+
+        mc_job = _MidCancelJob()
+        mc_proc: Any = SimpleNamespace(pid=5564, returncode=None, kill=lambda: None, wait=hang_wait)
+        mc_mgr = SimpleNamespace(_active_acquisitions=0)
+        before_mc = set(live_exec._DEFERRED_CLEANUP_TASKS)
+        live_exec.schedule_deferred_cleanup(
+            "s-midterm",
+            "wt-mt",
+            mc_proc,
+            mc_job,
+            owned_pgid=None,
+            leader_start=None,
+            manager=mc_mgr,
+            retry_interval=0.01,
+            max_attempts=5,
+        )
+        mc_tasks = live_exec._DEFERRED_CLEANUP_TASKS - before_mc
+        assert len(mc_tasks) == 1
+        t_mc = next(iter(mc_tasks))
+        # Wait until the worker thread is actively inside job.terminate_and_wait!
+        for _ in range(100):
+            if term_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert term_entered.is_set()
+        t_mc.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_mc
+        # Release the worker -> it closes the Job and records job_settled=True under shared lock!
+        term_release.set()
+        mc_proc.returncode = -9
+        await asyncio.to_thread(live_exec.settle_unresolved_cleanups, session_id="s-midterm")
+        await asyncio.sleep(0)
+        assert mid_term_calls[0] == 1  # Never re-called on closed JobHandle!
+        assert live_state.live_end_fence_active("s-midterm") is False
+        assert mc_mgr._active_acquisitions == 0
 
     asyncio.run(exercise_slow_spawn())
     monkeypatch.setattr("agent_bridge.live_exact_end_exec.sys.platform", "linux")

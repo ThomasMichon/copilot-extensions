@@ -90,6 +90,7 @@ def _persist_unresolved_cleanup(
     proc: asyncio.subprocess.Process,
     *,
     job: Any = None,
+    cleanup_state: dict[str, Any] | None = None,
     job_settled: bool = False,
     owned_pgid: int | None,
     leader_start: str | None,
@@ -99,19 +100,29 @@ def _persist_unresolved_cleanup(
 ) -> None:
     """Transfer unresolved helper cleanup (fence + drain count) to durable lifecycle ownership."""
     pid = getattr(proc, "pid", None)
+    state_obj: dict[str, Any] = (
+        cleanup_state
+        if cleanup_state is not None
+        else {"job_settled": bool(job_settled), "lock": threading.Lock()}
+    )
+    entry_lock = state_obj.get("lock")
+    if entry_lock is None:
+        entry_lock = threading.Lock()
+        state_obj["lock"] = entry_lock
     _UNRESOLVED_CLEANUPS[(session_id, worktree_id)] = {
         "session_id": session_id,
         "worktree_id": worktree_id,
         "proc": proc,
         "job": job,
-        "job_settled": bool(job_settled),
+        "cleanup_state": state_obj,
+        "job_settled": bool(state_obj.get("job_settled", job_settled)),
         "pid": pid if isinstance(pid, int) else None,
         "owned_pgid": owned_pgid,
         "leader_start": leader_start,
         "fence_cm": fence_cm,
         "manager": manager,
         "loop": loop,
-        "lock": threading.Lock(),
+        "lock": entry_lock,
     }
     if (
         sys.platform != "win32"
@@ -212,7 +223,12 @@ def settle_unresolved_cleanups(
             # hung helper whose Job becomes terminable after retry exhaustion can be terminated
             # and reaped instead of keeping fences and drain accounting held indefinitely.
             if sys.platform == "win32":
-                if not entry.get("job_settled", False):
+                cstate = entry.get("cleanup_state")
+                settled_now = bool(
+                    (cstate.get("job_settled", False) if isinstance(cstate, dict) else False)
+                    or entry.get("job_settled", False)
+                )
+                if not settled_now:
                     job = entry.get("job")
                     if job is None:
                         continue
@@ -224,6 +240,8 @@ def settle_unresolved_cleanups(
                     except (TimeoutError, OSError, RuntimeError):
                         continue
                     entry["job_settled"] = True
+                    if isinstance(cstate, dict):
+                        cstate["job_settled"] = True
                 if proc is not None and getattr(proc, "returncode", None) is None:
                     continue
             else:
@@ -276,17 +294,25 @@ async def cleanup_end_subprocess(
     owned_pgid: int | None = None,
     leader_start: str | None = None,
     grace: float = 2.0,
-    cleanup_state: dict[str, bool] | None = None,
+    cleanup_state: dict[str, Any] | None = None,
 ) -> bool:
     """Terminate and reap an owned ``end-session`` subprocess tree.
 
     Returns ``True`` only when both the process group (on POSIX) / Job Object
     (on Windows, confirmed empty via ``terminate_and_wait``) and the direct
     child process are positively confirmed exited. ``cleanup_state`` preserves
-    ``job_settled=True`` across retries once ``terminate_and_wait`` has already
-    confirmed the Job empty and closed its handle.
+    ``job_settled=True`` and shares a ``threading.Lock`` across retries and
+    off-loop settlement even if the caller is cancelled mid-``terminate_and_wait``.
     """
-    state = cleanup_state if cleanup_state is not None else {"job_settled": False}
+    state: dict[str, Any] = (
+        cleanup_state
+        if cleanup_state is not None
+        else {"job_settled": False, "lock": threading.Lock()}
+    )
+    state_lock = state.get("lock")
+    if state_lock is None:
+        state_lock = threading.Lock()
+        state["lock"] = state_lock
     try:
         if sys.platform == "win32":
             if not state.get("job_settled", False):
@@ -296,13 +322,20 @@ async def cleanup_end_subprocess(
                 terminate_wait = getattr(job, "terminate_and_wait", None)
                 if not callable(terminate_wait):
                     return False
+
+                def _run_job_terminate_locked() -> None:
+                    with state_lock:
+                        if state.get("job_settled", False):
+                            return
+                        terminate_wait(max(0.05, grace))
+                        # Record settlement inside the worker under state_lock so even if
+                        # the caller's await is cancelled mid-call, settlement sees True.
+                        state["job_settled"] = True
+
                 try:
-                    # terminate_and_wait terminates the Job, confirms zero active processes,
-                    # and closes the handle; on timeout/error it retains the handle for retry.
-                    await asyncio.to_thread(terminate_wait, max(0.05, grace))
+                    await asyncio.to_thread(_run_job_terminate_locked)
                 except (TimeoutError, OSError, RuntimeError):
                     return False
-                state["job_settled"] = True
         else:
             if job is not None:
                 with contextlib.suppress(Exception):
@@ -358,7 +391,7 @@ def schedule_deferred_cleanup(
     manager: Any = None,
     retry_interval: float = 0.25,
     max_attempts: int = 120,
-    cleanup_state: dict[str, bool] | None = None,
+    cleanup_state: dict[str, Any] | None = None,
     extra_session_ids: tuple[str, ...] = (),
 ) -> None:
     """Hold the retirement fence and drain count continuously while retrying tree cleanup.
@@ -375,7 +408,13 @@ def schedule_deferred_cleanup(
         manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
 
     resolved_flag = [False]
-    state = cleanup_state if cleanup_state is not None else {"job_settled": False}
+    state: dict[str, Any] = (
+        cleanup_state
+        if cleanup_state is not None
+        else {"job_settled": False, "lock": threading.Lock()}
+    )
+    if state.get("lock") is None:
+        state["lock"] = threading.Lock()
 
     async def _runner() -> None:
         try:
@@ -403,6 +442,7 @@ def schedule_deferred_cleanup(
                 worktree_id,
                 proc,
                 job=job,
+                cleanup_state=state,
                 job_settled=bool(state.get("job_settled", False)),
                 owned_pgid=owned_pgid,
                 leader_start=leader_start,
@@ -612,7 +652,7 @@ async def invoke_worktrees_end_session(
 
         owned_pgid = int(proc.pid)
         leader_start = _zdd_start_time(owned_pgid)
-    cleanup_state: dict[str, bool] = {"job_settled": False}
+    cleanup_state: dict[str, Any] = {"job_settled": False, "lock": threading.Lock()}
     deferred = False
 
     async def _run_cleanup_safely() -> None:
