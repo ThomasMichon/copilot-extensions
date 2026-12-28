@@ -1220,13 +1220,13 @@ def test_installed_bin_layout_contains_all_lifecycle_helpers(tmp_path: Path, mon
         os.close(proof._created_file(copies))
         subprocess.run(
             [bash, "-eu", "-c", publishers
-             + '\nSCRIPT_DIR="$1"; PLUGIN_DIR="$SCRIPT_DIR/.."; BIN_DIR="$2"; '
-             'ACTION=publish-runtime-helpers; RUNTIME_PUBLICATION_COPIES="$3"; '
+             + '\nSCRIPT_DIR="$1"; PLUGIN_DIR="$2"; BIN_DIR="$3"; '
+             'ACTION=publish-runtime-helpers; RUNTIME_PUBLICATION_COPIES="$4"; '
              '_publish_runtime_file "$SCRIPT_DIR/resolve-runtime.ps1" "$BIN_DIR/resolve-runtime.ps1" 1; '
              '_publish_runtime_file "$SCRIPT_DIR/resolve-runtime.sh" "$BIN_DIR/resolve-runtime.sh" 1; '
              'ok() { :; }; err() { printf "%s\\n" "$*" >&2; }; deploy() {\n'
-             + block + "\n}; deploy", "fixture", fixture_scripts.as_posix(), installed.as_posix(),
-             copies.as_posix()],
+             + block + "\n}; deploy", "fixture", fixture_scripts.as_posix(),
+             fixture_scripts.parent.as_posix(), installed.as_posix(), copies.as_posix()],
             check=True, capture_output=True, text=True, **no_window_kwargs(),
         )
         identity = copies.stat()
