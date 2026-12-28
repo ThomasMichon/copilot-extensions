@@ -35,6 +35,16 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 UPSTREAM = "https://github.com/ThomasMichon/copilot-extensions.git"
 REQUEST_SCHEMA = "copilot-extensions.recovery-request"
 RESULT_SCHEMA = "copilot-extensions.recovery-result"
+RECOVERY_HINT = (
+    "Inspect with 'worktree-manager update --recovery-status --json', "
+    "then settle with '--recover-after-restart' after reboot or "
+    "'--recover-for-repair' on the same boot (explicit release without cleanup proof; does not replay)."
+)
+FOUNDATION_RECOVERY_HINT = (
+    "Native foundation construction is fenced; inspect with "
+    "'worktree-manager update --recovery-status --json' and complete native foundation recovery "
+    "before retrying (--recover-after-restart and --recover-for-repair refuse foundation fences)."
+)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> Document:
@@ -710,12 +720,26 @@ def admitted_apply(
                 failed = driver.status(request_id)
                 report["native_state"] = failed.state
                 report["native_exit_code"] = failed.exit_code
+                if failed.unresolved:
+                    report["recovery_hint"] = RECOVERY_HINT
                 outcome = child_outcome(failed, report["selection"], completed=False)
                 report["child_outcome"] = {
                     key: outcome[key] for key in ("stage", "error", "exit_code", "effects") if key in outcome
                 }
             except Exception as observation_error:
                 report["child_observation_error"] = type(observation_error).__name__
+        elif isinstance(error, driver.InterruptedError):
+            foundation_fenced = False
+            probe = getattr(driver, "foundation_status", None)
+            if callable(probe):
+                try:
+                    foundation = probe()
+                    foundation_fenced = bool(foundation is not None and getattr(foundation, "fenced", False))
+                except Exception:
+                    foundation_fenced = False
+            if not foundation_fenced and "foundation" in str(error).lower():
+                foundation_fenced = True
+            report["recovery_hint"] = FOUNDATION_RECOVERY_HINT if foundation_fenced else RECOVERY_HINT
         raise
     report["driver_request"] = result.id
     report["native_exit_code"] = result.exit_code

@@ -33,9 +33,10 @@ from .automatic_updates import automatic_update_refusal as automatic_update_refu
 
 SCHEMA = 4
 STATES = frozenset({"pending", "running", "completed", "interrupted", "blocked"})
-_active_transaction: ContextVar[Transaction | None] = ContextVar(
-    "update_driver_active_transaction", default=None,
-)
+_QUEUE_FENCE_GUIDANCE = ("inspect with 'worktree-manager update --recovery-status --json', "
+                        "then settle with '--recover-after-restart' after reboot or "
+                        "'--recover-for-repair' on the same boot (explicit release without cleanup proof; does not replay)")
+_active_transaction: ContextVar[Transaction | None] = ContextVar("update_driver_active_transaction", default=None)
 
 
 class DriverError(RuntimeError):
@@ -468,7 +469,7 @@ def enqueue(
                     ).fetchone() is not None:
                         raise StateError("request-local execution requires an idle queue; nothing replayed")
                     if _has_fence(db, root):
-                        raise InterruptedError("installation queue fenced; explicit positive settlement required")
+                        raise InterruptedError(f"installation queue fenced; explicit positive settlement required; {_QUEUE_FENCE_GUIDANCE}")
                     row = None
                     if coalesce_running:
                         row = db.execute(
@@ -643,7 +644,7 @@ def ensure_worker(
     _reconcile_lost_owner(root)
     _assert_foundation_clear(root)
     if any(_request_fenced(row) for row in status(root=root)):
-        raise InterruptedError("installation queue fenced; explicit positive settlement required")
+        raise InterruptedError(f"installation queue fenced; explicit positive settlement required; {_QUEUE_FENCE_GUIDANCE}")
     token = uuid.uuid4().hex
     receipt = root / f".worker-started-{token}"
     log_offset = _invocation.log_size(log_path := root / "worker.log")
@@ -820,7 +821,7 @@ def drain(
                         ("previous owner lost custody; descendant settlement unconfirmed", time.time()),
                     )
             if _has_fence(db, root):
-                raise InterruptedError("installation queue fenced by unsettled prior transaction")
+                raise InterruptedError(f"installation queue fenced by unsettled prior transaction; {_QUEUE_FENCE_GUIDANCE}")
         while True:
             lock.assert_owned()
             reconcile(root, lock)
@@ -837,7 +838,7 @@ def drain(
             with _database(root, create=True) as db:
                 db.execute("BEGIN IMMEDIATE")
                 if _has_fence(db, root):
-                    raise InterruptedError("installation queue fenced by unsettled prior transaction")
+                    raise InterruptedError(f"installation queue fenced by unsettled prior transaction; {_QUEUE_FENCE_GUIDANCE}")
                 row = db.execute("SELECT * FROM requests WHERE id=?", (peek_request.id,)).fetchone()
                 if row is None:
                     if _request_id is not None:
@@ -957,7 +958,7 @@ def wait(
         if status(request_id, root=root).state != request.state:
             continue
         if request.state == "pending" and any(_request_fenced(item) for item in status(root=root)):
-            raise InterruptedError("installation queue fenced by unsettled prior transaction")
+            raise InterruptedError(f"installation queue fenced by unsettled prior transaction; {_QUEUE_FENCE_GUIDANCE}")
         if request.state == "pending" and request.error:
             raise SpawnError(request.error)
         if request.state == "pending" and worker is not None:
@@ -989,7 +990,7 @@ def _observe_pending_worker_exit(root: Path, request_id: str, code: int) -> None
             if request.state != "pending":
                 return
             if _has_fence(db, root):
-                raise InterruptedError("installation queue fenced by unsettled prior transaction")
+                raise InterruptedError(f"installation queue fenced by unsettled prior transaction; {_QUEUE_FENCE_GUIDANCE}")
             error = f"worker exited before claiming request: exit {code}"
             db.execute("UPDATE requests SET error=? WHERE id=?", (error, request_id))
             db.commit()
