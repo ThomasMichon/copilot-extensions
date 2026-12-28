@@ -1122,10 +1122,66 @@ def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finali
     # Retained finalization now succeeds cleanly.
     fresh = tracking.load_record(path)
     assert reconcile.retired(fresh.prs[0])
+    assert fresh.prs[0].creation["recovery_outcome"] == "absent-head"
+    assert fresh.prs[0].state == "abandoned"
     assert finalize_open_pr_gate.assert_no_live_pr(fresh, config, wid)
     assert finalize.validate_and_finalize(wid, config, retain_checkout=True) is True
     assert tracking.load_record(path).status == "finalized"
     assert pushed_sha
+
+
+def test_absent_head_cli_parser_handler_and_pr_status_capability_negotiation(
+    pr_repo: tuple[cfg.Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees.pr_state_cli import cmd_pr_reconcile_creation
+
+    config, wid, _wt, remote, path, record, _pushed_sha = _create_pushed_only_attempt(pr_repo, monkeypatch)
+    assert record.pr is not None
+    pr_branch = record.pr.branch
+    git_ops.git("--git-dir", str(remote), "update-ref", "-d", f"refs/heads/{pr_branch}")
+    record.pr.state = "closed"
+    record.pr.closed_at = "2026-12-20T00:00:00"
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+    assert record.pr is not None
+
+    # pr-status advertises absent-head in creation_reconciliation_outcomes
+    status_payload = pr_ops.pr_status(wid, config=config, live=False)
+    assert status_payload["creation_reconciliation_contract"] == reconcile.CONTRACT
+    assert "absent-head" in status_payload["creation_reconciliation_outcomes"]
+
+    before_bytes = path.read_bytes()
+    capfd.readouterr()
+    # CLI parser + handler WITHOUT --allow-absent-head refuses before mutating ledger (old-frontend path)
+    args_no_opt = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "CLI unnegotiated check",
+        "--confirm", "--json",
+    ])
+    assert cmd_pr_reconcile_creation(args_no_opt) == 1
+    out_no_opt = json.loads(capfd.readouterr().out)
+    assert out_no_opt["success"] is False
+    assert "--allow-absent-head" in out_no_opt["error"]
+    assert path.read_bytes() == before_bytes
+
+    # CLI parser + handler WITH --allow-absent-head succeeds cleanly (negotiated path)
+    args_opt = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "CLI negotiated check",
+        "--confirm", "--allow-absent-head", "--json",
+    ])
+    assert cmd_pr_reconcile_creation(args_opt) == 0
+    out_opt = json.loads(capfd.readouterr().out)
+    assert out_opt["success"] is True
+    assert out_opt["publication_outcome"] == "absent-head"
+    assert out_opt["remote_branch_absent"] is True
+    assert out_opt["state"] == "abandoned"
 
 
 @pytest.mark.parametrize("failure_mode", [

@@ -21,8 +21,18 @@ branch, resets Git, or releases unrelated claims.
 ## Selected-runtime contract
 
 `pr-status --all --no-live --json` declares
-`creation_reconciliation_contract: agent-worktrees.pr-creation-reconciliation.v1`.
-Older runtimes without this field do not support local creation reconciliation.
+`creation_reconciliation_contract: agent-worktrees.pr-creation-reconciliation.v1`
+and `creation_reconciliation_outcomes: ["unknown", "pushed-only", "absent-head"]`.
+Older runtimes without these fields do not support local creation reconciliation
+or `absent-head` negotiation. Retiring an `absent-head` attempt requires the
+caller to opt in with `--allow-absent-head`, preventing an older frontend from
+committing an outcome it cannot validate.
+
+If an `absent-head` receipt is already persisted and `agent-worktrees` is later
+rolled back to a prior version whose `retired()` predates `absent-head`, that
+older backend will conservatively refuse replay and finalization for that
+record until `agent-worktrees` is re-upgraded (fail-closed; no work or receipt
+evidence is lost).
 
 ## Eligibility and checks
 
