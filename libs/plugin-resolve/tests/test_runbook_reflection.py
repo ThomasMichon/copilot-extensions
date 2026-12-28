@@ -36,8 +36,8 @@ def test_subset_follows_outbound_references_from_runbooks(tmp_path: Path) -> Non
 
 def test_real_repo_runbook_dependencies_are_included_in_subset() -> None:
     repo = Path(__file__).resolve().parents[3]
-    cc_members = _archive_members(subset(repo, repo / "plugins" / "customizing-copilot"))
+    cc_members = _archive_members(subset(repo, repo / "plugins" / "customizing-copilot" / "runbooks"))
     assert "docs/patterns/dev-main-promotion-pipeline.md" in cc_members
 
-    aw_members = _archive_members(subset(repo, repo / "plugins" / "agent-worktrees"))
+    aw_members = _archive_members(subset(repo, repo / "plugins" / "agent-worktrees" / "runbooks"))
     assert "libs/plugin-resolve/README.md" in aw_members
