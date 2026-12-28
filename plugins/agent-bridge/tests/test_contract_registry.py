@@ -678,6 +678,8 @@ def test_health_fixture_matches_route_serialization(
         "worktree_exact_resume": 1,
         "managed_exact_stop_reader": 1,
         "managed_exact_end": 1,
+        "live_exact_end": 1,
+        "live_exact_stop": 1,
         "guarded_placement_admission": 1,
         "dispatch_acp_session_origin": 1,
         "dispatch_cli_session_origin": 1,
@@ -688,6 +690,7 @@ def test_health_fixture_matches_route_serialization(
         "native_consumption_inbox": 1,
         "versioned_messages": 1,
         "quiescent_stop": 1,
+        "resume_preferences": 1,
         "live_message_inspection": 1,
         "subtree_targeting": 1,
     }
@@ -695,6 +698,13 @@ def test_health_fixture_matches_route_serialization(
     expected["drain_contract"] = _fixture("inputs/http47/negotiated-drain.json")["advertised"]["drain_contract"]
     expected["worktree_record_writer"] = writer
     expected["host_status"] = {"availability": "unavailable", "reason": "runtime_unavailable"}
+    expected["inventory_health"] = {
+        "status": "degraded",
+        "observed_session_host_count": 0,
+        "unattributed_host_count": 0,
+        "standalone_session_host": {"availability": "unknown", "reason": "not_yet_observed"},
+        "diagnostics": ["standalone_session_host:not_yet_observed"],
+    }
     expected["consumer_telemetry_contract"] = {
         "schema_version": 1,
         "contract": "consumer-telemetry-command",
@@ -752,7 +762,7 @@ def test_session_create_request_fixture_proves_unknown_field_tolerance() -> None
     request = StartSessionRequest.model_validate(fixture["request"])
     expected = {
         **fixture["accepted_model"], "creation_key": None, "creation_prompt": None,
-        "provider_instance": False, "remote_session_id": None,
+        "provider_instance": False, "remote_session_id": None, "no_pair": False,
         "worktree_writer": None, "preference_source": None, "context": None,
         "anchor_break_glass": None, "anchor_direct": False, "dispatch_origin": None,
         "subdir": None, "plugin_policy": None,

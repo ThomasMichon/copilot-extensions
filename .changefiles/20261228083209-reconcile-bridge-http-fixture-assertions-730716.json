@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile Bridge HTTP fixture assertions with the current wire contract",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
