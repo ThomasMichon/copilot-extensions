@@ -529,18 +529,19 @@ def emitted_index(candidate: Path) -> Path:
     return candidate / "apps/agent-index"
 
 
-@pytest.fixture
-def emitted_bridge(candidate: Path) -> Path:
+def _emit_materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
     from materialize_launch_wrapper_assets import materialize_into
     from materialize_main import materialize_uv_editable_ref_into
 
-    source = ROOT / "plugins/agent-bridge"
-    app = candidate / "plugins/agent-bridge"
+    source = ROOT / "plugins" / name
+    app = candidate / "plugins" / name
     shutil.copytree(source, app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
     shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
                     dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    for materializer in (materialize_uv_editable_ref_into, materialize_into):
-        report = materializer(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
+    report = materialize_uv_editable_ref_into(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    if packaged_assets:
+        report = materialize_into(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
         assert report and all(line.startswith("OK") for line in report), "\n".join(report)
     for entry in (app / "libs").iterdir():
         target = candidate / "libs" / entry.name / "pyproject.toml"
@@ -550,7 +551,48 @@ def emitted_bridge(candidate: Path) -> Path:
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert _seal(app) == legacy
-    return candidate / "apps/agent-bridge"
+    return candidate / "apps" / name
+
+
+@pytest.fixture
+def emitted_bridge(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-bridge", packaged_assets=True)
+
+
+@pytest.fixture
+def emitted_codespaces(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-codespaces")
+
+
+def test_codespaces_source_app_builds_with_venue_code_and_helper_assets(
+    candidate: Path, emitted_codespaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-codespaces"
+    emitted_codespaces.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_codespaces/codespace_assets/ado-auth-helper-relay",
+            "agent_codespaces/codespace_assets/ado-auth-helper-wrapper",
+            "agent_codespaces/codespace_assets/auth-error-policy.instructions.md",
+            "ssh_manager/__init__.py",
+            "venue_copilot/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+        assert any(name.endswith("/share/copilot-extensions/agent_codespaces/readiness-isolation.json")
+                   for name in names)
+        metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = archive.read(metadata).decode().splitlines()
+        assert {"Requires-Dist: agent-repository-policy", "Requires-Dist: agent-procutil"} <= set(requirements)
+        assert not any(row.startswith("Requires-Dist: agent-venue-copilot") for row in requirements)
 
 
 def test_bridge_source_app_builds_with_transport_and_receiving_assets(
@@ -632,7 +674,7 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
         }
 
 
-@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index", "emitted_bridge"])
+@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces"])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
     candidate: Path, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
@@ -729,6 +771,7 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-logger", "emitted_logger", "QUALIFY_LOGGER_SOURCE_STAGE"),
     ("agent-index", "emitted_index", "QUALIFY_INDEX_SOURCE_STAGE"),
     ("agent-bridge", "emitted_bridge", "QUALIFY_BRIDGE_SOURCE_STAGE"),
+    ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -768,8 +811,9 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     )
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
+    version_arg = "version" if name == "agent-codespaces" else "--version"
     launched = _run_entry(
-        slot / name, "--version", executable=shell, shell="sh",
+        slot / name, version_arg, executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
     )
     assert launched.returncode == 0, launched.stderr
@@ -790,6 +834,26 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     if name == "agent-bridge":
         _assert_staged_bridge_bundles(slot, home, environment)
         _assert_staged_bridge_lifecycle(slot, home, environment, tmp_path)
+    if name == "agent-codespaces":
+        help_result = _run_entry(
+            slot / name, "--help", executable=shell, shell="sh",
+            cwd=home, environment=environment, timeout=30,
+        )
+        assert help_result.returncode == 0 and "copilot" in help_result.stdout, help_result.stderr
+        receiving = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from io import BytesIO; from zipfile import ZipFile; "
+                "from agent_codespaces.portable_mux_launch import build_receiving_policy_check; "
+                "from repository_policy.receiving import build_receiving_policy_archive; "
+                "assert callable(build_receiving_policy_check); "
+                "_, payload = build_receiving_policy_archive(); "
+                "with_archive = ZipFile(BytesIO(payload)); "
+                "assert with_archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert with_archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert receiving.returncode == 0, receiving.stderr
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 
