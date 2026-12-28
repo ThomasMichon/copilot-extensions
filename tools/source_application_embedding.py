@@ -320,7 +320,14 @@ def _extend_uv_cache_keys(text: str, manifest: dict[str, Any], members: Iterable
     if not added:
         return text
     keys.extend({"file": path} for path in added)
-    values = ",\n".join("{ file = " + json.dumps(path, ensure_ascii=False) + " }" for path in added)
+    quoted = [json.dumps(path, ensure_ascii=False) for path in added]
+    tables = text + "".join("\n[[tool.uv.cache-keys]]\nfile = " + path + "\n" for path in quoted)
+    try:
+        if tomllib.loads(tables) == manifest:
+            return tables
+    except tomllib.TOMLDecodeError:
+        pass
+    values = ",\n".join("{ file = " + path + " }" for path in quoted)
     # Locate the array's closing bracket by parsing the candidate, preserving other settings verbatim.
     for index, char in enumerate(text):
         if char != "]":

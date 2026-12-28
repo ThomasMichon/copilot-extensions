@@ -415,8 +415,9 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     assert _seal(embedding_app) == before
 
 
+@pytest.mark.parametrize("array_form", ["inline", "array-of-tables"])
 def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
-    candidate: Path, embedding_app: Path, tmp_path: Path,
+    candidate: Path, embedding_app: Path, tmp_path: Path, array_form: str,
 ) -> None:
     from test_vendored_lib_cache_keys import _AMBIENT, _BACKEND, _write_project
 
@@ -426,8 +427,13 @@ def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
     manifest = embedding_app / "pyproject.toml"
     text = manifest.read_text(encoding="utf-8")
     uv_settings = tomllib.loads(text)["tool"]["uv"]
-    uv_settings["cache-keys"] = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
-    text = applications._table(text, "tool.uv", uv_settings)
+    original_keys = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
+    if array_form == "inline":
+        text = applications._table(text, "tool.uv", {**uv_settings, "cache-keys": original_keys})
+    else:
+        text = applications._table(text, "tool.uv", uv_settings) + "".join(
+            "\n[[tool.uv.cache-keys]]\nfile = " + json.dumps(key["file"]) + "\n" for key in original_keys
+        )
     manifest.write_text(
         text.replace("[tool.uv]\n", "[tool.uv]\nconcurrent-builds = 4 # preserve this setting\n", 1),
         encoding="utf-8",
@@ -490,7 +496,7 @@ def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
     os.utime(embedded, ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
     assert install("after") == "updated"
     keys = tomllib.loads(text)["tool"]["uv"]["cache-keys"]
-    assert keys[:2] == uv_settings["cache-keys"]
+    assert keys[:2] == original_keys
     assert {"file": "src/alpha_lib/helper.sh"} in keys
 
 
