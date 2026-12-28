@@ -614,25 +614,58 @@ def test_installed_identity_uses_the_retained_interpreter(tmp_path: Path, driver
         installation.installed_identity(slot, cast(ModuleType, runtime), ValueError)
 
 
+_NATIVE_RUNTIME_FIXTURE = """
+import json
+from pathlib import Path
+import sys
+
+engine_root, runtime_root = map(Path, sys.argv[1:3])
+sys.path[:0] = [str(engine_root), str(runtime_root)]
+import installer_engine as engine
+
+if sys.argv[3] == "freeze":
+    frozen = engine.freeze_inputs(*map(Path, sys.argv[4:]))
+    result = [str(frozen.plugin), [str(path) for path in frozen.packages], frozen.payload_hash]
+else:
+    packages = tuple(map(Path, sys.argv[4:]))
+    result = engine.runtime.fingerprint_source(engine._source_files(packages))
+
+for name, module in tuple(sys.modules.items()):
+    owner = engine_root if name.startswith("installer_") else runtime_root if (
+        name == "versioned_runtime" or name.startswith("versioned_runtime_")
+        or name.startswith("versioned_runtime.")
+    ) else None
+    if owner is not None:
+        assert Path(module.__file__).resolve().parent == owner, name
+print(json.dumps(result))
+"""
+
+
 def _frozen_native_runtime_source(plugin: Path, owned: Path) -> Iterator[tuple[Path, str]]:
     repository = Path(__file__).resolve().parents[3]
     root = owned / "repository"
-    with pytest.MonkeyPatch.context() as patch:
-        patch.syspath_prepend(str(repository / "plugins" / "agent-worktrees" / "scripts"))
-        patch.syspath_prepend(str(repository / "libs" / "installer-engine"))
-        spec = importlib.util.spec_from_file_location(
-            "backend_fixture_engine", repository / "libs/installer-engine/installer_engine.py",
+
+    def isolated(action: str, *paths: Path) -> object:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", _NATIVE_RUNTIME_FIXTURE,
+             str(repository / "libs/installer-engine"), str(repository / "libs/versioned-runtime"),
+             action, *map(str, paths)],
+            cwd=owned, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=120, **no_window_kwargs(),
         )
-        assert spec and spec.loader
-        engine = importlib.util.module_from_spec(spec)
-        patch.setitem(sys.modules, spec.name, engine)
-        spec.loader.exec_module(engine)
-        frozen = engine.freeze_inputs(plugin, root / "source")
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    plugin_path, package_paths, payload_hash = cast(
+        tuple[str, list[str], str], isolated("freeze", plugin, root / "source"),
+    )
+    frozen_plugin = Path(plugin_path)
+    packages = tuple(map(Path, package_paths))
     marketplace = root / ".github" / "plugin" / "marketplace.json"
     marketplace.parent.mkdir(parents=True)
     marketplace.write_text(json.dumps({
         "name": "runtime-fixture",
-        "plugins": [{"name": "agent-worktrees", "source": frozen.plugin.relative_to(root).as_posix()}],
+        "plugins": [{"name": "agent-worktrees", "source": frozen_plugin.relative_to(root).as_posix()}],
     }), encoding="utf-8")
     hooks = owned / "empty-hooks"
     hooks.mkdir()
@@ -662,9 +695,9 @@ def _frozen_native_runtime_source(plugin: Path, owned: Path) -> Iterator[tuple[P
     run("commit", "-qm", "Frozen runtime dependency fixture")
     head = run("rev-parse", "HEAD")
     assert run("status", "--porcelain") == ""
-    assert engine.runtime.fingerprint_source(engine._source_files(frozen.packages)) == frozen.payload_hash
-    yield frozen.plugin, head
-    assert engine.runtime.fingerprint_source(engine._source_files(frozen.packages)) == frozen.payload_hash
+    assert isolated("fingerprint", *packages) == payload_hash
+    yield frozen_plugin, head
+    assert isolated("fingerprint", *packages) == payload_hash
     assert run("rev-parse", "HEAD") == head
     assert run("status", "--porcelain", "--untracked-files=no") == ""
 
@@ -703,8 +736,11 @@ def test_empty_runtime_selection_needs_no_installed_process_helper(driver: Modul
 
 @pytest.mark.parametrize("vendored", [False, True])
 def test_native_runtime_source_keeps_repository_metadata_outside_frozen_packages(
-    tmp_path: Path, vendored: bool,
+    tmp_path: Path, vendored: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    preloaded = {name: ModuleType(name) for name in ("installer_engine_health", "versioned_runtime")}
+    for name, module in preloaded.items():
+        monkeypatch.setitem(sys.modules, name, module)
     plugin = tmp_path / "source" / "plugins" / "fixture"
     dependency = (
         plugin / "_vendor" / "dependency" if vendored
@@ -729,6 +765,7 @@ def test_native_runtime_source_keeps_repository_metadata_outside_frozen_packages
             plugin / "pyproject.toml"
         ).read_bytes()
         assert head
+    assert all(sys.modules[name] is module for name, module in preloaded.items())
 
 
 def _slot(driver: ModuleType, root: Path, version: str) -> Path:
