@@ -241,6 +241,7 @@ def record_explicit_stop(
     project: str | None = None,
     head_session_id: str | None = None,
     strict: bool = False,
+    attempt_token: str | None = None,
 ) -> None:
     """Record durable operator Stop intent separate from observed mux absence."""
     try:
@@ -248,10 +249,12 @@ def record_explicit_stop(
         target = _stop_marker_path(effective_project, worktree_id)
         target.parent.mkdir(parents=True, exist_ok=True)
         with tracking._RecordLock(target, require_sidecar=True):
-            payload = {
+            payload: dict[str, Any] = {
                 "version": 1, "worktree_id": worktree_id, "project": effective_project,
                 "head_session_id": head_session_id, "stopped_at": time.time(),
             }
+            if attempt_token is not None:
+                payload["attempt_token"] = attempt_token
             fd, tmp = tempfile.mkstemp(prefix=".stop-", suffix=".tmp", dir=str(target.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:

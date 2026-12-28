@@ -168,34 +168,28 @@ def snapshot_restore_state(
     return prior_stop, prior_live
 
 
-def read_stop_marker_bytes(worktree_id: str, project: str | None) -> bytes | None:
-    effective_project = project or cfg.project_name()
-    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
-    try:
-        return stop_path.read_bytes()
-    except OSError:
-        return None
-
-
 def restore_prior_stop_state(
     worktree_id: str,
     project: str | None,
     *,
     prior_stop: bytes | None,
-    written_stop: bytes | None,
+    attempt_token: str,
     prior_live: dict[str, Any] | None,
 ) -> None:
-    """Conditionally roll back our Stop marker and restore last-live snapshot on pre-signal refusal."""
+    """Conditionally roll back our exact Stop marker (by ``attempt_token``) and last-live snapshot."""
     effective_project = project or cfg.project_name()
     stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
     try:
         stop_path.parent.mkdir(parents=True, exist_ok=True)
         with tracking._RecordLock(stop_path, require_sidecar=True):
             try:
-                current = stop_path.read_bytes()
-            except OSError:
-                current = None
-            if written_stop is None or current != written_stop:
+                current_data = json.loads(stop_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            if (
+                not isinstance(current_data, dict)
+                or current_data.get("attempt_token") != attempt_token
+            ):
                 return
             if prior_stop is None:
                 stop_path.unlink(missing_ok=True)
@@ -212,7 +206,7 @@ def restore_prior_stop_state(
                         os.unlink(tmp)
                     except OSError:
                         pass
-        if prior_live is not None:
-            psmux_restore_store.save_last_live(prior_live)
+            if prior_live is not None:
+                psmux_restore_store.save_last_live(prior_live)
     except Exception:
         pass

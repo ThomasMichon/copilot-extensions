@@ -202,9 +202,12 @@ def test_graceful_end_targets_pinned_pane_records_stop_intent_and_cleans_exact_l
     assert result["pane_id"] == "%1"
     assert len(state["sent_keys"]) == 2
     assert all(target.endswith(":0.0") and keys == "C-c" for target, keys in state["sent_keys"])
-    assert state["stop_intents"] == [
-        ("wt-alpha", {"project": "example", "head_session_id": "sess-alpha", "strict": True}),
-    ]
+    assert len(state["stop_intents"]) == 1
+    assert state["stop_intents"][0][0] == "wt-alpha"
+    assert state["stop_intents"][0][1]["project"] == "example"
+    assert state["stop_intents"][0][1]["head_session_id"] == "sess-alpha"
+    assert state["stop_intents"][0][1]["strict"] is True
+    assert isinstance(state["stop_intents"][0][1]["attempt_token"], str)
     assert not lock_file.exists()
 
 
@@ -957,3 +960,41 @@ def test_linked_tmux_window_shared_with_another_session_is_refused(
     assert res["ok"] is False
     assert res["code"] == "native_end_shared_mux"
     assert res["linked_sessions"] == ["other-attached-session"]
+
+
+def test_rollback_preserves_newer_concurrent_stop_marker_written_after_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    state = _wire_live_mux(monkeypatch)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    def persist_then_newer_stop_and_attach(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
+        # Another concurrent Stop writer replaces the marker right after ours releases its lock.
+        real_record_stop(
+            wid, project=kw.get("project"), head_session_id="sess-newer", strict=True,
+        )
+        state["clients"] = 1
+
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", persist_then_newer_stop_and_attach)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill attached pane")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_attached"
+    # Newer Stop marker must NOT be deleted and old last_live snapshot must NOT be restored!
+    assert stop_path.exists()
+    stored = json.loads(stop_path.read_text(encoding="utf-8"))
+    assert stored["head_session_id"] == "sess-newer"
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is None

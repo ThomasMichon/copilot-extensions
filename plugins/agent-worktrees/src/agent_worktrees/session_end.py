@@ -6,6 +6,7 @@ import argparse
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -19,7 +20,6 @@ from .mux_list_result import MuxObservationUnavailable
 from .push_timeout import ObservationUnavailable
 from .session_end_helpers import (
     TranscriptFold,
-    read_stop_marker_bytes,
     restore_prior_stop_state,
     snapshot_restore_state,
 )
@@ -589,14 +589,17 @@ def _end_locked(
         }
 
     # Generation-scoped Stop intent recorded ONLY after all checks pass under lock.
-    # Snapshot prior recovery state so pre-signal refusal leaves restoration state unchanged.
+    # Snapshot prior recovery state and stamp a unique attempt_token inside record_explicit_stop's
+    # lock so pre-signal rollback can never undo a newer concurrent Stop writer.
     prior_stop, prior_live = snapshot_restore_state(worktree_id, active_project)
+    attempt_token = secrets.token_hex(16)
     try:
         psmux_restore_store.record_explicit_stop(
             worktree_id,
             project=active_project,
             head_session_id=session_id,
             strict=True,
+            attempt_token=attempt_token,
         )
     except Exception as exc:
         return _fail(
@@ -606,7 +609,6 @@ def _end_locked(
             session_id=session_id,
             dry_run=False,
         )
-    written_stop = read_stop_marker_bytes(worktree_id, active_project)
 
     # Revalidate custody, transcript obligations, and THEN live pane identity
     # immediately before signaling; roll back Stop intent on any pre-signal refusal.
@@ -616,7 +618,7 @@ def _end_locked(
             worktree_id,
             active_project,
             prior_stop=prior_stop,
-            written_stop=written_stop,
+            attempt_token=attempt_token,
             prior_live=prior_live,
         )
         return post_custody_err
@@ -626,7 +628,7 @@ def _end_locked(
             worktree_id,
             active_project,
             prior_stop=prior_stop,
-            written_stop=written_stop,
+            attempt_token=attempt_token,
             prior_live=prior_live,
         )
         return _fail(
@@ -647,7 +649,7 @@ def _end_locked(
             worktree_id,
             active_project,
             prior_stop=prior_stop,
-            written_stop=written_stop,
+            attempt_token=attempt_token,
             prior_live=prior_live,
         )
         return post_stop_err
