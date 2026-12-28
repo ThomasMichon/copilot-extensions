@@ -352,7 +352,7 @@ _MAX_LIVE_SCAN_SESSIONS = 1024
 def _norm_checkout_path(raw: str) -> str:
     from . import sessions
 
-    return os.path.normcase(sessions._normalize_path(raw).replace("\\", "/")).rstrip("/")
+    return os.path.normcase(sessions._normalize_path(raw)).replace("\\", "/").rstrip("/")
 
 
 def scan_live_session_bindings(
@@ -471,6 +471,11 @@ def checkout_strictly_clean(cwd: str) -> tuple[bool, str]:
 
     try:
         with git_repository_environment.repository_identity_scope():
+            top = git_ops.git("rev-parse", "--show-toplevel", cwd=cwd, check=False)
+            if top.returncode != 0 or not (top.stdout or "").strip():
+                return False, "cannot verify child checkout git root"
+            if _norm_checkout_path(top.stdout.strip()) != _norm_checkout_path(cwd):
+                return False, "child checkout is not its own git worktree root"
             res = git_ops.git(
                 "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
                 cwd=cwd, check=False,

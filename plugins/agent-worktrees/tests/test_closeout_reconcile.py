@@ -1473,7 +1473,7 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     unreg_sdir.mkdir(parents=True, exist_ok=True)
     (unreg_sdir / "inuse.99999.lock").write_text("", encoding="utf-8")
     (unreg_sdir / "workspace.yaml").write_text(
-        f"id: sess-unreg-99\ncwd: {env_setup['wt_root'] / 'wt-bare-live-unreg'}\n",
+        f"id: sess-unreg-99\ncwd: {env_setup['wt_root'] / 'wt-bare-live-unreg' / 'subdir'}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -1516,3 +1516,10 @@ def test_target_subject_unindexed_hosted_foreign_session_and_duplicate_pr_claim_
     ok_clean, reason_clean = closeout_locality.checkout_strictly_clean(str(real_git_wt))
     assert ok_clean is False
     assert "uncommitted/untracked" in reason_clean
+
+    # Subdirectory without its own .git inside a clean enclosing repo MUST fail top-level verification
+    nested_nonroot = real_git_wt / "nested-child"
+    nested_nonroot.mkdir(parents=True, exist_ok=True)
+    ok_nested, reason_nested = closeout_locality.checkout_strictly_clean(str(nested_nonroot))
+    assert ok_nested is False
+    assert "git worktree root" in reason_nested
