@@ -1,9 +1,0 @@
-{
-  "comment": "Add doctor --reconcile-closeout pass for finalized/at-rest worktree claims and terminal controllers, and verify local target locality in prune cross-machine counts",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

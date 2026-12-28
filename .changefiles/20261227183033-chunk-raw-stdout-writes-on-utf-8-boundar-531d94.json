@@ -1,9 +1,0 @@
-{
-  "comment": "Chunk raw stdout writes on UTF-8 boundaries and resume short writes in write_real_stdout so large JSON payloads deliver completely over Windows pipes and SSH.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

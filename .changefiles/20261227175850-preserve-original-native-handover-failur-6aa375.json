@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve original native handover failures during fixture teardown",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

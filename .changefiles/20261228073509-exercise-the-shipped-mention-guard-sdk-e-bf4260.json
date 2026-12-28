@@ -1,9 +1,0 @@
-{
-  "comment": "Exercise the shipped mention-guard SDK entrypoint in payload hygiene tests.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

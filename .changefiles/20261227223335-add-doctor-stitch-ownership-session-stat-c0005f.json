@@ -1,9 +1,0 @@
-{
-  "comment": "Add doctor --stitch-ownership session-state/events*.jsonl ownership stitcher and harden bare-worktree owner_ref resolution on create",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
