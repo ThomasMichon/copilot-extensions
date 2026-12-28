@@ -50,11 +50,19 @@ def test_tool_hook_fallback_uses_exactly_the_selected_client(tmp_path: Path, eve
     selector.write_bytes(b"new\r\n")
     assert launch() == ["new", event, message]
     assert launch(COPILOT_PLUGIN_ROOT=str(payload)) == ["explicit", event, message]
+    handover = selected.with_name("resident-handover.sh")
+    handover.write_text("resident_handover_proven() { return 0; }\n", encoding="utf-8")
+    assert launch(
+        AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION="resident",
+        AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION="resident",
+    ) is None
     selector.write_bytes(b"legacy\n")
     assert launch() == ["legacy", event, message]
     unavailable = launch(COPILOT_EXTENSIONS_CONTEXT="namespaced")
     assert isinstance(unavailable, dict) if event == "preToolUse" else unavailable is None
     selector.write_bytes(b"ne\0w\n")
+    assert launch() == unavailable
+    selector.write_bytes(b"new\0")
     assert launch() == unavailable
     selector.unlink()
     alternate = tmp_path / "other-selector"
@@ -63,5 +71,11 @@ def test_tool_hook_fallback_uses_exactly_the_selected_client(tmp_path: Path, eve
     assert launch() == unavailable
     selector.unlink()
     selector.write_bytes(b"new\n")
+    if hasattr(os, "getuid") and os.getuid() != 0:
+        suite.chmod(0o600)
+        try:
+            assert launch() == unavailable
+        finally:
+            suite.chmod(0o700)
     selected.unlink()
     assert launch() == unavailable
