@@ -131,6 +131,7 @@ export function createRetainedInbox({
   onPending = () => {},
   onSubmitted = () => {},
   onConsumed = () => {},
+  onHeld = () => {},
   onObservation = () => {},
   onReadinessControlsPending = () => {},
   receivingApi,
@@ -449,7 +450,13 @@ export function createRetainedInbox({
   // proves each unsubmitted original absent from bounded history (or settles it
   // as consumed) so drain may submit it again through a recorded attempt.
   async function recoverManaged(sid, response, attempts) {
-    const unsubmitted = attempts.filter((row) => row.stage !== "sdk_accepted");
+    const retryable = (row) => row.stage !== "sdk_accepted" && row.delivery !== "interrupt";
+    const unsubmitted = attempts.filter(retryable);
+    for (const row of attempts) {
+      if (row.stage !== "sdk_accepted" && row.delivery === "interrupt") {
+        onSubmitted(sid, row.message_id);
+      }
+    }
     // Before negotiation the message base is unknown; keep the notice until it is.
     const canReattempt = reattemptSupported
       && (negotiation === null || context?.consumer?.message_base === 1);
@@ -460,21 +467,22 @@ export function createRetainedInbox({
       for (const row of unsubmitted) onSubmitted(sid, row.message_id);
     }
     const idleAt = idleEpisode();
-    // Submitted originals still seek consumption evidence, as before, but a
-    // full-log fallback never sweeps the same handoff twice.
+    // Submitted originals and non-retryable interrupts still seek consumption
+    // evidence, as before, but a full-log fallback never sweeps the same handoff twice.
     const bounded = typeof session.rpc?.eventLog?.read === "function";
-    const accepted = attempts.filter((row) => row.stage === "sdk_accepted"
+    const consumptionOnly = attempts.filter((row) =>
+      !retryable(row)
       && (bounded || !fullHistoryRead.has(`${row.message_id}:${row.handoff_id}`)));
     for (const row of [...(idleAt === null ? []
-      : unsubmitted.filter((row) => verified.get(row.message_id) !== idleAt)), ...accepted]) {
+      : unsubmitted.filter((row) => verified.get(row.message_id) !== idleAt)), ...consumptionOnly]) {
       deferred.delete(row.message_id);
       deferred.set(row.message_id, row);
     }
     while (deferred.size > DEFERRED_LIMIT) deferred.delete(deferred.keys().next().value);
-    // Unsubmitted originals are checked only while idle; accepted ones anytime.
-    const candidates = [...deferred.values()].filter((row) => row.stage === "sdk_accepted"
+    // Unsubmitted retryable originals are checked only while idle; consumption-only ones anytime.
+    const candidates = [...deferred.values()].filter((row) => !retryable(row)
       || (idleAt !== null && verified.get(row.message_id) !== idleAt));
-    const blocking = candidates.some((row) => row.stage !== "sdk_accepted");
+    const blocking = candidates.some(retryable);
     // A deferred check never holds this page: later pages keep being discovered,
     // and the resume prompt waits for a sweep with nothing left unverified.
     if (candidates.length && now() < historyAt) {
@@ -496,11 +504,12 @@ export function createRetainedInbox({
             await report(receipt, "consumed");
           } else if (history.covered.has(receipt.message_id)) {
             deferred.delete(receipt.message_id);
-            // Only unsubmitted originals become re-attempt eligible; submitted
-            // ones keep seeking consumption without occupying the retry list.
-            if (receipt.stage !== "sdk_accepted") verified.set(receipt.message_id, idleAt);
+            // Only unsubmitted retryable originals become re-attempt eligible;
+            // submitted or non-retryable ones keep seeking consumption without
+            // occupying the retry list.
+            if (retryable(receipt)) verified.set(receipt.message_id, idleAt);
           } else {
-            if (receipt.stage !== "sdk_accepted") sweepUnsettled = true;
+            if (retryable(receipt)) sweepUnsettled = true;
             note(`original handoff ${receipt.message_id}/${receipt.handoff_id} beyond bounded history scan; rechecking`);
           }
         }
@@ -515,10 +524,12 @@ export function createRetainedInbox({
   async function recover(sid) {
     const idleAtPre = idleEpisode();
     const hasNativeInputs = [...nativeInputs.values()].some((input) => input.sid === sid);
-    const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
+    const deferredConsumptionOnly = [...deferred.values()].every(
+      (row) => row.stage === "sdk_accepted" || row.delivery === "interrupt",
+    );
     if (
       after === 0 && !pendingReport && !sweepUnsettled && !nativeInputOverflow
-      && verified.size === 0 && deferredAcceptedOnly && !hasNativeInputs
+      && verified.size === 0 && deferredConsumptionOnly && !hasNativeInputs
       && now() < recoveryIdleUntil
       && (idleAtPre === null || idleAtPre === 0 || episode?.id === idleAtPre)
     ) {
@@ -542,7 +553,11 @@ export function createRetainedInbox({
     }
     if (episode?.id === idleAt && !episode.swept) {
       // Accumulate every recovery page; the nudge waits for the whole sweep.
-      for (const row of receipts) if (!TERMINAL.has(row.stage)) episode.awaiting.add(row.message_id);
+      for (const row of receipts) {
+        if (!TERMINAL.has(row.stage) && !(row.handoff_started_at !== null && row.delivery === "interrupt")) {
+          episode.awaiting.add(row.message_id);
+        }
+      }
       if (!managed && response.next_after === null) episode.swept = true;
     }
     if (nativeInputOverflow) {
@@ -557,6 +572,7 @@ export function createRetainedInbox({
       if (TERMINAL.has(receipt.stage)) {
         verified.delete(receipt.message_id);
         deferred.delete(receipt.message_id);
+        onSubmitted(sid, receipt.message_id);
       }
       if (receipt.stage === "consumed" || receipt.stage === "rejected") settleHistory(receipt.message_id);
       if (receipt.stage === "consumed" || receipt.stage === "rejected") {
@@ -592,17 +608,14 @@ export function createRetainedInbox({
     }
     const attempts = receipts.filter((row) => row.handoff_started_at !== null
       && row.stage !== "consumed" && !observed.has(row.message_id));
-    for (const receipt of receipts) {
-      if (receipt.stage === "sdk_accepted" || receipt.stage === "consumed") {
-        onSubmitted(sid, receipt.message_id);
-      }
-    }
     if (managed) {
       const heldManaged = await recoverManaged(sid, response, attempts);
-      const deferredAcceptedOnly = [...deferred.values()].every((row) => row.stage === "sdk_accepted");
+      const deferredOnly = [...deferred.values()].every(
+        (row) => row.stage === "sdk_accepted" || row.delivery === "interrupt",
+      );
       const onlyAcceptedCooldown = !heldManaged && response.next_after === null
-        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferredAcceptedOnly
-        && attempts.length > 0 && attempts.every((row) => row.stage === "sdk_accepted")
+        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferredOnly
+        && attempts.length > 0 && attempts.every((row) => row.stage === "sdk_accepted" || row.delivery === "interrupt")
         && now() < historyAt;
       if (
         !heldManaged && receipts.length === 0 && response.next_after === null
@@ -616,8 +629,6 @@ export function createRetainedInbox({
       }
       return heldManaged;
     }
-    onPending(sid, attempts.filter((row) => row.stage !== "sdk_accepted")
-      .map((row) => ({ id: row.message_id })));
     let events = [];
     // A page skipped during cooldown has not been reconciled. Advancing it
     // would phase-lock history reads to the first page of a persistent backlog.
@@ -921,6 +932,8 @@ export function createRetainedInbox({
     if (episode && episode.id === idleAt && episode.awaiting.size > 0) episode.awaiting.add(msg.id);
     const reattempting = msg.handoff_stage !== "offered";
     if (reattempting && msg.delivery === "interrupt") {
+      verified.delete(msg.id);
+      onSubmitted(sid, msg.id);
       note(`original interrupt ${msg.id}/${msg.handoff_id} may have aborted; no re-attempt`);
       return;
     }
@@ -929,14 +942,10 @@ export function createRetainedInbox({
       note(`original handoff ${msg.id}/${msg.handoff_id} remains ${msg.handoff_stage}; awaiting idle verification`);
       return;
     }
-    onPending(sid, [msg]);
     const receipt = {
       session_id: sid, message_id: msg.id, handoff_id: msg.handoff_id,
       consumer: msg.consumer ?? context.consumer,
     };
-    if (!consumerValid(receipt.consumer, sid, compatible)) {
-      throw new Error("original handoff receiver unavailable");
-    }
     const alreadyInput = () => [...nativeInputs.values()].some((input) => input.sid === sid
       && input.id === msg.id && input.event.data.transformedContent.startsWith(retainedHeader(receipt)));
     const settleRedundant = async () => {
@@ -946,10 +955,6 @@ export function createRetainedInbox({
       consumed(sid, msg.id);
       await report(receipt, "consumed");
     };
-    if (reattempting && alreadyInput()) {
-      await settleRedundant();
-      return;
-    }
     const readiness = async () => {
       if (validateSendContext) await nativeCall(validateSendContext);
       if (!startup) return;
@@ -962,38 +967,61 @@ export function createRetainedInbox({
       }));
       if (observed.status !== "ready") throw new Error("original startup plugins are not ready");
     };
-    await readiness();
-    const options = buildDeliveredSendOptions(startup ? { ...msg, kind: "prompt" } : msg);
-    options.prompt = options.prompt.replace(/^<agent-message /, retainedHeader(receipt));
-    await nativeContext(sid);
-    if (!sendAllowed(sid, allowSend)) return;
-    // Input or a new turn may have arrived while readiness was awaited.
-    if (reattempting && alreadyInput()) {
-      await settleRedundant();
-      return;
+    let options;
+    let grant;
+    try {
+      if (!consumerValid(receipt.consumer, sid, compatible)) {
+        throw new Error("original handoff receiver unavailable");
+      }
+      if (reattempting && alreadyInput()) {
+        await settleRedundant();
+        return;
+      }
+      await readiness();
+      options = buildDeliveredSendOptions(startup ? { ...msg, kind: "prompt" } : msg);
+      options.prompt = options.prompt.replace(/^<agent-message /, retainedHeader(receipt));
+      await nativeContext(sid);
+      if (!sendAllowed(sid, allowSend)) {
+        onHeld(sid, msg.id);
+        return;
+      }
+      // Input or a new turn may have arrived while readiness was awaited.
+      if (reattempting && alreadyInput()) {
+        await settleRedundant();
+        return;
+      }
+      if (reattempting && idleEpisode() !== idleAt) {
+        note(`original handoff ${msg.id}/${msg.handoff_id} re-attempt deferred; session left idle`);
+        return;
+      }
+      grant = await currentRequest(sid, "begin", {
+        ...owner, consumer: context.consumer.message_base === 1 ? context.consumer : receipt.consumer,
+        binding: negotiation.binding, message_id: msg.id, handoff_id: msg.handoff_id,
+        ...(reattempting ? { attempt: msg.attempt } : {}),
+      });
+    } catch (error) {
+      onHeld(sid, msg.id);
+      throw error;
     }
-    if (reattempting && idleEpisode() !== idleAt) {
-      note(`original handoff ${msg.id}/${msg.handoff_id} re-attempt deferred; session left idle`);
-      return;
-    }
-    const grant = await currentRequest(sid, "begin", {
-      ...owner, consumer: context.consumer.message_base === 1 ? context.consumer : receipt.consumer,
-      binding: negotiation.binding, message_id: msg.id, handoff_id: msg.handoff_id,
-      ...(reattempting ? { attempt: msg.attempt } : {}),
-    });
     if (reattempting) verified.delete(msg.id);
     if (grant?.begin !== true) {
+      onHeld(sid, msg.id);
       if (reattempting) {
         // The bridge either raced another attempt or terminally failed the
         // original once its attempts were exhausted; recovery re-reports it.
-        onSubmitted(sid, msg.id);
         note(`original handoff ${msg.id}/${msg.handoff_id} attempt ${msg.attempt + 1} not granted`);
         return;
       }
       note(`original handoff ${msg.id}/${msg.handoff_id} has no final grant; no send`);
       return;
     }
+    onPending(sid, [msg]);
+    const clearFailedSend = () => {
+      if (msg.delivery === "interrupt") onSubmitted(sid, msg.id);
+      else if (!(managed && canReattempt)) onHeld(sid, msg.id);
+    };
     let redundant = false;
+    let sendStarted = false;
     try {
       await nativeContext(sid);
       await readiness();
@@ -1016,13 +1044,23 @@ export function createRetainedInbox({
           mainTurnRunning: mainTurn ? mainTurn.running : true,
         }).options.mode;
         if (mode !== undefined) options.mode = mode;
-        const messageId = await session.send(options);
-        if (!nonblank(messageId)) throw new Error("SDK acceptance reply unavailable");
+        sendStarted = true;
+        let messageId;
+        try {
+          messageId = await session.send(options);
+          if (!nonblank(messageId)) throw new Error("SDK acceptance reply unavailable");
+        } catch (error) {
+          sendStarted = false;
+          clearFailedSend();
+          throw error;
+        }
+        sendStarted = false;
         if (idleAt !== null) submittedEpisode = idleAt;
         // A late reply still settles submission attention, not the original receipt.
         onSubmitted(sid, msg.id);
       });
     } catch (error) {
+      if (!sendStarted) clearFailedSend();
       note(`original handoff ${msg.id}/${msg.handoff_id}: ${errorText(error)}; acceptance unknown`);
       await report(receipt, "unknown");
       return;

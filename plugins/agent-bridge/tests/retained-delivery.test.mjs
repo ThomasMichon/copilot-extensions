@@ -51,7 +51,7 @@ function fixture() {
   };
   f.receipt = (row) => ({
     session_id: sid, message_id: row.id, handoff_id: row.handoff_id,
-    consumer: clone(row.consumer), stage: row.handoff_stage,
+    consumer: clone(row.consumer), stage: row.handoff_stage, delivery: row.delivery,
     admitted_at: 1, handoff_started_at: row.handoff_stage === "offered" ? null : 2,
     sdk_accepted_at: row.handoff_stage === "sdk_accepted" ? 3 : null,
     consumed_at: row.handoff_stage === "consumed" ? 4 : null,
@@ -92,6 +92,7 @@ function fixture() {
       assert.deepEqual(body.consumer, f.current);
       assert.deepEqual(body.binding, binding);
       const reattempt = (r) => (body.reattempt ?? []).includes(r.id)
+        && r.delivery !== "interrupt"
         && ["sending", "unknown"].includes(r.handoff_stage);
       const row = f.rows.find((r) => !r.disposition && (body.receiving_api === "native-sdk-v1"
         ? !r.handoff_stage || r.handoff_stage === "offered" || reattempt(r)
@@ -1356,6 +1357,7 @@ function managedFixture() {
     onPending: (target, messages) => f.notice.offered(target, messages),
     onSubmitted: (target, id) => f.notice.confirmed(target, id),
     onConsumed: (target, id) => f.notice.confirmed(target, id),
+    onHeld: (target, id) => f.notice.held(target, id),
     ...options,
   });
   // A begun original from an earlier consumer incarnation of this session.
@@ -1387,6 +1389,9 @@ for (const stage of ["sending", "unknown"]) {
     let aborts = 0;
     f.session.abort = async () => { aborts++; };
     const inbox = f.managed();
+    f.run();
+    await inbox.tick(sid);
+    assert.equal(f.notice.pending.size, 0, "no pending notice before idle for uncertain interrupt");
     f.idle();
     await inbox.tick(sid);
     await inbox.tick(sid);
@@ -1396,8 +1401,119 @@ for (const stage of ["sending", "unknown"]) {
     assert.equal(row.attempt ?? 1, 1);
     assert.equal(f.calls.filter((call) => call.path.endsWith("/begin")).length, 0);
     assert.equal(f.nudges(), 0);
+    assert.equal(f.notice.pending.size, 0, "no pending notice after idle for uncertain interrupt");
   });
 }
+
+test("unmanaged recovery of unknown or sending receipts never produces a pending notice", async () => {
+  for (const stage of ["unknown", "sending"]) {
+    const f = fixture();
+    const row = f.add();
+    Object.assign(row, {
+      handoff_id: `handoff-${row.id}`, handoff_stage: stage,
+      consumer: { session_id: sid, incarnation: "prior-consumer" },
+    });
+    const notice = new PendingInputNotice({ now: () => f.clock, reminderMs: 0 });
+    const inbox = f.consumer("reloaded-consumer", {
+      onPending: (target, messages) => notice.offered(target, messages),
+      onSubmitted: (target, id) => notice.confirmed(target, id),
+      onConsumed: (target, id) => notice.confirmed(target, id),
+      onHeld: (target, id) => notice.held(target, id),
+    });
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 0);
+    assert.equal(notice.pending.size, 0);
+    assert.equal(notice.postTool({ sessionId: sid }, { sessionId: sid }, sid, true), undefined);
+  }
+});
+
+test("retained pre-grant refusals and readiness failures do not leave a pending notice", async () => {
+  // 1. begin returns { begin: false } for an offered message.
+  {
+    const f = fixture();
+    f.add();
+    const notice = new PendingInputNotice({ now: () => f.clock, reminderMs: 0 });
+    const baseRequest = f.request;
+    f.request = async (method, path, body) => {
+      if (path.endsWith("/begin")) return { begin: false };
+      return baseRequest(method, path, body);
+    };
+    const inbox = f.consumer("consumer-a", {
+      onPending: (target, messages) => notice.offered(target, messages),
+      onSubmitted: (target, id) => notice.confirmed(target, id),
+      onHeld: (target, id) => notice.held(target, id),
+    });
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 0);
+    assert.equal(notice.pending.size, 0);
+  }
+
+  // 2. validateSendContext fails before begin.
+  {
+    const f = fixture();
+    f.add();
+    const notice = new PendingInputNotice({ now: () => f.clock, reminderMs: 0 });
+    const inbox = f.consumer("consumer-a", {
+      validateSendContext: async () => { throw new Error("send context unavailable"); },
+      onPending: (target, messages) => notice.offered(target, messages),
+      onSubmitted: (target, id) => notice.confirmed(target, id),
+      onHeld: (target, id) => notice.held(target, id),
+    });
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 0);
+    assert.equal(notice.pending.size, 0);
+  }
+});
+
+test("post-grant snapshot timeout clears unmanaged notice whereas unsettled send clears on late rejection", async () => {
+  // 1. Post-grant nativeContext snapshot times out before session.send starts.
+  {
+    const f = fixture();
+    f.add();
+    let snapshots = 0;
+    f.session.rpc.metadata.snapshot = () => {
+      snapshots++;
+      // Calls 1..4 are pre-grant (drain, enroll, pre-poll, pre-begin); call 5 is post-grant.
+      if (snapshots >= 5) return new Promise(() => {});
+      return Promise.resolve({ sessionId: sid, workingDirectory: process.cwd() });
+    };
+    const notice = new PendingInputNotice({ now: () => f.clock, reminderMs: 0 });
+    const inbox = f.consumer("consumer-a", {
+      nativeTimeoutMs: 5,
+      onPending: (target, messages) => notice.offered(target, messages),
+      onSubmitted: (target, id) => notice.confirmed(target, id),
+      onHeld: (target, id) => notice.held(target, id),
+    });
+    await inbox.tick(sid);
+    assert.equal(f.sends.length, 0);
+    assert.equal(f.rows[0].handoff_stage, "unknown");
+    assert.equal(notice.pending.size, 0);
+  }
+
+  // 2. Actual session.send times out unsettled, stays pending, then clears on late rejection.
+  {
+    const f = fixture();
+    f.add();
+    let rejectSend;
+    f.session.send = (options) => {
+      f.sends.push(options);
+      return new Promise((_, reject) => { rejectSend = reject; });
+    };
+    const notice = new PendingInputNotice({ now: () => f.clock, reminderMs: 0 });
+    const inbox = f.consumer("consumer-a", {
+      nativeTimeoutMs: 5,
+      onPending: (target, messages) => notice.offered(target, messages),
+      onSubmitted: (target, id) => notice.confirmed(target, id),
+      onHeld: (target, id) => notice.held(target, id),
+    });
+    await inbox.tick(sid);
+    assert.equal(f.rows[0].handoff_stage, "unknown");
+    assert.equal(notice.pending.size, 1);
+    rejectSend(new Error("late SDK failure"));
+    await tick();
+    assert.equal(notice.pending.size, 0);
+  }
+});
 
 test("an unsubmitted original from a prior incarnation is submitted once the session goes idle", async () => {
   const f = managedFixture();
