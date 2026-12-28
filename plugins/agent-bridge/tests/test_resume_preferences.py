@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,7 +17,7 @@ from agent_remote_driver.session_preferences import PreferenceApplicationError
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.client import BridgeClient, BridgeClientError
 from agent_bridge.core_v2.facade import CoreV2SessionFacade
-from agent_bridge.models import ResumeSessionRequest, SessionStatus
+from agent_bridge.models import ResumeSessionRequest, RetainedRecoveryRequest
 from agent_bridge.resume_preferences import (
     CAPABILITY,
     CAPABILITY_VERSION,
@@ -25,6 +27,7 @@ from agent_bridge.resume_preferences import (
     persist_session_overrides,
 )
 from agent_bridge.session_lifecycle_cli import _cmd_resume
+from agent_bridge.session_status import SessionStatus
 
 
 def _option(opt_id: str, current: str, values: list[str]) -> dict[str, object]:
@@ -35,14 +38,25 @@ def _option(opt_id: str, current: str, values: list[str]) -> dict[str, object]:
     }
 
 
-class _FakeConnection:
-    def __init__(self, handler):
-        self._handler = handler
-        self.calls: list[tuple[str, str, str]] = []
+_Handler = Callable[[str, str, str], Any]
 
-    async def set_config_option(self, *, config_id: str, session_id: str, value: str):
+
+class _FakeConnection:
+    def __init__(self, handler: _Handler, load_handler: Callable[..., Any] | None = None) -> None:
+        self._handler = handler
+        self._load_handler = load_handler
+        self.calls: list[tuple[str, str, str]] = []
+        self.load_calls: int = 0
+
+    async def set_config_option(self, *, config_id: str, session_id: str, value: str) -> Any:
         self.calls.append((config_id, session_id, value))
         return self._handler(config_id, session_id, value)
+
+    async def load_session(self, *, cwd: str, session_id: str, mcp_servers: Any = None) -> Any:
+        self.load_calls += 1
+        if self._load_handler is not None:
+            return self._load_handler(cwd=cwd, session_id=session_id, mcp_servers=mcp_servers)
+        return SimpleNamespace(config_options=[])
 
 
 def _make_client(
@@ -50,7 +64,8 @@ def _make_client(
     preference_source: str = "caller-settings",
     confirmed: dict[str, str] | None = None,
     resume_preferences: dict[str, str] | None = None,
-    handler=None,
+    handler: _Handler | None = None,
+    load_handler: Callable[..., Any] | None = None,
 ) -> tuple[AcpClient, list[tuple[str, dict[str, object]]], _FakeConnection]:
     events: list[tuple[str, dict[str, object]]] = []
     client = AcpClient(
@@ -59,7 +74,10 @@ def _make_client(
         confirmed_preferences=confirmed,
         resume_preferences=resume_preferences,
     )
-    conn = _FakeConnection(handler or (lambda *_args: SimpleNamespace(config_options=[])))
+    conn = _FakeConnection(
+        handler or (lambda *_args: SimpleNamespace(config_options=[])),
+        load_handler=load_handler,
+    )
     client._connection = conn  # type: ignore[assignment]
     client._acp_session_id = "acp-sess-1"
     return client, events, conn
@@ -85,14 +103,14 @@ def test_resume_request_schema_validates_model_effort_and_conflicts() -> None:
     with pytest.raises(ValidationError, match="Retained recovery cannot override"):
         ResumeSessionRequest(
             model="gpt-6.2-sol",
-            retained_recovery={
-                "version": 1,
-                "operation_id": "op-1",
-                "journal_key": "a" * 64,
-                "native_session_id": "native-1",
-                "head_revision": 1,
-                "bridge_installation": "/bridge",
-            },
+            retained_recovery=RetainedRecoveryRequest(
+                version=1,
+                operation_id="op-1",
+                journal_key="a" * 64,
+                native_session_id="native-1",
+                head_revision=1,
+                bridge_installation="/bridge",
+            ),
         )
 
 
@@ -113,9 +131,8 @@ def test_normalize_resume_preferences_maps_keys() -> None:
 async def test_apply_verified_resume_preferences_model_first_then_effort_and_preserves_context() -> None:
     state = {"model": "gemini-4-neon", "reasoning_effort": "medium", "context": "long_context"}
 
-    def handler(config_id: str, _sid: str, value: str):
+    def handler(config_id: str, _sid: str, value: str) -> Any:
         state[config_id] = value
-        # New model expands offered efforts to include xhigh/high.
         efforts = ["low", "medium", "high"] if state["model"] == "gpt-6.2-sol" else ["medium"]
         return SimpleNamespace(config_options=[
             _option("model", state["model"], ["gemini-4-neon", "gpt-6.2-sol"]),
@@ -151,10 +168,37 @@ async def test_apply_verified_resume_preferences_model_first_then_effort_and_pre
 
 
 @pytest.mark.asyncio
+async def test_interrupted_allocation_new_session_applies_resume_preferences() -> None:
+    state = {"model": "gemini-4-neon", "reasoning_effort": "medium"}
+
+    def handler(config_id: str, _sid: str, value: str) -> Any:
+        state[config_id] = value
+        return SimpleNamespace(config_options=[
+            _option("model", state["model"], ["gemini-4-neon", "gpt-6.2-sol"]),
+            _option("reasoning_effort", state["reasoning_effort"], ["medium", "high"]),
+        ])
+
+    client, _events, conn = _make_client(
+        preference_source="caller-settings",
+        resume_preferences={"model": "gpt-6.2-sol", "reasoning_effort": "high"},
+        handler=handler,
+    )
+    options = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("reasoning_effort", "medium", ["medium", "high"]),
+    ]
+    # Interrupted allocation resumes via new_session() which calls _apply_model_config(..., resuming=False).
+    await client._apply_model_config(options, resuming=False)
+    assert [c[0] for c in conn.calls] == ["model", "reasoning_effort"]
+    assert client.confirmed_preferences["model"] == "gpt-6.2-sol"
+    assert client.confirmed_preferences["reasoning_effort"] == "high"
+
+
+@pytest.mark.asyncio
 async def test_no_override_resume_preserves_15772_confirmed_preferences() -> None:
     calls: list[tuple[str, str, str]] = []
 
-    def handler(config_id: str, sid: str, value: str):
+    def handler(config_id: str, sid: str, value: str) -> Any:
         calls.append((config_id, sid, value))
         return SimpleNamespace(config_options=[
             _option("model", value, ["gemini-4-neon", "gpt-6.2-sol"]),
@@ -166,7 +210,7 @@ async def test_no_override_resume_preserves_15772_confirmed_preferences() -> Non
         resume_preferences=None,
         handler=handler,
     )
-    client.model_override = "gpt-6.2-sol"  # Creation-time override must NOT clobber #15772 on plain resume
+    client.model_override = "gpt-6.2-sol"
     options = [_option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"])]
     await client._apply_model_config(options, resuming=True)
     assert calls == []
@@ -174,23 +218,31 @@ async def test_no_override_resume_preserves_15772_confirmed_preferences() -> Non
 
 
 @pytest.mark.asyncio
-async def test_partial_apply_effort_failure_reverts_model_and_stages_no_success_events() -> None:
-    state = {"model": "gemini-4-neon", "reasoning_effort": "medium"}
+async def test_partial_apply_effort_failure_reverts_model_and_suppresses_config_option_updates() -> None:
+    from acp.schema import ConfigOptionUpdate
 
-    def handler(config_id: str, _sid: str, value: str):
+    state = {"model": "gemini-4-neon", "reasoning_effort": "medium"}
+    client_ref: list[AcpClient] = []
+
+    def handler(config_id: str, _sid: str, value: str) -> Any:
         if config_id == "model":
             state["model"] = value
-            return SimpleNamespace(config_options=[
+            opts = [
                 _option("model", state["model"], ["gemini-4-neon", "gpt-6.2-sol"]),
                 _option("reasoning_effort", state["reasoning_effort"], ["low", "medium"]),
-            ])
+            ]
+            # Simulate an intermediate ConfigOptionUpdate arriving during the model RPC.
+            update = ConfigOptionUpdate.model_construct(config_options=opts)
+            client_ref[0]._handle_session_update(update)
+            return SimpleNamespace(config_options=opts)
         raise RuntimeError("boom")
 
     client, events, conn = _make_client(
-        preference_source="target-settings",
+        preference_source="caller-settings",
         confirmed={"model": "gemini-4-neon", "reasoning_effort": "medium"},
         handler=handler,
     )
+    client_ref.append(client)
     options = [
         _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
         _option("reasoning_effort", "medium", ["low", "medium"]),
@@ -200,22 +252,47 @@ async def test_partial_apply_effort_failure_reverts_model_and_stages_no_success_
         await apply_verified_resume_preferences(
             client, options,
             requested={"model": "gpt-6.2-sol", "reasoning_effort": "high"},
-            target_mode=True,
+            target_mode=False,
         )
 
-    # Model was mutated to gpt-6.2-sol, effort was not-offered, so model reverted to gemini-4-neon.
     assert state["model"] == "gemini-4-neon"
     assert [c[:3:2] for c in conn.calls] == [("model", "gpt-6.2-sol"), ("model", "gemini-4-neon")]
-    # Zero success events emitted on failure.
     assert not any(name in {"usage_update", "model_applied", "preference_selected"} for name, _ in events)
     assert client.confirmed_preferences == {"model": "gemini-4-neon", "reasoning_effort": "medium"}
 
 
 @pytest.mark.asyncio
-async def test_model_only_override_fails_if_preserved_effort_unavailable_on_new_model() -> None:
+async def test_context_mutation_without_readback_fails_closed() -> None:
+    def handler(config_id: str, _sid: str, value: str) -> Any:
+        if config_id == "model":
+            return SimpleNamespace(config_options=[
+                _option("model", value, ["gemini-4-neon", "gpt-6.2-sol"]),
+                _option("context", "default", ["default", "long_context"]),
+            ])
+        # Context restore returns missing readback — must fail closed rather than trust stale snapshot.
+        return SimpleNamespace(config_options=None)
+
+    client, events, _conn = _make_client(
+        preference_source="caller-settings",
+        confirmed={"model": "gemini-4-neon", "context": "long_context"},
+        handler=handler,
+    )
+    options = [
+        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
+        _option("context", "default", ["default", "long_context"]),
+    ]
+    with pytest.raises(PreferenceApplicationError, match="readback-unavailable"):
+        await apply_verified_resume_preferences(
+            client, options, requested={"model": "gpt-6.2-sol"}, target_mode=False,
+        )
+    assert not any(name in {"usage_update", "preference_selected"} for name, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_model_only_override_preserves_advertised_effort_even_without_confirmed_snapshot() -> None:
     state = {"model": "gemini-4-neon", "reasoning_effort": "xhigh"}
 
-    def handler(config_id: str, _sid: str, value: str):
+    def handler(config_id: str, _sid: str, value: str) -> Any:
         state[config_id] = value
         efforts = ["low", "medium"] if state["model"] == "small-model" else ["medium", "xhigh"]
         eff_val = "medium" if state["model"] == "small-model" else "xhigh"
@@ -224,9 +301,10 @@ async def test_model_only_override_fails_if_preserved_effort_unavailable_on_new_
             _option("reasoning_effort", eff_val, efforts),
         ])
 
+    # Empty confirmed_preferences (older/imported session): advertised effort must still be preserved/verified.
     client, events, _conn = _make_client(
         preference_source="caller-settings",
-        confirmed={"model": "gemini-4-neon", "reasoning_effort": "xhigh"},
+        confirmed={},
         handler=handler,
     )
     options = [
@@ -243,28 +321,33 @@ async def test_model_only_override_fails_if_preserved_effort_unavailable_on_new_
     assert not any(name == "usage_update" for name, _ in events)
 
 
-# -- Quiescent live idle switching & busy refusal ----------------------------
+# -- Quiescent live idle switching, reattached host options & busy refusal ---
 
 
 @pytest.mark.asyncio
-async def test_apply_live_session_preferences_switches_quiescent_idle_and_refuses_busy() -> None:
+async def test_apply_live_session_preferences_refreshes_reattached_options_and_enforces_quiescence() -> None:
     state = {"model": "gemini-4-neon", "reasoning_effort": "medium"}
 
-    def handler(config_id: str, _sid: str, value: str):
+    def handler(config_id: str, _sid: str, value: str) -> Any:
         state[config_id] = value
         return SimpleNamespace(config_options=[
             _option("model", state["model"], ["gemini-4-neon", "gpt-6.2-sol"]),
             _option("reasoning_effort", state["reasoning_effort"], ["medium", "high"]),
         ])
 
-    client, _events, _conn = _make_client(
+    def load_handler(**_kwargs: Any) -> Any:
+        return SimpleNamespace(config_options=[
+            _option("model", state["model"], ["gemini-4-neon", "gpt-6.2-sol"]),
+            _option("reasoning_effort", state["reasoning_effort"], ["medium", "high"]),
+        ])
+
+    client, _events, conn = _make_client(
         confirmed={"model": "gemini-4-neon", "reasoning_effort": "medium"},
         handler=handler,
+        load_handler=load_handler,
     )
-    client._verified_options = [
-        _option("model", "gemini-4-neon", ["gemini-4-neon", "gpt-6.2-sol"]),
-        _option("reasoning_effort", "medium", ["medium", "high"]),
-    ]
+    # Simulate reattached live Host where _verified_options is initially None.
+    client._verified_options = None
     client._prompt_lock = asyncio.Lock()
     client._prompt_in_flight = False
     client._loading_session = False
@@ -273,23 +356,32 @@ async def test_apply_live_session_preferences_switches_quiescent_idle_and_refuse
 
     session = SimpleNamespace(
         session_id="sess-idle",
+        acp_session_id="acp-sess-1",
         status=SessionStatus.IDLE,
         client=client,
+        target=SimpleNamespace(cwd="."),
+        mcp_servers=[],
         _prompt_task=None,
         model_override="gemini-4-neon",
         effort_override="medium",
+        active_background_tasks=[],
+        active_background_shells=[],
+        active_schedules=[],
+        queued_prompts=0,
+        public_state=lambda: (SessionStatus.IDLE, True, None),
     )
 
     effective = await apply_live_session_preferences(
         session,  # type: ignore[arg-type]
         {"model": "gpt-6.2-sol", "reasoning_effort": "high"},
     )
+    assert conn.load_calls == 1
     assert effective["model"] == "gpt-6.2-sol"
     assert effective["reasoning_effort"] == "high"
 
-    # Busy session must be refused without mutating state.
-    client._prompt_in_flight = True
-    with pytest.raises(ValueError, match="busy or not quiescent idle"):
+    # Background task makes session non-quiescent via evaluate_session_quiescence -> refused.
+    session.active_background_tasks = ["bg-1"]
+    with pytest.raises(ValueError, match="not quiescent idle"):
         await apply_live_session_preferences(
             session,  # type: ignore[arg-type]
             {"model": "gemini-4-neon"},
@@ -300,11 +392,11 @@ def test_persist_session_overrides_preserves_existing_config_json_keys() -> None
     stored: dict[str, object] = {}
 
     class _FakeDB:
-        def get_session(self, _sid: str):
+        def get_session(self, _sid: str) -> dict[str, Any]:
             return {"config_json": json.dumps({"dispatch_origin": {"task_id": "t1"}, "mcp_servers": []})}
 
-        def execute_write(self, _sql: str, params):
-            stored["config_json"] = json.loads(params[0])
+        def execute_write(self, _sql: str, params: tuple[Any, ...]) -> None:
+            stored["config_json"] = json.loads(str(params[0]))
 
     session = SimpleNamespace(session_id="s1", model_override=None, effort_override=None)
     persist_session_overrides(_FakeDB(), session, model="gpt-6.2-sol", effort="high")  # type: ignore[arg-type]
@@ -326,8 +418,11 @@ async def test_core_v2_facade_forwards_legacy_and_rejects_v2_resume_overrides() 
     legacy = MagicMock()
     legacy.resume_session = AsyncMock(return_value="legacy-ok")
     facade = object.__new__(CoreV2SessionFacade)
-    facade._legacy = legacy  # type: ignore[attr-defined]
-    facade._resolve_v2_record = lambda sid: None if sid == "leg-1" else SimpleNamespace(session_id="v2-1")  # type: ignore[method-assign]
+    facade._legacy = legacy
+    def _resolve(ref: str, *, exact: bool = False) -> Any:
+        del exact
+        return None if ref == "leg-1" else SimpleNamespace(session_id="v2-1")
+    setattr(facade, "_resolve_v2_record", _resolve)
 
     res = await facade.resume_session("leg-1", model="gpt-6.2-sol", effort="high")
     assert res == "legacy-ok"
@@ -342,7 +437,7 @@ def test_client_resume_session_fails_closed_without_capability_and_sends_body_wh
     client = BridgeClient("http://127.0.0.1:1", token="tok")
     requests: list[tuple[str, str, object]] = []
 
-    def fake_request(method: str, path: str, body=None, **_kwargs):
+    def fake_request(method: str, path: str, body: Any = None, **_kwargs: Any) -> dict[str, Any]:
         requests.append((method, path, body))
         if path == "/health":
             return {"protocol_version": 99, "capabilities": {}}
@@ -355,7 +450,7 @@ def test_client_resume_session_fails_closed_without_capability_and_sends_body_wh
 
     requests.clear()
 
-    def fake_supported(method: str, path: str, body=None, **_kwargs):
+    def fake_supported(method: str, path: str, body: Any = None, **_kwargs: Any) -> dict[str, Any]:
         requests.append((method, path, body))
         if path == "/health":
             return {
@@ -413,3 +508,60 @@ async def test_http_resume_route_forwards_model_effort_and_maps_preference_failu
     assert exc.value.status_code == 409
     assert "not-offered" in str(exc.value.detail)
     assert mgr.resume_session.await_args.kwargs == {"model": "bad", "effort": "high"}
+
+
+@pytest.mark.asyncio
+async def test_guarded_resume_applies_overrides_on_live_registered_cold_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from agent_bridge import cold_outages
+
+    applied: list[dict[str, str]] = []
+    persisted: list[tuple[str | None, str | None]] = []
+    reconnected: list[str] = []
+
+    async def fake_apply(session: Any, requested: dict[str, str], *, manager: Any = None) -> dict[str, str]:
+        del session, manager
+        applied.append(dict(requested))
+        return dict(requested)
+
+    def fake_persist(_db: Any, _session: Any, *, model: str | None = None, effort: str | None = None) -> None:
+        persisted.append((model, effort))
+
+    async def fake_reconnect(_manager: Any, session: Any, _row: Any) -> None:
+        # Overrides MUST have been applied BEFORE reconnect runs!
+        assert applied == [{"model": "gpt-6.2-sol", "reasoning_effort": "high"}]
+        reconnected.append(session.session_id)
+
+    monkeypatch.setattr("agent_bridge.resume_preferences.apply_live_session_preferences", fake_apply)
+    monkeypatch.setattr("agent_bridge.resume_preferences.persist_session_overrides", fake_persist)
+    monkeypatch.setattr(cold_outages, "latest", lambda _db, _sid: {"state": "pending"})
+    monkeypatch.setattr(cold_outages, "_assert_recovery_current", lambda _m, _s: None)
+    monkeypatch.setattr(cold_outages, "operation", lambda _m, _s: nullcontext())
+    monkeypatch.setattr(
+        cold_outages, "claim",
+        lambda _m, _s: {"recovery_phase": "registered", "state": "pending", "replacement_json": None},
+    )
+    monkeypatch.setattr(cold_outages, "reconnect", fake_reconnect)
+
+    session = SimpleNamespace(
+        session_id="cold-1",
+        client=SimpleNamespace(is_running=True),
+        _lifecycle_lock=asyncio.Lock(),
+    )
+    manager = SimpleNamespace(
+        db=object(),
+        _resolve_ref=lambda sid: sid,
+        get_session=lambda _sid: session,
+    )
+
+    @cold_outages.guarded_resume
+    async def inner(_mgr: Any, _sid: str, **_kwargs: Any) -> Any:
+        raise AssertionError("inner should not run when live replacement handles resume")
+
+    res = await inner(manager, "cold-1", model="gpt-6.2-sol", effort="high")
+    assert res is session
+    assert applied == [{"model": "gpt-6.2-sol", "reasoning_effort": "high"}]
+    assert persisted == [("gpt-6.2-sol", "high")]
+    assert reconnected == ["cold-1"]

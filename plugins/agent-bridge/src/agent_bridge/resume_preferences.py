@@ -22,11 +22,11 @@ from typing import TYPE_CHECKING, Any
 from agent_remote_driver.session_preferences import PreferenceApplicationError, clean
 
 from .acp_preferences import _ACP_EFFORT_CONFIG_ID, _ACP_MODEL_CONFIG_ID, _cfg_attr, _config_index
-from .models import SessionStatus
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
-    from .session_core import Session
+    from .session_manager import Session
 
 log = logging.getLogger("agent-bridge")
 
@@ -146,98 +146,102 @@ async def apply_verified_resume_preferences(
     previous_model = (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]
     model_mutated = False
 
-    # Build the full required map: explicitly requested keys plus any preserved
-    # effort when only model was overridden (so an incompatible prior effort is
-    # surfaced as a conflict rather than silently dropped to a default).
-    desired: dict[str, str] = dict(client.confirmed_preferences)
-    desired.update(requested)
+    # Seed preservation from the live advertised selection overlaid with
+    # confirmed_preferences so older/imported sessions retain advertised effort
+    # when only model is overridden.
+    initial_selected = _selected_from_index(advertised)
+    baseline: dict[str, str] = {**initial_selected, **dict(client.confirmed_preferences)}
+    desired: dict[str, str] = {**baseline, **dict(requested)}
     required: dict[str, str] = dict(requested)
     if (
         _ACP_MODEL_CONFIG_ID in requested
         and _ACP_EFFORT_CONFIG_ID not in requested
-        and client.confirmed_preferences.get(_ACP_EFFORT_CONFIG_ID)
+        and baseline.get(_ACP_EFFORT_CONFIG_ID)
     ):
-        required[_ACP_EFFORT_CONFIG_ID] = client.confirmed_preferences[_ACP_EFFORT_CONFIG_ID]
+        required[_ACP_EFFORT_CONFIG_ID] = baseline[_ACP_EFFORT_CONFIG_ID]
 
     order = [_ACP_MODEL_CONFIG_ID, _ACP_EFFORT_CONFIG_ID]
     if "context" in desired:
         order.append("context")
 
     failures: list[dict[str, Any]] = []
-    for key in order:
-        wanted = desired.get(key)
-        if not wanted:
-            continue
-        config_id = ("context" if "context" in advertised else "context_tier") if key == "context" else key
-        entry = advertised.get(config_id)
-        if entry is None:
-            if key in required:
-                failures.append({"config": key, "requested": wanted, "reason": "not-advertised"})
-                break
-            continue
-        current, allowed = entry
-        if (allowed or key in required) and allowed and wanted not in allowed:
-            if key in required:
-                failures.append({
-                    "config": key, "requested": wanted, "reason": "not-offered",
-                    "offered": sorted(allowed), "actual": current,
-                })
-                break
-            continue
-        if current == wanted:
-            continue
-        if before_effect is not None:
-            before_effect()
-        try:
-            result = await client._connection.set_config_option(
-                config_id=config_id,
-                session_id=client._acp_session_id,
-                value=wanted,
-            )
-            readback = _cfg_attr(result, "config_options", "configOptions")
-            if not isinstance(readback, (list, tuple)):
+    setattr(client, "_applying_resume_preferences", True)
+    try:
+        for key in order:
+            wanted = desired.get(key)
+            if not wanted:
+                continue
+            config_id = ("context" if "context" in advertised else "context_tier") if key == "context" else key
+            entry = advertised.get(config_id)
+            if entry is None:
                 if key in required:
+                    failures.append({"config": key, "requested": wanted, "reason": "not-advertised"})
+                    break
+                continue
+            current, allowed = entry
+            if allowed and wanted not in allowed:
+                if key in required:
+                    failures.append({
+                        "config": key, "requested": wanted, "reason": "not-offered",
+                        "offered": sorted(allowed), "actual": current,
+                    })
+                    break
+                continue
+            if current == wanted:
+                continue
+            if before_effect is not None:
+                before_effect()
+            try:
+                result = await client._connection.set_config_option(
+                    config_id=config_id,
+                    session_id=client._acp_session_id,
+                    value=wanted,
+                )
+                readback = _cfg_attr(result, "config_options", "configOptions")
+                if not isinstance(readback, (list, tuple)):
+                    # Any mutation without readback invalidates our prior snapshot.
                     failures.append({
                         "config": key, "requested": wanted, "reason": "readback-unavailable",
                     })
                     break
-                continue
-            latest_options = readback
-            advertised = _config_index(readback, grouped=True)
-            if key == _ACP_MODEL_CONFIG_ID and (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0] != previous_model:
-                model_mutated = True
-        except Exception as exc:
-            log.warning("ACP resume set_config_option %s=%s failed: %s", config_id, wanted, exc)
-            if key in required:
+                latest_options = readback
+                advertised = _config_index(readback, grouped=True)
+                if key == _ACP_MODEL_CONFIG_ID and (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0] != previous_model:
+                    model_mutated = True
+            except Exception as exc:
+                log.warning("ACP resume set_config_option %s=%s failed: %s", config_id, wanted, exc)
+                # Any failed mutation may have altered earlier options; fail closed.
                 failures.append({
                     "config": key, "requested": wanted, "reason": "rpc-failed", "error": str(exc),
                 })
                 break
 
-    if not failures:
-        failures.extend(_verify_option_set(advertised, required))
+        if not failures:
+            failures.extend(_verify_option_set(advertised, required))
 
-    if failures:
-        if model_mutated and previous_model and previous_model != (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]:
-            await _revert_model_best_effort(client, previous_model)
-        client._emit("model_fallback", {
-            "requested": dict(required),
-            "applied": {},
-            "fallbacks": failures,
-        })
-        if target_mode:
-            status = "error" if any(
-                item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
-                for item in failures
-            ) else "unsupported"
-            client._emit("preference_application", {
-                "status": status, "requested": dict(required),
-                "effective": _selected_from_index(advertised), "failures": failures,
+        if failures:
+            if model_mutated and previous_model and previous_model != (advertised.get(_ACP_MODEL_CONFIG_ID) or (None, set()))[0]:
+                await _revert_model_best_effort(client, previous_model)
+            client._emit("model_fallback", {
+                "requested": dict(required),
+                "applied": {},
+                "fallbacks": failures,
             })
-        reasons = ", ".join(f"{f['config']}={f['requested']} ({f['reason']})" for f in failures)
-        raise PreferenceApplicationError(
-            f"resume preference override not verified: {reasons}"
-        )
+            if target_mode:
+                status = "error" if any(
+                    item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
+                    for item in failures
+                ) else "unsupported"
+                client._emit("preference_application", {
+                    "status": status, "requested": dict(required),
+                    "effective": _selected_from_index(advertised), "failures": failures,
+                })
+            reasons = ", ".join(f"{f['config']}={f['requested']} ({f['reason']})" for f in failures)
+            raise PreferenceApplicationError(
+                f"resume preference override not verified: {reasons}"
+            )
+    finally:
+        setattr(client, "_applying_resume_preferences", False)
 
     effective = _selected_from_index(advertised)
     for key, wanted in required.items():
@@ -261,46 +265,103 @@ async def apply_verified_resume_preferences(
     return effective
 
 
-def _session_is_quiescent_idle(session: Session, *, check_lock: bool = True) -> bool:
+def _check_quiescent_idle(
+    session: Session,
+    manager: Any = None,
+    *,
+    check_lock: bool = True,
+) -> tuple[bool, str]:
+    from .session_activity import evaluate_session_quiescence
+
     client = session.client
     if session.status != SessionStatus.IDLE or client is None or not client.is_running:
-        return False
+        return False, f"status={session.status.value}"
     if session._prompt_task is not None and not session._prompt_task.done():
-        return False
-    if getattr(client, "_prompt_in_flight", False) or getattr(client, "_loading_session", False):
-        return False
-    if getattr(client, "_out_of_turn_open", False):
-        return False
-    subagent_attr = getattr(client, "_subagent_attr", None)
-    if subagent_attr is not None and getattr(subagent_attr, "native_turn_active", False):
-        return False
+        return False, "prompt_task_running"
+    if getattr(client, "_loading_session", False) or getattr(client, "_out_of_turn_open", False):
+        return False, "client_transitioning"
     if check_lock:
         prompt_lock = getattr(client, "_prompt_lock", None)
         if prompt_lock is not None and prompt_lock.locked():
-            return False
-    return True
+            return False, "prompt_lock_held"
+    if hasattr(session, "public_state"):
+        quiescence = evaluate_session_quiescence(session, manager)
+        if not quiescence.quiescent:
+            return False, ",".join(quiescence.busy_reasons) or "not_quiescent"
+    else:
+        if getattr(client, "_prompt_in_flight", False):
+            return False, "prompt_in_flight"
+        subagent_attr = getattr(client, "_subagent_attr", None)
+        if subagent_attr is not None and getattr(subagent_attr, "native_turn_active", False):
+            return False, "native_turn_active"
+    return True, ""
+
+
+async def _refresh_adopted_host_options(session: Session, client: AcpClient) -> Any:
+    """Obtain fresh advertised config options on an adopted live transport without respawning."""
+    from .acp_client import build_mcp_servers
+
+    conn = getattr(client, "_connection", None)
+    acp_sid = getattr(session, "acp_session_id", None) or getattr(client, "_acp_session_id", None)
+    if conn is None or not acp_sid or not callable(getattr(conn, "load_session", None)):
+        return None
+    target = getattr(session, "target", None)
+    cwd = getattr(target, "cwd", None) or "."
+    mcp_servers = build_mcp_servers(getattr(session, "mcp_servers", None))
+    prev_loading = getattr(client, "_loading_session", False)
+    prev_suppress = getattr(client, "_suppress_replay", True)
+    client._loading_session = True
+    client._suppress_replay = True
+    try:
+        result = await conn.load_session(cwd=cwd, session_id=acp_sid, mcp_servers=mcp_servers)
+    finally:
+        client._loading_session = prev_loading
+        client._suppress_replay = prev_suppress
+    options = getattr(result, "config_options", None)
+    if isinstance(options, (list, tuple)):
+        client._verified_options = options
+        return options
+    return None
 
 
 async def apply_live_session_preferences(
     session: Session,
     requested: Mapping[str, str],
+    *,
+    manager: Any = None,
 ) -> dict[str, str]:
     """Verify and apply explicit resume preferences on a provably quiescent live idle session."""
-    if not _session_is_quiescent_idle(session, check_lock=True):
+    from . import adopted_turn
+
+    client = session.client
+    if client is not None and adopted_turn.is_adopted(client):
+        hc = getattr(client, "session_host_client", None)
+        if hc is not None:
+            turn_state = await adopted_turn.hosted_turn_state(hc)
+            adopted_turn.record_turn_state(client, turn_state)
+            if turn_state is False and manager is not None:
+                adopted_hosts = getattr(manager, "_adopted_hosts", None)
+                if isinstance(adopted_hosts, set):
+                    adopted_hosts.discard(session.session_id)
+
+    ok, reason = _check_quiescent_idle(session, manager, check_lock=True)
+    if not ok:
         raise ValueError(
-            f"Session {session.session_id} is busy or not quiescent idle; "
+            f"Session {session.session_id} is busy or not quiescent idle ({reason}); "
             "retry resume with preference override once idle"
         )
-    client = session.client
     assert client is not None
     prompt_lock = getattr(client, "_prompt_lock", None)
     lock_cm = prompt_lock if prompt_lock is not None else contextlib.nullcontext()
     async with lock_cm:
-        if not _session_is_quiescent_idle(session, check_lock=False):
+        ok, reason = _check_quiescent_idle(session, manager, check_lock=False)
+        if not ok:
             raise ValueError(
-                f"Session {session.session_id} became busy before preferences could be verified"
+                f"Session {session.session_id} became busy before preferences could be verified ({reason})"
             )
         options = getattr(client, "_verified_options", None)
+        if not isinstance(options, (list, tuple)):
+            options = await _refresh_adopted_host_options(session, client)
         if not isinstance(options, (list, tuple)):
             raise PreferenceApplicationError(
                 f"Live session {session.session_id} lacks verifiable advertised config options; "

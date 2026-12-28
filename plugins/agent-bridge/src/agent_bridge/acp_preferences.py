@@ -108,7 +108,7 @@ class AcpPreferencesMixin:
         if not self._connection or not self._acp_session_id:
             return
         target_mode = self.preference_source == "target-settings"
-        if resuming and getattr(self, "resume_preferences", None):
+        if getattr(self, "resume_preferences", None):
             from .resume_preferences import apply_verified_resume_preferences
 
             await apply_verified_resume_preferences(

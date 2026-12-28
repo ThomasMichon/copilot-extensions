@@ -25,7 +25,9 @@ def _verify_resume_preferences_capability(
             "agent-bridge daemon does not advertise resume_preferences capability; "
             "refusing resume without verified model/effort override"
         )
-    _code, health = adapter._request_json("GET", "/health", pinned_conn=conn)
+    _code, health = adapter._request_json(
+        "GET", "/health", retry_on_conn_refresh=False, pinned_conn=conn,
+    )
     if not isinstance(health, dict):
         raise BridgeAdapterError(
             "agent-bridge /health returned invalid payload; refusing resume with model/effort override"
@@ -62,7 +64,7 @@ def resume_session(
     allow_already_active: bool = False,
 ) -> BridgeSessionRef:
     """Resume a Bridge session in place, verifying lane model/effort overrides when configured."""
-    from .bridge_adapter import _extract_created_worktree_id
+    from .bridge_adapter_http import extract_created_worktree_id as _extract_created_worktree_id
 
     quoted = urllib.parse.quote(bridge_session_id, safe="")
     req_body: dict[str, Any] = {}
@@ -79,6 +81,7 @@ def resume_session(
             f"/api/v1/sessions/{quoted}/resume",
             body=req_body,
             allow_statuses=frozenset({404, 409}),
+            retry_on_conn_refresh=False,
             settle_404_on_discovered=False,
             pinned_conn=conn,
         )
@@ -89,6 +92,7 @@ def resume_session(
                 f"/api/v1/sessions/{quoted}/resume",
                 body=req_body,
                 allow_statuses=frozenset({404, 409}),
+                retry_on_conn_refresh=False,
                 settle_404_on_discovered=False,
                 pinned_conn=fresh_conn,
             )

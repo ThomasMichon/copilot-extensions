@@ -271,7 +271,7 @@ class _SessionResumeMixin:
                 and (session._prompt_task is None or session._prompt_task.done())
             )
             if requested_prefs and session.status == SessionStatus.IDLE and not disconnected_idle:
-                await apply_live_session_preferences(session, requested_prefs)
+                await apply_live_session_preferences(session, requested_prefs, manager=self)
                 persist_session_overrides(self._db, session, model=model, effort=effort)
                 session.touch()
                 return session
@@ -386,7 +386,7 @@ class _SessionResumeMixin:
                     session, permission_callback=permission_callback)
             if reattached:
                 if requested_prefs:
-                    await apply_live_session_preferences(session, requested_prefs)
+                    await apply_live_session_preferences(session, requested_prefs, manager=self)
                     persist_session_overrides(self._db, session, model=model, effort=effort)
                 await register_retained_native()
                 log.info(

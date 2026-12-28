@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from email.message import Message
+import io
 import json
 import subprocess
+from typing import Any
+import urllib.error
+import urllib.request
 from unittest.mock import MagicMock
 
 import pytest
@@ -43,7 +48,7 @@ def test_make_local_resume_returns_default_when_unconfigured_and_forwards_when_s
     assert make_local_resume() is _default_local_resume
     captured: list[dict[str, object]] = []
 
-    def fake_resume_worker(sid, prompt, **kwargs):
+    def fake_resume_worker(sid: str, prompt: str, **kwargs: Any) -> bool:
         captured.append({"sid": sid, "prompt": prompt, **kwargs})
         return True
 
@@ -64,7 +69,8 @@ def test_resume_worker_keyed_verifies_model_effort_before_first_send(
 ) -> None:
     order: list[str] = []
 
-    def fake_run_bg(argv, *, timeout):
+    def fake_run_bg(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        del timeout
         if "resume" in argv:
             order.append(f"resume:{' '.join(argv)}")
             return subprocess.CompletedProcess(
@@ -81,7 +87,10 @@ def test_resume_worker_keyed_verifies_model_effort_before_first_send(
             )
         raise AssertionError(f"unexpected bg call: {argv}")
 
-    def fake_run_startup(argv, *, input_text, policy):
+    def fake_run_startup(
+        argv: list[str], *, input_text: str, policy: StartupTimeouts,
+    ) -> subprocess.CompletedProcess[str]:
+        del input_text, policy
         order.append("send")
         return subprocess.CompletedProcess(
             argv, 0,
@@ -120,7 +129,7 @@ def test_resume_worker_keyed_refuses_send_when_override_resume_ambiguous_or_refu
 ) -> None:
     sent = False
 
-    def fake_run_startup(*_args, **_kwargs):
+    def fake_run_startup(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal sent
         sent = True
         raise AssertionError("send must not run when preference resume fails")
@@ -149,11 +158,15 @@ def test_unkeyed_resume_worker_verifies_override_before_sending(
     calls: list[str] = []
     monkeypatch.setattr(bridge, "_agent_bridge_launch_prefix", lambda: ["agent-bridge"])
 
-    def fake_strict_resume(_exe, sid, *, timeout, model=None, effort=None):
+    def fake_strict_resume(
+        _exe: list[str], sid: str, *, timeout: float,
+        model: str | None = None, effort: str | None = None,
+    ) -> str:
+        del timeout
         calls.append(f"resume:{sid}:{model}:{effort}")
         return "refused"
 
-    def fake_run_startup(*_args, **_kwargs):
+    def fake_run_startup(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append("send")
         return subprocess.CompletedProcess([], 0, "", "")
 
@@ -172,7 +185,7 @@ def test_unkeyed_resume_worker_verifies_override_before_sending(
 
 
 class _FakeHTTPResponse:
-    def __init__(self, status: int, payload: dict[str, object]):
+    def __init__(self, status: int, payload: dict[str, object]) -> None:
         self.status = status
         self._body = json.dumps(payload).encode("utf-8")
 
@@ -182,18 +195,19 @@ class _FakeHTTPResponse:
     def close(self) -> None:
         return None
 
-    def __enter__(self):
+    def __enter__(self) -> _FakeHTTPResponse:
         return self
 
-    def __exit__(self, *_exc):
-        return False
+    def __exit__(self, *_exc: Any) -> None:
+        return None
 
 
 def test_v2_resume_session_fails_closed_on_old_bridge_without_resume_preferences() -> None:
     seen: list[tuple[str, str, dict[str, object] | None]] = []
 
-    def opener(req, _timeout):
-        body = json.loads(req.data.decode("utf-8")) if req.data else None
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHTTPResponse:
+        raw = req.data if isinstance(req.data, (bytes, bytearray)) else None
+        body = json.loads(raw.decode("utf-8")) if raw else None
         seen.append((req.get_method(), req.full_url, body))
         if req.full_url.endswith("/health"):
             return _FakeHTTPResponse(200, {"capabilities": {"durable_managed_messages": 1}})
@@ -209,14 +223,12 @@ def test_v2_resume_session_fails_closed_on_old_bridge_without_resume_preferences
     assert len(seen) == 1 and seen[0][1].endswith("/health")
 
 
-def test_v2_resume_session_sends_model_effort_and_rejects_409_when_override_configured() -> None:
-    import urllib.error
-    import io
-
+def test_v2_resume_session_sends_model_effort_and_rejects_409_and_disables_health_conn_refresh() -> None:
     seen: list[tuple[str, str, dict[str, object] | None]] = []
 
-    def opener(req, _timeout):
-        body = json.loads(req.data.decode("utf-8")) if req.data else None
+    def opener(req: urllib.request.Request, _timeout: float) -> _FakeHTTPResponse:
+        raw = req.data if isinstance(req.data, (bytes, bytearray)) else None
+        body = json.loads(raw.decode("utf-8")) if raw else None
         seen.append((req.get_method(), req.full_url, body))
         if req.full_url.endswith("/health"):
             return _FakeHTTPResponse(200, {"capabilities": {"resume_preferences": 1}})
@@ -224,7 +236,7 @@ def test_v2_resume_session_sends_model_effort_and_rejects_409_when_override_conf
             return _FakeHTTPResponse(200, {"session_id": "s1", "status": "idle"})
         if req.full_url.endswith("/sessions/s2/resume"):
             raise urllib.error.HTTPError(
-                req.full_url, 409, "Conflict", hdrs=None,
+                req.full_url, 409, "Conflict", hdrs=Message(),
                 fp=io.BytesIO(json.dumps({"detail": "Session s2 is idle, not stopped"}).encode()),
             )
         raise AssertionError(req.full_url)
@@ -238,14 +250,38 @@ def test_v2_resume_session_sends_model_effort_and_rejects_409_when_override_conf
     assert ref.session_id == "s1"
     assert seen[-1] == ("POST", "http://127.0.0.1:9999/api/v1/sessions/s1/resume", {"model": "gpt-6.2-sol", "effort": "high"})
 
-    # Unlike no-override probes, 409 is NOT silently treated as success when override is configured.
     with pytest.raises(BridgeAdapterError, match="409"):
         adapter.resume_session("s2", allow_already_active=True)
 
 
+def test_v2_pinned_health_check_never_silently_switches_connection_on_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    adapter = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:9999", token="t",
+        model="gpt-6.2-sol", effort="high",
+    )
+
+    def spy_request(method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+        calls.append({"method": method, "path": path, **kwargs})
+        if path == "/health":
+            return 200, {"capabilities": {"resume_preferences": 1}}
+        return 200, {"session_id": "s1", "status": "idle"}
+
+    monkeypatch.setattr(adapter, "_request_json", spy_request)
+    adapter.resume_session("s1")
+    assert calls[0]["path"] == "/health"
+    assert calls[0]["retry_on_conn_refresh"] is False
+    assert calls[1]["path"] == "/api/v1/sessions/s1/resume"
+    assert calls[1]["retry_on_conn_refresh"] is False
+    assert calls[0]["pinned_conn"].base_url == calls[1]["pinned_conn"].base_url
+
+
 def test_v2_supervisor_defers_running_session_when_model_override_configured() -> None:
     class _DummySup(_SupervisorRoundsMixin):
-        def __init__(self):
+        def __init__(self) -> None:
             self._bridge = MagicMock()
             self._bridge._model = "gpt-6.2-sol"
             self._bridge._effort = "high"
@@ -256,6 +292,5 @@ def test_v2_supervisor_defers_running_session_when_model_override_configured() -
         sup._ensure_live_transport_for_delivery("s1", "running")
     sup._bridge.resume_session.assert_not_called()
 
-    # Idle session invokes resume_session to verify/apply overrides before delivery.
     assert sup._ensure_live_transport_for_delivery("s1", "idle") == "s1"
     sup._bridge.resume_session.assert_called_once()
