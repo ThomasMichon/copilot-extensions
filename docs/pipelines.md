@@ -763,8 +763,8 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
-The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-index`,
-and `agent-logger`:
+The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
+`agent-index`, and `agent-logger`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
@@ -776,8 +776,8 @@ or retained wheel set before it starts owned construction. The emitter
 verifies the final source graph for applications using the frozen-input
 loader, including subsequent opt-ins. Manager retains its dedicated embedded
 composition and installer path.
-Bridge also keeps `agent-repository-policy` as a separate source distribution:
-the receiving policy and Session Host bundles use its installed license metadata.
+Bridge and Codespaces also keep `agent-repository-policy` as a separate source distribution:
+their receiving-policy archives use its installed license metadata, as does Bridge's Session Host bundle.
 This does not change how the application or its libraries build standalone.
 Index's emitted base keeps the client dependencies; the third-party indexing
 and server requirements remain in their existing optional roles.
