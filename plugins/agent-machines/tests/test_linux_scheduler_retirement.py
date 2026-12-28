@@ -453,3 +453,71 @@ def test_reconcile_does_not_report_no_effect_after_submission_or_metadata_failur
     )
     assert result.status == "error" and result.changed
     assert bool(records) is (failure == "record")
+
+
+@pytest.mark.parametrize(
+    "stored_machine,active_service,expected_remove",
+    [
+        ("box-1", False, True),
+        (None, False, True),
+        ("other-box", False, False),
+        (None, True, False),
+    ],
+    ids=["matching", "legacy-unscoped", "other-machine", "legacy-active"],
+)
+def test_restore_absent_linux_self_update_machine_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_machine: str | None,
+    active_service: bool,
+    expected_remove: bool,
+) -> None:
+    from agent_machines.manifest import load_package
+    from agent_machines.reconcile import restore, restore_result_to_dict
+    from ._helpers import base_package, write_package
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    instance = RetirementBus(tmp_path, "self", tier="sweep")
+    body = self_update_tasks.render_linux_service_unit("sweep", home=tmp_path, machine=stored_machine)
+    (instance.directory / instance.names[0]).write_bytes(body.encode("utf-8"))
+    instance.bodies[instance.names[0]] = body
+    instance.active_service = active_service
+
+    def open_bus(_address: str) -> RetirementBus:
+        instance.disconnected = False
+        return instance
+
+    monkeypatch.setattr(reader, "_new_bus", open_bus)
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: PROCESS)
+    parent = instance.directory / "timers.target.wants"
+    parent.mkdir()
+    (parent / instance.names[1]).symlink_to("../" + instance.names[1])
+
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, manage={},
+                resources=[{"type": "self-update", "tier": "sweep", "state": "absent"}],
+            ),
+        ),
+        source_repo="example",
+    )
+    payload = restore_result_to_dict(restore(
+        [package], "box-1", dry_run=False, plat="linux", home=tmp_path,
+        only=["self-update:sweep"],
+    ))
+    outcome, = payload["resources"]
+    assert isinstance(outcome, dict)
+    if expected_remove:
+        assert outcome["changed"] is True
+        assert outcome["action"] == "uninstall"
+        assert outcome["status"] == "changed"
+        assert all(not (instance.directory / name).exists() for name in instance.names)
+        assert not (parent / instance.names[1]).is_symlink()
+    else:
+        assert outcome["changed"] is False
+        assert outcome["status"] == ("deferred" if active_service else "error")
+        assert all((instance.directory / name).exists() for name in instance.names)
+        assert (parent / instance.names[1]).is_symlink()
+        assert not any(call.member in {"Reload", "StopUnit"} for call in instance.calls)
