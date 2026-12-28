@@ -1063,6 +1063,18 @@ def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finali
     assert record.pr is not None
 
     before_bytes = path.read_bytes()
+    # Without caller opt-in (e.g., an older frontend), absent-head MUST refuse before mutation.
+    unnegotiated = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Should require --allow-absent-head",
+        confirm=True,
+    )
+    assert unnegotiated["success"] is False
+    assert "--allow-absent-head" in unnegotiated["error"]
+    assert path.read_bytes() == before_bytes
+
     preview = reconcile.reconcile_creation(
         wid, config,
         creation_id=record.pr.pr_id,
@@ -1070,6 +1082,7 @@ def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finali
         reason="Closed unnumbered publishing attempt with absent remote head; work landed",
         confirm=False,
         dry_run=True,
+        allow_absent_head=True,
     )
     assert preview["success"] is True, preview
     assert preview["dry_run"] is True
@@ -1084,6 +1097,7 @@ def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finali
         expected_revision=record.pr.pr_revision,
         reason="Closed unnumbered publishing attempt with absent remote head; work landed",
         confirm=True,
+        allow_absent_head=True,
     )
     assert confirmed["success"] is True, confirmed
     assert confirmed["creation_reconciled"] is True
@@ -1099,6 +1113,7 @@ def test_absent_head_closed_or_cancelled_publishing_preview_reconcile_and_finali
         expected_revision=record.pr.pr_revision,
         reason="Closed unnumbered publishing attempt with absent remote head; work landed",
         confirm=True,
+        allow_absent_head=True,
     )
     assert again["success"] is True and again["already_reconciled"] is True
     assert again["publication_outcome"] == "absent-head"
@@ -1149,7 +1164,14 @@ def test_absent_head_refuses_unsafe_or_unverified_cases(
     assert record.pr is not None
 
     if failure_mode == "remote-tip-unknown":
-        monkeypatch.setattr(pr_publish, "_tip", lambda *_a, **_k: None)
+        real_tip = pr_publish._tip
+
+        def tip_for_branch(remote_name: str, branch: str, cwd: str) -> str | None:
+            if branch == pr_branch:
+                return None
+            return real_tip(remote_name, branch, cwd)
+
+        monkeypatch.setattr(pr_publish, "_tip", tip_for_branch)
     elif failure_mode == "unlanded-push-head":
         git_ops.git("reset", "--hard", f"origin/{default_branch}", cwd=str(wt))
     elif failure_mode == "provider-open-pr":
@@ -1170,14 +1192,18 @@ def test_absent_head_refuses_unsafe_or_unverified_cases(
         reason="Should refuse",
         confirm=False,
         dry_run=True,
+        allow_absent_head=True,
     )
     assert preview["success"] is False, (failure_mode, preview)
+    if failure_mode == "remote-tip-unknown":
+        assert "Cannot confirm remote PR head" in preview["error"]
     confirmed = reconcile.reconcile_creation(
         wid, config,
         creation_id=record.pr.pr_id,
         expected_revision=record.pr.pr_revision,
         reason="Should refuse",
         confirm=True,
+        allow_absent_head=True,
     )
     assert confirmed["success"] is False, (failure_mode, confirmed)
     assert path.read_bytes() == before

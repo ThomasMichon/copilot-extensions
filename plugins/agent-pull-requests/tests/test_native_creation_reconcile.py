@@ -235,17 +235,38 @@ def test_pushed_only_publication_outcome_confirmed_and_invalid_outcome_refused(
         "remote_branch_absent": True,
     }
     absent_dry.pop("remote_branch_preserved", None)
-    stub(monkeypatch, discovery(), absent_dry)
+    absent_discovery = {
+        **discovery(),
+        "creation_reconciliation_outcomes": ["unknown", "pushed-only", "absent-head"],
+    }
+    calls_dry = stub(monkeypatch, absent_discovery, absent_dry)
     assert cli.main(arguments(command, "--dry-run")) == 0
     absent_dry_out = json.loads(capsys.readouterr().out)
     assert absent_dry_out["frontend"]["reconciliation_status"] == "dry-run"
     assert absent_dry_out["publication_outcome"] == "absent-head"
+    assert "--allow-absent-head" in calls_dry[1]
 
-    stub(monkeypatch, discovery(), receipt(publication_outcome="absent-head", remote_branch_absent=True))
+    calls_confirm = stub(
+        monkeypatch,
+        absent_discovery,
+        receipt(publication_outcome="absent-head", remote_branch_absent=True),
+    )
     assert cli.main(arguments(command, "--confirm")) == 0
     absent_confirm_out = json.loads(capsys.readouterr().out)
     assert absent_confirm_out["frontend"]["reconciliation_status"] == "confirmed"
     assert absent_confirm_out["publication_outcome"] == "absent-head"
+    assert "--allow-absent-head" in calls_confirm[1]
+
+    # Mixed-version check: an older backend without creation_reconciliation_outcomes
+    # must NOT receive --allow-absent-head, and an unexpected absent-head response is refused.
+    legacy_calls = stub(
+        monkeypatch,
+        discovery(),
+        receipt(publication_outcome="absent-head", remote_branch_absent=True),
+    )
+    assert cli.main(arguments(command, "--confirm")) == 1
+    assert "--allow-absent-head" not in legacy_calls[1]
+    assert json.loads(capsys.readouterr().out)["frontend"]["reconciliation_status"] == "unknown"
 
     stub(monkeypatch, discovery(), receipt(publication_outcome="fabricated-merge"))
     assert cli.main(arguments(command, "--confirm")) == 1

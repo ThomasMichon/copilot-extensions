@@ -23,6 +23,7 @@ from . import pr_publish, providers, tracking
 from .git_repository_environment import repository_identity_scope
 
 CONTRACT = "agent-worktrees.pr-creation-reconciliation.v1"
+SUPPORTED_OUTCOMES: tuple[str, ...] = ("unknown", "pushed-only", "absent-head")
 _RECONCILE_BUDGET_SECONDS = 60.0
 _RECOVERY_KEYS = frozenset({
     "recovery_contract",
@@ -583,6 +584,7 @@ def reconcile_creation(
     reason: str,
     confirm: bool,
     dry_run: bool = False,
+    allow_absent_head: bool = False,
 ) -> dict[str, Any]:
     """Locally retire one ambiguous publishing reservation preserving unknown outcome."""
     base: dict[str, Any] = {"success": False, "worktree_id": worktree_id, "contract": CONTRACT}
@@ -630,6 +632,10 @@ def reconcile_creation(
                     raise ValueError(
                         "Reconciliation receipt differs from this confirmation; reload its status."
                     )
+                if pr.creation.get("recovery_outcome") == "absent-head" and not allow_absent_head:
+                    raise ValueError(
+                        "Absent-head reconciliation requires caller opt-in (--allow-absent-head)."
+                    )
                 if dry_run:
                     return _dry_run_result(base, pr, already=True)
                 return _result(base, pr, already=True)
@@ -644,6 +650,11 @@ def reconcile_creation(
                 raise ValueError(
                     "No qualified ambiguous publishing reservation: numbered, prepared, changed, "
                     "or owner-mismatched attempts cannot be locally retired by this contract."
+                )
+            if outcome == "absent-head" and not allow_absent_head:
+                raise ValueError(
+                    "Absent-head reconciliation requires caller opt-in (--allow-absent-head); "
+                    "pass --allow-absent-head or upgrade the calling frontend before retiring."
                 )
             pushed_only = outcome in ("pushed-only", "absent-head")
             extra_commits: tuple[str, ...] = ()
