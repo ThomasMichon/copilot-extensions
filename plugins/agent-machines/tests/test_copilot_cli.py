@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -447,13 +447,7 @@ def test_windows_alias_refuses_before_entering_the_owned_launcher(
     alias = tmp_path / "copilot.exe"
     monkeypatch.setattr(control, "_WINDOWS", True)
     monkeypatch.setattr(shutil, "which", lambda _: str(alias))
-    entry = SimpleNamespace(
-        name="Copilot.exe",
-        stat=lambda *, follow_symlinks: SimpleNamespace(
-            st_reparse_tag=0 if follow_symlinks else 0x8000001B,
-        ),
-    )
-    monkeypatch.setattr(os, "scandir", lambda _: contextlib.nullcontext([entry]))
+    monkeypatch.setattr(control, "_windows_executable_tag", lambda _: 0x8000001B)
     monkeypatch.setattr(control, "_settings", lambda: {})
     monkeypatch.setattr(control, "run_caller_owned", lambda *a, **kw: pytest.fail("alias was spawned"))
     selection = ["--copilot", str(alias)] if explicit else []
@@ -464,15 +458,39 @@ def test_windows_alias_refuses_before_entering_the_owned_launcher(
     assert "--copilot" in payload["error"] and "package executable" in payload["error"]
 
 
-def test_windows_alias_detection_does_not_reject_a_regular_image_by_directory_name(
+def test_windows_alias_detection_does_not_require_listing_the_parent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     package = tmp_path / "WindowsApps" / "copilot.exe"
     package.parent.mkdir()
     package.touch()
     monkeypatch.setattr(control, "_WINDOWS", True)
-    monkeypatch.setattr(shutil, "which", lambda _: str(package))
-    assert control._executable(None) == str(package)
+    def tag(path: Path) -> int:
+        assert path == package
+        return 0
+
+    def cannot_list(*_: Any) -> NoReturn:
+        raise PermissionError("directory listing denied")
+
+    monkeypatch.setattr(shutil, "which", lambda argument: argument)
+    monkeypatch.setattr(control, "_windows_executable_tag", tag)
+    monkeypatch.setattr(os, "scandir", cannot_list)
+    assert control._executable(str(package)) == str(package)
+
+
+def test_windows_alias_detection_refuses_when_selected_file_metadata_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control, "_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _: "copilot.exe")
+
+    def denied(_: Path) -> NoReturn:
+        raise PermissionError("file metadata denied")
+
+    monkeypatch.setattr(control, "_windows_executable_tag", denied)
+    with pytest.raises(control.CopilotControlError, match="Cannot inspect") as failure:
+        control._executable(None)
+    assert failure.value.effects == "none"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows App Execution Alias metadata")

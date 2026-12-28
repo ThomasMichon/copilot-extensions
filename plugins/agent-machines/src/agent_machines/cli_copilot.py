@@ -63,15 +63,39 @@ def _settings() -> dict[str, Any]:
     return read_json_object(home / "settings.json", jsonc_header=True)[1]
 
 
-def _windows_execution_alias(path: Path) -> bool:
-    # Windows directory metadata reports the entry tag even when lstat
-    # follows a reparse point that isn't a name surrogate.
-    with os.scandir(path.parent) as entries:
-        return any(
-            entry.name.casefold() == path.name.casefold()
-            and getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) == _APP_EXECUTION_ALIAS
-            for entry in entries
-        )
+def _windows_executable_tag(path: Path) -> int:
+    if TYPE_CHECKING and sys.platform != "win32":
+        raise AssertionError
+    import ctypes
+    from ctypes import wintypes
+
+    class AttributeTag(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+        tag: int
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # OPEN_EXISTING | open the reparse object, with no data access or parent listing.
+    handle = kernel.CreateFileW(str(path.absolute()), 0, 7, None, 3, 0x00200000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError()
+    try:
+        info = AttributeTag()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError()
+        return info.tag
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def _executable(selected: str | None) -> str:
@@ -80,7 +104,14 @@ def _executable(selected: str | None) -> str:
         raise CopilotControlError("Copilot is unavailable; install it or pass --copilot PATH.")
     if _WINDOWS:
         path = Path(executable)
-        if path.suffix.casefold() == ".exe" and _windows_execution_alias(path):
+        try:
+            tag = _windows_executable_tag(path) if path.suffix.casefold() == ".exe" else 0
+        except OSError as exc:
+            raise CopilotControlError(
+                "Cannot inspect the selected Windows Copilot executable. "
+                f"Pass --copilot PATH to an accessible package executable. No command was started: {exc}"
+            ) from exc
+        if tag == _APP_EXECUTION_ALIAS:
             raise CopilotControlError(
                 "The selected Copilot command is a Windows App Execution Alias, not a direct "
                 "executable for an owned native launch. Pass --copilot PATH to the installed "
