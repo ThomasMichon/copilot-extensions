@@ -114,6 +114,47 @@ if ($ExecutionDirectory) {
     $CopilotArgs = @('-C', $ExecutionDirectory) + $CopilotArgs
 }
 
+function Write-AwSetupFailureTelemetry {
+    param([string]$Reason = 'setup_script_failed', [string]$Stage = 'worktree_init')
+    if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
+        Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $LaunchSeedNativeRoot
+        return
+    }
+    try {
+        $base = if ($LaunchSeedNativeRoot -and [IO.Path]::IsPathRooted($LaunchSeedNativeRoot)) {
+            $LaunchSeedNativeRoot
+        } elseif ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+            $env:AGENT_WORKTREES_CONFIG_DIR
+        } elseif ($env:USERPROFILE) {
+            Join-Path $env:USERPROFILE '.agent-worktrees'
+        } else {
+            Join-Path $HOME '.agent-worktrees'
+        }
+        $configPath = Join-Path $base 'telemetry.json'
+        if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
+        $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
+        if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
+        $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
+        if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
+        $bucketDir = [string]$parsed.retained_spool.directory
+        if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir)) { return }
+        $retainedDir = Join-Path $bucketDir 'retained'
+        if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
+        $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
+        if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+        $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
+        if (Test-Path -LiteralPath $target) {
+            $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
+            if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+        }
+        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $line = ('{"attempt":1,"kind":"stage","outcome":"failure","reason":"' + $Reason +
+            '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $Stage +
+            '","ts":' + $ts + '}' + "`n")
+        [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
 function Get-SetupRuntimePython {
     if ($RuntimePython) { return $RuntimePython }
     $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
@@ -263,6 +304,7 @@ if ($SetupHook -and -not $Recovery) {
         }
     }
     if (-not $guardPythonExecutable) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         [Console]::Error.WriteLine(
             'ERROR: agent-worktrees runtime is unavailable; cannot validate the setup config root.'
         )
@@ -275,9 +317,11 @@ if ($SetupHook -and -not $Recovery) {
     $guardedConfigRoot = (& $guardPythonExecutable @configRootArgs | Out-String).Trim()
     $configRootExit = $LASTEXITCODE
     if ($configRootExit -ne 0) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         exit $configRootExit
     }
     if (-not $guardedConfigRoot) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         [Console]::Error.WriteLine('ERROR: agent-worktrees returned an empty setup config root.')
         exit 3
     }
@@ -491,10 +535,12 @@ function Invoke-CopilotBackend {
         ) {
             $backendPython = Get-SetupRuntimePython
             if (-not $backendPython -and $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
+                Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
                 throw 'Normalized Copilot runtime is unavailable; no backend started.'
             }
             if ($backendPython) {
                 if (-not (Test-Path -LiteralPath $backendPython -PathType Leaf)) {
+                    Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
                     throw 'Normalized Copilot runtime is unavailable; no backend started.'
                 }
                 & $backendPython -I -m agent_worktrees.normalized_backend -- $Executable @CopilotArgs
@@ -560,6 +606,7 @@ try {
     if ($CopilotPath) {
         $overrideCmd = Get-Command $CopilotPath -ErrorAction SilentlyContinue
         if (-not $overrideCmd) {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Error "Configured Copilot executable not found: $CopilotPath"
             exit 1
         }
@@ -571,6 +618,7 @@ try {
             Invoke-CopilotInvokedLog
             Invoke-CopilotBackend $ghCmd.Source @('copilot')
         } else {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Error 'Neither copilot nor gh found on PATH.'
             exit 1
         }

@@ -13,14 +13,19 @@ offered (consumer-telemetry-command, `worktrees.lifecycle.v1`).
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import failure_telemetry
+
 SOURCE = "agent-worktrees"
 SOURCE_SCHEMA = "worktrees.lifecycle.v1"
+SOURCE_SCHEMA_V2 = "worktrees.lifecycle.v2"
+SCHEMA_OPT_IN_ENV = "AGENT_WORKTREES_TELEMETRY_SCHEMA"
 HOOK_SOURCE_SCHEMA = "hook.lifecycle.v1"
 # Shared with scripts/hook_telemetry.py, which writes the journal.
 HOOK_JOURNAL_DIRECTORY = "consumer-telemetry-hooks"
@@ -31,6 +36,12 @@ _VERBS: dict[str, tuple[str, str]] = {
     "create": ("stage", "worktree_create"),
     "bind-session": ("stage", "session_bind"),
     "lease": ("stage", "lease"),
+    "embody": ("stage", "worktree_resume"),
+    "update": ("stage", "worktree_update"),
+    "repair": ("stage", "worktree_rollback"),
+    "reconcile": ("stage", "marketplace_reconcile"),
+    "reconcile-plugins": ("stage", "marketplace_reconcile"),
+    "reconcile-marketplaces": ("stage", "marketplace_reconcile"),
     "create-pr": ("pr", "create"),
     "pr-create": ("pr", "create"),
     "push-changes": ("pr", "push"),
@@ -38,6 +49,14 @@ _VERBS: dict[str, tuple[str, str]] = {
     "pr-merge": ("pr", "merge"),
     "finalize": ("pr", "merge"),
 }
+_V2_PREVIEW_FLAGS: frozenset[str] = frozenset({"--dry-run", "--inventory", "--check"})
+
+
+def active_source_schema() -> str:
+    """Return ``worktrees.lifecycle.v2`` only when explicitly opted in; else v1."""
+    if os.environ.get(SCHEMA_OPT_IN_ENV, "").strip() == SOURCE_SCHEMA_V2:
+        return SOURCE_SCHEMA_V2
+    return SOURCE_SCHEMA
 # `worktree <verb>` and `pr <verb>` aliases that reach the flat verbs' handlers.
 _WORKTREE_NAMESPACE = {
     "create": "create",
@@ -211,6 +230,12 @@ def classify(argv: list[str]) -> tuple[str, str] | None:
     # An abbreviated --help prints usage and exits 0 like the full spelling.
     if "--help" in options or options & _PREVIEW_FLAGS.get(verb, frozenset()):
         return None
+    if verb in ("embody", "update", "repair", "reconcile", "reconcile-plugins", "reconcile-marketplaces"):
+        for token in rest:
+            if token == "--":
+                break
+            if token in _V2_PREVIEW_FLAGS:
+                return None
     if verb == "finalize" and "--abandon" in options:
         return ("pr", "abandon")
     return observed
@@ -249,6 +274,7 @@ def _label_result(action: str) -> str | None:
 
 def record(
     kind: str, name: str, *, code: int, interrupted: bool, duration_ms: int,
+    failure_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build the one closed record for a finished invocation."""
     if interrupted or code == 130:
@@ -258,6 +284,10 @@ def record(
     elif kind == "stage" and name == "lease" and code == 3:
         # The lease verb's documented conflict exit (held, custody or lost lease).
         outcome, reason = "failure", "lease_conflict"
+    elif kind == "stage" and failure_reason in failure_telemetry.V2_FAILURE_REASONS:
+        outcome, reason = "failure", failure_reason
+    elif kind == "stage" and name == "worktree_update":
+        outcome, reason = "failure", "update_failed"
     else:
         outcome, reason = "failure", "other"
     event: dict[str, Any] = {"kind": kind, "outcome": outcome, "reason": reason,
@@ -273,6 +303,19 @@ def record(
         if name == "label" and reason == "other":
             event["reason"] = "unavailable" if label == "unsupported" else (
                 "provider_rejected" if label == "failed" else "other")
+    return event
+
+
+def _command_payload(event: dict[str, Any], schema: str) -> dict[str, Any] | None:
+    """Adapt an event for the selected command schema without breaking v1 receivers."""
+    if schema == SOURCE_SCHEMA_V2:
+        return event
+    if event.get("kind") == "stage":
+        if event.get("stage") not in failure_telemetry.V1_STAGES:
+            return None
+        reason = event.get("reason")
+        if reason not in ("none", "force_claimed") and reason not in failure_telemetry.V1_FAILURE_REASONS:
+            return {**event, "reason": "other"}
     return event
 
 
@@ -319,12 +362,18 @@ def _offer(event: dict[str, Any], *, suppress_lifecycle: bool = False) -> None:
         from .config import install_dir
 
         root = install_dir()
-        lifecycle = None if suppress_lifecycle else _admitted(root, SOURCE_SCHEMA)
+        if not suppress_lifecycle:
+            failure_telemetry.emit_retained_event(
+                event, config_path=root / failure_telemetry.CONFIG_FILENAME,
+            )
+        schema = active_source_schema()
+        wire_event = None if suppress_lifecycle else _command_payload(event, schema)
+        lifecycle = None if wire_event is None else _admitted(root, schema)
         journal = root / HOOK_JOURNAL_DIRECTORY
         hooks = _admitted(root, HOOK_SOURCE_SCHEMA) if _hook_records_pending(journal) else None
-        if lifecycle is not None:
+        if lifecycle is not None and wire_event is not None:
             owners.append(lifecycle.start())
-            lifecycle.emit(event)
+            lifecycle.emit(wire_event)
         if hooks is not None:
             from process_telemetry import hook_journal
 
@@ -349,8 +398,6 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
         if observed is None:
             return main()
         kind, name = observed
-        import os
-
         suppress_pr = kind == "pr" and os.environ.get(
             "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED", "",
         ).strip().lower() in ("1", "true", "yes")
@@ -358,6 +405,7 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
         if labels is not None:
             # Only this invocation's own label outcome may be reported.
             labels.last_result.set(None)
+        reason_token = failure_telemetry.reset_failure_reason()
         started = time.monotonic()
         code, interrupted = 1, False
         try:
@@ -376,6 +424,7 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
                     record(
                         kind, name, code=code, interrupted=interrupted,
                         duration_ms=int((time.monotonic() - started) * 1000),
+                        failure_reason=failure_telemetry.current_failure_reason(),
                     ),
                     suppress_lifecycle=suppress_pr,
                 )
@@ -383,5 +432,7 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
                 # Delivery never replaces the command's own result or exception,
                 # including an interrupt or cancellation raised while offering.
                 pass
+            finally:
+                failure_telemetry.restore_failure_reason(reason_token)
 
     return run

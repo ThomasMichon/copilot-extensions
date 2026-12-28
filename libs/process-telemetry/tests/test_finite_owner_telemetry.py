@@ -146,6 +146,30 @@ def test_pr_activity_projection_has_no_identity_fields() -> None:
     }
 
 
+def test_worktrees_v2_schema_registered_and_projects_closed_failure_reasons() -> None:
+    assert SOURCES["agent-worktrees"] == (
+        "worktrees.lifecycle.v1",
+        "worktrees.lifecycle.v2",
+        "hook.lifecycle.v1",
+    )
+    owner = SinkSlot().configure_commands(source="agent-worktrees")
+    assert owner.source_schema == "worktrees.lifecycle.v1"
+
+    offered_v2, project_v2 = for_schema("worktrees.lifecycle.v2")
+    event = {
+        "kind": "stage", "stage": "worktree_resume", "outcome": "timeout",
+        "reason": "native_seed_timeout", "duration_ms": 30000, "attempt": 1,
+        "path": "/private/worktree", "error": "sensitive stderr",
+    }
+    assert project_v2(offered_v2(event)) == {
+        "kind": "stage", "stage": "worktree_resume", "outcome": "timeout",
+        "reason": "native_seed_timeout", "duration_ms": 30000, "attempt": 1,
+    }
+    offered_v1, project_v1 = for_schema("worktrees.lifecycle.v1")
+    with pytest.raises(ValueError):
+        project_v1(offered_v1(event))
+
+
 def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
     assert SOURCES["agent-pull-requests"] == (
         "pull_requests.lifecycle.v1",

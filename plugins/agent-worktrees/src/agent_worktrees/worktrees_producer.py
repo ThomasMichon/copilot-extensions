@@ -11,7 +11,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import config as cfg
+from . import config as cfg, failure_telemetry
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
 from . import loop_governance, worktrees_incremental, worktrees_incremental_liveness
 from .monitor_projection_cache import SegmentOwner
@@ -127,6 +127,7 @@ def publish_active_project(
 
         if cleanup_owner is not None and git_ops._windows_observation():
             if cleanup_owner.observation_blocked(project):
+                failure_telemetry.emit_daemon_failure("roster_publish", "project_cleanup_pending")
                 raise push_timeout.ObservationCleanupPending("project cleanup pending")
             repo = cfg.load_config(
                 cfg.project_dir(project) / "config.yaml", project=project,

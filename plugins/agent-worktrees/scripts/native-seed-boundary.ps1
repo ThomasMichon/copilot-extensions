@@ -106,6 +106,52 @@ function Get-AwNativeSeedPhaseTimeout {
     return 10000
 }
 
+function Write-AwFailureTelemetry {
+    param(
+        [string]$Stage,
+        [string]$Reason,
+        [string]$Outcome = 'failure',
+        [string]$ConfigRoot = ''
+    )
+    try {
+        $allowedStages = @('worktree_resume', 'worktree_init', 'worktree_create', 'worktree_update', 'worktree_rollback')
+        $allowedOutcomes = @('failure', 'timeout')
+        $allowedReasons = @('native_seed_timeout', 'setup_script_failed', 'lock_busy', 'other')
+        if ($Stage -notin $allowedStages -or $Outcome -notin $allowedOutcomes -or $Reason -notin $allowedReasons) { return }
+        $base = if ($ConfigRoot -and [IO.Path]::IsPathRooted($ConfigRoot)) {
+            $ConfigRoot
+        } elseif ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+            $env:AGENT_WORKTREES_CONFIG_DIR
+        } elseif ($env:USERPROFILE) {
+            Join-Path $env:USERPROFILE '.agent-worktrees'
+        } else {
+            Join-Path $HOME '.agent-worktrees'
+        }
+        $configPath = Join-Path $base 'telemetry.json'
+        if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
+        $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
+        if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
+        $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
+        if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
+        $bucketDir = [string]$parsed.retained_spool.directory
+        if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir)) { return }
+        $retainedDir = Join-Path $bucketDir 'retained'
+        if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
+        $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
+        if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+        $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
+        if (Test-Path -LiteralPath $target) {
+            $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
+            if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+        }
+        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $line = ('{"attempt":1,"kind":"stage","outcome":"' + $Outcome + '","reason":"' + $Reason +
+            '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $Stage +
+            '","ts":' + $ts + '}' + "`n")
+        [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
 function Write-AwNativeSeedPhaseDiagnostic {
     param([string]$Message, [hashtable]$Diagnostics)
     if ($null -ne $Diagnostics) { $Diagnostics['stderr'] = $Message }
@@ -159,6 +205,7 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
             }
+            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
@@ -173,6 +220,7 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_kind'] = 'drain'
             }
+            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase output drain timed out; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
