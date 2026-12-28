@@ -363,6 +363,15 @@ def test_multi_generation_archive_rejects_missing_tampered_partial_overlap_and_m
     store.path.write_text(json.dumps(corrupted_fence), encoding="utf-8")
     with pytest.raises(ValueError, match="overlaps archive"):
         recovery.read_recovery(store, s5, expires_at=EXPIRES)
+
+    # 4b. On v3 volumes, a full active ledger equal to the newest COMMITTED archive
+    # MUST be rejected (retry exemption applies only to an uncommitted gen K+1).
+    committed_gen2_rows = json.loads(gen2_orig)["recoveries"]
+    corrupted_full_committed = json.loads(doc_orig)
+    corrupted_full_committed[STATE_FIELD]["recoveries"] = committed_gen2_rows
+    store.path.write_text(json.dumps(corrupted_full_committed), encoding="utf-8")
+    with pytest.raises(ValueError, match="overlaps archive"):
+        recovery.read_recovery(store, s5, expires_at=EXPIRES)
     store.path.write_bytes(doc_orig)
 
     # 5. Stale-pending automatic recovery on v3 volume preserves v3 + archived_generations.
@@ -378,6 +387,35 @@ def test_multi_generation_archive_rejects_missing_tampered_partial_overlap_and_m
     assert after_auto[VERSION_FIELD] == 3
     assert len(after_auto[STATE_FIELD]["archived_generations"]) == 2
     assert recovery.read_recovery(store, s1, expires_at=EXPIRES) == r1
+
+    # 6. Archive validation runs outside the shared replay lock for both read and recover.
+    in_tx = [False]
+    orig_tx = store._review_transaction
+    orig_load = recovery._load_and_validate_archives
+    lock_states: list[bool] = []
+
+    def tracked_tx(*args: Any, **kwargs: Any) -> Any:
+        in_tx[0] = True
+        try:
+            return orig_tx(*args, **kwargs)
+        finally:
+            in_tx[0] = False
+
+    def tracked_load(*args: Any, **kwargs: Any) -> Any:
+        lock_states.append(in_tx[0])
+        return orig_load(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_review_transaction", tracked_tx)
+        patch.setattr(recovery, "_load_and_validate_archives", tracked_load)
+        assert recovery.read_recovery(store, s1, expires_at=EXPIRES) == r1
+        clock[0] = 1500.
+        s6 = _pending(store, recovery_id="6" * 32)
+        recovery.recover(
+            store, s6, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
+            archive_full_history=True,
+        )
+    assert lock_states == [False, False]
 
 
 @pytest.mark.parametrize("failure", ["withdrawn", "backwards"])

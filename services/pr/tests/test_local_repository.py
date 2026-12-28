@@ -312,6 +312,21 @@ def test_transition_adapter_archives_and_reads_multiple_recovery_generations(
     assert transition.read_recovery(config, s3, expires_at=expires_at) == r3
 
 
+def test_local_config_parses_without_multigen_core_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery as core_recovery
+
+    monkeypatch.delattr(core_recovery, "is_recovery_archive_filename", raising=False)
+    path, value, _state, _log = configuration(tmp_path)
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and not config.github_snapshot_batches
+    value["repository_cache"]["socket"] = str(Path(value["root"]) / "snapshot-query-recoveries.2.json")
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="collides"):
+        load_service_config(path)
+
+
 def test_local_adoption_rechecks_private_serving_user_root_without_repair(tmp_path: Path) -> None:
     path, _value, _state, log = configuration(tmp_path)
     config = load_service_config(path)
