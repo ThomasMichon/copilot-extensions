@@ -115,8 +115,9 @@ if ($ExecutionDirectory) {
 }
 
 function Resolve-SetupInstallRoot {
-    if ($LaunchSeedNativeRoot -and [IO.Path]::IsPathRooted($LaunchSeedNativeRoot)) {
-        return $LaunchSeedNativeRoot
+    $seedRoot = Get-Variable -Name LaunchSeedNativeRoot -ValueOnly -ErrorAction SilentlyContinue
+    if ($seedRoot -and [IO.Path]::IsPathRooted($seedRoot)) {
+        return $seedRoot
     }
     if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
         return $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT

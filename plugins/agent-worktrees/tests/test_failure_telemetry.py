@@ -184,21 +184,30 @@ def test_daemon_failure_emission_respects_cooldown_and_fails_open(
     failure_telemetry.clear_daemon_cooldowns()
     clock = [100.0]
 
+    # Without explicit off-sweep initialization, emit_daemon_failure is a zero-I/O no-op.
     assert failure_telemetry.emit_daemon_failure(
         "roster_publish", "project_cleanup_pending",
-        cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
+        cooldown_seconds=60.0, monotonic=lambda: clock[0],
+    ) is False
+    assert failure_telemetry._daemon_writer is None
+
+    # Initialize off-sweep with valid retained telemetry.json.
+    assert failure_telemetry.init_daemon_writer(install / "telemetry.json") is not None
+    assert failure_telemetry.emit_daemon_failure(
+        "roster_publish", "project_cleanup_pending",
+        cooldown_seconds=60.0, monotonic=lambda: clock[0],
     ) is True
     # Within cooldown -> suppressed.
     clock[0] = 120.0
     assert failure_telemetry.emit_daemon_failure(
         "roster_publish", "project_cleanup_pending",
-        cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
+        cooldown_seconds=60.0, monotonic=lambda: clock[0],
     ) is False
     # Past cooldown -> emits again.
     clock[0] = 165.0
     assert failure_telemetry.emit_daemon_failure(
         "roster_publish", "project_cleanup_pending",
-        cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
+        cooldown_seconds=60.0, monotonic=lambda: clock[0],
     ) is True
     failure_telemetry.flush_daemon_writer(timeout=5.0)
 
@@ -206,22 +215,13 @@ def test_daemon_failure_emission_respects_cooldown_and_fails_open(
     assert len(rows) == 2
     assert all(r["stage"] == "roster_publish" and r["reason"] == "project_cleanup_pending" for r in rows)
 
-    # Deleting telemetry.json closes the daemon writer once the refresh interval elapses.
-    (install / "telemetry.json").unlink()
-    clock[0] = 240.0
-    assert failure_telemetry.emit_daemon_failure(
-        "roster_publish", "project_cleanup_pending",
-        cooldown_seconds=60.0, config_path=install / "telemetry.json", monotonic=lambda: clock[0],
-    ) is False
-    assert failure_telemetry._daemon_writer is None
-
-    # Unconfigured / missing config fails open and starts no daemon writer thread.
+    # Initializing against missing telemetry.json starts no background writer thread.
     failure_telemetry.clear_daemon_cooldowns()
+    assert failure_telemetry.init_daemon_writer(tmp_path / "missing-telemetry.json") is None
+    assert failure_telemetry._daemon_writer is None
     assert failure_telemetry.emit_daemon_failure(
         "roster_publish", "project_cleanup_pending",
-        config_path=tmp_path / "missing-telemetry.json",
     ) is False
-    assert failure_telemetry._daemon_writer is None
     assert failure_telemetry.emit_retained_event(
         {"kind": "stage", "stage": "roster_publish", "outcome": "failure", "reason": "project_cleanup_pending"},
         config_path=tmp_path / "missing-telemetry.json",

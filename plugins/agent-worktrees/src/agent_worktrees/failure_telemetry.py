@@ -165,44 +165,41 @@ def _drain_and_close_writer(writer: BufferedSink, timeout: float = 0.25) -> None
     writer.join(timeout=max(0.0, min(5.0, timeout)))
 
 
-def _get_daemon_writer(
-    config_path: Path | None, *, now: float, refresh_seconds: float = _DAEMON_CONFIG_REFRESH_S,
+def init_daemon_writer(
+    config_path: Path | None = None,
+    *,
+    refresh_seconds: float = _DAEMON_CONFIG_REFRESH_S,
 ) -> BufferedSink | None:
-    """Return an owned bounded writer ONLY when retained telemetry is opted in.
+    """Initialize the owned bounded daemon writer off the sweep thread.
 
-    Refreshes the opt-in target at most once per ``refresh_seconds`` (or when
-    ``config_path`` changes), closing any stale writer on opt-out or target change.
+    Starts a background ``BufferedSink`` only when retained telemetry is
+    explicitly opted in via ``telemetry.json``. Subsequent configuration checks
+    run exclusively on the background worker thread, never on the caller's sweep.
     """
     global _daemon_writer, _daemon_writer_config, _daemon_writer_target, _daemon_writer_checked_at
+    target = _retained_spool_target(config_path)
     stale_writer: BufferedSink | None = None
     with _daemon_lock:
-        fresh = (
-            _daemon_writer_checked_at is not None
-            and _daemon_writer_config == config_path
-            and (now - _daemon_writer_checked_at) < refresh_seconds
-        )
-        if fresh:
-            if _daemon_writer is not None and not _daemon_writer.closed:
-                return _daemon_writer
-            if _daemon_writer_target is None:
-                return None
-
-        target = _retained_spool_target(config_path)
-        _daemon_writer_config = config_path
-        _daemon_writer_checked_at = now
-        if target == _daemon_writer_target and _daemon_writer is not None and not _daemon_writer.closed:
-            return _daemon_writer
-
         if _daemon_writer is not None and not _daemon_writer.closed:
             stale_writer = _daemon_writer
         _daemon_writer = None
+        _daemon_writer_config = config_path
         _daemon_writer_target = target
+        _daemon_writer_checked_at = time.monotonic()
         if target is not None:
             try:
                 from process_telemetry.buffer import BufferedSink
 
+                state: dict[str, Any] = {"target": target, "checked_at": time.monotonic()}
+
                 def _sink(event: dict[str, Any]) -> None:
-                    _append_projected_to_target(target, event)
+                    now_worker = time.monotonic()
+                    if (now_worker - float(state["checked_at"])) >= refresh_seconds:
+                        state["target"] = _retained_spool_target(config_path)
+                        state["checked_at"] = now_worker
+                    current_target: Path | None = state["target"]
+                    if current_target is not None:
+                        _append_projected_to_target(current_target, event)
 
                 writer = BufferedSink(_sink, capacity=32, batch_size=8, max_bytes=4096)
                 writer.start()
@@ -210,7 +207,6 @@ def _get_daemon_writer(
             except Exception:
                 _daemon_writer = None
         active = _daemon_writer
-
     if stale_writer is not None:
         _drain_and_close_writer(stale_writer, timeout=0.25)
     return active
@@ -222,18 +218,17 @@ def emit_daemon_failure(
     *,
     outcome: str = "failure",
     cooldown_seconds: float = _DEFAULT_DAEMON_COOLDOWN_S,
-    config_path: Path | None = None,
     monotonic: Any = None,
 ) -> bool:
-    """Enqueue one rate-limited daemon failure off the sweep thread; fail open."""
+    """Enqueue one rate-limited daemon failure with zero filesystem I/O on the sweep thread."""
     if stage not in (V1_STAGES | V2_EXTRA_STAGES) or reason not in V2_FAILURE_REASONS:
         return False
     now = time.monotonic() if monotonic is None else float(monotonic())
-    writer = _get_daemon_writer(config_path, now=now)
-    if writer is None:
-        return False
     key = (stage, reason)
     with _daemon_lock:
+        writer = _daemon_writer
+        if writer is None or writer.closed:
+            return False
         last = _daemon_last_emitted.get(key)
         if last is not None and (now - last) < cooldown_seconds:
             return False
