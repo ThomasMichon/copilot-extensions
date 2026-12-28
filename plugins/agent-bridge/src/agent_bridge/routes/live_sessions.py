@@ -77,7 +77,7 @@ from .live_session_shutdown import finish_live_session, router as shutdown_route
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
-from ..live_exact_end_state import live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events
+from ..live_exact_end_state import live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events, register_live_session_fenced
 
 #: A running turn with no activity for longer than this reads as "stalled".
 _TURN_STALL_SECONDS = 90.0
@@ -255,7 +255,7 @@ async def register_live_session(
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     try:
         status = await asyncio.to_thread(
-            db.register_live_session, body.session_id,
+            register_live_session_fenced, db, body.session_id,
             machine=body.machine, cwd=body.cwd, worktree_id=body.worktree_id,
             repo=body.repo, branch=body.branch, pid=body.pid, role=body.role,
             driven_by=body.driven_by,

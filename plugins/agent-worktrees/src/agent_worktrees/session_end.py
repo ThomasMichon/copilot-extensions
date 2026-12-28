@@ -170,6 +170,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         busy = False
                         continue
                     pending_inputs.clear()
+                    if etype in {"assistant.idle", "session.idle"}:
+                        pending_permissions.clear()
                 if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
                     if not subagent:
                         busy = etype in _BUSY_EVENT_TYPES
@@ -218,7 +220,8 @@ def _copilot_still_alive(pid: int, start_time: str) -> bool:
     return locks.process_start_time(pid) == start_time
 
 
-def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any:
+def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any | None:
+    """Resolve the owning worktree repository's ``FinalizeLock``, or ``None`` if unavailable."""
     from . import finalize
 
     try:
@@ -231,8 +234,77 @@ def _finalize_lock_for_record(record: tracking.WorktreeRecord) -> Any:
                 stale_after=3600,
             )
     except Exception:
+        return None
+    return None
+
+
+def _snapshot_restore_state(
+    worktree_id: str, project: str | None,
+) -> tuple[bytes | None, dict[str, Any] | None]:
+    """Capture prior stop marker bytes and last-live snapshot before persisting Stop intent."""
+    effective_project = project or cfg.project_name()
+    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
+    prior_stop: bytes | None = None
+    try:
+        prior_stop = stop_path.read_bytes()
+    except OSError:
+        prior_stop = None
+    prior_live = psmux_restore_store.load_last_live(worktree_id, project=effective_project)
+    return prior_stop, prior_live
+
+
+def _read_stop_marker_bytes(worktree_id: str, project: str | None) -> bytes | None:
+    effective_project = project or cfg.project_name()
+    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
+    try:
+        return stop_path.read_bytes()
+    except OSError:
+        return None
+
+
+def _restore_prior_stop_state(
+    worktree_id: str,
+    project: str | None,
+    *,
+    prior_stop: bytes | None,
+    written_stop: bytes | None,
+    prior_live: dict[str, Any] | None,
+) -> None:
+    """Conditionally roll back our Stop marker and restore last-live snapshot on pre-signal refusal."""
+    import os
+    import tempfile
+
+    effective_project = project or cfg.project_name()
+    stop_path = psmux_restore_store._stop_marker_path(effective_project, worktree_id)
+    try:
+        stop_path.parent.mkdir(parents=True, exist_ok=True)
+        with tracking._RecordLock(stop_path, require_sidecar=True):
+            try:
+                current = stop_path.read_bytes()
+            except OSError:
+                current = None
+            # Only undo if the file still matches the exact marker this call wrote.
+            if written_stop is None or current != written_stop:
+                return
+            if prior_stop is None:
+                stop_path.unlink(missing_ok=True)
+            else:
+                fd, tmp = tempfile.mkstemp(prefix=".stop-restore-", suffix=".tmp", dir=str(stop_path.parent))
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(prior_stop)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, stop_path)
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+        if prior_live is not None:
+            psmux_restore_store.save_last_live(prior_live)
+    except Exception:
         pass
-    return nullcontext()
 
 
 def end_exact_cli_session(
@@ -297,7 +369,19 @@ def end_exact_cli_session(
             dry_run=dry_run,
         )
 
-    lock_cm = nullcontext() if dry_run else _finalize_lock_for_record(initial_rec)
+    if dry_run:
+        lock_cm: Any = nullcontext()
+    else:
+        resolved_lock = _finalize_lock_for_record(initial_rec)
+        if resolved_lock is None:
+            return _fail(
+                "native_end_owner_unavailable",
+                f"Could not resolve lifecycle lock for worktree {worktree_id}",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=False,
+            )
+        lock_cm = resolved_lock
     try:
         with lock_cm:
             return _end_locked(
@@ -427,7 +511,8 @@ def _end_locked(
             dry_run=dry_run,
         )
 
-    if not info.exists:
+    def _confirm_absent_without_mux() -> dict[str, Any]:
+        """Verify strict process absence whenever the mux session is not present."""
         try:
             bound = reclaim.resolve_bound_copilots(
                 worktree_id=worktree_id,
@@ -475,6 +560,9 @@ def _end_locked(
             "pane_id": None,
             "method": "already_gone",
         }
+
+    if not info.exists:
+        return _confirm_absent_without_mux()
 
     def _verify_live_pin(
         expected_pid: int | None = None,
@@ -582,17 +670,7 @@ def _end_locked(
         return err
     assert pin is not None
     if pin.get("already_exited"):
-        return {
-            "ok": True,
-            "dry_run": dry_run,
-            **({"would_end": False} if dry_run else {"ended": True}),
-            "already_gone": True,
-            "worktree_id": worktree_id,
-            "session_id": session_id,
-            "mux_session": mux_name,
-            "pane_id": None,
-            "method": "already_gone",
-        }
+        return _confirm_absent_without_mux()
 
     # Owning-boundary transcript busyness corroboration (NEVER bypassed by force).
     busy_reason = transcript_busy_reason(session_id)
@@ -625,6 +703,8 @@ def _end_locked(
         }
 
     # Generation-scoped Stop intent recorded ONLY after all checks pass under lock.
+    # Snapshot prior recovery state so pre-signal refusal leaves restoration state unchanged.
+    prior_stop, prior_live = _snapshot_restore_state(worktree_id, active_project)
     try:
         psmux_restore_store.record_explicit_stop(
             worktree_id,
@@ -640,6 +720,7 @@ def _end_locked(
             session_id=session_id,
             dry_run=False,
         )
+    written_stop = _read_stop_marker_bytes(worktree_id, active_project)
 
     # Revalidate live target AFTER record_explicit_stop (lock/fsync window) before signaling.
     post_stop_pin, post_stop_err = _verify_live_pin(
@@ -649,6 +730,13 @@ def _end_locked(
         expected_incarnation=incarnation,
     )
     if post_stop_err is not None:
+        _restore_prior_stop_state(
+            worktree_id,
+            active_project,
+            prior_stop=prior_stop,
+            written_stop=written_stop,
+            prior_live=prior_live,
+        )
         return post_stop_err
 
     def _confirmed_gone() -> bool:
@@ -664,6 +752,45 @@ def _end_locked(
                 return True
             time.sleep(0.15)
         return _confirmed_gone()
+
+    def _check_settling_original_pane() -> tuple[bool, dict[str, Any] | None]:
+        """When native Copilot already exited, verify only the original pane is settling."""
+        if _copilot_still_alive(copilot_pid, copilot_start):
+            return False, None
+        cur_info = _observe_mux()
+        if cur_info is None:
+            return True, _fail(
+                "native_end_owner_unavailable",
+                "Mux state could not be verified while pane was settling",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=False,
+            )
+        if not cur_info.exists:
+            return True, None
+        panes = _list_session_panes(mux_name, mux_bin)
+        if panes is None:
+            return True, _fail(
+                "native_end_owner_unavailable",
+                f"Could not inspect settling pane topology for {mux_name}",
+                worktree_id=worktree_id,
+                session_id=session_id,
+                dry_run=False,
+            )
+        if (
+            len(panes) == 1
+            and panes[0]["pane_id"] == pane_id
+            and panes[0]["session_incarnation"] == incarnation
+        ):
+            # Original pane wrapper is still finishing exit; send no further keys and wait.
+            return True, None
+        return True, _fail(
+            "expected_native_mismatch",
+            f"Mux session {mux_name} changed panes after native process exited",
+            worktree_id=worktree_id,
+            session_id=session_id,
+            dry_run=False,
+        )
 
     method = "hard" if force else "graceful"
     if post_stop_pin is not None and post_stop_pin.get("already_exited"):
@@ -681,38 +808,50 @@ def _end_locked(
                 gone = _confirmed_gone()
             else:
                 time.sleep(0.5)
-                recheck, re_err = _verify_live_pin(
-                    expected_pid=copilot_pid,
-                    expected_start=copilot_start,
-                    expected_pane_id=pane_id,
-                    expected_incarnation=incarnation,
-                )
-                if re_err is not None:
-                    return re_err
-                if recheck is not None and recheck.get("already_exited"):
-                    gone = _wait_gone(1.0)
+                native_exited, settle_err = _check_settling_original_pane()
+                if settle_err is not None:
+                    return settle_err
+                if native_exited:
+                    gone = _wait_gone(settle_timeout)
                 else:
-                    assert recheck is not None
-                    pinned_target = str(recheck["pinned_target"])
-                    _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                    first_window = min(1.5, settle_timeout)
-                    gone = _wait_gone(first_window)
-                    if not gone:
-                        recheck2, re_err2 = _verify_live_pin(
-                            expected_pid=copilot_pid,
-                            expected_start=copilot_start,
-                            expected_pane_id=pane_id,
-                            expected_incarnation=incarnation,
-                        )
-                        if re_err2 is not None:
-                            return re_err2
-                        if recheck2 is not None and recheck2.get("already_exited"):
-                            gone = _wait_gone(1.0)
-                        else:
-                            assert recheck2 is not None
-                            pinned_target = str(recheck2["pinned_target"])
-                            _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
-                            gone = _wait_gone(max(settle_timeout - first_window, 0.0))
+                    recheck, re_err = _verify_live_pin(
+                        expected_pid=copilot_pid,
+                        expected_start=copilot_start,
+                        expected_pane_id=pane_id,
+                        expected_incarnation=incarnation,
+                    )
+                    if re_err is not None:
+                        return re_err
+                    if recheck is not None and recheck.get("already_exited"):
+                        gone = _wait_gone(1.0)
+                    else:
+                        assert recheck is not None
+                        pinned_target = str(recheck["pinned_target"])
+                        _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
+                        first_window = min(1.5, settle_timeout)
+                        gone = _wait_gone(first_window)
+                        if not gone:
+                            native_exited2, settle_err2 = _check_settling_original_pane()
+                            if settle_err2 is not None:
+                                return settle_err2
+                            if native_exited2:
+                                gone = _wait_gone(max(settle_timeout - first_window, 0.0))
+                            else:
+                                recheck2, re_err2 = _verify_live_pin(
+                                    expected_pid=copilot_pid,
+                                    expected_start=copilot_start,
+                                    expected_pane_id=pane_id,
+                                    expected_incarnation=incarnation,
+                                )
+                                if re_err2 is not None:
+                                    return re_err2
+                                if recheck2 is not None and recheck2.get("already_exited"):
+                                    gone = _wait_gone(1.0)
+                                else:
+                                    assert recheck2 is not None
+                                    pinned_target = str(recheck2["pinned_target"])
+                                    _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
+                                    gone = _wait_gone(max(settle_timeout - first_window, 0.0))
 
     if not gone:
         return _fail(

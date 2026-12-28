@@ -430,9 +430,17 @@ def test_revalidates_live_target_after_record_explicit_stop_before_signaling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
     state = _wire_live_mux(monkeypatch)
+    real_record_stop = psmux_restore_store.record_explicit_stop
 
-    def attach_during_stop_persist(_wid: str, **_kw: Any) -> None:
+    def attach_during_stop_persist(wid: str, **kw: Any) -> None:
+        real_record_stop(wid, **kw)
         state["clients"] = 1
 
     monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", attach_during_stop_persist)
@@ -450,6 +458,103 @@ def test_revalidates_live_target_after_record_explicit_stop_before_signaling(
     res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
     assert res["ok"] is False
     assert res["code"] == "native_end_attached"
+    # Refused pre-signal retirement rolled back the Stop marker and restored last-live snapshot.
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+    assert not stop_path.exists()
+    restored_live = psmux_restore_store.load_last_live("wt-alpha", project="example")
+    assert restored_live is not None and restored_live["head_session_id"] == "sess-alpha"
+
+
+def test_lock_resolution_failure_refuses_before_stop_write_or_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(session_end, "_finalize_lock_for_record", lambda _rec: None)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal without lifecycle lock")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "native_end_owner_unavailable"
+    assert state["stop_intents"] == []
+
+
+def test_mux_disappearance_before_pin_still_verifies_process_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    _wire_live_mux(monkeypatch)
+    calls = [0]
+
+    def disappearing_mux(wids: list[str], *, strict: bool = False) -> dict[str, sessions.MuxInfo]:
+        calls[0] += 1
+        exists = calls[0] == 1
+        return {w: sessions.MuxInfo(exists=exists, clients=0, observed=True) for w in wids}
+
+    monkeypatch.setattr(sessions, "mux_status_many", disappearing_mux)
+    monkeypatch.setattr(
+        reclaim,
+        "resolve_bound_copilots",
+        lambda **_kw: [{"pid": 4242, "homing": "bare"}],
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha")
+    assert res["ok"] is False
+    assert res["code"] == "native_end_owner_unsupported"
+
+
+def test_permission_clears_on_root_idle_but_persists_across_turn_end_and_nested_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_dir = _seed_record(tmp_path, monkeypatch)
+    events_path = state_dir / "sess-alpha" / "events.jsonl"
+
+    # Permission followed by turn_end or nested sub-agent idle remains busy.
+    events_path.write_text(
+        "\n".join([
+            json.dumps({"type": "session.start"}),
+            json.dumps({"type": "permission.requested", "data": {"requestId": "perm-1"}}),
+            json.dumps({"type": "assistant.turn_end"}),
+            json.dumps({"type": "session.idle", "agentId": "sub-1"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert session_end.transcript_busy_reason("sess-alpha") == "unanswered permission or user input in transcript"
+
+    # Root session.idle clears the permission obligation.
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "session.idle"}) + "\n")
+    assert session_end.transcript_busy_reason("sess-alpha") is None
+
+
+def test_graceful_end_waits_for_settling_original_pane_after_native_exit_without_extra_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    state = _wire_live_mux(monkeypatch)
+    mux_checks = [0]
+
+    def settling_mux(wids: list[str], *, strict: bool = False) -> dict[str, sessions.MuxInfo]:
+        mux_checks[0] += 1
+        # After Ctrl-C #1 kills native Copilot, the original pane lingers for 2 checks then closes.
+        if not state["alive"] and mux_checks[0] >= 5:
+            state["exists"] = False
+        return {w: sessions.MuxInfo(exists=state["exists"], clients=0, observed=True) for w in wids}
+
+    monkeypatch.setattr(sessions, "mux_status_many", settling_mux)
+
+    def first_ctrl_c_exits_native(target: str, _mux_bin: str, keys: str) -> bool:
+        state["sent_keys"].append((target, keys))
+        state["alive"] = False  # Copilot exits immediately; pane wrapper settles slightly later.
+        return True
+
+    monkeypatch.setattr(session_end, "_mux_send_keys_pinned", first_ctrl_c_exits_native)
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", settle_timeout=2.0)
+    assert res["ok"] is True
+    assert res["method"] == "graceful"
+    assert len(state["sent_keys"]) == 1
 
 
 def test_lazy_cli_dispatch_invokes_end_session_cleanly(

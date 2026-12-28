@@ -835,3 +835,111 @@ def test_long_poll_wakeup_and_inflight_poll_coordinate_with_retirement_fence(
         assert poll_calls[0] == 1
 
     asyncio.run(exercise_wakeup())
+
+
+def test_admitted_registration_waits_and_refuses_when_retirement_fence_activates(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    _register_live(tmp_db, session_id="s-reg", worktree_id="wt-reg", turn_state="idle")
+    app = _make_app(tmp_db)
+    monkeypatch.setattr(
+        live_end,
+        "_invoke_worktrees_end_session",
+        AsyncMock(return_value={"ok": True, "dry_run": False, "ended": True, "already_gone": False, "method": "graceful"}),
+    )
+
+    # An already-admitted registration thread holding live_registration_guard drains before stop
+    # reads the snapshot, and any registration arriving after fence activation is refused with 409
+    # without recreating the stopped row.
+    reg_entered = threading.Event()
+    release_reg = threading.Event()
+    real_register = tmp_db.register_live_session
+
+    def delayed_register(sid: str, **kw: Any) -> str:
+        reg_entered.set()
+        release_reg.wait(2.0)
+        return real_register(sid, **kw)
+
+    monkeypatch.setattr(tmp_db, "register_live_session", delayed_register)
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            reg_task = asyncio.create_task(
+                api.post(
+                    "/api/v1/live-sessions",
+                    json={"session_id": "s-reg", "worktree_id": "wt-reg", "pid": 12345, "process_started_at": 1700000000.0},
+                )
+            )
+            while not reg_entered.is_set():
+                await asyncio.sleep(0.01)
+            stop_task = asyncio.create_task(
+                api.post(
+                    "/api/v1/live-sessions/s-reg/stop/exact",
+                    json={"worktree_id": "wt-reg"},
+                )
+            )
+            await asyncio.sleep(0.05)
+            # While stop is active/draining, a second registration attempt must fail with 409.
+            raced_reg = await api.post(
+                "/api/v1/live-sessions",
+                json={"session_id": "s-reg", "worktree_id": "wt-reg"},
+            )
+            assert raced_reg.status_code == 409
+            assert raced_reg.json()["detail"]["code"] == "session_teardown_active"
+
+            release_reg.set()
+            reg_resp = await asyncio.wait_for(reg_task, 2.0)
+            assert reg_resp.status_code == 200
+            stop_resp = await asyncio.wait_for(stop_task, 2.0)
+            assert stop_resp.status_code == 200
+            assert stop_resp.json()["status"] == "stopped"
+            assert live_state.get_live_session_exact(tmp_db, "s-reg") is None
+
+    asyncio.run(exercise())
+
+
+def test_subagent_tracker_skips_unrelated_events_clears_on_shutdown_and_root_idle_clears_permission(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    _register_live(tmp_db, session_id="s-mem", worktree_id="wt-mem", turn_state="idle")
+    app = _make_app(tmp_db)
+    with TestClient(app) as api:
+        # Ordinary non-subagent events do not allocate per-session seen-ID buffers.
+        api.post(
+            "/api/v1/live-sessions/s-mem/events",
+            json={"events": [{"id": "ord-1", "type": "assistant.message", "data": {"content": "hi"}}]},
+        )
+        assert "s-mem" not in live_state._SEEN_SUBAGENT_EVENT_IDS
+
+        # Sub-agent event is tracked, then cleared completely on ordinary /shutdown deregistration.
+        api.post(
+            "/api/v1/live-sessions/s-mem/events",
+            json={"events": [{"id": "sub-ev-1", "type": "subagent.started", "agentId": "bg-mem"}]},
+        )
+        assert live_state.active_live_subagents("s-mem") == ["bg-mem"]
+        shut = api.post("/api/v1/live-sessions/s-mem/shutdown", json={})
+        assert shut.status_code == 200
+        assert live_state.active_live_subagents("s-mem") == []
+        assert "s-mem" not in live_state._SEEN_SUBAGENT_EVENT_IDS
+
+    # Root session.idle clears pending permission while turn_end and nested idle preserve it.
+    tx_dir = tmp_path / "session-state" / "s-mem"
+    tx_dir.mkdir(parents=True, exist_ok=True)
+    events_path = tx_dir / "events.jsonl"
+    events_path.write_text(
+        "\n".join([
+            json.dumps({"type": "session.start"}),
+            json.dumps({"type": "permission.requested", "data": {"requestId": "perm-2"}}),
+            json.dumps({"type": "assistant.turn_end"}),
+            json.dumps({"type": "assistant.idle", "agentId": "nested-sub"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert live_state.transcript_busy_reason("s-mem") == "unanswered permission or user input in transcript"
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "assistant.idle"}) + "\n")
+    assert live_state.transcript_busy_reason("s-mem") is None

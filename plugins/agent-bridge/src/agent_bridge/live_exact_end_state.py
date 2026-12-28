@@ -26,12 +26,21 @@ _SESSION_FENCES: dict[str, int] = {}
 _WORKTREE_FENCES: dict[str, int] = {}
 _CUSTODY_LOCKS_GUARD = threading.Lock()
 _CUSTODY_LOCKS: dict[str, threading.RLock] = {}
+_REG_LOCKS_GUARD = threading.Lock()
+_REG_SESSION_LOCKS: dict[str, threading.RLock] = {}
+_REG_WORKTREE_LOCKS: dict[str, threading.RLock] = {}
 
 _SUBAGENT_LOCK = threading.Lock()
 _ACTIVE_SUBAGENTS: dict[str, set[str]] = {}
 _SEEN_SUBAGENT_EVENT_IDS: dict[str, set[str]] = {}
 _SEEN_SUBAGENT_ORDER: dict[str, list[str]] = {}
 _MAX_SEEN_SUBAGENT_IDS = 4096
+_SUBAGENT_TRACKED_TYPES = frozenset({
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
+    "session.shutdown",
+})
 
 _BUSY_EVENT_TYPES = frozenset({
     "user.message",
@@ -110,6 +119,42 @@ def live_inbox_custody_guard(session_id: str) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def live_registration_guard(session_id: str | None, worktree_id: str | None) -> Iterator[None]:
+    """Coordinate live-session registration writes with retirement fence activation."""
+    # Acquire worktree lock before session lock consistently across callers to prevent deadlock.
+    wt_lock: threading.RLock | None = None
+    sess_lock: threading.RLock | None = None
+    with _REG_LOCKS_GUARD:
+        if worktree_id:
+            wt_lock = _REG_WORKTREE_LOCKS.get(worktree_id)
+            if wt_lock is None:
+                wt_lock = threading.RLock()
+                _REG_WORKTREE_LOCKS[worktree_id] = wt_lock
+        if session_id:
+            sess_lock = _REG_SESSION_LOCKS.get(session_id)
+            if sess_lock is None:
+                sess_lock = threading.RLock()
+                _REG_SESSION_LOCKS[session_id] = sess_lock
+    with contextlib.ExitStack() as stack:
+        if wt_lock is not None:
+            stack.enter_context(wt_lock)
+        if sess_lock is not None:
+            stack.enter_context(sess_lock)
+        yield
+
+
+def register_live_session_fenced(
+    db: Database, session_id: str, **kwargs: Any,
+) -> str:
+    """Run ``db.register_live_session`` coordinated with active retirement fences."""
+    worktree_id = kwargs.get("worktree_id")
+    wt_str = worktree_id if isinstance(worktree_id, str) and worktree_id else None
+    with live_registration_guard(session_id, wt_str):
+        raise_if_live_end_fenced(session_id=session_id, worktree_id=wt_str)
+        return db.register_live_session(session_id, **kwargs)
+
+
 def record_live_subagent_events(
     session_id: str,
     raw_events: list[dict[str, Any]],
@@ -119,15 +164,24 @@ def record_live_subagent_events(
     """Track active background sub-agents observed on represented SDK event batches."""
     if not session_id or not raw_events:
         return
+    relevant = [ev for ev in raw_events if ev.get("type") in _SUBAGENT_TRACKED_TYPES]
+    if not relevant:
+        return
     with _SUBAGENT_LOCK:
         active = _ACTIVE_SUBAGENTS.get(session_id)
-        seen = _SEEN_SUBAGENT_EVENT_IDS.setdefault(session_id, set())
-        order = _SEEN_SUBAGENT_ORDER.setdefault(session_id, [])
-        for ev in raw_events:
+        seen = _SEEN_SUBAGENT_EVENT_IDS.get(session_id)
+        order = _SEEN_SUBAGENT_ORDER.get(session_id)
+        for ev in relevant:
             eid = ev.get("id")
             if isinstance(eid, str) and eid:
-                if eid in already_seen or eid in seen:
+                if eid in already_seen or (seen is not None and eid in seen):
                     continue
+                if seen is None:
+                    seen = set()
+                    _SEEN_SUBAGENT_EVENT_IDS[session_id] = seen
+                if order is None:
+                    order = []
+                    _SEEN_SUBAGENT_ORDER[session_id] = order
                 seen.add(eid)
                 order.append(eid)
                 while len(order) > _MAX_SEEN_SUBAGENT_IDS:
@@ -154,7 +208,11 @@ def record_live_subagent_events(
                     active = None
             elif etype == "session.shutdown" and not subagent:
                 _ACTIVE_SUBAGENTS.pop(session_id, None)
+                _SEEN_SUBAGENT_EVENT_IDS.pop(session_id, None)
+                _SEEN_SUBAGENT_ORDER.pop(session_id, None)
                 active = None
+                seen = None
+                order = None
 
 
 def active_live_subagents(session_id: str) -> list[str]:
@@ -355,6 +413,8 @@ def transcript_busy_reason(session_id: str, *, state_dir: Path | None = None) ->
                         busy = False
                         continue
                     pending_inputs.clear()
+                    if etype in {"assistant.idle", "session.idle"}:
+                        pending_permissions.clear()
                 if etype in _BUSY_EVENT_TYPES or etype in _SETTLED_EVENT_TYPES:
                     if not subagent:
                         busy = etype in _BUSY_EVENT_TYPES

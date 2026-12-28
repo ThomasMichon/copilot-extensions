@@ -25,6 +25,7 @@ from .live_exact_end_state import (
     live_custody_and_inflight_check,
     live_end_fence_scope,
     live_inbox_custody_guard,
+    live_registration_guard,
     retire_live_session_exact,
     transcript_busy_reason,
 )
@@ -328,7 +329,7 @@ async def _invoke_worktrees_end_session(
     }
 
 
-def _check_busy_and_idle(
+async def _check_busy_and_idle(
     request: Request,
     db: Database,
     row: dict[str, Any],
@@ -337,6 +338,7 @@ def _check_busy_and_idle(
     if_idle: bool,
     verb: Literal["end", "stop"],
     now: float,
+    deadline: float,
 ) -> None:
     """Enforce live-use and ``--if-idle`` quiescence (busy/stale checks NEVER bypassed by force)."""
     status = str(row.get("status") or "")
@@ -389,7 +391,24 @@ def _check_busy_and_idle(
             f"Session {session_id} has an active turn in progress",
         )
 
-    busy_transcript = transcript_busy_reason(session_id)
+    rem = deadline - asyncio.get_running_loop().time()
+    if rem <= 0:
+        raise _refuse(
+            verb,
+            "native_end_lifecycle_busy",
+            f"Request deadline expired before transcript verification for {session_id}",
+        )
+    try:
+        busy_transcript = await asyncio.wait_for(
+            asyncio.to_thread(transcript_busy_reason, session_id),
+            timeout=rem,
+        )
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise _refuse(
+            verb,
+            "native_end_lifecycle_busy",
+            f"Transcript verification timed out for {session_id}",
+        ) from exc
     if busy_transcript is not None:
         raise _refuse(
             verb,
@@ -447,9 +466,16 @@ async def _retire_live_exact(
 
         if not dry_run:
             stack.enter_context(live_end_fence_scope(session_id, worktree_id))
+            # Drain any already-admitted registration write before reading the retirement snapshot.
+            def _read_after_reg_drain() -> dict[str, Any] | None:
+                with live_registration_guard(session_id, worktree_id):
+                    return get_live_session_exact(db, session_id)
+
+            row = await asyncio.to_thread(_read_after_reg_drain)
+        else:
+            row = get_live_session_exact(db, session_id)
 
         now = time.time()
-        row = get_live_session_exact(db, session_id)
         if row is None or str(row.get("status") or "") in {"expired", "taken-over"}:
             raise _refuse(
                 verb,
@@ -505,8 +531,8 @@ async def _retire_live_exact(
             if managed_host_err is not None:
                 raise _refuse(verb, "native_end_custody_held", managed_host_err)
 
-        _check_busy_and_idle(
-            request, db, row, session_id, if_idle=if_idle, verb=verb, now=now,
+        await _check_busy_and_idle(
+            request, db, row, session_id, if_idle=if_idle, verb=verb, now=now, deadline=deadline,
         )
 
         standalone_hosts, host_obs_complete = await asyncio.to_thread(
