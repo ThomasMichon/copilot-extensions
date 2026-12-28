@@ -559,7 +559,9 @@ def test_bridge_source_app_builds_with_transport_and_receiving_assets(
     relocated = tmp_path / "relocated-bridge"
     emitted_bridge.rename(relocated)
     candidate.rename(tmp_path / "concealed")
-    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     monkeypatch.chdir(relocated)
@@ -573,11 +575,12 @@ def test_bridge_source_app_builds_with_transport_and_receiving_assets(
             "agent_remote_driver/bridge_extension/native-connector.mjs",
             "ssh_manager/__init__.py",
         } <= names
-        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
         assert any(name.endswith("/share/copilot-extensions/agent_bridge/readiness-isolation.json") for name in names)
         metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
         requirements = archive.read(metadata).decode().splitlines()
         assert "Requires-Dist: agent-procutil[metrics]" in requirements
+        assert "Requires-Dist: agent-repository-policy" in requirements
         assert not any(row.startswith("Requires-Dist: agent-machine-transport") for row in requirements)
 
 
@@ -639,7 +642,7 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
         import source_application_embedding
 
         monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
-        monkeypatch.setattr(source_application_embedding, "_installer_source_closure", lambda _libraries: set())
+        monkeypatch.setattr(source_application_embedding, "_retained_source_closure", lambda *_args: set())
     emitted: Path = request.getfixturevalue(emitter)
     relocated = tmp_path / emitted.name
     emitted.rename(relocated)
@@ -702,6 +705,24 @@ def _assert_staged_bridge_lifecycle(
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str, str]) -> None:
+    result = processes.run(
+        [str(slot / ".venv/bin/python"), "-I", "-c", (
+            "from pathlib import Path; from zipfile import ZipFile; "
+            "from agent_bridge.portable_policy import policy_sources; "
+            "from agent_bridge.session_host.bundle import build_session_host_bundle; "
+            "policy = dict(policy_sources()); "
+            "bundle, _ = build_session_host_bundle(Path('bundles')); "
+            "archive = ZipFile(bundle); "
+            "assert all(archive.read(name) == data for name, data in policy.items()); "
+            "assert policy['licenses/agent-repository-policy-0.txt']; "
+            "assert policy['licenses/PyYAML-0.txt']"
+        )],
+        cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(("name", "emitter", "selector_var"), [
@@ -767,6 +788,7 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
     else:
         assert name in launched.stdout
     if name == "agent-bridge":
+        _assert_staged_bridge_bundles(slot, home, environment)
         _assert_staged_bridge_lifecycle(slot, home, environment, tmp_path)
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
