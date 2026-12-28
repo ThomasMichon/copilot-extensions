@@ -67,11 +67,12 @@ def _read_workspace_cwd(session_id: str, *, session_state_dir: Path | None = Non
 
 
 def _iter_project_scopes(
-    active_project: str | None,
+    target_project: str | None,
 ) -> list[tuple[str | None, Path, list[tuple[str, str]]]]:
     """Collect ``(project, tracking_dir, [(repo_name, anchor), ...])`` without mutating active project."""
     scopes: list[tuple[str | None, Path, list[tuple[str, str]]]] = []
     seen_dirs: set[str] = set()
+    seen_projects: set[str] = set()
 
     def _anchors_for_config(config_obj: cfg.Config | None) -> list[tuple[str, str]]:
         if config_obj is None:
@@ -83,18 +84,53 @@ def _iter_project_scopes(
                 anchors.append((repo_name, anchor.strip()))
         return anchors
 
+    def _add_named_project(project_name: str, *, tdir_override: Path | None = None) -> None:
+        if project_name in seen_projects:
+            return
+        try:
+            tdir = tdir_override if tdir_override is not None else (cfg.project_dir(project_name) / "worktrees")
+            key = _normalize_path(str(tdir))
+        except Exception:
+            return
+        proj_cfg: cfg.Config | None = None
+        try:
+            proj_cfg = cfg.load_project_config(project_name)
+        except Exception:
+            try:
+                proj_cfg = cfg.load_config(project=project_name)
+            except Exception:
+                proj_cfg = None
+        anchors = _anchors_for_config(proj_cfg)
+        if key in seen_dirs:
+            # Still preserve distinct project anchors if tracking dirs alias in synthetic fixtures.
+            if anchors:
+                scopes.append((project_name, tdir, anchors))
+            seen_projects.add(project_name)
+            return
+        seen_dirs.add(key)
+        seen_projects.add(project_name)
+        scopes.append((project_name, tdir, anchors))
+
+    ambient_project = cfg.active_project()
     try:
-        active_dir = cfg.tracking_dir()
-        active_key = _normalize_path(str(active_dir))
+        ambient_dir = cfg.tracking_dir()
+    except Exception:
+        ambient_dir = None
+
+    if ambient_project:
+        _add_named_project(ambient_project, tdir_override=ambient_dir)
+    elif ambient_dir is not None:
+        active_key = _normalize_path(str(ambient_dir))
         seen_dirs.add(active_key)
         active_cfg: cfg.Config | None = None
         try:
-            active_cfg = cfg.load_config(project=active_project)
+            active_cfg = cfg.load_config(project=None)
         except Exception:
             active_cfg = None
-        scopes.append((active_project, active_dir, _anchors_for_config(active_cfg)))
-    except Exception:
-        pass
+        scopes.append((None, ambient_dir, _anchors_for_config(active_cfg)))
+
+    if target_project:
+        _add_named_project(target_project)
 
     try:
         registry = inst.read_projects_registry()
@@ -103,22 +139,8 @@ def _iter_project_scopes(
         projects = None
     if isinstance(projects, dict):
         for project_name in projects:
-            if not isinstance(project_name, str) or not project_name:
-                continue
-            try:
-                tdir = cfg.project_dir(project_name) / "worktrees"
-                key = _normalize_path(str(tdir))
-            except Exception:
-                continue
-            if key in seen_dirs:
-                continue
-            seen_dirs.add(key)
-            proj_cfg: cfg.Config | None = None
-            try:
-                proj_cfg = cfg.load_project_config(project_name)
-            except Exception:
-                proj_cfg = None
-            scopes.append((project_name, tdir, _anchors_for_config(proj_cfg)))
+            if isinstance(project_name, str) and project_name:
+                _add_named_project(project_name)
     return scopes
 
 
@@ -180,6 +202,13 @@ def build_ownership_snapshot(
         active_dir_key = f"{_normalize_path(str(tdir))}:{mtime}"
     except Exception:
         active_dir_key = ""
+    if active_project and active_project != cfg.active_project():
+        try:
+            target_tdir = cfg.project_dir(active_project) / "worktrees"
+            tmtime = target_tdir.stat().st_mtime_ns if target_tdir.exists() else 0
+            active_dir_key = f"{active_dir_key}|tgt:{_normalize_path(str(target_tdir))}:{tmtime}"
+        except Exception:
+            pass
     try:
         reg_path = cfg.install_dir() / "projects.yaml"
         reg_mtime = reg_path.stat().st_mtime_ns if reg_path.exists() else 0

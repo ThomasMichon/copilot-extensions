@@ -770,3 +770,53 @@ def test_main_cli_explicit_project_bind_from_home_preserves_pre_routing_cwd(
     rc = m.cmd_bind_session(_bind_args(worktree_id="wt-a", session_id="sess-from-home"))
     assert rc == 0
     assert load_record(workspace_env["tracking"] / "wt-a.yaml").resolved_head_session == "sess-from-home"
+
+
+def test_cross_project_target_preserves_ambient_project_anchor_rejection(
+    workspace_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    anchor_a = workspace_env["anchor"]
+    anchor_b = tmp_path / "repo-b"
+    wt_b_dir = tmp_path / "repo-b.worktrees" / "wt-proj-b"
+    proj_b_tracking = tmp_path / "proj-b" / "worktrees"
+    for directory in (anchor_b, wt_b_dir, proj_b_tracking):
+        directory.mkdir(parents=True, exist_ok=True)
+    _save_record(proj_b_tracking, "wt-proj-b", wt_b_dir, repo="project-b")
+
+    orig_project_dir = cfg.project_dir
+
+    def _project_dir(name: str | None = None) -> Path:
+        if name == "project-b":
+            return proj_b_tracking.parent
+        return orig_project_dir(name)
+
+    def _load_proj_cfg(name: str, **_kwargs: Any) -> cfg.Config:
+        if name == "project-b":
+            return cfg.Config(
+                srcroot=str(tmp_path), machine="test", platform=cfg.detect_platform(),
+                repo_name="project-b",
+                repos={"project-b": cfg.RepoConfig(anchor=str(anchor_b), worktree_root=str(wt_b_dir.parent))},
+            )
+        return cfg.Config(
+            srcroot=str(tmp_path), machine="test", platform=cfg.detect_platform(),
+            repo_name="test-project",
+            repos={"test-project": cfg.RepoConfig(anchor=str(anchor_a), worktree_root=str(workspace_env["wt_a"].parent))},
+        )
+
+    monkeypatch.setattr(cfg, "project_dir", _project_dir)
+    monkeypatch.setattr(cfg, "load_project_config", _load_proj_cfg)
+    monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda wid: proj_b_tracking if wid == "wt-proj-b" else workspace_env["tracking"])
+    cfg.set_active_project("test-project")
+    session_cwd_guard.invalidate_ownership_snapshot_cache()
+
+    _write_workspace(workspace_env["session_state"], "sess-in-anchor-a", anchor_a)
+    refusal = session_cwd_guard.check_registration_admission(
+        session_id="sess-in-anchor-a",
+        worktree_id="wt-proj-b",
+        cwd=str(wt_b_dir),
+        selector_kind="explicit",
+        session_state_dir=workspace_env["session_state"],
+    )
+    assert refusal is not None and "repository anchor for 'test-project'" in refusal
