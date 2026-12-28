@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from . import self_update as _self_update
+from . import self_update_tasks as _self_update_tasks
+from .scheduler_retirement import windows_definition_owned
 from .self_update_types import CommandResult
 from .resources import (
     ResolvedResource,
@@ -146,6 +148,29 @@ class SelfUpdateResourceHandler(ResourceHandler):
                     detail=f"would refresh the {backend_label} definition",
                 )
             if (not desired_present) and task.present:
+                if ctx.platform == "windows" and not windows_definition_owned(
+                    "self",
+                    _self_update_tasks,
+                    task,
+                    resolved.id,
+                    home=ctx.home,
+                    machine=ctx.machine,
+                    expected_user=task.observed_user,
+                    allow_unscoped=True,
+                ):
+                    detail = (
+                        f"existing {backend_label} does not match an owned definition for this "
+                        "machine and would be preserved"
+                    )
+                    return ResourceResult(
+                        self.TYPE,
+                        resolved.id,
+                        False,
+                        True,
+                        "blocked",
+                        detail=detail,
+                        blocked_reason=detail,
+                    )
                 return ResourceResult(
                     self.TYPE,
                     resolved.id,

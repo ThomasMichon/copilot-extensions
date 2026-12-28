@@ -324,3 +324,36 @@ def test_native_renderer_selector_inference(
         retirement.inspect_linux_definition(
             "self", self_update_tasks, "sweep", home=home, machine="other",
         )
+
+
+@pytest.mark.parametrize("stored_machine,allowed", [("box-1", True), (None, True), ("other-box", False)])
+@pytest.mark.parametrize("environment", [True, False])
+def test_linux_opt_out_allows_legacy_unscoped_but_rejects_other_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_machine: str | None,
+    allowed: bool,
+    environment: bool,
+) -> None:
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="linux"))
+    body = self_update_tasks.render_linux_service_unit("sweep", home=tmp_path, machine=stored_machine)
+    if not environment:
+        body = "".join(
+            line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
+        )
+    directory = self_update_tasks._linux_unit_dir(tmp_path)
+    directory.mkdir(parents=True)
+    self_update_tasks._linux_service_unit_path("sweep", tmp_path).write_bytes(body.encode("utf-8"))
+    self_update_tasks._linux_timer_unit_path("sweep", tmp_path).write_bytes(
+        self_update_tasks.render_linux_timer_unit("sweep").encode("utf-8"),
+    )
+    if allowed:
+        assert retirement.inspect_linux_definition(
+            "self", self_update_tasks, "sweep", home=tmp_path, machine="box-1", allow_unscoped=True,
+        ) == (True, directory, body)
+    else:
+        with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+            retirement.inspect_linux_definition(
+                "self", self_update_tasks, "sweep", home=tmp_path, machine="box-1",
+                allow_unscoped=True,
+            )

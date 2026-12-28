@@ -1955,7 +1955,7 @@ def apply_resources(
     resource_types: frozenset[str] | None = None,
 ) -> list[ResourceResult]:
     """Apply every resolved resource (optionally filtered by ``only``)."""
-    if ctx.machine is None and machine:
+    if machine and ctx.machine != machine:
         ctx = replace(ctx, machine=machine)
     resolved, _ = resolve_resources(packages, machine, plat)
     overlapping = conflicting_git_config_files(resolved, ctx)

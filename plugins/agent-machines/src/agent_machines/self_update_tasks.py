@@ -326,7 +326,7 @@ Enable-ScheduledTask -TaskName {_ps_literal(task_name)} -TaskPath '\\' -ErrorAct
 
 def unregister_scheduled_task(
     tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None],
-    home: Path | None = None, machine: str | None = None,
+    home: Path | None = None, machine: str | None = None, allow_unscoped: bool = False,
 ) -> CommandOutcome:
     tasks = _modules[__name__]
     snapshot = query_scheduled_task(
@@ -334,9 +334,10 @@ def unregister_scheduled_task(
     )
     require_windows_retirement(
         "self", snapshot, tier, home=home, machine=machine, expected_user=snapshot.observed_user,
+        allow_unscoped=allow_unscoped,
     )
     script = windows_retirement_script(
-        "self", tasks, tier, snapshot, home=home, machine=machine,
+        "self", tasks, tier, snapshot, home=home, machine=machine, allow_unscoped=allow_unscoped,
     )
     return _run_powershell(
         script, runner=runner, resolve_binary=resolve_binary, timeout=180, mutation=True,
@@ -531,10 +532,13 @@ def unregister_systemd_timer(
     resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> CommandOutcome:
     from .linux_scheduler_retirement import retire_linux_scheduler
 
-    return retire_linux_scheduler("self", tier, home=home, machine=machine)
+    return retire_linux_scheduler(
+        "self", tier, home=home, machine=machine, allow_unscoped=allow_unscoped,
+    )
 
 
 def _reconcile_linux_timer(
@@ -581,6 +585,7 @@ def _reconcile_linux_timer(
             )
         removed = unregister_systemd_timer(
             tier, runner=runner, resolve_binary=resolve_binary, home=home, machine=machine,
+            allow_unscoped=True,
         )
         changed = bool(getattr(removed, "changed", True))
         if removed.returncode != 0:
@@ -796,7 +801,7 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
             )
         require_windows_retirement(
             "self", snapshot, tier, home=home, machine=machine,
-            expected_user=snapshot.observed_user,
+            expected_user=snapshot.observed_user, allow_unscoped=True,
         )
         if not snapshot.present:
             record_task_config(
@@ -812,6 +817,7 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
             )
         removed = unregister_scheduled_task(
             tier, runner=runner, resolve_binary=resolve_binary, home=home, machine=machine,
+            allow_unscoped=True,
         )
         changed = (
             removed.returncode == 0

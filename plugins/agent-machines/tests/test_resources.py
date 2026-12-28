@@ -2396,15 +2396,14 @@ def test_self_update_resource_passes_machine_to_linux_scheduler(
     monkeypatch.setattr(self_update_tasks, "query_systemd_timer", query)
     monkeypatch.setattr(self_update_tasks, "register_systemd_timer", register)
     ctx = ResourceContext(tmp_path, {}, plat, runner=FakeRunner(), machine=context_machine)
-    machine = context_machine or "box-1"
 
     preview, = apply_resources([pkg], "box-1", plat, ctx, dry_run=True)
     assert preview.action == "install" and preview.changed
-    assert calls == [("query", machine)]
+    assert calls == [("query", "box-1")]
 
     applied, = apply_resources([pkg], "box-1", plat, ctx, dry_run=False)
     assert applied.action == "install" and applied.changed
-    assert calls == [("query", machine), ("query", machine), ("register", machine)]
+    assert calls == [("query", "box-1"), ("query", "box-1"), ("register", "box-1")]
     assert ctx.machine == context_machine
 
     resolved, _ = resolve_resources([pkg], "box-1", plat)

@@ -434,6 +434,81 @@ def test_restore_preserves_windows_self_update_machine(
     assert run_restore(dry_run=True)["changed"] is False
 
 
+@pytest.mark.parametrize(
+    "old_machine,state,expected_remove",
+    [
+        ("box-1", "Ready", True),
+        (None, "Ready", True),
+        ("other-box", "Ready", False),
+        (None, "Running", False),
+    ],
+    ids=["matching", "legacy-unscoped", "other-machine", "legacy-running"],
+)
+def test_restore_absent_windows_self_update_machine_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_machine: str | None,
+    state: str,
+    expected_remove: bool,
+) -> None:
+    machine = "box-1"
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    calls: list[str] = []
+    runner = windows_runner(self_windows_payload(tmp_path, old_machine, state=state), calls)
+    monkeypatch.setattr(resources, "subprocess", SimpleNamespace(run=runner))
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, manage={},
+                resources=[{"type": "self-update", "tier": "sweep", "state": "absent"}],
+            ),
+        ),
+        source_repo="example",
+    )
+
+    def run_restore(dry_run: bool) -> dict[str, Any]:
+        payload = restore_result_to_dict(restore(
+            [package], machine, dry_run=dry_run, plat="windows", home=tmp_path,
+            only=["self-update:sweep"],
+        ))
+        outcome, = payload["resources"]
+        assert isinstance(outcome, dict)
+        return outcome
+
+    preview = run_restore(dry_run=True)
+    if old_machine == "other-box":
+        assert preview["changed"] is False
+        assert preview["action"] == "blocked"
+        assert preview["status"] == "blocked"
+        assert "preserved" in preview["detail"]
+    else:
+        assert preview["changed"] is True
+        assert preview["action"] == "uninstall"
+        assert "would remove" in preview["detail"]
+    assert not any("Unregister-ScheduledTask" in script for script in calls)
+
+    applied = run_restore(dry_run=False)
+    removals = [script for script in calls if "Unregister-ScheduledTask" in script]
+    if expected_remove:
+        assert applied["changed"] is True
+        assert applied["action"] == "uninstall"
+        assert applied["status"] == "changed"
+        assert len(removals) == 1
+        assert run_restore(dry_run=True)["changed"] is False
+    else:
+        assert applied["changed"] is False
+        assert len(removals) == 0
+        if state == "Running":
+            assert applied["status"] == "deferred"
+        else:
+            assert applied["action"] == "error"
+            assert applied["status"] == "error"
+
+
 @pytest.mark.parametrize("old,new", [("old-box", "new-box"), ("old-box", None), (None, "new-box")])
 @pytest.mark.parametrize("direct", [False, True])
 def test_self_registration_windows_rebinds_exact_owned_inactive_definition(
