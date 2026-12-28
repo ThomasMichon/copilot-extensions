@@ -592,8 +592,34 @@ def _end_locked(
         )
     written_stop = read_stop_marker_bytes(worktree_id, active_project)
 
-    # Revalidate live target AND obligations AFTER record_explicit_stop (lock/fsync window)
-    # before signaling; roll back Stop intent on any pre-signal refusal.
+    # Revalidate custody, transcript obligations, and THEN live pane identity
+    # immediately before signaling; roll back Stop intent on any pre-signal refusal.
+    _fresh_rec, post_custody_err = _load_and_check_record_custody()
+    if post_custody_err is not None:
+        restore_prior_stop_state(
+            worktree_id,
+            active_project,
+            prior_stop=prior_stop,
+            written_stop=written_stop,
+            prior_live=prior_live,
+        )
+        return post_custody_err
+    post_busy = transcript_fold.refresh()
+    if post_busy is not None:
+        restore_prior_stop_state(
+            worktree_id,
+            active_project,
+            prior_stop=prior_stop,
+            written_stop=written_stop,
+            prior_live=prior_live,
+        )
+        return _fail(
+            "native_end_busy",
+            f"Session {session_id} became busy before signaling ({post_busy})",
+            worktree_id=worktree_id,
+            session_id=session_id,
+            dry_run=False,
+        )
     post_stop_pin, post_stop_err = _verify_live_pin(
         expected_pid=copilot_pid,
         expected_start=copilot_start,
@@ -609,33 +635,6 @@ def _end_locked(
             prior_live=prior_live,
         )
         return post_stop_err
-    if not (post_stop_pin is not None and post_stop_pin.get("already_exited")):
-        _fresh_rec, post_custody_err = _load_and_check_record_custody()
-        if post_custody_err is not None:
-            restore_prior_stop_state(
-                worktree_id,
-                active_project,
-                prior_stop=prior_stop,
-                written_stop=written_stop,
-                prior_live=prior_live,
-            )
-            return post_custody_err
-        post_busy = transcript_fold.refresh()
-        if post_busy is not None:
-            restore_prior_stop_state(
-                worktree_id,
-                active_project,
-                prior_stop=prior_stop,
-                written_stop=written_stop,
-                prior_live=prior_live,
-            )
-            return _fail(
-                "native_end_busy",
-                f"Session {session_id} became busy before signaling ({post_busy})",
-                worktree_id=worktree_id,
-                session_id=session_id,
-                dry_run=False,
-            )
 
     def _confirmed_gone() -> bool:
         cur = _observe_mux()
@@ -712,6 +711,18 @@ def _end_locked(
                 if native_exited:
                     gone = _wait_gone(settle_timeout)
                 else:
+                    _r2, mid_custody_err = _load_and_check_record_custody()
+                    if mid_custody_err is not None:
+                        return mid_custody_err
+                    mid_busy = transcript_fold.refresh()
+                    if mid_busy is not None:
+                        return _fail(
+                            "native_end_busy",
+                            f"Session {session_id} became busy during graceful quit ({mid_busy})",
+                            worktree_id=worktree_id,
+                            session_id=session_id,
+                            dry_run=False,
+                        )
                     recheck, re_err = _verify_live_pin(
                         expected_pid=copilot_pid,
                         expected_start=copilot_start,
@@ -723,18 +734,6 @@ def _end_locked(
                     if recheck is not None and recheck.get("already_exited"):
                         gone = _wait_gone(1.0)
                     else:
-                        _r2, mid_custody_err = _load_and_check_record_custody()
-                        if mid_custody_err is not None:
-                            return mid_custody_err
-                        mid_busy = transcript_fold.refresh()
-                        if mid_busy is not None:
-                            return _fail(
-                                "native_end_busy",
-                                f"Session {session_id} became busy during graceful quit ({mid_busy})",
-                                worktree_id=worktree_id,
-                                session_id=session_id,
-                                dry_run=False,
-                            )
                         assert recheck is not None
                         pinned_target = str(recheck["pinned_target"])
                         _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")
@@ -747,6 +746,18 @@ def _end_locked(
                             if native_exited2:
                                 gone = _wait_gone(max(settle_timeout - first_window, 0.0))
                             else:
+                                _r3, mid_custody_err2 = _load_and_check_record_custody()
+                                if mid_custody_err2 is not None:
+                                    return mid_custody_err2
+                                mid_busy2 = transcript_fold.refresh()
+                                if mid_busy2 is not None:
+                                    return _fail(
+                                        "native_end_busy",
+                                        f"Session {session_id} became busy during graceful quit ({mid_busy2})",
+                                        worktree_id=worktree_id,
+                                        session_id=session_id,
+                                        dry_run=False,
+                                    )
                                 recheck2, re_err2 = _verify_live_pin(
                                     expected_pid=copilot_pid,
                                     expected_start=copilot_start,
@@ -758,18 +769,6 @@ def _end_locked(
                                 if recheck2 is not None and recheck2.get("already_exited"):
                                     gone = _wait_gone(1.0)
                                 else:
-                                    _r3, mid_custody_err2 = _load_and_check_record_custody()
-                                    if mid_custody_err2 is not None:
-                                        return mid_custody_err2
-                                    mid_busy2 = transcript_fold.refresh()
-                                    if mid_busy2 is not None:
-                                        return _fail(
-                                            "native_end_busy",
-                                            f"Session {session_id} became busy during graceful quit ({mid_busy2})",
-                                            worktree_id=worktree_id,
-                                            session_id=session_id,
-                                            dry_run=False,
-                                        )
                                     assert recheck2 is not None
                                     pinned_target = str(recheck2["pinned_target"])
                                     _mux_send_keys_pinned(pinned_target, mux_bin, "C-c")

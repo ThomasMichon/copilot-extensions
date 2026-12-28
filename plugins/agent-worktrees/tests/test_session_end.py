@@ -866,3 +866,63 @@ def test_record_lock_requires_sidecar_and_refuses_on_cross_process_contention(
     assert res["ok"] is False
     assert res["code"] == "native_end_owner_unavailable"
     assert seen_require_sidecar == [True]
+
+
+def test_pane_replacement_during_post_persist_custody_reload_refuses_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "receipt_dir", lambda: tmp_path / "psmux-restore")
+    psmux_restore_store.save_last_live({
+        "worktree_id": "wt-alpha",
+        "project": "example",
+        "head_session_id": "sess-alpha",
+    })
+    real_record_stop = psmux_restore_store.record_explicit_stop
+    _wire_live_mux(monkeypatch)
+    monkeypatch.setattr(psmux_restore_store, "record_explicit_stop", real_record_stop)
+    stop_path = psmux_restore_store._stop_marker_path("example", "wt-alpha")
+
+    replaced = [False]
+    lock_entries = [0]
+    real_lock_cls = tracking._RecordLock
+
+    class _ReplacingLock:
+        def __init__(self, path: Path, **kw: Any) -> None:
+            self._inner = real_lock_cls(path, **kw)
+            self._path = path
+
+        def __enter__(self) -> Any:
+            entered = self._inner.__enter__()
+            if self._path.name == "wt-alpha.yaml":
+                lock_entries[0] += 1
+                # On the post-persistence custody reload (2nd lock on wt-alpha.yaml),
+                # simulate a replacement pane taking over index 0.0 during the lock wait!
+                if lock_entries[0] == 2:
+                    replaced[0] = True
+            return entered
+
+        def __exit__(self, *args: object) -> Any:
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(tracking, "_RecordLock", _ReplacingLock)
+    real_list_panes = session_end._list_session_panes
+
+    def list_panes_with_replacement(name: str, mux_bin: str) -> list[dict[str, Any]] | None:
+        panes = real_list_panes(name, mux_bin)
+        if replaced[0] and panes:
+            return [{**panes[0], "pane_id": "%99", "session_incarnation": "$99:1700009999"}]
+        return panes
+
+    monkeypatch.setattr(session_end, "_list_session_panes", list_panes_with_replacement)
+    monkeypatch.setattr(
+        session_end,
+        "_mux_kill_pane_pinned",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("must not kill replacement pane")),
+    )
+    res = session_end.end_exact_cli_session("wt-alpha", "sess-alpha", force=True)
+    assert res["ok"] is False
+    assert res["code"] == "expected_native_mismatch"
+    assert replaced[0] is True
+    assert not stop_path.exists()
+    assert psmux_restore_store.load_last_live("wt-alpha", project="example") is not None
