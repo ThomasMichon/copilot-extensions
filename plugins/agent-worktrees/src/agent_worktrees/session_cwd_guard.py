@@ -521,6 +521,21 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
                 activation.end_recorded_at = now
                 activation.end_reason = activation.end_reason or "foreign-cwd-reconcile"
 
+        restorable_predecessors: dict[str, str | None] = (
+            args.get("restorable_predecessors")
+            if isinstance(args.get("restorable_predecessors"), dict)
+            else {}
+        )
+        for pred_id, expected_pred_cwd in restorable_predecessors.items():
+            if _read_workspace_cwd(pred_id, session_state_dir=state_dir) != expected_pred_cwd:
+                return {
+                    "error": "retry",
+                    "message": (
+                        f"predecessor '{pred_id}' workspace evidence changed "
+                        "before lock acquisition"
+                    ),
+                }
+
         restored_predecessor: str | None = None
         for handoff in record.handoffs:
             if handoff.state != "pending":
@@ -528,7 +543,11 @@ def apply_session_reconcile_foreign(args: dict[str, Any]) -> dict[str, Any]:
             if handoff.predecessor != session_id and handoff.candidate != session_id:
                 continue
             handoff.state = "cancelled"
-            if handoff.candidate == session_id and handoff.predecessor != session_id:
+            if (
+                handoff.candidate == session_id
+                and handoff.predecessor != session_id
+                and handoff.predecessor in restorable_predecessors
+            ):
                 predecessor = record.session_entry(handoff.predecessor)
                 latest_transition = record.head_transitions[-1] if record.head_transitions else None
                 predecessor_is_latest_head = (
@@ -664,6 +683,30 @@ def reconcile_foreign_session_registration(
                         f"replacement head '{new_head}' is also foreign ({rep_detail})"
                     )
 
+        restorable_predecessors: dict[str, str | None] = {}
+        for handoff in snapshot.handoffs:
+            if (
+                handoff.state != "pending"
+                or handoff.candidate != session_id
+                or handoff.predecessor == session_id
+                or handoff.predecessor in restorable_predecessors
+            ):
+                continue
+            pred_cwd = _read_workspace_cwd(
+                handoff.predecessor, session_state_dir=session_state_dir,
+            )
+            if pred_cwd:
+                pred_foreign, _ = cwd_matches_foreign_checkout(
+                    pred_cwd,
+                    target_project=target_project,
+                    target_worktree_id=snapshot.worktree_id,
+                    target_worktree_path=snapshot.worktree_path,
+                    snapshot=ownership,
+                )
+                if pred_foreign:
+                    continue
+            restorable_predecessors[handoff.predecessor] = pred_cwd
+
         payload: dict[str, Any] = {
             "worktree_id": snapshot.worktree_id,
             "yaml_path": str(yaml_path),
@@ -678,6 +721,7 @@ def reconcile_foreign_session_registration(
             "expected_activations": len(entry.activations),
             "expected_recorded_cwd": recorded_cwd,
             "expected_rep_cwd": rep_cwd,
+            "restorable_predecessors": restorable_predecessors,
             "session_state_dir": str(session_state_dir) if session_state_dir is not None else None,
         }
         result = tracking_write.dispatch(

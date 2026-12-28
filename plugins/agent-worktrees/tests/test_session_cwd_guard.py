@@ -820,3 +820,29 @@ def test_cross_project_target_preserves_ambient_project_anchor_rejection(
         session_state_dir=workspace_env["session_state"],
     )
     assert refusal is not None and "repository anchor for 'test-project'" in refusal
+
+
+def test_reconciling_foreign_candidate_never_restores_foreign_yielded_predecessor(
+    workspace_env: dict[str, Path],
+) -> None:
+    _write_workspace(workspace_env["session_state"], "sess-foreign-pred", workspace_env["wt_a"])
+    _write_workspace(workspace_env["session_state"], "sess-foreign-cand", workspace_env["wt_a"])
+    tracking_session_registry.register_session("wt-b", "sess-foreign-pred")
+    wt_b_yaml = workspace_env["tracking"] / "wt-b.yaml"
+    rec = load_record(wt_b_yaml)
+    tracking_lifecycle.open_handoff(rec, "sess-foreign-pred", "tok-foreign", save=False)
+    save_record(rec, wt_b_yaml)
+    tracking_session_registry.register_session("wt-b", "sess-foreign-cand", candidate_token="tok-foreign")
+    rec = load_record(wt_b_yaml)
+    tracking_lifecycle.associate_handoff_candidate(rec, "tok-foreign", "sess-foreign-cand", save=False)
+    save_record(rec, wt_b_yaml)
+
+    res = session_cwd_guard.reconcile_foreign_session_registration(
+        wt_b_yaml, "sess-foreign-cand", session_state_dir=workspace_env["session_state"],
+    )
+    assert res["reconciled"] is True
+    assert res["restored_predecessor"] is None
+    reloaded = load_record(wt_b_yaml)
+    assert reloaded.resolved_head_session is None
+    pred_entry = reloaded.session_entry("sess-foreign-pred")
+    assert pred_entry is not None and pred_entry.state == "yielded"
