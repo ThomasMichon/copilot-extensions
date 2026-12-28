@@ -282,7 +282,7 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
     worktree's resolved interface and origin. Always emits the versioned JSON
     envelope (machine-facing -- consumed by agent-bridge).
     """
-    from . import profile_assignment
+    from . import bridge_turn_evidence, profile_assignment
 
     wt_id = getattr(args, "worktree_id", None)
     all_projects = bool(getattr(args, "all_projects", False))
@@ -301,6 +301,7 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
             return output._json_error(f"No worktree found: {wt_id}")
 
     by_session: dict[str, dict[str, Any]] = {}
+    turn_keys: dict[str, bridge_turn_evidence.Identity | None] = {}
     head_session: str | None = None
     head_revision = 0
     handoffs: list[dict[str, Any]] = []
@@ -320,9 +321,15 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
             if assignment is not None:
                 row["profile_assignment"] = profile_assignment.metadata(assignment)
             existing = by_session.get(session_id)
+            key = bridge_turn_evidence.owner_identity(
+                rec.machine_fields, rec.repo, rec.worktree_id, session_id,
+            )
             if existing is None:
                 by_session[session_id] = row
+                turn_keys[session_id] = key
                 continue
+            if turn_keys[session_id] != key:
+                turn_keys[session_id] = None
             if (
                 existing.get("interface") != row["interface"]
                 or existing.get("origin") != row["origin"]
@@ -355,6 +362,9 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
 
     from .handoff_head_observation import declaration
 
+    bridge_turn_evidence.annotate(
+        [(row, turn_keys[sid]) for sid, row in by_session.items()], preserve_legacy_shape=True,
+    )
     output._json_output(
         {
             "sessions": list(by_session.values()),

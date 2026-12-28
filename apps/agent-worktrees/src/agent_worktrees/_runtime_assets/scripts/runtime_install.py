@@ -705,7 +705,7 @@ def settle_candidate(
                 print(f"Runtime {version}: selection published", flush=True)
                 committed = True
                 if monitor_scope and not already_serving:
-                    summary = cast(dict[str, Any], cutover.activate_after_update(
+                    summary = cutover.activate_after_update(
                         runtime_python=str(runtime.slot_python(root, version)),
                         monitor_was_live=predecessor is not None,
                         cutover_guard=guard,
@@ -713,7 +713,7 @@ def settle_candidate(
                         transition_custody=custody,
                         asynchronous_retirement=True,
                         retirement_predecessor=retirement_predecessor,
-                    ))
+                    )
                     summary["self_retirement"] = True
                     if outgoing_deferred:
                         summary.setdefault("result", {})["retirement_pending"] = True
@@ -972,14 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             print(str(error), file=sys.stderr)
             return 2
     else:
-        result = install(
-            arguments.root, arguments.plugin, payload=arguments.payload,
-            uv=arguments.uv, base_python=arguments.base_python,
-            wait_timeout=arguments.wait_timeout, child_timeout=arguments.child_timeout,
-            expected_source_identity=arguments.expected_source_identity,
-            frontend=arguments.frontend,
-            recover_adopted_manager=arguments.recover_adopted_manager,
-        )
+        result = install_driver.ordinary_install(arguments, install)
     temporary = arguments.result.with_name(f"{arguments.result.name}.tmp-{os.getpid()}")
     temporary.write_text(json.dumps(result) + "\n", encoding="utf-8")
     os.replace(temporary, arguments.result)

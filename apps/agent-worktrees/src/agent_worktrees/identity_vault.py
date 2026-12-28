@@ -148,6 +148,11 @@ def _read_key_output(
 _DEFAULT_READ_KEY_OUTPUT = _read_key_output
 
 
+def legacy_argv_override() -> str | None:
+    encoded = os.environ.get(ARGV_ENV)
+    return encoded if encoded and encoded.strip() else None
+
+
 def load_cached_vault_keys(source: dict[str, Any] | None = None) -> tuple[bytes, ...]:
     """Fetch all usable owner keys from the vault cache in one bounded read.
 
@@ -160,7 +165,7 @@ def load_cached_vault_keys(source: dict[str, Any] | None = None) -> tuple[bytes,
         from . import identity_github
         from .identity_vault_settings import load_settings, source_environment, validate_argv, validate_settings
 
-        encoded = os.environ.get(ARGV_ENV) if source is None else None
+        encoded = legacy_argv_override() if source is None else None
         settings: dict[str, Any] | None
         if source is not None:
             settings = validate_settings(source)

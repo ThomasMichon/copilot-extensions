@@ -39,23 +39,21 @@ from .pivot_manifest import (
 from .pivot_registry_materialization import (
     TargetUnusableError,
     _activation_from_plugins_root,
+    _has_canonical_replacement,
     _managed_manifest_data,
     _materialize_active_pivots,
     _read_verified_template,
     _rewrite_manifest_commands,
 )
 
-log = logging.getLogger("agent-worktrees")
+log = logging.getLogger("agent-worktrees.pivots")
+if not log.handlers:
+    log.addHandler(logging.NullHandler())
 
 _LAST_KNOWN: dict[str, dict[str, PivotContribution]] = {}
 _WARNING_TRACKER = WarningTracker()
 
-def _remedy(
-    entry: Path,
-    *,
-    entry_class: str,
-    owner: str | None = None,
-) -> str:
+def _remedy(entry: Path, *, entry_class: str, owner: str | None = None) -> str:
     if entry_class == "managed-plugin" and owner:
         return (
             f"Re-enable or reinstall {owner}, then reopen the Picker to refresh "
@@ -67,10 +65,7 @@ def _remedy(
             f"the Picker so {entry} is rewritten with current attribution."
         )
     if entry_class == "operator":
-        return (
-            f"Fix the operator-owned manifest at {entry}; "
-            "agent-worktrees will not remove it."
-        )
+        return f"Fix the operator-owned manifest at {entry}; agent-worktrees will not remove it."
     return (
         f"Fix or remove the unrecognized legacy manifest at {entry} if no "
         "longer intended; agent-worktrees will not remove it."
@@ -78,39 +73,21 @@ def _remedy(
 
 
 def _finding(
-    entry: Path,
-    reason: str,
-    *,
-    status: str = "inactive",
-    target: str | Path | None = None,
-    entry_class: str,
-    owner: str | None = None,
-    detail: str | None = None,
+    entry: Path, reason: str, *, status: str = "inactive",
+    target: str | Path | None = None, entry_class: str,
+    owner: str | None = None, detail: str | None = None,
 ) -> Finding:
     return Finding(
-        registry=REGISTRY_NAME,
-        entry=str(entry),
-        status=status,
-        reason=reason,
-        target=str(target) if target is not None else None,
-        owner=owner,
-        remedy=_remedy(entry, entry_class=entry_class, owner=owner),
-        detail=detail,
+        registry=REGISTRY_NAME, entry=str(entry), status=status, reason=reason,
+        target=str(target) if target is not None else None, owner=owner,
+        remedy=_remedy(entry, entry_class=entry_class, owner=owner), detail=detail,
     )
 
 
 def _parse_contribution(
-    data: Mapping[str, object],
-    *,
-    path: Path,
-    entry_class: str,
-    owner: str | None,
+    data: Mapping[str, object], *, path: Path, entry_class: str, owner: str | None,
 ) -> PivotContribution:
-    pivot = (
-        parse_manifest(data, name=path.stem, source_path=str(path))
-        if "list" in data
-        else None
-    )
+    pivot = parse_manifest(data, name=path.stem, source_path=str(path)) if "list" in data else None
     if pivot is not None:
         from dataclasses import replace
         pivot = replace(pivot, source_owner=owner)
@@ -286,6 +263,19 @@ def _classify_managed(
             activation=activation,
         )
         if verdict is not None:
+            if (
+                verdict.status is EntryStatus.INACTIVE
+                and verdict.findings
+                and verdict.findings[0].reason == "not-enabled"
+                and _has_canonical_replacement(entry, source=source, template_name=template_name)
+            ):
+                return EntryDecision.inactive(
+                    _finding(
+                        entry, "identity-mismatch", target=entry.parent / template_name,
+                        entry_class=effective_class, owner=source,
+                        detail=f"non-canonical pivot manifest {entry.name!r} is superseded by {template_name!r}",
+                    )
+                )
             return verdict
         active = cast(ActivePlugin, active)
         try:
@@ -949,7 +939,14 @@ def scan_pivot_registry(
 
 def warn_pivot_findings(report: PivotRegistryReport) -> None:
     """Emit bounded, fingerprint-deduplicated Picker registry warnings."""
-    batch = _WARNING_TRACKER.select(report.findings)
+    actionable: list[Finding] = []
+    for finding in report.findings:
+        if finding.status == "inactive" and finding.reason == "not-enabled":
+            target = f" target={finding.target}" if finding.target else ""
+            log.debug("%s entry=%s reason=%s%s", REGISTRY_NAME, finding.entry, finding.reason, target)
+            continue
+        actionable.append(finding)
+    batch = _WARNING_TRACKER.select(actionable)
     for finding in batch.emitted:
         target = f" target={finding.target}" if finding.target else ""
         log.warning(

@@ -16,6 +16,13 @@ def dispatch_targeted(args: argparse.Namespace) -> int | None:
     if getattr(args, "repair_orphaned_owner", None) is not None:
         from .orphaned_owner_repair import targeted_doctor
         return targeted_doctor(args)
+    if (
+        getattr(args, "repair_foreign_session", None) is not None
+        or getattr(args, "session_id", None) is not None
+        or getattr(args, "new_head", None) is not None
+    ):
+        from .session_cwd_guard import targeted_doctor
+        return targeted_doctor(args)
     if getattr(args, "recovery_report", None) is not None:
         from .recovery_doctor import targeted_report
         return targeted_report(args)

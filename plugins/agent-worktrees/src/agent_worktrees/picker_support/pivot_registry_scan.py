@@ -52,7 +52,9 @@ from .pivot_registry_classify import (
     _remedy,
 )
 
-log = logging.getLogger("agent-worktrees")
+log = logging.getLogger("agent-worktrees.pivots")
+if not log.handlers:
+    log.addHandler(logging.NullHandler())
 
 
 def _withdraw_confirmed_disappearances(
@@ -283,7 +285,14 @@ def scan_pivot_registry(
 
 def warn_pivot_findings(report: PivotRegistryReport) -> None:
     """Emit bounded, fingerprint-deduplicated Picker registry warnings."""
-    batch = _WARNING_TRACKER.select(report.findings)
+    actionable: list[Finding] = []
+    for finding in report.findings:
+        if finding.status == "inactive" and finding.reason == "not-enabled":
+            target = f" target={finding.target}" if finding.target else ""
+            log.debug("%s entry=%s reason=%s%s", REGISTRY_NAME, finding.entry, finding.reason, target)
+            continue
+        actionable.append(finding)
+    batch = _WARNING_TRACKER.select(actionable)
     for finding in batch.emitted:
         target = f" target={finding.target}" if finding.target else ""
         log.warning(

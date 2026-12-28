@@ -184,6 +184,20 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
   liveness signals: they can include idle rows and dead or retained sessions.
 - Keep each row's `live_rest`, `fact_provenance`, and `observed_at` so a busy,
   live-idle, or awaiting-operator worktree stays distinguishable.
+- Turn evidence is separate from Worktrees lifecycle and process presence.
+  When `turn_state_source` is `registry`, JSON rows carry the exact Bridge
+  registration's `turn_state` (`running` or `idle`), `liveness`, and numeric
+  Unix-second `last_activity_at`, `registered_at`, and `updated_at` verbatim.
+  `running` is not translated to `busy`; it is not an independent observation
+  of model activity. Other supported sources (`registration`, `managed`, or
+  `mux`) retain their existing state and ISO 8601 activity formats.
+  `undelivered_inbox_depth` is a nonnegative integer when observed.
+  `null` means unknown; `0` is an observed empty inbox. The fleet makes one
+  bounded, best-effort Bridge read, matches the exact Worktrees head by
+  project, execution machine, worktree, and native session, and does not
+  start Bridge. Unavailable hosts, advisory rosters and ambiguous matches
+  do not acquire a turn state from liveness or from another session. An
+  explicitly unavailable machine identity cannot join via a hostname fallback.
 
 Coverage is explicit, never inferred:
 
@@ -1677,6 +1691,13 @@ passive read then also returns the labeled saved roster, never a demand read. It
 cannot be combined with `--follow`, `--glance` or `--refresh`, and the feed
 refuses a passive subscription. Runtimes that
 predate it reject `--passive` as an unrecognized argument (exit 2).
+Ordinary JSON snapshots and `list-sessions` also carry the Bridge turn
+fields described under `fleet` when Bridge supplies matching evidence. Session
+rows match their own native ID, not the workspace's latest transcript. A
+listing with no matching Bridge evidence retains its older shape. Passive,
+cache-only, mux-detail and streaming worktree reads retain their existing
+output and do not query Bridge: these are also used by Bridge to discover
+Worktrees and must not reenter that inventory read.
 `--stream --follow` holds the engine-owned snapshot/update feed. See the
 [engine/Picker contract](engine-picker-contract.md) for barriers, order,
 selection, recovery and cutover rules.
@@ -1931,11 +1952,16 @@ that prompt again. Existing history selection is unchanged.
 The call-scoped `AGENT_WORKTREES_RETAINED_SEED_PLANS=1` hint requests a plan with
 `seed_preserved_id` and `seed_preservation_version: 1`. Manager forwards that identity as
 `resolve --worktree-id <id> --preserve-seed-id <seed-id>` when the local launcher
-resolves again. That selector never requests delivery, even if the original
+resolves again, and sets `AGENT_WORKTREES_DEFER_RETAINED_WARNING=1` on the
+initial pre-resolve so the retained-prompt notice prints once inside the
+interactive resume summary rather than twice. That selector never requests delivery, even if the original
 handoff has since been released. A missing, replaced or conflicting selection
 refuses before staging another intent. Combining preservation with `--restore`
 refuses before any bound-process recovery. The launchers also skip legacy prompt
-delivery for a preserved plan.
+delivery for a preserved plan. Verbose timestamped `launch/<Phase>` progress
+lines are gated behind `WORKTREE_VERBOSE=1` or `AGENT_WORKTREES_LAUNCH_PROGRESS=1`,
+while durable `activity.jsonl` timing and delayed slow-stage wait notices remain
+active by default.
 
 Older Managers do not request these plans and keep the original safe refusal.
 Older Engines may ignore the optional hint, but reject an unsupported explicit

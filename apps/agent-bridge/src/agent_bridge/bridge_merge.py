@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .bridge_native_activity import registry_activity
+
 
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     """Prefer positive current evidence without turning history into ownership."""
@@ -155,6 +157,10 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             else "native_identity_unconfirmed" if ambiguous or native is None
             else next(iter(unknown_reasons), "native_process_unconfirmed")
         )
+    merged.update(registry_activity(
+        primary if native and not ambiguous and primary.get("live") is True
+        and primary.get("session_id") == primary.get("registered_session_id") == native else None,
+    ))
     routes = []
     for row in ordered:
         route = row.get("route")

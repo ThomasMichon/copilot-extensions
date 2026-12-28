@@ -4,8 +4,8 @@
 # The Copilot CLI delivers {sessionId, cwd, ...} as a JSON payload on
 # stdin. COPILOT_AGENT_SESSION_ID is NOT reliably set in the sessionStart
 # hook environment, so the stdin payload is the authoritative source for
-# the session id. We forward it to the Python command (--stdin), which
-# parses it and resolves the worktree from cwd when WORKTREE_ID is absent.
+# the session id and cwd. Ambient WORKTREE_ID is never trusted for
+# registration (mirrors hook_client.py).
 
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -151,11 +151,8 @@ $python = if (Test-Path -LiteralPath $_r) {
 } else { $null }
 if (-not $python) { Publish-Context '{}'; exit 0 }
 
-$wt_id = $env:WORKTREE_ID
-
 $env:PYTHONPATH = ''  # package is installed in the venv (no lib/ shadow)
 $cmdArgs = @('-m', 'agent_worktrees', 'register-session', '--stdin', '--emit-context')
-if ($wt_id) { $cmdArgs += @('--worktree-id', $wt_id) }
 
 try {
     $registrationJson = ($payload | & $python @cmdArgs 2>$null | Out-String).Trim()

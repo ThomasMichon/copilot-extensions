@@ -1287,11 +1287,21 @@ def _restore_production_picker_session(
 
 
 def _resolve_for(
-    req: LaunchRequest, *, defer_projections: bool = False,
+    req: LaunchRequest,
+    *,
+    defer_projections: bool = False,
+    defer_retained_warning: bool = False,
 ) -> tuple[LaunchPlan | None, int]:
     """Resolve through the engine process boundary and retain Manager evidence."""
     from .launch_observations import resolve_for
-    return cast(tuple["LaunchPlan | None", int], resolve_for(req, defer_projections=defer_projections))
+    return cast(
+        tuple["LaunchPlan | None", int],
+        resolve_for(
+            req,
+            defer_projections=defer_projections,
+            **({"defer_retained_warning": True} if defer_retained_warning else {}),
+        ),
+    )
 
 
 def _is_windows() -> bool:
@@ -1329,8 +1339,10 @@ def _execute_launch(req: LaunchRequest) -> int:
             return launch_observations.refuse(attempt_id, "engine-error")
         if use_ahp:
             script = None
+    relocated_existing = script is not None and req.mode != "new"
     plan, code = _resolve_for(
-        req, **({"defer_projections": True} if script is not None and req.mode != "new" else {}),
+        req,
+        **({"defer_projections": True, "defer_retained_warning": True} if relocated_existing else {}),
     )
     if plan is None:
         return code

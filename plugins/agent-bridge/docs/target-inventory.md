@@ -170,6 +170,21 @@ published native identity is `native_identity_unconfirmed`; its `worktree_id`
 is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
+`list --fleet --json` and `show --json` carry the selected live registration's
+`turn_state`, `last_activity_at`, `liveness`, `registered_at`, and `updated_at`
+without reinterpreting them. `turn_state_source: "registry"` identifies that
+source. The state and timestamps keep the existing registry values (for
+example `running` and Unix seconds). They are not an independent observation
+of what the model is doing. With no exact registration evidence, these fields
+are `null` (`unknown` in human output), even for a live mux process.
+
+`undelivered_inbox_depth` counts unresolved ordinary inputs not yet delivered
+in the existing inbox. An observed empty inbox is `0`; an unavailable read or
+registration is `null`. `live-sessions` list and exact registration reads
+carry the same fields and marker for live registrations. Terminal rows can
+still expose legacy history, without qualifying it as a current observation.
+No extra turn observer or mux inspection is involved.
+
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or
 guessing an SSH alias. Missing, not-ready and unsupported provider routes are

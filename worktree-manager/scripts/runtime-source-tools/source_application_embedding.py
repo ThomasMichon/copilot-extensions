@@ -24,6 +24,7 @@ _SRC_FINDER = {"find": {"where": ["src"]}}
 _DEFAULT_SETUP = ast.dump(ast.parse("from setuptools import setup\nsetup()"))
 _DEFAULT_NOTICES = ("LICEN[CS]E*", "COPYING*", "NOTICE*", "AUTHORS*")
 _INSTALLER_PROCESS_OWNER = "agent-procutil"
+_APPLICATION_METADATA_OWNERS = {"agent-bridge": ("agent-repository-policy",)}
 
 
 def verify_installer_process_owner(application: Path, roots: Iterable[Path]) -> None:
@@ -220,8 +221,8 @@ def _project(metadata: dict[str, Any]) -> dict[str, Any]:
     return project
 
 
-def _installer_source_closure(libraries: dict[str, Path]) -> set[str]:
-    pending = [_INSTALLER_PROCESS_OWNER]
+def _retained_source_closure(libraries: dict[str, Path], application: str) -> set[str]:
+    pending = [_INSTALLER_PROCESS_OWNER, *_APPLICATION_METADATA_OWNERS.get(application, ())]
     retained: set[str] = set()
     while pending:
         name = pending.pop()
@@ -245,8 +246,8 @@ def embed_libraries(source: Path, manifest: dict[str, Any], libraries: dict[str,
     ):
         raise ValueError("embedded library in legacy dev-dependencies; use dependency-groups")
     _same_sources(source, uv.get("sources", {}), libraries, application=True)
-    # Keep the installer process owner and its declared source closure as separate distributions.
-    retained = _installer_source_closure(libraries)
+    # Keep owners whose consumers require distribution identity, along with their source closures.
+    retained = _retained_source_closure(libraries, application["name"])
     package_data = dict(setuptools.get("package-data", {}))
     projects: dict[str, Any] = {}
     members: dict[str, Path] = {}
