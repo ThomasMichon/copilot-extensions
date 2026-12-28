@@ -143,6 +143,12 @@ def conflicting_core_v2_exclusive_holder(
             "EXISTS (SELECT 1 FROM v2_session_cleanups sc "
             " WHERE sc.task_id = other.id AND sc.blocks_claim = 1)"
         )
+    if _table_exists(conn, "v2_task_refresh_requests"):
+        clauses.append(
+            "EXISTS (SELECT 1 FROM v2_task_refresh_requests rr "
+            " WHERE rr.task_id = other.id "
+            "   AND rr.phase IN ('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming'))"
+        )
     row = conn.execute(
         "SELECT other.id FROM tasks other "  # noqa: S608
         "WHERE other.id != ? AND other.exclusive_key = ? "
@@ -259,27 +265,46 @@ def enqueue_core_v2_inbox_and_wake(
     if "resume_requested" in task_cols:
         updates.append("resume_requested = 0")
     if wake_suspended and status == "suspended":
-        updates.append("status = 'queued'")
-        updates.append("owner = NULL")
-        # Deliberately preserve ``parked_at`` until ``start_resumed_task()`` clears it
-        # after capacity-gated admission, so parked tasks cannot enter the pending-retry
-        # fast path and exceed ``max_concurrent``.
-        for col in (
-            "lease_until",
-            "lease_expires_at",
-            "suspended_at",
-            "suspend_reason",
-            "round_started_at",
-            "claimed_at",
-            "resume_started_at",
-            "pickup_confirmed_at",
-            "monitor_kind",
-            "monitor_not_before",
+        refresh_barrier = False
+        if (
+            kind != "closeout"
+            and "monitor_kind" in task_cols
+            and _table_exists(conn, "v2_task_refresh_requests")
         ):
-            if col in task_cols:
-                updates.append(f"{col} = NULL")
-        if "not_before" in task_cols:
-            updates.append("not_before = 0.0")
+            mk_row = conn.execute(
+                "SELECT t.monitor_kind, rr.phase FROM tasks t "
+                "JOIN v2_task_refresh_requests rr ON rr.task_id = t.id "
+                "WHERE t.id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if (
+                mk_row is not None
+                and str(mk_row["monitor_kind"] or "") == "update"
+                and str(mk_row["phase"] or "") in {"awaiting_park", "syncing_worktree"}
+            ):
+                refresh_barrier = True
+        if not refresh_barrier:
+            updates.append("status = 'queued'")
+            updates.append("owner = NULL")
+            # Deliberately preserve ``parked_at`` until ``start_resumed_task()`` clears it
+            # after capacity-gated admission, so parked tasks cannot enter the pending-retry
+            # fast path and exceed ``max_concurrent``.
+            for col in (
+                "lease_until",
+                "lease_expires_at",
+                "suspended_at",
+                "suspend_reason",
+                "round_started_at",
+                "claimed_at",
+                "resume_started_at",
+                "pickup_confirmed_at",
+                "monitor_kind",
+                "monitor_not_before",
+            ):
+                if col in task_cols:
+                    updates.append(f"{col} = NULL")
+            if "not_before" in task_cols:
+                updates.append("not_before = 0.0")
     elif wake_suspended and status == "queued" and "not_before" in task_cols:
         updates.append("not_before = 0.0")
     params.append(task_id)

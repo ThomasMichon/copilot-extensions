@@ -313,6 +313,94 @@ class WorktreesWorkspaceAuthority:
                     found = cleaned_path
         return found
 
+    def sync_workspace(
+        self,
+        worktree_id: str,
+        *,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Fast-forward a parked worktree (and paired sibling if paired) via ``agent-worktrees sync``.
+
+        Never trusts exit code 0 alone: inspects the typed JSON payload, refuses
+        to fall back from a ``pair-sync-blocked`` refusal to single-worktree sync,
+        and only falls back to single-worktree sync when ``pair-unavailable``
+        positively indicates an unpaired worktree record.
+        """
+        project = self.resolve_project(repo)
+        paired_argv = [
+            *self._prefix(),
+            "-p",
+            project,
+            "sync",
+            "--paired",
+            "--worktree-id",
+            worktree_id,
+            "--json",
+        ]
+        res = self._runner(paired_argv, self._timeout_s)
+        payload = _extract_last_json_object(res.stdout or "")
+        if not isinstance(payload, dict):
+            return {
+                "ok": False,
+                "updated": False,
+                "reason": "sync-invalid-output",
+                "detail": (res.stderr or res.stdout or "").strip()[:300],
+                "paired": True,
+                "raw": None,
+            }
+        reason = str(payload.get("reason") or "")
+        detail = str(payload.get("detail") or "")
+        if payload.get("ok") is True and reason in {"updated", "up-to-date"}:
+            return {
+                "ok": True,
+                "updated": bool(payload.get("updated")),
+                "reason": reason,
+                "detail": detail,
+                "paired": True,
+                "raw": payload,
+            }
+        # Only fall back to single-worktree sync when the record is genuinely unpaired,
+        # never on a pair-sync-blocked refusal (dirty, ahead, diverged, active, anchor).
+        if reason == "pair-unavailable" and "not an anchor" not in detail.lower():
+            single_argv = [
+                *self._prefix(),
+                "-p",
+                project,
+                "sync",
+                "--worktree-id",
+                worktree_id,
+                "--json",
+            ]
+            single_res = self._runner(single_argv, self._timeout_s)
+            single_payload = _extract_last_json_object(single_res.stdout or "")
+            if not isinstance(single_payload, dict):
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "sync-invalid-output",
+                    "detail": (single_res.stderr or single_res.stdout or "").strip()[:300],
+                    "paired": False,
+                    "raw": None,
+                }
+            s_reason = str(single_payload.get("reason") or "")
+            s_ok = s_reason in {"updated", "up-to-date"} and not single_payload.get("fetch_error")
+            return {
+                "ok": s_ok,
+                "updated": bool(single_payload.get("updated")) if s_ok else False,
+                "reason": s_reason or "sync-refused",
+                "detail": str(single_payload.get("detail") or single_payload.get("fetch_error") or ""),
+                "paired": False,
+                "raw": single_payload,
+            }
+        return {
+            "ok": False,
+            "updated": False,
+            "reason": reason or "sync-refused",
+            "detail": detail,
+            "paired": True,
+            "raw": payload,
+        }
+
     def release_workspace(
         self,
         worktree_id: str,

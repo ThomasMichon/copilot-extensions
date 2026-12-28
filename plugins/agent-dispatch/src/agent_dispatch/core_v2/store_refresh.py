@@ -1,0 +1,725 @@
+"""Durable cooperative runtime & guidance refresh transitions for ``TaskStoreV2``."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+import uuid
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
+
+from .bridge_sync import is_core_v2_managed_task
+from .models import (
+    LeaseOwnershipError,
+    RefreshRequestV2,
+    TaskRecordV2,
+    TaskStatusV2,
+    TaskStoreError,
+)
+
+if TYPE_CHECKING:
+    from .store import TaskStoreV2
+
+ACTIVE_REFRESH_PHASES: frozenset[str] = frozenset(
+    {"nudge_pending", "nudge_sent", "awaiting_park", "syncing_worktree", "resuming"}
+)
+DEFAULT_REFRESH_GRACE_SECONDS: float = 300.0
+
+
+def _row_to_refresh(row: sqlite3.Row) -> RefreshRequestV2:
+    return RefreshRequestV2(
+        task_id=str(row["task_id"]),
+        request_id=str(row["request_id"]),
+        attachment_id=int(row["attachment_id"]),
+        bridge_session_id=str(row["bridge_session_id"]),
+        worktree_id=str(row["worktree_id"]) if row["worktree_id"] is not None else None,
+        attempt=int(row["attempt"]),
+        pass_num=int(row["pass_num"]),
+        phase=str(row["phase"]),
+        reason=str(row["reason"] or ""),
+        requested_at=float(row["requested_at"]),
+        grace_seconds=float(row["grace_seconds"]),
+        grace_deadline_at=(
+            float(row["grace_deadline_at"]) if row["grace_deadline_at"] is not None else None
+        ),
+        nudge_inbox_id=int(row["nudge_inbox_id"]) if row["nudge_inbox_id"] is not None else None,
+        nudge_delivered_at=(
+            float(row["nudge_delivered_at"]) if row["nudge_delivered_at"] is not None else None
+        ),
+        acked_at=float(row["acked_at"]) if row["acked_at"] is not None else None,
+        parked_at=float(row["parked_at"]) if row["parked_at"] is not None else None,
+        sync_result_json=(
+            str(row["sync_result_json"]) if row["sync_result_json"] is not None else None
+        ),
+        resume_inbox_id=(
+            int(row["resume_inbox_id"]) if row["resume_inbox_id"] is not None else None
+        ),
+        hold_detail=str(row["hold_detail"]) if row["hold_detail"] is not None else None,
+        updated_at=float(row["updated_at"]),
+    )
+
+
+def format_cooperative_refresh_nudge(
+    task_id: str,
+    *,
+    request_id: str,
+    reason: str,
+    grace_seconds: float,
+) -> str:
+    """Build the Pass-1 cooperative refresh nudge prompt delivered to a live worker."""
+    return (
+        f"Runtime and guidance refresh requested for task {task_id} "
+        f"(refresh_id={request_id}; reason: {reason}).\n\n"
+        "Please execute a cooperative pause-for-update within "
+        f"{int(round(grace_seconds))}s:\n"
+        "1. Reach a clean checkpoint and leave the worktree clean (commit any "
+        "in-progress work or avoid leaving uncommitted edits; do not run `git stash` "
+        "or rebase the branch manually — `agent-dispatch` delegates workspace sync to "
+        "`agent-worktrees` once your session is parked).\n"
+        "2. Explicitly acknowledge the refresh by running:\n"
+        f"   `agent-dispatch suspend {task_id} --for-update --refresh-id {request_id} "
+        '--reason "ready for runtime/guidance refresh"`\n'
+        "3. Immediately stop making tool calls and go idle so the supervisor can park "
+        "this session, sync the worktree, and restart you on the updated runtime and "
+        "guidance."
+    )
+
+
+class _StoreRefreshMixin:
+    """Durable Pass-1 cooperative refresh state transitions on ``TaskStoreV2``."""
+
+    def get_refresh_request(self, task_id: str) -> RefreshRequestV2 | None:
+        store = cast("TaskStoreV2", self)
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            return _row_to_refresh(row) if row is not None else None
+
+    def has_active_refresh(self, task_id: str) -> bool:
+        req = self.get_refresh_request(task_id)
+        return req is not None and req.phase in ACTIVE_REFRESH_PHASES
+
+    def request_cooperative_refresh(
+        self,
+        task_id: str,
+        *,
+        reason: str = "runtime/guidance refresh",
+        grace_seconds: float = DEFAULT_REFRESH_GRACE_SECONDS,
+        request_id: str | None = None,
+        sender: str = "operator",
+        now: float | None = None,
+    ) -> RefreshRequestV2:
+        """Record a Pass-1 cooperative refresh request and enqueue one nudge prompt."""
+        if not math.isfinite(grace_seconds) or grace_seconds <= 0:
+            raise TaskStoreError("grace_seconds must be a positive finite number")
+        cleaned_reason = reason.strip() or "runtime/guidance refresh"
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if not is_core_v2_managed_task(store._conn, task_id):
+                    raise TaskStoreError(
+                        f"Task {task_id!r} is not V2-managed or retains legacy custody; "
+                        "refusing cooperative refresh"
+                    )
+                existing_row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = _row_to_refresh(existing_row)
+                    if request_id is not None and existing.request_id == request_id:
+                        store._conn.execute("COMMIT")
+                        return existing
+                    if existing.phase in ACTIVE_REFRESH_PHASES:
+                        raise TaskStoreError(
+                            f"Task {task_id!r} already has an active refresh "
+                            f"{existing.request_id!r} (phase={existing.phase!r})"
+                        )
+                    store._conn.execute(
+                        "DELETE FROM v2_task_refresh_requests WHERE task_id = ?",
+                        (task_id,),
+                    )
+                if task.status is not TaskStatusV2.STARTED:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} must be started for cooperative refresh "
+                        f"(got {task.status.value!r})"
+                    )
+                if task.hold_reason is not None:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
+                    )
+                att_row = store._conn.execute(
+                    "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if att_row is None or not str(att_row["bridge_session_id"] or "").strip():
+                    raise TaskStoreError(
+                        f"Task {task_id!r} has no active bridge session attachment"
+                    )
+                req_id = (request_id or "").strip() or uuid.uuid4().hex[:16]
+                nudge_body = format_cooperative_refresh_nudge(
+                    task_id,
+                    request_id=req_id,
+                    reason=cleaned_reason,
+                    grace_seconds=grace_seconds,
+                )
+                cur = store._conn.execute(
+                    "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
+                    "VALUES (?, 'refresh', ?, ?, ?)",
+                    (task_id, sender, nudge_body, ts),
+                )
+                nudge_inbox_id = int(cur.lastrowid or 0)
+                store._conn.execute(
+                    "INSERT INTO v2_task_refresh_requests ("
+                    "  task_id, request_id, attachment_id, bridge_session_id, worktree_id, "
+                    "  attempt, pass_num, phase, reason, requested_at, grace_seconds, "
+                    "  grace_deadline_at, nudge_inbox_id, nudge_delivered_at, acked_at, "
+                    "  parked_at, sync_result_json, resume_inbox_id, hold_detail, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, 1, 'nudge_pending', ?, ?, ?, NULL, ?, "
+                    "  NULL, NULL, NULL, NULL, NULL, NULL, ?)",
+                    (
+                        task_id,
+                        req_id,
+                        int(att_row["id"]),
+                        str(att_row["bridge_session_id"]),
+                        str(att_row["worktree_id"]) if att_row["worktree_id"] is not None else None,
+                        task.attempt,
+                        cleaned_reason,
+                        ts,
+                        float(grace_seconds),
+                        nudge_inbox_id,
+                        ts,
+                    ),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=task.status.value,
+                    worker=sender,
+                    note=f"refresh_requested:{req_id}:{cleaned_reason}",
+                )
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                assert row is not None
+                return _row_to_refresh(row)
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def mark_refresh_nudge_delivered(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        now: float | None = None,
+    ) -> RefreshRequestV2 | None:
+        """Start the cooperative grace deadline once the refresh nudge is confirmed delivered."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if req.phase != "nudge_pending":
+                    store._conn.execute("COMMIT")
+                    return req
+                deadline = ts + req.grace_seconds
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'nudge_sent', "
+                    "nudge_delivered_at = ?, grace_deadline_at = ?, updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ? AND phase = 'nudge_pending'",
+                    (ts, deadline, ts, task_id, request_id),
+                )
+                updated = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                return _row_to_refresh(updated) if updated is not None else None
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def acknowledge_refresh_update(
+        self,
+        task_id: str,
+        worker: str | None = None,
+        *,
+        refresh_id: str,
+        reason: str = "ready for runtime/guidance refresh",
+        expected_attempt: int | None = None,
+        expected_attachment_id: int | None = None,
+        now: float | None = None,
+    ) -> tuple[TaskRecordV2, RefreshRequestV2]:
+        """Atomically acknowledge a Pass-1 refresh and suspend the task on ``MonitorKind.UPDATE``."""
+        cleaned_refresh = refresh_id.strip()
+        if not cleaned_refresh:
+            raise TaskStoreError("refresh_id is required to acknowledge suspend-for-update")
+        cleaned_reason = reason.strip() or "ready for runtime/guidance refresh"
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                if task is None:
+                    raise KeyError(f"Task {task_id!r} not found")
+                if not is_core_v2_managed_task(store._conn, task_id):
+                    raise TaskStoreError(
+                        f"Task {task_id!r} is not V2-managed; cannot acknowledge update"
+                    )
+                req_row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if req_row is None:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} has no active refresh request to acknowledge"
+                    )
+                req = _row_to_refresh(req_row)
+                if req.request_id != cleaned_refresh:
+                    raise LeaseOwnershipError(
+                        f"Stale refresh_id {cleaned_refresh!r} for task {task_id!r} "
+                        f"(active {req.request_id!r})"
+                    )
+                if (
+                    req.phase == "awaiting_park"
+                    and task.status is TaskStatusV2.SUSPENDED
+                    and task.monitor_kind == "update"
+                ):
+                    store._conn.execute("COMMIT")
+                    return task, req
+                if req.phase not in {"nudge_pending", "nudge_sent"}:
+                    raise TaskStoreError(
+                        f"Refresh {cleaned_refresh!r} for task {task_id!r} cannot be "
+                        f"acknowledged from phase {req.phase!r}"
+                    )
+                if task.status is not TaskStatusV2.STARTED:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} must be started to suspend for update "
+                        f"(got {task.status.value!r})"
+                    )
+                if task.hold_reason is not None:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} is held ({task.hold_reason!r}); refusing update ack"
+                    )
+                if task.attempt != req.attempt or (
+                    expected_attempt is not None and task.attempt != expected_attempt
+                ):
+                    raise LeaseOwnershipError(
+                        f"Stale attempt for task {task_id!r} "
+                        f"(task={task.attempt}, refresh={req.attempt}, expected={expected_attempt})"
+                    )
+                att_row = store._conn.execute(
+                    "SELECT id, bridge_session_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    att_row is None
+                    or int(att_row["id"]) != req.attachment_id
+                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
+                    or (
+                        expected_attachment_id is not None
+                        and int(att_row["id"]) != expected_attachment_id
+                    )
+                ):
+                    raise LeaseOwnershipError(
+                        f"Active attachment changed for task {task_id!r}; refusing update ack"
+                    )
+                unconsumed_other = store._conn.execute(
+                    "SELECT 1 FROM task_inbox "
+                    "WHERE task_id = ? AND consumed_at IS NULL AND kind != 'refresh' LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if unconsumed_other is not None:
+                    raise TaskStoreError(
+                        f"Task {task_id!r} has unconsumed non-refresh inbox work; "
+                        "handle pending steering before suspending for update"
+                    )
+                if req.nudge_inbox_id is not None:
+                    store._conn.execute(
+                        "UPDATE task_inbox SET consumed_at = COALESCE(consumed_at, ?), "
+                        "consumed_by = COALESCE(consumed_by, ?) "
+                        "WHERE id = ?",
+                        (ts, worker or "worker", req.nudge_inbox_id),
+                    )
+                store._conn.execute(
+                    "UPDATE tasks SET status = 'suspended', lease_until = NULL, "
+                    "suspended_at = ?, suspend_reason = 'update', parked_at = NULL, "
+                    "monitor_kind = 'update', monitor_not_before = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (ts, ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'awaiting_park', "
+                    "acked_at = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                    (ts, ts, task_id, cleaned_refresh),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.STARTED.value,
+                    to_status=TaskStatusV2.SUSPENDED.value,
+                    worker=worker or task.owner,
+                    note=f"suspend_for_update:{cleaned_refresh}:{cleaned_reason}",
+                )
+                updated_task = store._select_task(task_id)
+                updated_req_row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                assert updated_task is not None and updated_req_row is not None
+                return updated_task, _row_to_refresh(updated_req_row)
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def mark_refresh_parked(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        now: float | None = None,
+    ) -> RefreshRequestV2 | None:
+        """Record confirmed Bridge session retirement (``stopped``) and enter workspace sync."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if task is None or row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if req.phase == "syncing_worktree":
+                    store._conn.execute("COMMIT")
+                    return req
+                if (
+                    req.phase != "awaiting_park"
+                    or task.status is not TaskStatusV2.SUSPENDED
+                    or task.monitor_kind != "update"
+                    or task.attempt != req.attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                store._conn.execute(
+                    "UPDATE tasks SET parked_at = COALESCE(parked_at, ?), updated_at = ? "
+                    "WHERE id = ?",
+                    (ts, ts, task_id),
+                )
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'syncing_worktree', "
+                    "parked_at = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                    (ts, ts, task_id, request_id),
+                )
+                updated = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                return _row_to_refresh(updated) if updated is not None else None
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def complete_refresh_sync_and_wake(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        sync_result: Mapping[str, Any],
+        resume_message: str,
+        now: float | None = None,
+    ) -> tuple[TaskRecordV2, RefreshRequestV2] | None:
+        """Atomically record accepted sync, enqueue one resume message, clear monitor, and queue."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        encoded_sync = json.dumps(dict(sync_result), sort_keys=True, separators=(",", ":"))
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if task is None or row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if req.phase == "resuming":
+                    store._conn.execute("COMMIT")
+                    return task, req
+                if (
+                    req.phase != "syncing_worktree"
+                    or task.status is not TaskStatusV2.SUSPENDED
+                    or task.monitor_kind != "update"
+                    or task.hold_reason is not None
+                    or task.attempt != req.attempt
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                att_row = store._conn.execute(
+                    "SELECT id, bridge_session_id FROM task_attachments "
+                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    att_row is None
+                    or int(att_row["id"]) != req.attachment_id
+                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                cur = store._conn.execute(
+                    "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
+                    "VALUES (?, 'resume', 'agent-dispatch-refresh', ?, ?)",
+                    (task_id, resume_message, ts),
+                )
+                resume_inbox_id = int(cur.lastrowid or 0)
+                # Deliberately preserve ``parked_at`` until ``start_resumed_task()`` clears it
+                # after capacity-gated admission so parked tasks cannot bypass ``max_concurrent``.
+                store._conn.execute(
+                    "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
+                    "suspended_at = NULL, suspend_reason = NULL, monitor_kind = NULL, "
+                    "monitor_not_before = NULL, round_started_at = NULL, claimed_at = NULL, "
+                    "resume_started_at = ?, pickup_confirmed_at = NULL, not_before = 0.0, "
+                    "updated_at = ? WHERE id = ?",
+                    (ts, ts, task_id),
+                )
+                store._sync_legacy_task_fields_locked(task_id, lease_expires_at=None)
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'resuming', "
+                    "sync_result_json = ?, resume_inbox_id = ?, updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ?",
+                    (encoded_sync, resume_inbox_id, ts, task_id, request_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.SUSPENDED.value,
+                    to_status=TaskStatusV2.QUEUED.value,
+                    worker="agent-dispatch-refresh",
+                    note=f"refresh_ready_to_resume:{request_id}",
+                )
+                updated_task = store._select_task(task_id)
+                updated_req_row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                assert updated_task is not None and updated_req_row is not None
+                return updated_task, _row_to_refresh(updated_req_row)
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def mark_refresh_resumed(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        now: float | None = None,
+    ) -> RefreshRequestV2 | None:
+        """Mark a refresh request completed once fresh launch and resume delivery settle."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if req.phase != "resuming":
+                    store._conn.execute("COMMIT")
+                    return req
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'completed', updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ?",
+                    (ts, task_id, request_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.STARTED.value,
+                    to_status=TaskStatusV2.STARTED.value,
+                    worker="agent-dispatch-refresh",
+                    note=f"refresh_completed:{request_id}",
+                )
+                updated = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                return _row_to_refresh(updated) if updated is not None else None
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def expire_refresh_grace(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        detail: str = "cooperative refresh grace deadline elapsed without acknowledgment",
+        now: float | None = None,
+    ) -> RefreshRequestV2 | None:
+        """Mark an unacknowledged cooperative refresh expired without terminating the worker."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                req = _row_to_refresh(row)
+                if req.phase != "nudge_sent":
+                    store._conn.execute("COMMIT")
+                    return req
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'expired', "
+                    "hold_detail = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                    (detail, ts, task_id, request_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=TaskStatusV2.STARTED.value,
+                    to_status=TaskStatusV2.STARTED.value,
+                    worker="agent-dispatch-refresh",
+                    note=f"refresh_expired:{request_id}:{detail}",
+                )
+                updated = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                return _row_to_refresh(updated) if updated is not None else None
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def hold_refresh_failure(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        hold_reason: str,
+        detail: str,
+        now: float | None = None,
+    ) -> tuple[TaskRecordV2, RefreshRequestV2] | None:
+        """Hold a suspended refresh task cleanly when workspace sync or retirement cannot verify."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                task = store._select_task(task_id)
+                row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if task is None or row is None:
+                    store._conn.execute("COMMIT")
+                    return None
+                store._conn.execute(
+                    "UPDATE tasks SET hold_reason = ?, updated_at = ? WHERE id = ?",
+                    (hold_reason, ts, task_id),
+                )
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'held', "
+                    "hold_detail = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                    (detail, ts, task_id, request_id),
+                )
+                store._audit(
+                    task_id,
+                    ts=ts,
+                    from_status=task.status.value,
+                    to_status=task.status.value,
+                    worker="agent-dispatch-refresh",
+                    note=f"refresh_held:{request_id}:{hold_reason}",
+                )
+                updated_task = store._select_task(task_id)
+                updated_req_row = store._conn.execute(
+                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                store._conn.execute("COMMIT")
+                assert updated_task is not None and updated_req_row is not None
+                return updated_task, _row_to_refresh(updated_req_row)
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def cancel_refresh_request(
+        self,
+        task_id: str,
+        *,
+        reason: str,
+        now: float | None = None,
+    ) -> None:
+        """Cancel any active refresh request when a task concludes or loses its attachment."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'cancelled', "
+                    "hold_detail = ?, updated_at = ? "
+                    "WHERE task_id = ? AND phase IN "
+                    "('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming')",
+                    (reason, ts, task_id),
+                )
+                store._conn.execute("COMMIT")
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise

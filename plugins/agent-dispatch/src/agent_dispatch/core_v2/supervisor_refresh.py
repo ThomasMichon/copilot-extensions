@@ -1,0 +1,241 @@
+"""Cooperative Pass-1 runtime & guidance refresh reconciliation for ``SupervisorV2``."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from typing import TYPE_CHECKING, Any, cast
+
+from .models import BridgeSessionBusyError, TaskRecordV2
+from .store_refresh import ACTIVE_REFRESH_PHASES
+from .supervisor_types import CycleReport, park_dedup_key_for
+
+if TYPE_CHECKING:
+    from .supervisor import SupervisorV2
+
+log = logging.getLogger("agent-dispatch.core-v2.supervisor")
+
+_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
+_TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
+
+
+class _SupervisorRefreshMixin:
+    """Routes active Pass-1 cooperative refresh requests ahead of ordinary suspension."""
+
+    def _reconcile_refresh_started(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        *,
+        ts: float,
+    ) -> None:
+        """Advance nudge-delivery, grace-expiry, and post-resume settlement for started tasks."""
+        sup = cast("SupervisorV2", self)
+        req = sup._store.get_refresh_request(task.id)
+        if req is None or req.phase not in ACTIVE_REFRESH_PHASES:
+            return
+        if req.attachment_id != att_id or req.attempt != task.attempt:
+            sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
+            return
+        pending_ids = {entry.id for entry in sup._store.peek_unconsumed_inbox(task.id)}
+        if req.phase == "nudge_pending":
+            if req.nudge_inbox_id is None or req.nudge_inbox_id not in pending_ids:
+                sup._store.mark_refresh_nudge_delivered(
+                    task.id, request_id=req.request_id, now=ts
+                )
+            return
+        if req.phase == "nudge_sent":
+            if req.grace_deadline_at is not None and ts >= req.grace_deadline_at:
+                sup._store.expire_refresh_grace(task.id, request_id=req.request_id, now=ts)
+            return
+        if req.phase == "resuming":
+            if req.resume_inbox_id is None or req.resume_inbox_id not in pending_ids:
+                sup._store.mark_refresh_resumed(task.id, request_id=req.request_id, now=ts)
+
+    def _reconcile_refresh_suspended(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        worktree_id: str | None,
+        *,
+        ts: float,
+        report: CycleReport,
+    ) -> bool:
+        """Handle a ``SUSPENDED`` task carrying an active Pass-1 ``update`` refresh request.
+
+        Returns ``True`` when refresh owns this suspended cycle (preventing ordinary
+        suspended reconciliation from racing or waking the task); returns ``False``
+        when no active refresh owns the task.
+        """
+        sup = cast("SupervisorV2", self)
+        req = sup._store.get_refresh_request(task.id)
+        if (
+            req is None
+            or req.phase not in {"awaiting_park", "syncing_worktree"}
+            or task.monitor_kind != "update"
+        ):
+            return False
+        if task.hold_reason is not None or sup._is_paused():
+            return True
+        if (
+            req.attachment_id != att_id
+            or req.bridge_session_id != bridge_session_id
+            or req.attempt != task.attempt
+        ):
+            sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
+            return True
+
+        try:
+            status = sup._bridge.get_session_status(bridge_session_id)
+        except Exception as exc:
+            log.debug("Refresh status probe deferred for %s: %s", task.id, exc)
+            report.errors.append(f"refresh_probe:{task.id}:{exc}")
+            return True
+
+        if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
+            sup._store.cancel_refresh_request(task.id, reason="bridge_session_gone", now=ts)
+            sup._store.reconcile_lost_suspended_attachment(
+                task.id,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                now=ts,
+            )
+            return True
+
+        state = status.state.lower()
+        if state == "stopping":
+            return True
+
+        if req.phase == "awaiting_park":
+            if state == "stopped":
+                updated = sup._store.mark_refresh_parked(
+                    task.id, request_id=req.request_id, now=ts
+                )
+                if updated is None or updated.phase != "syncing_worktree":
+                    return True
+                req = updated
+                report.parked_sessions.append(task.id)
+            elif state in _LIVE_SESSION_STATES:
+                queue_state = sup._has_pending_receiver_work(bridge_session_id, status)
+                if queue_state is not False or not status.is_quiescent_for_suspend:
+                    return True
+                park_fn = getattr(sup._bridge, "park_session", None)
+                if not callable(park_fn):
+                    sup._store.hold_refresh_failure(
+                        task.id,
+                        request_id=req.request_id,
+                        hold_reason="refresh-park-unsupported",
+                        detail="bridge client lacks quiescent park_session for cooperative refresh",
+                        now=ts,
+                    )
+                    return True
+                try:
+                    sup._invoke_park_session(
+                        park_fn,
+                        bridge_session_id,
+                        dedup_key=park_dedup_key_for(task.id, bridge_session_id, task.attempt),
+                        if_quiescent=True,
+                    )
+                except BridgeSessionBusyError as exc:
+                    log.info("Deferred refresh park for busy session %s (%s)", bridge_session_id, exc)
+                    return True
+                except Exception as exc:
+                    log.warning("Refresh park failed for %s: %s", task.id, exc)
+                    report.errors.append(f"refresh_park:{task.id}:{exc}")
+                    return True
+                # Positively confirm session entered ``stopped`` before allowing Git sync.
+                try:
+                    post = sup._bridge.get_session_status(bridge_session_id)
+                except Exception as exc:
+                    report.errors.append(f"refresh_probe_post_park:{task.id}:{exc}")
+                    return True
+                if post is None or post.state.lower() != "stopped":
+                    return True
+                state = post.state.lower()
+                updated = sup._store.mark_refresh_parked(
+                    task.id, request_id=req.request_id, now=ts
+                )
+                if updated is None or updated.phase != "syncing_worktree":
+                    return True
+                req = updated
+                report.parked_sessions.append(task.id)
+            else:
+                return True
+
+        if req.phase == "syncing_worktree":
+            if state != "stopped":
+                sup._store.hold_refresh_failure(
+                    task.id,
+                    request_id=req.request_id,
+                    hold_reason="refresh-session-not-stopped",
+                    detail=f"refusing workspace sync while bridge session state is {state!r}",
+                    now=ts,
+                )
+                return True
+            sync_res: dict[str, Any]
+            effective_wt = worktree_id or req.worktree_id
+            if effective_wt:
+                sync_fn = getattr(sup._workspaces, "sync_workspace", None) if sup._workspaces else None
+                if not callable(sync_fn):
+                    sup._store.hold_refresh_failure(
+                        task.id,
+                        request_id=req.request_id,
+                        hold_reason="refresh-sync-unsupported",
+                        detail="workspace authority lacks sync_workspace capability",
+                        now=ts,
+                    )
+                    return True
+                try:
+                    if "repo" in inspect.signature(sync_fn).parameters:
+                        sync_res = dict(
+                            sync_fn(effective_wt, repo=task.execution_project or task.repo)
+                        )
+                    else:
+                        sync_res = dict(sync_fn(effective_wt))
+                except Exception as exc:
+                    sup._store.hold_refresh_failure(
+                        task.id,
+                        request_id=req.request_id,
+                        hold_reason="refresh-sync-error",
+                        detail=str(exc),
+                        now=ts,
+                    )
+                    report.errors.append(f"refresh_sync:{task.id}:{exc}")
+                    return True
+                if not sync_res.get("ok"):
+                    reason = str(sync_res.get("reason") or "sync-refused")
+                    detail = str(sync_res.get("detail") or reason)
+                    sup._store.hold_refresh_failure(
+                        task.id,
+                        request_id=req.request_id,
+                        hold_reason=f"refresh-sync-blocked:{reason}",
+                        detail=detail,
+                        now=ts,
+                    )
+                    return True
+            else:
+                sync_res = {
+                    "ok": True,
+                    "updated": False,
+                    "reason": "no-worktree",
+                    "detail": "",
+                    "paired": False,
+                }
+            resume_msg = (
+                f"Runtime and guidance refresh completed for task {task.id} "
+                f"(refresh_id={req.request_id}; workspace sync: {sync_res.get('reason', 'ok')}). "
+                "This session has been restarted on a fresh process. Re-read any updated "
+                "instructions, charters, or skills in the worktree and continue the task "
+                "from your recorded checkpoint."
+            )
+            woke = sup._store.complete_refresh_sync_and_wake(
+                task.id,
+                request_id=req.request_id,
+                sync_result=sync_res,
+                resume_message=resume_msg,
+                now=ts,
+            )
+            if woke is not None:
+                report.refreshed_tasks.append(task.id)
+        return True

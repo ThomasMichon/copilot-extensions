@@ -64,6 +64,7 @@ from .store_attachments import _StoreAttachmentsMixin
 from .store_cleanups import _StoreCleanupsMixin
 from .store_lifecycle import _StoreLifecycleMixin
 from .store_reclaim import _StoreReclaimMixin
+from .store_refresh import _StoreRefreshMixin
 from .store_rounds import _StoreRoundsMixin
 
 __all__ = [
@@ -97,17 +98,15 @@ _TASK_SELECT_COLS = (
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
     "pickup_confirmed_at, target_machine, pending_closeout_delivery_key, "
-    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason"
+    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason, monitor_kind"
 )
 _UNSET = object()
 
 
 class TaskStoreV2(
-    _StoreReclaimMixin,
-    _StoreRoundsMixin,
-    _StoreLifecycleMixin,
-    _StoreCleanupsMixin,
-    _StoreAttachmentsMixin,
+    _StoreRefreshMixin, _StoreReclaimMixin,
+    _StoreRoundsMixin, _StoreLifecycleMixin,
+    _StoreCleanupsMixin, _StoreAttachmentsMixin,
 ):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
@@ -322,6 +321,7 @@ class TaskStoreV2(
                 row["pending_closeout_delivery_inbox_ids"]
             ),
             hold_reason=str(row["hold_reason"]) if row["hold_reason"] is not None else None,
+            monitor_kind=str(row["monitor_kind"]) if row["monitor_kind"] is not None else None,
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:

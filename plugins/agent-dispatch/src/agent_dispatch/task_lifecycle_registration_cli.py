@@ -152,9 +152,51 @@ def register_task_lifecycle_commands(sub) -> None:
             "has arranged its own, more specific wait"
         ),
     )
+    p.add_argument(
+        "--for-update",
+        action="store_true",
+        help=(
+            "acknowledge an active cooperative refresh request and park on the "
+            "'update' monitor via the capability-gated suspend-for-update route"
+        ),
+    )
+    p.add_argument(
+        "--refresh-id",
+        default=None,
+        help="exact active refresh request ID required by --for-update",
+    )
     p.add_argument("--machine", help="override the resolved machine identity")
     p.add_argument("--worktree", help="override the resolved worktree identity")
     p.set_defaults(func=_core()._cmd_suspend)
+
+    p = sub.add_parser(
+        "refresh",
+        help="request or inspect a Pass-1 cooperative runtime & guidance refresh for a V2 task",
+    )
+    p.add_argument("task_id")
+    p.add_argument(
+        "--reason",
+        default="runtime/guidance refresh",
+        help="reason included in the cooperative refresh nudge and audit trail",
+    )
+    p.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=300.0,
+        help="cooperative acknowledgment grace window (starts after confirmed nudge delivery)",
+    )
+    p.add_argument(
+        "--request-id",
+        default=None,
+        help="explicit idempotency request ID for safe retries",
+    )
+    p.add_argument("--sender", default=None, help="override recorded requester identity")
+    p.add_argument(
+        "--status",
+        action="store_true",
+        help="read current refresh request state instead of creating a new request",
+    )
+    p.set_defaults(func=_core()._cmd_refresh)
 
     p = sub.add_parser(
         "resume",

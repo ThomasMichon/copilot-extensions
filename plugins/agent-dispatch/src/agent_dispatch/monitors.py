@@ -45,6 +45,10 @@ class MonitorKind(Enum):
     #: The default: a plain bounded timer with no other condition. Resolves
     #: once ``not_before`` has elapsed, full stop.
     COOLDOWN = "cooldown"
+    #: Pause-for-update wait condition: task is ``suspended`` awaiting a
+    #: supervisor-driven runtime/guidance refresh (park -> workspace sync ->
+    #: fresh-process resume). Never time-resolved by ``reconcile_cooldowns()``.
+    UPDATE = "update"
 
 
 #: The default cooldown duration applied when a worker suspends without
@@ -67,12 +71,24 @@ class CooldownMonitor:
             raise ValueError(f"CooldownMonitor requires kind=COOLDOWN, got {self.kind!r}")
 
 
+@dataclass(frozen=True)
+class UpdateMonitor:
+    """A monitor waiting for supervisor-driven runtime/guidance refresh completion."""
+
+    kind: MonitorKind = MonitorKind.UPDATE
+    refresh_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind is not MonitorKind.UPDATE:
+            raise ValueError(f"UpdateMonitor requires kind=UPDATE, got {self.kind!r}")
+
+
 #: The union of every monitor record type this module declares. A second
 #: monitor kind (per the parent vision's Non-Goals: this vision does not
 #: pin the closed set of monitor kinds a deployment ships) extends this
 #: union and :func:`is_resolved`'s dispatch below -- it never needs a
 #: parallel resolution mechanism.
-Monitor = CooldownMonitor
+Monitor = CooldownMonitor | UpdateMonitor
 
 
 def default_monitor(*, now: float, cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS) -> Monitor:
@@ -96,6 +112,8 @@ def is_resolved(monitor: Monitor, *, now: float) -> bool:
     """
     if isinstance(monitor, CooldownMonitor):
         return now >= monitor.not_before
+    if isinstance(monitor, UpdateMonitor):
+        return False
     raise TypeError(f"unknown monitor type: {type(monitor)!r}")  # pragma: no cover
 
 

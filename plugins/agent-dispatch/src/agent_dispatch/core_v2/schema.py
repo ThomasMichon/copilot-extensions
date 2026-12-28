@@ -57,6 +57,8 @@ _REQUIRED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pending_closeout_delivery_prompt", "TEXT"),
     ("pending_closeout_delivery_inbox_ids", "TEXT"),
     ("hold_reason", "TEXT"),
+    ("monitor_kind", "TEXT"),
+    ("monitor_not_before", "REAL"),
 )
 
 
@@ -135,7 +137,9 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 pending_closeout_delivery_key TEXT,
                 pending_closeout_delivery_prompt TEXT,
                 pending_closeout_delivery_inbox_ids TEXT,
-                hold_reason TEXT
+                hold_reason TEXT,
+                monitor_kind TEXT,
+                monitor_not_before REAL
             )
             """
         )
@@ -340,6 +344,36 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
                 created_at REAL NOT NULL
             )
             """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_task_refresh_requests (
+                task_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                attachment_id INTEGER NOT NULL,
+                bridge_session_id TEXT NOT NULL,
+                worktree_id TEXT,
+                attempt INTEGER NOT NULL,
+                pass_num INTEGER NOT NULL DEFAULT 1,
+                phase TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                requested_at REAL NOT NULL,
+                grace_seconds REAL NOT NULL DEFAULT 300.0,
+                grace_deadline_at REAL,
+                nudge_inbox_id INTEGER,
+                nudge_delivered_at REAL,
+                acked_at REAL,
+                parked_at REAL,
+                sync_result_json TEXT,
+                resume_inbox_id INTEGER,
+                hold_detail TEXT,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_v2_task_refresh_phase "
+            "ON v2_task_refresh_requests(phase, updated_at)"
         )
         # When upgrading a shared coordinator DB that already ran an earlier core_v2
         # version (which has ``lease_expires_at`` and no ``core_v2_managed`` yet),
