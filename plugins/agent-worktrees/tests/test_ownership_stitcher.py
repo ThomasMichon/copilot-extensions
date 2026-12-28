@@ -1391,7 +1391,7 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
     from agent_worktrees import obligations
 
     app_tdir = isolated_env["home"] / ".app" / "worktrees"
-    owner = _write_record(
+    _write_record(
         app_tdir,
         worktree_id="wt-o1",
         repo="app",
@@ -1478,3 +1478,37 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
     assert by_wt["wt-qvar"].repairable is False
     assert by_wt["wt-abbr"].repairable is False
     assert by_wt["wt-repl"].repairable is False
+
+    # Unsafe (non-directory/symlink/reparse) session directory MUST return had_read_errors=True
+    # and refuse registered-session fallback during audit AND under repair locks.
+    unsafe_child = _write_record(
+        app_tdir,
+        worktree_id="wt-unsafe-sdir",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-unsafe-sdir",
+        parent_session="sess-unsafe",
+    )
+    unsafe_owner = _write_record(
+        app_tdir,
+        worktree_id="wt-unsafe-owner",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-unsafe-owner",
+        sessions_list=[tracking.SessionEntry(session_id="sess-unsafe", started_at="2026-12-01T00:00:00")],
+        head_session="sess-unsafe",
+    )
+    # Place a regular file where the session directory would live (non-directory / unsafe path)
+    (isolated_env["state_dir"] / "sess-unsafe").write_text("not a dir", encoding="utf-8")
+    unsafe_errs: list[str] = []
+    unsafe_meta = stitcher.read_session_metadata(
+        "sess-unsafe", session_state_dir=isolated_env["state_dir"], read_errors=unsafe_errs,
+    )
+    assert unsafe_meta is not None and unsafe_meta.had_read_errors is True
+    assert unsafe_errs
+    u_findings, _us, _ust = stitcher.audit_ownership(
+        [unsafe_owner, unsafe_child],
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for([unsafe_owner, unsafe_child]),
+    )
+    u_by_wt = {f.worktree_id: f for f in u_findings}
+    assert u_by_wt["wt-unsafe-sdir"].kind == "ambiguous-owner"
+    assert u_by_wt["wt-unsafe-sdir"].repairable is False

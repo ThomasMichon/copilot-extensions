@@ -189,15 +189,55 @@ def read_session_metadata(
     if cache is not None and session_id in cache:
         return cache[session_id]
     root = session_state_dir if session_state_dir is not None else sessions._session_state_dir()
-    if not root.is_dir() or is_reparse_or_symlink(root):
+    try:
+        root_info = root.lstat()
+    except FileNotFoundError:
         if cache is not None:
             cache[session_id] = None
         return None
+    except OSError as exc:
+        if read_errors is not None:
+            read_errors.append(f"session-state root unreadable: {exc}")
+        err_meta = SessionMetadata(session_id=session_id, session_dir=root / session_id, had_read_errors=True)
+        if cache is not None:
+            cache[session_id] = err_meta
+        return err_meta
+    if (
+        stat.S_ISLNK(root_info.st_mode)
+        or getattr(root_info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        or not stat.S_ISDIR(root_info.st_mode)
+    ):
+        if read_errors is not None:
+            read_errors.append("session-state root is symlink/reparse or non-directory")
+        err_meta = SessionMetadata(session_id=session_id, session_dir=root / session_id, had_read_errors=True)
+        if cache is not None:
+            cache[session_id] = err_meta
+        return err_meta
     session_dir = root / session_id
-    if not session_dir.is_dir() or is_reparse_or_symlink(session_dir):
+    try:
+        sdir_info = session_dir.lstat()
+    except FileNotFoundError:
         if cache is not None:
             cache[session_id] = None
         return None
+    except OSError as exc:
+        if read_errors is not None:
+            read_errors.append(f"{session_id}: session directory unreadable: {exc}")
+        err_meta = SessionMetadata(session_id=session_id, session_dir=session_dir, had_read_errors=True)
+        if cache is not None:
+            cache[session_id] = err_meta
+        return err_meta
+    if (
+        stat.S_ISLNK(sdir_info.st_mode)
+        or getattr(sdir_info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        or not stat.S_ISDIR(sdir_info.st_mode)
+    ):
+        if read_errors is not None:
+            read_errors.append(f"{session_id}: symlink/reparse or non-directory session path refused")
+        err_meta = SessionMetadata(session_id=session_id, session_dir=session_dir, had_read_errors=True)
+        if cache is not None:
+            cache[session_id] = err_meta
+        return err_meta
 
     local_errors: list[str] = []
     ws_cwd: str | None = None
