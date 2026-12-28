@@ -468,6 +468,7 @@ def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
             list(command), cwd=tmp_path, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert result.returncode == 0, result.stderr
+        assert isinstance(result.stdout, str)
         return result.stdout
 
     def install(name: str) -> str:
