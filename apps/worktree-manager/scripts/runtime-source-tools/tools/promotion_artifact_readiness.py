@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -206,9 +207,12 @@ def prepare_artifacts(
     assets = _assets(repository, release, expected)
     missing = [str(directory / name) for name in expected if name not in assets]
     if missing:
-        _check(getattr(publisher, "_gh")([
-            "release", "upload", tag, "--repo", repository, *missing,
-        ], timeout=120))
+        try:
+            _check(getattr(publisher, "_gh")([
+                "release", "upload", tag, "--repo", repository, *missing,
+            ], timeout=120))
+        except subprocess.TimeoutExpired:
+            print(f"{tag}: candidate asset upload timed out; verifying published bytes", file=sys.stderr)
         return verify_ready_artifacts(
             directory, repository=repository, candidate_commit=candidate_commit,
             dev_head=dev_head, repo=repo,

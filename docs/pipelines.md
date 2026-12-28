@@ -1031,8 +1031,9 @@ publication, incomplete-set and byte-integrity failures fail the promotion job
 before any PR merge is attempted. A retry may fill missing assets but cannot replace
 existing bytes.
 
-Missing assets in the same readiness release share one `gh release upload`
-invocation, without `--clobber`. After complete metadata validation, readiness
+Missing assets in the same readiness release share one `gh release upload` invocation, without `--clobber`. If that command times out, readiness does not upload again. It checks whether GitHub stored the complete set and verifies every byte with the read-only token before it reports success.
+
+After complete metadata validation, readiness
 and final-publication raw readback use at most four concurrent downloads, each
 with the same consumer token and 120-second deadline. Every download must
 finish and pass its exact digest check before a success receipt is emitted;

@@ -1209,7 +1209,11 @@ listener, accept loop, middleware and event loop, so listener loss and loop
 stalls fail it exactly as before, but it skips the full response's slot,
 carrier and worktree-writer observations and does not wait on the default
 thread pool. The 5-second Windows cadence therefore costs one loopback request
-per tick instead of a full filesystem observation (720 per hour).
+per tick instead of a full filesystem observation (720 per hour). On Windows,
+hard socket/listener failures (for example `ConnectionRefusedError` or non-200
+responses) keep the 15-second serving grace so Proactor listener loss recovers
+promptly, while pure `TimeoutError` streaks on a live listener use the 60-second
+serving grace so transient host load does not falsely reap active ACP workers.
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
