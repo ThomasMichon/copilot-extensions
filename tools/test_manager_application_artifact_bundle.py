@@ -259,6 +259,104 @@ assert doc["extraKnownMarketplaces"]["copilot-extensions"] == {promoted_entry!r}
     assert result.returncode == 0, result.stderr[-1500:]
 
 
+def test_packaged_knowledge_composition_migrates_self_marketplace_isolated(tmp_path: Path) -> None:
+    """Staged knowledge_composition assets rewrite self-repo remotes without agent_worktrees installed."""
+    canonical, files = _knowledge_composition_group()
+    pkg = tmp_path / "pkg" / "knowledge_composition"
+    pkg.mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    for name in files:
+        shutil.copyfile(canonical / name, pkg / name)
+
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    for git_args in (
+        ["init", "--quiet"],
+        ["remote", "add", "origin", "https://github.com/example-org/my-harness.git"],
+    ):
+        subprocess.run(
+            ["git", "-C", str(harness), *git_args],
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    remote = {"my-harness": {"source": {"source": "github", "repo": "example-org/my-harness"}}}
+    old_enabled = {"opt-in@my-harness": True}
+    (harness / ".github" / "copilot").mkdir(parents=True)
+    (knowledge / ".github" / "copilot").mkdir(parents=True)
+    (knowledge / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"extraKnownMarketplaces": remote, "enabledPlugins": old_enabled}),
+        encoding="utf-8",
+    )
+    (harness / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {
+                "my-harness-local": {
+                    "source": {"source": "directory", "path": "./.ai", "manifestName": "my-harness"},
+                },
+            },
+            "enabledPlugins": {"opt-in@my-harness-local": False},
+        }),
+        encoding="utf-8",
+    )
+    (harness / ".ai").mkdir(parents=True)
+    (harness / ".ai" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "my-harness",
+            "plugins": [{"name": "opt-in", "source": "./plugins/opt-in"}],
+        }),
+        encoding="utf-8",
+    )
+    settings_local = harness / ".github" / "copilot" / "settings.local.json"
+    receipt = "_agentWorktreesKnowledgePluginOverlay"
+    settings_local.write_text(
+        json.dumps({
+            "extraKnownMarketplaces": remote,
+            "enabledPlugins": old_enabled,
+            receipt: {"version": 1, "marketplaces": remote, "enabledPlugins": old_enabled},
+        }),
+        encoding="utf-8",
+    )
+
+    plugin_resolve_src = ROOT / "libs" / "plugin-resolve" / "src"
+    probe = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(plugin_resolve_src)!r})
+sys.path.insert(0, {str(tmp_path)!r})
+from pkg.knowledge_composition import knowledge_overlay
+first = knowledge_overlay._compose_locked(Path({str(harness)!r}), Path({str(knowledge)!r}))
+assert first["changed"] is True
+doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
+expected = {{"opt-in@my-harness-local": True}}
+assert doc == {{
+    "extraKnownMarketplaces": {{}},
+    "enabledPlugins": expected,
+    {receipt!r}: {{"version": 1, "marketplaces": {{}}, "enabledPlugins": expected}},
+}}
+second = knowledge_overlay._compose_locked(Path({str(harness)!r}), Path({str(knowledge)!r}))
+assert second["changed"] is False
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        cwd=tmp_path,
+        env=git_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
+
+
 def test_packaged_assets_manifest_import_closure_across_all_groups() -> None:
     """Every manifest file exists and all module-level relative imports are packaged."""
     groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
