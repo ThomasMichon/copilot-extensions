@@ -9,11 +9,13 @@ import re
 import subprocess
 import sys
 import time
+from types import ModuleType
 from urllib.parse import urlsplit
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
+    from installer_engine import FrozenInputs
     from installer_packaging_seed import SeedLimits
     from installer_wheel_acquisition import AcquisitionLimits
     from installer_wheel_inputs import WheelLimits
@@ -42,6 +44,16 @@ def _activate() -> None:
     import _runtime_admission
 
     _runtime_admission.activate()
+
+
+class _FrozenProcessEngine(Protocol):
+    def _procutil(self, inputs: FrozenInputs) -> ModuleType: ...
+
+
+def _frozen_process_owner(engine: ModuleType, payload: Path) -> ModuleType:
+    """Use the selected engine's loader for the separately retained distribution."""
+    inputs = engine.FrozenInputs(payload, engine._package_roots(payload), "")
+    return cast(_FrozenProcessEngine, engine)._procutil(inputs)
 
 
 def _producer(origin: AuthenticatedSource) -> tuple[Path, str]:
@@ -113,7 +125,6 @@ def run(
     _activate()
     import installer_engine as engine
     import installer_dependency_policy as dependencies
-    from installer_source_build import frozen_procutil
     from runtime_admission_bootstrap import retain_origin_tooling
     from runtime_source_authentication import retain_installation_origin
 
@@ -134,9 +145,7 @@ def run(
             engine.runtime_source.manifest_fields(origin.identity) != expected_source_identity
         ):
             raise InstallationRefused("Admission source differs from the selected frontend source")
-        procutil = frozen_procutil(engine.FrozenInputs(
-            origin.payload, engine._package_roots(origin.payload), "",
-        ))
+        procutil = _frozen_process_owner(engine, origin.payload)
         def verify_tooling() -> None:
             verify_route()
             ready.verify()
@@ -195,7 +204,6 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
     import installer_dependency_policy as dependencies
     from installer_wheel_acquisition import AcquisitionLimits
     from installer_wheel_inputs import WheelLimits, _check_deadline
-    from installer_source_build import frozen_procutil
     from runtime_profile_policy import plan_discovered_installation_profile
     from runtime_source_authentication import borrow_installation_origin
     from runtime_source_build import retain_source_runtime_inputs
@@ -243,9 +251,7 @@ def semantic_owner(request: dict[str, Any]) -> dict[str, Any]:
         if plan.release_selection is not None:
             inputs_owner = retain_artifact_runtime_inputs(
                 plan, origin, directory, source_checkout=Path(request["checkout"]),
-                procutil=frozen_procutil(runtime_install.engine.FrozenInputs(
-                    payload, runtime_install.engine._package_roots(payload), "",
-                )), **common,
+                procutil=_frozen_process_owner(runtime_install.engine, payload), **common,
             )
         else:
             inputs_owner = retain_source_runtime_inputs(

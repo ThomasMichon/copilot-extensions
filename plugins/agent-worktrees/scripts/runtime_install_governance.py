@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, TypedDict, cast
 import runtime_input_verifier
@@ -21,7 +22,9 @@ class InstallationRefused(RuntimeError):
     """Installation authority or a completed transition could not be proved."""
 
 
+@lru_cache(maxsize=1)
 def _installation_context() -> Any:
+    """Load owner code once; callers still resolve current policy on every check."""
     path = SCRIPTS / "installation-context" / "installation_context.py"
     spec = importlib.util.spec_from_file_location("_worktrees_installation_context", path)
     if spec is None or spec.loader is None:

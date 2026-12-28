@@ -182,7 +182,7 @@ def test_cli_preserves_settled_refusal_as_a_nonzero_result(driver: ModuleType, t
 
 
 @pytest.mark.parametrize("mode", [
-    "plain", "profile", "refused", "wrong-source", "managed", "foreign", "implicit-incumbent",
+    "plain", "profile", "refused", "wrong-source", "managed", "foreign", "implicit-incumbent", "policy-reread",
 ])
 def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
     driver: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -220,6 +220,24 @@ def test_ordinary_cli_routes_only_owner_bound_standalone_profiles(
             "schema": helper.RUNTIME_DEPLOYMENT_SCHEMA, "version": 1, "owner": owner,
             "managed": mode == "managed", "runtimeProfiles": profile_settings,
         }), encoding="utf-8")
+
+    if mode == "policy-reread":
+        with monkeypatch.context() as patch:
+            patch.setattr(governance.importlib.util, "spec_from_file_location", Mock(
+                side_effect=AssertionError("Repeated installation-context code load"),
+            ))
+            selected = governance.ordinary_profile_route(root, payload)
+            assert selected is not None
+            assert governance.ordinary_profile_route(root, payload) == selected
+            policy_path = root / helper.RUNTIME_DEPLOYMENT_FILE
+            updated = json.loads(policy_path.read_text(encoding="utf-8"))
+            updated["runtimeProfiles"]["allowSourceFallback"] = True
+            policy_path.write_text(json.dumps(updated), encoding="utf-8")
+            actual = governance.ordinary_profile_route(root, payload)
+            assert actual is not None and actual[0] == selected[0]
+            assert actual[1]["selection"]["allowSourceFallback"] is True
+            assert actual[1]["policyId"] != selected[1]["policyId"]
+        return
 
     source = object()
     pin = {"runtime_version": "2.0.0", "runtime_source": {"fixture": "selected-origin"}}
@@ -1282,9 +1300,7 @@ def test_native_admission_retains_origin_and_seed_until_semantic_settlement(
     ))
     monkeypatch.setattr(admission.verification, "require_source_contract", lambda payload: None)
     monkeypatch.setattr(driver.engine, "_package_roots", lambda payload: ())
-    import installer_source_build
-
-    monkeypatch.setattr(installer_source_build, "frozen_procutil", lambda frozen: None)
+    monkeypatch.setattr(driver.engine, "_procutil", lambda frozen: None)
 
     def settle(argv: list[str], environment: dict[str, str], *, verifier: _Verifier) -> subprocess.CompletedProcess[str]:
         assert active == ["origin", "seed"]

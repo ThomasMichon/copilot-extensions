@@ -6198,6 +6198,12 @@ authorize feed changes or activation. Complete native installer and
 artifact-mode qualification, feed-lag handling and production rollout remain
 separate.
 
+The selected installer engine loads the process owner from the authenticated
+source's separate `agent-procutil` distribution. The admission adapter does
+not import an ambient process owner or introduce another embedded copy. The
+installation-context helper code is loaded once per process, while each live
+verification still resolves current deployment policy and ownership.
+
 ### Worktrees source-profile lifecycle boundary
 
 Worktrees' Python lifecycle accepts the shared builder's complete source-profile
