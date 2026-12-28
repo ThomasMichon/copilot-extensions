@@ -682,19 +682,17 @@ def audit_ownership(
                 conflict_cites.extend(tmatch.citations)
                 continue
             if tmatch.corroborated_creation:
+                cwd_conflict = any(
+                    (ck := ownership.owner_of(inv_cwd))[0] == "anchor"
+                    or (ck[0] == "worktree" and (ck[1], ck[2]) != (expected_owner.repo, expected_owner.worktree_id))
+                    for inv_cwd in tmatch.corroborated_cwds
+                )
                 outcome, corr_owner, _cdesc, ccites = _resolve_session_owning_worktree(
-                    sid,
-                    by_key=by_key,
-                    by_id=by_id,
-                    by_session=by_session,
-                    ownership=ownership,
-                    session_state_dir=state_dir,
-                    meta_cache=meta_cache,
-                    read_errors=sweep_stats.read_errors,
+                    sid, by_key=by_key, by_id=by_id, by_session=by_session, ownership=ownership,
+                    session_state_dir=state_dir, meta_cache=meta_cache, read_errors=sweep_stats.read_errors,
                 )
                 if (
-                    outcome != "worktree"
-                    or corr_owner is None
+                    cwd_conflict or outcome != "worktree" or corr_owner is None
                     or (corr_owner.repo, corr_owner.worktree_id) != (expected_owner.repo, expected_owner.worktree_id)
                 ):
                     conflict_cites.extend(tmatch.citations)

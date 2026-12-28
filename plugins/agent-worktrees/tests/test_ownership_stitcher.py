@@ -1618,6 +1618,8 @@ def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_contro
     assert _sweep._parse_create_invocation("bash", 'agent-worktrees -p app create --no-"o"?ner --json')[0] == "ambiguous"
     assert _sweep._parse_create_invocation("cmd", "agent-worktrees -p app create --json !OWNER_FLAGS!")[0] == "ambiguous"
     assert _sweep._parse_create_invocation("cmd", 'agent-worktrees -p app create --json "!OWNER_FLAGS!"')[0] == "ambiguous"
+    assert _sweep._parse_create_invocation("bash", "agent-worktrees -p app create --sy --json") == ("clean", True)
+    assert _sweep._parse_create_invocation("bash", "agent-worktrees -p app create --ow host/app/wt --json") == ("clean", True)
 
     # Unqualified worktree-binding.json pointing to an unavailable record MUST NOT fall back to registered-session
     unavail_child = _write_record(

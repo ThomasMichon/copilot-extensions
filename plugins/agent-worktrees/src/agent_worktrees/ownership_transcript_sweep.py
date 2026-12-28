@@ -495,8 +495,8 @@ def _parse_create_invocation(
                     flag_name, _, _ = arg.partition("=")
                     if (
                         (len(flag_name) >= 6 and "--no-owner".startswith(flag_name))
-                        or (len(flag_name) >= 5 and "--system".startswith(flag_name))
-                        or (len(flag_name) >= 5 and "--owner-ref".startswith(flag_name))
+                        or (len(flag_name) >= 4 and "--system".startswith(flag_name))
+                        or (len(flag_name) >= 4 and "--owner-ref".startswith(flag_name))
                     ):
                         opted_out = True
 
