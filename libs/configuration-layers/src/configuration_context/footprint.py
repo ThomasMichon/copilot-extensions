@@ -90,11 +90,30 @@ def same_owner(fresh: Mapping[str, Any], delivered: Mapping[str, Any]) -> bool:
     )
 
 
-def _small_file(path: Path, bound: int) -> bytes:
+def _ordinary_below_home(home: Path, path: Path) -> bool:
+    """Allow the profile's physical ancestry, not redirection within the profile."""
+    relative = path.relative_to(home)
+    if ".." in relative.parts:
+        return False
+    current = home
+    for part in relative.parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return False
+    return True
+
+
+def _small_file(home: Path, path: Path, bound: int) -> bytes:
+    if not _ordinary_below_home(home, path):
+        raise ValueError("routing metadata is redirected within the profile")
     info = path.lstat()
     if (
         not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-        or info.st_size > bound or path.resolve(strict=True) != path
+        or info.st_size > bound
         or (hasattr(os, "getuid") and info.st_uid != os.getuid())
     ):
         raise ValueError("routing metadata is not a small ordinary owned file")
@@ -105,11 +124,11 @@ def _small_file(path: Path, bound: int) -> bytes:
     return data
 
 
-def _selected(suite: Path) -> str | None:
+def _selected(suite: Path) -> str:
     try:
-        raw = _small_file(suite / "install-footprint", 8)
+        raw = _small_file(suite.parent, suite / "install-footprint", 8)
     except FileNotFoundError:
-        return None
+        return "legacy"
     for side in (b"legacy", b"new"):
         if raw in (side, side + b"\n", side + b"\r\n"):
             return side.decode("ascii")
@@ -145,7 +164,7 @@ def _followed_project_root(
     home: Path, suite: Path, *, selected: str, root: Path | None,
 ) -> Path | None:
     old_registry, new_registry = home / LEGACY_REGISTRY_DIRECTORY, suite / "registry"
-    raw = _small_file(suite / "footprint-migration" / "selected.json", _FOLLOW_BOUND)
+    raw = _small_file(home, suite / "footprint-migration" / "selected.json", _FOLLOW_BOUND)
     row = json.loads(raw, object_pairs_hook=_no_duplicates)
     if (
         not isinstance(row, dict) or row.get("schema") != _FOLLOW_SCHEMA
@@ -167,7 +186,7 @@ def _followed_project_root(
         elif entry.get("kind") == "project":
             projects.append(entry)
     if registries != 1 or any(
-        path.resolve(strict=False) != path for path in (old_registry, new_registry)
+        not _ordinary_below_home(home, path) for path in (old_registry, new_registry)
     ):
         raise ValueError("default registry pair is unconfirmed")
     if root is None:
@@ -188,7 +207,7 @@ def _followed_project_root(
     if (
         sum(isinstance(entry.get(destination), str) and Path(entry[destination]) == target
             for entry in projects) != 1
-        or any(path.resolve(strict=False) != path for path in (legacy, current))
+        or any(not _ordinary_below_home(home, path) for path in (legacy, current))
     ):
         raise ValueError("project root route is ambiguous or redirected")
     return target
@@ -204,7 +223,7 @@ def route_delivered_report(report: dict[str, Any], home: Path) -> dict[str, Any]
         return report
     try:
         selected = _selected(suite)
-        if selected is None or (selected == "new") == (cell == new_registry):
+        if (selected == "new") == (cell == new_registry):
             return report
         raw = report.get("repository_machine_root")
         original_root = Path(raw) if isinstance(raw, str) else None

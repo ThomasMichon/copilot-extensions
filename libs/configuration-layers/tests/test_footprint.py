@@ -163,7 +163,12 @@ def test_inherited_report_routes_only_recorded_roots_then_reverses(inherited: _I
     selector.write_text("legacy\n", encoding="ascii")
     assert delivered_context(env) == report
     assert delivered_context({CONTEXT_ENV: json.dumps(moved)}) == report
+    selector.unlink()
+    assert delivered_context({CONTEXT_ENV: json.dumps(moved)}) == report
     assert receipt.read_bytes() == before
+    receipt.unlink()
+    with pytest.raises(ConfigurationError, match="routing is unconfirmed"):
+        delivered_context({CONTEXT_ENV: json.dumps(moved)})
 
 
 @pytest.mark.parametrize("problem", ["missing", "ambiguous", "linked", "bad-selector"])
@@ -200,3 +205,34 @@ def test_inherited_report_does_not_rebind_namespace_or_another_profile(
     other = Path(report["context"]["base_root"]).parent / "other-profile" / ".agent-worktrees"
     report["context"]["installation_cell"] = str(other)
     assert delivered_context({CONTEXT_ENV: json.dumps(report)}) == report
+
+
+def test_inherited_report_allows_profile_under_aliased_home_ancestor(
+    inherited: _Inherited, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, selector, receipt, record = inherited
+    home = selector.parent.parent
+    physical = home.parent / "physical"
+    physical.mkdir()
+    moved = physical / home.name
+    home.rename(moved)
+    alias = home.parent / "alias"
+    try:
+        alias.symlink_to(physical, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    alias_home = alias / home.name
+    monkeypatch.setattr(Path, "home", lambda: alias_home)
+
+    def path_at_alias(raw: str) -> str:
+        return str(alias_home / Path(raw).relative_to(home))
+
+    for root in record["roots"]:
+        for field in ("legacy", "new"):
+            root[field] = path_at_alias(root[field])
+    (alias_home / receipt.relative_to(home)).write_text(json.dumps(record), encoding="utf-8")
+    report["context"]["installation_cell"] = path_at_alias(report["context"]["installation_cell"])
+    report["repository_machine_root"] = path_at_alias(report["repository_machine_root"])
+    result = delivered_context({CONTEXT_ENV: json.dumps(report)})
+    assert result is not None
+    assert result["repository_machine_root"] == record["roots"][1]["new"]
