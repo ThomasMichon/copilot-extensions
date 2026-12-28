@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -295,6 +296,8 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         return self._resolve_static(agent_name)
 
     async def refresh_provider_resolvers_async(self, *, force: bool = False) -> DiscoveryResult:
+        if not force and (time.monotonic() - self._provider_scan_ts) < self._provider_scan_ttl:
+            return DiscoveryResult(ok=True)
         outcome = await asyncio.to_thread(self._scan_provider_report, force=force)
         return outcome if isinstance(outcome, DiscoveryResult) else self._apply_provider_report(*outcome)
 
@@ -315,12 +318,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             if prefix == "admin" and not allow_elevation:
                 raise ValueError("This request does not support elevated targets")
             resolver = self._namespace_resolvers[prefix]
-            log.info(
-                "Resolving namespaced agent %s:%s via %s resolver",
-                prefix,
-                name,
-                prefix,
-            )
+            log.info("Resolving namespaced agent %s:%s via %s resolver", prefix, name, prefix)
             reference = await self._require_namespace_hosting(prefix, name, activate=activate)
             if reference is not None:
                 return reference

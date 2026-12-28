@@ -992,7 +992,7 @@ class _SessionLifecycleMixin:
             container_claim = _container_claim_key(session.target)
             if container_claim is not None:
                 core = _core()
-                await asyncio.to_thread(core._release_container_claim, *container_claim)
+                core._release_container_claim(*container_claim)
         log.info("Session %s (%s) ended and cleaned up", session_id, session.name)
         if cancellation is not None:
             raise cancellation

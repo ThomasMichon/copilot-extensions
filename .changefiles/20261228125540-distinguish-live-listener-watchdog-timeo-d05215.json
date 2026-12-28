@@ -1,5 +1,5 @@
 {
-  "comment": "Distinguish live-listener watchdog timeouts from hard socket loss on Windows and run provider refresh and container claim calls off the event loop",
+  "comment": "Distinguish live-listener watchdog timeouts from hard socket loss on Windows and run provider discovery refresh off the event loop",
   "changes": [
     {
       "plugin": "agent-bridge",

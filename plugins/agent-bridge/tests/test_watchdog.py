@@ -932,3 +932,50 @@ def test_resolve_async_refreshes_providers_off_event_loop(
     assert sibling_ok is True
     assert project == "demo"
     assert scan_thread and scan_thread[0] is not loop_thread
+
+
+def test_cached_resolve_async_bypasses_occupied_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Within the provider scan TTL, cached/static resolve_async returns on the
+    event loop without waiting for a worker from an occupied default executor."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.agent_registry_resolver import AgentResolver
+
+    resolver = AgentResolver({"demo": AgentConfig(name="demo", project="demo", cwd=".")}, {})
+    resolver._provider_scan_ts = time.monotonic()
+    resolver._provider_scan_ttl = 60.0
+
+    def forbidden_scan(*, force: bool = False) -> Any:
+        pytest.fail("TTL fast path should not invoke _scan_provider_report")
+
+    monkeypatch.setattr(resolver, "_scan_provider_report", forbidden_scan)
+
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+
+    def occupy_worker() -> None:
+        worker_started.set()
+        release_worker.wait(timeout=5.0)
+
+    async def exercise() -> str | None:
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as single_worker:
+            loop.set_default_executor(single_worker)
+            blocker = loop.run_in_executor(None, occupy_worker)
+            for _ in range(200):
+                if worker_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert worker_started.is_set()
+            try:
+                target = await asyncio.wait_for(resolver.resolve_async("demo"), timeout=1.0)
+                return target.project
+            finally:
+                release_worker.set()
+                await blocker
+
+    assert asyncio.run(exercise()) == "demo"
