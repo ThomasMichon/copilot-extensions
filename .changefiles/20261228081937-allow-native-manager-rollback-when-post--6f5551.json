@@ -1,0 +1,9 @@
+{
+  "comment": "Allow native Manager rollback when post-reboot routing proves the same incumbent generation and close participant execution custody on settled self-install failures",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
