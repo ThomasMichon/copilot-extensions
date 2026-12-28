@@ -294,6 +294,10 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             )
         return self._resolve_static(agent_name)
 
+    async def refresh_provider_resolvers_async(self, *, force: bool = False) -> DiscoveryResult:
+        outcome = await asyncio.to_thread(self._scan_provider_report, force=force)
+        return outcome if isinstance(outcome, DiscoveryResult) else self._apply_provider_report(*outcome)
+
     async def resolve_async(
         self, agent_name: str, sender_repo: str | None = None,
         *, activate: bool = False, allow_elevation: bool = True,
@@ -304,7 +308,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         resolver: NamespaceResolver | None
         if is_remote_address(agent_name):
             return await asyncio.to_thread(self._resolve_remote, agent_name, sender_repo)
-        self.refresh_provider_resolvers()
+        await self.refresh_provider_resolvers_async()
         ns = self._parse_namespaced_agent(agent_name)
         if ns:
             prefix, name = ns
@@ -954,9 +958,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         go through :class:`AgentRosterCache` (e.g. the daemon's own
         pre-topology-ready placeholder resolver, or a test that exercises
         the resolver directly)."""
-        outcome = await asyncio.to_thread(self._scan_provider_report, force=False)
-        if not isinstance(outcome, DiscoveryResult):
-            self._apply_provider_report(*outcome)
+        await self.refresh_provider_resolvers_async()
         catalog = self.remote_acp_catalog
         remote_report = getattr(catalog, "contribution_report", None)
         result = (

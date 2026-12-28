@@ -502,8 +502,8 @@ class _SessionStartMixin:
                     getattr(target, "caller_worktree", None) or caller_id
                 )
                 core = _core()
-                _claim_status, _claim_detail = core._claim_container(
-                    container_target["name"], container_claim_owner or "",
+                _claim_status, _claim_detail = await asyncio.to_thread(
+                    core._claim_container, container_target["name"], container_claim_owner or "",
                 )
                 if _claim_status == "conflict":
                     raise ContainerClaimConflictError(
@@ -613,7 +613,7 @@ class _SessionStartMixin:
                     ):
                         claim_key = _container_claim_key(session.target)
                         if claim_key is not None:
-                            core._release_container_claim(*claim_key)
+                            await asyncio.to_thread(core._release_container_claim, *claim_key)
                         self._release_container_lock(session_id)
                     raise
                 finally:

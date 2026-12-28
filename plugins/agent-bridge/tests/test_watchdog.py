@@ -732,3 +732,203 @@ def test_arm_uses_supplied_terminal_action(monkeypatch: pytest.MonkeyPatch) -> N
     assert thread is not None
     assert captured["target"].args[0]._on_dead is terminal
     assert captured["target"].args[0]._on_shutdown_stuck is shutdown_terminal
+
+
+def test_windows_live_temporarily_unresponsive_timeout_streak_does_not_reap() -> None:
+    """Windows keeps 15s grace for listener loss, but a live daemon returning
+    consecutive probe timeouts for >21s before recovering must not be reaped."""
+    # interval=5s, serving_grace=15s, timeout_serving_grace=60s:
+    # 8 consecutive timeouts span 35s (>15s, <60s) and then recover.
+    outcomes = iter(["timeout"] * 8 + ["ok", "ok"])
+    shutting = {"v": False}
+
+    def probe() -> Any:
+        try:
+            return next(outcomes)
+        except StopIteration:
+            shutting["v"] = True
+            return "ok"
+
+    wd, dead, _clock = _make(
+        probe_serving=probe,
+        interval=5.0,
+        serving_grace=15.0,
+        timeout_serving_grace=60.0,
+        is_shutting_down=lambda: shutting["v"],
+        is_stopped=lambda: shutting["v"],
+    )
+    wd.run()
+    assert dead == []
+
+
+def test_windows_sustained_timeout_wedge_still_fires_after_timeout_grace() -> None:
+    """A truly deadlocked daemon that times out forever must still trigger
+    watchdog replacement/exit once timeout_serving_grace elapses."""
+    fired_at: list[float] = []
+    dead: list[str] = []
+    wd, _, clock = _make(
+        probe_serving=lambda: "timeout",
+        interval=5.0,
+        serving_grace=15.0,
+        timeout_serving_grace=60.0,
+    )
+
+    def on_dead(reason: str) -> None:
+        fired_at.append(clock.t)
+        dead.append(reason)
+
+    wd._on_dead = on_dead
+    wd.run()
+    assert len(dead) == 1
+    assert "stopped serving for 60s" in dead[0]
+    # First timeout at t=5s, 60s grace elapses at t=65s.
+    assert fired_at == [65.0]
+
+
+def test_windows_listener_loss_and_timeout_escalation_keep_fast_serving_grace() -> None:
+    """Hard listener-loss failures and timeouts that escalate into hard failures
+    still fire on the fast 15s Windows serving_grace."""
+    hard_fired_at: list[float] = []
+    wd_hard, hard_dead, hard_clock = _make(
+        probe_serving=lambda: "failed",
+        interval=5.0,
+        serving_grace=15.0,
+        timeout_serving_grace=60.0,
+    )
+    def record_hard(reason: str) -> None:
+        hard_fired_at.append(hard_clock.t)
+        hard_dead.append(reason)
+
+    wd_hard._on_dead = record_hard
+    wd_hard.run()
+    assert len(hard_dead) == 1
+    assert hard_fired_at == [20.0]
+
+    # Timeouts at t=5, 10, 15 (10s elapsed) then listener dies ("failed") at t=20 (15s elapsed).
+    seq = iter(["timeout", "timeout", "timeout", "failed"])
+    esc_fired_at: list[float] = []
+    wd_esc, esc_dead, esc_clock = _make(
+        probe_serving=lambda: next(seq, "failed"),
+        interval=5.0,
+        serving_grace=15.0,
+        timeout_serving_grace=60.0,
+    )
+
+    def record_esc(reason: str) -> None:
+        esc_fired_at.append(esc_clock.t)
+        esc_dead.append(reason)
+
+    wd_esc._on_dead = record_esc
+    wd_esc.run()
+    assert len(esc_dead) == 1
+    assert esc_fired_at == [20.0]
+
+
+def test_classified_health_probe_distinguishes_live_timeout_from_listener_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real loopback HTTP responses: a slow live server yields 'timeout'
+    then 'ok', while non-200 and a closed listener yield 'failed'."""
+    import http.server
+    import urllib.error
+
+    from agent_bridge import watchdog
+
+    release_slow = threading.Event()
+    slow_entered = threading.Event()
+    modes = iter(["slow", "ok", "503"])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            mode = next(modes, "ok")
+            if mode == "slow":
+                slow_entered.set()
+                release_slow.wait(timeout=5.0)
+            status = 503 if mode == "503" else 200
+            body = b'{"status":"ok","probe":"liveness"}' if status == 200 else b'{"status":"err"}'
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+                pass
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    probe = watchdog._make_classified_health_probe("127.0.0.1", port, timeout=0.15)
+    try:
+        assert probe() == "timeout"
+        assert slow_entered.is_set()
+        release_slow.set()
+        assert probe() == "ok"
+        assert probe() == "failed"
+    finally:
+        release_slow.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # Dead listener (connection refused or connect-phase URLError timeout on Windows)
+    # must classify as hard failure so Proactor listener loss keeps fast 15s recovery.
+    assert probe() == "failed"
+
+    # Connect-phase URLError wrapping TimeoutError also classifies as hard failure.
+    def _connect_timeout(*_a: object, **_kw: object) -> Any:
+        raise urllib.error.URLError(TimeoutError("connect timed out"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _connect_timeout)
+    assert probe() == "failed"
+
+
+def test_resolve_async_refreshes_providers_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider manifest refresh inside resolve_async must run off the event loop
+    so concurrent liveness coroutines are never stalled."""
+    import asyncio
+
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.agent_registry_discovery import DiscoveryResult
+    from agent_bridge.agent_registry_resolver import AgentResolver
+
+    resolver = AgentResolver({"demo": AgentConfig(name="demo", project="demo", cwd=".")}, {})
+    resolver._provider_scan_ts = 0.0
+    resolver._provider_scan_ttl = 60.0
+
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    scan_thread: list[threading.Thread] = []
+    loop_thread = threading.current_thread()
+
+    def slow_scan(*, force: bool = False) -> DiscoveryResult:
+        scan_thread.append(threading.current_thread())
+        scan_entered.set()
+        assert release_scan.wait(timeout=5.0)
+        return DiscoveryResult(ok=True)
+
+    monkeypatch.setattr(resolver, "_scan_provider_report", slow_scan)
+
+    async def exercise() -> tuple[bool, str | None]:
+        resolve_task = asyncio.create_task(resolver.resolve_async("demo"))
+        # Wait on the event loop while the worker thread is blocked in slow_scan:
+        # if resolve_async ran synchronously on the loop, this sibling coroutine could never run.
+        for _ in range(200):
+            if scan_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        sibling_ran_while_scanning = scan_entered.is_set() and not resolve_task.done()
+        release_scan.set()
+        target = await resolve_task
+        return sibling_ran_while_scanning, target.project
+
+    sibling_ok, project = asyncio.run(exercise())
+    assert sibling_ok is True
+    assert project == "demo"
+    assert scan_thread and scan_thread[0] is not loop_thread
