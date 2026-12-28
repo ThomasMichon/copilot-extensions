@@ -215,12 +215,169 @@ def test_full_history_recovery_archives_exact_receipts_before_releasing_fence(
     assert recovery.read_recovery(store, later, expires_at=EXPIRES) == new
 
     next_pending = _pending(store, recovery_id="3" * 32)
-    with pytest.raises(ValueError, match="different history"):
-        recovery.recover(
-            store, next_pending, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
-            archive_full_history=True,
-        )
+    gen1_bytes = (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).read_bytes()
+    third = recovery.recover(
+        store, next_pending, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
+        archive_full_history=True,
+    )
+    after_gen2 = json.loads(store.path.read_bytes())
+    assert after_gen2[VERSION_FIELD] == 3
+    validate(after_gen2[STATE_FIELD], version=3)
+    assert len(after_gen2[STATE_FIELD]["archived_generations"]) == 2
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).read_bytes() == gen1_bytes
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
     assert recovery.read_recovery(store, first, expires_at=EXPIRES) == original
+    assert recovery.read_recovery(store, later, expires_at=EXPIRES) == new
+    assert recovery.read_recovery(store, next_pending, expires_at=EXPIRES) == third
+    with pytest.raises(ValueError, match="invalid bounded snapshot batch state"):
+        validate(after_gen2[STATE_FIELD], version=2)
+
+
+def test_multi_generation_archive_rotates_repeatedly_handles_retry_and_enforces_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.]
+    store = _store(tmp_path, clock)
+    store.provision()
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 3)
+
+    # Gen 1 active -> Gen 1 archived, Gen 2 active.
+    s1 = _pending(store, recovery_id="1" * 32)
+    r1 = _recover(store, s1)
+    clock[0] = 1010.
+    s2 = _pending(store, recovery_id="2" * 32)
+    r2 = recovery.recover(
+        store, s2, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+    # Gen 2 archived -> v3 manifest (2 generations), Gen 3 active.
+    clock[0] = 1020.
+    s3 = _pending(store, recovery_id="3" * 32)
+    r3 = recovery.recover(
+        store, s3, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+
+    # Simulate crash AFTER publishing generation 3 (at exact MAX_ARCHIVE_GENERATIONS=3 cap)
+    # and BEFORE replacing watch-replay.json. Exact retry MUST succeed without writing gen 4.
+    clock[0] = 1030.
+    s4 = _pending(store, recovery_id="4" * 32)
+    original_replace = storage._atomic_write_json
+    write_count = 0
+
+    def fail_on_replay_replace(path: Path, data: object, **kwargs: Any) -> None:
+        nonlocal write_count
+        write_count += 1
+        if path == store.path:
+            raise OSError("crash before replay replacement")
+        original_replace(path, data, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_atomic_write_json", fail_on_replay_replace)
+        with pytest.raises(OSError, match="crash before replay replacement"):
+            recovery.recover(
+                store, s4, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+            )
+
+    assert recovery.archive_path_for_generation(tmp_path, 3).is_file()
+    assert recovery.read_recovery(store, s3, expires_at=EXPIRES) == r3
+    assert recovery.read_recovery(store, s4, expires_at=EXPIRES) is None
+
+    # Exact retry at cap succeeds and commits generation 3 into v3 manifest.
+    r4 = recovery.recover(
+        store, s4, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+    assert not recovery.archive_path_for_generation(tmp_path, 4).exists()
+    doc = json.loads(store.path.read_bytes())
+    assert doc[VERSION_FIELD] == 3
+    assert [g["generation"] for g in doc[STATE_FIELD]["archived_generations"]] == [1, 2, 3]
+    for sel, expected in ((s1, r1), (s2, r2), (s3, r3), (s4, r4)):
+        assert recovery.read_recovery(store, sel, expires_at=EXPIRES) == expected
+
+    # Next archival beyond MAX_ARCHIVE_GENERATIONS=3 fails closed without overwriting any archive.
+    clock[0] = 1040.
+    s5 = _pending(store, recovery_id="5" * 32)
+    with pytest.raises(ValueError, match="archive capacity exhausted"):
+        recovery.recover(
+            store, s5, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+        )
+    assert recovery.read_recovery(store, s5, expires_at=EXPIRES) is None
+
+
+def test_multi_generation_archive_rejects_missing_tampered_partial_overlap_and_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.]
+    store = _store(tmp_path, clock)
+    store.provision()
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 2)
+
+    s1 = _pending(store, recovery_id="1" * 32)
+    r1 = _recover(store, s1)
+    clock[0] = 1010.
+    s2 = _pending(store, recovery_id="2" * 32)
+    _recover(store, s2)
+    clock[0] = 1020.
+    s3 = _pending(store, recovery_id="3" * 32)
+    recovery.recover(
+        store, s3, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+    clock[0] = 1030.
+    s4 = _pending(store, recovery_id="4" * 32)
+    _recover(store, s4)
+    clock[0] = 1040.
+    s5 = _pending(store, recovery_id="5" * 32)
+    recovery.recover(
+        store, s5, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES, archive_full_history=True,
+    )
+
+    # 1. Malformed archive filename in store root is rejected.
+    malformed = tmp_path / "snapshot-query-recoveries.02.json"
+    malformed.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid snapshot query recovery archive"):
+        recovery.read_recovery(store, s1, expires_at=EXPIRES)
+    malformed.unlink()
+
+    # 2. Tampered committed generation fails SHA-256 manifest verification.
+    gen2 = recovery.archive_path_for_generation(tmp_path, 2)
+    gen2_orig = gen2.read_bytes()
+    gen2.write_bytes(gen2_orig + b" ")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        recovery.read_recovery(store, s1, expires_at=EXPIRES)
+
+    # 3. Missing committed tail generation is detected instead of silently returning None.
+    gen2.unlink()
+    with pytest.raises(ValueError, match="committed snapshot query recovery archive missing"):
+        recovery.read_recovery(store, s3, expires_at=EXPIRES)
+    gen2.write_bytes(gen2_orig)
+
+    # 4. Partial overlap between active ledger and earlier archive (by ID or fence) is rejected.
+    doc_orig = store.path.read_bytes()
+    corrupted = json.loads(doc_orig)
+    corrupted[STATE_FIELD]["recoveries"].append(dict(r1))
+    store.path.write_text(json.dumps(corrupted), encoding="utf-8")
+    with pytest.raises(ValueError, match="overlaps archive"):
+        recovery.read_recovery(store, s5, expires_at=EXPIRES)
+
+    corrupted_fence = json.loads(doc_orig)
+    corrupted_fence[STATE_FIELD]["recoveries"].append({**r1, "recovery_id": "9" * 32})
+    store.path.write_text(json.dumps(corrupted_fence), encoding="utf-8")
+    with pytest.raises(ValueError, match="overlaps archive"):
+        recovery.read_recovery(store, s5, expires_at=EXPIRES)
+    store.path.write_bytes(doc_orig)
+
+    # 5. Stale-pending automatic recovery on v3 volume preserves v3 + archived_generations.
+    clock[0] = 1050.
+    pending = BatchAdmission(store).begin(KEY, expires_at=EXPIRES)
+    assert pending is not None
+    clock[0] = 1400.
+    auto = recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=EXPIRES,
+    )
+    assert auto is not None
+    after_auto = json.loads(store.path.read_bytes())
+    assert after_auto[VERSION_FIELD] == 3
+    assert len(after_auto[STATE_FIELD]["archived_generations"]) == 2
+    assert recovery.read_recovery(store, s1, expires_at=EXPIRES) == r1
 
 
 @pytest.mark.parametrize("failure", ["withdrawn", "backwards"])

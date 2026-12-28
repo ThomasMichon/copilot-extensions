@@ -580,6 +580,7 @@ class LocalHostConfig:
         ):
             raise ValueError("query profile selection requires its durable owner")
         store = config.store()
+        from agent_pull_requests.snapshot_batch_recovery import is_recovery_archive_filename
         from single_instance_lease import SingleInstance
         from .readiness import PASSIVE_STATUS_NAME
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
@@ -588,9 +589,11 @@ class LocalHostConfig:
             config.root / PASSIVE_STATUS_NAME,
             config.root / "watch-subscriptions.json",
             config.root / "stale-reminders.json",
-            config.root / "snapshot-query-recoveries.json",
             writer.lock_path,
-        }:
+        } or (
+            config.repositories.socket_path.parent == config.root
+            and is_recovery_archive_filename(config.repositories.socket_path.name)
+        ):
             raise ValueError("local repository socket collides with readiness or storage ownership")
         return config
 
