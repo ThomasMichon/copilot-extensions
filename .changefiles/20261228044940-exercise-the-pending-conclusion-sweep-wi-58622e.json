@@ -1,0 +1,9 @@
+{
+  "comment": "Exercise the pending conclusion sweep with the real queue startup snapshot in tests.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
