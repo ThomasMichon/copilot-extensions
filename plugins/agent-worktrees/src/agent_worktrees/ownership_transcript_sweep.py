@@ -371,7 +371,13 @@ def _parse_create_invocation(
         current: list[str] = []
         for raw_tok in raw_tokens:
             val, was_quoted, was_single, has_ambiguous = _unquote_shell_word(raw_tok)
-            if not was_single and ("$(" in raw_tok or "`" in raw_tok):
+            if not was_single and (
+                "$(" in raw_tok
+                or "`" in raw_tok
+                or "$" in raw_tok
+                or (raw_tok.count("%") >= 2)
+                or (not was_quoted and raw_tok.startswith("@"))
+            ):
                 has_subshell = True
             is_unquoted_op = (not was_quoted) and bool(raw_tok) and raw_tok[0] in ";|&"
             if is_unquoted_op:
@@ -417,7 +423,12 @@ def _parse_create_invocation(
             if idx < len(seg) and seg[idx].casefold() == "create":
                 found_create = True
                 for arg in seg[idx + 1 :]:
-                    if arg in ("--no-owner", "--system", "--owner-ref") or arg.startswith("--owner-ref="):
+                    flag_name, _, _ = arg.partition("=")
+                    if (
+                        (len(flag_name) >= 6 and "--no-owner".startswith(flag_name))
+                        or (len(flag_name) >= 5 and "--system".startswith(flag_name))
+                        or (len(flag_name) >= 5 and "--owner-ref".startswith(flag_name))
+                    ):
                         opted_out = True
 
     if not found_create:
@@ -444,6 +455,12 @@ def _corroborates_creation_result(
         return "none"
     if not isinstance(parsed, dict):
         return "none"
+    if parsed.get("replayed") is True:
+        return "none"
+    for section_key in ("creation", "allocation", "worktree"):
+        section = parsed.get(section_key)
+        if isinstance(section, dict) and section.get("replayed") is True:
+            return "none"
     wt_obj = parsed.get("worktree") if isinstance(parsed.get("worktree"), dict) else parsed
     if not isinstance(wt_obj, dict) or wt_obj.get("id") != rec.worktree_id:
         return "none"

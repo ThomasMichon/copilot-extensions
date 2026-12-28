@@ -118,7 +118,7 @@ def _write_backup_and_audit(
     audit_dir = yaml_path.parent / worktree_id / "ownership-stitch-audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     backup_path = audit_dir / f"{stamp}-{digest}.yaml.bak"
-    backup_path.write_bytes(original_bytes)
+    tracking._atomic_write(backup_path, original_bytes)
     entry = {
         "schema": SCHEMA,
         "at": now.isoformat(),
@@ -129,7 +129,8 @@ def _write_backup_and_audit(
         "original_sha256": hashlib.sha256(original_bytes).hexdigest(),
     }
     audit_log = audit_dir / "audit.jsonl"
-    with audit_log.open("a", encoding="utf-8") as handle:
+    fd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
     return {"backup": str(backup_path), "audit_log": str(audit_log)}
 
@@ -141,6 +142,7 @@ def _apply_owner_stitch(
     audited_rec: tracking.WorktreeRecord,
     session_state_dir: Path | None = None,
     all_records: list[tracking.WorktreeRecord] | None = None,
+    ownership_snapshot: session_cwd_guard.OwnershipSnapshot | None = None,
 ) -> dict[str, Any]:
     target_owner_ref = finding.target_owner_ref
     if not target_owner_ref:
@@ -152,6 +154,33 @@ def _apply_owner_stitch(
     owner_yaml = cfg.project_dir(parsed_owner.project) / "worktrees" / f"{parsed_owner.worktree_id}.yaml"
     if not owner_yaml.is_file() or sweep.is_reparse_or_symlink(owner_yaml):
         return {"applied": False, "reason": f"owner record {parsed_owner.project}/{parsed_owner.worktree_id} is absent"}
+
+    # Perform shared project-wide discovery and peer-record loads OUTSIDE record locks
+    # so record locks stay minimal and never block unrelated writers.
+    is_session_derived = finding.kind in ("parent-session-missing-owner", "transcript-corroborated-owner")
+    peer_records: list[tracking.WorktreeRecord] = []
+    recheck_ownership: session_cwd_guard.OwnershipSnapshot | None = None
+    if is_session_derived:
+        if not finding.target_session_id:
+            return {"applied": False, "reason": "missing target_session_id for session-derived repair"}
+        recheck_ownership = (
+            ownership_snapshot
+            if ownership_snapshot is not None
+            else session_cwd_guard.build_ownership_snapshot(parsed_owner.project or None)
+        )
+        for item in (all_records or []):
+            if (item.repo, item.worktree_id) in (
+                (parsed_owner.project, parsed_owner.worktree_id),
+                (audited_rec.repo, audited_rec.worktree_id),
+            ):
+                continue
+            if item.yaml_path and Path(item.yaml_path).is_file():
+                try:
+                    peer_records.append(tracking.load_record(Path(item.yaml_path)))
+                except Exception:
+                    peer_records.append(item)
+            else:
+                peer_records.append(item)
 
     ordered_locks = sorted(
         {yaml_path.resolve(), owner_yaml.resolve()},
@@ -210,28 +239,10 @@ def _apply_owner_stitch(
             if not record_reporting.same_reporter(record, owner_rec):
                 return {"applied": False, "reason": "reciprocal harness belongs to a different execution space"}
 
-        if finding.kind in ("parent-session-missing-owner", "transcript-corroborated-owner"):
-            if not finding.target_session_id:
-                return {"applied": False, "reason": "missing target_session_id for session-derived repair"}
-            recheck_records: list[tracking.WorktreeRecord] = []
-            for item in (all_records or []):
-                if (item.repo, item.worktree_id) == (owner_rec.repo, owner_rec.worktree_id):
-                    recheck_records.append(owner_rec)
-                elif (item.repo, item.worktree_id) == (record.repo, record.worktree_id):
-                    recheck_records.append(record)
-                elif item.yaml_path and Path(item.yaml_path).is_file():
-                    try:
-                        recheck_records.append(tracking.load_record(Path(item.yaml_path)))
-                    except Exception:
-                        recheck_records.append(item)
-                else:
-                    recheck_records.append(item)
-            if not any((r.repo, r.worktree_id) == (owner_rec.repo, owner_rec.worktree_id) for r in recheck_records):
-                recheck_records.append(owner_rec)
-            if not any((r.repo, r.worktree_id) == (record.repo, record.worktree_id) for r in recheck_records):
-                recheck_records.append(record)
+        if is_session_derived and finding.target_session_id:
+            assert recheck_ownership is not None
+            recheck_records = [*peer_records, owner_rec, record]
             by_key, by_id, by_session = stitcher._index_local_records(recheck_records)
-            recheck_ownership = session_cwd_guard.build_ownership_snapshot(owner_rec.repo or None)
             recheck_errors: list[str] = []
             outcome, resolved_owner, desc, _cites = stitcher._resolve_session_owning_worktree(
                 finding.target_session_id,
@@ -302,13 +313,17 @@ def _apply_owner_stitch(
         except tracking.ControllerRelationError as exc:
             return {"applied": False, "reason": f"child controller mutation refused: {exc}"}
 
-        # Validate reciprocal outbound worktree claim on the owner in-memory before any disk write
+        # Validate reciprocal outbound worktree claim on the owner in-memory before any disk write.
+        # Unfinished children require an unsettled (active/held) obligation; settled/released/at-rest
+        # claims only satisfy an already-finalized child.
         child_machine = parsed_owner.machine or record.execution_machine or record.machine or ""
         child_ref = tracking.format_claim_ref(child_machine, record.repo, record.worktree_id)
+        child_is_finalized = record.status == "finalized"
         has_reciprocal = any(
             c.kind == "worktree"
             and not c.metadata_opaque
             and not c.has_producer
+            and (child_is_finalized or c.is_live)
             and (p := tracking.parse_claim_ref(c.ref)) is not None
             and p.is_qualified
             and not p.session
@@ -433,6 +448,8 @@ def run_stitch_ownership(
 
     actions: list[dict[str, Any]] = []
     if apply:
+        first_proj = next((rec.repo for rec in loaded if rec.repo), None)
+        shared_snapshot = session_cwd_guard.build_ownership_snapshot(first_proj)
         for finding in findings:
             if not finding.repairable:
                 continue
@@ -458,6 +475,7 @@ def run_stitch_ownership(
                         audited_rec=rec,
                         session_state_dir=state_dir,
                         all_records=loaded,
+                        ownership_snapshot=shared_snapshot,
                     )
                 )
             elif finding.kind == "self-referential-parent-session":

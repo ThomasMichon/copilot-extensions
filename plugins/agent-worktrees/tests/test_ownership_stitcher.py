@@ -1382,3 +1382,99 @@ def test_session_reassignment_reciprocal_subject_rejected_owner_state_and_shell_
     monkeypatch.setattr(_sessions, "_session_state_dir", lambda: isolated_env["state_dir"])
     resolved = worktree_ops_cli._resolve_owner_ref()
     assert resolved == "host-a/app/wt-sb#sess-b0"
+
+
+def test_settled_reciprocal_claim_restored_and_var_abbrev_replayed_create_controls(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import obligations
+
+    app_tdir = isolated_env["home"] / ".app" / "worktrees"
+    owner = _write_record(
+        app_tdir,
+        worktree_id="wt-o1",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-o1",
+        creation_nonce="nonce-o1",
+        sessions_list=[tracking.SessionEntry(session_id="sess-o1", started_at="2026-12-01T00:00:00")],
+        head_session="sess-o1",
+    )
+    child_active = _write_record(
+        app_tdir,
+        worktree_id="wt-unfinished",
+        repo="app",
+        worktree_path=isolated_env["wt_root"] / "wt-unfinished",
+        status="active",
+        parent_session="sess-o1",
+    )
+    # Pre-seed a RELEASED reciprocal claim on owner for this unfinished child
+    owner_disk = tracking.load_record(app_tdir / "wt-o1.yaml")
+    owner_disk.resources.append(
+        tracking.ResourceClaim(
+            kind="worktree",
+            ref=f"{owner_disk.execution_machine}/app/wt-unfinished",
+            created_at="2026-12-01T00:00:00",
+            state=obligations.RELEASED,
+        )
+    )
+    tracking.save_record(owner_disk, app_tdir / "wt-o1.yaml")
+
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-o1",
+        cwd=isolated_env["wt_root"] / "wt-o1",
+        binding={"worktreeId": "wt-o1", "project": "app"},
+    )
+    snap = _snapshot_for([owner_disk, child_active])
+    monkeypatch.setattr(session_cwd_guard, "build_ownership_snapshot", lambda *_a, **_kw: snap)
+
+    # Stitching an unfinished child MUST restore an ACTIVE obligation (not accept the released claim)
+    rep = ownership_doctor.run_stitch_ownership(
+        records=[tracking.load_record(app_tdir / "wt-o1.yaml"), child_active],
+        apply=True,
+        session_state_dir=isolated_env["state_dir"],
+    )
+    assert rep["applied_count"] == 1
+    owner_after = tracking.load_record(app_tdir / "wt-o1.yaml")
+    matching = [
+        c for c in owner_after.resources
+        if c.kind == "worktree" and c.ref == f"{owner_disk.execution_machine}/app/wt-unfinished"
+    ]
+    assert any(c.state == obligations.ACTIVE for c in matching)
+
+    # Transcript negative controls: $OWNER_FLAGS, "$OWNER_FLAGS", --no-ow, and creation.replayed=True
+    b_var = _write_record(app_tdir, worktree_id="wt-var", repo="app", worktree_path=isolated_env["wt_root"] / "wt-var", creation_nonce="nonce-var")
+    b_qvar = _write_record(app_tdir, worktree_id="wt-qvar", repo="app", worktree_path=isolated_env["wt_root"] / "wt-qvar", creation_nonce="nonce-qvar")
+    b_abbr = _write_record(app_tdir, worktree_id="wt-abbr", repo="app", worktree_path=isolated_env["wt_root"] / "wt-abbr", creation_nonce="nonce-abbr")
+    b_repl = _write_record(app_tdir, worktree_id="wt-repl", repo="app", worktree_path=isolated_env["wt_root"] / "wt-repl", creation_nonce="nonce-repl")
+    _write_session_state(
+        isolated_env["state_dir"],
+        "sess-o1",
+        cwd=isolated_env["wt_root"] / "wt-o1",
+        binding={"worktreeId": "wt-o1", "project": "app"},
+        events={
+            "events.jsonl": [
+                {"type": "tool.execution_start", "data": {"toolCallId": "v1", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --json $OWNER_FLAGS"}}},
+                {"type": "tool.execution_complete", "data": {"toolCallId": "v1", "success": True, "result": {"content": '{"id":"wt-var","creation_nonce":"nonce-var"}'}}},
+                {"type": "tool.execution_start", "data": {"toolCallId": "v2", "toolName": "bash", "arguments": {"command": 'agent-worktrees -p app create --json "$OWNER_FLAGS"'}}},
+                {"type": "tool.execution_complete", "data": {"toolCallId": "v2", "success": True, "result": {"content": '{"id":"wt-qvar","creation_nonce":"nonce-qvar"}'}}},
+                {"type": "tool.execution_start", "data": {"toolCallId": "v3", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --no-ow --json"}}},
+                {"type": "tool.execution_complete", "data": {"toolCallId": "v3", "success": True, "result": {"content": '{"id":"wt-abbr","creation_nonce":"nonce-abbr"}'}}},
+                {"type": "tool.execution_start", "data": {"toolCallId": "v4", "toolName": "bash", "arguments": {"command": "agent-worktrees -p app create --json"}}},
+                {"type": "tool.execution_complete", "data": {"toolCallId": "v4", "success": True, "result": {"content": '{"worktree":{"id":"wt-repl","creation_nonce":"nonce-repl"},"creation":{"replayed":true}}'}}},
+            ]
+        },
+    )
+    recs = [owner_after, b_var, b_qvar, b_abbr, b_repl]
+    findings, _sum, stats = stitcher.audit_ownership(
+        recs,
+        session_state_dir=isolated_env["state_dir"],
+        ownership_snapshot=_snapshot_for(recs),
+    )
+    assert stats.complete is True
+    by_wt = {f.worktree_id: f for f in findings}
+    assert by_wt["wt-var"].repairable is False
+    assert by_wt["wt-qvar"].repairable is False
+    assert by_wt["wt-abbr"].repairable is False
+    assert by_wt["wt-repl"].repairable is False
