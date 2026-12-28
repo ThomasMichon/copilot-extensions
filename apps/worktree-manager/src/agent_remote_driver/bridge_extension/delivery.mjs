@@ -247,6 +247,12 @@ export class PendingInputNotice {
     if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
   }
 
+  held(sessionId, id) {
+    if (sessionId !== this.sessionId) return;
+    this.pending.delete(id);
+    if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
+  }
+
   postTool(input, invocation, sessionId, enabled) {
     if (!enabled || !sessionId || sessionId !== this.sessionId
         || input?.sessionId !== sessionId || invocation?.sessionId !== sessionId
@@ -511,7 +517,7 @@ export async function drainInbox(sid, options) {
 
 async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainTurn,
   pluginReadiness = false, isCurrent = () => true, log = () => {}, onPending = () => {},
-  onSubmitted = () => {} }, consumption) {
+  onSubmitted = () => {}, onHeld = () => {} }, consumption) {
   const base = `/api/v1/live-sessions/${encodeURIComponent(sid)}`;
   const inbox = `${base}/messages?exact_native=true${pluginReadiness ? "&plugin_readiness=true" : ""}`;
   const data = await getJson(inbox);
@@ -521,6 +527,14 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
     && !inFlight.pending.has(msg.id)));
   const delivered = [];
   let interrupted = false;
+  const holdUnattempted = (startIndex) => {
+    for (let j = startIndex; j < messages.length; j++) {
+      const candidate = messages[j];
+      if (candidate && typeof candidate.id === "number" && !inFlight.pending.has(candidate.id)) {
+        onHeld(sid, candidate.id);
+      }
+    }
+  };
   const currentNative = async (msg) => {
     if (!msg.exact_session) return true;
     if (!isCurrent() || msg.original_session_id !== sid
@@ -536,18 +550,25 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
     return true;
   };
   const stillCurrent = (msg) => !msg.exact_session || isCurrent();
-  for (const incoming of messages) {
-    let msg = incoming;
+  for (let index = 0; index < messages.length; index++) {
+    let msg = messages[index];
     if (!msg || typeof msg.id !== "number") continue;
+    const wasPending = inFlight.pending.has(msg.id);
+    let sendAttempted = false;
     try {
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
       if (String(msg.kind || "").startsWith("startup:prompt:")) {
         if (!pluginReadiness || !msg.plugin_readiness) {
           log(`startup message ${msg.id} held: readiness context unavailable`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const observed = await observePluginReadiness(session, msg.plugin_readiness, {
@@ -555,18 +576,24 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
         });
         if (observed.status !== "ready") {
           log(`startup message ${msg.id} held: ${observed.reason}`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const retained = await getJson(inbox);
-        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) continue;
+        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) {
+          if (!wasPending) onHeld(sid, msg.id);
+          continue;
+        }
         const context = await session.rpc.metadata.snapshot();
         if (!isCurrent() || !readinessContextMatches(context, msg.plugin_readiness)) {
           log(`startup message ${msg.id} held: native context changed before delivery`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         msg = { ...msg, kind: "prompt" };
       }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
@@ -578,6 +605,7 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
       if (msg.delivery === "interrupt") interrupted = true;
       if (abort && inFlight.uncertain.size) {
         log(`interrupt ${msg.id} held: original SDK effects remain uncertain; no abort or replay`);
+        holdUnattempted(index);
         break;
       }
       inFlight.sent(msg);
@@ -600,17 +628,25 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
           inFlight.uncertain.delete(earlier.id);
         }
       }
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (!consumption.has(msg.id)) {
+        sendAttempted = true;
         await session.send(deliveryPlan(msg, {
           mainTurnRunning: mainTurn ? mainTurn.running : true,
         }).options);
         inFlight.uncertain.delete(msg.id);
         onSubmitted(sid, msg.id);
+      } else {
+        onSubmitted(sid, msg.id);
       }
       delivered.push(msg.id);
     } catch (e) {
       log(`deliver failed for message ${msg.id}: ${e.message}`);
+      if (!sendAttempted && !wasPending) onHeld(sid, msg.id);
+      holdUnattempted(index + 1);
       break;
     }
   }

@@ -12,7 +12,7 @@ from .runtime_custody import RuntimeCustodyError, nonblank, positive
 from .db_operations import DatabaseOperations
 
 _HANDOFF_COLUMNS = (
-    "id,session_id,created_at,delivered_at,consumed_at,handoff_json,"
+    "id,session_id,delivery,created_at,delivered_at,consumed_at,handoff_json,"
     "runtime_custody_json,handoff_started_at,outcome,disposition_json,producer_target_json"
 )
 MAX_RECOVERY_MESSAGE_ID = (1 << 63) - 1
@@ -62,7 +62,8 @@ def _handoff_receipt(row: sqlite3.Row) -> dict[str, Any]:
     result = {
         "session_id": row["session_id"], "message_id": row["id"],
         "handoff_id": retained["id"], "consumer": retained["consumer"],
-        "stage": handoff_stage(row), "admitted_at": row["created_at"],
+        "stage": handoff_stage(row), "delivery": row["delivery"],
+        "admitted_at": row["created_at"],
         "handoff_started_at": row["handoff_started_at"],
         "sdk_accepted_at": row["delivered_at"], "consumed_at": row["consumed_at"],
     }

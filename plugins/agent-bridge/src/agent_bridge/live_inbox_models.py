@@ -175,6 +175,7 @@ class InboxHandoffReceipt(BaseModel):
     handoff_id: str
     consumer: InboxConsumerInfo
     stage: InboxStage
+    delivery: Literal["steer", "queue", "interrupt"] | None = None
     admitted_at: float
     handoff_started_at: float | None
     sdk_accepted_at: float | None
