@@ -49,7 +49,8 @@ def get_current_attention(session_ref: str, request: Request) -> CurrentAttentio
     runs), then the represented session a live registration or worktree head
     names. Never waits."""
     from ..result_snapshot import build_represented_result_snapshot, represented_tail
-    from .live_sessions import _db, _resolve_registration, _result_history, _to_info
+    from ..live_registration_info import to_info
+    from .live_sessions import _db, _resolve_registration, _result_history
     from .sessions import _resolve_result_session
 
     mgr = request.app.state.session_manager
@@ -82,7 +83,7 @@ def get_current_attention(session_ref: str, request: Request) -> CurrentAttentio
             worktree_id=row.get("worktree_id"), availability="unknown_after_restart",
             fidelity="reduced",
         )
-    registration = _to_info(row).model_dump(mode="json")
+    registration = to_info(row).model_dump(mode="json")
     # One captured window for the row and its boundary: a pushed event that lands
     # mid-read can't pair one request's detail with the next one's position.
     tail = represented_tail(log)
