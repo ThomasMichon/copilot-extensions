@@ -36,6 +36,7 @@ def windows_present_task_guard_script(
     home: Path | None,
     machine: str | None = None,
     expected_user: str | None = None,
+    allow_unscoped: bool = False,
 ) -> str:
     """Compile a fresh, exact present-definition check, not retirement admission.
 
@@ -49,7 +50,8 @@ def windows_present_task_guard_script(
         raise RetirementRefused("Scheduled Task guard requires a present definition")
     try:
         owned = windows_definition_owned(
-            kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+            kind, tasks, snapshot, tier, home=home, machine=machine,
+            expected_user=expected_user, allow_unscoped=allow_unscoped,
         )
     except AttributeError as exc:
         raise RetirementRefused("Scheduled Task guard definition is incomplete") from exc

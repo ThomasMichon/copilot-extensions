@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import math
 import logging
 import os
@@ -9,6 +10,7 @@ import queue
 import selectors
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -45,6 +47,73 @@ def _windows_pipe_probe(binary: IO[Any]) -> Callable[[], int | None]:
         raise native.WinError(error)
 
     return available
+
+
+class WindowsOutputActivity:
+    """A coalescing, non-blocking signal for an owned child's captured output."""
+
+    def __init__(self, handle: int | None = None) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._native: Any = ctypes
+        kernel = self._kernel = self._native.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        kernel.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel.SetEvent.restype = wintypes.BOOL
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        self.handle = handle if handle is not None else int(kernel.CreateEventW(None, False, False, None) or 0)
+        if not self.handle:
+            raise self._native.WinError(self._native.get_last_error())
+
+    def notify(self) -> None:
+        if not self._kernel.SetEvent(self.handle):
+            raise self._native.WinError(self._native.get_last_error())
+
+    def observe(self) -> bool:
+        result = self._kernel.WaitForSingleObject(self.handle, 0)
+        if result == 0:
+            return True
+        if result == 258:  # WAIT_TIMEOUT
+            return False
+        raise self._native.WinError(self._native.get_last_error())
+
+    def close(self) -> None:
+        self._kernel.CloseHandle(self.handle)
+
+
+def bounded_stderr_notice(message: str) -> None:
+    sink = sys.stderr
+    if isinstance(sink, io.StringIO) or (
+        isinstance(sink, io.TextIOWrapper) and isinstance(sink.buffer, io.BytesIO)
+    ):
+        try:
+            sink.write(message)
+        except (OSError, ValueError):
+            pass
+        return
+
+    def notify() -> None:
+        descriptor = None
+        try:
+            descriptor = os.dup(sink.fileno())
+            os.write(descriptor, message.encode("ascii"))
+        except (OSError, ValueError, AttributeError):
+            pass
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    try:
+        thread = threading.Thread(target=notify, name="installer-guardian-notice", daemon=True)
+        thread.start()
+        thread.join(.05)
+    except RuntimeError:
+        pass
 
 
 class SyncProcessOutput:
@@ -296,6 +365,16 @@ class SyncProcessOutput:
     def _stop_presentation(self) -> None:
         self.presentation_incomplete = True
         self._relay_failed = True
+
+    def with_presentation_notice(self, stderr: str, notice: str) -> str:
+        if not self.presentation_incomplete or notice in stderr:
+            return stderr
+        separator = "\n" if stderr and not stderr.endswith("\n") else ""
+        return stderr + separator + notice
+
+    def raw_output_progress(self) -> float:
+        with self._lock:
+            return self._last_output if self._has_output else 0.0
 
     def _finish_presentation(self, deadline: float) -> None:
         from ._output_relay import OutputRelayCleanupError
