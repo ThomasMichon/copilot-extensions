@@ -54,7 +54,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "session-binding",
         help="Resolve one live session's authoritative mux/process binding",
     )
-    sp.add_argument("--session-id", required=True, help="Exact Copilot session id")
+    binding = sp.add_mutually_exclusive_group(required=True)
+    binding.add_argument("--session-id", help="Exact Copilot session id")
+    binding.add_argument("--activity-batch-stdin", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument(
         "--telemetry-origin", action="store_true",
         help="Read the direct managed-session telemetry origin instead of mux details",
@@ -114,6 +116,11 @@ def cmd_session_binding(args: argparse.Namespace) -> int:
     ``found`` keeps its meaning (a live mux binding). ``terminal`` is the
     terminal identity recorded at session start for any session, mux or not.
     """
+    if getattr(args, "activity_batch_stdin", False):
+        from .mux_activity_batch import read_batch
+
+        output._json_output(read_batch(sys.stdin))
+        return 0
     session_id = getattr(args, "session_id", None)
     if getattr(args, "telemetry_origin", False):
         from .telemetry_origin import origin_report

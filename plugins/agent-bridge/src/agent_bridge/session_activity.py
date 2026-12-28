@@ -273,6 +273,7 @@ class SessionActivityTracker:
         self.active_schedules: dict[str, str] = {}
         self.pending_tool_starts: dict[str, tuple[str, Any]] = {}
         self.native_turn_active: bool = False
+        self.complete_waiter_history = False
 
     def clear(self) -> None:
         self.background_tasks.clear()
@@ -281,6 +282,7 @@ class SessionActivityTracker:
         self.active_schedules.clear()
         self.pending_tool_starts.clear()
         self.native_turn_active = False
+        self.complete_waiter_history = False
 
     def restore_from_events(self, events: Any, *, expected_launch_id: str | None = None) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
@@ -630,14 +632,20 @@ def active_status_subscriptions(
     acp_session_id: str | None = None,
 ) -> list[str]:
     """Return Bridge status-subscription IDs watched by ``session_id`` / ``acp_session_id``."""
+    return _status_subscription_ids(db, session_id, acp_session_id) or []
+
+
+def _status_subscription_ids(
+    db: Any, session_id: str, acp_session_id: str | None,
+) -> list[str] | None:
     if db is None:
-        return []
+        return None
     exec_read = getattr(db, "execute_read", None)
     if not callable(exec_read):
-        return []
+        return None
     watchers = [w for w in (session_id, acp_session_id) if isinstance(w, str) and w]
     if not watchers:
-        return []
+        return None
     placeholders = ",".join("?" for _ in watchers)
     try:
         rows = exec_read(
@@ -645,7 +653,7 @@ def active_status_subscriptions(
             tuple(watchers),
         )
     except Exception:
-        return []
+        return None
     out: list[str] = []
     for row in rows or ():
         sub_id = row["id"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
@@ -735,6 +743,7 @@ class SessionQuiescence:
     active_background_shells: list[str] = field(default_factory=list)
     active_schedules: list[str] = field(default_factory=list)
     active_subscriptions: list[str] = field(default_factory=list)
+    subscriptions_known: bool = False
     pending_tools: list[str] = field(default_factory=list)
     out_of_turn_continuation: bool = False
     busy_reasons: list[str] = field(default_factory=list)
@@ -856,7 +865,7 @@ def evaluate_session_quiescence(
         schedules = _string_list(getattr(client, "active_schedules", None))
 
     db = _resolve_db(manager)
-    subscriptions = active_status_subscriptions(db, sid, acp_sid)
+    subscriptions = _status_subscription_ids(db, sid, acp_sid)
 
     queued = int(getattr(session, "queued_prompts", 0) or 0)
     if queued <= 0 and db is not None and sid:
@@ -911,7 +920,8 @@ def evaluate_session_quiescence(
         active_background_tasks=bg_tasks,
         active_background_shells=bg_shells,
         active_schedules=schedules,
-        active_subscriptions=subscriptions,
+        active_subscriptions=subscriptions or [],
+        subscriptions_known=subscriptions is not None,
         pending_tools=pending_tools,
         out_of_turn_continuation=live_continuation,
         busy_reasons=reasons,

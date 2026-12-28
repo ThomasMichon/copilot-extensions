@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from datetime import datetime, timezone
 from typing import Any
 
 _REGISTRY_FIELDS = (
@@ -10,11 +12,78 @@ _REGISTRY_FIELDS = (
 )
 
 
-def registry_activity(row: dict[str, Any] | None) -> dict[str, Any]:
+def registry_activity(row: dict[str, Any] | None, *, projected: bool = False) -> dict[str, Any]:
     return (
         {field: row.get(field) for field in _REGISTRY_FIELDS}
-        if row is not None and row.get("turn_state_source") == "registry"
+        if row is not None and (projected or row.get("turn_state_source") == "registry")
         else dict.fromkeys(_REGISTRY_FIELDS)
+    )
+
+
+_TURN_STATES = {
+    "registry": {"running", "idle"},
+    "managed": {"busy", "idle"},
+    "mux": {"busy", "idle", "input_required", "autopilot_stopped", "error"},
+}
+
+
+def activity_instant(value: object) -> float | None:
+    if isinstance(value, (float, int)) and not isinstance(value, bool):
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:
+            return None
+    if isinstance(value, str) and len(value) <= 40:
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.timestamp() if parsed.utcoffset() is not None else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def activity_stamp(value: float | None) -> str | None:
+    if value is not None:
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def turn_activity(*rows: dict[str, Any] | None) -> dict[str, Any]:
+    """Combine current observations of one exact conversation, not its routes."""
+    turns: list[tuple[float, int, str, str, float | None]] = []
+    waiting: bool | None = None
+    empty_registry: list[float | None] = []
+    for row in rows:
+        if row is None:
+            continue
+        wait = row.get("waiting")
+        if type(wait) is bool:
+            waiting = wait if waiting is None else waiting or wait
+        source, state = row.get("turn_state_source"), row.get("turn_state")
+        if source == "registry" and state is None:
+            empty_registry.append(activity_instant(row.get("last_activity_at")))
+        if not isinstance(source, str) or not isinstance(state, str) or state not in _TURN_STATES.get(source, ()):
+            continue
+        stamp = activity_instant(row.get("last_activity_at"))
+        rank = {"registry": 0, "mux": 1, "managed": 2}[source]
+        turns.append((stamp if stamp is not None else float("-inf"), rank, state, source, stamp))
+    best = max(((stamp, rank) for stamp, rank, *_ in turns), default=None)
+    if best is None:
+        return dict(
+            turn_state=None, turn_state_source="registry" if empty_registry else None,
+            last_activity_at=max((stamp for stamp in empty_registry if stamp is not None), default=None),
+            waiting=waiting,
+        )
+    winners = {entry for entry in turns if entry[:2] == best}
+    if len(winners) != 1:
+        return dict(turn_state=None, turn_state_source=None, last_activity_at=None, waiting=waiting)
+    _, _, state, source, instant = winners.pop()
+    return dict(
+        turn_state=state, turn_state_source=source,
+        last_activity_at=instant if source == "registry" else activity_stamp(instant), waiting=waiting,
     )
 
 

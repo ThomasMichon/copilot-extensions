@@ -2194,6 +2194,7 @@ def mux_binding_for_session(
     mux: str | None = None,
     expected_session_name: str | None = None,
     include_incarnation: bool = False,
+    _snapshot: tuple[dict[int, dict[str, Any]], list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Recover a session's mux/worktree identity from its live lock process.
 
@@ -2241,7 +2242,7 @@ def mux_binding_for_session(
     if not live_pid_start_times:
         return None
 
-    table = reclaim.build_process_table()
+    table = _snapshot[0] if _snapshot is not None else reclaim.build_process_table()
     if not table:
         return None
     mux_bin = _mux_bin(mux)
@@ -2288,23 +2289,22 @@ def mux_binding_for_session(
     pane_format = "#{session_name}|#{pane_id}|#{pane_pid}"
     if include_incarnation:
         pane_format += "|#{session_id}:#{session_created}"
-    try:
-        result = subprocess.run(
-            [
-                mux_bin, "list-panes", "-a", "-F",
-                pane_format,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
+    if _snapshot is None:
+        try:
+            result = subprocess.run(
+                [mux_bin, "list-panes", "-a", "-F", pane_format],
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        pane_lines = result.stdout.splitlines()
+    else:
+        pane_lines = _snapshot[1]
 
     matches: dict[tuple[str, str, int, int], dict[str, Any]] = {}
-    for line in result.stdout.splitlines():
+    for line in pane_lines:
         fields = line.strip().split("|")
         if len(fields) != (4 if include_incarnation else 3):
             continue

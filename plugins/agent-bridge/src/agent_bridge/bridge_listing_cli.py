@@ -74,11 +74,12 @@ def command(args: argparse.Namespace) -> None:
         hosting = row.get("hosting", "unknown")
         if hosting_reason := row.get("hosting_reason"):
             hosting = f"{hosting}({hosting_reason})"
-        turn = row.get("turn_state") if row.get("turn_state_source") == "registry" else None
+        turn = _display_turn(row)
+        waiting = _display_wait(row)
         print(
             f"{handle}/{row['handle']} [{row['status']}] "
             f"{hosting}/{row.get('transport', 'unknown')} "
-            f"control={row['control']}{project} turn={turn or 'unknown'}"
+            f"control={row['control']}{project} turn={turn} waiting={waiting}"
             f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
         )
     candidates = result.get("unlisted_live", [])
@@ -133,12 +134,24 @@ def show(args: argparse.Namespace) -> None:
                 "turn_state_source", "last_activity_at", "undelivered_inbox_depth"):
         if row.get(key) is not None:
             print(f"  {key}: {row[key]}")
-    turn = row.get("turn_state") if row.get("turn_state_source") == "registry" else None
-    print(f"  turn_state: {turn or 'unknown'}")
+    print(f"  turn_state: {_display_turn(row)}")
+    print(f"  waiting: {_display_wait(row)}")
     if not result["complete"]:
         print(
             "[WARN] Bridge inventory is incomplete; inspect JSON source evidence.", file=sys.stderr
         )
+
+
+def _display_turn(row: dict[str, Any]) -> str:
+    turn = row.get("turn_state")
+    if row.get("turn_state_source") in ("registry", "managed", "mux") and isinstance(turn, str):
+        return turn
+    return "unknown"
+
+
+def _display_wait(row: dict[str, Any]) -> str:
+    state = row.get("waiting")
+    return "yes" if state is True else "no" if state is False else "unknown"
 
 
 def potential_targets(args: argparse.Namespace) -> None:

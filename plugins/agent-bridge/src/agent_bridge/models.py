@@ -164,6 +164,10 @@ class SessionInfo(BaseModel):
     reattach_pending: bool = False
     quiescent: bool = False
     busy_reasons: list[str] = Field(default_factory=list)
+    turn_state: Literal["busy", "idle"] | None = None
+    turn_state_source: Literal["managed"] | None = None
+    last_activity_at: str | None = None
+    waiting: bool | None = None
 
 
 class WorktreeHandoffRequest(BaseModel):
@@ -490,9 +494,10 @@ class LiveSessionInfo(BaseModel):
     status: str = "live"
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
-    turn_state_source: Literal["registry"] | None = None
+    turn_state_source: Literal["registry", "mux"] | None = None
+    waiting: bool | None = None
     undelivered_inbox_depth: int | None = None
-    last_activity_at: float | None = None
+    last_activity_at: float | str | None = None
     #: Timestamp of the most recent observed root ``assistant.turn_end``,
     #: tracked separately from inbound-message ``last_activity_at``.
     last_turn_completed_at: float | None = None

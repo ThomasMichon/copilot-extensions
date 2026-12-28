@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import time
+from typing import Any
 
 from agent_remote_driver.mux_observation_types import Observation, ObservationUnavailable, Pane
 
@@ -23,6 +24,7 @@ _QUERIES = tuple(query.encode("ascii") for query in (
     'list-clients -F "C\t#{session_name}"\n',
     'display-message -p "I\t#{session_name}\t#{session_id}:#{session_created}\t#{pane_id}"\n',
 ))
+_PROCESS_QUERIES = (_QUERIES[0].replace(b'\t#{pane_current_path}', b'\t#{pane_pid}\t#{pane_current_path}'), *_QUERIES[1:])
 
 
 def _data_dir() -> Path:
@@ -75,11 +77,11 @@ class _ConnectUnavailable(OSError):
     """Loopback TCP connect to a rendezvous port was refused or never accepted."""
 
 
-def _exchange(port: int, key: str, deadline: float) -> str:
+def _exchange(port: int, key: str, deadline: float, queries: tuple[bytes, ...] = _QUERIES) -> str:
     scheme = "AU" + "TH "
     output = bytearray()
     # Older providers accept only one command on each authenticated connection.
-    for index, query in enumerate(_QUERIES):
+    for index, query in enumerate(queries):
         request = (scheme + key + "\n").encode("utf-8") + query
         connect_timeout = min(_remaining(deadline), 0.5) if index == 0 else _remaining(deadline)
         try:
@@ -107,7 +109,7 @@ def _exchange(port: int, key: str, deadline: float) -> str:
     return output.decode("utf-8").replace("\r\n", "\n")
 
 
-def _parse(body: str, session: str) -> Observation:
+def _parse(body: str, session: str, *, with_pid: bool = False) -> Observation:
     panes: list[Pane] = []
     identities: set[str] = set()
     clients = 0
@@ -129,11 +131,13 @@ def _parse(body: str, session: str) -> Observation:
             complete = True
             current_pane = fields[3]
         elif (
-            fields[0] == "P" and len(fields) == 7
+            fields[0] == "P" and len(fields) == (8 if with_pid else 7)
             and re.fullmatch(r"%[0-9]+", fields[3])
             and fields[4] in {"0", "1"} and fields[5] in {"0", "1"}
         ):
-            panes.append(Pane(fields[3], fields[4] == "1", fields[5] == "1", fields[6]))
+            raw_pid = fields[6] if with_pid else ""
+            pid = int(raw_pid) if re.fullmatch(r"[1-9][0-9]{0,9}", raw_pid) else None
+            panes.append(Pane(fields[3], fields[4] == "1", fields[5] == "1", fields[-1], pid))
         else:
             raise ValueError("Malformed native observation")
     pane_ids = {p.pane_id for p in panes}
@@ -161,6 +165,7 @@ def observe_psmux(
     session: str, *, timeout: float = 1.0, data_dir: Path | None = None,
     namespace: str | None = None, expected_incarnation: str | None = None,
     _inventory: Callable[[], dict[str, tuple[str, int]]] | None = None,
+    with_pid: bool = False,
 ) -> Observation:
     """Read native rendezvous hints, then require an authenticated live response.
 
@@ -200,7 +205,7 @@ def observe_psmux(
         try:
             port_raw = _read(paths["port"])
         except FileNotFoundError:
-            if expected_incarnation is not None:
+            if expected_incarnation is not None or with_pid:
                 return Observation("unknown", "missing-rendezvous")
             inventory = (
                 _inventory() if _inventory is not None
@@ -218,9 +223,12 @@ def observe_psmux(
         if not key or any(c in key for c in "\r\n\0"):
             raise ValueError("Invalid native authentication")
         try:
-            result = _parse(_exchange(int(port_text), key, deadline), session)
+            if with_pid:
+                result = _parse(_exchange(int(port_text), key, deadline, _PROCESS_QUERIES), session, with_pid=True)
+            else:
+                result = _parse(_exchange(int(port_text), key, deadline), session)
         except _ConnectUnavailable:
-            if expected_incarnation is not None:
+            if expected_incarnation is not None or with_pid:
                 return Observation("unknown", "native-query-unavailable")
             inventory = (
                 _inventory() if _inventory is not None
@@ -257,7 +265,9 @@ def last_inventory_errors() -> dict[str, str]:
     return dict(_LAST_INVENTORY_ERRORS.get() or {})
 
 
-def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+def observe_psmux_many(
+    sessions: list[str], *, timeout: float = 1.0, with_pid: bool = False,
+) -> dict[str, Observation]:
     """Share one finite budget across a listing, including unresponsive rows."""
     _LAST_INVENTORY_ERROR.set("")
     _LAST_INVENTORY_ERRORS.set(None)
@@ -320,6 +330,8 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return Observation("unknown", "listing-budget")
+        if with_pid:
+            return observe_psmux(session, timeout=min(remaining, 5), with_pid=True)
 
         def session_inventory() -> dict[str, tuple[str, int]]:
             return inventory_for(session)
@@ -420,8 +432,13 @@ def main(argv: list[str] | None = None) -> int:
             result = observe_psmux(request["session"])
     except (ValueError, TypeError):
         result = Observation("unsupported", "invalid-request")
-    payload = ({"status": result.status, "reason": result.reason, "incarnation": result.incarnation}
-               if scope else asdict(result))
+    payload: dict[str, Any] = (
+        {"status": result.status, "reason": result.reason, "incarnation": result.incarnation}
+        if scope else asdict(result)
+    )
+    if not scope:
+        for pane in payload["panes"]:
+            pane.pop("pid", None)
     print(json.dumps({"contract": CONTRACT, "version": VERSION, **scope, **payload}))
     return 0 if result.status in {"present", "absent"} else 3
 

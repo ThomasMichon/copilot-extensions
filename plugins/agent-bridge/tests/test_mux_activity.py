@@ -1,0 +1,236 @@
+"""The activity read path never needs a live mux or an installed owner in tests."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from agent_bridge._peer_launch import ContextRefused
+from agent_bridge.bridge_inventory import project_bridges
+from agent_bridge.bridge_merge import merge_rows
+from agent_bridge.bridge_runtime_activity import annotate_inventory_activity
+from agent_bridge.db import Database
+from agent_bridge.events import EventLog
+from agent_bridge.live_delivery_state import NativeProcess
+from agent_bridge.managed_turn_activity import managed_turn_activity
+from agent_bridge.mux_activity_observer import LocalMuxActivityObserver
+from agent_bridge.mux_turn_state import fold_mux_turn
+from agent_bridge.routes import live_sessions
+from agent_bridge.session_activity import SessionActivityTracker, SessionQuiescence
+from agent_bridge.session_status import SessionStatus
+from test_bridge_inventory import sources, workspace
+
+
+def _event(kind: str, stamp: int | float, **data: Any) -> dict[str, Any]:
+    return {"type": kind, "timestamp": stamp, "data": data}
+
+
+def test_root_requests_and_tools_survive_turn_end_until_an_actual_boundary() -> None:
+    base = [_event("session.resume", 1), _event("session.idle", 2)]
+    root = [
+        _event("tool.execution_start", 3, toolCallId="root"),
+        _event("permission.requested", 4, requestId="p"),
+        _event("assistant.turn_end", 5),
+    ]
+    assert fold_mux_turn(base + root, started=1) == ("input_required", 5)
+    nested = [
+        _event("session.idle", 6, agentId="child"),
+        _event("permission.completed", 7, requestId="p", parentToolCallId="root"),
+    ]
+    assert fold_mux_turn(base + root + nested, started=1) == ("input_required", 5)
+    assert fold_mux_turn(base + nested, started=1) == ("idle", 2)
+    resolved = _event("permission.completed", 8, requestId="p")
+    assert fold_mux_turn(base + root + [resolved], started=1) == ("busy", 8)
+    assert fold_mux_turn(base + root + [_event("session.idle", 9)], started=1) == ("idle", 9)
+
+
+@pytest.mark.parametrize(("end", "state"), [
+    ("session.autopilot_stopped", "autopilot_stopped"), ("session.error", "error"),
+    ("session.resume", None), ("session.shutdown", None),
+])
+def test_native_terminal_and_generation_boundaries(end: str, state: str | None) -> None:
+    events = [_event("session.idle", 1), _event("tool.execution_start", 2, toolCallId="a"), _event(end, 3)]
+    assert fold_mux_turn(events, started=1) == ((state, 3) if state is not None else None)
+    assert fold_mux_turn(events, started=4) is None
+
+
+def _owner_rows(requests: list[dict[str, Any]], *, reuse: bool = False) -> dict[str, Any]:
+    return {"version": 1, "rows": [
+        {
+            "session_id": item["session_id"], "worktree_id": item["worktree_id"],
+            "binding": {
+                "worktree_id": item["worktree_id"], "session_incarnation": "$1:1",
+                "session_name": f"wt-{item['worktree_id']}", "pane_id": "%1",
+                "copilot_pid": 2, "copilot_start_time": "201", "pane_pid": 1, "pane_start_time": "101",
+            },
+            "fingerprint": [1, 2, 50, 10, 10],
+            "events": None if reuse else [_event("session.resume", 1), _event("session.idle", 5)],
+        }
+        for item in requests
+    ]}
+
+
+def _observer(
+    read: Callable[[list[dict[str, Any]]], object],
+    *,
+    birth: Callable[[], float | None] = lambda: 1.0,
+    clock: Callable[[], float] = lambda: 1.0,
+) -> LocalMuxActivityObserver:
+    return LocalMuxActivityObserver(
+        read=read, process_birth=lambda _: birth(),
+        registration_birth=lambda pid, started: NativeProcess(started, pid, 1.0), clock=clock,
+    )
+
+
+@pytest.mark.asyncio
+async def test_mux_batch_coalesces_readers_and_reuses_only_verified_fingerprints() -> None:
+    requests = []
+    now = [1.0]
+    incarnation: float | None = 1.0
+    key = ("native-a", "wt-a")
+    peer = ("native-b", "wt-b")
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        requests.append(batch)
+        return _owner_rows(batch, reuse=len(requests) > 1)
+
+    observer = _observer(read, birth=lambda: incarnation, clock=lambda: now[0])
+    first, second = await asyncio.gather(
+        observer.observe({key, peer}, registrations={}),
+        observer.observe({key}, registrations={key: (2, 1.0)}),
+    )
+    assert set(first) == {key, peer} and second[key] == first[key]
+    assert len(requests) == 1 and len(requests[0]) == 2
+    now[0] += 3.0
+    assert (await observer.observe({key}, registrations={}))[key] is first[key]
+    assert "prior" in requests[1][0]
+    incarnation = 4.0
+    now[0] += 3.0
+    assert not await observer.observe({key}, registrations={})
+
+
+@pytest.mark.asyncio
+async def test_owner_refusal_backs_off_without_falling_back_to_expired_success() -> None:
+    calls = []
+    now = [1.0]
+    key = ("native-a", "wt-a")
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append(batch)
+        if len(calls) == 2:
+            raise ContextRefused("selected owner no longer matches")
+        return _owner_rows(batch)
+
+    observer = _observer(read, clock=lambda: now[0])
+    assert await observer.observe({key}, registrations={})
+    now[0] += 3.0
+    assert not await observer.observe({key}, registrations={})
+    assert not await observer.observe({key}, registrations={})
+    assert len(calls) == 2
+    now[0] += 13.0
+    assert await observer.observe({key}, registrations={})
+    assert "prior" not in calls[2][0]
+
+
+@pytest.mark.asyncio
+async def test_worktree_activity_requires_current_exact_owner_even_with_a_warm_pane(tmp_db: Database) -> None:
+    ws = workspace()
+    ws["worktree"].update(session_lock_live=True, live_session_ids=["native-a"])
+    ws["observation"] = {"observation_valid": True}
+    calls = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append(batch)
+        return _owner_rows(batch)
+
+    state = SimpleNamespace(
+        db=tmp_db, mux_activity_observer=_observer(read),
+        resolver=SimpleNamespace(_local_machine=SimpleNamespace(key="host-a")),
+    )
+    await annotate_inventory_activity(state, [ws], {})
+    row = project_bridges([ws], sources())["bridges"][0]
+    assert row["turn_state"] == "idle" and row["turn_state_source"] == "mux"
+    assert row["waiting"] is None
+
+    cold = workspace()
+    cold["worktree"].update(session_lock_live=True, live_session_ids=["native-a"])
+    cold["observation"] = {"freshness": "stale", "completeness": "complete"}
+    await annotate_inventory_activity(state, [cold], {})
+    assert len(calls) == 1 and "mux_activity" not in cold
+
+
+def test_live_reads_share_batch_and_report_only_the_registered_watcher(tmp_db: Database) -> None:
+    now = time.time()
+    for name in ("native-a", "native-b"):
+        tmp_db.register_live_session(
+            name, machine="host-a", cwd="/test", worktree_id=f"wt-{name}",
+            repo="test", branch=None, pid=2, process_started_at=1.0, role=None, now=now,
+        )
+    tmp_db.execute_write(
+        "INSERT INTO bridge_status_subscriptions (id,generation,watcher,selection,acked,unread) "
+        "VALUES ('sub','gen','native-a','{}',0,0)",
+    )
+    calls = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append(batch)
+        return _owner_rows(batch)
+
+    app = FastAPI()
+    app.state.db = tmp_db
+    app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"))
+    app.state.mux_activity_observer = _observer(read)
+    app.include_router(live_sessions.router)
+    with TestClient(app) as client:
+        roster = client.get("/api/v1/live-sessions").json()["live_sessions"]
+        exact = client.get("/api/v1/live-sessions/native-a").json()
+    by_id = {row["session_id"]: row for row in roster}
+    assert len(calls) == 1 and len(calls[0]) == 2
+    assert exact == by_id["native-a"]
+    assert (exact["turn_state"], exact["turn_state_source"], exact["waiting"]) == ("idle", "mux", True)
+    assert by_id["native-b"]["waiting"] is None
+
+
+@pytest.mark.parametrize("engine", ["legacy", "core_v2"])
+def test_managed_controller_reports_independent_waits_only_for_exact_attached_session(engine: str) -> None:
+    tracker = SessionActivityTracker(lambda *_: None)
+    tracker.complete_waiter_history = True
+    log = EventLog()
+    log.append("session_state_changed", {"status": "idle"})
+    client = SimpleNamespace(acp_session_id="exact", is_running=True, _activity=tracker)
+    session = SimpleNamespace(
+        acp_session_id="exact", engine_kind=engine, client=client,
+        launch_id="launch", state=SimpleNamespace(value="idle"), event_log=log,
+    )
+    q = SessionQuiescence(quiescent=True, subscriptions_known=True)
+    idle = managed_turn_activity(session, SessionStatus.IDLE, q, stopping=False)
+    assert (idle["turn_state"], idle["turn_state_source"], idle["waiting"]) == ("idle", "managed", False)
+    assert idle["last_activity_at"].endswith("Z")
+    tracker.background_shells["review-watch"] = "tool"
+    assert managed_turn_activity(session, SessionStatus.IDLE, q, stopping=False)["waiting"] is True
+    assert managed_turn_activity(session, SessionStatus.RUNNING, q, stopping=True) == {}
+    client.acp_session_id = "replaced"
+    assert managed_turn_activity(session, SessionStatus.RUNNING, q, stopping=False) == {}
+
+
+def test_fleet_uses_instants_and_does_not_borrow_a_replaced_identity() -> None:
+    common = {"project": "demo", "machine": "host-a", "handle": "a", "worktree_id": "a", "live": True}
+    first = common | {
+        "route": {"host": "a"}, "session_id": "native-a", "turn_state_source": "managed",
+        "turn_state": "idle", "last_activity_at": "2026-12-27T19:00:00+05:00", "waiting": False,
+    }
+    second = common | {
+        "route": {"host": "b"}, "session_id": "native-a", "turn_state_source": "mux",
+        "turn_state": "busy", "last_activity_at": "2026-12-27T16:00:00Z",
+    }
+    merged, conflict = merge_rows([first, second])
+    assert not conflict and merged["turn_state"] == "busy" and merged["waiting"] is False
+    merged, conflict = merge_rows([first, second | {"session_id": "replacement"}])
+    assert conflict and merged["turn_state"] is None and merged["waiting"] is None

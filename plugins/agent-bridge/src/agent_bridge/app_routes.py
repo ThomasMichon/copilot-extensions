@@ -54,6 +54,8 @@ def configure_serving_app(
     app.state.live_questions = LiveQuestions()
     app.state.live_delivery_state = LiveDeliveryState()
     app.state.mux_hosting_observer = LocalMuxHostingObserver()
+    from .mux_activity_observer import LocalMuxActivityObserver
+    app.state.mux_activity_observer = LocalMuxActivityObserver()
     app.state.mux_questions = MuxQuestions()
     from .status_runtime import StatusRuntime
     app.state.status_runtime = cast(Callable[[FastAPI], Any], StatusRuntime)(app)

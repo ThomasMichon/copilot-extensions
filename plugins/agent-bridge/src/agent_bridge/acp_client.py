@@ -459,6 +459,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         """
         if self._host_mode:
             self._host_transport_alive = False
+            self._activity.complete_waiter_history = False
             if self._connection_loss_error is None:
                 self._connection_loss_error = "ACP transport lost"
             # Wake any in-flight prompt so the turn terminates instead of
@@ -579,6 +580,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         if timing_callback is not None:
             timing_callback("session_new_rpc", time.monotonic() - started)
         self._acp_session_id = result.session_id
+        self._activity.complete_waiter_history = self._remote_transport is None
         self.current_requests.session_changed(result.session_id)
         await self._adopt_remote_session()
         # Set the session's model/effort now that it exists (dotfiles#790):
@@ -609,6 +611,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         dotfiles#1478).
         """
         self._acp_session_id = acp_session_id
+        self._activity.complete_waiter_history = False
         self.current_requests.session_changed(acp_session_id)
         self._preferences_ready = True
 
@@ -647,6 +650,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             raise PermissionError("Remote agent does not advertise session/load")
         self.current_requests.session_changed(None)
         self._cancel_out_of_turn()
+        self._activity.complete_waiter_history = False
         self._subagent_attr.reset()
         self._loading_session = True
         self._suppress_replay = suppress_replay

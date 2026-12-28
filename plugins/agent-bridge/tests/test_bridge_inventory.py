@@ -900,8 +900,9 @@ async def test_backend_keeps_dormant_managed_metadata_without_hydration(
 
     async def current(
         _request: Any, *, refresh: bool = False, source_freshness: bool = False,
+        turn_observations: bool = False,
     ) -> dict[str, Any]:
-        assert refresh is False
+        assert refresh is False and source_freshness and turn_observations
         return {"version": 1, "targets": [item], "sources": sources()}
 
     retained = SimpleNamespace(session_id="control-old")

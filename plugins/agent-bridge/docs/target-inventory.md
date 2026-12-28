@@ -170,20 +170,33 @@ published native identity is `native_identity_unconfirmed`; its `worktree_id`
 is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
-`list --fleet --json` and `show --json` carry the selected live registration's
-`turn_state`, `last_activity_at`, `liveness`, `registered_at`, and `updated_at`
-without reinterpreting them. `turn_state_source: "registry"` identifies that
-source. The state and timestamps keep the existing registry values (for
-example `running` and Unix seconds). They are not an independent observation
-of what the model is doing. With no exact registration evidence, these fields
-are `null` (`unknown` in human output), even for a live mux process.
+`list --fleet --json`, `show --json`, and the live session reads expose turn
+state separately from process liveness. `turn_state_source: "registry"`
+preserves the registration's `running`/`idle` and Unix-second timestamp.
+`managed` uses the connected controller's exact foreground state (`busy`
+or `idle`). `mux` reads only a verified local conversation's bounded transcript
+suffix and can also report `input_required`, `autopilot_stopped`, or `error`.
+Managed and mux timestamps are UTC ISO-8601. When observations describe the
+same native identity, ordering uses parsed instants rather than text order.
+An idle/reattachment placeholder, warm pane, or incomplete owner read does not
+establish a turn. `liveness`, `registered_at`, and `updated_at` remain registry
+metadata, not merge clocks or turn proof.
 
 `undelivered_inbox_depth` counts unresolved ordinary inputs not yet delivered
 in the existing inbox. An observed empty inbox is `0`; an unavailable read or
 registration is `null`. `live-sessions` list and exact registration reads
-carry the same fields and marker for live registrations. Terminal rows can
-still expose legacy history, without qualifying it as a current observation.
-No extra turn observer or mux inspection is involved.
+keep legacy terminal history without qualifying it as a current observation.
+`waiting` is independent of the turn: `true` means an exact armed background
+obligation or status subscription, `false` requires a complete managed
+observer and no remaining waiters, and `null` means coverage is unknown. An
+idle mux or elapsed timer is never proof of a waiter or its absence.
+
+The serving host shares one bounded mux batch across list, fleet, show and
+live reads. It uses the selected Worktrees owner without provisioning, reads
+metadata from exact live pane/process bindings, and checks those bindings
+again after the transcript read. A small freshness window and failure backoff
+limit repeat work; an unavailable or older owner leaves the mux evidence
+unknown. No pane is woken, attached, or fed input.
 
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or

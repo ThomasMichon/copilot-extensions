@@ -409,12 +409,12 @@ def _run_agents_stream(args: argparse.Namespace) -> int:
 
 def _live_session_summary_line(s: dict[str, Any]) -> str:
     import time
+    from .bridge_listing_cli import _display_turn, _display_wait
 
     driver = s.get("driven_by")
     driven = f" driven-by={driver}" if driver else ""
     status = s.get("status") or "live"
-    observed = s.get("turn_state") if s.get("turn_state_source") == "registry" else None
-    turn = f" turn={observed or 'unknown'}"
+    turn = f" turn={_display_turn(s)} waiting={_display_wait(s)}"
     updated = s.get("updated_at")
     age = ""
     if isinstance(updated, (int, float)):
