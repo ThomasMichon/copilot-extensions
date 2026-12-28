@@ -764,7 +764,8 @@ project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
 The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
-`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-pull-requests`, and `agent-ssh`:
+`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-pull-requests`,
+`agent-remote-driver`, and `agent-ssh`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
@@ -778,8 +779,9 @@ or retained wheel set before it starts owned construction. The emitter
 verifies the final source graph for applications using the frozen-input
 loader, including subsequent opt-ins. Manager retains its dedicated embedded
 composition and installer path.
-Bridge, Codespaces, and Containers also keep `agent-repository-policy` as a separate source distribution:
-their receiving-policy archives use its installed license metadata, as does Bridge's Session Host bundle.
+Bridge, Codespaces, Containers, and Remote Driver also keep `agent-repository-policy`
+as a separate source distribution: receiving-policy archives and Session Host bundles
+use its installed license metadata. Remote Driver keeps its SDK dependency optional.
 Containers keeps its SSH provider implementation's optional `provider-exec` extra separate from the base install.
 Dispatch keeps its `mcp` dependency optional. Its client-only opt-in does not
 change the separate coordinator service's flat carried source.
