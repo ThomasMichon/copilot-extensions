@@ -1,0 +1,9 @@
+{
+  "comment": "Recognize the selected Bridge Linux boot-unit launcher in read-only footprint convergence checks.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

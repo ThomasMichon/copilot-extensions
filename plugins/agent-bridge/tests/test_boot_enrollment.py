@@ -11,6 +11,7 @@ import pytest
 
 from agent_bridge import boot_enrollment as boot
 from agent_bridge.install_paths import systemd_unit_name
+from agent_procutil._short_runtime_slot import short_runtime_name
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux user systemd enrollment")
 
@@ -96,16 +97,18 @@ def test_foreign_or_conflicting_registration_is_not_modified(
         assert manager.path.read_text() == "[Service]\nExecStart=/bin/true\n"
 
 
+@pytest.mark.parametrize("short", [False, True])
 def test_only_the_selected_application_publication_can_be_used_at_boot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool,
 ) -> None:
     suite = tmp_path / ".copilot-extensions"
     root = suite / "apps/agent-bridge"
-    slot = root / "versions/release"
+    version = "1.2+fixture"
+    slot = root / "versions" / (short_runtime_name(version) if short else version)
     prefix = slot / ".venv"
     prefix.mkdir(parents=True)
     (suite / "install-footprint").write_text("new\n")
-    (root / "current-version").write_text("release\n")
+    (root / "current-version").write_text(f"{version}\n")
     (slot / "application.json").write_text(json.dumps({
         "name": "agent-bridge", "commands": ["agent-bridge"],
         "root_environment": "AGENT_BRIDGE_INSTALL_DIR", "default_directory": ".agent-bridge",
@@ -120,18 +123,37 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
     launcher = tmp_path / ".local/bin/agent-bridge"
     launcher.parent.mkdir(parents=True)
     renderer_function = runpy.run_path(str(renderer))["global_binstubs"]
-    launcher.write_text(renderer_function(
-        "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root,
-    )["agent-bridge"])
+    selector = {}
+    if short:
+        receipt = slot / ".runtime-slot-ownership.json"
+        receipt.write_text(json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+            "runtime": {"version": version, "root": str(slot)},
+        }))
+        helper = slot / ".runtime-bootstrap/_short_runtime_slot.py"
+        helper.parent.mkdir()
+        shutil.copyfile(repo / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py", helper)
+        helper.chmod(0o644)
+        bootstrap = Path(sys.executable).resolve(strict=True)
+        monkeypatch.setattr(sys, "_base_executable", str(bootstrap), raising=False)
+        selector["short_selector"] = (bootstrap, helper.read_text())
+    publication = renderer_function(
+        "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root, **selector,
+    )
+    launcher.write_text(publication["agent-bridge"])
     launcher.chmod(0o700)
+    short_helper = launcher.with_name("agent-bridge-select-slot.py")
+    if short:
+        short_helper.write_text(publication[short_helper.name])
+        short_helper.chmod(0o644)
     module = prefix / "site-packages/agent_bridge/boot_enrollment.py"
     monkeypatch.setattr(boot, "__file__", str(module))
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setattr(boot, "_check_path", lambda path: None)
     monkeypatch.setattr(boot, "effective_config_dir", lambda: root)
     python = prefix / "bin/python"
-    monkeypatch.setattr(boot, "_usable_slot_python", lambda root, generation: python)
+    monkeypatch.setattr(boot, "_usable_slot_python", lambda root, generation: python if generation == version else None)
     assert boot._selected_launcher(tmp_path) == (root, launcher)
-    launcher.write_text("#!/bin/sh\nexit 0\n")
+    (short_helper if short else launcher).write_text("#!/bin/sh\nexit 0\n")
     with pytest.raises(ValueError, match="not the selected application publication"):
         boot._selected_launcher(tmp_path)

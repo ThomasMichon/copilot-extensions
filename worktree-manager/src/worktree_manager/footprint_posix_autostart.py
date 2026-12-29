@@ -76,6 +76,18 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
     owner_root = str(root).replace("%", "%%") if role == "agent-bridge" else str(root)
     if workdirs[0] != owner_root + ("/." if role == "agent-bridge" else ""):
         return False
+    argv = shlex.split(entries[0])
+    if role == "agent-bridge":
+        home = root.parent.parent.parent
+        launcher = str(home / ".local/bin/agent-bridge").replace("%", "%%")
+        if root == suite_root(home) / "apps/agent-bridge" and argv == [launcher, "start"]:
+            return (
+                not fields.get("Environment")
+                and fields.get("UnsetEnvironment") == [
+                    "AGENT_BRIDGE_INSTALL_DIR AGENT_BRIDGE_HOME AGENT_BRIDGE_CONFIG_DIR",
+                ]
+                and fields.get("KillMode") == ["process"]
+            )
     owner_key = {
         "agent-vault": "AGENT_VAULT_HOME",
         "agent-bridge": "AGENT_BRIDGE_INSTALL_DIR",
@@ -87,7 +99,6 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
         return False
     # Only the canonical simple launch forms qualify; don't interpret a shell
     # program or expand variables from a unit.
-    argv = shlex.split(entries[0])
     if role == "agent-vault":
         if (
             len(argv) not in (9, 10)

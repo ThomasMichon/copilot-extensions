@@ -10,8 +10,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent_procutil._daemon_instance_identity import runtime_slot_paths
 from agent_procutil.footprint import peer_root, read_install_footprint_selector
 from agent_procutil.owned_process import run_caller_owned
+from agent_procutil._short_runtime_slot import is_short_runtime_name
 from configuration_context.footprint import application_root
 
 from .install_paths import effective_config_dir, legacy_install_dir, systemd_unit_name
@@ -64,9 +66,13 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
     root = root.resolve()
     slot = prefix.resolve().parent
     _check_path(slot)
+    identity = runtime_slot_paths(prefix)
+    if identity is None or Path(identity[1]) != slot or Path(identity[2]) != root:
+        raise ValueError("Boot enrollment requires the selected runtime slot")
+    generation = identity[0]
     if (
-        _owner_file(root / "current-version").decode("utf-8-sig").strip() != slot.name
-        or _usable_slot_python(root, slot.name) != slot / ".venv/bin/python"
+        _owner_file(root / "current-version").decode("utf-8-sig").strip() != generation
+        or _usable_slot_python(root, generation) != slot / ".venv/bin/python"
     ):
         raise ValueError("Boot enrollment requires a complete current generation")
     record = json.loads(_owner_file(slot / "application.json"))
@@ -76,11 +82,21 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
     _owner_file(renderer)
     render_binstubs = runpy.run_path(str(renderer))["global_binstubs"]
     launcher = home / ".local/bin/agent-bridge"
+    selector: dict[str, tuple[Path, str]] = {}
+    names = [launcher.name]
+    if is_short_runtime_name(slot.name):
+        base = getattr(sys, "_base_executable", None)
+        if not isinstance(base, str) or not base:
+            raise ValueError("Short Bridge publication requires its fixed bootstrap")
+        bootstrap = slot / ".runtime-bootstrap"
+        _check_path(bootstrap)
+        selector["short_selector"] = (Path(base), _owner_file(bootstrap / "_short_runtime_slot.py").decode("utf-8"))
+        names.append(f"{launcher.name}-select-slot.py")
     expected = render_binstubs(
-        "agent-bridge", record["root_environment"], record["default_directory"], root=root,
+        "agent-bridge", record["root_environment"], record["default_directory"], root=root, **selector,
     )
-    if _owner_file(launcher) != expected[launcher.name].encode("utf-8") or not os.access(
-        launcher, os.X_OK,
+    if not os.access(launcher, os.X_OK) or any(
+        _owner_file(launcher.with_name(name)) != expected[name].encode("utf-8") for name in names
     ):
         raise ValueError("Global Bridge launcher is not the selected application publication")
     return root, launcher

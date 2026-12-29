@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import hashlib
 from collections.abc import Sequence
@@ -311,6 +312,37 @@ def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
         f'Environment="AGENT_BRIDGE_INSTALL_DIR={escaped}"\n{extra}'
     )
     assert autostart._target_matches(text, "agent-bridge", "agent-bridge.service", root) is (not extra)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
+def test_convergence_accepts_the_bridge_enrollment_renderer(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[2] / "plugins/agent-bridge/src/agent_bridge/boot_enrollment.py"
+    parsed = ast.parse(source.read_text(encoding="utf-8"))
+    # Use the actual pure renderer without installing Bridge in Worktree Manager.
+    helpers = ast.Module(body=[
+        node for node in parsed.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"render_unit", "_literal_path"}
+    ], type_ignores=[])
+    scope: dict[str, Any] = {"Path": Path}
+    exec(compile(helpers, str(source), "exec"), scope)
+    home = tmp_path / "owner % name"
+    root = states.suite_root(home) / "apps/agent-bridge"
+    launcher = home / ".local/bin/agent-bridge"
+    text = scope["render_unit"](root, launcher)
+    name = autostart._selected_unit("agent-bridge", root)
+    path = _write(home / ".config/systemd/user" / name, text)
+    evidence = {
+        "LoadState": "loaded", "UnitFileState": "enabled", "FragmentPath": str(path),
+        "NeedDaemonReload": "no", "DropInPaths": "",
+    }
+    def read(file: Path, _limit: int) -> bytes:
+        return file.read_bytes()
+
+    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "verified"
+    _write(path, text.replace("KillMode=process", "KillMode=control-group"))
+    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "target-mismatch"
+    _write(path, text.replace("KillMode=process", "EnvironmentFile=/example/escape.env\nKillMode=process"))
+    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "environment-unverified"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX launcher configuration escapes")
