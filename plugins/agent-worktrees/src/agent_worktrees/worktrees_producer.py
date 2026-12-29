@@ -11,7 +11,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import config as cfg, failure_telemetry
+from . import config as cfg
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
 from . import loop_governance, worktrees_incremental, worktrees_incremental_liveness
 from .monitor_projection_cache import SegmentOwner
@@ -25,6 +25,7 @@ from .worktrees_runtime import PublicationEpochChanged, WorktreesRuntime
 
 _T = TypeVar("_T")
 _EPOCH_CONFLICT_RETRIES = 2
+_ROSTER_BUSY_WAIT_SECONDS = 12.0
 _DEFAULT_LIST_RECORDS = tracking.list_records
 _DEFAULT_BARE_ORPHAN_WTS = reclaim.bare_orphan_worktree_ids
 _DEFAULT_LIVE_BRIDGE_WTS = reclaim.live_bridge_worktrees
@@ -126,13 +127,12 @@ def publish_active_project(
             )
 
         if cleanup_owner is not None and git_ops._windows_observation():
-            if cleanup_owner.observation_blocked(project):
-                failure_telemetry.emit_daemon_failure("roster_publish", "project_cleanup_pending")
-                raise push_timeout.ObservationCleanupPending("project cleanup pending")
-            repo = cfg.load_config(
-                cfg.project_dir(project) / "config.yaml", project=project,
-            ).default_repo
-            return cleanup_owner.run_observation(project, repo.anchor, None, publish)
+            from .status_segment_cache import run_project_roster_observation
+
+            return run_project_roster_observation(
+                cleanup_owner, project, publish,
+                wait_timeout=_ROSTER_BUSY_WAIT_SECONDS, should_yield=publication_recheck,
+            )
         return publish()
 
     retries = max(0, int(retry_epoch_conflicts))

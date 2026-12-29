@@ -1,0 +1,9 @@
+{
+  "comment": "Wait boundedly for normal in-flight Windows Git observations before failing roster publication, keeping retained cleanup guards unchanged",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
