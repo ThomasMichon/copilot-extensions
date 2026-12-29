@@ -107,6 +107,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         max_closeout_redeliveries: int | None = 5,
         workspace_key_cleanup_retry_base_seconds: float = 15.0,
         max_workspace_key_cleanups_per_cycle: int = 2,
+        workspace_key_cleanup_budget_seconds: float = 20.0,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -155,6 +157,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._uncertain_cleanup_misses: dict[str, int] = {}
         self._ws_key_cleanup_retry_base = max(0.0, float(workspace_key_cleanup_retry_base_seconds))
         self._ws_key_cleanup_max_per_cycle = max(1, int(max_workspace_key_cleanups_per_cycle))
+        self._ws_key_cleanup_budget = max(1.0, float(workspace_key_cleanup_budget_seconds))
+        self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
         self._ws_key_cleanup_failures: dict[str, int] = {}
         self._ws_key_cleanup_next_retry: dict[str, float] = {}
         self._ws_key_cleanup_cursor: str = ""
@@ -217,17 +221,17 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         return bool(fn(worktree_id, task_id=task_id))
 
     def _release_workspace_by_key_scoped(
-        self,
-        dedup_key: str,
-        *,
-        task_id: str,
-        repo: str | None,
+        self, dedup_key: str, *, task_id: str, repo: str | None, timeout_budget_s: float | None = None,
     ) -> bool:
         assert self._workspaces is not None
         fn = self._workspaces.release_workspace_by_dedup_key
-        if "repo" in inspect.signature(fn).parameters:
-            return bool(fn(dedup_key, task_id=task_id, repo=repo))  # type: ignore[call-arg]
-        return bool(fn(dedup_key, task_id=task_id))
+        params = inspect.signature(fn).parameters
+        kw: dict[str, Any] = {"task_id": task_id}
+        if "repo" in params:
+            kw["repo"] = repo
+        if "timeout_budget_s" in params and timeout_budget_s is not None:
+            kw["timeout_budget_s"] = timeout_budget_s
+        return bool(fn(dedup_key, **kw))
 
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
         """Execute one idempotent reconcile + dispatch cycle."""

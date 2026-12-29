@@ -169,10 +169,16 @@ class _SupervisorRoundsMixin:
             )
             after_cursor = [e for e in due_entries if e[0] > sup._ws_key_cleanup_cursor]
             ordered_due = after_cursor + [e for e in due_entries if e[0] <= sup._ws_key_cleanup_cursor]
+            cleanup_start = sup._mono_clock()
             for ws_dk, tid, cleanup_repo in ordered_due[: sup._ws_key_cleanup_max_per_cycle]:
+                remaining = sup._ws_key_cleanup_budget - max(0.0, sup._mono_clock() - cleanup_start)
+                if remaining <= 0.0:
+                    break
                 sup._ws_key_cleanup_cursor = ws_dk
                 try:
-                    if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
+                    if sup._release_workspace_by_key_scoped(
+                        ws_dk, task_id=tid, repo=cleanup_repo, timeout_budget_s=remaining,
+                    ):
                         sup._ws_key_cleanup_failures.pop(ws_dk, None)
                         sup._ws_key_cleanup_next_retry.pop(ws_dk, None)
                         sup._store.complete_workspace_key_cleanup(ws_dk)
@@ -181,10 +187,11 @@ class _SupervisorRoundsMixin:
                 except Exception as exc:
                     log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
                     report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
+                done_ts = ts + max(0.0, sup._mono_clock() - cleanup_start)
                 fails = sup._ws_key_cleanup_failures.get(ws_dk, 0) + 1
                 sup._ws_key_cleanup_failures[ws_dk] = fails
                 delay = min(300.0, sup._ws_key_cleanup_retry_base * (2 ** min(fails - 1, 5)))
-                sup._ws_key_cleanup_next_retry[ws_dk] = ts + delay
+                sup._ws_key_cleanup_next_retry[ws_dk] = done_ts + delay
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""

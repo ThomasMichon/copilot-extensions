@@ -934,7 +934,10 @@ def test_worktrees_workspace_authority_creation_timeout_and_pending_vs_terminal_
                     1,
                     json.dumps({
                         "error": "The original allocation is permanently terminal",
-                        "creation": {"version": 1, "status": "terminal", "repeat_new": False},
+                        "creation": {
+                            "version": 1, "status": "terminal", "repeat_new": False,
+                            "lifecycle_verified": True,
+                        },
                         "worktree": {"id": "wt-dead-1"},
                     }),
                     "",
@@ -966,7 +969,10 @@ def test_worktrees_workspace_authority_creation_timeout_and_pending_vs_terminal_
                     1,
                     json.dumps({
                         "error": "The original allocation was removed or retired",
-                        "creation": {"version": 1, "status": "terminal", "repeat_new": False},
+                        "creation": {
+                            "version": 1, "status": "terminal", "repeat_new": False,
+                            "lifecycle_verified": True,
+                        },
                         "worktree": {"id": "wt-orig-1"},
                     }),
                     "",
@@ -1080,7 +1086,10 @@ def test_worktrees_workspace_authority_creation_timeout_and_pending_vs_terminal_
 def test_worktrees_workspace_authority_mixed_version_capabilities_and_distinct_failure_outcomes() -> None:
     """Older provider without --capabilities never receives --reconcile-pending and retains cleanup obligations;
     owner conflict / rc=2 failures are never relabeled as pending."""
-    from agent_dispatch.core_v2 import WorkspaceCreationPendingError
+    from agent_dispatch.core_v2 import (
+        WorkspaceCreationPendingError,
+        WorkspaceCreationTerminalError,
+    )
 
     # 1. Mixed-version old provider: rejects --capabilities with rc=2 -> never sends --reconcile-pending!
     old_seen: list[list[str]] = []
@@ -1142,7 +1151,13 @@ def test_worktrees_workspace_authority_mixed_version_capabilities_and_distinct_f
                 int(rec_mode["rc"]),
                 json.dumps({
                     "error": "The original allocation was replaced",
-                    "creation": {"version": 1, "status": rec_mode["status"], "repeat_new": False},
+                    "creation": {
+                        "version": 1,
+                        "status": rec_mode["status"],
+                        "repeat_new": False,
+                        **({"lifecycle_verified": rec_mode["lifecycle_verified"]}
+                           if "lifecycle_verified" in rec_mode else {}),
+                    },
                 }),
                 "",
             )
@@ -1169,17 +1184,27 @@ def test_worktrees_workspace_authority_mixed_version_capabilities_and_distinct_f
     assert not isinstance(rc2_exc.value, WorkspaceCreationPendingError)
     assert new_auth.release_workspace_by_dedup_key("dk-rc2", task_id="t-rc2", repo="org/repo") is False
 
-    # 3. release_workspace_by_dedup_key retains uncertain cleanup obligations on not_found and refused
-    #    (only terminal is conclusive against a delayed or retryable creator)!
+    # 3. release_workspace_by_dedup_key retains uncertain cleanup obligations on not_found, refused,
+    #    and unverified terminal (lifecycle_verified=False / omitted); ONLY verified terminal clears!
     for uncertain_status in ("not_found", "refused"):
         rec_mode["rc"] = 1
         rec_mode["status"] = uncertain_status
+        rec_mode.pop("lifecycle_verified", None)
         assert new_auth.release_workspace_by_dedup_key(
             f"dk-{uncertain_status}", task_id=f"t-{uncertain_status}", repo="org/repo"
         ) is False
     rec_mode["rc"] = 1
     rec_mode["status"] = "terminal"
+    rec_mode["lifecycle_verified"] = False
+    assert new_auth.release_workspace_by_dedup_key("dk-unver-term", task_id="t-unver", repo="org/repo") is False
+    with pytest.raises(WorkspaceAdapterError) as unver_exc:
+        new_auth.ensure_workspace(repo="org/repo", task_id="t-unver", dedup_key="dk-unver-term")
+    assert not isinstance(unver_exc.value, WorkspaceCreationTerminalError)
+
+    rec_mode["lifecycle_verified"] = True
     assert new_auth.release_workspace_by_dedup_key("dk-term-only", task_id="t-term", repo="org/repo") is True
+    with pytest.raises(WorkspaceCreationTerminalError):
+        new_auth.ensure_workspace(repo="org/repo", task_id="t-term", dedup_key="dk-term-only")
 
 
 def test_worktrees_workspace_authority_capability_cache_refreshes_on_upgrade_and_rollback(
@@ -1440,6 +1465,46 @@ def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_wo
         clock["now"] = 140.0
         sup.run_cycle(now=140.0)
         assert [dk for t, dk in calls if t == 140.0] == []
+
+        # Slow provider regression: aggregate budget (20s) stops after 1st slow key (22s elapsed)
+        # before 2nd key, and retry cooldown starts from completion time (done_ts=222 + 15 = 237)!
+        mono = {"t": 1000.0}
+        slow_calls: list[tuple[float, str, float | None]] = []
+
+        class _SlowKeyWorkspaces(_PendingKeyWorkspaces):
+            def release_workspace_by_dedup_key(
+                self,
+                dedup_key: str,
+                *,
+                task_id: str,
+                repo: str | None = None,
+                timeout_budget_s: float | None = None,
+            ) -> bool:
+                _ = (task_id, repo)
+                slow_calls.append((mono["t"], dedup_key, timeout_budget_s))
+                mono["t"] += 22.0  # slow provider consumes >20s aggregate budget
+                return False
+
+        sup_slow = SupervisorV2(
+            store=store,
+            bridge=HttpKeyedBridgeClient(base_url=burl, token=tok, timeout_s=5.0),
+            workspaces=_SlowKeyWorkspaces(),
+            supervisor_id="sup-slow",
+            repo="org/repo",
+            target="worker-a",
+            max_concurrent=1,
+            workspace_key_cleanup_retry_base_seconds=15.0,
+            max_workspace_key_cleanups_per_cycle=2,
+            workspace_key_cleanup_budget_seconds=20.0,
+            monotonic_clock=lambda: mono["t"],
+        )
+        # Cycle at t=200: only ONE slow key runs (2nd skipped because 20s budget exhausted!).
+        sup_slow.run_cycle(now=200.0)
+        assert len(slow_calls) == 1
+        assert slow_calls[0][1] == stuck_keys[0]
+        assert slow_calls[0][2] == 20.0
+        # Next retry for stuck_keys[0] MUST be scheduled from completion (200+22+15=237), NOT 215!
+        assert sup_slow._ws_key_cleanup_next_retry[stuck_keys[0]] == 237.0
     finally:
         store.close()
         bserver.shutdown()

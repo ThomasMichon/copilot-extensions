@@ -210,6 +210,17 @@ def _verify_pending_pair_ready(
             "Original allocation lacks durable active reciprocal companion record; inspect before retrying",
             reserved,
         )
+    sib_checkout: os.stat_result | None = None
+    try:
+        sib_checkout = Path(sibling.worktree_path).stat()
+    except FileNotFoundError:
+        sib_checkout = None
+    if sib_checkout is None or not stat.S_ISDIR(sib_checkout.st_mode):
+        raise cr.CreationRequestFailure(
+            "pending",
+            "Original allocation companion checkout directory is missing; inspect before retrying",
+            reserved,
+        )
 
 
 def _verify_pending_seed_ready(
@@ -361,15 +372,19 @@ def _reconcile_completed_row(
                 raise cr.CreationRequestFailure(
                     "pending", "Completed allocation left terminal state during reconciliation; inspect before retrying", worktree,
                 )
+            receipt_term = {**receipt, "lifecycle_verified": True}
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
-                    "UPDATE creations SET status='terminal' WHERE key_digest=? AND status='complete'",
-                    (digest,),
+                    "UPDATE creations SET status='terminal', worktree=? WHERE key_digest=? AND status='complete'",
+                    (json.dumps(receipt_term, sort_keys=True), digest),
                 )
                 connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                 connection.execute("DELETE FROM creation_pairing_intents WHERE key_digest=?", (digest,))
-        raise cr.CreationRequestFailure("terminal", "The original allocation was removed or retired", worktree)
+        raise cr.CreationRequestFailure(
+            "terminal", "The original allocation was removed or retired", worktree,
+            lifecycle_verified=True,
+        )
     if record.status == "finalizing":
         raise cr.CreationRequestFailure(
             "pending", "Completed allocation is currently finalizing; wait for finalization to settle", worktree,
@@ -545,6 +560,7 @@ def reconcile_pending(
                         "worktree": canonical_term,
                         "creation_nonce": locked_term.creation_nonce,
                         "record_identity": creation_allocation.record_evidence(locked_term),
+                        "lifecycle_verified": True,
                         **({"execution_origin": creation_replay.execution_origin(config)}
                            if validate_replay is not None else {}),
                     }
@@ -557,7 +573,10 @@ def reconcile_pending(
                         )
                         connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                         connection.execute("DELETE FROM creation_pairing_intents WHERE key_digest=?", (digest,))
-                raise cr.CreationRequestFailure("terminal", "The original allocation was removed or retired", canonical_term)
+                raise cr.CreationRequestFailure(
+                    "terminal", "The original allocation was removed or retired", canonical_term,
+                    lifecycle_verified=True,
+                )
             if record.status == "finalizing":
                 raise cr.CreationRequestFailure(
                     "pending", "Original allocation is currently finalizing; wait for finalization to settle", reserved,

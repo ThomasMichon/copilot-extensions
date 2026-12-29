@@ -1422,3 +1422,166 @@ def test_reconcile_completed_identity_first_inverse_drift_machine_projection_and
     assert rc == 1
     cli_out = json.loads(capfd.readouterr().out)
     assert cli_out["creation"]["status"] == "invalid"
+
+    # 5. Ordinary create() replay: replaced finalized record raises conflict (NEVER terminal!),
+    #    missing checkout sets lifecycle_verified=False, verified finalized sets lifecycle_verified=True,
+    #    and replay/pending retries invoke resolve_state_root 0 times!
+    resolve_calls = 0
+
+    def _counting_state_root(_cfg: cfg.Config) -> state_root.StateRoot:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return state_root.StateRoot(
+            path=str(records.parent), source="launch_repo",
+            repo="worker", stateless=False, requires_external=False, bound=True,
+        )
+
+    monkeypatch.setattr(state_root, "resolve_state_root", _counting_state_root)
+    c_fresh = requests.create(config, "logical:ord-replay", pair_opt_facts, allocate)
+    assert resolve_calls == 1
+    # Completed replay does NOT re-capture live pairing state!
+    requests.create(config, "logical:ord-replay", pair_opt_facts, allocate)
+    assert resolve_calls == 1
+
+    # Replaced finalized record in ordinary create() replay raises conflict (NOT terminal)!
+    ord_path = records / f"{c_fresh['worktree']['id']}.yaml"
+    ord_data = json.loads(ord_path.read_text())
+    ord_data["creation_nonce"] = "replaced-nonce"
+    ord_data["status"] = "finalized"
+    ord_path.write_text(json.dumps(ord_data))
+    with pytest.raises(requests.CreationRequestFailure) as ord_conf:
+        requests.create(config, "logical:ord-replay", pair_opt_facts, allocate)
+    assert ord_conf.value.status == "conflict"
+    assert requests.inspect(config, "logical:ord-replay")["status"] == "complete"  # type: ignore[index]
+
+    # Missing checkout in ordinary create() replay marks lifecycle_verified=False!
+    c_miss = requests.create(config, "logical:ord-miss-dir", no_pair_facts, allocate)
+    Path(c_miss["worktree"]["path"]).rmdir()
+    with pytest.raises(requests.CreationRequestFailure) as ord_miss:
+        requests.create(config, "logical:ord-miss-dir", no_pair_facts, allocate)
+    assert ord_miss.value.status == "terminal"
+    assert ord_miss.value.payload()["creation"]["lifecycle_verified"] is False
+
+    # Verified finalized record with matching nonce marks lifecycle_verified=True!
+    c_fin = requests.create(config, "logical:ord-fin", no_pair_facts, allocate)
+    fin_p = records / f"{c_fin['worktree']['id']}.yaml"
+    fin_d = json.loads(fin_p.read_text())
+    fin_d["status"] = "finalized"
+    fin_p.write_text(json.dumps(fin_d))
+    with pytest.raises(requests.CreationRequestFailure) as ord_fin:
+        requests.create(config, "logical:ord-fin", no_pair_facts, allocate)
+    assert ord_fin.value.status == "terminal"
+    assert ord_fin.value.payload()["creation"]["lifecycle_verified"] is True
+
+    # 6. Companion checkout directory missing while active reciprocal companion YAML exists -> pending!
+    from agent_worktrees import paired_claims, repos as repos_mod
+
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent / "k-anchor"), source="knowledge_repo",
+            repo="knowledge", stateless=True, requires_external=True, bound=True,
+        ),
+    )
+    monkeypatch.setattr(repos_mod, "find_repo", lambda _name: SimpleNamespace(repo_class="knowledge"))
+    with pytest.raises(OSError):
+        requests.create(config, "logical:missing-sib-dir", pair_opt_facts, interrupt_with_machine)
+    sib_wt = calls[-1]
+    sib_rec_path = records / f"{sib_wt['id']}.yaml"
+    sdata = json.loads(sib_rec_path.read_text())
+    sdata.update({
+        "pair_id": "pair-sib", "pair_role": "harness",
+        "pair_ref": "test/knowledge/comp-k", "pair_kind": "worktree",
+    })
+    sib_rec_path.write_text(json.dumps(sdata))
+    missing_comp_dir = records.parent / "nonexistent-companion-checkout"
+    monkeypatch.setattr(
+        paired_claims,
+        "reciprocal_sibling",
+        lambda _rec: SimpleNamespace(
+            status="active", repo="knowledge", worktree_path=str(missing_comp_dir),
+        ),
+    )
+    with pytest.raises(requests.CreationRequestFailure) as sib_dir_exc:
+        requests.reconcile_pending(config, "logical:missing-sib-dir", pair_opt_facts)
+    assert sib_dir_exc.value.status == "pending"
+    assert "companion checkout directory is missing" in str(sib_dir_exc.value)
+
+
+@pytest.mark.skipif(
+    os.environ.get("AGENT_WORKTREES_CREATION_NATIVE") != "1",
+    reason="opt-in native cross-process creator-lease boundary",
+)
+@pytest.mark.timeout(120)
+def test_native_two_process_reconcile_pending_refuses_live_creator_then_recovers_interrupted(
+    tmp_path: Path,
+) -> None:
+    """Two-process boundary test: Process 2 refuses --reconcile-pending while Process 1 holds the
+    real OS creator lease over a durable checkout + YAML, then reconciles cleanly preserving the
+    original worktree ID and creation nonce after Process 1 is hard-killed."""
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    for arguments in (
+        ["init", "-q", "--initial-branch=main"],
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "--allow-empty", "-qm", "fixture"],
+        ["remote", "add", "origin", str(anchor)],
+    ):
+        subprocess.run(
+            ["git", "-C", str(anchor), *arguments], check=True,
+            capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+        )
+    driver = Path(__file__).with_name("workspace_owner_fixture.py")
+    base_argv = [
+        sys.executable, str(driver), str(tmp_path),
+        "create", "--system", "--name", "fixture", "--no-owner", "--no-pair",
+        "--creation-key", "logical:two-proc", "--json",
+    ]
+    reconcile_argv = [*base_argv, "--reconcile-pending"]
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+    leader = subprocess.Popen(
+        base_argv,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**env, "FIXTURE_PAUSE_AFTER_RECORD": "1"}, **no_window_kwargs(),
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not (tmp_path / "recorded").exists():
+            assert leader.poll() is None, "creator exited before recording durable allocation"
+            assert time.monotonic() < deadline, "creator did not reach post-record pause"
+            time.sleep(0.05)
+        recorded = json.loads((tmp_path / "recorded").read_text(encoding="utf-8"))
+
+        # While Process 1 holds the OS lease, Process 2 MUST refuse reconciliation with exit 3 (pending)!
+        busy = subprocess.run(
+            reconcile_argv, capture_output=True, text=True, env=env, timeout=40, **no_window_kwargs(),
+        )
+        assert busy.returncode == 3, busy.stderr
+        busy_payload = json.loads(busy.stdout)
+        assert busy_payload["creation"]["status"] == "pending"
+    finally:
+        (tmp_path / "interrupt").write_text("kill")
+        try:
+            leader.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            leader.kill()
+            leader.communicate(timeout=5)
+            raise
+    assert leader.returncode == 99
+
+    # After Process 1 exits without committing complete, Process 2 reconciles the exact original allocation!
+    recovered = subprocess.run(
+        reconcile_argv, capture_output=True, text=True, env=env, timeout=40, **no_window_kwargs(),
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    rec_payload = json.loads(recovered.stdout)
+    assert rec_payload["creation"]["status"] == "complete"
+    assert rec_payload["creation"]["replayed"] is True
+    assert rec_payload["creation"]["reconciled"] is True
+    assert rec_payload["worktree"]["id"] == recorded["id"]
+    record = tracking.load_record(tmp_path / "state" / "worktrees" / f"{recorded['id']}.yaml")
+    assert record.creation_nonce == recorded["nonce"]
+    assert len(list((tmp_path / "worktrees").iterdir())) == 1
+    assert len(list((tmp_path / "state" / "worktrees").glob("*.yaml"))) == 1

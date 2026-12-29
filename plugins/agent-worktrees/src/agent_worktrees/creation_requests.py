@@ -26,18 +26,27 @@ _capture_pairing_intent = creation_reconcile._capture_pairing_intent
 
 class CreationRequestFailure(RuntimeError):
     def __init__(
-        self, status: str, message: str, worktree: dict[str, Any] | None = None,
+        self,
+        status: str,
+        message: str,
+        worktree: dict[str, Any] | None = None,
+        *,
+        lifecycle_verified: bool | None = None,
     ) -> None:
         self.status = status
         self.worktree = worktree
+        self.lifecycle_verified = lifecycle_verified
         super().__init__(message)
 
     def payload(self) -> dict[str, Any]:
+        creation: dict[str, Any] = {
+            "version": SCHEMA_VERSION, "status": self.status, "repeat_new": False,
+        }
+        if self.lifecycle_verified is not None:
+            creation["lifecycle_verified"] = self.lifecycle_verified
         return {
             "error": str(self),
-            "creation": {
-                "version": SCHEMA_VERSION, "status": self.status, "repeat_new": False,
-            },
+            "creation": creation,
             **({"worktree": self.worktree} if self.worktree is not None else {}),
         }
 
@@ -188,7 +197,11 @@ def _check_facts_compatible(
 
 
 def _owner_record(
-    worktree: dict[str, Any], records: Path, project: str,
+    worktree: dict[str, Any],
+    records: Path,
+    project: str,
+    *,
+    expected_nonce: str | None = None,
 ) -> tracking.WorktreeRecord:
     identity_fields = ("id", "repo", "branch", "path")
     if (
@@ -206,15 +219,8 @@ def _owner_record(
     except FileNotFoundError:
         raise CreationRequestFailure(
             "terminal", "The original allocation is no longer tracked", worktree,
+            lifecycle_verified=False,
         ) from None
-    try:
-        checkout = Path(record.worktree_path).stat()
-    except FileNotFoundError:
-        raise CreationRequestFailure(
-            "terminal", "The original allocation was removed", worktree,
-        ) from None
-    if record.status in ("finalized", "archived") or not stat.S_ISDIR(checkout.st_mode):
-        raise CreationRequestFailure("terminal", "The original allocation was removed or retired", worktree)
     if (
         record.worktree_id != worktree["id"]
         or record.repo != worktree["repo"]
@@ -224,10 +230,29 @@ def _owner_record(
         raise CreationRequestFailure("conflict", "The original allocation's owner identity changed", worktree)
     if not record.creation_nonce:
         raise CreationRequestFailure("pending", "The allocation has no authoritative creation nonce", worktree)
+    if expected_nonce is not None and record.creation_nonce != expected_nonce:
+        raise CreationRequestFailure("conflict", "The original allocation was replaced", worktree)
     try:
         creation_allocation.require_result_identity(record, worktree)
     except ValueError as exc:
         raise CreationRequestFailure("conflict", str(exc), worktree) from exc
+    if record.status in ("finalized", "archived"):
+        raise CreationRequestFailure(
+            "terminal", "The original allocation was removed or retired", worktree,
+            lifecycle_verified=True,
+        )
+    try:
+        checkout = Path(record.worktree_path).stat()
+    except FileNotFoundError:
+        raise CreationRequestFailure(
+            "terminal", "The original allocation was removed", worktree,
+            lifecycle_verified=False,
+        ) from None
+    if not stat.S_ISDIR(checkout.st_mode):
+        raise CreationRequestFailure(
+            "terminal", "The original allocation was removed or retired", worktree,
+            lifecycle_verified=False,
+        )
     return record
 
 
@@ -267,6 +292,11 @@ def _replay(
         raise CreationRequestFailure(
             "terminal", "The original allocation is permanently terminal",
             receipt.get("worktree") if isinstance(receipt, dict) else None,
+            lifecycle_verified=(
+                receipt.get("lifecycle_verified")
+                if isinstance(receipt, dict) and isinstance(receipt.get("lifecycle_verified"), bool)
+                else None
+            ),
         )
     if status != "complete" or not isinstance(receipt, dict):
         raise CreationRequestFailure("invalid", "Invalid creation journal state")
@@ -278,7 +308,8 @@ def _replay(
         or original_facts["worktree_root"] != _canonical_path(str(Path(worktree.get("path", "")).parent))
     ):
         raise CreationRequestFailure("conflict", "Original creation root has no retained allocation proof", worktree)
-    record = _owner_record(worktree, records, project)
+    expected_nonce = receipt.get("creation_nonce") if isinstance(receipt.get("creation_nonce"), str) else None
+    record = _owner_record(worktree, records, project, expected_nonce=expected_nonce)
     current_facts = json.loads(facts)
     dispatch_cohort.require_record(record, current_facts)
     if (
@@ -354,9 +385,54 @@ def create(
                 "pending",
                 "Creation is pending or interrupted; reconcile the original allocation, never create again",
             )
-        pairing_snapshot = _capture_pairing_intent(config, facts)
         connection = _connection(path)
         try:
+            existing_row = connection.execute(
+                "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?",
+                (digest,),
+            ).fetchone()
+            existing_retry_refused = (
+                existing_row is not None and existing_row[0] == SCHEMA_VERSION
+                and existing_row[1] == encoded_facts
+                and existing_row[2] == "refused" and existing_row[3] is None
+            )
+            if existing_row is not None and not existing_retry_refused:
+                try:
+                    return _replay(
+                        existing_row, encoded_facts, records, config.repo_name,
+                        validate_record, validate_replay,
+                    )
+                except CreationRequestFailure as exc:
+                    if exc.status == "terminal":
+                        with connection:
+                            connection.execute("BEGIN IMMEDIATE")
+                            if existing_row[2] != "terminal":
+                                saved_rcpt = json.loads(existing_row[3]) if existing_row[3] else None
+                                if isinstance(saved_rcpt, dict) and exc.lifecycle_verified is not None:
+                                    saved_rcpt["lifecycle_verified"] = exc.lifecycle_verified
+                                    connection.execute(
+                                        "UPDATE creations SET status='terminal', worktree=? WHERE key_digest=?",
+                                        (json.dumps(saved_rcpt, sort_keys=True), digest),
+                                    )
+                                else:
+                                    connection.execute(
+                                        "UPDATE creations SET status='terminal' WHERE key_digest=?",
+                                        (digest,),
+                                    )
+                            connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
+                            connection.execute("DELETE FROM creation_pairing_intents WHERE key_digest=?", (digest,))
+                    raise
+
+            # Reuse any retained pairing intent before capturing live state (outside writer txn).
+            retained_pair_row = connection.execute(
+                "SELECT intent FROM creation_pairing_intents WHERE key_digest=?",
+                (digest,),
+            ).fetchone()
+            pairing_snapshot_json = (
+                retained_pair_row[0]
+                if retained_pair_row is not None
+                else json.dumps(_capture_pairing_intent(config, facts), sort_keys=True, separators=(",", ":"))
+            )
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
@@ -374,10 +450,18 @@ def create(
                         )
                     except CreationRequestFailure as exc:
                         if exc.status == "terminal":
-                            connection.execute(
-                                "UPDATE creations SET status='terminal' WHERE key_digest=?",
-                                (digest,),
-                            )
+                            saved_rcpt = json.loads(row[3]) if row[3] else None
+                            if isinstance(saved_rcpt, dict) and exc.lifecycle_verified is not None:
+                                saved_rcpt["lifecycle_verified"] = exc.lifecycle_verified
+                                connection.execute(
+                                    "UPDATE creations SET status='terminal', worktree=? WHERE key_digest=?",
+                                    (json.dumps(saved_rcpt, sort_keys=True), digest),
+                                )
+                            else:
+                                connection.execute(
+                                    "UPDATE creations SET status='terminal' WHERE key_digest=?",
+                                    (digest,),
+                                )
                             connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                             connection.execute("DELETE FROM creation_pairing_intents WHERE key_digest=?", (digest,))
                             connection.commit()
@@ -400,7 +484,7 @@ def create(
                 )
                 connection.execute(
                     "INSERT OR REPLACE INTO creation_pairing_intents (key_digest, intent) VALUES (?, ?)",
-                    (digest, json.dumps(pairing_snapshot, sort_keys=True, separators=(",", ":"))),
+                    (digest, pairing_snapshot_json),
                 )
 
             def reserve(worktree: dict[str, Any]) -> None:
