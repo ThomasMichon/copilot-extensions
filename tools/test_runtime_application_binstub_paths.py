@@ -96,7 +96,8 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(
     second = _slot(root, second_version, short=True, label="second")
     current = root / "current-version"
     lkg = root / "last-known-good"
-    lkg.write_text("2.0+source.first\n", encoding="ascii")
+    prior = (first_version + "\r\n").encode("ascii")
+    lkg.write_bytes(prior)
     directory = tmp_path / "global bin"
     directory.mkdir()
     files = _global_replacements(first, _APPLICATION, directory, verified_short_sources=_short_sources(first))
@@ -138,7 +139,6 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(
     # Model a proved pre-cutover failure without launching an application callback.
     token = b"fixture-attempt\n"
     attempt = root / ".startup-attempt"
-    prior = (first_version + "\n").encode("ascii")
     selected = (second_version + "\n").encode("ascii")
     failure = qualification.ApplicationCommandFailed(runtime_application_install.STARTUP_ROLLED_BACK_EXIT_CODE)
 
