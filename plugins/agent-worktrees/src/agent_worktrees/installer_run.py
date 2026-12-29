@@ -664,6 +664,8 @@ def _run_installer(
         if launch is not None and capture is not None:
             try:
                 launch.output_prefix = capture.diagnostic_prefix()
+                if stderr_tail := capture.diagnostic_stderr_tail():
+                    launch.output_prefix["stderr_tail"] = stderr_tail
             except Exception:
                 # Optional evidence never overrides the installer or cleanup result.
                 pass

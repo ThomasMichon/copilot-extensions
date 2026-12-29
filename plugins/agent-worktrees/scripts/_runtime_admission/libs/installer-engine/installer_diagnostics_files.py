@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
 from typing import TYPE_CHECKING, Any, Callable, cast
 
@@ -235,3 +236,42 @@ def open_file(path: PathInput, create: bool = False) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
+    """Write redacted caller evidence, keeping only complete lines in the stderr tail."""
+    if not tail:
+        with os.fdopen(open_file(path, create=True), "w", encoding="utf-8") as handle:
+            handle.write(text[:4096] + "\n")
+        return
+    data = (text + "\n").encode("utf-8")
+    if len(data) > 4096:
+        # Include the preceding byte so a line starting exactly at the budget is kept.
+        data = data[-4097:].partition(b"\n")[2]
+    with os.fdopen(open_file(path, create=True), "wb") as handle:
+        handle.write(data)
+
+
+def _tail_record_is_blank(record: str) -> bool:
+    # Clipping can leave only the last byte of a UTF-8 whitespace character.
+    return not record.replace("\ufffd", "").strip()
+
+
+def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
+    """Omit the uncertain boundary record and split credentials anywhere in the tail."""
+    records = iter(text.split("\n"))
+    first = next((record for record in records if not _tail_record_is_blank(record)), "")
+    compact = "".join(first.casefold().split()).lstrip("\ufffd")
+    markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
+    omit_value = split_header.search(first) is not None or (
+        bool(compact) and any(marker.endswith(compact) for marker in markers)
+    )
+    kept = []
+    for record in records:
+        if omit_value and _tail_record_is_blank(record):
+            continue
+        is_header = split_header.search(record) is not None
+        if not (omit_value or is_header):
+            kept.append(record)
+        omit_value = is_header
+    return "\n".join(kept)
