@@ -506,9 +506,10 @@ def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> Non
     )
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Linux compact boot publication")
+@pytest.mark.skipif(os.name != "posix", reason="Linux boot publication")
+@pytest.mark.parametrize("short", [False, True], ids=["retained-ordinary", "compact"])
 def test_vault_convergence_attests_the_stable_boot_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool,
 ) -> None:
     repo = Path(__file__).resolve().parents[2]
     source = repo / "plugins/agent-vault/src/agent_vault/boot_enrollment.py"
@@ -522,13 +523,14 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     root = states.suite_root(tmp_path) / "apps/agent-vault"
     name = autostart._selected_unit("agent-vault", root)
     version = "1.0"
-    slot = root / "versions" / _short_runtime_slot.short_runtime_name(version)
+    slot = root / "versions" / (_short_runtime_slot.short_runtime_name(version) if short else version)
     _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
     _write(root / "current-version", version + "\n")
-    _write(slot / ".runtime-slot-ownership.json", json.dumps({
-        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
-        "runtime": {"version": version, "root": str(slot)},
-    }))
+    if short:
+        _write(slot / ".runtime-slot-ownership.json", json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+            "runtime": {"version": version, "root": str(slot)},
+        }))
     _write(slot / "application.json", json.dumps({
         "name": "agent-vault", "commands": ["agent-vault"],
         "root_environment": "AGENT_VAULT_HOME", "default_directory": ".agent-vault",
@@ -579,6 +581,29 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     _write(entry, "not the selected boot entry\n").chmod(0o600)
     assert state() == "launcher-unverified"
     _write(entry, renderers["vault_foreground_boot"](reader)).chmod(0o600)
+    assert state() == "launcher-unverified"
+    marker = _write(slot / ".install-complete.json", json.dumps({
+        "version": "another-version", "completed_at": "fixture", "pid": 1,
+    }))
+    marker.chmod(0o600)
+    helper = _write(slot / ".runtime-bootstrap/versioned_runtime.py", "raise AssertionError('not executed')\n")
+    helper.chmod(0o600)
+    command = _write(slot / "agent-vault.sh", "#!/bin/sh\nexit 1\n")
+    command.chmod(0o700)
+    assert state() == "launcher-unverified"
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
+    assert state() == "launcher-unverified"
+    shutil.copyfile(repo / "libs/versioned-runtime/versioned_runtime.py", helper)
+    python.chmod(0o600)
+    assert state() == "launcher-unverified"
+    python.chmod(0o700)
+    assert state() == "verified"
+    helper.rename(helper.with_suffix(".absent"))
+    assert state() == "launcher-unverified"
+    helper.with_suffix(".absent").rename(helper)
+    command.rename(command.with_suffix(".absent"))
+    assert state() == "launcher-unverified"
+    command.with_suffix(".absent").rename(command)
     assert state() == "verified"
     wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
     wrong.chmod(0o700)

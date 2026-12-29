@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable
 import hashlib
 from itertools import dropwhile
@@ -294,6 +295,37 @@ def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
     )
 
 
+def _vault_slot_complete(slot: Path, version: str) -> bool:
+    marker = slot / ".install-complete.json"
+    helper = slot / ".runtime-bootstrap/versioned_runtime.py"
+    if (
+        not _owned_publication_file(slot / "agent-vault.sh", executable=True)
+        or not _owned_publication_file(slot / ".venv/bin/python", executable=True)
+        or not _owned_publication_file(marker) or not _owned_publication_file(helper)
+    ):
+        return False
+    script = _read_file(helper, 1 << 20)
+    if not script:
+        return False
+    required = "_complete_at" if _short_runtime_slot.is_short_runtime_name(slot.name) else "is_complete"
+    try:
+        if not any(isinstance(node, ast.FunctionDef) and node.name == required for node in ast.parse(script).body):
+            return False
+    except (SyntaxError, RecursionError):
+        return False
+    payload = _read_file(marker, 65536)
+    if payload is None:
+        return False
+    data = json.loads(payload, object_pairs_hook=promoted._unique_object_pairs)
+    return (
+        isinstance(data, dict)
+        and {"version", "completed_at", "pid"} <= data.keys() <= {"version", "completed_at", "pid", "payload_hash"}
+        and data["version"] == version and isinstance(data["completed_at"], str)
+        and type(data["pid"]) is int and data["pid"] >= 0
+        and ("payload_hash" not in data or isinstance(data["payload_hash"], str))
+    )
+
+
 def _vault_bootstrap(home: Path) -> Path | None:
     root = suite_root(home) / "apps/agent-vault"
     try:
@@ -303,6 +335,8 @@ def _vault_bootstrap(home: Path) -> Path | None:
         version = current["value"]
         versions = root / "versions"
         slot = _short_runtime_slot.find_short_runtime_slot(versions, version) or versions / version
+        if not _vault_slot_complete(slot, version):
+            return None
         bootstrap = _short_bootstrap(slot, root)
         entry = root / "vault-foreground-boot.py"
         renderer = _launcher_renderer("vault_foreground_boot")
