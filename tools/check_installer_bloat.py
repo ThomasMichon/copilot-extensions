@@ -177,36 +177,24 @@ def _materialized_file_projection(repo: Path) -> dict[Path, Path]:
 
 
 def _packaged_assets_projection(repo: Path) -> dict[Path, Path]:
-    """Read-only map of packaged-assets.json destinations -> canonical source paths."""
+    """Read-only map of launch-wrapper & packaged-assets destinations -> canonical sources."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    lwar = importlib.import_module("launch_wrapper_assets_ref")
+
     projection: dict[Path, Path] = {}
     for rel_dir in APP_PROJECT_DIRS.values():
         project_dir = (repo / rel_dir).resolve()
-        manifest = project_dir / "packaged-assets.json"
-        if not manifest.is_file():
+        if not project_dir.is_dir():
             continue
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        groups = data.get("groups") if isinstance(data, dict) else None
-        if not isinstance(groups, list):
-            continue
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            canon_dir = group.get("canonicalDir")
-            payload_dir = group.get("payloadDir")
-            files = group.get("files")
-            if not (
-                isinstance(canon_dir, str)
-                and isinstance(payload_dir, str)
-                and isinstance(files, list)
-            ):
-                continue
-            for name in files:
-                if not isinstance(name, str):
-                    continue
-                src = (repo / canon_dir / name).resolve()
-                dest = (project_dir / payload_dir / name).resolve()
-                if src.is_file():
-                    projection[dest] = src
+        for manifest_name in lwar.MANIFEST_NAMES:
+            for group in lwar.load_manifest_groups(project_dir, manifest_name=manifest_name):
+                for name in group.files:
+                    src = (group.canonical_dir(repo_root=repo) / name).resolve()
+                    dest = (group.payload_dir(plugin_dir=project_dir) / name).resolve()
+                    if src.is_file():
+                        projection[dest] = src
     return projection
 
 

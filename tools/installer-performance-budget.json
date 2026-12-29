@@ -9,11 +9,11 @@
         "py_files": 331
       },
       "worktree_manager": {
-        "bytes": 14033213,
+        "bytes": 14128725,
         "duplicate_py_names": 211,
-        "files": 636,
+        "files": 642,
         "max_duplicate_copies": 5,
-        "py_files": 579
+        "py_files": 585
       }
     },
     "plugin_scripts": {
