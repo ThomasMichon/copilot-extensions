@@ -764,7 +764,7 @@ if __name__ == "__main__":
 
 def pinned_vault_boot(root: Path, python: Path, body: str) -> str:
     getuid = getattr(os, "getuid", None)
-    if getuid is None or not python.is_absolute() or python.is_relative_to(root) or python.resolve(strict=True) != python:
+    if getuid is None or not python.is_absolute() or python.is_relative_to(root) or Path(os.path.realpath(python, strict=True)) != python:
         raise ValueError("Vault boot interpreter must be a physical external executable")
     with os.fdopen(os.open(python, os.O_RDONLY | getattr(os, "O_NOFOLLOW") | getattr(os, "O_NONBLOCK")), "rb") as stream:
         before = os.fstat(stream.fileno())

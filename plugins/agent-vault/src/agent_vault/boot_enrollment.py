@@ -147,7 +147,7 @@ def _boot_entry(root: Path, previous: bytes | None = None) -> tuple[Path, bytes]
     base = getattr(sys, "_base_executable", None)
     if not isinstance(base, str) or not Path(base).is_absolute():
         raise ValueError("Vault boot requires the application base interpreter")
-    bootstrap = Path(base).resolve(strict=True)
+    bootstrap = Path(os.path.realpath(base, strict=True))
     return bootstrap, str(functions["pinned_vault_boot"](root, bootstrap, body)).encode("utf-8")
 
 

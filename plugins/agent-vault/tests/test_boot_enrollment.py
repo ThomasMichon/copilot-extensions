@@ -183,6 +183,11 @@ def test_enrollment_keeps_the_original_external_python_across_selection_changes(
     with pytest.raises(ValueError, match="enrolled interpreter is unverified"):
         boot.enroll(dry_run=False, expect_sha256=None)
     assert not calls and (unit.read_bytes(), entry.read_bytes()) == original
+    bases[0].unlink()
+    bases[0].symlink_to(bases[0].name)
+    with pytest.raises(ValueError, match="enrolled interpreter is unverified"):
+        boot.enroll(dry_run=False, expect_sha256=None)
+    assert not calls and (unit.read_bytes(), entry.read_bytes()) == original
 
 
 def test_rollback_and_reapply_preserve_both_boot_registrations(

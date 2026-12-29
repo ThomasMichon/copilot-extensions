@@ -643,6 +643,9 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     _write(fragment, text)
     bootstrap.write_bytes(b"replacement")
     assert state() == "launcher-unverified"
+    bootstrap.unlink()
+    bootstrap.symlink_to(bootstrap.name)
+    assert state() == "launcher-unverified"
 
 
 @pytest.mark.parametrize(("role", "filename"), [
