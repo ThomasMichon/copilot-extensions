@@ -242,6 +242,7 @@ class _IdentityBucket:
     server_remaining: int | None = None
     server_reset_at: float | None = None
     server_remaining_expires_mono: float | None = None
+    charged_since_server_obs: int = 0
     cooldown_until_mono: float | None = None
     requests_total: int = 0
     requests_charged: int = 0
@@ -273,11 +274,13 @@ class GitHubRestBudget:
         )
         self._lock = threading.Lock()
         self._epoch = 0
+        self._identity_capacity_refusals = 0
         self._buckets: dict[tuple[str, str], _IdentityBucket] = {}
         self._etag_cache: OrderedDict[
             tuple[tuple[str, str], str, str], _CacheEntry
         ] = OrderedDict()
         self._key_generations: dict[tuple[tuple[str, str], str, str], int] = {}
+        self._in_flight_keys: dict[tuple[tuple[str, str], str, str], int] = {}
 
     @property
     def config(self) -> RestBudgetConfig:
@@ -287,9 +290,11 @@ class GitHubRestBudget:
         """Clear all cached ETags and budget counters safely against in-flight requests."""
         with self._lock:
             self._epoch += 1
+            self._identity_capacity_refusals = 0
             self._buckets.clear()
             self._etag_cache.clear()
             self._key_generations.clear()
+            self._in_flight_keys.clear()
 
     def _prune_bucket_locked(
         self, bucket: _IdentityBucket, mono_now: float, wall_now: float,
@@ -303,12 +308,20 @@ class GitHubRestBudget:
             bucket.server_remaining = None
             bucket.server_reset_at = None
             bucket.server_remaining_expires_mono = None
+            bucket.charged_since_server_obs = 0
         elif (
             bucket.server_remaining_expires_mono is not None
             and mono_now >= bucket.server_remaining_expires_mono
         ):
             bucket.server_remaining = None
             bucket.server_remaining_expires_mono = None
+            bucket.charged_since_server_obs = 0
+
+    def _cleanup_generation_locked(
+        self, cache_key: tuple[tuple[str, str], str, str],
+    ) -> None:
+        if cache_key not in self._etag_cache and self._in_flight_keys.get(cache_key, 0) == 0:
+            self._key_generations.pop(cache_key, None)
 
     def _prune_idle_identities_locked(self, mono_now: float, wall_now: float) -> None:
         if len(self._buckets) < self._config.max_identities:
@@ -333,14 +346,35 @@ class GitHubRestBudget:
     def _drop_identity_cache_locked(self, ident_key: tuple[str, str]) -> None:
         for cache_key in [k for k in self._etag_cache if k[0] == ident_key]:
             self._etag_cache.pop(cache_key, None)
-            self._key_generations.pop(cache_key, None)
+        for cache_key in [k for k in self._key_generations if k[0] == ident_key]:
+            if self._in_flight_keys.get(cache_key, 0) == 0:
+                self._key_generations.pop(cache_key, None)
 
     def _bucket_locked(
-        self, ident_key: tuple[str, str], mono_now: float, wall_now: float,
-    ) -> _IdentityBucket:
+        self,
+        ident_key: tuple[str, str],
+        mono_now: float,
+        wall_now: float,
+        *,
+        lane: RestLane,
+        enforce_capacity: bool,
+    ) -> _IdentityBucket | None:
         bucket = self._buckets.get(ident_key)
         if bucket is None:
             self._prune_idle_identities_locked(mono_now, wall_now)
+            if len(self._buckets) >= self._config.max_identities:
+                if enforce_capacity:
+                    self._identity_capacity_refusals += 1
+                    raise RestBudgetExceededError(
+                        "GitHub REST identity budget table is at capacity "
+                        f"({self._config.max_identities} active identities)",
+                        reason="identity_capacity_reached",
+                        lane=lane,
+                        http_status=429,
+                        remaining=0,
+                        watch_reserve=self._config.watch_reserve,
+                    )
+                return None
             bucket = _IdentityBucket(rest_base=ident_key[0], identity_id=ident_key[1][:12])
             self._buckets[ident_key] = bucket
         self._prune_bucket_locked(bucket, mono_now, wall_now)
@@ -353,7 +387,11 @@ class GitHubRestBudget:
         local_used = len(bucket.window_charges)
         local_remaining = max(0, self._config.max_requests - local_used)
         srv_rem = bucket.server_remaining
-        base_remaining = min(local_remaining, srv_rem) if srv_rem is not None else local_remaining
+        if srv_rem is not None:
+            adjusted_srv = max(0, srv_rem - bucket.charged_since_server_obs)
+            base_remaining = min(local_remaining, adjusted_srv)
+        else:
+            base_remaining = local_remaining
         effective_remaining = max(0, base_remaining - bucket.in_flight)
         effective_limit = (
             min(self._config.max_requests, bucket.server_limit)
@@ -373,13 +411,15 @@ class GitHubRestBudget:
         *,
         lane: RestLane,
         enforce_budget: bool,
+        enforce_cooldown: bool,
         mono_now: float,
     ) -> None:
-        if not enforce_budget:
-            bucket.in_flight += 1
-            return
         _, _, effective_remaining, effective_reserve = self._effective_state_locked(bucket)
-        if bucket.cooldown_until_mono is not None and mono_now < bucket.cooldown_until_mono:
+        if (
+            enforce_cooldown
+            and bucket.cooldown_until_mono is not None
+            and mono_now < bucket.cooldown_until_mono
+        ):
             retry_after = max(0.0, bucket.cooldown_until_mono - mono_now)
             bucket.cooldown_refusals += 1
             raise RestBudgetExceededError(
@@ -391,6 +431,9 @@ class GitHubRestBudget:
                 remaining=0,
                 watch_reserve=effective_reserve,
             )
+        if not enforce_budget:
+            bucket.in_flight += 1
+            return
         if effective_remaining <= 0:
             bucket.budget_exhausted_refusals += 1
             raise RestBudgetExceededError(
@@ -421,10 +464,10 @@ class GitHubRestBudget:
         *,
         mono_now: float,
         wall_now: float,
-    ) -> None:
+    ) -> bool:
         resource = _header_get(resp_headers, "x-ratelimit-resource").lower()
         if resource and resource != "core":
-            return
+            return False
         limit = _parse_nonneg_int(_header_get(resp_headers, "x-ratelimit-limit"))
         remaining = _parse_nonneg_int(_header_get(resp_headers, "x-ratelimit-remaining"))
         reset_raw = _parse_nonneg_int(_header_get(resp_headers, "x-ratelimit-reset"))
@@ -432,29 +475,35 @@ class GitHubRestBudget:
         if limit is not None and limit > 0:
             bucket.server_limit = limit
         if remaining is None:
-            return
+            return False
         if reset_at is not None and reset_at <= wall_now:
             # Already-expired reset window; do not pin future reads on stale headers.
-            return
+            return False
         if reset_at is not None:
             if bucket.server_reset_at is None or reset_at > bucket.server_reset_at:
                 bucket.server_reset_at = reset_at
                 bucket.server_remaining = remaining
                 bucket.server_remaining_expires_mono = None
-            elif reset_at == bucket.server_reset_at:
+                bucket.charged_since_server_obs = 0
+                return True
+            if reset_at == bucket.server_reset_at:
                 bucket.server_remaining = (
                     remaining
                     if bucket.server_remaining is None
                     else min(bucket.server_remaining, remaining)
                 )
-        else:
-            # No reset timestamp provided; bound validity so remaining=0 cannot block forever.
-            bucket.server_remaining = (
-                remaining
-                if bucket.server_remaining is None
-                else min(bucket.server_remaining, remaining)
-            )
-            bucket.server_remaining_expires_mono = mono_now + self._config.default_cooldown_seconds
+                bucket.charged_since_server_obs = 0
+                return True
+            return False
+        # No reset timestamp provided; bound validity so remaining=0 cannot block forever.
+        bucket.server_remaining = (
+            remaining
+            if bucket.server_remaining is None
+            else min(bucket.server_remaining, remaining)
+        )
+        bucket.server_remaining_expires_mono = mono_now + self._config.default_cooldown_seconds
+        bucket.charged_since_server_obs = 0
+        return True
 
     def _apply_rate_limit_cooldown_locked(
         self,
@@ -488,35 +537,37 @@ class GitHubRestBudget:
         parent = _parent_pr_url(url)
         if parent is not None:
             targets.add(parent)
+        affected: set[tuple[tuple[str, str], str, str]] = set()
         for cache_key in list(self._etag_cache):
             if cache_key[0] == ident_key and cache_key[1] in targets:
                 self._etag_cache.pop(cache_key, None)
-                self._key_generations[cache_key] = self._key_generations.get(cache_key, 0) + 1
-        # Also bump generation for any tracked key that may currently be in flight.
+                affected.add(cache_key)
         for cache_key in list(self._key_generations):
             if cache_key[0] == ident_key and cache_key[1] in targets:
-                self._key_generations[cache_key] += 1
+                affected.add(cache_key)
+        for cache_key in affected:
+            if self._in_flight_keys.get(cache_key, 0) > 0:
+                self._key_generations[cache_key] = self._key_generations.get(cache_key, 0) + 1
+            else:
+                self._key_generations.pop(cache_key, None)
 
     def _store_etag_locked(
         self, cache_key: tuple[tuple[str, str], str, str], etag: str, payload: Any,
     ) -> None:
         if not etag or len(etag) > _MAX_ETAG_CHARS:
             self._etag_cache.pop(cache_key, None)
+            self._cleanup_generation_locked(cache_key)
             return
         size = _serialized_payload_bytes(payload)
         if size is None or size > self._config.max_entry_bytes:
             self._etag_cache.pop(cache_key, None)
+            self._cleanup_generation_locked(cache_key)
             return
         self._etag_cache[cache_key] = _CacheEntry(etag=etag, payload=copy.deepcopy(payload))
         self._etag_cache.move_to_end(cache_key)
         while len(self._etag_cache) > self._config.max_cache_entries:
-            self._etag_cache.popitem(last=False)
-        if (
-            len(self._key_generations) > self._config.max_cache_entries * 4
-            and all(b.in_flight == 0 for b in self._buckets.values())
-        ):
-            for key in [k for k in self._key_generations if k not in self._etag_cache]:
-                self._key_generations.pop(key, None)
+            evicted_key, _ = self._etag_cache.popitem(last=False)
+            self._cleanup_generation_locked(evicted_key)
 
     def request_json(
         self,
@@ -530,12 +581,14 @@ class GitHubRestBudget:
         accept: str = "application/vnd.github+json",
         lane: RestLane = "read",
         enforce_budget: bool | None = None,
+        enforce_cooldown: bool | None = None,
         http_call: HttpJsonCall = http_json_request,
     ) -> tuple[int, Any]:
         """Execute one GitHub REST JSON request with ETag caching and budget enforcement."""
         upper_method = method.upper()
         is_get = upper_method == "GET"
         should_enforce = is_get if enforce_budget is None else enforce_budget
+        should_enforce_cooldown = True if enforce_cooldown is None else enforce_cooldown
         ident_key = (_canonical_rest_base(rest_base), _identity_fingerprint(token))
         cache_key = (ident_key, url, accept.strip().lower())
 
@@ -544,26 +597,50 @@ class GitHubRestBudget:
         )
         cached_snapshot: _CacheEntry | None = None
         start_gen = 0
+        tracked_in_flight = False
 
         with self._lock:
             epoch = self._epoch
             mono_now = self._mono_clock()
             wall_now = self._wall_clock()
-            bucket = self._bucket_locked(ident_key, mono_now, wall_now)
-            self._admit_locked(
-                bucket, lane=lane, enforce_budget=should_enforce, mono_now=mono_now,
+            bucket = self._bucket_locked(
+                ident_key,
+                mono_now,
+                wall_now,
+                lane=lane,
+                enforce_capacity=should_enforce or should_enforce_cooldown,
             )
-            if is_get and not caller_supplied_conditional:
-                cached_snapshot = self._etag_cache.get(cache_key)
-                if cached_snapshot is not None:
-                    start_gen = self._key_generations.get(cache_key, 0)
-                    self._key_generations.setdefault(cache_key, start_gen)
+            if bucket is not None:
+                self._admit_locked(
+                    bucket,
+                    lane=lane,
+                    enforce_budget=should_enforce,
+                    enforce_cooldown=should_enforce_cooldown,
+                    mono_now=mono_now,
+                )
+                if is_get:
+                    self._in_flight_keys[cache_key] = self._in_flight_keys.get(cache_key, 0) + 1
+                    tracked_in_flight = True
+                    if not caller_supplied_conditional:
+                        cached_snapshot = self._etag_cache.get(cache_key)
+                        if cached_snapshot is not None:
+                            start_gen = self._key_generations.get(cache_key, 0)
+                            self._key_generations.setdefault(cache_key, start_gen)
 
         req_headers = dict(headers)
         sent_etag = ""
         if cached_snapshot is not None:
             sent_etag = cached_snapshot.etag
             req_headers["If-None-Match"] = sent_etag
+
+        def _release_key_in_flight_locked() -> None:
+            if not tracked_in_flight:
+                return
+            remaining_if = self._in_flight_keys.get(cache_key, 0) - 1
+            if remaining_if <= 0:
+                self._in_flight_keys.pop(cache_key, None)
+            else:
+                self._in_flight_keys[cache_key] = remaining_if
 
         try:
             status, payload, resp_headers = http_call(
@@ -574,27 +651,36 @@ class GitHubRestBudget:
             )
         except BaseException:
             with self._lock:
-                if self._epoch == epoch and ident_key in self._buckets:
-                    mono_done = self._mono_clock()
-                    wall_done = self._wall_clock()
-                    b = self._buckets[ident_key]
-                    b.in_flight = max(0, b.in_flight - 1)
-                    b.requests_total += 1
-                    b.requests_charged += 1
-                    b.window_charges.append(mono_done)
-                    if lane == "watch":
-                        b.watch_requests += 1
-                    else:
-                        b.non_watch_requests += 1
-                    self._prune_bucket_locked(b, mono_done, wall_done)
+                if self._epoch == epoch:
+                    _release_key_in_flight_locked()
+                    self._cleanup_generation_locked(cache_key)
+                    if ident_key in self._buckets:
+                        mono_done = self._mono_clock()
+                        wall_done = self._wall_clock()
+                        b = self._buckets[ident_key]
+                        b.in_flight = max(0, b.in_flight - 1)
+                        b.requests_total += 1
+                        b.requests_charged += 1
+                        b.window_charges.append(mono_done)
+                        if b.server_remaining is not None:
+                            b.charged_since_server_obs += 1
+                        if lane == "watch":
+                            b.watch_requests += 1
+                        else:
+                            b.non_watch_requests += 1
+                        self._prune_bucket_locked(b, mono_done, wall_done)
             raise
 
         with self._lock:
             if self._epoch != epoch or ident_key not in self._buckets:
+                if self._epoch == epoch:
+                    _release_key_in_flight_locked()
+                    self._cleanup_generation_locked(cache_key)
                 if status == 304 and sent_etag and cached_snapshot is not None:
                     return 200, copy.deepcopy(cached_snapshot.payload)
                 return status, payload
 
+            _release_key_in_flight_locked()
             mono_done = self._mono_clock()
             wall_done = self._wall_clock()
             b = self._buckets[ident_key]
@@ -605,22 +691,30 @@ class GitHubRestBudget:
             else:
                 b.non_watch_requests += 1
             self._prune_bucket_locked(b, mono_done, wall_done)
-            self._update_rate_limit_headers_locked(
+            obs_updated = self._update_rate_limit_headers_locked(
                 b, resp_headers, mono_now=mono_done, wall_now=wall_done,
             )
 
-            if is_get and status == 304 and sent_etag and cached_snapshot is not None:
-                b.etag_hits += 1
-                if self._key_generations.get(cache_key, 0) == start_gen:
-                    self._etag_cache[cache_key] = cached_snapshot
-                    self._etag_cache.move_to_end(cache_key)
-                    while len(self._etag_cache) > self._config.max_cache_entries:
-                        self._etag_cache.popitem(last=False)
-                return 200, copy.deepcopy(cached_snapshot.payload)
+            # 304 Not Modified never consumes primary quota (both budget- and caller-conditioned).
+            if is_get and status == 304:
+                if sent_etag and cached_snapshot is not None:
+                    b.etag_hits += 1
+                    if self._key_generations.get(cache_key, 0) == start_gen:
+                        self._etag_cache[cache_key] = cached_snapshot
+                        self._etag_cache.move_to_end(cache_key)
+                        while len(self._etag_cache) > self._config.max_cache_entries:
+                            evicted_key, _ = self._etag_cache.popitem(last=False)
+                            self._cleanup_generation_locked(evicted_key)
+                    self._cleanup_generation_locked(cache_key)
+                    return 200, copy.deepcopy(cached_snapshot.payload)
+                self._cleanup_generation_locked(cache_key)
+                return status, payload
 
             # All non-304 responses consume quota.
             b.requests_charged += 1
             b.window_charges.append(mono_done)
+            if not obs_updated and b.server_remaining is not None:
+                b.charged_since_server_obs += 1
 
             if _is_rate_limit_response(status, resp_headers, payload):
                 b.rate_limited_responses += 1
@@ -628,6 +722,7 @@ class GitHubRestBudget:
                     b, resp_headers, mono_now=mono_done, wall_now=wall_done,
                 )
                 _, _, _, eff_reserve = self._effective_state_locked(b)
+                self._cleanup_generation_locked(cache_key)
                 if should_enforce:
                     msg = (
                         f"GitHub REST rate limit exceeded (HTTP {status}); "
@@ -647,15 +742,30 @@ class GitHubRestBudget:
             if is_get:
                 if status == 200:
                     b.etag_misses += 1
-                    self._key_generations[cache_key] = self._key_generations.get(cache_key, 0) + 1
                     etag = _header_get(resp_headers, "etag")
                     if etag:
+                        self._key_generations[cache_key] = (
+                            self._key_generations.get(cache_key, 0) + 1
+                        )
                         self._store_etag_locked(cache_key, etag, payload)
                     else:
                         self._etag_cache.pop(cache_key, None)
+                        if self._in_flight_keys.get(cache_key, 0) > 0:
+                            self._key_generations[cache_key] = (
+                                self._key_generations.get(cache_key, 0) + 1
+                            )
+                        else:
+                            self._key_generations.pop(cache_key, None)
                 elif status in (401, 403, 404, 410):
                     self._etag_cache.pop(cache_key, None)
-                    self._key_generations[cache_key] = self._key_generations.get(cache_key, 0) + 1
+                    if self._in_flight_keys.get(cache_key, 0) > 0:
+                        self._key_generations[cache_key] = (
+                            self._key_generations.get(cache_key, 0) + 1
+                        )
+                    else:
+                        self._key_generations.pop(cache_key, None)
+                else:
+                    self._cleanup_generation_locked(cache_key)
             elif 200 <= status < 300:
                 self._invalidate_url_locked(ident_key, url)
 
@@ -677,6 +787,7 @@ class GitHubRestBudget:
                 "watch_reserve_refusals": 0,
                 "budget_exhausted_refusals": 0,
                 "cooldown_refusals": 0,
+                "identity_capacity_refusals": self._identity_capacity_refusals,
             }
             identities: list[dict[str, Any]] = []
             for bucket in self._buckets.values():
@@ -722,6 +833,7 @@ class GitHubRestBudget:
                 or totals["watch_reserve_refusals"] > 0
                 or totals["budget_exhausted_refusals"] > 0
                 or totals["cooldown_refusals"] > 0
+                or totals["identity_capacity_refusals"] > 0
             )
             return {
                 "protocol": PROTOCOL,

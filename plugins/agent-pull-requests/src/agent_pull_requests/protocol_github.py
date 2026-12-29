@@ -197,12 +197,14 @@ class GitHubProtocolDriver:
         self, method: str, path: str, *, config: ResolvedRepoConfig, token: ResolvedToken,
         json_body: Any | None = None, accept: str = "application/vnd.github+json",
         lane: RestLane = "read", enforce_budget: bool | None = None,
+        enforce_cooldown: bool | None = None,
     ) -> tuple[int, Any]:
         rest_base, _ = github_endpoints(config.api_base)
         return self.rest_budget.request_json(
             method, f"{rest_base}{path}", rest_base=rest_base, token=token,
             headers=self._headers(token, accept=accept), json_body=json_body,
-            accept=accept, lane=lane, enforce_budget=enforce_budget, http_call=http_json_request,
+            accept=accept, lane=lane, enforce_budget=enforce_budget,
+            enforce_cooldown=enforce_cooldown, http_call=http_json_request,
         )
 
     def poll_pull_rest(
@@ -566,6 +568,8 @@ class GitHubProtocolDriver:
                 config=config,
                 token=tok,
                 json_body={"labels": wanted},
+                enforce_budget=False,
+                enforce_cooldown=False,
             )
             if lbl_status not in (200, 201):
                 label_error = f"label attach failed (HTTP {lbl_status}): {_error_detail(lbl_payload)}"
@@ -728,14 +732,18 @@ class GitHubProtocolDriver:
                 f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
                 f"/git/refs/heads/{quote(head_ref, safe='/')}"
             )
-            del_status, _ = self._rest("DELETE", ref_path, config=config, token=tok)
+            del_status, _ = self._rest(
+                "DELETE", ref_path, config=config, token=tok,
+                enforce_budget=False, enforce_cooldown=False,
+            )
             if del_status in (200, 204):
                 branch_deleted = True
             elif del_status == 422:
                 # HTTP 422 can mean either "already deleted" or "ref cannot be deleted";
                 # confirm absence via GET before reporting branch_deleted=True.
                 check_status, _ = self._rest(
-                    "GET", ref_path, config=config, token=tok, enforce_budget=False,
+                    "GET", ref_path, config=config, token=tok,
+                    enforce_budget=False, enforce_cooldown=False,
                 )
                 branch_deleted = check_status == 404
         return {

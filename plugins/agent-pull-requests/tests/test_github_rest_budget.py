@@ -470,7 +470,16 @@ def test_mutation_invalidation_uncacheable_200_and_write_followup_safety() -> No
         assert created["number"] == 12
         assert "429" in created["label_error"]
 
-        # Committed merge_pull post-422 ref check never raises during cooldown/exhausted budget.
+        # Independent mutation during active provider cooldown must be deferred.
+        calls_before_cd = len(srv.calls)
+        with pytest.raises(RestBudgetExceededError) as exc_write_cd:
+            drv.post_comment("octo/demo", 9, "blocked during cooldown", config=cfg, token=tok)
+        assert exc_write_cd.value.reason == "rate_limit_cooldown"
+        assert len(srv.calls) == calls_before_cd
+
+        # After cooldown clears, merge_pull succeeds and its post-422 ref check never raises
+        # even when local read budget is exhausted.
+        clock.advance(11.0)
         merged = drv.merge_pull("octo/demo", 9, delete_branch=True, config=cfg, token=tok)
         assert merged["merged"] is True
         assert merged["branch_deleted"] is True
@@ -504,12 +513,16 @@ def test_caller_conditional_header_monotonic_server_remaining_and_stale_304_race
     )
     assert st == 200 and data == {"sha": "v1"}
 
-    # 2. Caller-supplied If-None-Match: * must NOT synthesize 200 from cached body!
+    # 2. Caller-supplied If-None-Match: * must NOT synthesize 200 or charge local quota!
+    charged_before = budget.status()["totals"]["requests_charged"]
+    local_before = budget.status()["identities"][0]["local_used"]
     st_wild, data_wild = budget.request_json(
         "GET", url, rest_base=rest_base, token=tok, headers={"If-None-Match": "*"},
         http_call=lambda m, u, headers, json_body: (304, None, {}),
     )
     assert st_wild == 304 and data_wild is None
+    assert budget.status()["totals"]["requests_charged"] == charged_before
+    assert budget.status()["identities"][0]["local_used"] == local_before
 
     # 3. Late out-of-order response with higher remaining in same reset window cannot raise it.
     budget.request_json(
@@ -661,3 +674,199 @@ def test_rest_budget_error_is_protocol_error_and_config_validation() -> None:
         RestBudgetConfig(max_requests=0)
     with pytest.raises(ValueError, match="watch_reserve"):
         RestBudgetConfig(max_requests=10, watch_reserve=10)
+
+
+def test_max_identities_enforced_and_generation_records_cleaned() -> None:
+    clock = _FakeClock()
+    budget = GitHubRestBudget(
+        RestBudgetConfig(max_requests=20, watch_reserve=2, max_cache_entries=4, max_identities=2),
+        wall_clock=clock.wall_time,
+        monotonic_clock=clock.mono_time,
+    )
+    rest_base = "https://api.github.com"
+    t1 = ResolvedToken(value="tok-id-1", auth_kind="bearer", account="u1")
+    t2 = ResolvedToken(value="tok-id-2", auth_kind="bearer", account="u2")
+    t3 = ResolvedToken(value="tok-id-3", auth_kind="bearer", account="u3")
+
+    # Fill both active identity slots with uncacheable 200 and 404 GETs.
+    budget.request_json(
+        "GET", f"{rest_base}/repos/o/r/pulls/1", rest_base=rest_base, token=t1, headers={},
+        http_call=lambda m, u, headers, json_body: (200, {"id": 1}, {}),
+    )
+    budget.request_json(
+        "GET", f"{rest_base}/repos/o/r/pulls/2", rest_base=rest_base, token=t2, headers={},
+        http_call=lambda m, u, headers, json_body: (404, {"message": "not found"}, {}),
+    )
+    # Neither uncacheable 200 nor 404 should leave dead generation records behind.
+    assert len(budget._key_generations) == 0
+
+    # A 3rd identity must be refused while the 2 existing buckets remain active.
+    with pytest.raises(RestBudgetExceededError) as exc_cap:
+        budget.request_json(
+            "GET", f"{rest_base}/repos/o/r/pulls/3", rest_base=rest_base, token=t3, headers={},
+            http_call=lambda m, u, headers, json_body: (200, {"id": 3}, {}),
+        )
+    assert exc_cap.value.reason == "identity_capacity_reached"
+    snap = budget.status()
+    assert snap["identities_tracked"] == 2
+    assert snap["totals"]["identity_capacity_refusals"] == 1
+
+    # Once active windows expire, idle buckets are pruned and t3 is admitted.
+    clock.advance(3601.0)
+    st3, _ = budget.request_json(
+        "GET", f"{rest_base}/repos/o/r/pulls/3", rest_base=rest_base, token=t3, headers={},
+        http_call=lambda m, u, headers, json_body: (200, {"id": 3}, {}),
+    )
+    assert st3 == 200
+    assert budget.status()["identities_tracked"] <= 2
+
+
+def test_lost_response_and_headerless_requests_protect_watch_reserve() -> None:
+    clock = _FakeClock()
+    budget = GitHubRestBudget(
+        RestBudgetConfig(max_requests=100, watch_reserve=2),
+        wall_clock=clock.wall_time,
+        monotonic_clock=clock.mono_time,
+    )
+    tok = ResolvedToken(value="tok-lost", auth_kind="bearer", account="svc")
+    rest_base = "https://api.github.com"
+    url = f"{rest_base}/repos/octo/demo/pulls/5"
+    reset = str(int(clock.wall + 3600))
+
+    # Observe server_remaining=4 with watch_reserve=2.
+    budget.request_json(
+        "GET", url, rest_base=rest_base, token=tok, headers={}, lane="read",
+        http_call=lambda m, u, headers, json_body: (
+            200, {"ok": True}, {
+                "x-ratelimit-limit": "100",
+                "x-ratelimit-remaining": "4",
+                "x-ratelimit-reset": reset,
+            },
+        ),
+    )
+
+    # One headerless 200 + one lost-response error consume 2 conservative slots -> 2 left.
+    budget.request_json(
+        "GET", url, rest_base=rest_base, token=tok, headers={}, lane="read",
+        http_call=lambda m, u, headers, json_body: (200, {"ok": True}, {}),
+    )
+
+    def _boom(
+        m: str, u: str, headers: dict[str, str], json_body: Any,
+    ) -> tuple[int, Any, dict[str, str]]:
+        raise ProtocolError("network timeout", transient=True, http_status=0)
+
+    with pytest.raises(ProtocolError, match="network timeout"):
+        budget.request_json(
+            "GET", url, rest_base=rest_base, token=tok, headers={}, lane="read", http_call=_boom,
+        )
+
+    # Raw server_remaining stays honestly reported as 4, while effective_remaining drops to 2.
+    ident = budget.status()["identities"][0]
+    assert ident["server_remaining"] == 4
+    assert ident["effective_remaining"] == 2
+    assert ident["watch_reserve_active"] is True
+
+    # Non-watch read must now defer to protect the 2-slot watch reserve.
+    with pytest.raises(RestBudgetExceededError) as exc_res:
+        budget.request_json(
+            "GET", url, rest_base=rest_base, token=tok, headers={}, lane="read",
+            http_call=lambda m, u, headers, json_body: (200, {"ok": True}, {}),
+        )
+    assert exc_res.value.reason == "watch_reserve_protected"
+
+
+def test_standalone_rest_poll_preserves_cached_credential_on_rate_limit_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_binding_caches()
+    import agent_pull_requests.protocol_drivers as drivers_mod
+
+    mode = {"case": "rate_limit_403"}
+    token_calls: list[int] = []
+
+    def _handler(
+        method: str, path: str, headers: dict[str, str], raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if mode["case"] == "rate_limit_403":
+            return _json_resp(
+                403,
+                {"message": "API rate limit exceeded"},
+                headers={
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "0",
+                    "Retry-After": "30",
+                },
+            )
+        return _json_resp(403, {"message": "Resource not accessible by integration"})
+
+    srv = _LoopbackServer(_handler)
+    try:
+        def _fake_resolve(config: ResolvedRepoConfig, **kwargs: Any) -> ResolvedToken:
+            token_calls.append(1)
+            return ResolvedToken(
+                value=f"minted-tok-{len(token_calls)}", auth_kind="bearer", account="svc",
+            )
+
+        monkeypatch.setattr(drivers_mod, "resolve_driver_token", _fake_resolve)
+
+        # 1. Rate-limited 403 preserves cached credential; retry hits cooldown with same token.
+        with pytest.raises(RestBudgetExceededError) as exc1:
+            standalone_rest_poll_pull("octo/demo", 7, api_base=srv.base_url)
+        assert exc1.value.http_status == 403
+        assert len(token_calls) == 1
+
+        calls_before = len(srv.calls)
+        with pytest.raises(RestBudgetExceededError) as exc2:
+            standalone_rest_poll_pull("octo/demo", 7, api_base=srv.base_url)
+        assert exc2.value.reason == "rate_limit_cooldown"
+        assert len(token_calls) == 1
+        assert len(srv.calls) == calls_before
+
+        # 2. Plain permission 403 MUST still invalidate cached credential on token=None path.
+        clear_binding_caches()
+        token_calls.clear()
+        mode["case"] = "permission_403"
+        with pytest.raises(ProtocolError) as exc_perm:
+            standalone_rest_poll_pull("octo/demo", 7, api_base=srv.base_url)
+        assert not isinstance(exc_perm.value, RestBudgetExceededError)
+        assert exc_perm.value.http_status == 403
+        with pytest.raises(ProtocolError):
+            standalone_rest_poll_pull("octo/demo", 7, api_base=srv.base_url)
+        assert len(token_calls) == 2
+    finally:
+        srv.close()
+        clear_binding_caches()
+
+
+def test_deterministic_polling_work_count_with_etag_304() -> None:
+    clock = _FakeClock()
+    budget = GitHubRestBudget(
+        RestBudgetConfig(max_requests=50, watch_reserve=5, max_cache_entries=16),
+        wall_clock=clock.wall_time,
+        monotonic_clock=clock.mono_time,
+    )
+    tok = ResolvedToken(value="tok-work", auth_kind="bearer", account="svc")
+    rest_base = "https://api.github.com"
+    url = f"{rest_base}/repos/octo/demo/pulls/100"
+
+    def _call(
+        m: str, u: str, headers: dict[str, str], json_body: Any,
+    ) -> tuple[int, Any, dict[str, str]]:
+        if headers.get("If-None-Match") == '"steady"':
+            return 304, None, {"ETag": '"steady"'}
+        return 200, _pr_body(100, sha="steady-sha"), {"ETag": '"steady"'}
+
+    for _ in range(50):
+        st, body = budget.request_json(
+            "GET", url, rest_base=rest_base, token=tok, headers={}, lane="watch", http_call=_call,
+        )
+        assert st == 200 and body["head"]["sha"] == "steady-sha"
+
+    snap = budget.status()
+    assert snap["totals"]["requests_total"] == 50
+    assert snap["totals"]["requests_charged"] == 1
+    assert snap["totals"]["etag_hits"] == 49
+    assert snap["cache_entries"] == 1
+    assert len(budget._key_generations) == 1
+

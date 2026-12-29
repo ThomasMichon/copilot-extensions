@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
-from .github_rest_budget import RestLane
+from .github_rest_budget import RestBudgetExceededError, RestLane
 from .protocol_azure_devops import AzureDevOpsProtocolDriver
 from .protocol_base import (
     ProtocolError,
@@ -443,7 +443,11 @@ def standalone_bound_fetch(
     try:
         snap = driver.get_snapshot(repo, number, config=config, token=effective_token)
     except ProtocolError as exc:
-        if token is None and exc.http_status in (401, 403):
+        if (
+            token is None
+            and exc.http_status in (401, 403)
+            and not isinstance(exc, RestBudgetExceededError)
+        ):
             _invalidate_token_for_config(config, home=home, worktrees_home=worktrees_home)
         raise
     if snap.provider and normalize_protocol(snap.provider) != norm_proto:
@@ -483,7 +487,11 @@ def standalone_rest_poll_pull(
     try:
         return driver.poll_pull_rest(repo, number, config=config, token=effective_token, lane=lane)
     except ProtocolError as exc:
-        if token is None and exc.http_status in (401, 403):
+        if (
+            token is None
+            and exc.http_status in (401, 403)
+            and not isinstance(exc, RestBudgetExceededError)
+        ):
             _invalidate_token_for_config(config, home=home, worktrees_home=worktrees_home)
         raise
 
