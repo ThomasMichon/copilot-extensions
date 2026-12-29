@@ -1886,11 +1886,39 @@ function Get-DispatchOrdinaryEntry([string]$Path) {
     return $item
 }
 
+function Get-DispatchWorktreesFootprint([string]$Suite) {
+    $suiteItem = Get-DispatchOrdinaryEntry $Suite
+    if ($suiteItem -and -not $suiteItem.PSIsContainer) { return }
+    $selector = Get-DispatchOrdinaryEntry (Join-Path $Suite 'install-footprint')
+    if (-not $selector) { return 'legacy' }
+    if ($selector.PSIsContainer -or $selector.Length -gt 8) { return }
+    $stream = [IO.File]::OpenRead($selector.FullName)
+    try {
+        $buffer = New-Object byte[] 9
+        $count = 0
+        while ($count -lt $buffer.Length) {
+            $read = $stream.Read($buffer, $count, $buffer.Length - $count)
+            if (-not $read) { break }
+            $count += $read
+        }
+        $marker = [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
+    } finally { $stream.Dispose() }
+    foreach ($word in @('new', 'legacy')) {
+        foreach ($candidate in @($word, "$word`n", "$word`r`n")) {
+            if ([string]::Equals($marker, $candidate, [StringComparison]::Ordinal)) { return $word }
+        }
+    }
+}
+
+function Get-DispatchWorktreesProfile {
+    return (Get-DispatchRegistryPathKey $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }))
+}
+
 function Get-DispatchSelectedWorktreesRegistry {
     if ($env:AGENT_WORKTREES_PROJECTS_YAML) { return $env:AGENT_WORKTREES_PROJECTS_YAML }
     if ($env:AGENT_WORKTREES_HOME) { return (Join-Path $env:AGENT_WORKTREES_HOME 'projects.yaml') }
     if ($env:COPILOT_EXTENSIONS_CONTEXT -or $env:COPILOT_EXTENSIONS_INSTALL_CONTEXT) { return }
-    $profileDir = Get-DispatchRegistryPathKey $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME })
+    $profileDir = Get-DispatchWorktreesProfile
     $registryHome = Get-DispatchRegistryPathKey $(if ($env:AGENT_HOME) { $env:AGENT_HOME } else { $profileDir })
     if (-not $registryHome -or -not [IO.Directory]::Exists($registryHome)) { return }
     $suite = Join-Path $registryHome '.copilot-extensions'
@@ -1902,30 +1930,8 @@ function Get-DispatchSelectedWorktreesRegistry {
             $suite = $Matches[1]
             $selected = 'new'
         } else {
-            $suiteItem = Get-DispatchOrdinaryEntry $suite
-            if ($suiteItem -and -not $suiteItem.PSIsContainer) { return }
-            $selector = Get-DispatchOrdinaryEntry (Join-Path $suite 'install-footprint')
-            $selected = 'legacy'
-            if ($selector) {
-                if ($selector.PSIsContainer -or $selector.Length -gt 8) { return }
-                $stream = [IO.File]::OpenRead($selector.FullName)
-                try {
-                    $buffer = New-Object byte[] 9
-                    $count = 0
-                    while ($count -lt $buffer.Length) {
-                        $read = $stream.Read($buffer, $count, $buffer.Length - $count)
-                        if (-not $read) { break }
-                        $count += $read
-                    }
-                    $marker = [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
-                } finally { $stream.Dispose() }
-                if ($marker.IndexOf([char]0) -ge 0) { return }
-                if (@('new', "new`n", "new`r`n").Where({ [string]::Equals($_, $marker, 'Ordinal') })) {
-                    $selected = 'new'
-                } elseif (-not @('legacy', "legacy`n", "legacy`r`n").Where({
-                    [string]::Equals($_, $marker, 'Ordinal')
-                })) { return }
-            }
+            $selected = Get-DispatchWorktreesFootprint $suite
+            if (-not $selected) { return }
         }
         if ($selected -eq 'new') {
             $suiteItem = Get-DispatchOrdinaryEntry $suite
@@ -1980,6 +1986,10 @@ function Get-DispatchWorktreesMachine {
         } elseif ($registry -match '^(.*)[\\/]registry[\\/]projects\.yaml$') {
             $app = $true
             $suite = $Matches[1]
+            $profileDir = Get-DispatchWorktreesProfile
+            if (-not $profileDir) { return }
+            $profileSuite = Join-Path $profileDir '.copilot-extensions'
+            if ((Get-DispatchWorktreesFootprint $profileSuite) -ne 'new') { return }
             $apps = Join-Path $suite 'apps'
             $null = Get-DispatchOrdinaryEntry $suite
             $null = Get-DispatchOrdinaryEntry $apps
@@ -2023,6 +2033,7 @@ function Get-DispatchWorktreesMachine {
             $env:AGENT_RT_ROOT = $priorRoot
             $env:AGENT_RT_FOLLOW = $priorFollow
         }
+        if ($app -and (Get-DispatchWorktreesFootprint $profileSuite) -ne 'new') { return }
         if ($machine -and $selected -ceq (Get-DispatchSelectedWorktreesRegistry)) { return $machine }
     } catch { return }
 }

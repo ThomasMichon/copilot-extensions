@@ -929,8 +929,28 @@ _ensure_uv_index() {
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
+_worktrees_footprint() {
+    local suite="$1" selector="$1/install-footprint" selected
+    [[ ! -L "$suite" && ! -L "$selector" ]] || return 1
+    if [[ -e "$suite" ]]; then
+        [[ -d "$suite" && -x "$suite" ]] || return 1
+    fi
+    if [[ ! -e "$selector" ]]; then
+        selected=legacy
+    else
+        [[ -f "$selector" && -r "$selector" ]] || return 1
+        # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
+        IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 1
+    fi
+    case "$selected" in
+        new|$'new\n'|$'new\r\n') printf 'new\n' ;;
+        legacy|$'legacy\n'|$'legacy\r\n') printf 'legacy\n' ;;
+        *) return 1 ;;
+    esac
+}
+
 _selected_worktrees_registry() {
-    local reg home suite selector selected root="${INSTALL_DIR:-}"
+    local reg home suite root="${INSTALL_DIR:-}"
     if [[ -n "${AGENT_WORKTREES_PROJECTS_YAML:-}" ]]; then
         reg="$AGENT_WORKTREES_PROJECTS_YAML"
     elif [[ -n "${AGENT_WORKTREES_HOME:-}" ]]; then
@@ -952,21 +972,9 @@ _selected_worktrees_registry() {
             fi
         fi
         if [[ -z "${reg:-}" ]]; then
-            selector="$suite/install-footprint"
-            [[ ! -L "$suite" && ! -L "$selector" ]] || return 1
-            if [[ -e "$suite" ]]; then
-                [[ -d "$suite" && -x "$suite" ]] || return 1
-            fi
-            if [[ ! -e "$selector" ]]; then
-                selected=legacy
-            else
-                [[ -f "$selector" && -r "$selector" ]] || return 1
-                # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
-                IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 1
-            fi
-            case "$selected" in
-                new|$'new\n'|$'new\r\n') reg="$suite/registry/projects.yaml" ;;
-                legacy|$'legacy\n'|$'legacy\r\n') reg="$home/.agent-worktrees/projects.yaml" ;;
+            case "$(_worktrees_footprint "$suite")" in
+                new) reg="$suite/registry/projects.yaml" ;;
+                legacy) reg="$home/.agent-worktrees/projects.yaml" ;;
                 *) return 1 ;;
             esac
         fi
@@ -993,7 +1001,7 @@ _adopted_projects() {
 
 _worktrees_machine() {
   (
-    local reg selected root resolver peer_home="${AGENT_HOME:-}" p machine python_dir slot app=0
+    local reg selected root resolver peer_home="${AGENT_HOME:-}" p machine python_dir slot app=0 default_home
     [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]] || return 1
     selected="$(_selected_worktrees_registry)" || return 1
     reg="$(_registry_path_key "$selected")" || return 1
@@ -1005,6 +1013,8 @@ _worktrees_machine() {
             ;;
         */registry/projects.yaml)
             app=1
+            default_home="$(_registry_path_key "${HOME:-}")" || return 1
+            [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
             root="${reg%/registry/projects.yaml}/apps/agent-worktrees"
             [[ ! -L "${root%/apps/agent-worktrees}" && ! -L "${root%/agent-worktrees}" ]] || return 1
             ;;
@@ -1031,6 +1041,9 @@ _worktrees_machine() {
         done < <(_adopted_projects "$reg")
     fi
     [[ -n "$machine" && "$(_selected_worktrees_registry)" == "$selected" ]] || return 1
+    if [[ "$app" == 1 ]]; then
+        [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
+    fi
     printf '%s\n' "${machine%%$'\n'*}"
   )
 }

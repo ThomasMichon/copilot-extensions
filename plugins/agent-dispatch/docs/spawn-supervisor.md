@@ -884,6 +884,9 @@ Both installers use the selected Worktrees runtime for machine identity. If
 the current directory supplies no project context, they try project names
 from the same runtime's `projects.yaml`. An explicit projects file or registry
 directory takes precedence; a scoped application uses its sibling registry.
+Worktrees app receivers still require the OS profile to opt in to the `new`
+footprint (`HOME` on POSIX, `USERPROFILE` on Windows). A scoped Dispatch path
+or registry override does not grant that opt-in.
 If the runtime cannot be bound to the selected registry or returns no machine
 identity, the installers retain their hostname fallback rather than trying
 another Worktrees footprint.

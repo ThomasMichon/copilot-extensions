@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import subprocess
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def _projects(path: Path, *names: str) -> None:
 
 def _shell_helper(home: Path, name: str, **env: str) -> list[str]:
     helpers = (
-        "_registry_path_key", "_selected_worktrees_registry",
+        "_registry_path_key", "_worktrees_footprint", "_selected_worktrees_registry",
         "_adopted_projects", "_worktrees_machine",
     )
     script = "set -uo pipefail\n" + "\n".join(map(_function, helpers)) + f"\n{name} || true\n"
@@ -124,7 +125,8 @@ $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile(
     {quote(SCRIPTS / 'install.ps1')},[ref]$tokens,[ref]$errors)
 if ($errors.Count) {{ throw ($errors | Out-String) }}
-$names=@('Get-DispatchRegistryPathKey','Get-DispatchOrdinaryEntry','Get-DispatchSelectedWorktreesRegistry',
+$names=@('Get-DispatchRegistryPathKey','Get-DispatchOrdinaryEntry','Get-DispatchWorktreesFootprint',
+    'Get-DispatchWorktreesProfile','Get-DispatchSelectedWorktreesRegistry',
     'Get-AdoptedProjects','Invoke-DispatchWorktreesMachineQuery','Get-DispatchWorktreesMachine')
 foreach ($name in $names) {{
     $item=$ast.Find({{param($node)
@@ -214,6 +216,17 @@ def test_installer_machine_resolution_binds_executable_and_namespace(
         observed = helper(home, name, CALLS=str(log), INSTALL_DIR=install, **env)
         return observed, log.read_text(encoding="utf-8").splitlines()
 
+    owner_source = (
+        SCRIPTS.parent.parent / "agent-worktrees" / "src" / "agent_worktrees" / "app_footprint.py"
+    )
+    require_opt_in = runpy.run_path(str(owner_source))["_require_opt_in"]
+    with pytest.raises(ValueError, match="not enabled"):
+        require_opt_in(home)
+    assert resolve() == ([], [])
+    marker = home / ".copilot-extensions" / "install-footprint"
+    marker.parent.mkdir()
+    marker.write_bytes(b"new\r\n")
+    require_opt_in(home)
     assert resolve() == (["scoped"], ["scoped:direct", "scoped:scoped-only"])
     _projects(scoped_registry, "shared", "scoped-only")
     assert resolve() == (["scoped"], ["scoped:direct", "scoped:shared"])
