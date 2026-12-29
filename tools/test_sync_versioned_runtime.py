@@ -191,6 +191,7 @@ def test_lifecycle_source_archive_is_deterministic_and_contains_only_python() ->
         assert archive.namelist()
         assert all(name.endswith(".py") for name in archive.namelist())
         assert not any("build_native" in name for name in archive.namelist())
+        assert "agent_procutil/async_foreground.py" not in archive.namelist()
         assert archive.read("agent_procutil/_daemon_instance_linux.py") == (
             SCRIPT.parents[1] / "libs/agent-procutil/src/agent_procutil/_daemon_instance_linux.py"
         ).read_bytes().replace(b"\r\n", b"\n")
