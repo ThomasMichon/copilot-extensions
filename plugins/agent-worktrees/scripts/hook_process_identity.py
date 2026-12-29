@@ -99,9 +99,12 @@ class _HookTermination:
     def register_writer_settlement(self, settle: Callable[[], bool]) -> None:
         self.writer_settlements.append(settle)
 
-    def __call__(self, _signum: int, _frame: FrameType | None) -> None:
+    def __call__(self, _signum: int, frame: FrameType | None) -> None:
         self.received = True
-        self.deliver()
+        # A signal at the wrapper's return/finally boundary must not abort
+        # cleanup before the first instruction can set the exit flag.
+        if frame is None or frame.f_code is not run_with_linux_writer_shutdown.__code__:
+            self.deliver()
 
     def deliver(self) -> None:
         if self.received and self.depth == 0 and not self.unwinding and not self.exiting:
@@ -130,6 +133,7 @@ def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
     termination = _HookTermination()
     signal.signal(signal.SIGTERM, termination)
     try:
+        termination.deliver()
         return main()
     finally:
         termination.exiting = True

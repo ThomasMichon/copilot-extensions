@@ -114,7 +114,7 @@ if mode == "guidance-child":
     dyn.as_completed = interrupt
     signal.raise_signal = observe_signal
     raise SystemExit(_writer_identity().run_with_linux_writer_shutdown(guidance_fixture))
-elif mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
+elif mode in {"callback-entry", "normal-return", "active-thread", "after-restore", "wrapper-entry"}:
     script = Path(scripts) / "hook_client.py"
     unrelated = Path(suite) / "footprint-writers" / "unrelated"
     lease_inode = None
@@ -141,6 +141,11 @@ elif mode in {"callback-entry", "normal-return", "active-thread", "after-restore
 
     def trace(frame, event, result):
         global lease_inode, lease_path, returned
+        if frame.f_code.co_name == "run_with_linux_writer_shutdown" and mode == "wrapper-entry":
+            if event == "line" and returned:
+                sys.settrace(None)
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, frame)
+            return trace
         if frame.f_code.co_filename == str(script) and frame.f_code.co_name == "main":
             if event == "call":
                 assert frame.f_globals["_RUNTIME"]._follow_lease(Path(suite)) is True
@@ -185,6 +190,7 @@ else:
 @pytest.mark.parametrize("mode", [
     "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
     "callback-entry", "normal-return", "active-thread", "after-restore", "guidance-child",
+    "wrapper-entry",
 ])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
@@ -192,7 +198,7 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
         [sys.executable, "-I", "-S", "-B", "-c", PROGRAM, str(SCRIPTS), str(suite), mode],
         capture_output=True, text=True, timeout=15, check=False,
     )
-    if mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
+    if mode in {"callback-entry", "normal-return", "active-thread", "after-restore", "wrapper-entry"}:
         assert result.returncode == (0 if mode == "normal-return" else -signal.SIGTERM), (
             result.stdout + result.stderr
         )
