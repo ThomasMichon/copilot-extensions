@@ -39,10 +39,21 @@ def _cgroup_namespace() -> int:
     return Path("/proc/self/ns/cgroup").stat().st_ino
 
 
-def _cgroup_view() -> list[str | int]:
+def _mountinfo() -> str:
+    return Path("/proc/self/mountinfo").read_text(encoding="ascii")
+
+
+def _cgroup_root_identity() -> list[int]:
+    if not (_CGROUP_ROOT / "cgroup.controllers").is_file():
+        raise ValueError("script worker requires a full unified cgroup v2 mount")
+    info = _CGROUP_ROOT.stat()
+    return [info.st_dev, info.st_ino]
+
+
+def _cgroup_view(raw: str | None = None) -> list[int]:
     mount = str(_CGROUP_ROOT)
     roots: list[tuple[str, str]] = []
-    for line in Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines():
+    for line in (_mountinfo() if raw is None else raw).splitlines():
         left, separator, right = line.partition(" - ")
         fields = left.split()
         if not separator or len(fields) < 6:
@@ -52,10 +63,9 @@ def _cgroup_view() -> list[str | int]:
             raise ValueError("script worker cannot qualify an overmounted cgroup tree")
         if target == mount:
             roots.append((fields[3], right.split(" ", 1)[0]))
-    if roots != [("/", "cgroup2")] or not (_CGROUP_ROOT / "cgroup.controllers").is_file():
+    if roots != [("/", "cgroup2")]:
         raise ValueError("script worker requires a full unified cgroup v2 mount")
-    info = _CGROUP_ROOT.stat()
-    return [info.st_dev, info.st_ino]
+    return _cgroup_root_identity()
 
 
 def _directory(task_file: Path) -> Path:
@@ -124,7 +134,8 @@ def verdict(task_file: Path, binding: dict[str, Any]) -> str:
             exact = _cgroup(pid) == cgroup and identity_state(pid, birth) == state
             return "live" if exact else "unknown"
         if state in {"dead", "reused"}:
-            view = _cgroup_view()
+            mountinfo = _mountinfo()
+            view = _cgroup_view(mountinfo)
             if entry.get("cgroup_view") != view:
                 return "unknown"
             events = _CGROUP_ROOT / cgroup.lstrip("/") / "cgroup.events"
@@ -137,7 +148,7 @@ def verdict(task_file: Path, binding: dict[str, Any]) -> str:
                     empty = True
                 else:
                     empty = False
-            if empty and _cgroup_view() == view:
+            if empty and _mountinfo() == mountinfo and _cgroup_root_identity() == view:
                 return "gone"
     except (OSError, ValueError, RuntimeError):
         pass

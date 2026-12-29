@@ -877,9 +877,14 @@ def test_unclaimed_scoped_worker_preserves_cleanup_across_payload_unlink_failure
     queue.record_spawn(
         reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
     )
-    monkeypatch.setattr(
-        script_scope_worker, "verdict", lambda *_: "gone" if receipt.exists() else "unknown",
-    )
+    probes = 0
+
+    def verdict(path: Path, scope: dict[str, Any]) -> str:
+        nonlocal probes
+        probes += 1
+        return "gone" if receipt.exists() else "unknown"
+
+    monkeypatch.setattr(script_scope_worker, "verdict", verdict)
     sup = Supervisor(
         cast(DispatchClient, QueueBackedClient(queue)),
         spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
@@ -898,13 +903,13 @@ def test_unclaimed_scoped_worker_preserves_cleanup_across_payload_unlink_failure
     with monkeypatch.context() as transient:
         transient.setattr(Path, "unlink", interrupt_unlink)
         assert sup.recover_gone() == 1
-    assert receipt.exists() and payload.exists()
+    assert probes == 2 and receipt.exists() and payload.exists()
     replacement = Supervisor(
         cast(DispatchClient, QueueBackedClient(queue)),
         spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
     )
     assert replacement.release_requested_bodies() == 0
-    assert receipt.exists() and payload.exists()
+    assert probes == 2 and receipt.exists() and payload.exists()
     failed = queue.get_reservation(reservation.key)
     assert failed is not None and failed.cleanup_claim_expires_at is not None
     after_expiry = failed.cleanup_claim_expires_at + 1
@@ -912,4 +917,4 @@ def test_unclaimed_scoped_worker_preserves_cleanup_across_payload_unlink_failure
     assert replacement.release_requested_bodies() == 0
     failed = queue.get_reservation(reservation.key)
     assert failed is not None and failed.conclusion_state == "complete"
-    assert not folder.exists()
+    assert probes == 3 and not folder.exists()

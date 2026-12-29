@@ -222,6 +222,42 @@ def test_failed_reload_rolls_back_exact_publication_before_restoring_legacy(setu
     assert execute(migration.apply)["outcome"] == "applied"
 
 
+@pytest.mark.parametrize("when", ["renderer", "after-enable"])
+def test_changed_profile_prevents_boot_registration_commit(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    home, sd, _, execute = setup
+    sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    link = sd.wants / selected.name
+    root = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    profile = root / "supervisors" / "alpha.env"
+    replacement = "AGENT_DISPATCH_SUPERVISE_LABELS=operator-edit\n"
+    if when == "renderer":
+        render = named._render
+
+        def change_during_render(home: Path, root: Path, name: str) -> bytes:
+            body = render(home, root, name)
+            profile.write_text(replacement)
+            return body
+
+        monkeypatch.setattr(named, "_render", change_during_render)
+    else:
+        check_effective = named._check_effective
+
+        def change_after_enable(*args: Any, **kwargs: Any) -> None:
+            check_effective(*args, **kwargs)
+            assert link.is_symlink()
+            profile.write_text(replacement)
+
+        monkeypatch.setattr(named, "_check_effective", change_after_enable)
+    reply = execute(migration.apply)
+    assert reply["outcome"] == "failed"
+    assert "held legacy profile snapshot" in str(reply)
+    assert not os.path.lexists(link) and not selected.exists()
+    assert not publication.journal_path(home, selected.name).exists()
+
+
 def test_enable_link_failure_does_not_strand_the_owned_unit(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -257,7 +293,7 @@ class _Interrupted(BaseException):
 
 
 @pytest.mark.parametrize(
-    "interruption", ["before-link", "after-link", "rollback", "operator-disable"],
+    "interruption", ["before-link", "after-link", "rollback", "operator-disable", "profile-change"],
 )
 def test_new_receiver_reconciles_only_its_durable_publication(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch, interruption: str,
@@ -272,11 +308,17 @@ def test_new_receiver_reconciles_only_its_durable_publication(
     tx = publication.Publication(home, target, link, body, held, lambda: None)
     move = publication.move_no_replace
     unlink = Path.unlink
+    expected_profile = "a" * 64
+
+    def validate_profile(witness: str | None) -> None:
+        if witness != expected_profile:
+            raise ValueError("profile changed since publication was staged")
 
     def run() -> str:
         return named._publish(
             home, backend, target.name, body, named._show(backend, target.name),
-            held, lambda: None,
+            held, lambda: None, profile_digest=expected_profile,
+            validate_profile=validate_profile,
         )
 
     def interrupt_move(source: Path, destination: Path) -> None:
@@ -307,6 +349,11 @@ def test_new_receiver_reconciles_only_its_durable_publication(
         with pytest.raises(ValueError, match="operator change"):
             run()
         assert tx.pending() and not link.is_symlink() and target.read_bytes() == body
+    elif interruption == "profile-change":
+        expected_profile = "b" * 64
+        with pytest.raises(ValueError, match="profile changed since publication was staged"):
+            run()
+        assert not tx.pending() and not target.exists() and not link.is_symlink()
     else:
         assert run() == "enabled"
         assert link.resolve(strict=True) == target and not tx.pending()

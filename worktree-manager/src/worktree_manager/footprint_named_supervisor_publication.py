@@ -53,8 +53,8 @@ def journal_directory(home: Path) -> Path:
 
 class Publication:
     def __init__(
-        self, home: Path, fragment: Path, link: Path, body: bytes,
-        held: Mapping[str, Any], validate: Callable[[], None],
+        self, home: Path, fragment: Path, link: Path, body: bytes | None,
+        held: Mapping[str, Any], validate: Callable[[], None], *, profile_digest: str | None = None,
     ) -> None:
         self.fragment = fragment
         self.link = link
@@ -66,9 +66,11 @@ class Publication:
         self.binding = {
             "version": 1, "fragment": str(fragment), "link": str(link),
             "held": _sha(json.dumps(stable_hold, sort_keys=True).encode()),
-            "body": _sha(body),
         }
+        if body is not None:
+            self.binding["body"] = _sha(body)
         self.migration = held["heldBy"]
+        self.profile_digest = profile_digest
 
     def pending(self) -> bool:
         return os.path.lexists(self.record)
@@ -84,6 +86,12 @@ class Publication:
             data = json.loads(stream.read(_LIMIT + 1))
         if (not os.path.samestat(stat_before, self.record.lstat()) or not isinstance(data, dict)
                 or any(data.get(key) != value for key, value in self.binding.items())
+                or not isinstance(data.get("body"), str)
+                or re.fullmatch(r"[a-f0-9]{64}", data["body"]) is None
+                or (data.get("profileDigest") is not None and (
+                    not isinstance(data["profileDigest"], str)
+                    or re.fullmatch(r"[a-f0-9]{64}", data["profileDigest"]) is None
+                ))
                 or not isinstance(data.get("migration"), str) or not data["migration"]
                 or data.get("phase") not in {"pending", "rolling-back"}
                 or not isinstance(data.get("stage"), str)
@@ -95,7 +103,7 @@ class Publication:
         return data
 
     def prepare(self) -> None:
-        if sys.platform != "linux":
+        if sys.platform != "linux" or self.body is None:
             raise ValueError("named systemd publication requires Linux")
         self.validate()
         if not _ordinary_dir(self.fragment.parent):
@@ -123,6 +131,7 @@ class Publication:
         copying._sync_directory(staged_link.parent)
         data = {
             **self.binding, "migration": self.migration, "phase": "pending",
+            "profileDigest": self.profile_digest,
             "stage": staged_fragment.name, "unitDir": _identity(self.fragment.parent),
             "wantsDir": _identity(self.link.parent), "fragmentFile": _identity(staged_fragment),
             "linkFile": _identity(staged_link),
@@ -137,7 +146,7 @@ class Publication:
         return target.parent / name
 
     def _verify_path(
-        self, path: Path, identity: list[int], *, link: bool,
+        self, path: Path, identity: list[int], *, link: bool, body_digest: str,
     ) -> bool:
         current = _identity(path)
         if current is None:
@@ -151,12 +160,21 @@ class Publication:
             if not stat.S_ISREG(path.lstat().st_mode):
                 raise ValueError("registration publication fragment was replaced")
             with path.open("rb") as stream:
-                if stream.read(_LIMIT + 1) != self.body:
+                body = stream.read(_LIMIT + 1)
+                if len(body) > _LIMIT or _sha(body) != body_digest:
                     raise ValueError("registration publication fragment was edited")
         return True
 
-    def publish(self, check_effective: Callable[[], None], *, visible_only: bool = False) -> None:
+    def profile_witness(self) -> str | None:
+        witness = self._entry().get("profileDigest")
+        return witness if isinstance(witness, str) else None
+
+    def publish(
+        self, check_effective: Callable[[], None], *, visible_only: bool = False,
+        validate_profile: Callable[[str | None], None] = lambda _: None,
+    ) -> None:
         data = self._entry()
+        profile = data.get("profileDigest")
         if data["phase"] != "pending":
             raise ValueError("registration rollback must be completed before publication")
         entries = (
@@ -165,8 +183,8 @@ class Publication:
         pending: list[tuple[Path, Path]] = []
         for path, key, is_link in entries:
             stage = self._stage(data, path)
-            target_exists = self._verify_path(path, data[key], link=is_link)
-            stage_exists = self._verify_path(stage, data[key], link=is_link)
+            target_exists = self._verify_path(path, data[key], link=is_link, body_digest=data["body"])
+            stage_exists = self._verify_path(stage, data[key], link=is_link, body_digest=data["body"])
             if target_exists == stage_exists:
                 # Atomic rename consumed the stage if the link was ever visible.
                 # A missing destination and stage is not permission to re-enable.
@@ -177,15 +195,19 @@ class Publication:
             raise ValueError("registration has not published both entries before the hold")
         for stage, path in pending:
             self.validate()
+            validate_profile(profile)
             move_no_replace(stage, path)
             copying._sync_directory(path.parent)
         self.validate()
+        validate_profile(profile)
         check_effective()
         self.validate()
-        self._entry()
         for path, key, is_link in entries:
-            if not self._verify_path(path, data[key], link=is_link):
+            if not self._verify_path(path, data[key], link=is_link, body_digest=data["body"]):
                 raise ValueError("registration publication changed before commit")
+        if self._entry() != data:
+            raise ValueError("registration publication journal changed before commit")
+        validate_profile(profile)
         self.record.unlink()
         copying._sync_directory(self.record.parent)
 
@@ -198,8 +220,10 @@ class Publication:
             (self.link, "linkFile", True), (self.fragment, "fragmentFile", False),
         )
         for path, key, is_link in entries:
-            target_exists = self._verify_path(path, data[key], link=is_link)
-            stage_exists = self._verify_path(self._stage(data, path), data[key], link=is_link)
+            target_exists = self._verify_path(path, data[key], link=is_link, body_digest=data["body"])
+            stage_exists = self._verify_path(
+                self._stage(data, path), data[key], link=is_link, body_digest=data["body"],
+            )
             if target_exists and stage_exists:
                 raise ValueError("registration rollback found duplicate entries")
             if not (target_exists or stage_exists) and data["phase"] != "rolling-back":
@@ -211,7 +235,7 @@ class Publication:
         for path, key, is_link in entries:
             for entry in (path, self._stage(data, path)):
                 self.validate()
-                if self._verify_path(entry, data[key], link=is_link):
+                if self._verify_path(entry, data[key], link=is_link, body_digest=data["body"]):
                     entry.unlink()
                     copying._sync_directory(entry.parent)
         reload_manager()

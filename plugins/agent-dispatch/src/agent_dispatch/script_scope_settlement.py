@@ -281,12 +281,6 @@ def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
     if binding is None or not _pending(row):
         return
     path, scope = binding
-    from .script_scope_worker import _FAILED, verdict
-
-    evidence = (path, path.parent / "started.json", path.parent / _FAILED)
-    if any(os.path.lexists(p) for p in evidence):
-        if verdict(path, scope) != "gone":
-            return
     try:
         client = owner._conclusion_client
         claim = client.claim_spawn_conclusion_retry(row["key"])
@@ -305,13 +299,12 @@ def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
         return
 
 
-def settle_scoped(
+def settle_proved_scoped(
     owner: Supervisor, row: dict[str, Any], *, detail: str, release_requested: bool = False,
     unclaimed: bool = False,
 ) -> bool:
-    if _binding(row) is None or (
-        script_body_verdict(row["session_handle"], 0, None, lambda *_: "unknown") != "gone"
-    ):
+    """Settle an already observed exit; claimed cleanup revalidates before unlink."""
+    if _binding(row) is None:
         return False
     try:
         close = owner.client.fail_spawn if unclaimed else owner.client.settle_spawn

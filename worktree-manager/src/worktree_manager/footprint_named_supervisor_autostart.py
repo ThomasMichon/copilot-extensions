@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -26,6 +27,10 @@ _MARKER = "# agent-dispatch Source named supervisor v1\n"
 _APP = "agent-dispatch"
 
 
+class _ProfileChanged(ValueError):
+    pass
+
+
 def _ordinary(path: Path, *, directory: bool = False) -> bool:
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
@@ -37,13 +42,40 @@ def _ordinary(path: Path, *, directory: bool = False) -> bool:
 
 
 def _read(path: Path) -> bytes:
+    before = path.lstat()
     if not _ordinary(path):
         raise ValueError("registration input is not an ordinary owned file")
-    with path.open("rb") as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError("registration input changed during open")
         value = stream.read(_LIMIT + 1)
+        after = os.fstat(stream.fileno())
+    observed = path.lstat()
+    if not os.path.samestat(before, observed) or any(
+        (sample.st_size, sample.st_mtime_ns, sample.st_ctime_ns) != (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+        )
+        for sample in (after, observed)
+    ):
+        raise ValueError("registration input changed during read")
     if len(value) > _LIMIT:
         raise ValueError("registration input exceeds the read budget")
     return value
+
+
+def _profile_witness(old: Path, root: Path, name: str, expected: str | None = None) -> str:
+    config = Path("supervisors") / f"{name}.env"
+    try:
+        selected = _read(root / config)
+        legacy = _read(old / config)
+    except (OSError, ValueError) as error:
+        raise _ProfileChanged("the selected and held legacy profiles could not be verified") from error
+    digest = hashlib.sha256(selected).hexdigest()
+    if selected != legacy or (expected is not None and digest != expected):
+        raise _ProfileChanged("the selected profile differs from its held legacy profile snapshot")
+    return digest
 
 
 def _show(backend: backends.SystemdBackend, unit: str) -> dict[str, str]:
@@ -172,6 +204,7 @@ def finalize_visible_before_registration_handoff(
     if not pending:
         return
     root = services.install_root(home, _APP, registrations.NEW)
+    old = services.install_root(home, _APP, registrations.LEGACY)
     prefix = _selected_unit("agent-dispatch-supervisor", root).removesuffix(".service")
     selected = application_footprints.install_footprint(home)
     held = registrations.read_ledger(home)
@@ -199,14 +232,28 @@ def finalize_visible_before_registration_handoff(
         if publication.rolling_back():
             publication.rollback(lambda: backend._call("daemon-reload"))
         else:
-            publication.publish(
-                lambda: _check_effective(backend, fragment, link, body), visible_only=True,
-            )
+            profile = match[1]
+
+            def validate_profile(witness: str | None, name: str = profile) -> None:
+                _profile_witness(old, root, name, witness)
+
+            def check_effective(
+                fragment: Path = fragment, link: Path = link, body: bytes = body,
+            ) -> None:
+                _check_effective(backend, fragment, link, body)
+
+            try:
+                publication.publish(
+                    check_effective, visible_only=True, validate_profile=validate_profile,
+                )
+            except _ProfileChanged:
+                publication.rollback(lambda: backend._call("daemon-reload"))
 
 
 def _publish(
     home: Path, backend: backends.SystemdBackend, name: str, body: bytes,
     initial: Mapping[str, str], entry: Mapping[str, Any], validate: Callable[[], None],
+    *, profile_digest: str, validate_profile: Callable[[str | None], None],
 ) -> str:
     if sys.platform != "linux":
         raise ValueError("named systemd registration requires Linux")
@@ -214,7 +261,9 @@ def _publish(
     fragment = directory / name
     wants = directory / "default.target.wants"
     link = wants / name
-    publication = Publication(home, fragment, link, body, entry, validate)
+    publication = Publication(
+        home, fragment, link, body, entry, validate, profile_digest=profile_digest,
+    )
 
     if publication.rolling_back():
         publication.rollback(lambda: backend._call("daemon-reload"))
@@ -238,9 +287,13 @@ def _publish(
                 or initial["UnitFileState"] not in ("enabled", "disabled")):
             raise ValueError("pending registration conflicts with effective systemd state")
     if not pending:
+        validate_profile(profile_digest)
         publication.prepare()
     try:
-        publication.publish(lambda: _check_effective(backend, fragment, link, body))
+        publication.publish(
+            lambda: _check_effective(backend, fragment, link, body),
+            validate_profile=lambda witness: validate_profile(witness or profile_digest),
+        )
     except (OSError, ValueError, backends.RegistrationError):
         publication.rollback(lambda: backend._call("daemon-reload"))
         raise
@@ -304,10 +357,6 @@ def reconcile(
                     raise ValueError("pending registration fragment no longer qualifies")
                 result["status"] = "preserved-existing"
                 continue
-            config = Path("supervisors") / f"{profile}.env"
-            if _read(root / config) != _read(old / config):
-                raise ValueError("the selected profile differs from its held legacy profile")
-
             def validate(
                 legacy_name: str = legacy, snapshot: Mapping[str, Any] = entry,
             ) -> None:
@@ -318,8 +367,26 @@ def reconcile(
                 ):
                     raise ValueError("footprint or legacy hold changed during publication")
 
+            def validate_profile(witness: str | None, name: str = profile) -> None:
+                _profile_witness(old, root, name, witness)
+
+            recovery = Publication(
+                home, fragment, backend.unit_dir / "default.target.wants" / target,
+                None, entry, validate,
+            )
+            try:
+                snapshot = _profile_witness(
+                    old, root, profile, recovery.profile_witness() if pending else None,
+                )
+                body = _render(home, root, profile)
+                validate_profile(snapshot)
+            except _ProfileChanged:
+                if pending:
+                    recovery.rollback(lambda: backend._call("daemon-reload"))
+                raise
             result["status"] = _publish(
-                home, backend, target, _render(home, root, profile), new_state, entry, validate,
+                home, backend, target, body, new_state, entry, validate,
+                profile_digest=snapshot, validate_profile=validate_profile,
             )
         except OwnedCleanupError:
             raise

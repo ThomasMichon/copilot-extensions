@@ -2303,7 +2303,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             complete_proved_script_startup,
             is_scoped,
             retry_scoped_cleanup,
-            settle_scoped,
+            settle_proved_scoped,
         )
 
         settled = 0
@@ -2355,7 +2355,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                     elif self._script_scope_verdict(res, 0, None) == _tracking().GONE and (
                         self._fence_terminal_startup(res, task)
                     ):
-                        settled += int(settle_scoped(self, res, detail=self._completion_detail(task)))
+                        settled += int(settle_proved_scoped(
+                            self, res, detail=self._completion_detail(task),
+                        ))
                     continue
                 conclusion_claim_token: str | None = None
                 if (
@@ -3038,7 +3040,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         Returns the count recovered.
         """
         from . import tracking
-        from .script_scope_settlement import is_scoped, settle_scoped
+        from .script_scope_settlement import is_scoped, settle_proved_scoped
 
         recovered = 0
         for res in self._pool_reservations(state=SpawnState.SPAWNED):
@@ -3202,7 +3204,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                             continue
                         detail = "script body exited before acquiring the task"
                         if is_scoped(res):
-                            recovered += int(settle_scoped(
+                            recovered += int(settle_proved_scoped(
                                 self, res, detail=detail, release_requested=True, unclaimed=True,
                             ))
                             continue
@@ -3234,7 +3236,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         log.exception("failed to abandon gone script task %s", task["id"])
                         continue
                     if is_scoped(res):
-                        recovered += int(settle_scoped(
+                        recovered += int(settle_proved_scoped(
                             self, res, detail=detail, release_requested=True,
                         ))
                         continue
