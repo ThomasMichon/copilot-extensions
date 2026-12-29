@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,8 @@ from configuration_context.footprint import application_root
 
 from .install_paths import effective_config_dir, legacy_install_dir, systemd_unit_name
 from .source_start import _usable_slot_python
+
+_SYSTEMD_TIMEOUT = 30
 
 
 def _literal_path(path: Path) -> str:
@@ -82,6 +85,7 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
     _owner_file(renderer)
     render_binstubs = runpy.run_path(str(renderer))["global_binstubs"]
     launcher = home / ".local/bin/agent-bridge"
+    _check_path(launcher.parent)
     selector: dict[str, tuple[Path, str]] = {}
     names = [launcher.name]
     if is_short_runtime_name(slot.name):
@@ -103,9 +107,12 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
 
 
 def _native(*argv: str) -> str:
-    result = run_caller_owned(
-        list(argv), timeout=30, max_stdout_bytes=8192, max_stderr_bytes=8192,
-    )
+    try:
+        result = run_caller_owned(
+            list(argv), timeout=_SYSTEMD_TIMEOUT, max_stdout_bytes=8192, max_stderr_bytes=8192,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{' '.join(argv[:3])} exceeded its {_SYSTEMD_TIMEOUT}-second deadline") from error
     if result.returncode or (argv[0] == "systemd-analyze" and result.stderr.strip()):
         raise ValueError(f"{' '.join(argv[:3])} failed: {result.stderr.strip()}")
     stdout = result.stdout

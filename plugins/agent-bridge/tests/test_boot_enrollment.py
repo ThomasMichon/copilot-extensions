@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 import runpy
 import shutil
+import subprocess
 import sys
+from argparse import Namespace
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
 from agent_bridge import boot_enrollment as boot
+from agent_bridge import service_process_cli
 from agent_bridge.install_paths import systemd_unit_name
 from agent_procutil._short_runtime_slot import short_runtime_name
 
@@ -149,11 +152,32 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
     module = prefix / "site-packages/agent_bridge/boot_enrollment.py"
     monkeypatch.setattr(boot, "__file__", str(module))
     monkeypatch.setattr(sys, "prefix", str(prefix))
+    check_path = boot._check_path
     monkeypatch.setattr(boot, "_check_path", lambda path: None)
     monkeypatch.setattr(boot, "effective_config_dir", lambda: root)
     python = prefix / "bin/python"
     monkeypatch.setattr(boot, "_usable_slot_python", lambda root, generation: python if generation == version else None)
     assert boot._selected_launcher(tmp_path) == (root, launcher)
-    (short_helper if short else launcher).write_text("#!/bin/sh\nexit 0\n")
+    changed = short_helper if short else launcher
+    changed.write_text("#!/bin/sh\nexit 0\n")
     with pytest.raises(ValueError, match="not the selected application publication"):
         boot._selected_launcher(tmp_path)
+    changed.write_text(publication[changed.name])
+    launcher.parent.chmod(0o775)
+    monkeypatch.setattr(boot, "_check_path", lambda path: check_path(path) if path == launcher.parent else None)
+    with pytest.raises(ValueError, match="writable by other users"):
+        boot._selected_launcher(tmp_path)
+
+
+def test_cli_reports_native_timeout_as_an_enrollment_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def stalled(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("systemctl", 30)
+
+    monkeypatch.setattr(boot, "run_caller_owned", stalled)
+    monkeypatch.setattr(boot, "enroll", lambda **_kw: boot._native("systemctl", "--user", "show"))
+    with pytest.raises(SystemExit) as caught:
+        service_process_cli._cmd_service(Namespace(service_action="enroll-boot", dry_run=True))
+    assert caught.value.code == 1
+    assert "Bridge boot enrollment refused: systemctl --user show exceeded its 30-second deadline" in capsys.readouterr().err
