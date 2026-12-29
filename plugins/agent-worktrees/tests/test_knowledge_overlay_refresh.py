@@ -969,7 +969,7 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
 
     # Advance clock between project 1 and project 2 *before* load_config_cached runs
     # so project 2 gets a fresh per-load deadline while reusing project 1's snapshot.
-    real_load_cached = kor.load_config_cached
+    from agent_worktrees._promoted_overlay_discovery import load_config_cached as real_load_cached
 
     def _clock_advancing_load_cached(
         repo_name: str, cache: dict[str, cfg.Config | None],
