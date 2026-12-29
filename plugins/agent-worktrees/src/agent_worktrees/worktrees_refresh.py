@@ -351,7 +351,8 @@ def list_records_strict(tracking_path: Any) -> list[Any]:
     entries: list[Path] = []
     with os.scandir(root) as it:
         for entry in it:
-            if entry.name.endswith(".yaml") and entry.is_file():
+            is_yaml = entry.name.lower().endswith(".yaml") if os.name == "nt" else entry.name.endswith(".yaml")
+            if is_yaml and entry.is_file():
                 entries.append(Path(entry.path))
     entries.sort(key=lambda p: p.name)
     records: list[Any] = []

@@ -615,8 +615,10 @@ def test_project_refresh_rejects_on_corrupt_tracking_record(
     try:
         tracking_dir = tmp_path / "tracking"
         tracking_dir.mkdir()
-        # Corrupt YAML tracking record that tracking.list_records() would silently skip.
-        (tracking_dir / "broken-0001.yaml").write_text("::: [unclosed yaml\n", encoding="utf-8")
+        # Corrupt YAML tracking record (uppercase .YAML on Windows) that list_records() silently skips.
+        (tracking_dir / ("broken-0001.YAML" if __import__("os").name == "nt" else "broken-0001.yaml")).write_text(
+            "::: [unclosed yaml\n", encoding="utf-8",
+        )
 
         req_id = "5" * 32
         payload: dict[str, Any] = {
