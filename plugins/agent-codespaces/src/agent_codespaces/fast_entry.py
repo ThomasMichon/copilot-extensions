@@ -49,9 +49,11 @@ def _run_acp_model_flags() -> int:
     import logging
 
     from ._peer_launch import ContextRefused
+    from .worktrees import validate_context
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
+        validate_context()
         from .model_launch import build_model_flags
 
         print(build_model_flags().strip())
@@ -75,9 +77,11 @@ def _exec_namespace_list(_argv: list[str] | None = None) -> int:
     import logging
 
     from ._peer_launch import ContextRefused
+    from .worktrees import validate_context
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
+        validate_context()
         from .resolver import list_specs_tolerant
 
         specs = asyncio.run(list_specs_tolerant())

@@ -172,3 +172,25 @@ def test_python_m_version_uses_early_module_exit(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.startswith("agent-codespaces ")
     assert json.loads(json.dumps(proc.stdout.strip())).startswith("agent-codespaces ")
+
+
+def test_acp_model_flags_refuses_malformed_installation_context(tmp_path: Path) -> None:
+    env = _subprocess_env(tmp_path)
+    env["COPILOT_EXTENSIONS_CONTEXT"] = "not-a-valid-context"
+    code = (
+        "import sys\n"
+        "from agent_codespaces.fast_entry import console_entry\n"
+        "rc = console_entry(['acp-model-flags'])\n"
+        "assert 'agent_codespaces.__main__' not in sys.modules\n"
+        "sys.exit(rc)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 78, proc.stdout + proc.stderr
+    assert proc.stdout == ""
+    assert "[BLOCKED]" in proc.stderr
