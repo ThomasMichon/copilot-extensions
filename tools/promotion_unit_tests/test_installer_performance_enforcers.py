@@ -12,7 +12,8 @@ hash-amplification, preflight cold-spawn, log-silence, and diagnostics regressio
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 import importlib.util
 from importlib.abc import Loader
@@ -135,6 +136,24 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
         hashed_paths_per_pass.append(tuple(files))
         return cast(str, original_fingerprint(files, *args, **kwargs))
 
+    class _InlineExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _InlineExecutor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+            fut: Future[Any] = Future()
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
+
     def _serial_map(
         fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
     ) -> list[Any]:
@@ -146,6 +165,8 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
             results.append(result)
         return results
 
+    fingerprint_mod = engine.runtime._runtime_component("versioned_runtime_fingerprint")
+    monkeypatch.setattr(fingerprint_mod, "ThreadPoolExecutor", _InlineExecutor)
     monkeypatch.setattr(engine, "_bounded_content_map", _serial_map)
     monkeypatch.setattr(engine.runtime, "fingerprint_source", counting_fingerprint)
     dest = tmp_path / "frozen"
@@ -342,13 +363,93 @@ def test_enforcer4_incremental_and_noop_classification_and_ceilings() -> None:
     assert bloat.check_timings_ledger(inc, cfg) == []
 
     noop_log = "\n".join([
-        "[09:10:00.000Z] update/engine starting [elapsed 0.0s]",
-        "[09:10:04.000Z] update/engine/runtime_reconcile/agent-bridge skipped SKIPPED (current) [duration 1.0s]",
-        "[09:10:08.000Z] update/engine/runtime_reconcile/agent-vault skipped SKIPPED (current) [duration 1.0s]",
+        "[09:10:00.000Z] update/manager starting [elapsed 0.0s]",
+        "[09:10:02.000Z] update/manager/manager_self_update already current (0.21.2-dev1) [elapsed 0.0s]",
+        "[09:10:02.001Z] update/manager/manager_self_update current [duration 0.0s]",
+        "[09:10:05.000Z] update/engine/module_update agent-bridge (SKIPPED (current)) [elapsed 1.0s]",
+        "[09:10:08.000Z] update/engine/runtime_reconcile done [duration 3.0s]",
+        "[09:10:09.000Z] update/engine done exit 0 [duration 7.0s]",
     ])
     noop = timings.parse_log_text(noop_log)
     assert noop["update_kind"] == "noop"
+    assert noop["skipped_apps"] == ["agent-bridge"]
     assert bloat.check_timings_ledger(noop, cfg) == []
+
+    # Producer-shaped no-op where update_runtime suppresses per-app skipped lines
+    # must still classify as noop (15 s ceiling), not full_suite (300 s ceiling).
+    silent_noop = "\n".join([
+        "[09:20:00.000Z] update/manager/manager_self_update current [duration 0.0s]",
+        "[09:20:20.000Z] update/engine/runtime_reconcile done [duration 20.0s]",
+    ])
+    silent_ledger = timings.parse_log_text(silent_noop)
+    assert silent_ledger["update_kind"] == "noop"
+    assert any("exceeds noop ceiling 15s" in e for e in bloat.check_timings_ledger(silent_ledger, cfg))
+
+
+def test_enforcer4_rejects_empty_and_ambiguous_logs_and_clears_retried_failures(
+    tmp_path: Path,
+) -> None:
+    # Empty or non-timestamped logs must be rejected rather than passing at 0 s.
+    for bad_text in ("", "no timestamps here\njust plain output\n"):
+        with pytest.raises(ValueError, match="no timestamped records"):
+            timings.parse_log_text(bad_text)
+        bad_path = tmp_path / "empty.log"
+        bad_path.write_text(bad_text, encoding="utf-8")
+        assert timings.main([str(bad_path), "--enforce"]) == 1
+
+    # Ambiguous timestamped log with no app/completion records requires explicit kind.
+    ambiguous = "[10:00:00.000Z] update/manager starting [elapsed 0.0s]\n[10:00:05.000Z] heartbeat\n"
+    with pytest.raises(ValueError, match="cannot infer update_kind"):
+        timings.parse_log_text(ambiguous)
+    explicit = timings.parse_log_text(ambiguous, update_kind="full_suite")
+    assert explicit["update_kind"] == "full_suite"
+
+    # Retried app that succeeds clears prior failure from failed_apps (no double count).
+    retry_log = "\n".join([
+        "[10:10:00.000Z] update/engine/module_update/agent-bridge starting [elapsed 0.0s]",
+        "[10:10:10.000Z] update/engine/module_update/agent-bridge failed installer exited 1 [duration 10.0s]",
+        "[10:10:11.000Z] update/engine/module_update/agent-bridge starting [elapsed 0.0s]",
+        "[10:10:20.000Z] update/engine/module_update/agent-bridge done OK [duration 9.0s]",
+    ])
+    retried = timings.parse_log_text(retry_log)
+    assert retried["changed_apps"] == ["agent-bridge"]
+    assert retried["failed_apps"] == []
+    assert retried["update_kind"] == "incremental"
+
+
+def test_enforcer4_diagnostics_completeness_is_attempt_scoped_and_respects_result() -> None:
+    # 1. Reservation-only UNATTRIBUTED announcement must NOT mask a timeout.
+    reservation_only = "\n".join([
+        "[11:00:00.000Z] update/engine/engine_runtime/agent-worktrees starting [elapsed 0.0s]",
+        "Installer diagnostics (UNATTRIBUTED): /tmp/installer-diagnostics/abc123",
+        "[11:00:25.000Z] update/engine/engine_runtime/agent-worktrees failed timed out [duration 25.0s]",
+    ])
+    assert timings.parse_log_text(reservation_only)["missing_diagnostics"] is True
+
+    # 2. Mixed-app: App A writes complete diagnostics, App B times out without them.
+    mixed_app = "\n".join([
+        "[11:10:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:10:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+        "[11:10:06.000Z] update/engine/runtime_reconcile/agent-vault starting [elapsed 0.0s]",
+        "[11:10:15.000Z] update/engine/runtime_reconcile/agent-vault failed timed out [duration 9.0s]",
+    ])
+    assert timings.parse_log_text(mixed_app)["missing_diagnostics"] is True
+
+    # 3. Explicitly complete result satisfies completeness even without a log path.
+    timeout_only = "\n".join([
+        "[11:20:00.000Z] update/engine/runtime_reconcile/agent-vault starting [elapsed 0.0s]",
+        "[11:20:10.000Z] update/engine/runtime_reconcile/agent-vault failed timed out [duration 10.0s]",
+    ])
+    assert timings.parse_log_text(
+        timeout_only, result={"missing_diagnostics": False},
+    )["missing_diagnostics"] is False
+
+    # 4. Explicit missing marker in log cannot be overridden by result=False.
+    explicit_missing = timeout_only + "\nWARNING: Installer diagnostics unavailable; continuing with missing diagnostics.\n"
+    assert timings.parse_log_text(
+        explicit_missing, result={"missing_diagnostics": False},
+    )["missing_diagnostics"] is True
 
 
 # ── Enforcer 5: Deadline-isolation & diagnostics-completeness contract ──────

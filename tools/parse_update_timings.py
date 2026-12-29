@@ -43,12 +43,26 @@ _DURATION_RE = re.compile(r"\[duration\s+(?P<sec>\d+(?:\.\d+)?)s\]")
 _PHASE_DONE_RE = re.compile(
     r"^update/(?:engine/|manager/)?(?P<phase>[a-zA-Z0-9_.-]+)\s+(?P<state>done|failed|current|skipped)\b"
 )
+_APP_START_RE = re.compile(
+    r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\s+starting\b"
+)
 _APP_DONE_RE = re.compile(
     r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\s+"
     r"(?P<state>done|failed|skipped)\s*(?P<detail>.*)$"
 )
+_MODULE_SKIP_SUMMARY_RE = re.compile(
+    r"^update/engine/module_update\s+(?:(?:info|done|skipped)\s+)?(?P<app>[a-zA-Z0-9_.-]+)\s+"
+    r"\((?:skipped|SKIPPED(?:\s*\([^)]*\))?)\)"
+)
 _MANAGER_UPDATED_RE = re.compile(
     r"^update/manager(?:/manager_self_update)?\s+updated\b"
+)
+_NOOP_COMPLETION_RE = re.compile(
+    r"^update/(?:manager/manager_self_update\s+current\b"
+    r"|manager/manager_self_update\s+already\s+current\b"
+    r"|engine/runtime_reconcile\s+done\b"
+    r"|engine\s+done\s+exit\s+0\b"
+    r"|manager\s+done\s+exit\s+0\b)"
 )
 _MISSING_DIAG_RE = re.compile(
     r"(?i)(?:missing_diagnostics[\"']?\s*[:=]\s*true"
@@ -56,8 +70,12 @@ _MISSING_DIAG_RE = re.compile(
     r"|continuing with missing diagnostics\b"
     r"|installer diagnostics unavailable\b)"
 )
+_COMPLETE_DIAG_RE = re.compile(
+    r"(?i)(?:missing_diagnostics[\"']?\s*[:=]\s*false"
+    r"|diagnostics_written[\"']?\s*[:=]\s*true"
+    r"|installer diagnostics (?:captured|saved|written)\b)"
+)
 _NESTED_TOP_PHASES = frozenset({"manager", "engine"})
-_DIAG_PRESENT_RE = re.compile(r"(?i)installer-diagnostics[/\\][^\s\"']+")
 _TIMEOUT_RE = re.compile(r"(?i)(?:timed?\s*out|deadline\s+exceeded|ChildTimeoutExpired)")
 
 
@@ -99,10 +117,16 @@ def _infer_update_kind(
     failed_apps: Sequence[str],
     *,
     manager_updated: bool,
+    saw_noop_completion: bool,
 ) -> str:
     active = len(changed_apps) + len(failed_apps)
     if active == 0 and not manager_updated:
-        return "noop" if skipped_apps else "full_suite"
+        if skipped_apps or saw_noop_completion:
+            return "noop"
+        raise ValueError(
+            "cannot infer update_kind from log with no app or completion records; "
+            "pass --update-kind explicitly"
+        )
     if active <= 3 and not manager_updated:
         return "incremental"
     return "full_suite"
@@ -130,81 +154,109 @@ def parse_log_text(
     skipped_apps: set[str] = set()
     failed_apps: set[str] = set()
     manager_updated = False
+    saw_noop_completion = False
 
+    current_app: str | None = None
     explicit_missing_diag = False
-    saw_timeout = False
-    saw_diag_artifact = False
+    timeout_attempts: set[str] = set()
+    complete_diag_attempts: set[str] = set()
 
     for raw_line in text.splitlines():
         line = raw_line.rstrip("\r\n")
-        if _MISSING_DIAG_RE.search(line):
-            explicit_missing_diag = True
-        if _DIAG_PRESENT_RE.search(line):
-            saw_diag_artifact = True
-        if _TIMEOUT_RE.search(line):
-            saw_timeout = True
-
         parsed = _parse_timestamp_seconds(line, prev_ts, day_offset)
-        if parsed is None:
-            continue
-        ts_sec, day_offset, raw_ts, body = parsed
-        if first_ts is None:
-            first_ts = ts_sec
-        if prev_ts is not None:
-            gap = ts_sec - prev_ts
-            if gap > max_silence_s:
-                max_silence_s = gap
-                silence_window = {
-                    "from": prev_raw_ts,
-                    "to": raw_ts,
-                    "gap_s": round(gap, 3),
-                    "last_line": prev_line[:200],
-                }
-        prev_ts = ts_sec
-        prev_raw_ts = raw_ts
-        prev_line = body
+        body_for_diag = line
+        if parsed is not None:
+            ts_sec, day_offset, raw_ts, body = parsed
+            body_for_diag = body
+            if first_ts is None:
+                first_ts = ts_sec
+            if prev_ts is not None:
+                gap = ts_sec - prev_ts
+                if gap > max_silence_s:
+                    max_silence_s = gap
+                    silence_window = {
+                        "from": prev_raw_ts,
+                        "to": raw_ts,
+                        "gap_s": round(gap, 3),
+                        "last_line": prev_line[:200],
+                    }
+            prev_ts = ts_sec
+            prev_raw_ts = raw_ts
+            prev_line = body
 
-        if _MANAGER_UPDATED_RE.match(body):
-            manager_updated = True
+            start_match = _APP_START_RE.match(body)
+            if start_match:
+                current_app = start_match.group("app")
 
-        dur_match = _DURATION_RE.search(body)
-        duration_s = float(dur_match.group("sec")) if dur_match else None
+            if _MANAGER_UPDATED_RE.match(body):
+                manager_updated = True
+            if _NOOP_COMPLETION_RE.match(body):
+                saw_noop_completion = True
 
-        app_match = _APP_DONE_RE.match(body)
-        if app_match:
-            app_name = app_match.group("app")
-            app_state = app_match.group("state")
-            detail = app_match.group("detail").strip()
-            detail_clean = _DURATION_RE.sub("", detail).strip()
-            apps[app_name] = {
-                "state": app_state,
-                "detail": detail_clean,
-                "duration_s": round(duration_s, 3) if duration_s is not None else None,
-            }
-            if app_state == "failed" or detail_clean.lower().startswith("failed"):
-                failed_apps.add(app_name)
-                changed_apps.discard(app_name)
-                skipped_apps.discard(app_name)
-            elif app_state == "skipped" or detail_clean.upper().startswith("SKIPPED"):
+            skip_summary = _MODULE_SKIP_SUMMARY_RE.match(body)
+            if skip_summary:
+                app_name = skip_summary.group("app")
                 if app_name not in changed_apps and app_name not in failed_apps:
                     skipped_apps.add(app_name)
+
+            dur_match = _DURATION_RE.search(body)
+            duration_s = float(dur_match.group("sec")) if dur_match else None
+
+            app_match = _APP_DONE_RE.match(body)
+            if app_match:
+                app_name = app_match.group("app")
+                app_state = app_match.group("state")
+                detail = app_match.group("detail").strip()
+                detail_clean = _DURATION_RE.sub("", detail).strip()
+                if _TIMEOUT_RE.search(detail_clean):
+                    timeout_attempts.add(app_name)
+                apps[app_name] = {
+                    "state": app_state,
+                    "detail": detail_clean,
+                    "duration_s": round(duration_s, 3) if duration_s is not None else None,
+                }
+                if app_state == "failed" or detail_clean.lower().startswith("failed"):
+                    failed_apps.add(app_name)
+                    changed_apps.discard(app_name)
+                    skipped_apps.discard(app_name)
+                elif app_state == "skipped" or detail_clean.upper().startswith("SKIPPED"):
+                    if app_name not in changed_apps and app_name not in failed_apps:
+                        skipped_apps.add(app_name)
+                else:
+                    changed_apps.add(app_name)
+                    failed_apps.discard(app_name)
+                    skipped_apps.discard(app_name)
+                if current_app == app_name:
+                    current_app = None
             else:
-                changed_apps.add(app_name)
-                skipped_apps.discard(app_name)
-            continue
+                phase_match = _PHASE_DONE_RE.match(body)
+                if phase_match:
+                    current_app = None
+                    if duration_s is not None:
+                        phase_name = phase_match.group("phase")
+                        if phase_name in _NESTED_TOP_PHASES:
+                            phases[phase_name] = round(
+                                max(phases.get(phase_name, 0.0), duration_s), 3,
+                            )
+                        else:
+                            phases[phase_name] = round(
+                                phases.get(phase_name, 0.0) + duration_s, 3,
+                            )
 
-        phase_match = _PHASE_DONE_RE.match(body)
-        if phase_match and duration_s is not None:
-            phase_name = phase_match.group("phase")
-            if phase_name in _NESTED_TOP_PHASES:
-                phases[phase_name] = round(max(phases.get(phase_name, 0.0), duration_s), 3)
-            else:
-                phases[phase_name] = round(phases.get(phase_name, 0.0) + duration_s, 3)
+        attempt_key = current_app or "__global__"
+        if _MISSING_DIAG_RE.search(body_for_diag):
+            explicit_missing_diag = True
+        if _COMPLETE_DIAG_RE.search(body_for_diag):
+            complete_diag_attempts.add(attempt_key)
+        if _TIMEOUT_RE.search(body_for_diag):
+            timeout_attempts.add(attempt_key)
 
-    total_s = 0.0
-    if first_ts is not None and prev_ts is not None and prev_ts >= first_ts:
-        total_s = prev_ts - first_ts
+    if first_ts is None or prev_ts is None:
+        raise ValueError("log contains no timestamped records")
 
+    total_s = max(0.0, prev_ts - first_ts)
+
+    result_declares_complete = False
     if result is not None:
         raw_dur = result.get("duration_s")
         if (
@@ -218,8 +270,21 @@ def parse_log_text(
             explicit_missing_diag = True
         if result.get("installer_entry") == "missing":
             explicit_missing_diag = True
+        if (
+            result.get("missing_diagnostics") is False
+            and result.get("installer_entry") != "missing"
+        ):
+            result_declares_complete = True
 
-    missing_diagnostics = bool(explicit_missing_diag or (saw_timeout and not saw_diag_artifact))
+    if explicit_missing_diag:
+        missing_diagnostics = True
+    elif result_declares_complete:
+        missing_diagnostics = False
+    elif timeout_attempts:
+        missing_diagnostics = bool(timeout_attempts - complete_diag_attempts)
+    else:
+        missing_diagnostics = False
+
     resolved_kind = (
         update_kind
         if update_kind != "auto"
@@ -228,6 +293,7 @@ def parse_log_text(
             sorted(skipped_apps),
             sorted(failed_apps),
             manager_updated=manager_updated,
+            saw_noop_completion=saw_noop_completion,
         )
     )
 
@@ -277,9 +343,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--enforce", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    ledger = parse_log_file(
-        args.log_path, result_path=args.result, update_kind=args.update_kind,
-    )
+    try:
+        ledger = parse_log_file(
+            args.log_path, result_path=args.result, update_kind=args.update_kind,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Update phase timings parse error: {exc}", file=sys.stderr)
+        return 1
     encoded = json.dumps(ledger, indent=2, sort_keys=True) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
