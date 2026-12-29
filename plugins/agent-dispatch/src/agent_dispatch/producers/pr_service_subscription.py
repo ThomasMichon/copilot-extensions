@@ -230,6 +230,14 @@ def settle_unsettled_predecessors(
                     # Persisted cursor fell behind retention; retry from server retained head.
                     remaining.append(_predecessor_entry(pred_id, ev_id, None, acked_ev_id))
                 continue
+            if (
+                exc.status == 400
+                and exc.code == "invalid_repository_request"
+                and page_cursor is not None
+            ):
+                # Persisted cursor fell outside [acknowledged, delivered]; retry from server acknowledged cursor.
+                remaining.append(_predecessor_entry(pred_id, ev_id, None, acked_ev_id))
+                continue
             remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
         except PRServiceUnavailableError:
@@ -321,7 +329,11 @@ def subscribe_durable(
             raise
 
     reg_id, exp_int, sub_cursor = extract_subscription(sub, now=now, ttl=eff_ttl)
+    prev_reg = state.get("registration_id")
     state.pop("pending_subscribe", None)
+    if prev_reg != reg_id:
+        state.pop("events_cursor", None)
+        state.pop("unacked_event_id", None)
     state["registration_id"] = reg_id
     state["request_id"] = req_id
     state["expires_at"] = exp_int
