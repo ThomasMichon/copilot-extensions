@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import importlib
 from pathlib import Path, PureWindowsPath
 import os
 import shutil
@@ -10,8 +11,10 @@ import sys
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
+_LIBS = Path(__file__).resolve().parents[1] / "libs"
+sys.path.insert(0, str(_LIBS / "installer-engine"))
 import runtime_application_binstubs
+import runtime_application_install
 from runtime_application_binstubs import _bootstrap_inside, global_binstubs
 from runtime_application_install import _global_replacements
 
@@ -68,7 +71,9 @@ def _slot(root: Path, version: str, *, short: bool, label: str) -> Path:
 
 
 @pytest.mark.parametrize("host", ["sh", "powershell", "cmd"])
-def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path, host: str) -> None:
+def test_short_global_frontdoor_follows_current_and_preserves_lkg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str,
+) -> None:
     if host == "cmd":
         entry = os.environ.get("COMSPEC") if os.name == "nt" else None
         prefix = [entry, "/d", "/c"] if entry else []
@@ -85,12 +90,14 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path
         pytest.skip(f"{host} launcher host is unavailable")
 
     root = tmp_path / "application"
+    first_version, second_version = "2.0+source.first", "2.0+source.second"
     _slot(root, "1.0", short=False, label="legacy")
-    first = _slot(root, "2.0+source.first", short=True, label="first")
-    second = _slot(root, "2.0+source.second", short=True, label="second")
+    first = _slot(root, first_version, short=True, label="first")
+    second = _slot(root, second_version, short=True, label="second")
     current = root / "current-version"
     lkg = root / "last-known-good"
-    lkg.write_text("2.0+source.first\n", encoding="ascii")
+    prior = (first_version + "\r\n").encode("ascii")
+    lkg.write_bytes(prior)
     directory = tmp_path / "global bin"
     directory.mkdir()
     files = _global_replacements(first, _APPLICATION, directory, verified_short_sources=_short_sources(first))
@@ -103,6 +110,11 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path
     else:
         command = [*prefix, str(frontdoor), "a value"]
 
+    monkeypatch.syspath_prepend(str(_LIBS / "versioned-runtime"))
+    monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
+    runtime = importlib.import_module("versioned_runtime")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+
     def invoke() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             command, cwd=tmp_path, env={**os.environ, "FIXTURE_APP_HOME": str(root)},
@@ -110,16 +122,51 @@ def test_short_global_frontdoor_follows_current_and_preserves_lkg(tmp_path: Path
             creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
 
-    for version, label in [
-        ("1.0", "legacy"), ("2.0+source.first", "first"),
-        ("2.0+source.second", "second"), (lkg.read_text(encoding="ascii").strip(), "first"),
-    ]:
-        current.write_text(version + "\n", encoding="ascii")
+    # Exercise the actual selector writer, not a production short-slot activation.
+    for version, label in (("1.0", "legacy"), (first_version, "first"), (second_version, "second")):
+        with runtime._publication_lease(root):
+            publication.publish_selectors(root, version, None, lambda *_: None)
         result = invoke()
         assert result.returncode == 0, result.stderr
         assert result.stdout.splitlines() == [label, "a value"]
         assert current.read_text(encoding="ascii").strip() == version
         assert lkg.read_text(encoding="ascii").strip() == "2.0+source.first"
+
+    qualification = runtime_application_install._qualification()
+    (second / "application.json").write_text(json.dumps({
+        "name": "agent-bridge", "start": ["__source-start"],
+    }), encoding="utf-8")
+    # Model a proved pre-cutover failure without launching an application callback.
+    token = b"fixture-attempt\n"
+    attempt = root / ".startup-attempt"
+    selected = (second_version + "\n").encode("ascii")
+    failure = qualification.ApplicationCommandFailed(runtime_application_install.STARTUP_ROLLED_BACK_EXIT_CODE)
+
+    def rollback() -> None:
+        qualification._rollback_failed_startup(
+            runtime_application_install, failure, root=root, slot=second,
+            runtime=runtime, publication=publication, selectors=(current, lkg),
+            selector_before={current: prior, lkg: prior}, selector_forms=(selected,),
+            replacements=files, written={}, previous={}, attempt_marker=attempt, attempt_token=token,
+        )
+
+    attempt.write_bytes(b"other-attempt\n")
+    rollback()
+    assert current.read_bytes() == selected and lkg.read_bytes() == prior
+    assert attempt.read_bytes() == b"other-attempt\n"
+    result = invoke()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["second", "a value"]
+
+    attempt.write_bytes(token)
+    with pytest.raises(runtime_application_install.ApplicationStartupRolledBack) as rolled_back:
+        rollback()
+    assert rolled_back.value.restored == first_version
+    assert current.read_bytes() == lkg.read_bytes() == prior and not attempt.exists()
+    assert all(path.read_bytes() == content for path, content in files.items())
+    result = invoke()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["first", "a value"]
 
     current.write_text(second.name + "\n", encoding="ascii")
     rejected = invoke()
