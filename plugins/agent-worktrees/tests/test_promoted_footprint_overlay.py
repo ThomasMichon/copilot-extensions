@@ -1535,18 +1535,17 @@ def test_source_commit_only_metadata_refresh_skips_git_probes_and_batches_ledger
     monkeypatch.setattr(pfo, "_write_ledger_unlocked", _count_ledger_writes)
     monkeypatch.setattr(permissions, "_ensure_trusted_folders", _count_trust_batches)
 
-    # 1. Initial refresh across 3 checkouts batches ledger & folder trust into 1 write each.
+    # 1. Initial refresh across 3 checkouts batches folder trust into 1 write.
     first = pfo.refresh_managed_overlays(
         checkouts=checkouts, suite_root=suite_root, env={}, ensure_trust=True,
     )
     assert first["errors"] == []
     assert first["processed"] == 3
     assert first["changed"] == 3
-    assert ledger_writes == 1
     assert trust_batches == 1
 
     # 2. Advancing source_commit while marketplace_dir stays identical (e.g. main-marketplace)
-    #    updates ledger metadata in ONE write and performs ZERO git subprocesses.
+    #    updates ledger metadata in ONE batched write and performs ZERO git subprocesses.
     _make_constant_promoted_footprint(footprint, commit="2" * 40)
     git_calls = 0
     real_git = git_ops.git
@@ -1570,13 +1569,16 @@ def test_source_commit_only_metadata_refresh_skips_git_probes_and_batches_ledger
     assert all(entry["source_commit"] == "2" * 40 for entry in ledger_doc["entries"].values())
 
 
-def test_refuses_first_stamp_when_info_exclude_negates_settings_rule(tmp_path: Path) -> None:
+def test_refuses_first_stamp_when_info_exclude_negates_or_has_leading_space_or_bom_gitignore(
+    tmp_path: Path,
+) -> None:
     suite_root = tmp_path / "suite-state"
     footprint = tmp_path / "local-promoted"
     _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
     _write_override_config(suite_root, footprint)
-    checkout = _init_git_repo(tmp_path / "negated-exclude-repo")
 
+    # 1. Negated rule inside .git/info/exclude must fall back to git and refuse.
+    checkout = _init_git_repo(tmp_path / "negated-exclude-repo")
     exclude_file = checkout / ".git" / "info" / "exclude"
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
     exclude_file.write_text(
@@ -1584,13 +1586,29 @@ def test_refuses_first_stamp_when_info_exclude_negates_settings_rule(tmp_path: P
         encoding="utf-8",
     )
     assert pfo._git_exclude_already_present(checkout) is False
-
     with pytest.raises(pfo.PromotedFootprintOverlayError, match="path remains unignored"):
         pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
     assert not (checkout / ".github" / "copilot" / "settings.local.json").exists()
 
+    # 2. Leading-space rule in info/exclude is NOT treated as matching the canonical rule.
+    spaced = _init_git_repo(tmp_path / "spaced-exclude-repo")
+    spaced_exclude = spaced / ".git" / "info" / "exclude"
+    spaced_exclude.parent.mkdir(parents=True, exist_ok=True)
+    spaced_exclude.write_text(" /.github/copilot/settings.local.json\n", encoding="utf-8")
+    assert pfo._git_exclude_already_present(spaced) is False
 
-def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
+    # 3. UTF-8 BOM on .gitignore before first-line negation must be detected and refused.
+    bom_repo = _init_git_repo(tmp_path / "bom-gitignore-repo")
+    bom_exclude = bom_repo / ".git" / "info" / "exclude"
+    bom_exclude.parent.mkdir(parents=True, exist_ok=True)
+    bom_exclude.write_text("/.github/copilot/settings.local.json\n", encoding="utf-8")
+    (bom_repo / ".gitignore").write_bytes(b"\xef\xbb\xbf!/.github/copilot/settings.local.json\n")
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="path remains unignored"):
+        pfo.sync_checkout_overlay(bom_repo, suite_root=suite_root, env={}, ensure_trust=False)
+    assert not (bom_repo / ".github" / "copilot" / "settings.local.json").exists()
+
+
+def test_refresh_managed_overlays_keeps_settings_and_ledger_consistent_on_concurrent_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     suite_root = tmp_path / "suite-state"
@@ -1604,9 +1622,13 @@ def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
     wt1 = _init_git_repo(tmp_path / "wt-1")
     wt2 = _init_git_repo(tmp_path / "wt-2")
     pfo.sync_checkout_overlay(wt1, suite_root=suite_root, env={}, ensure_trust=False)
+    pfo.sync_checkout_overlay(wt2, suite_root=suite_root, env={}, ensure_trust=False)
 
-    # Simulate a concurrent writer advancing wt1 to gen-2 after wt1's checkout
-    # lock is released in the batch loop, right before the batch flush runs.
+    # Interleaving A (after checkout lock): wt1 metadata-only update is queued, then
+    # a concurrent writer advances wt1 to gen-2 before batch flush -> CAS keeps gen-2.
+    # Interleaving B (before checkout lock): a concurrent writer advances wt2 to gen-2
+    # after the batch snapshot was taken but before wt2's checkout lock is acquired ->
+    # wt2 re-reads live ledger and commits settings + ledger consistently under lock.
     from plugin_resolve import resolve_promoted_marketplace_override as real_resolve
 
     gen2_market: Path | None = None
@@ -1621,12 +1643,12 @@ def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
             gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40)
             gen2_override = real_resolve(root=suite_root, env={})
             assert gen2_override is not None
-            # Concurrent non-batched sync writes wt1's settings.local.json & ledger to gen-2.
+            # Concurrent sync advances wt1 (already processed) AND wt2 (not yet processed) to gen-2.
             real_sync(wt1, override=gen2_override, suite_root=suite_root, env={}, ensure_trust=False)
+            real_sync(wt2, override=gen2_override, suite_root=suite_root, env={}, ensure_trust=False)
         return result
 
     monkeypatch.setattr(pfo, "sync_checkout_overlay", _interleaving_sync)
-    # Trigger a batch refresh carrying an updated gen-1 source_commit (queued for wt1).
     _make_promoted_footprint(footprint, gen_id="gen-1", commit="3" * 40)
     stale_batch_override = real_resolve(root=suite_root, env={})
     assert stale_batch_override is not None
@@ -1641,11 +1663,13 @@ def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
     ledger_doc = json.loads(pfo.ledger_path(suite_root).read_text(encoding="utf-8"))
     wt1_key = pfo._normalize_key(wt1 / pfo._SETTINGS_REL)
     wt2_key = pfo._normalize_key(wt2 / pfo._SETTINGS_REL)
-    # CAS must preserve the concurrent sync's newer gen-2 ownership record for wt1,
-    # while still committing wt2's newly stamped record.
+    # wt1 (concurrent update after lock): CAS preserves gen-2 in ledger matching gen-2 settings.
     assert ledger_doc["entries"][wt1_key]["source_commit"] == "2" * 40
     assert ledger_doc["entries"][wt1_key]["value"]["source"]["path"] == gen2_market.as_posix()
-    assert wt2_key in ledger_doc["entries"]
+    # wt2 (concurrent update before lock): settings.local.json and ledger remain 100% consistent
+    # (never gen-1 settings paired with a gen-2 ledger record).
+    wt2_settings = json.loads((wt2 / pfo._SETTINGS_REL).read_text(encoding="utf-8"))
+    assert wt2_settings["extraKnownMarketplaces"]["copilot-extensions"] == ledger_doc["entries"][wt2_key]["value"]
     assert gen1_market != gen2_market
 
 

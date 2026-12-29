@@ -388,6 +388,7 @@ def sync_checkout_overlay(
 
     with kp._overlay_transaction(settings_path, timeout=lock_timeout):
         _check_ordinary_checkout_settings(checkout, settings_path)
+        used_snapshot = _ledger_snapshot is not None
         if _ledger_snapshot is not None:
             raw_prior = _ledger_snapshot.get(entry_key)
             prior = dict(raw_prior) if isinstance(raw_prior, dict) else None
@@ -396,6 +397,10 @@ def sync_checkout_overlay(
         prior_value = prior.get("value") if isinstance(prior, dict) else None
 
         if resolved_override is None:
+            if used_snapshot:
+                # Re-read live ledger under the checkout lock before retirement mutations.
+                prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
+                prior_value = prior.get("value") if isinstance(prior, dict) else None
             if prior is None:
                 return {
                     "action": "no-op",
@@ -405,10 +410,7 @@ def sync_checkout_overlay(
                     "trusted": False,
                 }
             if not settings_path.is_file():
-                _commit_or_queue_ledger(
-                    ledger_file, entry_key, None,
-                    expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
-                )
+                _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                 return {
                     "action": "retired",
                     "checkout": str(checkout),
@@ -420,10 +422,7 @@ def sync_checkout_overlay(
             marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
             current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
             if current is not None and not overlay.same_json_value(current, prior_value):
-                _commit_or_queue_ledger(
-                    ledger_file, entry_key, None,
-                    expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
-                )
+                _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                 return {
                     "action": "preserved_operator_edit",
                     "checkout": str(checkout),
@@ -440,10 +439,7 @@ def sync_checkout_overlay(
             else:
                 result.pop("extraKnownMarketplaces", None)
             changed = overlay._write_overlay(settings_path, result)
-            _commit_or_queue_ledger(
-                ledger_file, entry_key, None,
-                expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
-            )
+            _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
             return {
                 "action": "retired",
                 "checkout": str(checkout),
@@ -471,6 +467,18 @@ def sync_checkout_overlay(
         marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
 
+        # If snapshot disagrees with actual settings (e.g. a concurrent sync updated
+        # this checkout before we acquired its lock), re-read the live ledger entry
+        # under the checkout lock so ownership decisions use fresh state.
+        if used_snapshot and not (
+            current is not None
+            and prior_value is not None
+            and overlay.same_json_value(current, prior_value)
+            and overlay.same_json_value(current, desired)
+        ):
+            prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
+            prior_value = prior.get("value") if isinstance(prior, dict) else None
+
         transfer_from_knowledge = False
         owned_by_ledger = False
         if current is not None:
@@ -496,10 +504,7 @@ def sync_checkout_overlay(
                 ):
                     # Never claim a tool-profile-owned or unowned operator-authored entry.
                     if prior is not None:
-                        _commit_or_queue_ledger(
-                            ledger_file, entry_key, None,
-                            expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
-                        )
+                        _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                     return {
                         "action": "preserved_operator_edit",
                         "checkout": str(checkout),
@@ -524,7 +529,7 @@ def sync_checkout_overlay(
             and _git_exclude_already_present(checkout)
         ):
             # settings.local.json already matches desired and git exclude is present:
-            # skip git probes and file writes; only refresh ledger metadata if needed.
+            # skip git probes and file writes; defer metadata-only ledger refresh to CAS batch.
             changed = False
             if prior != ledger_record:
                 _commit_or_queue_ledger(
@@ -532,7 +537,8 @@ def sync_checkout_overlay(
                     expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
                 )
         else:
-            # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
+            # Run Git probes/exclude updates and commit ledger under checkout-local lock
+            # so settings.local.json and ledger ownership stay atomic against concurrent syncs.
             _ensure_git_ignored(checkout)
             result = dict(existing)
             if transfer_from_knowledge:
@@ -545,10 +551,7 @@ def sync_checkout_overlay(
             marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
             result["extraKnownMarketplaces"] = marketplaces
             changed = overlay._write_overlay(settings_path, result)
-            _commit_or_queue_ledger(
-                ledger_file, entry_key, ledger_record,
-                expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
-            )
+            _commit_ledger_entry(ledger_file, entry_key, ledger_record, lock_timeout=lock_timeout)
 
     trusted = False
     if ensure_trust:

@@ -65,8 +65,9 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
     """Fast pure-Python check whether ``rule`` is effective in ``<common_dir>/info/exclude``.
 
-    Returns False if the exclude file carries any ``!`` negation line so callers
-    fall back to ``git check-ignore`` for authoritative evaluation.
+    Matches only the exact literal canonical line and returns False if the
+    exclude file carries any ``!`` negation line so callers fall back to
+    ``git check-ignore`` for authoritative evaluation.
     """
     if not os.path.lexists(checkout / ".git"):
         return True
@@ -78,11 +79,10 @@ def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
         if not exclude_path.is_file() or _is_link_or_reparse(exclude_path):
             return False
         has_rule = False
-        for raw_line in exclude_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if stripped.startswith("!"):
+        for raw_line in exclude_path.read_text(encoding="utf-8-sig").splitlines():
+            if raw_line.lstrip().startswith("!"):
                 return False
-            if stripped == rule:
+            if raw_line == rule:
                 has_rule = True
         return has_rule
     except (OSError, UnicodeError):
@@ -114,7 +114,7 @@ def gitignore_has_negation(checkout: Path) -> bool:
         if _is_link_or_reparse(candidate) or not candidate.is_file():
             return True
         try:
-            for line in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in candidate.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                 stripped = line.lstrip()
                 if stripped.startswith("!"):
                     return True
