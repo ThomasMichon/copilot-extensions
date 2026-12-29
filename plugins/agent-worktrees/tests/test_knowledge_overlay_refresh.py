@@ -930,22 +930,55 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     clock = [1000.0]
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
 
-    observed_deadlines: list[tuple[str, float | None, bool]] = []
+    # Count actual committed-config probes for a shared anchor across two projects
+    # entering real resolution_budget(reuse_snapshots=True) 500s apart.
+    shared_anchor = tmp_path / "shared-knowledge-anchor"
+    shared_anchor.mkdir()
+    probe_calls = 0
+    real_head_probe = inrepo_config_source._offline_remote_head_branch
+
+    def _counting_head_probe(anchor: Path, remote: str, deadline: float, *, strict: bool = False) -> str | None:
+        nonlocal probe_calls
+        assert deadline > clock[0]
+        probe_calls += 1
+        return "main"
+
+    def _fake_read_batch(
+        anchor: Path, remote: str, branch: str, candidates: tuple[Path, ...], deadline: float,
+        *, strict: bool = False,
+    ) -> dict[Path, str]:
+        assert deadline > clock[0]
+        return {candidates[0]: "default_branch: main\n"}
+
+    monkeypatch.setattr(inrepo_config_source, "_offline_remote_head_branch", _counting_head_probe)
+    monkeypatch.setattr(inrepo_config_source, "_offline_remote_branch_exists", lambda *_a, **_k: True)
+    monkeypatch.setattr(inrepo_config_source, "_read_committed_batch", _fake_read_batch)
+
+    observed_deadlines: list[tuple[str, float | None, int]] = []
 
     def _spy_load_config(path: Path | None = None, *, project: str | None = None, **_k: object) -> cfg.Config:
         name = project or (Path(path).parent.name if path else "harness")
-        if name == "harness2":
-            # Advance clock well past any 120s shared budget before loading project 2.
-            clock[0] += 500.0
-        # Outer snapshot_reuse() keeps _shared_snapshots active with no shared deadline.
-        outer_snap = inrepo_config_source._shared_snapshots.get() is not None
-        assert inrepo_config_source._shared_deadline.get() is None
         with inrepo_config_source.resolution_budget(reuse_snapshots=True):
             dl = inrepo_config_source._shared_deadline.get()
-            observed_deadlines.append((name, dl, outer_snap))
+            inrepo_config_source.load_inrepo_config_from_committed_ref(
+                shared_anchor, (Path(".agent-worktrees/config.yaml"),),
+            )
+            observed_deadlines.append((name, dl, probe_calls))
             assert dl is not None and dl > clock[0]
         return configs[name]
 
+    # Advance clock between project 1 and project 2 *before* load_config_cached runs
+    # so project 2 gets a fresh per-load deadline while reusing project 1's snapshot.
+    real_load_cached = kor.load_config_cached
+
+    def _clock_advancing_load_cached(
+        repo_name: str, cache: dict[str, cfg.Config | None],
+    ) -> cfg.Config | None:
+        if repo_name == "harness2":
+            clock[0] += 500.0
+        return real_load_cached(repo_name, cache)
+
+    monkeypatch.setattr(kor, "load_config_cached", _clock_advancing_load_cached)
     monkeypatch.setattr(cfg, "load_config", _spy_load_config)
     monkeypatch.setattr(
         installer,
@@ -961,8 +994,10 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     report = kor.refresh_paired_overlays()
     assert report["errors"] == []
     assert [name for name, _, _ in observed_deadlines] == ["harness", "harness2"]
-    assert all(snap_present for _, _, snap_present in observed_deadlines)
-    # Second project received a fresh deadline relative to the advanced clock.
+    # Second project received a fresh deadline relative to the advanced clock,
+    # AND reused project 1's cached committed-config snapshot (only 1 probe total!).
     assert observed_deadlines[1][1] is not None and observed_deadlines[1][1] >= 1529.0
+    assert probe_calls == 1
+    assert real_head_probe is not None
 
 

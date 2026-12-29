@@ -6,6 +6,7 @@ import contextlib
 import os
 import stat
 import subprocess
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -145,14 +146,34 @@ def load_config_cached(
     repo_name: str,
     cache: dict[str, cfg.Config | None],
 ) -> cfg.Config | None:
-    """Load one project's ``config.yaml`` at most once per discovery pass."""
+    """Load one project's ``config.yaml`` at most once per discovery pass.
+
+    When called inside :func:`snapshot_reuse`, sets a fresh per-load probe
+    deadline before delegating to ``cfg.load_config()`` so its nested
+    ``inrepo_config_source.resolution_budget(reuse_snapshots=True)`` keeps
+    both the fresh per-project deadline and the shared ``_shared_snapshots``
+    dictionary intact across projects.
+    """
     if repo_name not in cache:
+        deadline_token = (
+            inrepo_config_source._shared_deadline.set(
+                time.monotonic() + inrepo_config_source._RESOLUTION_BUDGET
+            )
+            if (
+                inrepo_config_source._shared_snapshots.get() is not None
+                and inrepo_config_source._shared_deadline.get() is None
+            )
+            else None
+        )
         try:
             cache[repo_name] = cfg.load_config(
                 cfg.project_dir(repo_name) / "config.yaml", project=repo_name,
             )
         except Exception:
             cache[repo_name] = None
+        finally:
+            if deadline_token is not None:
+                inrepo_config_source._shared_deadline.reset(deadline_token)
     return cache[repo_name]
 
 
