@@ -189,3 +189,79 @@ async def test_fresh_classify_timeout_does_not_spawn_duplicate_unclassified_refr
         assert "--fresh" in calls[0] and "--classify" in calls[0]
     finally:
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_stale_unacknowledged_current_roster_still_attempts_project_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample")},
+        inventory_sources={},
+    )
+    cache._resolver = resolver
+    seen_args: list[list[str]] = []
+
+    async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str, str]:
+        seen_args.append(list(args))
+        if "--current" in args and "--refresh" in args:
+            return json.dumps(_envelope(worktree_id="recovered", age=1.0, include_receipt=True)), ""
+        # Stale unacknowledged current-roster envelope (age > FRESH_SECONDS).
+        return json.dumps(_envelope(worktree_id="stale", age=90.0, include_receipt=False)), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        result = await cache.refresh_live()
+        assert result["outcome"] == "complete"
+        evidence = cache._refresh.metadata()
+        assert evidence["completeness"] == "complete"
+        assert evidence["sources"]["local"]["diagnostic"] is None
+        assert cache.get_all()["local"][0].id == "recovered"
+        assert seen_args[-1] == ["list", "--json", "--current", "--refresh"]
+        _require_complete(evidence, project="sample", owner="local")
+    finally:
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_command_json_error_classifies_and_caches_unsupported_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout_err = json.dumps({"error": "--refresh requires --worktree-id"}).encode("utf-8")
+    extracted = refresh.failed_command_error_text(stdout_err, "")
+    assert extracted == "--refresh requires --worktree-id"
+    assert refresh.is_project_refresh_unsupported(extracted)
+
+    cap_err = json.dumps(
+        {"error": "selected resident lacks worktrees-project-refresh-v1; update the engine and retry"}
+    ).encode("utf-8")
+    assert refresh.is_project_refresh_unsupported(refresh.failed_command_error_text(cap_err, ""))
+
+    cache = wt.WorktreeDiscoveryCache()
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample")},
+        inventory_sources={},
+    )
+    cache._resolver = resolver
+    seen_args: list[list[str]] = []
+
+    async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str | None, str]:
+        seen_args.append(list(args))
+        if "--current" in args and "--refresh" in args:
+            return None, refresh.failed_command_error_text(cap_err, "")
+        return json.dumps(_envelope(worktree_id="cached", age=1.0, include_receipt=False)), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        first = await cache.refresh_live()
+        assert first["outcome"] == "partial"
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] == "source-refresh-unsupported"
+        assert "local" in cache._project_refresh_unsupported
+        count_after_first = len(seen_args)
+        # Second live refresh does not re-probe --current --refresh.
+        second = await cache.refresh_live()
+        assert second["outcome"] == "partial"
+        assert all("--refresh" not in call for call in seen_args[count_after_first:])
+    finally:
+        await cache.stop()

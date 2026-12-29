@@ -475,40 +475,38 @@ def _publish_active_project(
 ) -> int:
     # The roster is only as fresh as the first fact read for it.
     collected_from = runtime.clock()
-    with config_cache.cached_load_config_scope():
-        tracking_dir = cfg.tracking_dir(project)
-        records = (
-            tracking.list_records(tracking_dir, copy_records=False)
-            if tracking.list_records is _DEFAULT_LIST_RECORDS
-            else tracking.list_records(tracking_dir)
-        )
-        snapshot = runtime.incremental.get(project) if hasattr(runtime, "incremental") else None
-        inc_allowed = allow_incremental is not False and sweep_mode != "full" and not runtime.refreshes.has_pending_project(project, now=runtime.clock())
-        if inc_allowed and snapshot is not None:
-            has_targets, targeted_paths, untargeted = worktrees_incremental.changed_targets_for_runtime(
-                runtime, project,
+    from . import worktrees_refresh
+
+    with worktrees_refresh.project_refresh_scope(runtime.refreshes, project, now=collected_from) as project_refresh_ids:
+        with config_cache.cached_load_config_scope():
+            tracking_dir = cfg.tracking_dir(project)
+            records = (
+                tracking.list_records(tracking_dir, copy_records=False)
+                if tracking.list_records is _DEFAULT_LIST_RECORDS
+                else tracking.list_records(tracking_dir)
             )
-            has_refreshes = bool(runtime.refreshes.pending(project))
-            tiered_sweep = sweep_mode in ("active", "background")
-            if not untargeted and (has_targets or has_refreshes or tiered_sweep):
-                inc_count = _publish_active_project_incremental(
-                    runtime, project, records, snapshot=snapshot,
-                    tracking_dir=tracking_dir, targeted_paths=targeted_paths,
-                    collected_from=collected_from, observe_records=observe_records,
-                    managed_mux_cache=managed_mux_cache, on_progress=on_progress,
-                    content_paths=content_paths, publication_guard=publication_guard,
-                    expected_epoch=expected_epoch, dep_epochs_snapshot=dep_epochs_snapshot,
-                    sweep_mode=sweep_mode,
-                )
-                if inc_count is not None:
-                    return inc_count
-        return _publish_active_project_records(
-            runtime, project, records, collected_from=collected_from,
-            observe_records=observe_records, managed_mux_cache=managed_mux_cache,
-            on_progress=on_progress, content_paths=content_paths,
-            publication_guard=publication_guard, expected_epoch=expected_epoch,
-            dep_epochs_snapshot=dep_epochs_snapshot,
-        )
+            snapshot = runtime.incremental.get(project) if hasattr(runtime, "incremental") else None
+            inc_allowed = allow_incremental is not False and sweep_mode != "full" and not project_refresh_ids
+            if inc_allowed and snapshot is not None:
+                has_targets, targeted_paths, untargeted = worktrees_incremental.changed_targets_for_runtime(runtime, project)
+                has_refreshes = bool(runtime.refreshes.pending(project))
+                tiered_sweep = sweep_mode in ("active", "background")
+                if not untargeted and (has_targets or has_refreshes or tiered_sweep):
+                    inc_count = _publish_active_project_incremental(
+                        runtime, project, records, snapshot=snapshot, tracking_dir=tracking_dir,
+                        targeted_paths=targeted_paths, collected_from=collected_from, observe_records=observe_records,
+                        managed_mux_cache=managed_mux_cache, on_progress=on_progress, content_paths=content_paths,
+                        publication_guard=publication_guard, expected_epoch=expected_epoch,
+                        dep_epochs_snapshot=dep_epochs_snapshot, sweep_mode=sweep_mode,
+                    )
+                    if inc_count is not None:
+                        return inc_count
+            return _publish_active_project_records(
+                runtime, project, records, collected_from=collected_from, observe_records=observe_records,
+                managed_mux_cache=managed_mux_cache, on_progress=on_progress, content_paths=content_paths,
+                publication_guard=publication_guard, expected_epoch=expected_epoch,
+                dep_epochs_snapshot=dep_epochs_snapshot, project_refresh_ids=project_refresh_ids,
+            )
 
 
 def _publish_active_project_incremental(
@@ -821,30 +819,11 @@ def _publish_active_project_records(
     dep_epochs_snapshot: dict[str, int] | None = None,
     pre_refreshed: tuple[tuple[tuple[str, dict[str, Any]], ...], set[str]] | None = None,
     pre_mux: tuple[dict[str, sessions.MuxInfo], bool, set[str]] | None = None,
+    project_refresh_ids: list[str] | None = None,
 ) -> int:
-    from . import __main__ as core, worktrees_refresh
+    from . import __main__ as core
 
-    with worktrees_refresh.project_refresh_scope(runtime.refreshes, project, now=runtime.clock()) as project_refresh_ids:
-        return _publish_active_project_records_body(
-            runtime, project, records, core=core, project_refresh_ids=project_refresh_ids,
-            collected_from=collected_from, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
-            on_progress=on_progress, content_paths=content_paths, publication_guard=publication_guard,
-            expected_epoch=expected_epoch, dep_epochs_snapshot=dep_epochs_snapshot,
-            pre_refreshed=pre_refreshed, pre_mux=pre_mux,
-        )
-
-
-def _publish_active_project_records_body(
-    runtime: WorktreesRuntime, project: str, records: list[tracking.WorktreeRecord], *,
-    core: Any, project_refresh_ids: list[str], collected_from: float,
-    observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None,
-    managed_mux_cache: Any, on_progress: Callable[[], None] | None, content_paths: set[str] | None,
-    publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None,
-    expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None,
-    dep_epochs_snapshot: dict[str, int] | None,
-    pre_refreshed: tuple[tuple[tuple[str, dict[str, Any]], ...], set[str]] | None,
-    pre_mux: tuple[dict[str, sessions.MuxInfo], bool, set[str]] | None,
-) -> int:
+    captured_refresh_ids = list(project_refresh_ids) if project_refresh_ids is not None else []
     if observe_records is not None:
         observe_records(project, records)
     refresh_requests, refreshed = (
@@ -856,15 +835,15 @@ def _publish_active_project_records_body(
         mux_map, mux_observed, unobserved_mux_ids = pre_mux
     else:
         mux_map, mux_observed, unobserved_mux_ids = _observe_mux_state(
-            records, project, runtime, managed_mux_cache, refreshed, bypass_display_scope=bool(project_refresh_ids),
+            records, project, runtime, managed_mux_cache, refreshed, bypass_display_scope=bool(captured_refresh_ids),
         )
         from . import psmux_observation
         if (mux_age := psmux_observation.last_display_snapshot_age()) is not None:
             collected_from = min(collected_from, runtime.clock() - mux_age)
     refresh_requests = _filter_refresh_requests_for_mux(runtime, refresh_requests, mux_observed, mux_map)
-    if project_refresh_ids and not mux_observed:
-        runtime.refreshes.reject_project_many(project_refresh_ids, "Project-refresh publication lacks a current mux observation")
-        project_refresh_ids.clear()
+    if captured_refresh_ids and (not mux_observed or unobserved_mux_ids):
+        runtime.refreshes.reject_project_many(captured_refresh_ids, "Project-refresh publication lacks complete mux observations")
+        captured_refresh_ids.clear()
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
         bare_orphan_wts, bare_orphan_sessions = worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
     else:
@@ -880,7 +859,7 @@ def _publish_active_project_records_body(
         bare_orphan_wts=bare_orphan_wts, claimed_worktree_ids=runtime.active_claimed_worktrees(project),
         unobserved_mux_ids=unobserved_mux_ids,
     )
-    fresh_display = refreshed | ({r.worktree_id for r in records} if project_refresh_ids else set())
+    fresh_display = refreshed | ({r.worktree_id for r in records} if captured_refresh_ids else set())
     with display_observation_memo.display_scope(reuse, fresh=fresh_display):
         with progress_scope(on_progress):
             state_map = core._classify_records_live(records, session_ctx, repo=repo)
@@ -962,7 +941,7 @@ def _publish_active_project_records_body(
 
         runtime.publish(
             project, rows, observed_at=observed_at, collected_from=collected_from,
-            refresh_requests=refresh_requests, project_refresh_ids=tuple(project_refresh_ids),
+            refresh_requests=refresh_requests, project_refresh_ids=tuple(captured_refresh_ids),
             publication_guard=publication_guard, expected_epoch=expected_epoch,
             active_claimed=active_claimed, claim_dependencies=claim_dependencies,
             claim_edges=worktrees_sweep_tiers.cross_project_claim_edges(project, records, loaded_records=descendant_records),

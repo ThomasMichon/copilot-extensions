@@ -94,6 +94,35 @@ def is_project_refresh_unsupported(stderr: str) -> bool:
     )
 
 
+def is_unacknowledged_current_roster(raw: str) -> bool:
+    """Whether *raw* is a current-roster-v1 envelope without a project_refresh receipt."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(data, dict)
+        and type(data.get("contract_version")) is int
+        and data["contract_version"] == 1
+        and isinstance(data.get("projection"), dict)
+        and "project_refresh" not in data
+    )
+
+
+def failed_command_error_text(stdout: bytes, stderr_text: str) -> str:
+    """Preserve bounded JSON error details from stdout when stderr is empty."""
+    if stderr_text.strip() or not stdout:
+        return stderr_text
+    raw_out = stdout[:8192].decode(errors="replace").strip()
+    try:
+        payload = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return stderr_text
+    if isinstance(payload, dict) and isinstance(payload.get("error"), str) and payload["error"].strip():
+        return payload["error"][:4096]
+    return stderr_text
+
+
 async def run_project_refresh_source(
     run_cmd: Callable[..., Coroutine[Any, Any, tuple[str | None, str]]],
     observe: Callable[[str], list[_Row]],

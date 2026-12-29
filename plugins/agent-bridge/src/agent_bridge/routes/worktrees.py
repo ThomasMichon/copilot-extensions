@@ -41,7 +41,9 @@ from .worktree_refresh import (
     WORKTREE_TIMEOUT_SENTINEL,
     DiscoveryReadError,
     WorktreeRefreshOwner,
+    failed_command_error_text,
     is_option_unsupported,
+    is_unacknowledged_current_roster,
     run_project_refresh_source,
     worktree_sources,
 )
@@ -566,7 +568,11 @@ class WorktreeDiscoveryCache:
             try:
                 observed = _observe_worktree_list(raw_text, agent_name, fresh=source_fresh, read_started=read_started, retain=True)
             except DiscoveryReadError as err:
-                if source_fresh and str(err) == "source-refresh-unsupported" and agent_name not in self._project_refresh_unsupported:
+                retry_project = (
+                    str(err) == "source-refresh-unsupported"
+                    or (str(err) in {"source-stale", "source-degraded", "source-incomplete"} and is_unacknowledged_current_roster(raw_text))
+                )
+                if source_fresh and retry_project and agent_name not in self._project_refresh_unsupported:
                     return await _run_project_refresh()
                 raise
             _canonicalize_local(raw_text, observed)
@@ -788,12 +794,9 @@ async def _exec_ex(
         )
         stderr_text = stderr.decode(errors="replace")
         if proc.returncode != 0:
-            log.error(
-                "Command failed (rc=%d): %s\nstderr: %s",
-                proc.returncode, " ".join(cmd),
-                stderr_text[:500],
-            )
-            return None, stderr_text
+            err_detail = failed_command_error_text(stdout, stderr_text)
+            log.error("Command failed (rc=%d): %s\nstderr: %s", proc.returncode, " ".join(cmd), err_detail[:500])
+            return None, err_detail
         return stdout.decode(), stderr_text
     except (TimeoutError, asyncio.TimeoutError):
         log.error("Command timed out after %.0fs: %s", eff_timeout, " ".join(cmd))

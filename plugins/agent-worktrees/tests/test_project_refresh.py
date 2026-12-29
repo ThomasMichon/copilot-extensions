@@ -11,8 +11,11 @@ from typing import Any
 
 import pytest
 
+from agent_worktrees import config as aw_cfg
+from agent_worktrees import list_watchdog, tracking
 from agent_worktrees import worktrees_client as client
 from agent_worktrees import worktrees_producer as producer
+from agent_worktrees import worktrees_projection as projection
 from agent_worktrees import worktrees_refresh as refresh
 from agent_worktrees.worktrees_projection_index import ProjectionError, ProjectionUnavailable
 from agent_worktrees.worktrees_runtime import WorktreesRuntime
@@ -221,8 +224,8 @@ def test_emit_current_project_refresh_recovers_cold_resident_and_preserves_refre
         return True
 
     monkeypatch.setattr(status_monitor_runtime, "_ensure_status_monitor", ensure_monitor)
-    monkeypatch.setattr(client.list_watchdog, "pipe_closed", lambda _stream: False)
-    monkeypatch.setattr(client.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(list_watchdog, "pipe_closed", lambda _stream: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
 
     health_calls = 0
 
@@ -249,7 +252,7 @@ def test_emit_current_project_refresh_recovers_cold_resident_and_preserves_refre
             "worktrees": [_row("wt-1")],
             "projection": {
                 "quality": "current",
-                "schema_version": client.SCHEMA_VERSION,
+                "schema_version": projection.SCHEMA_VERSION,
                 "generation": gen,
                 "revision": 4,
                 "observed_at": time.time(),
@@ -291,7 +294,7 @@ def test_emit_current_project_refresh_refuses_older_resident_lacking_capability(
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
     monkeypatch.setattr(list_cache, "cache_key", lambda *a, **kw: "k")
     monkeypatch.setattr(list_cache, "note_demand", lambda *a, **kw: None)
-    monkeypatch.setattr(client.list_watchdog, "pipe_closed", lambda _stream: False)
+    monkeypatch.setattr(list_watchdog, "pipe_closed", lambda _stream: False)
     monkeypatch.setattr(client, "read_health", lambda: {"capabilities": ["worktrees-current-v1"]})
 
     from agent_worktrees.list_arguments import add_parsers
@@ -325,7 +328,7 @@ def test_validate_result_rejects_mismatched_project_refresh_receipt() -> None:
         "worktrees": [_row("wt-1")],
         "projection": {
             "quality": "current",
-            "schema_version": client.SCHEMA_VERSION,
+            "schema_version": projection.SCHEMA_VERSION,
             "generation": gen,
             "revision": 3,
             "observed_at": time.time(),
@@ -343,33 +346,44 @@ def test_validate_result_rejects_mismatched_project_refresh_receipt() -> None:
         client.validate_result(wrong_id, request)
 
 
-def test_publish_active_project_forces_full_sweep_when_project_refresh_pending(
+def test_publish_active_project_forces_full_sweep_and_excludes_mid_read_arrivals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rt, _wake = _runtime(tmp_path)
     try:
-        req_id = "9" * 32
+        req_before = "9" * 32
+        req_during = "8" * 32
         rt.handle({
             "contract_version": 1,
             "project": "demo",
             "include_missing": False,
-            "project_refresh_id": req_id,
+            "project_refresh_id": req_before,
         })
-        monkeypatch.setattr(producer.cfg, "tracking_dir", lambda _p: tmp_path)
-        monkeypatch.setattr(producer.tracking, "list_records", lambda _d, **_kw: [])
+        monkeypatch.setattr(aw_cfg, "tracking_dir", lambda _p: tmp_path)
+
+        def fake_list_records(_d: Path, **_kw: Any) -> list[Any]:
+            # Admitted AFTER collection started: must NOT be captured by this sweep.
+            rt.handle({
+                "contract_version": 1,
+                "project": "demo",
+                "include_missing": False,
+                "project_refresh_id": req_during,
+            })
+            return []
+
+        monkeypatch.setattr(tracking, "list_records", fake_list_records)
         monkeypatch.setattr(rt.incremental, "get", lambda _p: object())
 
         inc_called = False
-        full_called = False
+        captured_by_full: list[str] = []
 
         def fake_inc(*_a: Any, **_kw: Any) -> int:
             nonlocal inc_called
             inc_called = True
             return 0
 
-        def fake_full(*_a: Any, **_kw: Any) -> int:
-            nonlocal full_called
-            full_called = True
+        def fake_full(*_a: Any, **kw: Any) -> int:
+            captured_by_full.extend(kw.get("project_refresh_ids") or ())
             return 0
 
         monkeypatch.setattr(producer, "_publish_active_project_incremental", fake_inc)
@@ -377,6 +391,46 @@ def test_publish_active_project_forces_full_sweep_when_project_refresh_pending(
 
         producer._publish_active_project(rt, "demo", allow_incremental=True, sweep_mode="active")
         assert inc_called is False
-        assert full_called is True
+        assert captured_by_full == [req_before]
+        # req_during remains pending for the next sweep.
+        assert rt.refreshes.pending_project_ids("demo", now=rt.clock()) == (req_before, req_during)
+    finally:
+        rt.shutdown()
+
+
+def test_publish_records_rejects_project_refresh_on_partial_unobserved_mux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_worktrees import sessions
+
+    rt, _wake = _runtime(tmp_path)
+    try:
+        req_id = "7" * 32
+        payload: dict[str, Any] = {
+            "contract_version": 1,
+            "project": "demo",
+            "include_missing": False,
+            "project_refresh_id": req_id,
+        }
+        assert rt.handle(payload)["error"]["code"] == "unready"
+        monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _r: sessions.SessionContext())
+        monkeypatch.setattr(aw_cfg, "project_dir", lambda _p: tmp_path)
+        monkeypatch.setattr(aw_cfg, "load_config", lambda *_a, **_kw: SimpleNamespace(default_repo=SimpleNamespace(anchor=tmp_path)))
+
+        producer._publish_active_project_records(
+            rt,
+            "demo",
+            [],
+            collected_from=rt.clock(),
+            pre_refreshed=((), set()),
+            pre_mux=({"wt-ok": sessions.MuxInfo(exists=True, clients=1)}, True, {"wt-unobserved"}),
+            project_refresh_ids=[req_id],
+        )
+        res = rt.handle(payload)
+        assert res["ok"] is False
+        assert res["error"]["code"] == "refresh-unavailable"
+        assert "complete mux observations" in res["error"]["message"]
     finally:
         rt.shutdown()
