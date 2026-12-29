@@ -48,7 +48,7 @@ from .hosted_transport_prepare import (
     settle_local_launch_for_admission,
     spawner_stderr_tail,
 )
-from .local_retirement_evidence import LocalRetirementIdentity, LocalRetirementResult
+from .local_retirement_evidence import LocalRetirementIdentity, LocalRetirementMembers, LocalRetirementResult
 from .session_host import host_record_v2
 from .session_host_launch_fence import LaunchFencePendingError
 
@@ -120,6 +120,7 @@ class LocalRetirement:
 
     def __init__(self, record: Any) -> None:
         self.record = record
+        self.members = LocalRetirementMembers.from_record(record)
         self.identity = LocalRetirementIdentity.from_record(record)
         self.retirement: LocalRetirementResult | None = None
         self.reaped: dict[str, Any] | None = None

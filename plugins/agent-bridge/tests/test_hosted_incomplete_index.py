@@ -644,11 +644,17 @@ async def test_resume_admission_refuses_a_pending_holder_before_touching_indexed
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flag", ["absent-index", "missing-group", "false-group"])
+@pytest.mark.parametrize("missing", [None, "host_process_start", "child_process_start"])
 async def test_admission_persists_pinned_local_retirement_group_for_restart(
     retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str,
+    missing: str | None,
 ) -> None:
     manager = manager_at(tmp_path)
-    holder = LocalRetirement(indexed_host(manager))
+    record = indexed_host(manager)
+    if missing is not None:
+        record = replace(record, extra={k: v for k, v in record.extra.items() if k != missing})
+    holder = LocalRetirement(record)
+    assert (holder.identity is None) is (missing is not None)
     monkeypatch.setitem(_UNSETTLED, SID, holder)
     assert manager._host_index is not None
     if flag == "absent-index":
@@ -665,7 +671,8 @@ async def test_admission_persists_pinned_local_retirement_group_for_restart(
     assert _UNSETTLED[SID] is holder and holder.retirement is None
     reap.assert_not_awaited()
     receipt = ledger._read(ledger._path(SID, NONCE))
-    assert receipt is not None and receipt["groups"] == [{"pgid": 123, "leader_start": "original-host"}]
+    leader_start = None if missing == "host_process_start" else "original-host"
+    assert receipt is not None and receipt["groups"] == [{"pgid": 123, "leader_start": leader_start}]
 
     monkeypatch.delitem(_UNSETTLED, SID)
     restarted = manager_at(tmp_path)

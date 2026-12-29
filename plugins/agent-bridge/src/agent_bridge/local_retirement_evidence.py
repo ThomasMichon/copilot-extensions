@@ -33,6 +33,33 @@ def settle_empty_slot_guard(session_id: str, captured: object | None) -> None:
 
 
 @dataclass(frozen=True)
+class LocalRetirementMembers:
+    """Original observation pins, without conferring exact retirement authority."""
+
+    nonce: str
+    host: tuple[int, str | None]
+    child: tuple[int, str | None]
+    group: tuple[int, str | None] | None
+
+    @classmethod
+    def from_record(cls, record: Any) -> LocalRetirementMembers | None:
+        if not isinstance(record, HostRecord) or record.boundary != "local" or not record.nonce:
+            return None
+        if record.host_pid <= 0 and record.child_pid <= 0:
+            return None
+        extra = record.extra or {}
+        host, child = extra.get("host_process_start"), extra.get("child_process_start")
+        host_pin = (record.host_pid, host if isinstance(host, str) and host else None)
+        child_pin = (record.child_pid, child if isinstance(child, str) and child else None)
+        group = host_pin if record.host_pid > 0 and extra.get("host_group_leader") is True else None
+        return cls(record.nonce, host_pin, child_pin, group)
+
+    async def retain(self, sid: str) -> None:
+        job = LedgerJob("incomplete-index", sid, (self.nonce, self.host, self.child, self.group))
+        await run_index_job(job, f"Retained local retirement evidence for {sid}")
+
+
+@dataclass(frozen=True)
 class LocalRetirementIdentity:
     launch: tuple[object, ...]
     nonce: str
@@ -109,10 +136,13 @@ async def reap_and_publish(
     if not isinstance(holder, LocalRetirement):
         holder = None
     identity = holder.identity if holder is not None else None
-    if identity is not None and LocalRetirementIdentity.from_record(record) != identity:
-        job = LedgerJob("incomplete-index", sid, (identity.nonce, identity.host, identity.child, identity.group))
+    if holder is not None and holder.members is not None and (
+        LocalRetirementMembers.from_record(record) != holder.members
+        or LocalRetirementIdentity.from_record(record) != identity
+        or (identity is None and holder.members.group is not None)
+    ):
         try:
-            await run_index_job(job, f"Retained local retirement evidence for {sid}")
+            await holder.members.retain(sid)
         except (OSError, ValueError, RuntimeError) as exc:
             raise LaunchFencePendingError(sid, "read") from exc
         raise LaunchFencePendingError(sid, "read")

@@ -331,7 +331,9 @@ async def _settle_unsettled(
 async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> bool:
     """Require positive evidence; report if a cleared holder required an empty index."""
     from .hosted_relaunch import LocalRetirement
-    from .local_retirement_evidence import LocalRetirementIdentity, empty_slot_guard, keep_empty_slot_guard
+    from .local_retirement_evidence import (
+        LocalRetirementIdentity, LocalRetirementMembers, empty_slot_guard, keep_empty_slot_guard,
+    )
     from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
     from .session_host.pinned_host import PinnedSpawnedHost
     from .session_host_launch_fence import LaunchFencePendingError
@@ -339,6 +341,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     custody = _UNSETTLED.get(session_id)
     spawned = getattr(custody, "spawned", None)
     original = custody.identity if isinstance(custody, LocalRetirement) else None
+    members = custody.members if isinstance(custody, LocalRetirement) else None
     observed_exit = False
 
     def verify_holder() -> None:
@@ -347,19 +350,18 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
             raise hosted_cleanup_pending.HostedCleanupPendingError()
 
     async def read_or_record_pins() -> None:
-        if original is None:
+        if members is None:
             return
         try:
             record = await manager._admitted_record_off_loop(session_id)
         except (LaunchFencePendingError, IndexWriterStoppedError):
             record = None
         verify_holder()
-        if LocalRetirementIdentity.from_record(record) != original:
+        if (LocalRetirementMembers.from_record(record) != members
+                or LocalRetirementIdentity.from_record(record) != original
+                or (original is None and members.group is not None)):
             try:
-                await run_index_job(
-                    LedgerJob("incomplete-index", session_id, (original.nonce, original.host, original.child, original.group)),
-                    f"Retained local retirement evidence for {session_id}",
-                )
+                await members.retain(session_id)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
 
