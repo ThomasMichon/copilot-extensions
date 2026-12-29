@@ -165,6 +165,8 @@ systemd user unit for a selected standalone application. Omit `--dry-run` to
 enable it for `default.target` without starting, stopping, or restarting the
 running Bridge. The legacy boot unit must already be disabled or absent. The
 new unit follows the published application launcher and retains `KillMode=process`.
+Enrollment accepts a root-owned distribution-wide `TimeoutStopFailureMode=abort`
+policy in the standard user unit directory; other drop-ins remain unsupported.
 
 The POSIX systemd unit starts the installation-local `bin/start-agent-bridge`
 binstub, not a version-pinned console script. It uses the canonical
