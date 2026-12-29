@@ -217,6 +217,26 @@ def bundle_filename(
     return f"session-host-{sha[:16]}.pyz"
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _regular_non_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    )
+
+
 def build_session_host_bundle(
     dest_dir: str | os.PathLike[str] | None = None,
     *, legacy: bool = False, websocket: bool = False,
@@ -235,8 +255,13 @@ def build_session_host_bundle(
     )
     dest.mkdir(parents=True, exist_ok=True)
     out = dest / bundle_filename(sha)
-    if out.exists():
-        return out, sha
+    if _regular_non_symlink(out):
+        try:
+            with zipfile.ZipFile(out, "r") as existing:
+                if "__main__.py" in existing.namelist():
+                    return out, sha
+        except (OSError, zipfile.BadZipFile):
+            pass
 
     with private_temp_dir(dest, prefix="agent-driver-bundle-") as td:
         tmp_out = td / "bundle.pyz"

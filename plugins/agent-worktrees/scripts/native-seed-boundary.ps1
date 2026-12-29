@@ -386,12 +386,21 @@ function Read-AwAdmissionBytes {
 }
 
 function Get-AwAdmissionRefusalReason {
-    param([string]$Stderr, [bool]$HostExited)
+    param([string]$Stderr, [bool]$HostExited, [hashtable]$Diagnostics)
     if ($HostExited) { return 'Session host exited before admission completed' }
+    if ($null -ne $Diagnostics -and $Diagnostics['timed_out'] -eq $true) {
+        return 'Startup admission phase timed out before confirmation'
+    }
     $prefix = 'Startup admission refused: '
     $line = @($Stderr -split "`r?`n" | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
-    if (-not $line.Count) { return $null }
+    if (-not $line.Count) { return 'Startup admission was not confirmed' }
     $reason = (($line[-1].Substring($prefix.Length)) -replace '\s+', ' ').Trim()
+    # Scrub local filesystem/UNC path identifiers before surfacing across boundaries.
+    $reason = [regex]::Replace(
+        $reason,
+        '(?:[A-Za-z]:\\[^\s''",;)]+|\\\\[^\s''",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\s''",;)]+)',
+        '<local-path>'
+    )
     if ($reason.Length -gt 512) { $reason = $reason.Substring(0, 509) + '...' }
     return $reason
 }
@@ -455,7 +464,7 @@ function Invoke-AwHeadedAdmission {
         $accepted = [bool]($admitted -and $admitted.recorded -eq $true -and -not $Process.HasExited)
         $answer = '{"version":1,"accepted":' + $accepted.ToString().ToLowerInvariant()
         if (-not $accepted) {
-            $reason = Get-AwAdmissionRefusalReason ([string]$diagnostics['stderr']) $Process.HasExited
+            $reason = Get-AwAdmissionRefusalReason ([string]$diagnostics['stderr']) $Process.HasExited $diagnostics
             if ($reason) {
                 $answer += ',"reason":' + [System.Text.Json.JsonSerializer]::Serialize($reason, [string])
             }
@@ -516,6 +525,146 @@ function Wait-AwNativeSeedBackend {
             # Transport loss must not suppress the actual exit and return callback.
         }
     } finally { $childWait.Dispose() }
+}
+
+function Open-AwNativeWorktreeLaunchFence {
+    param([string]$Record)
+    if (-not $IsWindows) { throw 'Native PowerShell launch fencing requires Windows.' }
+    $stateRoot = Split-Path -Parent $Record
+    $worktreeId = [IO.Path]::GetFileNameWithoutExtension($Record)
+    $lockDir = Join-Path $stateRoot '.launch-fences'
+    $null = [IO.Directory]::CreateDirectory($lockDir)
+    $stream = [IO.File]::Open(
+        (Join-Path $lockDir "$worktreeId.lock"),
+        [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite
+    )
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($true) {
+            try {
+                $stream.Lock(0, 1)
+                return $stream
+            } catch [IO.IOException] {
+                if ($clock.ElapsedMilliseconds -ge 5000) { throw }
+                [Threading.Thread]::Sleep(25)
+            }
+        }
+    } catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Open-AwNativeSessionFence {
+    param([string]$Record, [string]$SessionId)
+    if (-not $IsWindows -or -not $SessionId) { return $null }
+    $stateRoot = Split-Path -Parent $Record
+    $lockDir = Join-Path $stateRoot '.session-locks'
+    $null = [IO.Directory]::CreateDirectory($lockDir)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($SessionId))).ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    $stream = [IO.File]::Open(
+        (Join-Path $lockDir "$hash.lock"),
+        [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite
+    )
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($true) {
+            try {
+                $stream.Lock(0, 1)
+                return $stream
+            } catch [IO.IOException] {
+                if ($clock.ElapsedMilliseconds -ge 5000) { throw }
+                [Threading.Thread]::Sleep(25)
+            }
+        }
+    } catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Test-AwNativeOwnershipConfirmed {
+    param([string]$SessionId, [string]$StateFile)
+    if ($StateFile -and (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
+        try {
+            $raw = [IO.File]::ReadAllText($StateFile)
+            $doc = [System.Text.Json.JsonDocument]::Parse($raw)
+            try {
+                $st = [System.Text.Json.JsonElement]::new()
+                $cp = [System.Text.Json.JsonElement]::new()
+                if (
+                    $doc.RootElement.TryGetProperty('state', [ref]$st) -and
+                    $st.GetString() -ceq 'running' -and
+                    $doc.RootElement.TryGetProperty('child_pid', [ref]$cp) -and
+                    $cp.ValueKind -eq [System.Text.Json.JsonValueKind]::Number
+                ) {
+                    $childPid = $cp.GetInt32()
+                    try {
+                        $p = [Diagnostics.Process]::GetProcessById($childPid)
+                        try {
+                            if (-not $p.HasExited) { return $true }
+                        } finally { $p.Dispose() }
+                    } catch {}
+                }
+            } finally { $doc.Dispose() }
+        } catch {}
+    }
+    if ($SessionId) {
+        $copilotHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
+        $sdir = Join-Path (Join-Path $copilotHome 'session-state') $SessionId
+        if (Test-Path -LiteralPath $sdir -PathType Container) {
+            foreach ($lockFile in @(Get-ChildItem -LiteralPath $sdir -Filter 'inuse.*.lock' -ErrorAction SilentlyContinue)) {
+                if ($lockFile.Name -match '^inuse\.(\d+)\.lock$') {
+                    $lockPid = [int]$Matches[1]
+                    try {
+                        $p = [Diagnostics.Process]::GetProcessById($lockPid)
+                        try {
+                            if (-not $p.HasExited -and $p.ProcessName -match 'copilot') { return $true }
+                        } finally { $p.Dispose() }
+                    } catch {}
+                }
+            }
+        }
+    }
+    return $false
+}
+
+function Start-AwAsyncNativeSeedPhase {
+    param(
+        [string]$Root, [string[]]$Arguments, [hashtable]$Runtime,
+        [string]$StateDir, [string]$WorktreeId, [string]$PhaseName
+    )
+    $runtime = if ($Runtime) { $Runtime } else { Get-AwNativeSeedRuntime $Root }
+    if (-not $runtime) { return $false }
+    try {
+        $info = [Diagnostics.ProcessStartInfo]::new($runtime.Python)
+        $info.UseShellExecute = $false
+        $info.WorkingDirectory = $PWD.ProviderPath
+        $info.CreateNoWindow = $true
+        foreach ($argument in (@(
+            '-I', '-S', '-B', '-X', 'utf8', $runtime.Bootstrap,
+            '-m', 'agent_worktrees.launch_seed_native',
+            '--contract-version', '1', '--root', $Root
+        ) + $Arguments)) { $info.ArgumentList.Add([string]$argument) }
+        $proc = [Diagnostics.Process]::Start($info)
+        if ($proc) { $proc.Dispose(); return $true }
+    } catch {
+        if ($StateDir) {
+            try {
+                $errLine = ConvertTo-Json -Compress -InputObject @{
+                    at = [DateTime]::UtcNow.ToString('o')
+                    phase = $PhaseName
+                    worktree_id = $WorktreeId
+                    error = $_.Exception.GetType().Name
+                }
+                [IO.File]::AppendAllText((Join-Path $StateDir 'launch-notifier-errors.jsonl'), $errLine + "`n")
+            } catch {}
+        }
+    }
+    return $false
 }
 
 function Open-AwNativeHeadFence {
@@ -583,8 +732,22 @@ function Invoke-AwNativeSeedBackend {
         Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
         return 3
     }
+    $headFence = $null
+    $sessionFence = $null
+    $useFastPreadmit = $IsWindows -and $headedSupported -and -not $BeforeResume -and -not $RequireDirectClient
     if ($headedSupported) {
         $prepareArgs += @('--backend-mode', 'headed-live-owner-v1')
+    }
+    if ($useFastPreadmit) {
+        $ownerProc = [Diagnostics.Process]::GetCurrentProcess()
+        try {
+            $ownerBirth = $ownerProc.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(
+                [Globalization.CultureInfo]::InvariantCulture
+            )
+        } finally { $ownerProc.Dispose() }
+        $prepareArgs += @('--preadmit-parent-pid', [string]$PID, '--preadmit-parent-birth', $ownerBirth)
+        $ownPane = if ($env:PSMUX_PANE) { $env:PSMUX_PANE } elseif ($env:TMUX_PANE) { $env:TMUX_PANE } else { '' }
+        if ($ownPane) { $prepareArgs += @('--own-pane', $ownPane) }
     }
     if ($SeedId) { $prepareArgs += @('--seed-id', $SeedId) }
     foreach ($pair in @(
@@ -594,14 +757,47 @@ function Invoke-AwNativeSeedBackend {
     )) {
         if ($pair[1]) { $prepareArgs += @($pair[0], $pair[1]) }
     }
+    try {
+    if ($useFastPreadmit) {
+        try {
+            $headFence = Open-AwNativeWorktreeLaunchFence $Record
+            if ($NativeResumeSession) {
+                $sessionFence = Open-AwNativeSessionFence $Record $NativeResumeSession
+            }
+        } catch {
+            if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+            if ($headFence) { $headFence.Dispose(); $headFence = $null }
+            [Console]::Error.WriteLine('Native launch fence is unavailable; no backend started.')
+            return 3
+        }
+    }
     $prepared = Invoke-AwNativeSeedPhase $Root ($prepareArgs + @('--') + $Command) -Runtime $runtime
     if (
         -not $prepared -or $prepared.version -ne 1 -or
         @($prepared.argv).Count -lt 1 -or
         -not $prepared.attempt_id -or -not $prepared.resolution_id -or -not $prepared.operation_id
     ) {
+        if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+        if ($headFence) { $headFence.Dispose(); $headFence = $null }
         [Console]::Error.WriteLine('Native backend preparation is unconfirmed; no backend started.')
         return 3
+    }
+    $isPreadmitted = [bool](
+        $prepared.headed -and
+        $prepared.headed.PSObject.Properties['preadmitted'] -and
+        $prepared.headed.preadmitted -eq $true
+    )
+    if ($useFastPreadmit -and $isPreadmitted -and -not $sessionFence -and $prepared.headed.session_id) {
+        try { $sessionFence = Open-AwNativeSessionFence $Record ([string]$prepared.headed.session_id) }
+        catch {
+            if ($headFence) { $headFence.Dispose(); $headFence = $null }
+            [Console]::Error.WriteLine('Native session launch fence is unavailable; no backend started.')
+            return 3
+        }
+    }
+    if ($useFastPreadmit -and -not $isPreadmitted) {
+        if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+        if ($headFence) { $headFence.Dispose(); $headFence = $null }
     }
     $callbackArgs = @(
         '--record', $Record, '--launch-attempt-id', [string]$prepared.attempt_id,
@@ -652,30 +848,37 @@ function Invoke-AwNativeSeedBackend {
         $listener = $null
         $admissionNonce = $null
         if ($prepared.headed) {
+            $headedNonceValue = if ($isPreadmitted -and $prepared.headed.PSObject.Properties['nonce']) {
+                [string]$prepared.headed.nonce
+            } else {
+                [string]$info.Environment['AGENT_BRIDGE_SESSION_HOST_NONCE']
+            }
             if (
                 -not $headedSupported -or $prepared.headed.version -ne 1 -or -not $prepared.headed.session_id -or
                 -not [IO.Path]::IsPathRooted($prepared.headed.state_file) -or
                 $prepared.headed.cwd -cne $PWD.ProviderPath -or
                 @($prepared.headed.argv).Count -lt 1 -or
-                $info.Environment['AGENT_BRIDGE_SESSION_HOST_NONCE'] -notmatch '^[a-f0-9]{64}$'
+                $headedNonceValue -notmatch '^[a-f0-9]{64}$'
             ) {
                 [Console]::Error.WriteLine('Headed preparation is unconfirmed; no backend started.')
                 return 3
             }
-            $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-            $listener.Start(1)
-            $admissionNonce = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
-            $owner = [Diagnostics.Process]::GetCurrentProcess()
-            try {
-                $info.Environment['AGENT_DRIVER_STARTUP_ADMISSION'] = ConvertTo-Json -Compress -InputObject @{
-                    version = 1; port = $listener.LocalEndpoint.Port; nonce = $admissionNonce
-                    parent_pid = $PID
-                    parent_birth = $owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(
-                        [Globalization.CultureInfo]::InvariantCulture
-                    )
-                    environment_keys = @()
-                }
-            } finally { $owner.Dispose() }
+            if (-not $isPreadmitted) {
+                $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+                $listener.Start(1)
+                $admissionNonce = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+                $owner = [Diagnostics.Process]::GetCurrentProcess()
+                try {
+                    $info.Environment['AGENT_DRIVER_STARTUP_ADMISSION'] = ConvertTo-Json -Compress -InputObject @{
+                        version = 1; port = $listener.LocalEndpoint.Port; nonce = $admissionNonce
+                        parent_pid = $PID
+                        parent_birth = $owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(
+                            [Globalization.CultureInfo]::InvariantCulture
+                        )
+                        environment_keys = @()
+                    }
+                } finally { $owner.Dispose() }
+            }
         }
     }
     $process = [Diagnostics.Process]::new()
@@ -684,11 +887,10 @@ function Invoke-AwNativeSeedBackend {
     $receiptUncertain = $false
     $outputCopies = [Collections.Generic.List[object]]::new()
     $consoleControl = $null
-    $headFence = $null
     try {
         $consoleControl = Register-AwNativeSeedConsoleControl
         try {
-            if ($NativeResumeSession) {
+            if ($NativeResumeSession -and -not $isPreadmitted) {
                 try { $headFence = Open-AwNativeHeadFence $Record }
                 catch {
                     [Console]::Error.WriteLine('Native head-writer fence is unavailable; no backend started.')
@@ -701,6 +903,8 @@ function Invoke-AwNativeSeedBackend {
                     [Console]::Error.WriteLine('Native head admission changed; no backend started.')
                     return 3
                 }
+                $null = $info.Environment.Remove('AGENT_WORKTREES_RETAINED_NATIVE_RESUME')
+            } elseif ($NativeResumeSession -and $isPreadmitted) {
                 $null = $info.Environment.Remove('AGENT_WORKTREES_RETAINED_NATIVE_RESUME')
             }
             try {
@@ -763,7 +967,34 @@ function Invoke-AwNativeSeedBackend {
             $spawnArgs = @('--phase', 'spawned', '--pid', [string]$process.Id, '--process-start-time', $birth) + $callbackArgs
             $callbackEnvironment = @{}
             $canRecord = $true
-            if ($prepared.headed) {
+            if ($prepared.headed -and $isPreadmitted) {
+                # Hold head + session fences until native ownership is verified (not merely Popen/native_starting).
+                $ownerDeadline = [Diagnostics.Stopwatch]::StartNew()
+                $nativeOwned = $false
+                while (-not $process.HasExited -and $ownerDeadline.ElapsedMilliseconds -lt 10000) {
+                    if (Test-AwNativeOwnershipConfirmed ([string]$prepared.headed.session_id) ([string]$prepared.headed.state_file)) {
+                        $nativeOwned = $true
+                        break
+                    }
+                    [Threading.Thread]::Sleep(25)
+                }
+                $canRecord = $nativeOwned -and (Test-Path -LiteralPath $prepared.headed.state_file -PathType Leaf)
+                if ($canRecord) {
+                    $nonceFile = Join-Path (Split-Path -Parent ([string]$prepared.headed.state_file)) 'spawn-nonce.txt'
+                    [IO.File]::WriteAllText($nonceFile, $headedNonceValue)
+                    $spawnArgs += @(
+                        '--headed-state-file', [string]$prepared.headed.state_file,
+                        '--headed-session-id', [string]$prepared.headed.session_id,
+                        '--headed-nonce-file', $nonceFile
+                    )
+                    # Record spawn asynchronously off the critical path; failure stays observable.
+                    $dispatched = Start-AwAsyncNativeSeedPhase -Root $Root -Arguments $spawnArgs -Runtime $runtime `
+                        -StateDir (Split-Path -Parent $Record) -WorktreeId ([IO.Path]::GetFileNameWithoutExtension($Record)) -PhaseName 'spawned'
+                    $receiptUncertain = $receiptUncertain -or -not $dispatched
+                } else {
+                    $receiptUncertain = $true
+                }
+            } elseif ($prepared.headed) {
                 $canRecord = Invoke-AwHeadedAdmission $listener $process $birth $admissionNonce `
                     $prepared.headed $Root $callbackArgs $runtime $admissionArgs
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -777,13 +1008,19 @@ function Invoke-AwNativeSeedBackend {
                     '--headed-session-id', [string]$prepared.headed.session_id
                 )
                 $callbackEnvironment['AGENT_BRIDGE_SESSION_HOST_NONCE'] = $info.Environment['AGENT_BRIDGE_SESSION_HOST_NONCE']
+                $spawned = if ($canRecord) {
+                    Invoke-AwNativeSeedPhase $Root $spawnArgs -Runtime $runtime -Environment $callbackEnvironment
+                } else { $null }
+                $receiptUncertain = $receiptUncertain -or -not ($spawned -and $spawned.recorded -eq $true)
+            } else {
+                $spawned = if ($canRecord) {
+                    Invoke-AwNativeSeedPhase $Root $spawnArgs -Runtime $runtime -Environment $callbackEnvironment
+                } else { $null }
+                $receiptUncertain = $receiptUncertain -or -not ($spawned -and $spawned.recorded -eq $true)
             }
-            $spawned = if ($canRecord) {
-                Invoke-AwNativeSeedPhase $Root $spawnArgs -Runtime $runtime -Environment $callbackEnvironment
-            } else { $null }
-            $receiptUncertain = $receiptUncertain -or -not ($spawned -and $spawned.recorded -eq $true)
         } catch { $receiptUncertain = $true }
-        if ($headFence -and -not $receiptUncertain) {
+        if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+        if ($headFence -and (-not $receiptUncertain -or $isPreadmitted)) {
             $headFence.Dispose()
             $headFence = $null
         }
@@ -797,6 +1034,7 @@ function Invoke-AwNativeSeedBackend {
         if ($code -eq 0 -and $receiptUncertain) { return 3 }
         return $code
     } finally {
+        if ($sessionFence) { $sessionFence.Dispose() }
         if ($headFence) { $headFence.Dispose() }
         if ($listener) { $listener.Stop() }
         if ($consoleControl) {
@@ -804,5 +1042,9 @@ function Invoke-AwNativeSeedBackend {
             [GC]::KeepAlive($consoleControl.Callback)
         }
         if ($nativeChild) { $nativeChild.Dispose() } else { $process.Dispose() }
+    }
+    } finally {
+        if ($sessionFence) { $sessionFence.Dispose() }
+        if ($headFence) { $headFence.Dispose() }
     }
 }

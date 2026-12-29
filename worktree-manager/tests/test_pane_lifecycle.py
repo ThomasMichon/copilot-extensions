@@ -391,6 +391,30 @@ def test_registry_loss_is_not_confirmed_exit_delivery(tmp_path):
     }
 
 
+def test_async_start_reordered_after_fast_end_is_rejected_by_monotonic_tombstone(tmp_path):
+    # Fast exit arrives BEFORE async start completes -> records terminal tombstone
+    end_result = pane_lifecycle.admit(
+        "end", root=tmp_path, expected_installation=None,
+        project="example", worktree_id="worktree", mux_session="wt-worktree",
+        session_incarnation="$9:456", pane_id="%4", exit_code=1,
+        record_terminal_tombstone=True,
+    )
+    assert end_result["result"]["applied"] is True
+    assert end_result["result"]["reason"] == "terminal-tombstone"
+
+    # Delayed async start for the SAME incarnation must NEVER mark the dead pane live
+    start_result = pane_lifecycle.admit(
+        "start", root=tmp_path, expected_installation=None,
+        project="example", worktree_id="worktree", mux_session="wt-worktree",
+        session_incarnation="$9:456", pane_id="%4",
+        worktree_path=str(tmp_path), mux_bin="psmux",
+    )
+    assert start_result["result"] == {"applied": False, "reason": "incumbent-tombstone"}
+    stored = mappings.get_mapping("example", "worktree", root=tmp_path, strict=True)
+    assert stored is not None and stored["live"] is False
+    assert stored["observed_end"]["exit_code"] == 1
+
+
 def test_admitted_exit_publishes_tombstone_without_starting_a_monitor(tmp_path, monkeypatch):
     from worktree_manager import mux_daemon_live
 

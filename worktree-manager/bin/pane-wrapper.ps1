@@ -200,8 +200,56 @@ function Invoke-AwPaneBoundaryProcess {
     }
 }
 
+function Start-AwPaneBoundaryAsync {
+    param([string]$Action)
+    try {
+        if (-not [IO.Path]::IsPathRooted($awManagerRoot)) { return $false }
+        $version = [IO.File]::ReadAllText((Join-Path $awManagerRoot 'current-version')).Trim()
+        if ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}$') { return $false }
+        $slot = Join-Path (Join-Path $awManagerRoot 'versions') $version
+        $prefix = if (Test-Path -LiteralPath (Join-Path $slot 'application.json') -PathType Leaf) {
+            Join-Path $slot '.venv'
+        } else { $slot }
+        $python = Join-Path $prefix 'Scripts\python.exe'
+        $bootstrap = Join-Path $slot '.runtime-bootstrap\runtime_launcher.py'
+        foreach ($path in @($python, $bootstrap, (Join-Path $slot '.install-complete.json'))) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        }
+        $info = [Diagnostics.ProcessStartInfo]::new($python)
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        foreach ($name in @('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', '__PYVENV_LAUNCHER__',
+                             'GH_TOKEN', 'GITHUB_TOKEN', 'AGENT_WORKTREES_AHP_AUTH_TOKEN')) {
+            $null = $info.Environment.Remove($name)
+        }
+        $info.Environment['WORKTREE_MANAGER_ROOT'] = $awManagerRoot
+        foreach ($arg in @(
+            '-I', '-S', '-B', '-X', 'utf8', $bootstrap,
+            '-m', 'worktree_manager.pane_lifecycle', $Action,
+            '--contract-version', '1',
+            '--root', $awManagerRoot, '--project', $awProject, '--worktree-id', $awWt,
+            '--mux-session', $awMuxSession, '--session-incarnation', $awSessionIncarnation,
+            '--pane-id', $awNativePane,
+            '--worktree-path', $PWD.ProviderPath, '--mux-bin', $awPsmuxBin
+        )) { $info.ArgumentList.Add($arg) }
+        $proc = [Diagnostics.Process]::Start($info)
+        if ($proc) { $proc.Dispose(); return $true }
+    } catch {
+        try {
+            $errLine = ConvertTo-Json -Compress -InputObject @{
+                at = [DateTime]::UtcNow.ToString('o')
+                action = $Action
+                worktree_id = $awWt
+                error = $_.Exception.GetType().Name
+            }
+            [IO.File]::AppendAllText((Join-Path $awManagerRoot 'pane-notifier-errors.jsonl'), $errLine + "`n")
+        } catch {}
+    }
+    return $false
+}
+
 function Invoke-AwPaneBoundary {
-    param([string]$Action, [string]$Installation, [int]$ObservedExit = 0)
+    param([string]$Action, [string]$Installation, [int]$ObservedExit = 0, [switch]$RecordTerminalTombstone)
     try {
         if (-not [IO.Path]::IsPathRooted($awManagerRoot)) { return $null }
         $version = [IO.File]::ReadAllText((Join-Path $awManagerRoot 'current-version')).Trim()
@@ -226,9 +274,10 @@ function Invoke-AwPaneBoundary {
         if ($Action -eq 'start') {
             $boundaryArgs += @('--worktree-path', $PWD.ProviderPath, '--mux-bin', $awPsmuxBin)
         } else {
-            $boundaryArgs += @('--expected-installation', $Installation)
+            if ($Installation) { $boundaryArgs += @('--expected-installation', $Installation) }
             if ($Action -eq 'end') {
                 $boundaryArgs += @('--exit-code', "$ObservedExit", '--runtime', "$runtime")
+                if ($RecordTerminalTombstone) { $boundaryArgs += '--record-terminal-tombstone' }
                 if ($env:WORKTREE_LAUNCH_ID) { $boundaryArgs += @('--launch-id', $env:WORKTREE_LAUNCH_ID) }
             }
         }
@@ -247,6 +296,7 @@ function Invoke-AwPaneBoundary {
 $awSessionIncarnation = ''
 $awNativePane = ''
 $awBoundaryInstallation = ''
+$awBoundaryAsyncStarted = $false
 $awChildAttempted = $false
 if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBin) {
     $native = Invoke-AwPaneBoundaryProcess $awPsmuxBin @(
@@ -255,8 +305,8 @@ if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBi
     if ($native -and $native.Trim() -match '^(\$[0-9]+:[0-9]+)\|(%[0-9]+)$') {
         $awSessionIncarnation = $Matches[1]
         $awNativePane = $Matches[2]
-        $admitted = Invoke-AwPaneBoundary 'start'
-        if ($admitted) { $awBoundaryInstallation = $admitted.installation }
+        # Keep DB/mapping registration off the launch critical path; monotonic end tombstones win on fast exit.
+        $awBoundaryAsyncStarted = Start-AwPaneBoundaryAsync 'start'
     }
 }
 
@@ -582,7 +632,9 @@ if ($receiptPath -and (
 
 if ($awManagerRoot) {
     if ($awBoundaryInstallation) {
-        $null = Invoke-AwPaneBoundary 'end' $awBoundaryInstallation $exitCode
+        $null = Invoke-AwPaneBoundary 'end' $awBoundaryInstallation $exitCode -RecordTerminalTombstone
+    } elseif ($awBoundaryAsyncStarted -and $awSessionIncarnation -and $awNativePane) {
+        $null = Invoke-AwPaneBoundary 'end' '' $exitCode -RecordTerminalTombstone
     }
 } else {
 # Legacy callers retain their prior callbacks until migrated to copied shells.

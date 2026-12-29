@@ -309,6 +309,7 @@ def admit(
     worktree_path: str | None = None, mux_bin: str | None = None,
     exit_code: int | None = None,
     runtime: int | None = None, launch_id: str | None = None,
+    record_terminal_tombstone: bool = False,
 ) -> dict[str, Any]:
     identity = installation_identity(root)
     if expected_installation is not None and expected_installation != identity:
@@ -329,7 +330,7 @@ def admit(
             "panes": [{"pane_id": pane_id, "role": "cli", "live": True}],
         }, root)
     elif action in {"end", "cancel"}:
-        if expected_installation is None:
+        if expected_installation is None and not (action == "end" and record_terminal_tombstone):
             raise ValueError("Pane teardown requires its original installation")
         if action == "end" and type(exit_code) is not int:
             raise ValueError("Pane end requires its observed exit code")
@@ -345,6 +346,7 @@ def admit(
             project, worktree_id, mux_session=mux_session,
             session_incarnation=session_incarnation, pane_id=pane_id,
             exit_code=exit_code, root=root,
+            record_terminal_tombstone=record_terminal_tombstone,
         )
     else:
         raise ValueError("Unsupported pane lifecycle boundary")
@@ -412,6 +414,7 @@ def main() -> int:
     parser.add_argument("--exit-code", type=int)
     parser.add_argument("--runtime", type=int)
     parser.add_argument("--launch-id")
+    parser.add_argument("--record-terminal-tombstone", action="store_true")
     parser.add_argument("--shell", action="store_true")
     args = parser.parse_args()
     shell = vars(args).pop("shell")

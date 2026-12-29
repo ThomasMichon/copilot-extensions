@@ -411,6 +411,7 @@ class MuxMappingRegistry:
         mux_bin: str | None = None,
         pane_id: str | None = None,
         exit_code: int | None = None,
+        record_terminal_tombstone: bool = False,
     ) -> dict[str, Any]:
         """Tombstone (``live: false``) rather than delete a mapping entry
         (Copilot review finding): deleting it outright loses the
@@ -504,6 +505,34 @@ class MuxMappingRegistry:
                         )
                     )
                 if mismatch:
+                    if (
+                        record_terminal_tombstone
+                        and pane_id is not None
+                        and exit_code is not None
+                        and not current["live"]
+                        and mux_session
+                    ):
+                        tombstone = _normalize_mapping_entry(
+                            {
+                                "project": project,
+                                "worktree_id": worktree_id,
+                                "mux_session": mux_session,
+                                "mux_bin": mux_bin or current.get("mux_bin") or "(tombstone)",
+                                "session_incarnation": session_incarnation,
+                                "panes": [{"pane_id": pane_id, "role": "cli", "live": False}],
+                                "observed_end": {
+                                    "pane_id": pane_id,
+                                    "session_incarnation": session_incarnation,
+                                    "exit_code": exit_code,
+                                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                                },
+                                "mapping_revision": current["mapping_revision"] + 1,
+                                "live": False,
+                            }
+                        )
+                        entries[key] = tombstone
+                        self._write_all(entries)
+                        return {"applied": True, "reason": "terminal-tombstone"}
                     return {
                         "applied": False,
                         "reason": "session_mismatch",
@@ -529,6 +558,30 @@ class MuxMappingRegistry:
                         }
             if current is None:
                 if pane_id is not None:
+                    if record_terminal_tombstone and exit_code is not None and mux_session:
+                        # Monotonic end-before-start tombstone for async start notifiers:
+                        # ensures a delayed start cannot mark a dead pane live.
+                        tombstone = _normalize_mapping_entry(
+                            {
+                                "project": project,
+                                "worktree_id": worktree_id,
+                                "mux_session": mux_session,
+                                "mux_bin": mux_bin or "(tombstone)",
+                                "session_incarnation": session_incarnation,
+                                "panes": [{"pane_id": pane_id, "role": "cli", "live": False}],
+                                "observed_end": {
+                                    "pane_id": pane_id,
+                                    "session_incarnation": session_incarnation,
+                                    "exit_code": exit_code,
+                                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                                },
+                                "mapping_revision": mapping_revision if mapping_revision is not None else 1,
+                                "live": False,
+                            }
+                        )
+                        entries[key] = tombstone
+                        self._write_all(entries)
+                        return {"applied": True, "reason": "terminal-tombstone"}
                     return {"applied": False, "reason": "unconfirmed-absence"}
                 if mapping_revision is None:
                     return {"applied": True, "reason": "absent"}
@@ -694,6 +747,7 @@ def remove_mapping(
     session_incarnation: str | None = None,
     pane_id: str | None = None,
     exit_code: int | None = None,
+    record_terminal_tombstone: bool = False,
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Remove one worktree's mux mapping (see :meth:`MuxMappingRegistry.remove`)."""
@@ -706,6 +760,7 @@ def remove_mapping(
         session_incarnation=session_incarnation,
         pane_id=pane_id,
         exit_code=exit_code,
+        record_terminal_tombstone=record_terminal_tombstone,
     )
 
 

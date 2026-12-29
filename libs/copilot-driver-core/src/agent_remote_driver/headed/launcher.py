@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import subprocess
 import sys
 from typing import TYPE_CHECKING, Any, Callable, cast
@@ -38,54 +40,182 @@ if TYPE_CHECKING:
 
 BINDING_ENV = "COPILOT_DRIVER_HEADED_BINDING"
 CLIENT_ENV = "COPILOT_DRIVER_HEADED_CLIENT"
+PREADMITTED_MANIFEST_SCHEMA = "copilot-driver.headed-preadmitted-v1"
+_MANIFEST_MAX_BYTES = 65536
+
+
+def _regular_non_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _support_cache_key(archive: Path, source_hash: str, interpreter: str) -> dict[str, Any]:
+    interp_path = Path(interpreter).resolve()
+    info = interp_path.stat()
+    return {
+        "version": 1,
+        "source_hash": source_hash,
+        "archive_sha256": _sha256_file(archive),
+        "interpreter": str(interp_path),
+        "interpreter_sha256": _sha256_file(interp_path),
+        "interpreter_size": info.st_size,
+        "interpreter_mtime_ns": info.st_mtime_ns,
+        "protocol_version": protocol.PROTOCOL_VERSION,
+        "process_receipt": PROCESS_RECEIPT,
+    }
+
+
+def _support_verified_in_cache(cache_file: Path, expected_key: dict[str, Any]) -> bool:
+    if not _regular_non_symlink(cache_file):
+        return False
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data == expected_key
+
+
+def _write_support_cache(cache_file: Path, key: dict[str, Any]) -> None:
+    try:
+        tmp = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        tmp.write_text(json.dumps(key, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(tmp, cache_file)
+    except OSError:
+        pass
+
+
+def consume_preadmitted_manifest(
+    manifest_path: str | os.PathLike[str], *,
+    child_argv: list[str], session_id: str, cwd: str,
+    attempt_directory: str | os.PathLike[str],
+    state_file: str | os.PathLike[str],
+) -> dict[str, Any]:
+    """Consume and verify a one-shot pre-admitted headed launch handoff file."""
+    path = Path(manifest_path)
+    if not path.is_absolute() or not _regular_non_symlink(path):
+        raise ValueError("Pre-admitted headed launch handoff is missing or invalid")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_MANIFEST_MAX_BYTES + 1)
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if len(raw) > _MANIFEST_MAX_BYTES:
+        raise ValueError("Pre-admitted headed launch handoff exceeds its bound")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Pre-admitted headed launch handoff is malformed") from exc
+    if (
+        not isinstance(data, dict)
+        or set(data) != {
+            "schema", "version", "session_id", "cwd", "argv",
+            "attempt_directory", "state_file", "nonce", "parent_pid", "parent_birth",
+        }
+        or data["schema"] != PREADMITTED_MANIFEST_SCHEMA
+        or type(data["version"]) is not int or data["version"] != 1
+        or data["session_id"] != session_id
+        or data["argv"] != child_argv
+        or not isinstance(data["cwd"], str)
+        or str(Path(data["cwd"]).resolve()) != str(Path(cwd).resolve())
+        or not isinstance(data["attempt_directory"], str)
+        or str(Path(data["attempt_directory"]).resolve()) != str(Path(attempt_directory).resolve())
+        or not isinstance(data["state_file"], str)
+        or str(Path(data["state_file"]).resolve()) != str(Path(state_file).resolve())
+        or not isinstance(data["nonce"], str) or len(data["nonce"]) != 64
+        or any(ch not in "0123456789abcdef" for ch in data["nonce"])
+        or type(data["parent_pid"]) is not int or data["parent_pid"] != os.getppid()
+        or not isinstance(data["parent_birth"], str) or not data["parent_birth"]
+        or process_start_time(os.getppid()) != data["parent_birth"]
+    ):
+        raise ValueError("Pre-admitted headed launch handoff does not match this launch")
+    return data
 
 
 def prepare_headed_command(
     child_argv: list[str], *, session_id: str, attempt_directory: str | os.PathLike[str],
     state_file: str | os.PathLike[str], cwd: str,
+    bundle_cache_dir: str | os.PathLike[str] | None = None,
+    startup_manifest: str | os.PathLike[str] | None = None,
 ) -> list[str]:
-    """Retain the executing core under the caller's original attempt, not its venv."""
+    """Retain the executing core outside removable installation slots."""
     _native_request(child_argv, session_id)
     if not all(Path(path).is_absolute() for path in (attempt_directory, state_file, cwd)):
         raise ValueError("Headed execution requires absolute caller-owned paths")
+    if bundle_cache_dir is not None and not Path(bundle_cache_dir).is_absolute():
+        raise ValueError("Headed bundle cache directory must be absolute")
+    if startup_manifest is not None and not Path(startup_manifest).is_absolute():
+        raise ValueError("Headed startup manifest must be absolute")
     from agent_procutil._interpreter import physical_executable
     from ..session_host.bundle import build_session_host_bundle
 
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
     if interpreter is None:
         raise RuntimeError("Independent headed execution requires a physical base interpreter")
-    archive, _ = build_session_host_bundle(Path(attempt_directory) / "runtime")
+    bundle_dir = Path(bundle_cache_dir) if bundle_cache_dir is not None else (Path(attempt_directory) / "runtime")
+    archive, source_hash = build_session_host_bundle(bundle_dir)
     executable = [interpreter, "-I", "-S", str(archive)]
-    selected = subprocess.run(
-        [*executable, "--support-json"], capture_output=True, text=True, timeout=15,
-        **no_window_kwargs(),
-    )
+    support_cache = bundle_dir / f"session-host-{source_hash[:16]}.support.json"
+    cache_key: dict[str, Any] | None = None
     try:
-        support = json.loads(selected.stdout)
-        if (
-            selected.returncode != 0
-            or support.get("contract") != "agent-remote-driver.session-host"
-            or type(support.get("version")) is not int or support["version"] != 1
-            or type(support.get("protocol_version")) is not int
-            or support["protocol_version"] != protocol.PROTOCOL_VERSION
-            or any(
-                type(support.get(key)) is not list
-                or not all(type(item) is str for item in support[key])
-                or required not in support[key]
-                for key, required in (
-                    ("modes", "headed"), ("transports", "tcp-frame"), ("lifetime_policies", "cli"),
-                    ("startup_admission", "live-owner-v1"),
-                    ("headed_process_receipts", PROCESS_RECEIPT),
+        cache_key = _support_cache_key(archive, source_hash, interpreter)
+    except OSError:
+        cache_key = None
+    if cache_key is None or not _support_verified_in_cache(support_cache, cache_key):
+        selected = subprocess.run(
+            [*executable, "--support-json"], capture_output=True, text=True, timeout=15,
+            **no_window_kwargs(),
+        )
+        try:
+            support = json.loads(selected.stdout)
+            if (
+                selected.returncode != 0
+                or support.get("contract") != "agent-remote-driver.session-host"
+                or type(support.get("version")) is not int or support["version"] != 1
+                or type(support.get("protocol_version")) is not int
+                or support["protocol_version"] != protocol.PROTOCOL_VERSION
+                or any(
+                    type(support.get(key)) is not list
+                    or not all(type(item) is str for item in support[key])
+                    or required not in support[key]
+                    for key, required in (
+                        ("modes", "headed"), ("transports", "tcp-frame"), ("lifetime_policies", "cli"),
+                        ("startup_admission", "live-owner-v1"),
+                        ("headed_process_receipts", PROCESS_RECEIPT),
+                    )
                 )
-            )
-        ):
-            raise ValueError("unsupported selected headed core")
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
-        raise RuntimeError("Selected core does not support headed execution") from error
+            ):
+                raise ValueError("unsupported selected headed core")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise RuntimeError("Selected core does not support headed execution") from error
+        if cache_key is not None:
+            _write_support_cache(support_cache, cache_key)
+    manifest_args = ["--startup-manifest", str(startup_manifest)] if startup_manifest is not None else []
     return [
         *executable, "--mode", "headed", "--session-id", session_id,
         "--attempt-directory", str(attempt_directory), "--state-file", str(state_file),
-        "--cwd", cwd, "--", *child_argv,
+        "--cwd", cwd, *manifest_args, "--", *child_argv,
     ]
 
 
@@ -332,6 +462,7 @@ async def run_headed(
     before_exec: Callable[[], None] | None = None,
     auth_wait: dict[str, Any] | None = None,
     native_handoff: WindowsNativeHandoff | None = None,
+    startup_manifest: str | os.PathLike[str] | None = None,
 ) -> int:
     """Run legacy headed execution, or an explicitly source-authorized receiver."""
     if native_handoff is not None:
@@ -342,11 +473,14 @@ async def run_headed(
             or os.name != "nt" or auth_wait is not None
         ):
             raise ValueError("Native handoff requires the Windows non-auth headed creation owner")
+    if startup_manifest is not None and auth_wait is not None:
+        raise ValueError("Pre-admitted startup manifest cannot be combined with auth-wait")
     arguments: dict[str, Any] = dict(
         session_id=session_id, attempt_directory=attempt_directory, state_file=state_file,
         cwd=cwd, env=env, port=port, ws_port=ws_port, nonce=nonce,
         policy_context=policy_context, before_exec=before_exec,
         native_handoff=native_handoff,
+        startup_manifest=startup_manifest,
     )
     if auth_wait is None:
         return await _run_headed_once(child_argv, **arguments)
@@ -412,11 +546,19 @@ async def _run_headed_once(
     before_exec: Callable[[], None] | None = None, auth_receiver: AuthWaitReceiver | None = None,
     auth_resume: bool = False,
     native_handoff: WindowsNativeHandoff | None = None,
+    startup_manifest: str | os.PathLike[str] | None = None,
 ) -> int:
     startup_prompt = _native_request(child_argv, session_id)
     cwd = str(Path(cwd or os.getcwd()).resolve())
     if not 0 <= port <= 65535 or ws_port is not None and not 0 <= ws_port <= 65535:
         raise ValueError("Headed execution requires valid loopback ports")
+    preadmitted: dict[str, Any] | None = None
+    if startup_manifest is not None and not auth_resume:
+        preadmitted = consume_preadmitted_manifest(
+            startup_manifest, child_argv=child_argv, session_id=session_id, cwd=cwd,
+            attempt_directory=attempt_directory, state_file=state_file,
+        )
+        nonce = nonce or str(preadmitted["nonce"])
     _require_receiving_policy(cwd, policy_context)
     if ws_port is not None:
         from ..session_host.ws_transport import WebSocketTransport
@@ -446,7 +588,7 @@ async def _run_headed_once(
         child_env[CONNECTOR_ENV] = json.dumps({
             **connector, "connectorPluginRoot": connector["driverPluginRoot"] if global_connector else str(plugin),
         })
-    startup_context = None if auth_resume else child_env.get(_STARTUP_ENV)
+    startup_context = None if (auth_resume or preadmitted is not None) else child_env.get(_STARTUP_ENV)
     if not auth_resume and child_env.get(_ACQUISITION_ENV) is not None and before_exec is None:
         raise ValueError("Original launch context requires its receiving owner")
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None

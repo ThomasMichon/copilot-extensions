@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import struct
@@ -21,6 +22,16 @@ CONTEXT_ENV = "AGENT_DRIVER_STARTUP_ADMISSION"
 _LIMIT = 1024 * 1024
 _REASON_LIMIT = 512
 _STARTUP_COMMITTED = b"\x01"
+_LOCAL_PATH_PATTERN = re.compile(
+    r"(?:[A-Za-z]:\\[^\s'\",;)]+|\\\\[^\s'\",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\s'\",;)]+)"
+)
+
+
+def sanitize_refusal_reason(text: str) -> str:
+    """Return a bounded, single-line refusal reason without local path identifiers."""
+    scrubbed = _LOCAL_PATH_PATTERN.sub("<local-path>", text)
+    compact = " ".join(scrubbed.split())
+    return compact if len(compact) <= _REASON_LIMIT else compact[: _REASON_LIMIT - 3] + "..."
 
 
 def prepare_private_startup_platform() -> None:
@@ -151,14 +162,15 @@ async def finish_host_tasks(
 
 
 def _bounded(text: str) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= _REASON_LIMIT else text[: _REASON_LIMIT - 3] + "..."
+    return sanitize_refusal_reason(text)
 
 
 def refusal_reason(exc: BaseException) -> str:
     """A bounded, single-line description of why the caller refused admission."""
     message = str(exc)
-    return _bounded(f"{type(exc).__name__}: {message}" if message else type(exc).__name__)
+    return sanitize_refusal_reason(
+        f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    )
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

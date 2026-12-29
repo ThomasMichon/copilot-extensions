@@ -716,3 +716,128 @@ async def test_run_headed_self_admits_despite_leaked_foreign_daemon_instance(
     assert all(key.upper() != INSTANCE_ENV for key in spawned_env)
     assert all(key.upper() != REGISTRY_ENV for key in spawned_env)
 
+
+def test_prepare_headed_command_caches_bundle_and_support_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    attempt1 = tmp_path / "attempt1"
+    attempt2 = tmp_path / "attempt2"
+    state1 = attempt1 / "headed.json"
+    state2 = attempt2 / "headed.json"
+    support_calls = 0
+    real_run = subprocess.run
+
+    def counting_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal support_calls
+        if args and isinstance(args[0], list) and "--support-json" in args[0]:
+            support_calls += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting_run)
+    cmd1 = launcher.prepare_headed_command(
+        ["copilot", "--session-id", "sess-cache-1"],
+        session_id="sess-cache-1",
+        attempt_directory=attempt1,
+        state_file=state1,
+        cwd=str(tmp_path),
+        bundle_cache_dir=cache_dir,
+    )
+    assert support_calls == 1
+
+    cmd2 = launcher.prepare_headed_command(
+        ["copilot", "--session-id", "sess-cache-2"],
+        session_id="sess-cache-2",
+        attempt_directory=attempt2,
+        state_file=state2,
+        cwd=str(tmp_path),
+        bundle_cache_dir=cache_dir,
+    )
+    # Warm second call reuses verified bundle and skips redundant --support-json spawn
+    assert support_calls == 1
+    assert cmd1[3] == cmd2[3]
+
+
+@pytest.mark.asyncio
+async def test_preadmitted_startup_manifest_consumes_once_binds_nonce_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_remote_driver.session_host.startup_admission import sanitize_refusal_reason
+
+    assert "<local-path>" in sanitize_refusal_reason(r"Failed reading C:\Users\alice\work\wt.yaml")
+    assert "alice" not in sanitize_refusal_reason(r"Failed reading C:\Users\alice\work\wt.yaml")
+
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    state_file = attempt / "headed.json"
+    manifest = attempt / "preadmitted.json"
+    nonce = "a" * 64
+    parent_birth = process_start_time(os.getppid())
+    assert parent_birth is not None
+    payload = {
+        "schema": launcher.PREADMITTED_MANIFEST_SCHEMA,
+        "version": 1,
+        "session_id": "sess-preadmit",
+        "cwd": str(tmp_path),
+        "argv": ["native", "--session-id", "sess-preadmit"],
+        "attempt_directory": str(attempt),
+        "state_file": str(state_file),
+        "nonce": nonce,
+        "parent_pid": os.getppid(),
+        "parent_birth": parent_birth,
+    }
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    class InstantChild:
+        pid = os.getpid()
+
+        def poll(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(launcher, "_require_receiving_policy", Mock())
+    monkeypatch.setattr(launcher, "contained_test_mode", lambda: True)
+    monkeypatch.setattr(
+        launcher, "StartupAdmissionClient",
+        lambda *_a, **_k: pytest.fail("preadmitted launch must not open TCP StartupAdmissionClient"),
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: InstantChild())
+
+    code = await launcher.run_headed(
+        ["native", "--session-id", "sess-preadmit"],
+        session_id="sess-preadmit",
+        attempt_directory=attempt,
+        state_file=state_file,
+        cwd=str(tmp_path),
+        startup_manifest=manifest,
+    )
+    assert code == 0
+    # One-shot: manifest is unlinked on consumption; replay fails closed
+    assert not manifest.exists()
+    with pytest.raises(ValueError, match="missing or invalid"):
+        await launcher.run_headed(
+            ["native", "--session-id", "sess-preadmit"],
+            session_id="sess-preadmit",
+            attempt_directory=attempt,
+            state_file=state_file,
+            cwd=str(tmp_path),
+            startup_manifest=manifest,
+        )
+
+    # Mismatched argv fails closed before spawn
+    bad_manifest = attempt / "bad.json"
+    bad_manifest.write_text(json.dumps({**payload, "argv": ["native", "--session-id", "other"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match"):
+        await launcher.run_headed(
+            ["native", "--session-id", "sess-preadmit"],
+            session_id="sess-preadmit",
+            attempt_directory=attempt,
+            state_file=state_file,
+            cwd=str(tmp_path),
+            startup_manifest=bad_manifest,
+        )
+
+
