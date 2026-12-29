@@ -134,6 +134,15 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
     repo = Path(__file__).resolve().parents[3]
     renderer = slot / "runtime_application_binstubs.py"
     shutil.copyfile(repo / "libs/installer-engine/runtime_application_binstubs.py", renderer)
+    retained = slot / ".runtime-bootstrap"
+    shutil.copytree(repo / "libs/versioned-runtime", retained, ignore=shutil.ignore_patterns("__pycache__"))
+    (retained / "versioned_runtime.py").chmod(0o644)
+    marker = slot / ".install-complete.json"
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
+    python = prefix / "bin/python"
+    python.parent.mkdir()
+    python.write_text("#!/bin/sh\nexit 1\n")
+    python.chmod(0o700)
     for path in (
         suite / "install-footprint", root / "current-version", slot / "application.json", renderer,
     ):
@@ -149,7 +158,6 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
             "runtime": {"version": version, "root": str(slot)},
         }))
         helper = slot / ".runtime-bootstrap/_short_runtime_slot.py"
-        helper.parent.mkdir()
         shutil.copyfile(repo / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py", helper)
         helper.chmod(0o644)
         bootstrap = Path(sys.executable).resolve(strict=True)
@@ -170,9 +178,19 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
     check_path = boot._check_path
     monkeypatch.setattr(boot, "_check_path", lambda path: None)
     monkeypatch.setattr(boot, "effective_config_dir", lambda: root)
-    python = prefix / "bin/python"
-    monkeypatch.setattr(boot, "_usable_slot_python", lambda root, generation: python if generation == version else None)
+    with pytest.raises(ValueError, match="executable selected Bridge command"):
+        boot._selected_launcher(tmp_path)
+    entry = slot / "agent-bridge.sh"
+    entry.write_text("#!/bin/sh\nexit 1\n")
+    entry.chmod(0o600)
+    with pytest.raises(ValueError, match="executable selected Bridge command"):
+        boot._selected_launcher(tmp_path)
+    entry.chmod(0o700)
     assert boot._selected_launcher(tmp_path) == (root, launcher)
+    marker.write_text(json.dumps({"version": "stale", "completed_at": "fixture", "pid": 1}))
+    with pytest.raises(ValueError, match="complete current generation"):
+        boot._selected_launcher(tmp_path)
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
     changed = short_helper if short else launcher
     changed.write_text("#!/bin/sh\nexit 0\n")
     with pytest.raises(ValueError, match="not the selected application publication"):

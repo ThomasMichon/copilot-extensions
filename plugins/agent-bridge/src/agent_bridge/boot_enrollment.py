@@ -73,11 +73,24 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
     if identity is None or Path(identity[1]) != slot or Path(identity[2]) != root:
         raise ValueError("Boot enrollment requires the selected runtime slot")
     generation = identity[0]
-    if (
-        _owner_file(root / "current-version").decode("utf-8-sig").strip() != generation
-        or _usable_slot_python(root, generation) != slot / ".venv/bin/python"
-    ):
+    if _owner_file(root / "current-version").decode("utf-8-sig").strip() != generation:
         raise ValueError("Boot enrollment requires a complete current generation")
+    short = is_short_runtime_name(slot.name)
+    python = slot / ".venv/bin/python"
+    if short:
+        retained = slot / ".runtime-bootstrap"
+        _check_path(retained)
+        owner = retained / "versioned_runtime.py"
+        _owner_file(owner)
+        complete = runpy.run_path(str(owner)).get("_complete_at")
+        completed = callable(complete) and complete(slot, generation)
+    else:
+        completed = _usable_slot_python(root, generation) == python
+    if not completed or not os.access(python, os.X_OK):
+        raise ValueError("Boot enrollment requires a complete current generation")
+    entry = slot / "agent-bridge.sh"
+    if not os.access(entry, os.X_OK) or not _owner_file(entry):
+        raise ValueError("Boot enrollment requires an executable selected Bridge command")
     record = json.loads(_owner_file(slot / "application.json"))
     if record.get("name") != "agent-bridge" or "agent-bridge" not in record.get("commands", []):
         raise ValueError("Bridge publication does not own the global command")
@@ -88,7 +101,7 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
     _check_path(launcher.parent)
     selector: dict[str, tuple[Path, str]] = {}
     names = [launcher.name]
-    if is_short_runtime_name(slot.name):
+    if short:
         base = getattr(sys, "_base_executable", None)
         if not isinstance(base, str) or not base:
             raise ValueError("Short Bridge publication requires its fixed bootstrap")
