@@ -8,6 +8,7 @@ import os
 import runpy
 import shlex
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ from ._peer_launch import _vault_service_suffix
 from .source_start import require_selected_slot
 
 UNIT = "agent-vault.service"
+_SYSTEMD_TIMEOUT = 30
 _HISTORICAL_ENV = frozenset({
     "PYTHONUTF8", "AGENT_VAULT_HOME", "AGENT_VAULT_RUN_DIR", "AGENT_VAULT_CORE_RUN_DIR",
     "AGENT_VAULT_CACHE_DIR", "AGENT_VAULT_SOCKET", "AGENT_VAULT_PID", "AGENT_VAULT_LOG",
@@ -103,6 +105,7 @@ def _selected(home: Path) -> tuple[Path, Path]:
     _read(renderer)
     generate = runpy.run_path(str(renderer))["global_binstubs"]
     launcher = home / ".local/bin/agent-vault"
+    _directory(launcher.parent)
     selector: dict[str, tuple[Path, str]] = {}
     names = [launcher.name]
     if is_short_runtime_name(slot.name):
@@ -124,9 +127,12 @@ def _selected(home: Path) -> tuple[Path, Path]:
 
 
 def _native(*argv: str) -> str:
-    result = run_caller_owned(
-        list(argv), timeout=30, max_stdout_bytes=8192, max_stderr_bytes=8192,
-    )
+    try:
+        result = run_caller_owned(
+            list(argv), timeout=_SYSTEMD_TIMEOUT, max_stdout_bytes=8192, max_stderr_bytes=8192,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{' '.join(argv[:3])} exceeded its {_SYSTEMD_TIMEOUT}-second deadline") from error
     if result.returncode or (argv[0] == "systemd-analyze" and result.stderr.strip()):
         raise ValueError(f"{' '.join(argv[:3])} failed: {result.stderr.strip()}")
     stdout = result.stdout

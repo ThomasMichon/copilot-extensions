@@ -6,6 +6,7 @@ import os
 import runpy
 import shlex
 import shutil
+import subprocess
 import sys
 from collections.abc import Sequence
 from importlib import import_module
@@ -279,10 +280,18 @@ def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setattr(config, "home_dir", lambda: root)
     monkeypatch.setattr(boot, "require_selected_slot", lambda: None)
+    check_directory = boot._directory
     monkeypatch.setattr(boot, "_directory", lambda _path: None)
     assert boot._selected(tmp_path) == (root, launcher)
     selector.write_text("not the published reader\n")
     with pytest.raises(ValueError, match="does not match the selected application"):
+        boot._selected(tmp_path)
+    selector.write_text(publication[selector.name])
+    launcher.parent.chmod(0o775)
+    monkeypatch.setattr(
+        boot, "_directory", lambda path: check_directory(path) if path == launcher.parent else None,
+    )
+    with pytest.raises(ValueError, match="not account controlled"):
         boot._selected(tmp_path)
 
 
@@ -309,3 +318,15 @@ def test_cli_routes_preview_and_boot_entrypoint(
         {"dry_run": True, "expect_sha256": "fixture"},
         {"source": "/example/config", "native_default": True},
     ]
+
+
+def test_cli_reports_native_timeout_as_an_enrollment_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def stalled(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("systemctl", 30)
+
+    monkeypatch.setattr(boot, "run_caller_owned", stalled)
+    monkeypatch.setattr(boot, "enroll", lambda **_kw: boot._native("systemctl", "--user", "show"))
+    assert cli._main(["enroll-boot", "--dry-run"]) == 1
+    assert "Vault boot enrollment refused: systemctl --user show exceeded its 30-second deadline" in capsys.readouterr().err
