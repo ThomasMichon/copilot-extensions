@@ -2337,7 +2337,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 if is_scoped(res):
                     if res.get("state") == SpawnState.SETTLED:
                         retry_scoped_cleanup(self, res)
-                    elif self._fence_terminal_startup(res, task):
+                    elif self._script_scope_verdict(res, 0, None) == _tracking().GONE and (
+                        self._fence_terminal_startup(res, task)
+                    ):
                         settled += int(settle_scoped(self, res, detail=self._completion_detail(task)))
                     continue
                 conclusion_claim_token: str | None = None

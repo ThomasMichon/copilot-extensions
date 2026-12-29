@@ -233,11 +233,12 @@ def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
 
 
 @pytest.mark.parametrize("release_first", [False, True])
+@pytest.mark.parametrize("foreign_stage", [False, True])
 def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_first: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_first: bool, foreign_stage: bool,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
-    task = queue.create("controlled script worker")
+    task = queue.create("controlled script worker", exclusive_key="fixture:exclusive")
     reservation, _ = queue.reserve_spawn(task.id)
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     folder = tmp_path / "run" / "script-worker-scopes" / ("b" * 32)
@@ -250,6 +251,12 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
     }
     receipt.write_text(json.dumps({"binding": scope}), encoding="utf-8")
     receipt.chmod(0o600)
+    if release_first:
+        # A crash can leave the staging hardlink after started.json is visible.
+        os.link(receipt, folder / ".started-interrupted")
+    foreign = folder / ".started-unrelated"
+    if foreign_stage:
+        foreign.write_text("not the started receipt", encoding="utf-8")
     handle = spawn_script_body._encode_script_body_handle(
         "script-1", 0, None, task_file=str(task_file), scope=scope,
     )
@@ -278,12 +285,10 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
         assert spawn_script_body.complete_proved_script_startups(sup) == 1
         assert sup.release_requested_bodies() == 0
     else:
-        assert sup.reconcile() == 1
+        assert sup.reconcile() == 0
     current = queue.get_reservation(reservation.key)
     assert current is not None
-    assert current.state == (SpawnState.RELEASING if release_first else SpawnState.SETTLED)
-    if not release_first:
-        assert current.conclusion_state == "pending"
+    assert current.state == (SpawnState.RELEASING if release_first else SpawnState.SPAWNED)
     assert receipt.exists() and task_file.exists()
 
     sup = replacement()
@@ -291,6 +296,9 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
     sup.reconcile()
     assert sup.release_requested_bodies() == 0
     assert receipt.exists()
+    contender = queue.create("another task", exclusive_key="fixture:exclusive")
+    incumbent, reserved = queue.reserve_spawn(contender.id)
+    assert not reserved and incumbent.key == reservation.key
     status = "gone"
     if release_first:
         assert sup.release_requested_bodies() == 1
@@ -298,7 +306,14 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
         sup.reconcile()
     current = queue.get_reservation(reservation.key)
     assert current is not None and current.state == SpawnState.SETTLED
-    assert current.conclusion_state == "complete" and not folder.exists()
+    if foreign_stage:
+        assert current.conclusion_state == "pending"
+        assert foreign.read_text(encoding="utf-8") == "not the started receipt"
+        assert receipt.is_file() and task_file.is_file()
+    else:
+        assert current.conclusion_state == "complete" and not folder.exists()
+    _, reserved = queue.reserve_spawn(contender.id)
+    assert reserved
 
 
 def test_scoped_cleanup_rotates_past_newer_unknown_workers(
@@ -307,6 +322,9 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
     queue = TaskQueue(tmp_path / "tasks.db")
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     receipts: list[Path] = []
+    from agent_dispatch import script_scope_settlement
+
+    pending = getattr(script_scope_settlement, "_DETAIL")
     for index in range(12):
         task = queue.create(f"controlled script worker {index}")
         reservation, _ = queue.reserve_spawn(task.id, now=1000 + index)
@@ -330,6 +348,10 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
         queue.claim_one("script-1", repo=TEST_REPO, task_id=task.id)
         queue.start(task.id, "script-1")
         queue.complete(task.id, "script-1")
+        # Retained rows from interrupted cleanup after settlement.
+        queue.settle_spawn(
+            reservation.key, conclusion_state="pending", conclusion_detail=pending,
+        )
     gone = False
 
     def verdict(path: Path, _: object) -> str:
@@ -340,7 +362,6 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
         cast(DispatchClient, QueueBackedClient(queue)),
         spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
     )
-    assert sup.reconcile() == len(receipts)
     gone = True
     assert sup.reconcile() == 0 and all(path.exists() for path in receipts)
     assert sup.reconcile() == 0 and not receipts[0].exists()

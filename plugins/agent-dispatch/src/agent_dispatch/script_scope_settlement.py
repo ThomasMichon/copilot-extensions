@@ -53,7 +53,7 @@ def is_scoped(row: dict[str, Any]) -> bool:
 
 
 def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
-    from .script_scope_worker import _directory, verdict
+    from .script_scope_worker import _directory, sync_scope_dir, verdict
 
     receipt = path.parent / "started.json"
     try:
@@ -61,9 +61,25 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
             folder = _directory(path)
             if verdict(path, scope) != "gone":
                 return False
+            receipt_id = receipt.lstat()
+            staged = []
+            for entry in folder.iterdir():
+                if entry in {path, receipt}:
+                    continue
+                if (not entry.name.startswith(".started-")
+                        or not os.path.samestat(entry.lstat(), receipt_id)):
+                    return False
+                staged.append(entry)
+            for entry in staged:
+                if not os.path.samestat(entry.lstat(), receipt_id):
+                    return False
+                entry.unlink()
+            sync_scope_dir(folder)
             path.unlink(missing_ok=True)
+            sync_scope_dir(folder)
             receipt.unlink()
             folder.rmdir()
+            sync_scope_dir(folder.parent)
         elif not os.path.lexists(path):
             if os.path.lexists(path.parent):
                 _directory(path).rmdir()
@@ -105,7 +121,9 @@ def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
 def settle_scoped(
     owner: Supervisor, row: dict[str, Any], *, detail: str, release_requested: bool = False,
 ) -> bool:
-    if _binding(row) is None:
+    if _binding(row) is None or (
+        script_body_verdict(row["session_handle"], 0, None, lambda *_: "unknown") != "gone"
+    ):
         return False
     try:
         settled = owner.client.settle_spawn(
