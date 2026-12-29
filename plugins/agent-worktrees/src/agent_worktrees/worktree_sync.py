@@ -277,7 +277,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                 if progress is not None:
                     progress.stage("Inspecting and synchronizing worktree")
                 drift_blocked = False
-                if getattr(args, "paired", False) and fetch_verified:
+                if getattr(args, "paired", False):
                     from . import worktree_git_facts
 
                     raw_info = git_ops.classify_worktree(

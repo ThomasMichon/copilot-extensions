@@ -882,22 +882,51 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     assert payload["reason"] == "fetch-failed"
     assert "network unreachable" in str(payload["fetch_error"])
 
-    # When no remote is configured, unpaired sync MUST NOT emit fetch_verified=True.
+    # When no remote is configured on a drifted unpaired worktree, branch-identity
+    # guard MUST still refuse BEFORE _sync_one_record can mutate Git.
     captured.clear()
+    called_sync_one: list[object] = []
     monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: False)
+
+    def _unexpected_sync_one(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        called_sync_one.append(True)
+        return {"worktree_id": "wt-unpaired", "updated": True, "reason": "updated"}
+
+    core_mod = worktree_ops_cli._core()
+    monkeypatch.setattr(worktree_ops_cli, "_sync_one_record", _unexpected_sync_one)
+    monkeypatch.setattr(core_mod, "_sync_one_record", _unexpected_sync_one)
+    rc_no_remote_drift = worktree_sync.cmd_sync(args)
+    assert rc_no_remote_drift == 1
+    assert called_sync_one == []
+    assert len(captured) == 1
+    assert captured[0]["ok"] is False and captured[0]["reason"] == "branch-drift"
+
+    # When no remote is configured and branch identity matches, unpaired sync
+    # MUST NOT emit fetch_verified=True.
+    captured.clear()
     monkeypatch.setattr(
-        worktree_ops_cli,
-        "_sync_one_record",
-        lambda _rec, _repo, _active: {"worktree_id": "wt-unpaired", "updated": False, "reason": "up-to-date", "behind": 0},
+        git_ops,
+        "classify_worktree",
+        lambda *_a, **_kw: SimpleNamespace(current_branch="worktree/wt-unpaired", branch_drift=False, behind=0),
     )
+    monkeypatch.setattr(
+        worktree_git_facts,
+        "apply_tracking_override",
+        lambda _rec, raw: raw,
+    )
+    def _up_to_date(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"worktree_id": "wt-unpaired", "updated": False, "reason": "up-to-date", "behind": 0}
+
+    monkeypatch.setattr(worktree_ops_cli, "_sync_one_record", _up_to_date)
+    monkeypatch.setattr(core_mod, "_sync_one_record", _up_to_date)
     rc_no_remote = worktree_sync.cmd_sync(args)
     assert rc_no_remote == 0
     assert len(captured) == 1
     assert captured[0].get("fetch_verified") is not True
 
-    # When branch drift is detected on an unpaired worktree, refuse BEFORE mutating Git!
+    # When branch drift is detected on an unpaired worktree with a remote, refuse BEFORE mutating Git!
     captured.clear()
-    called_sync_one: list[object] = []
+    called_sync_one.clear()
     monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: True)
     monkeypatch.setattr(git_ops, "fetch", lambda _r, cwd=None: None)
     monkeypatch.setattr(
@@ -905,16 +934,8 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
         "classify_worktree",
         lambda *_a, **_kw: SimpleNamespace(current_branch="other-branch", branch_drift=True, behind=2),
     )
-    monkeypatch.setattr(
-        worktree_git_facts,
-        "apply_tracking_override",
-        lambda _rec, raw: raw,
-    )
-    def _unexpected_sync_one(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        called_sync_one.append(True)
-        return {"worktree_id": "wt-unpaired", "updated": True, "reason": "updated"}
-
     monkeypatch.setattr(worktree_ops_cli, "_sync_one_record", _unexpected_sync_one)
+    monkeypatch.setattr(core_mod, "_sync_one_record", _unexpected_sync_one)
     rc_drift = worktree_sync.cmd_sync(args)
     assert rc_drift == 1
     assert called_sync_one == []
