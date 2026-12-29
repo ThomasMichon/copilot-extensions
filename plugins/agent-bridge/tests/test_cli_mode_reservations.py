@@ -1048,7 +1048,7 @@ def test_a_concurrent_deregister_cannot_split_a_rollover(
     def race(
         conn: sqlite3.Connection, worktree_id: str, session_id: str, *,
         now: float, existing_conversation: bool = False,
-    ) -> str | None:
+    ) -> db_live_session_aliases._FoldedPredecessor | None:
         assert (worktree_id, session_id) == ("wt-R", "resumed")
         assert conn.in_transaction
         ids = "SELECT session_id FROM live_sessions ORDER BY session_id"

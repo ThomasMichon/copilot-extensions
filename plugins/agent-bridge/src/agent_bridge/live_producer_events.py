@@ -34,11 +34,13 @@ class ProducerPin:
     registered_at: float
 
     @classmethod
-    def from_registration(cls, row: dict[str, Any]) -> ProducerPin | None:
+    def from_registration(
+        cls, row: dict[str, Any], *, require_live: bool = True,
+    ) -> ProducerPin | None:
         sid, pid = row.get("session_id"), row.get("pid")
         start, registered = row.get("process_started_at"), row.get("registered_at")
         if (
-            row.get("status") == "live"
+            (not require_live or row.get("status") == "live")
             and isinstance(sid, str)
             and isinstance(pid, int)
             and isinstance(start, (int, float))
@@ -71,6 +73,18 @@ class ProducerPin:
             return None
         new = replace(self, session_id=session_id)
         return new if new.matches(db.get_live_session_exact(session_id)) else None
+
+
+@dataclass(frozen=True)
+class ProducerFold:
+    """Exact pre-fold registrations from the transaction that joined them."""
+
+    predecessor: ProducerPin
+    successor: ProducerPin
+
+    @property
+    def destination(self) -> ProducerPin:
+        return replace(self.successor, registered_at=self.predecessor.registered_at)
 
 
 @dataclass(frozen=True)
@@ -124,26 +138,46 @@ class ProducerTurnEvidence:
             return True
         return False
 
-    def rebind_alias(self, old_id: str, pin: ProducerPin) -> None:
-        """The durable CLI rename keeps its exact process and registration epoch."""
-        if old_id == pin.session_id:
-            return
+    def rebind_alias(self, db: Database, fold: ProducerFold) -> None:
+        pin = fold.destination
         with self._lock:
-            previous = self._watermarks.get(old_id)
-            if previous is None or previous[0].parameters()[1:] != pin.parameters()[1:]:
+            row = db.get_live_session_exact(pin.session_id)
+            if row is None or not pin.matches(row):
                 return
-            evidence = previous[1]
-            current = self._watermarks.get(pin.session_id)
-            if current is not None and current[0] == pin:
-                new = current[1]
-                stamps = (evidence.watermark, new.watermark)
-                evidence = _TurnEvidence(
-                    watermark=max((stamp for stamp in stamps if stamp is not None), default=None),
-                    tools=evidence.tools.merge(new.tools, cap=_MAX_OPEN_TOOLS),
-                    projection=evidence.projection if evidence.projection == new.projection else None,
-                )
-            del self._watermarks[old_id]
+            histories = []
+            for prior in (fold.successor, fold.predecessor):
+                entry = self._watermarks.get(prior.session_id)
+                if entry is not None and (entry[0] == prior or entry[0] == pin):
+                    histories.append(entry[1])
+                    del self._watermarks[prior.session_id]
+            if not histories:
+                return
+            evidence = replace(histories[0])
+            if len(histories) == 2:
+                other = histories[1]
+                stamps = (evidence.watermark, other.watermark)
+                evidence.watermark = max((stamp for stamp in stamps if stamp is not None), default=None)
+                evidence.tools = evidence.tools.merge(other.tools, cap=_MAX_OPEN_TOOLS)
+            evidence.projection = next(
+                (p for history in histories if (p := history.projection) is not None
+                 and (p.state, p.activity) == (row["turn_state"], row["last_activity_at"])),
+                None,
+            )
+            self._reproject(db, pin, evidence)
             self._remember(pin, evidence)
+
+    @staticmethod
+    def _reproject(db: Database, pin: ProducerPin, evidence: _TurnEvidence) -> None:
+        projection = evidence.projection
+        if projection is None:
+            return
+        new = evidence.project(projection.signal)
+        if new != projection.state and db.execute_write(
+            f"UPDATE live_sessions SET turn_state=? WHERE {_PIN_WHERE} "
+            "AND last_activity_at IS ? AND turn_state IS ?",
+            (new, *pin.parameters(), projection.activity, projection.state),
+        ).rowcount == 1:
+            evidence.projection = replace(projection, state=new)
 
     def note_legacy_open_tool(self, db: Database, pin: ProducerPin) -> None:
         with self._lock:
@@ -248,15 +282,8 @@ class ProducerTurnEvidence:
                     completed = stamp
             if not observed:
                 if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
-                    projection = evidence.projection
-                    if not alias_only and not replay and projection is not None:
-                        new = evidence.project(projection.signal)
-                        if new != projection.state and db.execute_write(
-                            f"UPDATE live_sessions SET turn_state=? WHERE {_PIN_WHERE} "
-                            "AND last_activity_at IS ? AND turn_state IS ?",
-                            (new, *pin.parameters(), projection.activity, projection.state),
-                        ).rowcount == 1:
-                            evidence.projection = replace(projection, state=new)
+                    if not alias_only and not replay:
+                        self._reproject(db, pin, evidence)
                     self._remember(pin, evidence)
                 return
             projection = _Projection(state, activity, evidence.project(state))

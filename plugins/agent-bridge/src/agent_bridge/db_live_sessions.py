@@ -24,6 +24,7 @@ from .served_live_sessions import note_served
 
 if TYPE_CHECKING:
     from .db import Database
+    from .live_producer_events import ProducerFold
 
 LIVE_MESSAGE_DELIVERIES = {"queue", "steer", "interrupt"}
 
@@ -59,7 +60,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         driven_by: str | None = None, venue: str | None = None,
         process_started_at: float | None = None, clear_targeting_metadata: bool = False,
         local_machine: str | None = None, expected_head_session_id: str | None = None,
-        head_lookup: Any = None,
+        head_lookup: Any = None, producer_folds: list[ProducerFold] | None = None,
     ) -> str:
         """Insert or refresh a live interactive-session registration (upsert).
 
@@ -102,6 +103,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             venue=venue, process_started_at=process_started_at,
             clear_targeting_metadata=clear_targeting_metadata, local_machine=local_machine,
             expected_head_session_id=expected_head_session_id, head_lookup=head_lookup,
+            producer_folds=producer_folds,
         )
         if status == "live":
             row = self.get_live_session(session_id)

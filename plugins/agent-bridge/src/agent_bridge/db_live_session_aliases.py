@@ -23,9 +23,10 @@ MESSAGE_TARGET_SQL = (
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from .db_core import LIVE_SESSION_STALE_SECONDS, local_pid_alive
+from .live_producer_events import ProducerFold, ProducerPin
 from .ordinary_resume_gates import (
     clear_orphaned_ordinary_resume_gate,
     release_satisfied_ordinary_resume_gate,
@@ -257,6 +258,7 @@ def register_live_session_atomic(
     local_machine: str | None = None,
     expected_head_session_id: str | None = None,
     head_lookup: Callable[[str], str | None] | None = None,
+    producer_folds: list[ProducerFold] | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -544,7 +546,7 @@ def register_live_session_atomic(
                             "UPDATE live_sessions SET machine=NULL, worktree_id=NULL, repo=NULL "
                             "WHERE session_id=?", (cur_sid,),
                         )
-                    predecessor: str | None = None
+                    folded: _FoldedPredecessor | None = None
                     claim_wt = eff_wt if not clear_targeting_metadata else None
                     if claim_wt is not None:
                         # Bookkeeping, never an admission gate: claim a pending CLI-mode
@@ -564,14 +566,18 @@ def register_live_session_atomic(
                                 (claim_wt, cur_sid, cur_sid),
                             )
                     if worktree_id is not None:
-                        predecessor = _fold_in_predecessor(
+                        folded = _fold_in_predecessor(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
-                        membership_changed = membership_changed or predecessor is not None
+                        membership_changed = membership_changed or folded is not None
                     if claim_wt is not None:
                         release_satisfied_ordinary_resume_gate(conn, claim_wt, cur_sid, now)
-                    sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
+                    sync_cli_placement_assignment_in_tx(
+                        conn, cur_sid, retired_session_id=folded.session_id if folded else None,
+                    )
                     commit(conn, membership=membership_changed)
+                    if producer_folds is not None and folded is not None and folded.producer is not None:
+                        producer_folds.append(folded.producer)
                     return "live"
             except Exception:
                 conn.rollback()
@@ -603,10 +609,15 @@ def _report_unprovable_legacy_predecessor(conn: Any, worktree_id: str, session_i
             session_id, legacy["session_id"], successor["pid"], successor["machine"])
 
 
+class _FoldedPredecessor(NamedTuple):
+    session_id: str
+    producer: ProducerFold | None
+
+
 def _fold_in_predecessor(
     conn: Any, worktree_id: str, session_id: str, *, now: float,
     existing_conversation: bool = False,
-) -> str | None:
+) -> _FoldedPredecessor | None:
     """Move a CLI-mode session's handle and claim to ``session_id`` when the
     same process re-registers under a new conversation id (a resume). Runs
     inside the caller's write transaction.
@@ -718,7 +729,13 @@ def _fold_in_predecessor(
         "DELETE FROM live_sessions WHERE session_id=?",
         (predecessor_id,),
     )
-    return cast(str, predecessor_id)
+    before = ProducerPin.from_registration(dict(successor))
+    prior = ProducerPin.from_registration(dict(predecessor), require_live=False)
+    proof = ProducerFold(prior, before) if (
+        prior is not None and before is not None
+        and prior.pid == before.pid and prior.process_started_at == before.process_started_at
+    ) else None
+    return _FoldedPredecessor(cast(str, predecessor_id), proof)
 
 
 _CLI_ASSIGNMENTS_DDL = (

@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .live_producer_events import ProducerFold, ProducerPin
 
 #: The ``live_messages.kind`` of a history replay request (a session control).
 REPLAY_HISTORY_CONTROL = "control:replay-history"
@@ -33,26 +36,28 @@ REPLAY_WAIT_SECONDS = 60.0
 #: This daemon generation's start: a session registered before it lost its log.
 GENERATION_STARTED_AT = time.time()
 
-_CurrentBatch = Callable[[str], bool]
-_ObserveBatch = Callable[[str, list[dict[str, Any]]], None]
+_CurrentBatch = Callable[["ProducerPin", str], bool]
+_ObserveBatch = Callable[["ProducerPin", str, list[dict[str, Any]]], None]
 
 
 @dataclass
 class _Batch:
     raw: list[dict[str, Any]]
+    pin: ProducerPin | None
     current: _CurrentBatch | None = None
     observed: _ObserveBatch | None = None
+    held_order: int = 0
 
     def land(self, store: Any, sid: str, worktree_id: str | None) -> int:
-        if self.current is not None and not self.current(sid):
+        if self.pin is not None and self.current is not None and not self.current(self.pin, sid):
             return 0
-        if self.observed is None:
+        if self.pin is None or self.observed is None:
             return cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
         accepted: list[dict[str, Any]] = []
         count = cast(int, store.ingest(
             sid, self.raw, worktree_id=worktree_id, accepted_events=accepted,
         ))
-        self.observed(sid, accepted)
+        self.observed(self.pin, sid, accepted)
         return count
 
 
@@ -68,6 +73,7 @@ class HistoryBackfill:
         self._pending: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
         self._gen: dict[str, int] = {}
+        self._held_order = 0
         self._lock = Lock()
 
     def _bump(self, sid: str) -> None:
@@ -81,18 +87,34 @@ class HistoryBackfill:
                 del self._pending[sid]
                 self._bump(sid)
 
-    def rebind_alias(self, old_id: str, row: dict[str, Any]) -> None:
-        sid = row["session_id"]
+    def rebind_alias(self, fold: ProducerFold) -> None:
+        pin = fold.destination
+        sid = pin.session_id
         with self._lock:
-            pending = self._pending.get(old_id)
-            if pending is None or pending["registration"] != _registration_key(row):
+            carried: list[dict[str, Any]] = []
+            for prior in (fold.predecessor, fold.successor):
+                pending = self._pending.get(prior.session_id)
+                if pending is None or pending["registration"] not in (
+                    prior.parameters()[1:], pin.parameters()[1:],
+                ):
+                    continue
+                del self._pending[prior.session_id]
+                self._bump(prior.session_id)
+                pending["held"] = [
+                    replace(batch, pin=pin) if batch.pin is not None else batch
+                    for batch in pending["held"] if batch.pin in (None, prior, pin)
+                ]
+                carried.append(pending)
+            if not carried:
                 return
-            del self._pending[old_id]
-            self._bump(old_id)
-            if successor := self._pending.get(sid):
-                pending["held"].extend(successor["held"])
-                pending["deadline"] = min(pending["deadline"], successor["deadline"])
-            self._pending[sid] = pending
+            self._pending[sid] = {
+                "deadline": min(p["deadline"] for p in carried),
+                "held": sorted(
+                    (batch for p in carried for batch in p["held"]),
+                    key=lambda batch: batch.held_order,
+                ),
+                "registration": pin.parameters()[1:],
+            }
             self._done.discard(sid)
             self._bump(sid)
 
@@ -151,13 +173,16 @@ class HistoryBackfill:
             )
 
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
-               worktree_id: str | None, current: _CurrentBatch | None = None,
+               worktree_id: str | None, pin: ProducerPin | None = None,
+               current: _CurrentBatch | None = None,
                observed: _ObserveBatch | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
-        batch = _Batch(raw, current, observed)
+        batch = _Batch(raw, pin, current, observed)
         with self._lock:
             pending = self._pending.get(session_id)
             if pending is not None:
+                self._held_order += 1
+                batch.held_order = self._held_order
                 pending["held"].append(batch)
                 self._bump(session_id)
                 return 0
@@ -170,12 +195,13 @@ class HistoryBackfill:
 
     def replay_with_acceptance(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                                worktree_id: str | None,
+                               pin: ProducerPin | None = None,
                                current: _CurrentBatch | None = None,
                                observed: _ObserveBatch | None = None) -> tuple[int, bool]:
         """Land a replayed history, then the live events held for it. A replay
         nothing awaits (late, or unsolicited) is ignored: it would land out of
         order after newer events. Acceptance is independent of the event count."""
-        if current is not None and not current(session_id):
+        if pin is not None and current is not None and not current(pin, session_id):
             return 0, False
         with self._lock:
             pending = self._pending.pop(session_id, None)
@@ -183,7 +209,7 @@ class HistoryBackfill:
                 return 0, False
             self._done.add(session_id)
             self._bump(session_id)
-        count = _Batch(raw, current, observed).land(store, session_id, worktree_id)
+        count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id)
         for batch in pending["held"]:
             count += batch.land(store, session_id, worktree_id)
         return count, True
@@ -246,7 +272,7 @@ def latest_id(store: Any, session_id: str) -> int:
 
 
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
-           replay: bool, current: _CurrentBatch | None = None,
+           replay: bool, pin: ProducerPin | None = None, current: _CurrentBatch | None = None,
            observed: _ObserveBatch | None = None) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store
@@ -257,7 +283,7 @@ def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]]
     bf.release_expired(store, now, lambda s: (db.get_live_session(s) or {}).get("worktree_id"))
     if replay:
         return bf.replay_with_acceptance(
-            store, sid, raw, worktree_id=wid, current=current, observed=observed,
+            store, sid, raw, worktree_id=wid, pin=pin, current=current, observed=observed,
         )
     bf.maybe_start(db, store, registration, now)
-    return bf.ingest(store, sid, raw, worktree_id=wid, current=current, observed=observed), None
+    return bf.ingest(store, sid, raw, worktree_id=wid, pin=pin, current=current, observed=observed), None

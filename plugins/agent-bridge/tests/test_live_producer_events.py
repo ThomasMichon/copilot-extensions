@@ -234,6 +234,78 @@ def test_same_process_rename_keeps_sdk_watermark_and_open_tool_evidence(tmp_db: 
     assert client.get(f"/api/v1/live-sessions/{renamed}").json()["turn_state"] == "running"
 
 
+def test_a_metadata_fold_preserves_the_newer_successor_watermark_and_both_tool_histories(
+    tmp_db: Database,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    assert tmp_db.resolve_live_session_id(SID) == SID
+    tool_a = {"toolCallId": "from-predecessor", "toolName": "example"}
+    tool_b = {"toolCallId": "from-successor", "toolName": "example"}
+    _send(client, SID, producer, _event("tool.execution_start", "start-a", 100, data=tool_a))
+    _send(
+        client, successor, producer,
+        _event("tool.execution_start", "start-b", 200, data=tool_b),
+        _event("assistant.turn_end", "newer-end", 300),
+    )
+    assert _rename(client, tmp_db, producer) == successor
+    _send(client, successor, producer, _event("assistant.idle", "late-idle", 250))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 300)
+    _send(client, successor, producer, _event("tool.execution_complete", "end-a", 275, data=tool_a))
+    assert client.get(target).json()["turn_state"] == "running"
+    _send(client, successor, producer, _event("tool.execution_complete", "end-b", 285, data=tool_b))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("idle", 300)
+
+
+def test_a_metadata_fold_releases_exact_held_batches_from_both_ids(tmp_db: Database) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    assert tmp_db.resolve_live_session_id(SID) == SID
+    tool_a = {"toolCallId": "held-predecessor", "toolName": "example"}
+    tool_b = {"toolCallId": "held-successor", "toolName": "example"}
+    _send(client, SID, producer, _event("tool.execution_start", "held-a", 100, data=tool_a))
+    _send(client, successor, producer, _event("tool.execution_start", "held-b", 110, data=tool_b))
+    assert store.get(SID) is None and store.get(successor) is None
+    assert _rename(client, tmp_db, producer) == successor
+    replay = client.post(
+        f"{target}/events?replay=true",
+        json={"producer": producer, "events": [_event("assistant.turn_end", "replay-end", 160)]},
+    )
+    assert replay.is_success and replay.json()["replay_accepted"] is True
+    _send(client, successor, producer, _event("tool.execution_complete", "settle-a", 120, data=tool_a))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 160)
+    _send(client, successor, producer, _event("tool.execution_complete", "settle-b", 130, data=tool_b))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("idle", 160)
+
+
+def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    replaced = _Producer(pid=producer["pid"] + 1, process_started_at=producer["process_started_at"] - 5)
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **replaced}).is_success
+    _send(
+        client, successor, replaced,
+        _event("tool.execution_start", "expired-tool", 900, data={
+            "toolCallId": "old-process", "toolName": "example",
+        }),
+    )
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    assert tmp_db.resolve_live_session_id(SID) == SID
+    assert _rename(client, tmp_db, producer) == successor
+    _send(client, successor, producer, _event("assistant.idle", "real-idle", 200))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("idle", 200)
+
+
 def test_a_legacy_open_tool_prevents_the_first_qualified_idle(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
     assert client.post(

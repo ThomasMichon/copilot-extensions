@@ -171,13 +171,14 @@ async def register_live_session(
     """
     from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
-    from ..live_producer_events import ProducerPin
+    from ..live_producer_events import ProducerFold
 
     _require_finite_start(body.process_started_at)
     raise_if_live_end_fenced(session_id=body.session_id, worktree_id=body.worktree_id)
     db = _db(request)
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
+    producer_folds: list[ProducerFold] = []
     # Whether another process may take this id over is decided inside the
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     try:
@@ -190,6 +191,7 @@ async def register_live_session(
             process_started_at=body.process_started_at,
             clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
             head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
+            producer_folds=producer_folds,
         )
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
@@ -216,11 +218,12 @@ async def register_live_session(
         raise HTTPException(status_code=500, detail="registration not persisted")
     store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
-        pin = ProducerPin.from_registration(row)
+        for fold in producer_folds:
+            if fold.destination.matches(row):
+                store.producer_turn_evidence.rebind_alias(db, fold)
+                _backfill.backfill(request.app.state).rebind_alias(fold)
+                row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
-            if pin is not None:
-                store.producer_turn_evidence.rebind_alias(alias_id, pin)
-                _backfill.backfill(request.app.state).rebind_alias(alias_id, row)
             store.alias(alias_id, row["session_id"])
     _backfill.on_registration(request, row)  # a session that lost its history in a restart replays it
     return _to_info(row)
@@ -547,23 +550,23 @@ async def ingest_live_events(
         else frozenset()
     )
 
-    def current(release_id: str) -> bool:
-        selected = pin.renamed(db, release_id) if pin is not None else None
+    def current(original: ProducerPin, release_id: str) -> bool:
+        selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    def observe(release_id: str, accepted_events: list[dict[str, Any]]) -> None:
-        selected = pin.renamed(db, release_id) if pin is not None else None
+    def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]]) -> None:
+        selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
                 db, selected, accepted_events, replay=replay, alias_only=ingress_session_id != session_id,
             )
 
     ingested, accepted = _backfill.ingest(
-        request, registration, raw, replay=replay,
+        request, registration, raw, replay=replay, pin=pin,
         current=current if pin is not None else None,
         observed=observe if pin is not None else None,
     )
-    if pin is not None and not current(session_id):
+    if pin is not None and not current(pin, session_id):
         raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
     if pin is not None and not replay and raw and ingress_session_id == session_id:
         pin.renew_lease(db, time.time())

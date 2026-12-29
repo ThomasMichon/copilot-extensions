@@ -47,7 +47,7 @@ class ProducerTools:
 
     def merge(self, other: ProducerTools, *, cap: int) -> ProducerTools:
         out = self.copy()
-        out.incomplete |= other.incomplete or self.open != other.open
+        out.incomplete |= other.incomplete
         out.discarded_completion_through = max(
             self.discarded_completion_through,
             other.discarded_completion_through,
