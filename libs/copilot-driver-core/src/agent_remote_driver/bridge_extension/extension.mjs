@@ -362,7 +362,7 @@ export async function activateBridgeExtension({
     async (id, metadata) => {
       if (!state.base || !state.token) return false;
       try {
-        const body = { session_id: id, ...processIdentity(), ...metadata };
+        const body = { session_id: id, ...processIdentity(), ...metadata, qualified_events: true };
         const res = await fetchBridge("POST", "/api/v1/live-sessions", body);
         if (res.ok) {
           lastRegisterRefusal = null;

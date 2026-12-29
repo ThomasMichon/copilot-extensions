@@ -31,6 +31,7 @@ from weakref import WeakValueDictionary
 from .live_turn_state import derive_turn_state
 
 if TYPE_CHECKING:
+    from .cli_mode_models import RegisterLiveSessionRequest
     from .live_producer_events import ProducerFold, ProducerPin
 
 #: The ``live_messages.kind`` of a history replay request (a session control).
@@ -180,6 +181,10 @@ class HistoryBackfill:
                 "registration": pin.parameters()[1:],
                 "settled": settled,
             }
+            for prior_pending in carried:
+                if reporter := prior_pending.get("missing_reporter"):
+                    self._pending[sid].update(missing_reporter=reporter, producer_pin=pin)
+                    break
             self._done.pop(sid, None)
             self._bump(sid)
             return any(derive_turn_state(batch.raw)[1] for batch in held), history_missing
@@ -213,6 +218,17 @@ class HistoryBackfill:
             return False
         return True
 
+    def qualify(self, pin: ProducerPin, report_missing: Callable[[ProducerPin], None]) -> None:
+        sid, key = pin.session_id, pin.parameters()[1:]
+        with self._lock:
+            pending = self._pending.get(sid)
+            if pending is not None and pending["registration"] == key:
+                pending.update(missing_reporter=report_missing, producer_pin=pin)
+                self._bump(sid)
+            history_missing = self._done.get(sid) == key
+        if history_missing:
+            report_missing(pin)
+
     def release_expired(self, store: Any, now: float, worktree_of: Any = lambda sid: None) -> None:
         """Release the held events of every replay that didn't arrive in time."""
         with self._lock:
@@ -225,6 +241,8 @@ class HistoryBackfill:
                 self._done[sid] = pending["registration"]
                 self._bump(sid)
         for sid, pending in expired:
+            if reporter := pending.get("missing_reporter"):
+                reporter(pending["producer_pin"])
             self._drain(store, sid, pending, worktree_of(sid), history_missing=True)
 
     @staticmethod
@@ -342,17 +360,35 @@ def backfill(app_state: Any) -> HistoryBackfill:
     return found
 
 
-def on_registration(request: Any, row: dict[str, Any] | None) -> None:
+def on_registration(
+    request: Any, row: dict[str, Any] | None, producer: RegisterLiveSessionRequest | None = None,
+) -> dict[str, Any] | None:
     """From a registration (a heartbeat): release overdue holds, and ask a
     session that lost its log in a restart for its history."""
     store = getattr(request.app.state, "live_event_store", None)
     if store is None or not row:
-        return
+        return None
     bf, now = backfill(request.app.state), time.time()
     db = request.app.state.db
     bf.discard_replaced(row)
-    bf.release_expired(store, now, lambda sid: (db.get_live_session(sid) or {}).get("worktree_id"))
     bf.maybe_start(db, store, row, now)
+    reported_missing = False
+    if producer is not None and producer.qualified_events:
+        from .live_producer_events import ProducerPin
+
+        pin = ProducerPin.from_registration(row)
+        if pin is not None and (pin.session_id, pin.pid, pin.process_started_at) == (
+            producer.session_id, producer.pid, producer.process_started_at,
+        ):
+            def report_missing(exact: ProducerPin) -> None:
+                nonlocal reported_missing
+                reported_missing = True
+                store.producer_turn_evidence.apply(
+                    db, exact, [], replay=False, lost_history=True, folding=bf.folding,
+                )
+            bf.qualify(pin, report_missing)
+    bf.release_expired(store, now, lambda sid: (db.get_live_session(sid) or {}).get("worktree_id"))
+    return db.get_live_session_exact(row["session_id"]) if reported_missing else None
 
 
 def latest_id(store: Any, session_id: str) -> int:

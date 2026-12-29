@@ -987,6 +987,46 @@ def test_expired_history_does_not_follow_a_reused_registration_id(tmp_db: Databa
     assert client.get(ROOT).json()["turn_state"] == "idle"
 
 
+@pytest.mark.parametrize("qualified", [True, False])
+def test_expiry_with_no_held_events_withholds_only_qualified_idle(
+    tmp_db: Database, qualified: bool,
+) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    assert client.post("/api/v1/live-sessions", json={
+        "session_id": SID, **producer, **({"qualified_events": True} if qualified else {}),
+    }).is_success
+    assert store.get(SID) is None
+    app.state.history_backfill.release_expired(store, float("inf"))
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (None if qualified else "idle", 100)
+
+
+def test_a_fold_with_missing_history_does_not_poison_an_unrelated_pin(tmp_db: Database) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    other = "independent-producer"
+    target = f"/api/v1/live-sessions/{other}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": other, **producer}).is_success
+    tmp_db.execute_write(
+        "UPDATE live_sessions SET registered_at=(SELECT registered_at-1 FROM live_sessions WHERE session_id=?) "
+        "WHERE session_id=?", (SID, other),
+    )
+    assert client.post("/api/v1/live-sessions", json={"session_id": other, **producer}).is_success
+    completed = client.post(f"{target}/events?replay=true", json={
+        "producer": producer, "replay_complete": True, "events": [],
+    })
+    assert completed.is_success and completed.json()["replay_accepted"] is True
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.release_expired(store, float("inf"))
+    app.state.history_backfill.started_at = 0
+    _rename(client, tmp_db, producer)
+    _send(client, other, producer, _event("assistant.idle", "separate-idle", 200))
+    assert client.get(target).json()["turn_state"] == "idle"
+
+
 @pytest.mark.parametrize(
     ("held_kind", "replay_has_start", "expected_state"),
     [

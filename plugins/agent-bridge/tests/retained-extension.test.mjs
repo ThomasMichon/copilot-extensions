@@ -701,6 +701,7 @@ test("actual retained activation reconstructs represented transcript without sen
   assert.equal(replay.body.events[0].timestamp, 1767225600.125);
   assert.equal(replay.body.replay_complete, true);
   const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
+  assert.equal(registration.qualified_events, true);
   assert.equal(replay.body.producer.pid, registration.pid);
   assert.equal(replay.body.producer.process_started_at, registration.process_started_at);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));

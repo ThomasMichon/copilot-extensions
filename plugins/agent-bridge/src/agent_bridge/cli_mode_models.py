@@ -6,7 +6,9 @@ Split out of ``models.py`` (module-size guard); re-exported from there, so
 
 from __future__ import annotations
 
-from pydantic import BaseModel, model_serializer
+from typing import Any
+
+from pydantic import BaseModel, SerializerFunctionWrapHandler, StrictBool, model_serializer
 
 
 class LiveSessionVenue(BaseModel):
@@ -29,7 +31,7 @@ class LiveSessionVenue(BaseModel):
     #: Provider-owned versioned addressing for a portable native attempt.
     #: Absence preserves legacy default-server addressing; an invalid/pending
     #: descriptor must never be treated as absence by the venue consumer.
-    mux_endpoint: dict | None = None
+    mux_endpoint: dict[Any, Any] | None = None
     #: The worktree that launched and supervises this session, as a qualified
     #: ``machine/project/worktree_id`` ref (no ``#session``), so a successor
     #: session in that worktree -- e.g. after a context handoff -- can find the
@@ -37,8 +39,8 @@ class LiveSessionVenue(BaseModel):
     supervisor_ref: str | None = None
 
     @model_serializer(mode="wrap")
-    def serialize_venue(self, handler):
-        result = handler(self)
+    def serialize_venue(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result: dict[str, Any] = handler(self)
         if self.mux_endpoint is None:
             result.pop("mux_endpoint", None)
         return result
@@ -73,6 +75,7 @@ class RegisterLiveSessionRequest(BaseModel):
     driven_by: str | None = None
     venue: LiveSessionVenue | None = None
     process_started_at: float | None = None  # with pid: one process instance; routes refuse non-finite
+    qualified_events: StrictBool = False
 
 
 class CliModeReservationInfo(BaseModel):

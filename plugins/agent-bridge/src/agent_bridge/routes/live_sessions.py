@@ -238,13 +238,12 @@ async def _register_with_fold_receipt(
         for fold in producer_folds:
             if fold.destination.matches(row):
                 held, missing = bf.rebind_alias(fold, settled=partial(evidence.settle_held, db, fold.destination))
-                evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing)
+                evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing, folding=bf.folding)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
     bf.finish_folds(ready)
-    _backfill.on_registration(request, row)
-    return _to_info(row)
+    return _to_info(_backfill.on_registration(request, row, body) or row)
 
 
 # -- CLI-mode Session Host reservations (agent-bridge-cli-mode-sessions) -----

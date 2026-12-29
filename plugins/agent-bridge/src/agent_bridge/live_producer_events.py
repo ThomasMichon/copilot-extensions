@@ -152,6 +152,7 @@ class ProducerTurnEvidence:
 
     def rebind_alias(
         self, db: Database, fold: ProducerFold, *, held_activity: bool, history_missing: bool,
+        folding: Callable[[str], bool],
     ) -> None:
         pin = fold.destination
         with self._lock:
@@ -169,7 +170,10 @@ class ProducerTurnEvidence:
                     incomplete = True
             if not histories:
                 if incomplete:
-                    self._record_skip(pin)
+                    if self._reserve_room(db, folding):
+                        self._remember(pin, _TurnEvidence(tools=ProducerTools(incomplete=True)))
+                    else:
+                        self._record_skip(pin)
                     self._clear_idle(db, pin, row)
                 elif fold.withheld_idle and not held_activity and row["turn_state"] is None:
                     # Preserve the durable idle selected by the fold without adding SDK evidence.
