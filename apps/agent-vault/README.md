@@ -911,6 +911,8 @@ detach children from their caller or change credential stdin/output handling.
   pass it to `agent-vault enroll-boot --expect-sha256 <fingerprint>`. The historical
   unit must already be disabled. Enrollment leaves its fragment and migration hold
   intact, verifies the separate selected registration, and does not restart Vault.
+  Only the verified root-owned, distribution-wide `TimeoutStopFailureMode=abort`
+  policy is accepted as a drop-in; per-unit overrides still refuse enrollment.
   The scoped boot entry lives at the application root and invokes the current
   completed slot's foreground service, including after a retained-version rollback.
   The unit explicitly binds the selected socket, PID file, and log to that root.
