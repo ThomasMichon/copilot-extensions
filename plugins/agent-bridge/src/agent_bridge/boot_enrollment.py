@@ -205,6 +205,8 @@ def enroll(*, dry_run: bool) -> str:
     ):
         raise ValueError("The user manager did not load the owned Bridge boot definition")
     _require_legacy_disabled()
+    if _selected_launcher(home) != (root, launcher):
+        raise ValueError("Selected Bridge publication changed before enablement")
     if current["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)
     link = directory / "default.target.wants" / name

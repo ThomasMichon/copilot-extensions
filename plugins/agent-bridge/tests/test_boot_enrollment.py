@@ -82,6 +82,21 @@ def test_preview_is_read_only_and_enrollment_never_activates_a_service(manager: 
     assert [call[-1] for call in manager.calls if call[2] == "enable"] == [manager.path.name]
 
 
+def test_refuses_enablement_if_selection_changes_during_reload(
+    manager: Manager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def native(*args: str) -> str:
+        result = manager.native(*args)
+        if args[2] == "daemon-reload":
+            monkeypatch.setattr(boot, "_selected_launcher", lambda home: (home, home / ".local/bin/agent-bridge"))
+        return result
+
+    monkeypatch.setattr(boot, "_native", native)
+    with pytest.raises(ValueError, match="publication changed before enablement"):
+        boot.enroll(dry_run=False)
+    assert not manager.enabled and all(call[2] != "enable" for call in manager.calls)
+
+
 @pytest.mark.parametrize("legacy_enabled", [False, True])
 def test_foreign_or_conflicting_registration_is_not_modified(
     manager: Manager, legacy_enabled: bool,

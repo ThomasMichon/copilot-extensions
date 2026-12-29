@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import shutil
 import stat
 import subprocess
@@ -238,7 +239,7 @@ def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str,
     return None
 
 
-def _short_frontdoor_selector(slot: Path, app: Path) -> tuple[Path, str] | None:
+def _short_frontdoor_selector(slot: Path) -> str | None:
     source = _short_runtime_slot.__file__
     if source is None:
         return None
@@ -246,10 +247,32 @@ def _short_frontdoor_selector(slot: Path, app: Path) -> tuple[Path, str] | None:
     retained = _read_file(slot / ".runtime-bootstrap/_short_runtime_slot.py", _MAX_FRONTDOOR_BYTES)
     if reader is None or retained != reader:
         return None
-    bootstrap = (slot / ".venv/bin/python").resolve(strict=True)
-    if bootstrap.is_relative_to(app) or not bootstrap.is_file() or not os.access(bootstrap, os.X_OK):
+    return reader.decode("utf-8")
+
+
+def _published_short_bootstrap(path: Path, app: Path) -> Path | None:
+    data = _read_file(path, _MAX_FRONTDOOR_BYTES)
+    if data is None:
         return None
-    return bootstrap, reader.decode("utf-8")
+    # Treat the recorded bootstrap as a candidate only; the caller compares
+    # the complete launcher with the trusted renderer before qualifying it.
+    values = [
+        line.removeprefix("bootstrap=")
+        for line in data.decode("utf-8").splitlines() if line.startswith("bootstrap=")
+    ]
+    if len(values) != 1:
+        return None
+    argv = shlex.split(values[0])
+    if len(argv) != 1:
+        return None
+    bootstrap = Path(argv[0])
+    if (
+        not bootstrap.is_absolute() or ".." in bootstrap.parts or bootstrap.is_relative_to(app)
+        or bootstrap != bootstrap.resolve(strict=True) or not bootstrap.is_file()
+        or not os.access(bootstrap, os.X_OK)
+    ):
+        return None
+    return bootstrap
 
 
 def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
@@ -264,7 +287,7 @@ def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
 
 def _expected_frontdoors(
     app: Path, current: dict[str, Any], renderer: Callable[..., dict[str, str]] | None,
-    global_bin: Path,
+    global_bin: Path | None = None,
 ) -> tuple[set[str], dict[str, bytes]]:
     commands: set[str] = {app.name}
     if current["state"] != "observed":
@@ -293,17 +316,23 @@ def _expected_frontdoors(
         commands.update(declared)
         if renderer is None or not isinstance(environment, str) or not isinstance(default, str):
             return commands, {}
-        selector = _short_frontdoor_selector(short, app) if short is not None else None
-        if short is not None and selector is None:
+        reader = _short_frontdoor_selector(short) if short is not None else None
+        if short is not None and (reader is None or global_bin is None):
             return commands, {}
         rendered: dict[str, bytes] = {}
         for command in declared:
-            if selector is None:
+            if reader is None:
                 publication = renderer(command, environment, default, root=app)
             else:
-                publication = renderer(command, environment, default, root=app, short_selector=selector)
+                assert global_bin is not None
                 helper = f"{command}-select-slot.py"
                 try:
+                    bootstrap = _published_short_bootstrap(global_bin / command, app)
+                    if bootstrap is None:
+                        continue
+                    publication = renderer(
+                        command, environment, default, root=app, short_selector=(bootstrap, reader),
+                    )
                     companion = global_bin / helper
                     if (
                         not _owned_publication_file(companion)

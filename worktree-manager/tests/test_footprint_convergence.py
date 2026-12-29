@@ -362,7 +362,8 @@ def test_convergence_requires_the_published_bridge_launcher(
         python = slot / ".venv/bin/python"
         python.parent.mkdir(parents=True)
         bootstrap = Path(sys.executable).resolve(strict=True)
-        python.symlink_to(bootstrap)
+        shutil.copyfile(bootstrap, python)
+        python.chmod(0o700)
         options["short_selector"] = (bootstrap, reader)
     trusted = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
     monkeypatch.setattr(convergence, "_launcher_renderer", lambda: trusted["global_binstubs"])
@@ -418,6 +419,10 @@ def test_convergence_requires_the_published_bridge_launcher(
         assert state() == "launcher-unverified"
         entry.chmod(0o700)
     assert state() == "verified"
+    if short:
+        _write(launcher, published[launcher.name] + "bootstrap=/bin/false\n").chmod(0o700)
+        assert state() == "launcher-unverified"
+        _write(launcher, published[launcher.name]).chmod(0o700)
 
     _write(path, text.replace("KillMode=process", "KillMode=control-group"))
     assert state() == "target-mismatch"
