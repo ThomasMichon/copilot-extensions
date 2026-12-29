@@ -15,7 +15,6 @@ from agent_worktrees import (
     config as cfg,
     installer,
     knowledge_overlay_refresh as kor,
-    knowledge_plugins as kp,
     local_cache_refresh as lcr,
     local_cache_worker as worker,
     promoted_footprint_overlay as pfo,
@@ -120,18 +119,21 @@ def _setup_paired_fixture(
     (knowledge_dir / "worktrees").mkdir(parents=True)
 
     platform_name = cfg.detect_platform()
+    machine_name = cfg.detect_machine()
     harness_cfg = cfg.Config(
-        project="harness",
+        srcroot=str(tmp_path),
+        repo_name="harness",
         platform=platform_name,
-        machine="test-host",
+        machine=machine_name,
         knowledge_repo="knowledge",
-        repos={"harness": cfg.RepoConfig(anchor=str(harness), stateless=True)},
+        repos={"harness": cfg.RepoConfig(anchor=str(harness), worktree_root=str(tmp_path), stateless=True)},
     )
     knowledge_cfg = cfg.Config(
-        project="knowledge",
+        srcroot=str(tmp_path),
+        repo_name="knowledge",
         platform=platform_name,
-        machine="test-host",
-        repos={"knowledge": cfg.RepoConfig(anchor=str(knowledge))},
+        machine=machine_name,
+        repos={"knowledge": cfg.RepoConfig(anchor=str(knowledge), worktree_root=str(tmp_path))},
     )
 
     harness_rec = tracking.WorktreeRecord(
@@ -139,29 +141,41 @@ def _setup_paired_fixture(
         repo="harness",
         branch="worktree/wt-harness",
         worktree_path=str(harness),
-        execution_machine="test-host",
+        machine=machine_name,
         platform=platform_name,
         status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Harness fixture",
+        completed_at=None,
         pair_id="pair-1",
         pair_role="harness",
         pair_kind="worktree",
-        pair_ref="test-host/knowledge/wt-knowledge",
+        pair_ref=f"{machine_name}/knowledge/wt-knowledge",
     )
     knowledge_rec = tracking.WorktreeRecord(
         worktree_id="wt-knowledge",
         repo="knowledge",
         branch="worktree/wt-knowledge",
         worktree_path=str(knowledge),
-        execution_machine="test-host",
+        machine=machine_name,
         platform=platform_name,
         status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Knowledge fixture",
+        completed_at=None,
         pair_id="pair-1",
         pair_role="knowledge",
         pair_kind="worktree",
-        pair_ref="test-host/harness/wt-harness",
+        pair_ref=f"{machine_name}/harness/wt-harness",
     )
     tracking.save_record(harness_rec, harness_dir / "worktrees" / "wt-harness.yaml")
     tracking.save_record(knowledge_rec, knowledge_dir / "worktrees" / "wt-knowledge.yaml")
+    harness_rec = tracking.load_record(harness_dir / "worktrees" / "wt-harness.yaml")
+    knowledge_rec = tracking.load_record(knowledge_dir / "worktrees" / "wt-knowledge.yaml")
 
     project_dirs = {"harness": harness_dir, "knowledge": knowledge_dir}
     configs = {"harness": harness_cfg, "knowledge": knowledge_cfg}
@@ -293,12 +307,23 @@ def test_compose_for_record_best_effort_honors_bounded_lock_timeout_on_retiremen
     # Remove sibling record so compose_from_pair takes the invalid-pair retirement path.
     (cfg.tracking_dir("knowledge") / "wt-knowledge.yaml").unlink()
 
-    settings_path = harness / ".github" / "copilot" / "settings.local.json"
-    lock_target = kp._overlay_lock_target(settings_path)
-    with tracking._RecordLock(lock_target, timeout=5.0, require_sidecar=True):
-        result = kor.compose_for_record_best_effort(
-            harness_rec, harness_cfg, lock_timeout=0.05, log_stderr=False,
-        )
+    observed_timeouts: list[float] = []
+
+    class _ContendedLock:
+        def __init__(self, _path: Path, *, timeout: float = 30.0, **_k: object) -> None:
+            observed_timeouts.append(timeout)
+
+        def __enter__(self) -> None:
+            raise TimeoutError("lock busy")
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    monkeypatch.setattr(tracking, "_RecordLock", _ContendedLock)
+    result = kor.compose_for_record_best_effort(
+        harness_rec, harness_cfg, lock_timeout=0.05, log_stderr=False,
+    )
+    assert observed_timeouts == [0.05]
     assert result["action"] == "error"
     assert result["changed"] is False
     assert "cannot lock knowledge plugin overlay" in result["error"]
@@ -312,7 +337,10 @@ def test_local_cache_worker_recomposes_and_flags_restart_only_for_changed_checko
     )
     _seed_stale_retired_plugin_overlay(harness, knowledge)
 
+    from agent_worktrees import guarded_anchors
+
     monkeypatch.setattr(pfo, "sync_checkout_overlay_best_effort", lambda *_a, **_k: {"changed": False})
+    monkeypatch.setattr(guarded_anchors, "prepare", lambda *_a, **_k: "")
     monkeypatch.setattr(lcr, "refresh_local_cache", lambda *_a, **_k: lcr.RefreshResult("ready", changed=0))
 
     # Running worker on the knowledge checkout repairs harness, but does NOT flag
@@ -320,10 +348,10 @@ def test_local_cache_worker_recomposes_and_flags_restart_only_for_changed_checko
     k_dir = tmp_path / "k-worker"
     k_dir.mkdir()
     assert worker.run(knowledge, k_dir) == 0
-    k_state = worker._read(k_dir)
+    k_state = worker._read(k_dir / "request.json")
     assert k_state is not None
     assert k_state["phase"] == "done"
-    assert k_state["restart_required"] is False
+    assert k_state["result"]["restart_required"] is False
     assert "retired-agent@personal-local" not in _read_local_settings(harness)["enabledPlugins"]
 
     # Re-seed stale overlay and run worker on the harness checkout itself:
@@ -332,10 +360,10 @@ def test_local_cache_worker_recomposes_and_flags_restart_only_for_changed_checko
     h_dir = tmp_path / "h-worker"
     h_dir.mkdir()
     assert worker.run(harness, h_dir) == 0
-    h_state = worker._read(h_dir)
+    h_state = worker._read(h_dir / "request.json")
     assert h_state is not None
     assert h_state["phase"] == "done"
-    assert h_state["restart_required"] is True
+    assert h_state["result"]["restart_required"] is True
     assert "retired-agent@personal-local" not in _read_local_settings(harness)["enabledPlugins"]
 
 

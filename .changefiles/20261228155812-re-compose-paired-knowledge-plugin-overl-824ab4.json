@@ -1,0 +1,9 @@
+{
+  "comment": "Re-compose paired knowledge plugin overlays on launch, background sessionStart refresh, and update, and exclude plugins absent from valid knowledge-local marketplace manifests (#17692)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

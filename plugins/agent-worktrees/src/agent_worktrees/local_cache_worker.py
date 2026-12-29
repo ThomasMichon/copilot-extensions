@@ -217,11 +217,22 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
     copy_deadline = None
     restart_required = False
     while True:
-        from . import promoted_footprint_overlay
+        from . import knowledge_overlay_refresh, promoted_footprint_overlay
 
         overlay_res = promoted_footprint_overlay.sync_checkout_overlay_best_effort(root, ensure_trust=False)
         if overlay_res.get("changed"):
             restart_required = True
+        pair_res = knowledge_overlay_refresh.refresh_for_checkout_best_effort(root, log_stderr=False)
+        if pair_res.get("action") == "error" and pair_res.get("error"):
+            _log(directory, f"knowledge overlay refresh skipped: {pair_res['error']}")
+        elif pair_res.get("changed"):
+            changed_harness = pair_res.get("harness_path")
+            if isinstance(changed_harness, str) and changed_harness:
+                try:
+                    if Path(changed_harness).resolve() == root.resolve():
+                        restart_required = True
+                except OSError:
+                    pass
         guard_diagnostic = guarded_anchors.prepare(root)
         if copy_deadline is None:
             copy_deadline = time.monotonic() + DEFAULT_TIMEOUT_S
