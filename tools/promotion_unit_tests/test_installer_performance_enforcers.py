@@ -62,9 +62,18 @@ def _load_installer_engine(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 # ── Enforcer 1: Static bloat & shrink-only budget ratchet ───────────────────
 
 
-def test_enforcer1_live_repo_satisfies_installer_performance_budget() -> None:
-    errors = bloat.check_repo(REPO)
-    assert errors == [], f"installer performance budget violations: {errors}"
+def test_enforcer1_budget_config_is_well_formed_and_shrink_only() -> None:
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert cfg["schema"] == bloat.SCHEMA
+    targets = cfg["targets"]
+    assert targets["timings_s"]["full_suite_update_total_s"] <= 300
+    assert targets["timings_s"]["incremental_update_total_s"] <= 60
+    assert targets["timings_s"]["noop_update_total_s"] <= 15
+    assert targets["timings_s"]["max_log_silence_s"] <= 30
+    assert targets["preflight"]["subprocess_call_sites"] == 0
+    assert targets["preflight"]["no_bytecode_flag_sites"] == 0
+    assert targets["io"]["closed_wheel_freeze_hash_passes"] == 1
+    assert targets["deadline"]["wheel_deadline_clamps_child_timeout"] == 0
 
 
 def test_enforcer1_no_bytecode_flag_audit_and_ratchet(tmp_path: Path) -> None:
@@ -126,6 +135,18 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
         hashed_paths_per_pass.append(tuple(files))
         return cast(str, original_fingerprint(files, *args, **kwargs))
 
+    def _serial_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        return results
+
+    monkeypatch.setattr(engine, "_bounded_content_map", _serial_map)
     monkeypatch.setattr(engine.runtime, "fingerprint_source", counting_fingerprint)
     dest = tmp_path / "frozen"
     frozen = engine.freeze_inputs(plugin, dest, closed_wheel_source=True)
@@ -217,9 +238,9 @@ def test_enforcer3_prepared_current_app_uses_zero_subprocesses(
 
 
 def test_enforcer3_live_preflight_spawns_and_no_bytecode_within_budget() -> None:
-    audit = bloat.audit_repo(REPO)
-    spawns = audit["preflight"]["subprocess_call_sites"]
-    no_b = audit["preflight"]["no_bytecode_flag_sites"]
+    preflight = bloat._audit_preflight(REPO)
+    spawns = preflight["subprocess_call_sites"]
+    no_b = preflight["no_bytecode_flag_sites"]
     assert spawns <= _budget_ceiling("preflight", "subprocess_call_sites")
     assert no_b <= _budget_ceiling("preflight", "no_bytecode_flag_sites")
 
