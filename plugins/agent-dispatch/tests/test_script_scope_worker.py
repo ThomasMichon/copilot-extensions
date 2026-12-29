@@ -9,7 +9,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from agent_procutil import linux_daemon_scope
@@ -21,7 +21,7 @@ from agent_dispatch import (
     supervisor_lane_status,
     supervisor_native_lifecycle,
 )
-from agent_dispatch.client import DispatchError
+from agent_dispatch.client import DispatchClient, DispatchError
 from agent_dispatch.queue_records import SpawnState, Status
 from agent_dispatch.supervisor import Supervisor
 from tests._helpers import TEST_REPO
@@ -171,7 +171,7 @@ def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
     monkeypatch.setattr(
         script_scope_worker, "verdict", lambda *_: "gone" if receipt.exists() else "unknown",
     )
-    client = QueueBackedClient(queue)
+    client = cast(DispatchClient, QueueBackedClient(queue))
     settle = client.settle_spawn
     attempts = 0
 
