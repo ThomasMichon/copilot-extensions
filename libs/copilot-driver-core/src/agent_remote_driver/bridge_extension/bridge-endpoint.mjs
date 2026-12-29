@@ -161,8 +161,9 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
       // address. Anything else is an answer from the right bridge.
       if (res.status !== 401 && res.status !== 404 && res.status < 500) return res;
       if (!refresh()) return res;
+      if (options.retryOnRefresh === false) return res;
     } catch (e) {
-      if (extSignal?.aborted || !refresh()) throw e;
+      if (extSignal?.aborted || !refresh() || options.retryOnRefresh === false) throw e;
     }
     if (expectedBase !== undefined && ep.base !== expectedBase) {
       throw new Error("bridge endpoint changed during negotiated request");

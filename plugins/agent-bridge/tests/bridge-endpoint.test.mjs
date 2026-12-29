@@ -75,6 +75,16 @@ test("a rotated token (401) is re-read and the call retried with it", async () =
   assert.deepEqual(seen.map((s) => s.auth), ["Bearer old", "Bearer new"]);
 });
 
+test("an attempted replay is not repeated even when authentication refreshes", async () => {
+  const base = "http://127.0.0.1:1";
+  const { ep, seen } = setup({ bases: [base], tokens: ["before", "after"], responses: [503, 200] });
+  const response = await ep.call("POST", "/events?replay=true", {},
+    { expectedBase: base, retryOnRefresh: false });
+  assert.equal(response.status, 503);
+  assert.equal(seen.length, 1);
+  assert.equal(ep.ep.token, "after");
+});
+
 test("ordinary answers from the right bridge are returned without re-resolving", async () => {
   const { ep, seen } = setup({ bases: ["http://127.0.0.1:1", "http://127.0.0.1:2"], responses: [409] });
   const res = await ep.call("POST", "/messages", {});

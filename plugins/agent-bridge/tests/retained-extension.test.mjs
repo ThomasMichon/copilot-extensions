@@ -34,6 +34,7 @@ async function load(selected, version = 50, {
   historyReplay = false,
   fencedEvents = true,
   historyResponse = { replay_accepted: true, ingested: 1 },
+  historyProbeFailure = false,
   historyText, historySkippedBytes = 0, historyShortRead = false,
   autoPoll = true, initialSessionId = "native-a", inboxMessages,
   tokenInitiallyMissing = false,
@@ -60,6 +61,7 @@ async function load(selected, version = 50, {
   let bridgeReady = !tokenInitiallyMissing;
   let compatibleReady = compatible;
   let healthProbeMode = null;
+  let replayProbeRetry;
   let now = Date.now();
   const endpointState = {
     base: "http://127.0.0.1:9280", token: bridgeReady ? "synthetic-secret" : null,
@@ -94,7 +96,8 @@ async function load(selected, version = 50, {
       throw new Error("synthetic endpoint moved");
     }
     calls.push({ method, route, body, base: endpointState.base });
-    if (route === "/health" && healthProbeMode === "fail") {
+    if (route === "/health" && (healthProbeMode === "fail" || healthProbeMode === "fail-once")) {
+      if (healthProbeMode === "fail-once") healthProbeMode = null;
       return { ok: false, status: 503, json: async () => ({}) };
     }
     if (route === "/health" && healthProbeMode === "move") {
@@ -215,6 +218,10 @@ async function load(selected, version = 50, {
     setInterval: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; },
     clearInterval: () => {},
     setTimeout: (fn, ms) => {
+      if (historyProbeFailure && ms === 100) {
+        replayProbeRetry = fn;
+        return { unref() {} };
+      }
       if (ms !== 0) return setTimeout(fn, ms);
       const task = { fn, cancelled: false, unref() {} };
       deferred.push(task);
@@ -250,7 +257,12 @@ async function load(selected, version = 50, {
           const written = buffer.write(transcript);
           return { bytesRead: historySkippedBytes ? length : written - Number(historyShortRead) };
         },
-        close: async () => {},
+        close: async () => {
+          if (historyProbeFailure) {
+            healthProbeMode = "fail-once";
+            now += 60_001;
+          }
+        },
       };
     } },
     "node:path": path,
@@ -400,6 +412,7 @@ async function load(selected, version = 50, {
     publishBridge: () => { bridgeReady = true; },
     publishRetained: () => { compatibleReady = true; now += 60_000; },
     setHealthProbe: (mode) => { healthProbeMode = mode; now += 60_001; },
+    runReplayProbeRetry: () => replayProbeRetry?.(),
     rename: (sid) => { session.sessionId = sid; nativeId = sid; },
   };
 }
@@ -815,6 +828,17 @@ test("accepted empty or deduplicated replay still completes with zero ingested e
     historyReplay: true, historyResponse: { replay_accepted: true, ingested: 0 },
   });
   assert.equal(f.sends.length, 0);
+  assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
+});
+
+test("a failed replay health probe recovers before the original control is settled", async () => {
+  const f = await load("1", 50, { historyReplay: true, historyProbeFailure: true });
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events?replay=true")).length, 0);
+  f.runReplayProbeRetry();
+  await settle();
+  const posts = f.calls.filter((call) => call.route.endsWith("/events?replay=true"));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.producer.pid, 102);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
 });
 

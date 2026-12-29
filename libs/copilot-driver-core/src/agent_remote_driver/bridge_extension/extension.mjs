@@ -617,6 +617,7 @@ export async function activateBridgeExtension({
   // tail of the session's own transcript (control:replay-history). The bridge
   // lands it before the live events it held meanwhile, and drops duplicates.
   async function replayHistory(sid) {
+    const originalBase = state.base;
     const producer = processIdentity();
     const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
     const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
@@ -634,17 +635,23 @@ export async function activateBridgeExtension({
       await fh.close();
     }
     const { events, complete } = representedTranscript(text, REPRESENT_TYPES);
-    const wire = await producerWire();
-    if (!wire) return false;
+    let wire = await producerWire();
+    if (!wire && state.base === originalBase && !state.closing) {
+      // No replay was sent: allow a bounded refresh on the original daemon.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (state.base === originalBase && !state.closing) wire = await producerWire();
+    }
+    if (!wire || wire.expectedBase !== originalBase || state.closing || state.sessionId !== sid) return false;
     const { fenced, expectedBase } = wire;
     const body = { events, ...(fenced ? { producer, replay_complete: fullRead && complete } : {}) };
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
+    const options = { expectedBase, retryOnRefresh: false };
     let ok;
     if (RETAINED_INBOX) {
-      const result = await retainedBridgeRequest("POST", route, body, { expectedBase });
+      const result = await retainedBridgeRequest("POST", route, body, options);
       ok = result?.session_id === sid && result?.replay_accepted === true;
     } else {
-      ok = await bridgeFetch("POST", route, body, { expectedBase });
+      ok = await bridgeFetch("POST", route, body, options);
     }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;
