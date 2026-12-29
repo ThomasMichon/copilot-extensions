@@ -114,7 +114,7 @@ async def finish_host_tasks(
         native_exit = asyncio.create_task(watch_exit())
         try:
             done, _ = await asyncio.wait(
-                (startup, owner_stop, native_exit, server), return_when=asyncio.FIRST_COMPLETED,
+                (startup, owner_stop, native_exit, child, server), return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             native_exit.cancel()

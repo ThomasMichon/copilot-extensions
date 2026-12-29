@@ -219,10 +219,11 @@ async def test_an_adoptable_host_fences_another_start(monkeypatch: pytest.Monkey
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX owner process group")
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("outcome", ["native-exit", "committed", "reader-failure"])
 async def test_child_exit_before_launcher_decision(
-    monkeypatch: pytest.MonkeyPatch, committed: bool,
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
+    committed = outcome == "committed"
     group_members = {"provider", "provider-worker"}
     group_signals: list[tuple[int, int]] = []
 
@@ -240,7 +241,12 @@ async def test_child_exit_before_launcher_decision(
     assert handoff.reader is not None
     server = asyncio.create_task(asyncio.Event().wait())
     exited = asyncio.Event()
-    child_task = asyncio.create_task(exited.wait())
+    async def protocol_reader() -> None:
+        await exited.wait()
+        if outcome == "reader-failure":
+            raise ValueError("fixture ACP reader failed with the child still alive")
+
+    child_task = asyncio.create_task(protocol_reader())
     try:
         with os.fdopen(os.dup(handoff.reader), "rb") as reader:
             startup = asyncio.create_task(wait_for_startup_abandonment(reader.fileno(), stop=stop))
@@ -250,7 +256,8 @@ async def test_child_exit_before_launcher_decision(
             finished = asyncio.create_task(finish_host_tasks(
                 server, child_task, host=host, startup=startup, owner_stop=owner_stop, stop=stop, native_child=child,
             ))
-            child.returncode = 0
+            if outcome != "reader-failure":
+                child.returncode = 0
             exited.set()
             await asyncio.wait_for(finished, 2)
             if not committed:
@@ -264,7 +271,7 @@ async def test_child_exit_before_launcher_decision(
         handoff.close()
         uninstall()
         server.cancel()
-        await asyncio.gather(server, return_exceptions=True)
+        await asyncio.gather(server, child_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
