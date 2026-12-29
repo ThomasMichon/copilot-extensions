@@ -25,7 +25,7 @@ $env:AGENT_DISPATCH_INSTALL_DIR = $InstallDir
 Set-Location -LiteralPath $InstallDir
 $envFile = Join-Path $InstallDir 'service.env'
 if (Test-Path $envFile) {
-    foreach ($line in Get-Content $envFile) {
+    foreach ($line in Get-Content -LiteralPath $envFile -Encoding UTF8) {
         $t = $line.Trim()
         if ($t -eq '' -or $t.StartsWith('#')) { continue }
         $kv = $t -split '=', 2

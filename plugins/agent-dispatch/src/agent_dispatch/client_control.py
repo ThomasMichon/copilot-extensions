@@ -27,73 +27,138 @@ from .client_errors import DispatchError
 ControlTokenSource = str | Callable[[], str | None] | None
 
 
+def _resolve_numeric_host(host: str, port: int) -> str | None:
+    """Resolve ``host`` to a single canonical numeric IP string, or ``None`` if invalid."""
+    import ipaddress
+    import socket
+
+    if "%" in host or not 0 < port <= 65535:
+        return None
+    try:
+        return str(ipaddress.ip_address(host.strip("[]")))
+    except ValueError:
+        pass
+    try:
+        addr = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+        return str(ipaddress.ip_address(addr))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _linux_listener_owned_by_pid(resolved_host: str, port: int, pid: int) -> bool:
+    """Verify via Linux ``/proc/net/tcp*`` and ``/proc/<pid>/fd`` that ``pid`` owns the listener."""
+    import ipaddress
+
+    target = ipaddress.ip_address(resolved_host)
+    table_paths = (
+        (Path("/proc/net/tcp"), False),
+        (Path("/proc/net/tcp6"), True),
+    )
+    matching_inodes: set[str] = set()
+    for table_path, is_v6 in table_paths:
+        if not is_v6 and target.version != 4:
+            continue
+        try:
+            lines = table_path.read_text(encoding="ascii", errors="ignore").splitlines()
+        except FileNotFoundError:
+            if is_v6 and target.version == 4:
+                continue
+            return False
+        except OSError:
+            return False
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":  # TCP_LISTEN
+                continue
+            local_addr = parts[1]
+            addr_hex, sep, port_hex = local_addr.partition(":")
+            if not sep:
+                continue
+            try:
+                bound_port = int(port_hex, 16)
+            except ValueError:
+                continue
+            if bound_port != port:
+                continue
+            try:
+                if is_v6:
+                    if len(addr_hex) != 32:
+                        continue
+                    raw = b"".join(
+                        int(addr_hex[i : i + 8], 16).to_bytes(4, sys.byteorder)
+                        for i in range(0, 32, 8)
+                    )
+                    v6 = ipaddress.IPv6Address(raw)
+                    bound_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+                        v6.ipv4_mapped if (target.version == 4 and v6.ipv4_mapped is not None) else v6
+                    )
+                else:
+                    if len(addr_hex) != 8:
+                        continue
+                    bound_ip = ipaddress.IPv4Address(int(addr_hex, 16).to_bytes(4, sys.byteorder))
+            except ValueError:
+                continue
+            if bound_ip == target or (
+                target.is_loopback
+                and bound_ip.is_unspecified
+                and (bound_ip.version == target.version or (is_v6 and target.version == 4))
+            ):
+                inode = parts[9]
+                if not inode.isdecimal() or inode == "0":
+                    return False
+                matching_inodes.add(inode)
+    if not matching_inodes:
+        return False
+    fd_dir = Path(f"/proc/{pid}/fd")
+    pid_inodes: set[str] = set()
+    try:
+        for entry in fd_dir.iterdir():
+            try:
+                link = os.readlink(entry)
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                pid_inodes.add(link[8:-1])
+    except OSError:
+        return False
+    return matching_inodes.issubset(pid_inodes)
+
+
 def _verify_routing_instance(
     root: Path,
     table: dict[str, Any],
-    key: str,
-    raw: dict[str, Any],
     ep: Any,
-    *,
-    token: str | None,
-) -> bool:
-    """Prove the live listener at ``ep`` belongs to this installation's coordinator instance."""
+) -> str | None:
+    """Prove the live listener at ``ep`` belongs to this installation and return its numeric URL."""
     from zdd import routing
 
     from .source_start import _route_owner_state
 
     if type(ep.pid) is not int or ep.pid <= 0 or not ep.process_start_time:
-        return False
+        return None
     if _route_owner_state(ep) != "matching":
-        return False
+        return None
+    resolved_host = _resolve_numeric_host(ep.client_host, ep.port)
+    if resolved_host is None:
+        return None
+    numeric_url = f"http://{routing.format_authority(resolved_host, ep.port)}"
     if sys.platform == "win32":
-        import ipaddress
-        import socket
-
         from .windows_application_endpoint import OwnerUnresolved, _listener_pid
 
-        host = ep.client_host
-        if "%" in host or not 0 < ep.port <= 65535:
-            return False
         try:
-            try:
-                resolved_host = str(ipaddress.ip_address(host.strip("[]")))
-            except ValueError:
-                addr = socket.getaddrinfo(host, ep.port, type=socket.SOCK_STREAM)[0][4][0]
-                resolved_host = str(ipaddress.ip_address(addr))
             listener = _listener_pid(resolved_host, ep.port)
         except (OSError, OwnerUnresolved):
-            return False
+            return None
         if listener != ep.pid:
-            return False
-        return bool(
-            _route_owner_state(ep) == "matching"
-            and routing.read_table(root, strict=True) == table
-        )
-    from .coordinator_observation import ServingObservationError, _local_health
-
-    try:
-        payload = _local_health(ep.base_url, token=token, timeout=1.0)
-    except (DispatchError, ServingObservationError, OSError):
-        return False
-    except Exception:
-        return False
-    slot = payload.get("slot")
-    expected_role = "active" if key == "active" else None
-    if not (
-        payload.get("status") == "ok"
-        and payload.get("version") == ep.version
-        and isinstance(slot, dict)
-        and (expected_role is None or slot.get("role") == expected_role)
-        and type(slot.get("pid")) is int
-        and slot["pid"] == ep.pid
-        and slot.get("process_start_time") == ep.process_start_time
-        and (key != "active" or slot.get("active") == raw)
-    ):
-        return False
-    return bool(
-        _route_owner_state(ep) == "matching"
-        and routing.read_table(root, strict=True) == table
-    )
+            return None
+    elif sys.platform.startswith("linux"):
+        if not _linux_listener_owned_by_pid(resolved_host, ep.port, ep.pid):
+            return None
+    else:
+        return None
+    if _route_owner_state(ep) != "matching" or routing.read_table(root, strict=True) != table:
+        return None
+    return numeric_url
 
 
 def _resolve_local_verified_target(
@@ -118,12 +183,15 @@ def _resolve_local_verified_target(
         return url, True
     cfg = cfg_mod.load_config()
     try:
-        from zdd import routing
-
         from .netinfo import is_wsl, resolve_wsl_client_url
 
         if is_wsl() and cfg_mod.wsl_windows_client():
             return resolve_wsl_client_url(cfg_mod._discovered_wsl_port(cfg.port)), False
+    except Exception:
+        return cfg.url, False
+    try:
+        from zdd import routing
+
         table = routing.read_table(root, strict=True)
         if isinstance(table, dict):
             for key in ("active", "previous"):
@@ -134,12 +202,15 @@ def _resolve_local_verified_target(
                 if ep is None:
                     continue
                 if routing._listening(ep.client_host, ep.port):
-                    verified = _verify_routing_instance(
-                        root, table, key, raw, ep, token=token or cfg_mod.client_token(),
-                    )
-                    return ep.base_url, verified
+                    verified_url = _verify_routing_instance(root, table, ep)
+                    if verified_url is not None:
+                        return verified_url, True
+                    return ep.base_url, False
                 if key == "active" and ep.pid and routing._pid_alive(ep.pid):
                     return ep.base_url, False
+    except Exception:
+        pass
+    try:
         ep_rv = cfg_mod._discover_local_endpoint()
         if ep_rv is not None and ep_rv.transport == "tcp":
             host, port = ep_rv.tcp_host_port
@@ -188,6 +259,7 @@ def ensure_or_resolve_forwarded_target(
 ) -> tuple[str, str | None, bool] | None:
     """Reuse ownership-aware readiness on healthy forwarded ticks; start and rediscover if needed."""
     from . import config as cfg_mod
+    from .config import CoordinatorStarting
     from .windows_application_endpoint import OwnerUnresolved
 
     bound_root = _forwarded_bound_root(args)
@@ -197,7 +269,7 @@ def ensure_or_resolve_forwarded_target(
     token = getattr(args, "token", None) or cfg_mod.client_token()
     try:
         url, verified = _resolve_local_verified_target(bound_root, token=token)
-    except OwnerUnresolved:
+    except (OwnerUnresolved, CoordinatorStarting):
         verified = False
         url = ""
     if verified:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,6 +19,7 @@ import pytest
 
 from agent_dispatch import (
     __main__ as main_cli,
+    client_control,
     config as dispatch_config,
     emitter_control_env,
     install_paths,
@@ -132,9 +135,10 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     assert shlex.split(resolved_posix) == ["/opt/sentinel/helper", "get", "Inert/Entry", "--lit", "$SENTINEL_BIN"]
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in os.environ
 
-    # Systemd whole-value single and double quote stripping matches systemd EnvironmentFile=.
+    # Systemd semicolon comments and whole-value single/double quote unquoting match EnvironmentFile=.
     _write_service_env(
         tmp_path,
+        "; systemd semicolon comment\n"
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=\'/opt/sentinel/helper get "Inert/Entry"\'\n',
     )
     resolved_sq = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
@@ -146,13 +150,16 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         install_paths.apply_service_env_overlay(overlay_posix, tmp_path, strict=strict_mode)
         assert overlay_posix["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == resolved_sq
 
+    # Double-quoted systemd values unescape \", \\, \$, \` and preserve other backslash pairs (\p, \').
     _write_service_env(
         tmp_path,
-        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper get \\"Inert/Entry\\""\n',
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper get \\"Inert/Entry\\" --pat \\"a\\pb\\" --apos \\"x\\\'y\\""\n',
     )
     resolved_dq = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
-    assert resolved_dq == '/opt/sentinel/helper get "Inert/Entry"'
-    assert shlex.split(resolved_dq) == ["/opt/sentinel/helper", "get", "Inert/Entry"]
+    assert resolved_dq == '/opt/sentinel/helper get "Inert/Entry" --pat "a\\pb" --apos "x\\\'y"'
+    assert shlex.split(resolved_dq) == [
+        "/opt/sentinel/helper", "get", "Inert/Entry", "--pat", "a\\pb", "--apos", "x\\'y",
+    ]
 
     # Ambiguous multi-segment POSIX quotes and line continuations fail closed.
     for bad_posix in (
@@ -210,29 +217,72 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         strict=False,
     )
     assert preserved["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == "explicit-operator-sentinel"
-    # Rewrite BOM file before running live PowerShell coordinator.ps1 parity check.
-    (tmp_path / "service.env").write_bytes(bom_service_env.encode("utf-8"))
+    # Rewrite BOM-less non-ASCII UTF-8 service.env and run the actual shipped coordinator.ps1
+    # under Windows PowerShell 5.1 (powershell.exe) to verify native UTF-8 parsing parity.
+    non_ascii_env = (
+        "# BOM-less UTF-8 comment\n"
+        "LITERAL=expanded-if-dollar-used\n"
+        "Helper=%AGENT_DISPATCH_CONTROL_TOKEN%\n"
+        "HELPER=C:/Sentinel/$LITERAL\n"
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" get "Example/Caf\u00e9 Entry" --dir "%HELPER%" --home "%USERPROFILE%/bin" --lit "$USERPROFILE"\n'
+        "HELPER=C:/Reassigned/After/Command\n"
+    )
+    (tmp_path / "service.env").write_bytes(non_ascii_env.encode("utf-8"))
+    resolved_non_ascii = install_paths.resolve_emitter_control_token_command(
+        tmp_path,
+        base_env={"SystemRoot": "C:/Windows", "UserProfile": "C:/Users/sentinel"},
+    )
+    assert resolved_non_ascii is not None
+    assert "Caf\u00e9 Entry" in resolved_non_ascii
     if sys.platform == "win32":
-        # Native PowerShell coordinator.ps1 service.env parser parity check.
-        ps_host = procutil.powershell_host()
-        ps_file = tmp_path / "parse_service_env.ps1"
-        ps_file.write_text(
-            "$ErrorActionPreference = 'Stop'\n"
-            "$env:SystemRoot = 'C:/Windows'\n"
-            "$env:UserProfile = 'C:/Users/sentinel'\n"
-            "foreach ($line in Get-Content -LiteralPath $args[0]) {\n"
-            "  $t = $line.Trim(); if ($t -eq '' -or $t.StartsWith('#')) { continue }\n"
-            "  $kv = $t -split '=', 2\n"
-            "  if ($kv.Count -eq 2) { [Environment]::SetEnvironmentVariable($kv[0].Trim(), [Environment]::ExpandEnvironmentVariables($kv[1].Trim()), 'Process') }\n"
-            "}\n"
-            "[Console]::Out.Write($env:AGENT_DISPATCH_CONTROL_TOKEN_COMMAND)\n",
+        ps51 = shutil.which("powershell.exe") or procutil.powershell_host()
+        launcher_dir = tmp_path / "shipped-launchers"
+        launcher_dir.mkdir()
+        shipped_coord = (
+            Path(__file__).resolve().parents[1]
+            / "src" / "agent_dispatch" / "service_launchers" / "coordinator.ps1"
+        )
+        shutil.copy2(shipped_coord, launcher_dir / "coordinator.ps1")
+        (launcher_dir / "runtime.ps1").write_text(
+            "function Resolve-DispatchServicePython { param([string]$RuntimePython) return $RuntimePython }\n",
             encoding="utf-8",
         )
-        completed = subprocess.run(
-            [ps_host, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps_file), str(tmp_path / "service.env")],
-            capture_output=True, text=True, check=True, timeout=30, **procutil.no_window_kwargs(),
+        probe_out = tmp_path / "coord-probe-out.txt"
+        probe_py = tmp_path / "probe_coord_env.py"
+        probe_py.write_text(
+            "import os, pathlib, sys\n"
+            "if any('windows_policy' in a for a in sys.argv):\n"
+            "    pathlib.Path(os.environ['COORD_PROBE_OUT']).write_text("
+            "os.environ.get('AGENT_DISPATCH_CONTROL_TOKEN_COMMAND', ''), encoding='utf-8')\n"
+            "    raise SystemExit(3)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
         )
-        assert shlex.split(completed.stdout) == shlex.split(resolved_win)
+        probe_cmd = tmp_path / "probe-python.cmd"
+        probe_cmd.write_text(
+            f'@echo off\r\n"{sys.executable}" "{probe_py}" %*\r\n',
+            encoding="ascii",
+        )
+        ps_env = {
+            **os.environ,
+            "SystemRoot": "C:/Windows",
+            "USERPROFILE": "C:/Users/sentinel",
+            "COORD_PROBE_OUT": str(probe_out),
+        }
+        res = subprocess.run(
+            [
+                ps51, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(launcher_dir / "coordinator.ps1"),
+                "-InstallDir", str(tmp_path),
+                "-RuntimePython", str(probe_cmd),
+                "-RuntimeSlot", str(tmp_path),
+            ],
+            env=ps_env, capture_output=True, text=True, check=False, timeout=30,
+            **procutil.no_window_kwargs(),
+        )
+        assert res.returncode == 3, res.stdout + res.stderr
+        captured_cmd = probe_out.read_text(encoding="utf-8")
+        assert shlex.split(captured_cmd) == shlex.split(resolved_non_ascii)
 
     # Unencodable surrogate-escaped env value returns None rather than raising UnicodeEncodeError.
     _write_service_env(tmp_path, "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=%SURROGATE_DIR%/helper\n")
@@ -841,7 +891,61 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         relevance_auth_stale = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
         assert relevance_auth_stale and all(auth is None for auth in relevance_auth_stale)
 
-        # Case C: Discovery falls back to default host:port (no active.json) -> withheld without running resolver!
+        # Case C: Corrupt active.json still preserves rendezvous fallback (with verified=False)!
+        resolver_calls.clear()
+        seen_auth.clear()
+        ensure_calls.clear()
+        (tmp_path / "active.json").write_text("{corrupt-json", encoding="utf-8")
+        (tmp_path / "run").mkdir(exist_ok=True)
+        (tmp_path / "run" / "endpoint.json").write_text(
+            json.dumps({"endpoint": f"http://127.0.0.1:{port}", "pid": own_pid}),
+            encoding="utf-8",
+        )
+        with main_cli._client(tick_args, ensure=True) as client:
+            assert ensure_calls == [1]
+            assert client._control_token_source is None
+            assert str(client._http.base_url).rstrip("/") == f"http://127.0.0.1:{port}"
+        assert resolver_calls == []
+        (tmp_path / "run" / "endpoint.json").unlink()
+
+        # Case D: Hostname bind in active.json pins the verified numeric URL on the HTTP client!
+        resolver_calls.clear()
+        ensure_calls.clear()
+        host_entry = {**active_entry, "bind": "localhost"}
+        (tmp_path / "active.json").write_text(
+            json.dumps({"schema_version": 1, "active": host_entry}),
+            encoding="utf-8",
+        )
+        with main_cli._client(tick_args, ensure=True) as client:
+            if client._control_token_source is not None:
+                assert "localhost" not in str(client._http.base_url)
+                assert str(client._http.base_url).rstrip("/") in {
+                    f"http://127.0.0.1:{port}", f"http://[::1]:{port}",
+                }
+
+        # Case E: Windows app CoordinatorStarting on pass 1 triggers ensure_local and retries!
+        starting_calls: list[int] = []
+        ensure_starting: list[int] = []
+
+        def _flaky_selected_url(*_a: Any, **_kw: Any) -> str:
+            starting_calls.append(1)
+            if len(starting_calls) == 1:
+                raise dispatch_config.CoordinatorStarting("starting")
+            return f"http://127.0.0.1:{port}"
+
+        monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: True)
+        import agent_dispatch.windows_application_endpoint as wae
+        monkeypatch.setattr(wae, "selected_url", _flaky_selected_url)
+        res = client_control.ensure_or_resolve_forwarded_target(
+            argparse.Namespace(local=True, url=None, shared=False, token=None, control_token=None),
+            ensure_local=lambda _a: ensure_starting.append(1),
+        )
+        assert res == (f"http://127.0.0.1:{port}", None, True)
+        assert ensure_starting == [1]
+        assert len(starting_calls) == 2
+        monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: False)
+
+        # Case F: Discovery falls back to default host:port (no active.json, no rendezvous) -> withheld!
         resolver_calls.clear()
         seen_auth.clear()
         ensure_calls.clear()

@@ -25,7 +25,6 @@ _MAX_EXPANDED_VALUE_LEN = 8 * 1024
 _MAX_TOTAL_EXPANDED_BYTES = 64 * 1024
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WINDOWS_PERCENT_ENV_REFERENCE = re.compile(r"%([^%]+)%")
-_SYSTEMD_DQ_ESCAPES = {'"': '"', "\\": "\\", "'": "'", "$": "$", "`": "`"}
 _DISALLOWED_COMMAND_EXPANSION_KEYS = frozenset({
     "AGENT_DISPATCH_TOKEN",
     "AGENT_DISPATCH_TOKEN_COMMAND",
@@ -70,7 +69,7 @@ def _parse_service_env_assignments(
     assignments: list[tuple[str, str]] = []
     for line in lines:
         s = line.strip()
-        if not s or s.startswith("#"):
+        if not s or s.startswith("#") or (not windows and s.startswith(";")):
             continue
         if "=" not in s:
             if strict:
@@ -101,10 +100,11 @@ def _parse_systemd_env_value(raw_value: str) -> str | None:
             if ch == "\\":
                 if idx + 1 >= end:
                     return None
-                mapped = _SYSTEMD_DQ_ESCAPES.get(raw_value[idx + 1])
-                if mapped is None:
-                    return None
-                out.append(mapped)
+                nxt = raw_value[idx + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    out.append(nxt)
+                else:
+                    out.append("\\" + nxt)
                 idx += 2
             elif ch == '"':
                 return "".join(out) if idx == end - 1 else None

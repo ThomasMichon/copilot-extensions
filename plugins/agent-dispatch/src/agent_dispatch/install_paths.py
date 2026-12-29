@@ -226,6 +226,11 @@ def apply_service_env_overlay(
         parse_bytes = raw_bytes
         if windows and parse_bytes is not None and parse_bytes.startswith(b"\xef\xbb\xbf"):
             parse_bytes = parse_bytes[3:]
+        elif not windows and parse_bytes is not None:
+            parse_bytes = "\n".join(
+                line for line in parse_bytes.decode("utf-8").splitlines()
+                if not line.lstrip().startswith(";")
+            ).encode("utf-8")
         for key, value in _parse_env_file(env_file, strict=True, content=parse_bytes).items():
             norm_key = key.upper() if windows else key
             if norm_key == CONTROL_TOKEN_COMMAND_ENV:
@@ -246,7 +251,7 @@ def apply_service_env_overlay(
         text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")
         for line in text.splitlines():
             s = line.strip()
-            if not s or s.startswith("#") or "=" not in s:
+            if not s or s.startswith("#") or (not windows and s.startswith(";")) or "=" not in s:
                 continue
             k, v = s.split("=", 1)
             norm_key = k.strip().upper() if windows else k.strip()
