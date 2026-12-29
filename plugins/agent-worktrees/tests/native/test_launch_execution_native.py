@@ -299,6 +299,9 @@ def test_recordless_powershell_resolver_binds_selected_root_and_restores_ambient
         "$tokens=$null; $errors=$null\n"
         "$ast=[Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors)\n"
         "if ($errors.Count) { throw 'Setup parse failed' }\n"
+        "$rootFn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] "
+        "-and $n.Name -eq 'Resolve-SetupInstallRoot'},$true)\n"
+        "if ($rootFn) { . ([scriptblock]::Create($rootFn.Extent.Text)) }\n"
         "$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] "
         "-and $n.Name -eq 'Get-SetupRuntimePython'},$true)\n"
         ". ([scriptblock]::Create($fn.Extent.Text))\n"
@@ -316,6 +319,70 @@ def test_recordless_powershell_resolver_binds_selected_root_and_restores_ambient
     assert Path(observed["python"]) == selected / "versions" / "1.0" / "Scripts" / "python.exe"
     assert observed["present"] is ambient
     assert observed["root"] == (str(legacy) if ambient else None)
+
+
+def test_powershell_config_dir_override_preserves_runtime_lookup_and_routes_telemetry(
+    tmp_path: Path,
+) -> None:
+    executable = shutil.which("pwsh")
+    if not executable:
+        pytest.skip("PowerShell unavailable")
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    home = tmp_path / "home"
+    installed = home / ".agent-worktrees"
+    python = installed / "versions" / "1.0" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (python.parent.parent / ".install-complete.json").write_text(json.dumps({
+        "version": "1.0", "completed_at": "fixture", "pid": 0,
+    }), encoding="utf-8")
+    (installed / "current-version").write_text("1.0", encoding="utf-8")
+    (installed / "bin").mkdir()
+    shutil.copy2(scripts / "resolve-runtime.ps1", installed / "bin" / "resolve-runtime.ps1")
+
+    telemetry_cfg_dir = tmp_path / "telemetry-only-cfg"
+    telemetry_cfg_dir.mkdir()
+    bucket = tmp_path / "bucket"
+    (bucket / "retained").mkdir(parents=True)
+    (telemetry_cfg_dir / "telemetry.json").write_text(
+        json.dumps({"retained_spool": {"directory": str(bucket)}}), encoding="utf-8",
+    )
+
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("COPILOT_EXTENSIONS_BOOT_TRACE", "AGENT_WORKTREES_"))
+    }
+    environment.pop("AGENT_RT_ROOT", None)
+    environment.update(
+        HOME=str(home), USERPROFILE=str(home),
+        AGENT_WORKTREES_CONFIG_DIR=str(telemetry_cfg_dir),
+        COPILOT_EXTENSIONS_BOOT_TRACE_LOG_PATH=str(tmp_path / "trace.jsonl"),
+    )
+    driver = tmp_path / "resolve_separate.ps1"
+    driver.write_text(
+        "$tokens=$null; $errors=$null\n"
+        "$ast=[Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors)\n"
+        "if ($errors.Count) { throw 'Setup parse failed' }\n"
+        "foreach ($name in @('Resolve-SetupInstallRoot','Write-AwSetupFailureTelemetry','Get-SetupRuntimePython')) {\n"
+        "  $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)\n"
+        "  . ([scriptblock]::Create($fn.Extent.Text))\n"
+        "}\n"
+        "$RuntimePython=''\n"
+        "$python=Get-SetupRuntimePython\n"
+        "Write-AwSetupFailureTelemetry -Reason 'setup_script_failed' -Stage 'worktree_init'\n"
+        "@{python=$python} | ConvertTo-Json -Compress\n",
+        encoding="utf-8",
+    )
+    result = run_caller_owned([
+        executable, "-NoProfile", "-NoLogo", "-File", str(driver), str(scripts / "default-setup.ps1"),
+    ], cwd=tmp_path, env=environment, timeout=30, max_stdout_bytes=8192, max_stderr_bytes=8192)
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert Path(observed["python"]) == installed / "versions" / "1.0" / "Scripts" / "python.exe"
+    lines = (bucket / "retained" / "agent-worktrees-shell-telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["stage"] == "worktree_init" and row["reason"] == "setup_script_failed"
 
 
 def test_recordless_normalized_shell_rejects_execution_directory_override(tmp_path: Path) -> None:

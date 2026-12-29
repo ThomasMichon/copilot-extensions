@@ -1,27 +1,6 @@
 ---
 name: monitor-agent-fleet
-description: >-
-  Charters the sustained fleet-monitor ("task master") role. It keeps
-  assigned agents on task and drives them toward outcome-shaped root goals
-  and their charters to resolution. It rebuilds purpose from history,
-  keeps a charter summary per agent, holds standing authority to nudge
-  agents to set goals and lodge them in their charters, diagnoses
-  misdirection and sends separately authorized, deduplicated
-  steers, corrects dormant charters, and delegates parallel repair under grants.
-  Defaults to one read-only sweep; recurring observation may nudge goals unless
-  excluded; action charters advance work. Not status reporting, dispatch,
-  review, tooling maintenance or blanket control.
-  Trigger phrases include:
-  - 'task master'
-  - 'monitor the agent fleet'
-  - 'audit agent efficiency'
-  - 'agents going in circles'
-  - 'watch agent progress'
-  - 'steer struggling agents'
-  - 'drive agents to completion'
-  - 'establish agent goals'
-  - 'unstick blocked fleet agents'
-  - 'correct dormant charters'
+description: 'Charter the sustained fleet-monitor role to keep assigned agents aligned to root goals, nudge dormant charters, and coordinate approved repairs.'
 ---
 
 # Monitor Agent Fleet (Sustained Role)
@@ -106,12 +85,14 @@ Distinguish the ongoing **standing fleet duty** from one bounded **autopilot tur
 
 ### Day-one operating invariants
 
-Apply these four rules from the first sweep:
+Apply these six rules from the first sweep:
 
 1. **Drive verified harness worktrees only.** Scope Bridge and Worktrees feeds to the charter's harness project, keep confirmed finalization records for tracked/referenced harness worktrees in sync (for dependency solving), exclude child-repo/`expose_agent: false`/other-harness rows from rotation, and recheck ledger rows before selection. Route **only verified child claims** to their owning harness session and report retained/unowned roots separately ([target set](references/path-to-finalization.md#target-set)).
 2. **Burn down aged worktrees oldest-first.** Build urgent PR priority from cached PR facts across the full eligible pool (treating `PR NEEDS ACTION` and `ROTATE READY` digest lines as hints), then order by urgent PRs, verified-harness dependent count, and `started_at` (honoring explicit offsets; host TZ for naive timestamps; per-host if unknown) within a bounded per-tick slice carrying a per-host verification cursor ([round-robin throughput](references/round-robin-throughput.md#bounded-round-robin-slot-rotation)).
 3. **Distrust stale ledger designations.** Treat prior `required_wait`, `parked-*`, and worker `/exit` prose as hypotheses; reuse the tick's passive roster and verify only the selected candidate's record, candidate-scoped `claims show --worktree-id <id>`, local Git/PR state, current effort Plan/Validation Plan, and host native maintenance/hold state (unavailable read = unknown, not clearance; [ground-truth re-verification](references/round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)).
 4. **Challenge "waiting on a person" claims.** Check active `grants_holds` and live PR policy (`pr-self-merge` / agent-reviewed rules) before parking on the operator; when standing authority already covers the action, steer the owner only under a matching steering grant (otherwise report the verified next action).
+5. **Alive is not busy; read fresh state from core services.** Mux or fleet-cache presence proves neither *alive* nor *busy* on its own (fleet caches retain dormant/finalized rows and Worktrees retains failed mux panes). Require current core-service liveness evidence separately from busy/idle turn state from `agent-bridge` and `agent-worktrees` (scanning the mux pane read-only for final status when turn state is unset or in doubt); keep the steward ledger focused on steward prose (themes, next steps, analyzed dependencies, blocking info) and keep consumer adapters limited to assertiveness overrides and venue-specific inventory ([fabric readers](references/fabric-readers.md), [hub-and-spoke ledger](references/hub-and-spoke-ledger.md)).
+6. **Prompt directly and read responses directly — no ping-backs.** Prompt target agents directly and read their user-oriented responses directly through the selected messaging owner (Bridge `result` / `read` for Bridge-backed targets, or native response/history access otherwise) to verify they consumed the message and acted on it; never stall waiting for worker ping-backs ([steering](references/steering.md)).
 
 ## 1. Establish the charter
 
@@ -500,7 +481,7 @@ effects under their recorded grants:
   conflicting execution has ended. R4 uses native succession, preserves
   predecessor lineage, and is reported as recovery only after the successor is
   verified as the authoritative native head.
-- **Dormant resume & round-robin throughput.** Under reactivation and planned-lifecycle grants, run continuous automatic round-robin as a standing recurring-cycle step within a bounded active concurrency band: on every tick, check vacated or below-cap host slots, process verified-clean `parked-closeout` candidates (under closeout authorization), triage older dormant worktrees against current committed visions (`aligned`, `parked-resteer`, `parked-superseded`, `parked-closeout`) without blindly reactivating counter-course work, enforce any charter model/effort requirement with launch-time CLI overrides on resumed sessions, cycle clean idle merged or externally-waiting heads out (graceful `/exit` for headed CLI; explicit session retirement/end for finished burst/triage headless ACP sessions) while retaining their worktree record (`required_wait`/`productive_wait`) so host slots and RAM stay free for active unblocked work, and rotate the next qualified dormant or re-steered worktree in. Counter-course salvage, branch reset, effort abandonment, issue closure and finalization occur only under explicit operator authorization. See [round-robin throughput and vision triage](references/round-robin-throughput.md) and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
+- **Dormant resume & round-robin throughput.** Under reactivation and planned-lifecycle grants, run continuous automatic round-robin as a standing recurring-cycle step within a bounded active concurrency band: on every tick, check vacated or below-cap host slots, process verified-clean `parked-closeout` candidates, triage older dormant worktrees against current committed visions (`aligned`, `parked-resteer`, `parked-superseded`, `parked-closeout`) without blindly reactivating counter-course work, enforce any charter model/effort requirement with launch-time CLI overrides on resumed sessions, cycle clean idle merged or externally-waiting heads out (graceful `/exit` for headed CLI; explicit session retirement/end for finished burst/triage headless ACP sessions) while retaining their worktree record (`required_wait`/`productive_wait`) so host slots and RAM stay free for active unblocked work, and rotate the next qualified dormant or re-steered worktree in. Verified merged worktrees with zero open follow-ups may be finalized and removed through the native, non-forced operation without a separate operator approval once PR/effort disposition, claims, pairs, history/artifacts, liveness, retention, exact cleanup scope, and explicit holds are verified; counter-course salvage, branch reset, WIP discard, effort abandonment, issue closure, forced cleanup, and unmerged, uncertain, unused, or conversation-only disposal still require explicit operator authorization. See [round-robin throughput and vision triage](references/round-robin-throughput.md) and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
 - **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only at a safe checkpoint, under a recorded planned-lifecycle scope. The dispatcher or the maintainer may request it; the monitor executes it.
 - **Maintenance window.** When the host's maintainer sends a maintenance-window request (host, reason, earliest time, expected duration), first check whether you or the maintainer run on that host. If so, Quiesce only when an authorized coordinator off the host survives the window with durable window state (the request and the agents stopped for it) and a path to wake and Restore, or when a supported native handoff or bootstrap provides that path. Otherwise hold the window and tell the maintainer why. Also before Quiesce, [hold automatic replacement](references/fleet-register.md#hold-automatic-replacement): standing recovery, legacy finite-worker recovery and host-targeted admission, through their native owners; if one cannot be held, hold the window. Settle in-flight launches before host-clear, and keep the holds until host-ready and Restore. **Quiesce**: account for every agent on that host. Stop only agents your charter covers; each other agent is quiesced through its own authorized owner. Bring each agent to a safe checkpoint, stop it without discarding work, record it as "stopped for maintenance", and tell the maintainer the host is clear only when every agent on the host is confirmed stopped. If coverage or quiescence of any agent is unknown, hold the window; a partial stop is never host-clear. After the maintainer declares host-ready, **Restore**: resume every retained session you stopped, ask the other owners to restore theirs, and verify that each is live. Then release the replacement holds. Do not resume the old worker of a finite Dispatch task requeued during the window: reconcile it with its supervisor, release the holds it needs, then verify that the supervisor's new worker is live. Updates that do not affect running agents need no monitor step.
 - **Duty handoff.** The dispatcher assigns a duty (Assign) and the monitor

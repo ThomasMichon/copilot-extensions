@@ -14,6 +14,7 @@ from worktree_manager import (
     footprint_migration as migration,
     footprint_migration_lifecycle as lifecycle,
     footprint_migration_receivers as receivers,
+    footprint_migration_state as states,
     runtime_source_prepare as prepare,
 )
 from worktree_manager.runtime_source import ResolvedSource
@@ -31,6 +32,59 @@ INDEX_APPS = {
     "worktree-manager": ("0.16.0", ("worktree-manager",)),
     "agent-index": ("0.12.18", ("agent-index",)),
 }
+
+
+def test_plan_refuses_legacy_chat_without_a_supported_host_migration(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed_legacy_index(home)
+    write(home / ".agent-chat-service" / "current-version", "0.12.0\n")
+    install_launcher(home, "agent-chat-service", "legacy chat\n")
+    footprint = tmp_path / "footprint"
+    footprint.mkdir()
+    world = World(home)
+    apps = {**INDEX_APPS, "agent-chat-service": ("0.12.0", ("agent-chat-service",))}
+
+    report = migration.plan(
+        home, world.steps(FakeFootprints(home, apps), footprint), enumerator=world.enumerate,
+    )
+
+    assert not report["ready"]
+    refusal = next(item for item in report["refusals"] if item["reason"] == "stage-chat-host-unqualified")
+    assert refusal["apps"] == ["agent-chat-service"]
+    assert world.verbs == []
+
+
+def test_stage_rechecks_chat_before_preparing_applications(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed_legacy_index(home)
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, INDEX_APPS))
+    context = migration.Context(
+        migration_id="fixture", direction=migration.FORWARD, home=home, state=states.build_map(home),
+    )
+    write(home / ".agent-chat-service" / "current-version", "0.12.0\n")
+
+    with pytest.raises(receivers.StepFailed, match="separately qualified"):
+        steps.stage(context)
+
+    assert steps.footprint is None
+    assert world.verbs == []
+
+
+def test_plan_reports_required_index_extras_without_staging(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    slot = _seed_legacy_index(home)
+    world = World(home)
+    footprint = tmp_path / "footprint"
+    footprint.mkdir()
+    steps = world.steps(FakeFootprints(home, INDEX_APPS), footprint)
+    assert migration.plan(home, steps, enumerator=world.enumerate)["requiredApplicationExtras"] == {}
+
+    write(slot / "server" / "bin" / "python", "")
+    report = migration.plan(home, steps, enumerator=world.enumerate)
+
+    assert report["requiredApplicationExtras"] == {"agent-index": ["server", "store"]}
+    assert world.verbs == []
 
 
 def _seed_legacy_index(home: Path, version: str = "0.12.18") -> Path:
@@ -197,7 +251,6 @@ def test_prepare_footprint_forwards_application_extras(
     write(tool_dir / "application_footprint.py", "")
     output = tmp_path / "out"
     exported = output / "footprint"
-    exported.mkdir(parents=True)
 
     commands: list[list[str]] = []
 
@@ -209,6 +262,7 @@ def test_prepare_footprint_forwards_application_extras(
         @staticmethod
         def run_owned(command: list[str], **_kwargs: Any) -> SimpleNamespace:
             commands.append(command)
+            exported.mkdir(parents=True)
             return SimpleNamespace(returncode=0, stdout=json.dumps({"footprint": str(exported)}), stderr="")
 
     monkeypatch.setattr(prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FakeEngine()))
@@ -253,7 +307,6 @@ def test_prepare_local_footprint_forwards_index_host_flag_and_rejects_unknown_ex
     write(tool_dir / "bootstrap_manager_release.py", "")
     output = tmp_path / "out"
     exported = output / "footprint"
-    exported.mkdir(parents=True)
 
     commands: list[list[str]] = []
 
@@ -265,6 +318,7 @@ def test_prepare_local_footprint_forwards_index_host_flag_and_rejects_unknown_ex
         @staticmethod
         def run_owned(command: list[str], **_kwargs: Any) -> SimpleNamespace:
             commands.append(command)
+            exported.mkdir(parents=True)
             return SimpleNamespace(returncode=0, stdout=f"{exported}\n", stderr="")
 
     monkeypatch.setattr(prepare, "_runtime_installer", lambda: SimpleNamespace(engine=_FakeEngine()))
@@ -323,7 +377,12 @@ def test_real_footprints_produce_passes_index_host_extras_when_legacy_host_exist
     def _fake_root(*_args: Any, **_kwargs: Any) -> Any:
         yield tmp_path / "acq"
 
-    monkeypatch.setattr(promoted_footprint, "resolve_promoted_footprint_override", lambda **_kw: None)
+    @contextmanager
+    def _no_override(*_args: Any, **_kwargs: Any) -> Any:
+        yield None
+
+    monkeypatch.setattr(prepare, "resolve_leased_promoted_override", _no_override)
+    monkeypatch.setenv(promoted_footprint.OVERRIDE_DISABLE_ENV, "1")
     monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
     monkeypatch.setattr(source_config, "resolved_repo", lambda _m: "https://example.invalid/repo.git")
     monkeypatch.setattr(source_config, "resolved_ref", lambda _m: "main")
@@ -358,7 +417,6 @@ def test_running_host_only_evidence_flows_from_stage_into_produce_and_local_prep
     from worktree_manager import (
         footprint_migration_processes as processes,
         footprint_migration_state as states,
-        promoted_footprint,
     )
 
     home = tmp_path / "home"
@@ -407,22 +465,19 @@ def test_running_host_only_evidence_flows_from_stage_into_produce_and_local_prep
     local_captured: list[dict[str, Any]] = []
 
     @contextmanager
-    def _fake_lease(*_args: Any, **_kwargs: Any) -> Any:
-        yield tmp_path / "leased"
+    def _fake_override(*_args: Any, **_kwargs: Any) -> Any:
+        yield (
+            tmp_path / "promoted",
+            {"kind": "local-promotion", "manifest": {"source_commit": "a" * 40}},
+            tmp_path / "leased",
+        )
 
     def _fake_local_prepare(_tool: Path, _folder: Path, out: Path, **kw: Any) -> Path:
         local_captured.append(kw)
         return out
 
-    monkeypatch.setattr(
-        promoted_footprint, "resolve_promoted_footprint_override",
-        lambda **_kw: (
-            tmp_path / "promoted",
-            {"kind": "local-promotion", "manifest": {"source_commit": "a" * 40}},
-        ),
-    )
+    monkeypatch.setattr(prepare, "resolve_leased_promoted_override", _fake_override)
     monkeypatch.setattr(prepare, "preparer", lambda: tmp_path / "local_install_source.py")
-    monkeypatch.setattr(prepare, "lease_local_footprint", _fake_lease)
     monkeypatch.setattr(prepare, "prepare_local_footprint", _fake_local_prepare)
 
     receivers.RealFootprints().produce(

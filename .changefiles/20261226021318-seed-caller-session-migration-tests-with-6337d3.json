@@ -1,9 +1,0 @@
-{
-  "comment": "Seed caller-session migration tests with the historical version-24 schema",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

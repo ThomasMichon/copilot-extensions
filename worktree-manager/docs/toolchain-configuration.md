@@ -78,7 +78,11 @@ Neither command discovers/provisions prerequisites, installs/repairs core,
 sets up a repository, or changes aliases/knowledge binding. Configuration
 success does not report application or engine readiness. Combining this mode
 with repository options or `register` is a syntax error before configuration.
-Ordinary setup is unchanged.
+Setup and updates do not write user-global or system Git configuration.
+Manager-owned bootstrap Git commands enable `core.longpaths` for their own
+invocations. Worktrees manages its own checkout and repository-local policy.
+Existing Git configuration, including a value written by an older Manager,
+is left in place.
 
 Version 1 of `copilot-extensions.toolchain-config-only` is advertised as the
 standalone line `toolchain-config-only=1` in the exact selected Manager's

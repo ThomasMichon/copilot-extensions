@@ -285,28 +285,28 @@ def load_config() -> Config:
 def _windows_run_dirs() -> list[Path]:
     """Candidate Windows-side agent-dispatch runtime dirs, seen from WSL via ``/mnt/c``.
 
-    A WSL guest has no local coordinator; the Windows host owns it and advertises
-    its endpoint under ``%USERPROFILE%\\.agent-dispatch\\run``, visible from WSL at
-    ``/mnt/c/Users/<user>/.agent-dispatch/run``. Honors ``AGENT_DISPATCH_WINDOWS_RUN_DIR``;
-    else globs the mounted Windows profiles (skipping system profiles), newest
-    ``endpoint.json`` first.
+    Honor ``AGENT_DISPATCH_WINDOWS_RUN_DIR`` first. Otherwise, each mounted
+    Windows profile advertises its endpoint under its selected footprint's
+    Dispatch root, newest ``endpoint.json`` first.
     """
     override = os.environ.get("AGENT_DISPATCH_WINDOWS_RUN_DIR")
     if override:
         return [Path(override)]
+    from agent_procutil.footprint import peer_root
+
     mount = os.environ.get("AGENT_DISPATCH_WINDOWS_MOUNT", "/mnt/c")
     users = Path(mount) / "Users"
     skip = {"public", "default", "default user", "all users"}
     candidates: list[tuple[float, Path]] = []
-    _legacy = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
     try:
         for profile in users.iterdir():
             if profile.name.lower() in skip:
                 continue
-            ep = profile / _legacy / "run" / "endpoint.json"
             try:
+                root = peer_root("agent-dispatch", home=profile, respect_env=False, strict=True)
+                ep = root / "run" / "endpoint.json"
                 mtime = ep.stat().st_mtime
-            except OSError:
+            except (OSError, ValueError):
                 continue
             candidates.append((mtime, ep.parent))
     except OSError:

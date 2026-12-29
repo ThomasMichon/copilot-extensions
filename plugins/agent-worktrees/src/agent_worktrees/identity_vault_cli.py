@@ -164,21 +164,10 @@ def _candidate(args: argparse.Namespace) -> dict[str, Any] | None:
 
 
 def _overrides(selected: dict[str, Any] | None) -> list[str]:
+    del selected
     conflicts = []
     if os.environ.get(identity_marker.KEY_ENV_VAR):
         conflicts.append(identity_marker.KEY_ENV_VAR)
-    if identity_vault.ARGV_ENV in os.environ:
-        try:
-            matches = selected is not None and json.loads(os.environ[identity_vault.ARGV_ENV]) == selected["argv"]
-        except (ValueError, TypeError):
-            matches = False
-        if not matches:
-            conflicts.append(identity_vault.ARGV_ENV)
-        # Legacy argv overrides intentionally retain their ambient selection.
-        # They cannot silently supersede a newly pinned source.
-        conflicts.append("legacy-vault-environment-override")
-    elif identity_vault.ENTRY_ENV in os.environ:
-        conflicts.append(identity_vault.ENTRY_ENV)
     return conflicts
 
 
@@ -193,9 +182,15 @@ def _cache_ready(selected: dict[str, Any]) -> bool:
 
 
 def _fresh_probe(selected: dict[str, Any] | None = None) -> dict[str, Any]:
+    has_retired = any(
+        k.upper().startswith(settings.RETIRED_VAULT_ENV_PREFIX) for k in os.environ
+    )
+    probe_env = settings.strip_retired_vault_env(os.environ.copy()) if has_retired else None
     result = _vault_json(
         [sys.executable, "-m", "agent_worktrees.identity_vault_cli"],
-        ["--probe"], input_data=json.dumps(selected).encode() if selected is not None else None,
+        ["--probe"],
+        env=probe_env,
+        input_data=json.dumps(selected).encode() if selected is not None else None,
         timeout=60,
     )
     if result != {"version": 1, "ready": True, "cache_only": True, "roundtrip": True}:

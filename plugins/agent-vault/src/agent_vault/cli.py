@@ -742,6 +742,11 @@ def cmd_unlock(args: Any) -> int:
 
 @ordinary_mutation
 def cmd_add(args: Any) -> int:
+    from .keepassxc import password_write_error
+
+    if not args.generate and (error := password_write_error(args.password)):
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     if not _ensure_unlocked_service():
         return 1
 
@@ -761,6 +766,9 @@ def cmd_add(args: Any) -> int:
         pw = prompt_password_with_confirm("New Entry: " + args.entry)
         if pw is None:
             print("Error: no password provided", file=sys.stderr)
+            return 1
+        if error := password_write_error(pw):
+            print(f"Error: {error}", file=sys.stderr)
             return 1
         request["password"] = pw
 

@@ -1,20 +1,6 @@
 ---
 name: setting-up-wsl
-description: >
-  Set up WSL2 as a development and service-hosting environment on Windows -
-  install WSL + a distro, choose the networking mode (NAT + localhostForwarding
-  vs mirrored + dnsTunneling), install base tooling, and make a WSL-hosted
-  service (e.g. sshd) reachable from Windows and persistent across idle/reboot.
-  Use when setting up WSL, hosting a service in WSL, exposing a WSL port to
-  Windows, or preparing WSL to be an SSH host. Trigger phrases include:
-  - 'set up WSL'
-  - 'install WSL'
-  - 'host a service in WSL'
-  - 'expose a WSL port to Windows'
-  - 'WSL localhost forwarding'
-  - 'make WSL reachable'
-  - 'WSL sshd'
-  - 'keep WSL running'
+description: 'Install and configure WSL2 on Windows (distro, NAT vs mirrored networking, base tooling, persistent Windows-reachable services like sshd).'
 ---
 
 # Setting up WSL2 (dev + service host)

@@ -252,15 +252,36 @@ def read_health() -> dict[str, Any]:
     return _control_client().health()
 
 
+def _retain_reported_staleness(result: dict[str, Any]) -> dict[str, Any]:
+    freshness = result["projection"].get("freshness")
+    if result.get("availability") is not None or not isinstance(freshness, dict):
+        return result
+    age: object = freshness.get("refreshed_age_s")
+    bound: object = freshness.get("bound_s")
+    if not (
+        isinstance(age, (float, int)) and not isinstance(age, bool)
+        and isinstance(bound, (float, int)) and not isinstance(bound, bool)
+        and 0 < bound < age <= sys.float_info.max
+    ):
+        return result
+    return {
+        **result, "availability": {
+            "status": "stale",
+            "reason": f"current roster refresh overdue ({age:.0f}s > {bound:.0f}s)",
+        },
+    }
+
+
 def _resident(request: dict[str, Any]) -> dict[str, Any]:
     point_request = {key: value for key, value in request.items() if key != "bootstrap"}
     try:
-        return validate_result(_control_client().worktrees_read(point_request), request)
+        result = validate_result(_control_client().worktrees_read(point_request), request)
     except ProjectionError:
         if "include_charter" not in point_request or point_request.get("passive") is True:
             raise
         legacy_request = {key: value for key, value in point_request.items() if key != "include_charter"}
-        return validate_result(_control_client().worktrees_read(legacy_request), legacy_request)
+        result = validate_result(_control_client().worktrees_read(legacy_request), legacy_request)
+    return _retain_reported_staleness(result)
 
 
 def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None = None) -> dict[str, Any]:
@@ -500,12 +521,17 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
         return 0
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
-    from . import list_inventory
+    from . import bridge_turn_evidence, list_inventory
 
     inv_error = list_inventory.validate_inventory_args(args)
     if inv_error is not None:
         return output._json_error(inv_error, 2)
     filtered_rows = list_inventory.apply_filters_and_sort(list(result["worktrees"]), args)
+    bridge_turn_evidence.annotate_list(
+        filtered_rows, args, project=request["project"],
+        current=result.get("availability") is None, deadline=deadline_at,
+        reporting_contexts={request["project"]: result.get("reporting_context")},
+    )
     inventory_selection = list_inventory.describe_inventory_selection(args)
     emitted = dict(result)
     emitted["worktrees"] = filtered_rows

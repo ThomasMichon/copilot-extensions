@@ -887,6 +887,50 @@ foreign, and replaced targets fail closed. Generation drift returns
 `revalidation-required`; absent replay returns `ready` with `released: false`,
 without claiming that the absent target was previously owned.
 
+The Python ownership, completion, interpreter and daemon identity readers
+also recognize a short physical slot when its existing ownership receipt
+binds the full logical runtime version to the exact ordinary directory.
+The short name is derived from the logical version; a digest by itself is
+not authority. An unreadable or conflicting short receipt refuses. On-disk
+publication and activation still use the full version basename; `slot-cutover`
+refuses a short-only slot without writing selectors. Legacy
+shell readers are unchanged and must be qualified before any short-slot
+writer is enabled. No existing slot is renamed, migrated or retired by this
+reader support. For an installation that needs a shorter root now, choose
+an explicit, absolute `COPILOT_EXTENSIONS_DURABLE_HOME` at install time;
+changing it does not move an existing installation.
+
+The prepared Source application's `--stage-short-application` mode is an
+explicit construction opt-in. It builds and health-checks an unpublished
+candidate, retains the full logical generation in ownership and completion,
+and does not run setup/start callbacks or change launchers, current, or
+last-known-good. Full-name and short candidates for the same generation
+cannot coexist through this constructor; it refuses collisions and never
+rewrites or cleans up an existing short candidate. Ordinary installations
+continue to allocate full-name slots. The opt-in checks the Windows working
+directory and interpreter/installer path limits before constructing, and
+refuses an application root that is still too long. Short-slot activation
+and retirement are not enabled by staging.
+
+The slot-local retention bootstrap can open a short application slot only
+when its ownership receipt binds the current logical selector to that
+directory and the caller supplies the exact build identity. It leases the
+logical generation and admits only that slot's interpreter environment. It
+does not select a staged candidate, publish a global launcher, or reclaim a
+slot.
+
+The short-capable global launcher renderer bundles the same ownership reader
+next to the entry point, using a fixed existing bootstrap outside the
+application root after resolving its physical path. The short renderer and
+reader must match independently verified construction inputs before the
+bundle is rendered. It reads `current-version` and validates the bound physical
+slot before invoking its command. Switching a selection back to a
+last-known-good generation still uses `current-version`; the entry point
+does not write either selector or implicitly choose a fallback. Legacy
+global launchers remain unchanged and need no bootstrap interpreter to
+dispatch. Source support for this renderer does not enable short activation,
+retirement, or native rollout.
+
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
 `installation-activation.json`, launchers, services, state, or tombstones. It
@@ -4601,6 +4645,13 @@ and content hash before mutation, including recovery-stage writes. Reading the
 destination after a producer returns never confers ownership: a peer's new file
 with identical bytes remains foreign.
 
+The receipt header is published with an atomic no-replace rename that preserves
+the staged file's identity and single link. On Linux, the publisher uses libc's
+`renameat2` when available. If libc lacks that symbol, the publisher uses the
+kernel's `renameat2` syscall only for a known architecture and pointer width.
+If neither path can publish the receipt, the publisher fails without replacing
+the target.
+
 Native Python validates opaque producer receipts and performs their recovery;
 shell `stat` output is not interchangeable with native Python file identity.
 Required missing, corrupt or insufficient proof refuses the whole restoration
@@ -4653,6 +4704,18 @@ timeout or interrupted outcome without completing inherited writers. Parser,
 signature or policy refusal before native entry therefore never masquerades as
 successful installer logging. Diagnostic presentation uses stderr and does not
 replace protocol stdout or native process ownership.
+
+Module and runtime reconciliation also reserve private, per-app caller
+attempts. Non-Worktrees installers are not given a producer identity by this
+reservation. On the Windows runtime path, the caller collects at most 4 KiB
+per stream before presentation. It retains recognized phase labels and a
+redacted stderr log from complete lines; it does not archive opaque stdout.
+This evidence is not an
+installer-owned log or proof that the installer entered. The terminal record
+keeps relay exit, native installer exit observed before cleanup, and a matched
+deployment receipt separate. If the relay exits without a receipt and the
+installer has not exited, the native installer result and publication remain
+unverified. A relay failure never authorizes a fallback install.
 Caller announcements and missing-diagnostics warnings are bounded best-effort
 notifications, not synchronous writes on the installer path. At most one raw
 descriptor writer is outstanding per caller module, with a 50 ms presentation
@@ -4786,6 +4849,13 @@ budget, and cannot turn an already-exited child's success into a timeout.
 Storage failure retains the original direct-presentation path where possible;
 a lost range is reported rather than overtaken by later output.
 Indefinitely blocked or slow parents can still lose optional live presentation.
+For retained Windows installers, console forwarding is best-effort even when
+archival is disabled. A failed relay is detached and reaped, and incomplete
+forwarding adds a fixed warning to the returned stderr. This warning does not
+replace the producer's exit, readiness, or publication receipt.
+The guardian signals captured child activity separately from forwarding, so
+relay loss does not expire the caller's quiet window while the child is still
+producing output. The absolute execution deadline still applies.
 `presentation-loss.json` and
 `COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING=1` distinguish that loss
 from capture failure and preserve the primary native result. These records do
@@ -5234,6 +5304,9 @@ Inputs are rechecked after the candidate tree's rename, before retiring the
 previous tree; a mismatch at that linearization point rolls publication back.
 
 ### Inert exact-profile preparation
+
+For operator evidence, feed lag, licensing boundaries, and retention or
+rollback decisions, see [Operating governed Python artifacts](governed-artifact-operations.md).
 
 `tools/runtime_profile.py` provides a repository-only versioned exact-record
 validator and pure selector. It is not shipped in runtime payloads or invoked
@@ -6122,11 +6195,28 @@ the retained origin and seed with an admitted semantic child. The original
 process retains their actual live verifier; the child borrows the acquisition,
 plans from its real source checkout and producer, and passes source-built or
 selected artifact inputs plus a second verifier to the existing native lifecycle. Its parent
-waits for settlement before releasing either context. This API remains
-unwired from ordinary installation. Artifact mode does not request source
-fallback or require that fallback be enabled.
-Full semantic construction, final-interpreter independence and artifact-mode
-publication qualification remain required before enablement.
+waits for settlement before releasing either context. Artifact mode does not
+request source fallback or require that fallback be enabled.
+
+The ordinary Worktrees Python install/update entrypoint routes a standalone
+legacy CPU installation into this API only when its existing, owner-matched
+deployment policy requires profile-aware publication and the frontend supplies
+an exact attributed source. This bounded route requires an explicit `cpu`
+backend in the deployment policy; it never infers a migration choice from an
+unprofiled incumbent or an implicit default. It retains the policy through source acquisition
+and keeps the existing source selection, input deadlines, health and rollback
+owners. A refusal does not retry through the plain installer. Unprofiled
+installs, managed or namespaced publication, explicit prepared inputs and
+repair retain their existing paths and gates. This does not enroll a host or
+authorize feed changes or activation. Complete native installer and
+artifact-mode qualification, feed-lag handling and production rollout remain
+separate.
+
+The selected installer engine loads the process owner from the authenticated
+source's separate `agent-procutil` distribution. The admission adapter does
+not import an ambient process owner or introduce another embedded copy. The
+installation-context helper code is loaded once per process, while each live
+verification still resolves current deployment policy and ownership.
 
 ### Worktrees source-profile lifecycle boundary
 
@@ -6148,6 +6238,11 @@ Artifact-profile association separately retains its attested manifest,
 whole-profile binding and exact third-party acquisition subset. Artifact mode
 requires live admission custody and travels through the same governance
 handover; it does not weaken the independent managed-publication gate.
+The Worktrees consumer refuses third-party receipts that only list wheel
+names and digests: the governed feed-policy ID and each selected file's feed,
+upload time, delivery origins, size and non-withdrawn admission state must
+survive the handover. This is a consistency check, not a substitute for live
+feed and retained-byte verification.
 
 The lifecycle's optional `input_verifier` keeps a caller's live verification
 callback in that caller while the actual candidate interpreter owns publication.
@@ -6169,13 +6264,8 @@ but cannot acquire publication custody or publish a manifest. Actual helper
 copy publication remains in the candidate and rechecks its live verifier.
 Cancellation retains the existing wait-for-actual-outcome behavior. Omitting
 this optional verifier preserves the prior explicitly prepared-input path;
-shipping this boundary does not connect or enable an ordinary consumer.
-
-These are native input/publication-boundary controls, not ordinary-path
-enablement. The release-discovery/bootstrap caller, complete source/acquisition
-and revocation checks through the real consumer, installed-state qualification
-and rollout remain separate gates. The supported installation route and
-default-off toolkit selection are unchanged.
+the ordinary profiled route uses the verifier without changing unprofiled
+selection. Installed-state qualification and rollout remain separate gates.
 
 ### Explicit Manager source-install integration
 

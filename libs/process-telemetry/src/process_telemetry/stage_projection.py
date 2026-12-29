@@ -34,10 +34,22 @@ _VENUE_STAGES = frozenset({
     "bridge_registration",
 })
 
+_WORKTREES_V1_STAGES = frozenset({
+    "account_resolution", "claim", "lease", "worktree_create", "session_bind",
+})
+_WORKTREES_V2_EXTRA_STAGES = frozenset({
+    "worktree_resume", "worktree_init", "worktree_update",
+    "worktree_rollback", "marketplace_reconcile", "roster_publish",
+})
+_WORKTREES_V2_EXTRA_REASONS = frozenset({
+    "native_seed_timeout", "setup_script_failed", "git_index_lock",
+    "rollback_journal_error", "marketplace_fetch_failed", "lock_busy",
+    "project_cleanup_pending", "update_failed",
+})
+
 STAGES: dict[str, frozenset[str]] = {
-    "worktrees.lifecycle.v1": frozenset({
-        "account_resolution", "claim", "lease", "worktree_create", "session_bind",
-    }),
+    "worktrees.lifecycle.v1": _WORKTREES_V1_STAGES,
+    "worktrees.lifecycle.v2": _WORKTREES_V1_STAGES | _WORKTREES_V2_EXTRA_STAGES,
     "codespaces.lifecycle.v1": _VENUE_STAGES | {
         "codespace_lookup", "codespace_connect", "ssh",
     },
@@ -47,6 +59,9 @@ STAGES: dict[str, frozenset[str]] = {
 }
 REASONS: dict[str, frozenset[str]] = {
     "worktrees.lifecycle.v1": _COMMON_REASONS | _CLAIM_REASONS | _ACCOUNT_REASONS,
+    "worktrees.lifecycle.v2": (
+        _COMMON_REASONS | _CLAIM_REASONS | _ACCOUNT_REASONS | _WORKTREES_V2_EXTRA_REASONS
+    ),
     "codespaces.lifecycle.v1": _VENUE_REASONS,
     "containers.lifecycle.v1": _VENUE_REASONS | {
         "engine_unavailable", "image_unavailable", "not_running", "start_failed",
@@ -102,6 +117,7 @@ def _field_set(schema: str, kind: Any) -> frozenset[str]:
         return _HOOK_FIELDS
     if type(kind) is str and kind == "pr" and schema in (
         "worktrees.lifecycle.v1",
+        "worktrees.lifecycle.v2",
         "pull_requests.lifecycle.v1",
         "pull_requests.lifecycle.v2",
     ):
@@ -233,7 +249,7 @@ def _projector(schema: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
             return _project_pr(event, actions=PULL_REQUESTS_ACTIONS, reasons=PR_REASONS_V2)
         if kind == "stage" and schema in STAGES:
             return _project_stage(schema, event)
-        if kind == "pr" and schema == "worktrees.lifecycle.v1":
+        if kind == "pr" and schema in ("worktrees.lifecycle.v1", "worktrees.lifecycle.v2"):
             return _project_pr(event)
         raise ValueError("unadmitted record")
 

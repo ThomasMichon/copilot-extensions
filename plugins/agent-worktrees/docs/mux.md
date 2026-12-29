@@ -175,7 +175,11 @@ Fresh observations do not reactivate automatic pane discovery/status-bar
 repainting through the PSMux CLI. The elected Worktrees monitor publishes its
 computed session options directly through Driver Core's native status transport,
 with native-incarnation fences and readback; Manager is optional. Fresh matching
-Manager mappings remain usable. Other connected native sessions require a unique
+Manager mappings remain usable for custom-named sessions, while a confirmed
+fresh native observation of the worktree's exact standard session (`wt-<id>`)
+always takes precedence over a cached `managed_mux_cache` entry for that same
+session name so stopped or finalized worktrees cannot retain stale
+`mux_session: true` with `quality: "current"`. Other connected native sessions require a unique
 canonical tracking record and a live pane at that record's exact worktree path,
 with at most two attribution probes per round-robin pass. Attributed paths feed
 the existing scheduled content refresher, not a second updater or the render

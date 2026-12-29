@@ -86,11 +86,14 @@ def ensure_record_trusted(
 def prepare_for_launch(
     record: tracking.WorktreeRecord, config: Config, *, defer_projections: bool,
 ) -> None:
-    """Admit the existing setup, dynamically repair its promoted overlay, and check tools."""
+    """Admit the existing setup, dynamically repair its overlays, and check tools."""
     ensure_record_trusted(record, config)
-    from . import local_cache_refresh, promoted_footprint_overlay
+    from . import knowledge_overlay_refresh, local_cache_refresh, promoted_footprint_overlay
 
     local_cache_refresh.prepare_tool_roster(record.worktree_path, config=config)
     promoted_footprint_overlay.sync_record_and_pair_overlays(
         record, config=config, ensure_trust=False,
+    )
+    knowledge_overlay_refresh.compose_for_record_best_effort(
+        record, config,
     )

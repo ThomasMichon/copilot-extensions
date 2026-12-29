@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,7 @@ from test_live_inbox_runtime import (
 from test_loop_governance_custody import installation as installation
 
 
-def test_recovery_reads_original_receipt_after_reload_closure_and_passive_reopen(serving):
+def test_recovery_reads_original_receipt_after_reload_closure_and_passive_reopen(serving: Any) -> None:
     app, client, db, consumer = serving
     body = enroll(client, consumer)
     mid = message(app, db, consumer)
@@ -43,9 +44,11 @@ def test_recovery_reads_original_receipt_after_reload_closure_and_passive_reopen
         assert receipt["consumer"] == consumer.document()
         assert receipt["handoff_id"] == row["handoff_id"]
         assert receipt["stage"] == "sending"
+        assert receipt["delivery"] == row["delivery"]
         page = client.get(PREFIX + "/recovery", params={"limit": 1})
         assert page.status_code == 200, page.text
         assert page.json()["messages"] == [receipt]
+        assert page.json()["messages"][0]["delivery"] == row["delivery"]
         assert "original body" not in page.text
         assert db.runtime_epoch(owner) == before
         # Unextended receipt shape stays byte-for-byte compatible.
@@ -64,7 +67,7 @@ def test_recovery_reads_original_receipt_after_reload_closure_and_passive_reopen
 
 
 @pytest.mark.parametrize("exposure", ["remote", "proxy", "public-bind", "no-auth"])
-def test_recovery_never_bypasses_local_ingress_or_initializes_runtime(serving, exposure):
+def test_recovery_never_bypasses_local_ingress_or_initializes_runtime(serving: Any, exposure: str) -> None:
     app, client, db, _ = serving
     remote = None
     if exposure == "remote":
@@ -90,13 +93,13 @@ def test_recovery_never_bypasses_local_ingress_or_initializes_runtime(serving, e
 @pytest.mark.parametrize("query", [
     {"limit": 0}, {"limit": 101}, {"after": -1}, {"after": 1 << 63},
 ])
-def test_recovery_rejects_invalid_bounds_and_missing_receipts(serving, query):
+def test_recovery_rejects_invalid_bounds_and_missing_receipts(serving: Any, query: dict[str, int]) -> None:
     _, client, _, _ = serving
     assert client.get(PREFIX + "/recovery", params=query).status_code == 422
     assert client.get(PREFIX + "/recovery/1").status_code == 404
 
 
-def test_bounded_poll_mints_only_one_original_before_a_possible_consumer_crash(serving):
+def test_bounded_poll_mints_only_one_original_before_a_possible_consumer_crash(serving: Any) -> None:
     app, client, db, consumer = serving
     body = enroll(client, consumer)
     ids = [message(app, db, consumer) for _ in range(3)]
@@ -112,7 +115,7 @@ def test_bounded_poll_mints_only_one_original_before_a_possible_consumer_crash(s
 
 
 @pytest.mark.parametrize("limit", [0, 101, True, 1.5, "1"])
-def test_bounded_poll_rejects_invalid_limits_without_retaining_attempts(serving, limit):
+def test_bounded_poll_rejects_invalid_limits_without_retaining_attempts(serving: Any, limit: Any) -> None:
     app, client, db, consumer = serving
     body = enroll(client, consumer)
     message(app, db, consumer)

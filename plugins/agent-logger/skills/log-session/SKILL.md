@@ -1,13 +1,6 @@
 ---
 name: log-session
-description: >
-  Write a Markdown session log for the current Copilot session on demand.
-  Use this skill when the user explicitly asks to "write the session log" or
-  "log this session" as a file. It prepares a one-session manifest and hands
-  it to the session-log-writer agent. Voice-neutral by default; honors
-  repository-owned organization configuration.
-  Trigger phrases include: - 'write the session log' - 'generate a log file'
-  - 'log this session to a file' - 'save a session log'
+description: 'Write a voice-neutral Markdown session log for the current Copilot session on demand via a one-session manifest and session-log-writer.'
 ---
 
 # Log Session (interactive)
@@ -171,3 +164,7 @@ repo's git policy.
 
 Logging is usually the last task in a session. Sync delegation means the
 caller sees errors immediately and can retry, rather than silently blocking.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`process-backlog`](../../runbooks/process-backlog/RUNBOOK.md), [`session-sync-setup`](../../runbooks/session-sync-setup/RUNBOOK.md).

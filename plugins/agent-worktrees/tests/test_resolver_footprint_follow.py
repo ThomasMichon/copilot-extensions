@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -150,7 +151,7 @@ def _path(host: str, text: str) -> Path | None:
 
 
 def _started(pid: int) -> str:
-    """``pid``'s start time in the migration census's units (as resolvers record it)."""
+    """``pid``'s start time as recorded by the shell resolvers."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -173,6 +174,18 @@ def _started(pid: int) -> str:
         return "-"
     text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     return str(int(text[text.rindex(")") + 2:].split()[19]))
+
+
+def _python_started(pid: int) -> str:
+    if sys.platform != "darwin":
+        return _started(pid)
+    from agent_worktrees.locks import process_start_time
+
+    birth = process_start_time(pid)
+    if birth is None:
+        return "-"
+    seconds, microseconds = map(int, birth.split(":"))
+    return str(seconds * 1_000_000 + microseconds)
 
 
 def _python(root: Path, version: str) -> Path:
@@ -562,7 +575,7 @@ def test_hook_runtime_holds_briefly_for_a_live_fence_then_writes_nothing(
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
     monkeypatch.setattr(runtime.time, "sleep", sleep)
     # Registered while it waited, bound to the migration and this process's start.
-    assert markers and markers[0] == {str(os.getpid()): f"m-1 {_started(os.getpid())}\n"}
+    assert markers and markers[0] == {str(os.getpid()): f"m-1 {_python_started(os.getpid())}\n"}
     assert time.monotonic() - started < 5
     # The budget is per hook process: a second lookup does not wait again.
     started = time.monotonic()
@@ -592,7 +605,7 @@ def test_hook_runtime_ignores_an_expired_or_orphaned_fence(home: Path) -> None:
 
 @pytest.mark.usefixtures("hook_env")
 def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadable_one(
-        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     runtime = _load("hook_runtime")
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_READ_PAUSE_S", 0.0, raising=False)
     monkeypatch.setattr(runtime, "_FOLLOW_FENCE_BUDGET_S", 0.3)
@@ -613,6 +626,74 @@ def test_hook_runtime_rereads_a_fence_being_replaced_and_is_held_by_an_unreadabl
     failing[0] = -1
     assert runtime._follow_fence(fence.parent) == "?"
     assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert "worktree-manager footprint migrate --status" in capsys.readouterr().err
+    failing[0] = 0
+    fence.rename(fence.with_name("quarantined-fence"))
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
+
+
+@pytest.mark.parametrize("shell", ["bash", "pwsh"])
+@pytest.mark.parametrize("record", [
+    b"damaged fence\n", b"1 1 fixture-owner\ndamaged trailing fields\n",
+    b"1 1\x00 fixture-owner\n", b"1 1 invalid-\xff\n",
+])
+def test_resolver_refuses_a_malformed_fence_with_status_guidance(
+    home: Path, shell: str, record: bytes,
+) -> None:
+    _publish(home, "new")
+    fence = _fence(home, os.getpid())
+    fence.write_bytes(record)
+    python, fenced, err, _ = _fenced_resolve(shell, home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "worktree-manager footprint migrate --status" in err
+
+
+def test_powershell_readers_refuse_a_link_to_an_expired_fence(home: Path) -> None:
+    _publish(home, "new")
+    fence = _fence(home, os.getpid(), expires=1)
+    target = fence.with_name("expired-fixture")
+    fence.rename(target)
+    try:
+        fence.symlink_to(target)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("fixture cannot create a symlink without Developer Mode")
+        raise
+    python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "worktree-manager footprint migrate --status" in err
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell fixture")
+def test_unchanged_posix_fence_samples_are_not_reparsed(tmp_path: Path) -> None:
+    resolver = (_SCRIPTS / "resolve-runtime.sh").read_text("utf-8")
+    function = resolver[resolver.index("_aw_fence_active() {"):resolver.index("_aw_follow_selector() {")]
+    script = function + r"""
+_aw_fdir=$1
+_aw_fence_cached_bytes=
+_aw_fence_record=
+awk() {
+    printf 'parse\n' >> "$_aw_fdir/parses"
+    command awk "$@"
+}
+printf '1 1 fixture-owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ -z "$_aw_fence_id" ] || exit 1
+done
+printf '1 1 fixture\000owner\n' > "$_aw_fdir/fence"
+for n in 1 2 3 4; do
+    _aw_fence_active
+    [ "$_aw_fence_id" = '?' ] || exit 1
+done
+"""
+    result = subprocess.run(
+        [_executable("bash"), "-e", "-c", script, "--", str(tmp_path)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "parses").read_text("ascii").splitlines() == ["parse", "parse"]
 
 
 def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None:
@@ -625,9 +706,34 @@ def test_native_readers_are_held_by_a_fence_they_cannot_read(home: Path) -> None
     with open(fence, "r+b"):
         python, fenced, err, _ = _fenced_resolve("pwsh", home, AGENT_RT_FENCE_WAIT="1")
         assert (python, fenced) == ("", "?"), err
-        assert "footprint migration ? is copying state; retry shortly" in err
-        assert _native_runtime(home).stdout.startswith("fenced: footprint migration ? is copying state")
+        assert "worktree-manager footprint migrate --status" in err
+        assert _native_runtime(home).stdout.startswith("fenced: footprint migration write fence is unreadable")
     assert _native_runtime(home).stdout.startswith("fenced: footprint migration m-1")
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_reconciliation_hold_blocks_shell_resolvers_without_an_active_fence(home: Path, host: str) -> None:
+    _publish(home, "new")
+    hold = home / ".copilot-extensions" / "footprint-migration" / "reconciliation-hold"
+    hold.write_text("fixture\n", encoding="ascii")
+    python, fenced, err, _ = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="0")
+    assert (python, fenced) == ("", "?"), err
+    assert "reconciliation holds writers" in err
+    hold.unlink()
+    python, fenced, _, _ = _fenced_resolve(host, home, AGENT_RT_FENCE_WAIT="0")
+    assert (_path(host, python), fenced) == (_python(_app(home), "2.0.0"), "")
+
+
+@pytest.mark.usefixtures("hook_env")
+def test_reconciliation_hold_blocks_python_and_powershell_hook_writers(home: Path) -> None:
+    _publish(home, "new")
+    hold = home / ".copilot-extensions" / "footprint-migration" / "reconciliation-hold"
+    hold.write_text("fixture\n", encoding="ascii")
+    runtime = _load("hook_runtime")
+    assert runtime.follow_runtime_root(home, _legacy(home)) is None
+    assert _native_runtime(home).stdout.startswith("fenced: footprint migration reconciliation holds writers")
+    hold.unlink()
+    assert runtime.follow_runtime_root(home, _legacy(home)) == _app(home)
 
 
 def _native_runtime(home: Path, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -670,6 +776,136 @@ def _leases(home: Path) -> list[str]:
 
 
 @pytest.mark.usefixtures("hook_env")
+@pytest.mark.parametrize("include_cwd", [False, True])
+def test_resident_nudge_holds_lease_only_while_writing_and_follows_switch(
+    home: Path, monkeypatch: pytest.MonkeyPatch, include_cwd: bool,
+) -> None:
+    from agent_worktrees import __main__ as core
+    from agent_worktrees import config, git_ops
+    from agent_worktrees import session_binding_cli as bindings
+    from agent_worktrees.status_segment_cache import _StatusSegmentCache
+
+    nudge = _load("nudge_status")
+    checkout = home / "checkout"
+    checkout.mkdir()
+    legacy_tracking = _project(home, home / ".demo", "fixture")
+    selected_tracking = home / ".copilot-extensions/repos/demo/worktrees/fixture.yaml"
+    record = (
+        f"worktree_id: fixture\nbranch: worktree/fixture\nworktree_path: {json.dumps(str(checkout))}\n"
+        "repo: demo\nstatus: active\n"
+    )
+    legacy_tracking.write_text(record, encoding="utf-8")
+    _with_project(home, "legacy")
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
+    fence = home / ".copilot-extensions" / "footprint-migration" / "fence"
+    original = nudge._update_counter
+    expected_root = _legacy(home)
+
+    def update(root: Path, *args: object) -> object:
+        assert root == expected_root
+        assert _leases(home) == [lease]
+        _fence(home, os.getpid())
+        assert _leases(home) == [lease]
+        return original(root, *args)
+
+    monkeypatch.setattr(nudge, "_update_counter", update)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_WORKTREES_AGENDA_NUDGE", "0")
+    monkeypatch.setattr(config, "tracking_dir", lambda: legacy_tracking.parent)
+    monkeypatch.setattr(bindings, "_activate_project_for_path", lambda _cwd: None)
+    monkeypatch.setattr(bindings, "_bind_nudge_should_fire", lambda _record: True)
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
+    policy = core._ResidentHookPolicy(None)
+    monkeypatch.setattr(policy, "_module", lambda name: nudge._hook_runtime() if name == "hook_runtime.py" else nudge)
+    monkeypatch.setattr(policy, "mutation_targets", lambda _payload: [])
+    cache = _StatusSegmentCache()
+    monkeypatch.setattr(cache, "activate_hook_project", lambda *_args: None)
+
+    def post() -> None:
+        payload = {"workingDirectory": str(checkout)}
+        if include_cwd:
+            payload["cwd"] = str(home / "other-checkout")
+        core._resident_hook_decision("postToolUse", payload, segment_cache=cache, policy=policy)
+
+    post()
+    assert _leases(home) == []
+    assert (_legacy(home) / "nudge-state/fixture.json").is_file()
+    post()
+    assert _leases(home) == []
+    assert not (fence.parent / "fence-waiters" / str(os.getpid())).exists()
+    assert not legacy_tracking.with_suffix(".bind-nudge-at").exists()
+
+    _with_project(home, "new")
+    fence.unlink()
+    legacy_tracking.unlink()
+    legacy_tracking.parent.rmdir()
+    selected_tracking.parent.mkdir(parents=True)
+    selected_tracking.write_text(record + "status_note_at: '2026-12-27T00:00:00+00:00'\n", encoding="utf-8")
+    expected_root = _app(home)
+    monkeypatch.setattr(nudge, "_update_counter", original)
+    post()
+    sidecar = _app(home) / "nudge-state/fixture.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["seen_note_at"] is not None
+    assert selected_tracking.with_suffix(".bind-nudge-at").is_file()
+    assert not legacy_tracking.parent.exists()
+    assert _leases(home) == []
+
+
+@pytest.mark.usefixtures("hook_env")
+@pytest.mark.parametrize(("linked", "preexisting"), [(False, False), (True, False), (False, True)])
+def test_lifetime_lease_from_another_runtime_alias_is_not_released_by_resident(
+    home: Path, linked: bool, preexisting: bool,
+) -> None:
+    alias = home
+    if linked:
+        alias = home.parent / "alias"
+        try:
+            alias.symlink_to(home, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"symlink unavailable: {error}")
+    resident = _load("nudge_status")._hook_runtime()
+    standalone = _load("hook_runtime")
+    if preexisting:
+        assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
+    with resident.resident_writer_scope(home) as admitted:
+        assert admitted and _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
+        assert standalone.follow_runtime_root(alias, _legacy(alias)) == _legacy(alias)
+    held = _leases(home)
+    assert len(held) == 1
+    with resident.resident_writer_scope(home) as admitted:
+        assert admitted
+        assert resident.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    assert _leases(home) == held
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX first-creation mode")
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.usefixtures("hook_env")
+def test_python_hook_creates_private_lease_directories_without_rechmod(
+    tmp_path: Path, existing: bool,
+) -> None:
+    runtime = _load("hook_runtime")
+    home = tmp_path / "home"
+    home.mkdir()
+    suite = home / ".copilot-extensions"
+    writers = suite / "footprint-writers"
+    previous_umask = os.umask(0o002)
+    try:
+        if existing:
+            suite.mkdir(mode=0o750)
+            writers.mkdir(mode=0o750)
+        assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
+    finally:
+        os.umask(previous_umask)
+
+    mode = 0o750 if existing else 0o700
+    assert stat.S_IMODE(suite.stat().st_mode) == stat.S_IMODE(writers.stat().st_mode) == mode
+    (lease,) = writers.iterdir()
+    assert stat.S_IMODE(lease.stat().st_mode) == 0o600
+
+
+@pytest.mark.usefixtures("hook_env")
 def test_a_hook_that_resolved_before_the_fence_stays_a_leased_writer(
         home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = _load("hook_runtime")
@@ -677,7 +913,7 @@ def test_a_hook_that_resolved_before_the_fence_stays_a_leased_writer(
     # Resolved the outgoing root before the migration fenced: the lease names this
     # process incarnation in the census's units, so the drain counts it as a writer.
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
-    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
     assert _leases(home) == [lease]
     _publish(home, "new")
     fence = _fence(home, os.getpid())
@@ -715,7 +951,7 @@ def test_a_hook_leases_a_suite_that_does_not_exist_yet(home: Path) -> None:
     runtime = _load("hook_runtime")
     shutil.rmtree(home / ".copilot-extensions", ignore_errors=True)
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
-    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+    assert _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
 
 
 @pytest.mark.usefixtures("hook_env")
@@ -723,7 +959,7 @@ def test_a_hook_leases_each_profile_it_writes(home: Path, tmp_path: Path) -> Non
     runtime = _load("hook_runtime")
     other = tmp_path / "other-home"
     (other / ".agent-worktrees").mkdir(parents=True)
-    lease = f"{os.getpid()}.{_started(os.getpid())}"
+    lease = f"{os.getpid()}.{_python_started(os.getpid())}"
     assert runtime.follow_runtime_root(home, _legacy(home)) == _legacy(home)
     assert runtime.follow_runtime_root(other, _legacy(other)) == _legacy(other)
     assert _leases(home) == [lease] and _leases(other) == [lease]
@@ -758,7 +994,7 @@ def test_a_python_hook_lease_ends_with_its_process(home: Path) -> None:
         lease = process.stdout.readline().strip()
         # A venv interpreter may run behind a redirector: the lease names the real one.
         pid = int(lease.split(".")[0])
-        assert lease == f"{pid}.{_started(pid)}"
+        assert lease == f"{pid}.{_python_started(pid)}"
         assert _leases(home) == [lease]
         os.kill(pid, signal.SIGTERM)
     finally:
@@ -933,7 +1169,7 @@ def test_a_first_migration_bind_lookup_leases_before_it_stamps(
     bind = _load("bind_nudge")
     assert bind.decide({"cwd": str(checkout)}, home=home) is not None
     assert (tracking.parent / "wt-1.bind-nudge-at").is_file()
-    assert _leases(home) == [f"{os.getpid()}.{_started(os.getpid())}"]
+    assert _leases(home) == [f"{os.getpid()}.{_python_started(os.getpid())}"]
 
 
 @pytest.mark.usefixtures("hook_env")

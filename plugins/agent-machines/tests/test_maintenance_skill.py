@@ -6,13 +6,13 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 SKILL = (
     PLUGIN
-    / "skills"
+    / "runbooks"
     / "performing-machine-maintenance"
-    / "SKILL.md"
+    / "RUNBOOK.md"
 )
 
 
-def test_maintenance_skill_has_provider_neutral_queue_and_claim_contract():
+def test_maintenance_skill_has_provider_neutral_queue_and_claim_contract() -> None:
     text = SKILL.read_text(encoding="utf-8")
     normalized = " ".join(
         text.lower().replace("**", "").replace("`", "").split()
@@ -38,7 +38,7 @@ def test_maintenance_skill_has_provider_neutral_queue_and_claim_contract():
     assert "verify the stated postcondition" in normalized
 
 
-def test_maintenance_skill_does_not_hardcode_issue_provider_or_machine():
+def test_maintenance_skill_does_not_hardcode_issue_provider_or_machine() -> None:
     text = SKILL.read_text(encoding="utf-8").lower()
 
     assert "gitea" not in text

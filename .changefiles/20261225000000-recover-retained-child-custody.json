@@ -1,9 +1,0 @@
-{
-  "comment": "Add a preview-first command to recover a retained child checkout from a finalized parent whose claim was released.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

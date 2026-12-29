@@ -1,21 +1,6 @@
 ---
 name: restore-machinestate
-description: >
-  Converge the current machine to desired state declared in a repo's
-  requirement packages via the agent-machines engine -- Copilot settings first,
-  then repo-local modules. Use this skill to inspect or apply machine state:
-  discover which packages apply, plan the change, validate for conflicts, and
-  restore. This is an apply-only workflow for desired state that is already
-  declared; requests to add, change, or standardize configuration across
-  machines belong to agent-machines-setup instead.
-  Trigger phrases include:
-  - 'restore machine state'
-  - 'restore-machinestate'
-  - 'converge this machine'
-  - 'apply my machine config'
-  - 'what requirement packages apply here'
-  - 'validate machine state'
-  - 'apply declared agent-machines state'
+description: 'Inspect, plan, validate, and apply already-declared machine desired state via agent-machines. Use agent-machines-setup to change desired configuration.'
 ---
 
 # restore-machinestate
@@ -95,3 +80,7 @@ secret). Maps/lists compose by union (`ensure-present`); scalar singletons are
 `enforce` and are the validator's conflict domain. Current restore applies
 `enforce` and `ensure-present`; `capture` and `prune` are placeholder CLI verbs
 today.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-machines-setup`](../../runbooks/agent-machines-setup/RUNBOOK.md), [`assembling-declarative-fleet`](../../runbooks/assembling-declarative-fleet/RUNBOOK.md), [`controlling-copilot-updates`](../../runbooks/controlling-copilot-updates/RUNBOOK.md), [`performing-machine-maintenance`](../../runbooks/performing-machine-maintenance/RUNBOOK.md).

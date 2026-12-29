@@ -32,7 +32,7 @@ _MARKETPLACE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*--[0-9a-f]{16}\Z")
 _PLUGIN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _DIRECT_WRITER_BACKENDS = frozenset({
     "engine-native-install", "plugin-native-install", "manager-bootstrap",
-    "manager-uninstall", "manager-self-install", "owning-plugin-provision",
+    "manager-uninstall", "manager-self-install", "owning-plugin-provision", "source-recovery",
 })
 _SUITE_BACKENDS = _DIRECT_WRITER_BACKENDS | frozenset({
     "engine", "manager", "engine-launch-update", "engine-stage-update",

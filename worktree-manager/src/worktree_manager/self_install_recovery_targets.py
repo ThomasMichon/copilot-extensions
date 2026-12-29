@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+from ._windows_paths import extended_path_key, same_extended_path
 
 MANAGER_COMMANDS = ("worktree-manager", "worktree-manager-install")
 _LAUNCHER_SUFFIXES = ("", ".cmd", ".ps1", ".sh")
@@ -35,9 +37,9 @@ def check_local_journal_bindings(
         raise ValueError("Manager root-local and shared journals name different transactions")
     for path in local:
         record = all_records.get(path)
-        if record is None or record.get("root") != str(root) or not isinstance(record.get("generation"), str):
+        if record is None or not same_extended_path(record.get("root"), root) or not isinstance(record.get("generation"), str):
             raise ValueError(f"Manager root-local journal has no attributable owner: {path}")
-        peers = [other for other in seed.values() if other.get("root") == str(root)
+        peers = [other for other in seed.values() if same_extended_path(other.get("root"), root)
                  and other.get("generation") == record["generation"]]
         if not peers or "selectors" in record and any(
             "selectors" in other and (
@@ -48,6 +50,36 @@ def check_local_journal_bindings(
             for other in peers
         ):
             raise ValueError(f"Manager root-local journal belongs to another transaction: {path}")
+
+
+def pending_installation(
+    requested: Path, targets: list[Path], supported: Collection[Path], publication: ModuleType, *,
+    load_journal: Callable[[Path, ModuleType], tuple[Any, dict[str, Any]]],
+    check_parents: Callable[[Path], None],
+) -> tuple[Path, dict[Path, dict[str, Any]]]:
+    records: dict[Path, dict[str, Any]] = {}
+    roots: dict[str, Path] = {}
+    supported_keys = {extended_path_key(item) for item in supported}
+    requested_key = extended_path_key(requested)
+    for path in targets:
+        _, record = load_journal(path, publication)
+        if not record:
+            continue
+        raw_root = record.get("root", str(requested))
+        if not isinstance(raw_root, str) or not raw_root or "\x00" in raw_root:
+            raise ValueError("Manager launcher journal names an unsupported installation root")
+        root = Path(raw_root)
+        root_key = extended_path_key(root)
+        if root_key not in supported_keys:
+            raise ValueError("Manager launcher journal names an unsupported installation root")
+        check_parents(root / "current-version")
+        if extended_path_key(root.resolve(strict=True)) != root_key or not root.is_dir():
+            raise ValueError("Manager launcher journal installation is indirect")
+        roots.setdefault(root_key, requested if root_key == requested_key else root)
+        records[path] = record
+    if len(roots) > 1:
+        raise ValueError("Shared Manager launchers have conflicting rollback owners")
+    return next(iter(roots.values()), requested), records
 
 
 def restore_committed_frontdoor_proof(

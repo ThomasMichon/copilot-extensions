@@ -123,6 +123,18 @@ an interruption after spawn) keeps it, and custody owners always keep their
 evidence. A started Host keeps it too, because cold recovery still reads the
 far-side authority record there after the Host exits.
 
+The legacy far-side abort may retire its authority only after positive exit
+evidence for the original session, launch nonce, and process identity. It
+first syncs a private capture journal in the held authority directory. A
+retry reopens and syncs that directory and receipt, rechecks exit, and resolves
+the capture even when the original name is gone. Launch reset and publication
+take the same directory lock as capture and fail promptly on contention.
+Publication verifies the pathname still names that directory. Completion
+retains same-attempt evidence until the next launch resets that authority;
+reset refuses an unsettled capture. The abort never replaces a successor to
+restore a raced-in record. Ambiguous capture, restore, or cleanup
+keeps the existing target reservation; ordinary stop does not retire authority.
+
 The concrete acquisition adapter retains its original request and journal.
 `LocalLaunchOwner` owns the shared live Session/target/Host/child/ACP reference
 checks, one-shot native invocation and configuration fences. After acceptance,

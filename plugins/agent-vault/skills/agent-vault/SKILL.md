@@ -1,27 +1,6 @@
 ---
 name: agent-vault
-description: >
-  Store, fetch, and minimally manage secrets from a standalone local
-  KeePassXC-backed vault -- API keys, SSH keys, tokens, account credentials,
-  Git HTTPS credentials, persistent-cache entries, and envelope-KEK sealed
-  values -- without hardcoding them, committing them, or exporting them into
-  the environment. Use this skill for day-to-day `agent-vault` CLI usage
-  (`curl` with URL-bound auth, `get`/`has`/`search`/`list`/`show`/`add`/`set-password`/`set-username`,
-  `import-key`/`export-key`, `git-credential`, `cache-*`, `seal`/`unseal`,
-  `which`, `vault *`, lock/unlock behavior, and SUDO_ASKPASS wiring). For
-  runtime install/update/status/uninstall, use `agent-vault-setup`.
-  Trigger phrases include:
-  - 'agent-vault'
-  - 'get a secret'
-  - 'fetch a credential'
-  - 'store an API key'
-  - 'local vault'
-  - 'keepassxc'
-  - 'vault get'
-  - 'sudo askpass'
-  - 'import an ssh key into the vault'
-  - 'seal a secret with agent-vault'
-  - 'vault persistent cache'
+description: 'Day-to-day agent-vault CLI secret access (URL-bound curl, get/add/set, SSH keys, git-credential, cache, seal/unseal) from local KeePassXC. Not setup.'
 ---
 
 # agent-vault -- Local Secret Store
@@ -259,3 +238,7 @@ pwsh -File plugins\agent-vault\scripts\install.ps1 -Action status
 ```
 
 For architecture details, see `plugins/agent-vault/docs/architecture.md`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-vault-setup`](../../runbooks/agent-vault-setup/RUNBOOK.md).

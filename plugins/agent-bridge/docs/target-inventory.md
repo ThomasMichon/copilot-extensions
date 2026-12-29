@@ -170,6 +170,21 @@ published native identity is `native_identity_unconfirmed`; its `worktree_id`
 is `null` unless ownership was independently established.
 The response declares `activity_version: 1`.
 
+`list --fleet --json` and `show --json` carry the selected live registration's
+`turn_state`, `last_activity_at`, `liveness`, `registered_at`, and `updated_at`
+without reinterpreting them. `turn_state_source: "registry"` identifies that
+source. The state and timestamps keep the existing registry values (for
+example `running` and Unix seconds). They are not an independent observation
+of what the model is doing. With no exact registration evidence, these fields
+are `null` (`unknown` in human output), even for a live mux process.
+
+`undelivered_inbox_depth` counts unresolved ordinary inputs not yet delivered
+in the existing inbox. An observed empty inbox is `0`; an unavailable read or
+registration is `null`. `live-sessions` list and exact registration reads
+carry the same fields and marker for live registrations. Terminal rows can
+still expose legacy history, without qualifying it as a current observation.
+No extra turn observer or mux inspection is involved.
+
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or
 guessing an SSH alias. Missing, not-ready and unsupported provider routes are
@@ -634,7 +649,7 @@ The optional `managed_exact_end: 1` health capability adds
 negotiate `managed_exact_end: 1` before posting, resolve one exact local managed
 bridge under a single shared command deadline (supporting `--all-projects`,
 `--machine`, `--namespace` and `--if-idle` with `--bridge`), refuse `--force`
-and non-managed CLI/mux targets, and never fall back to legacy
+(exit 2) and `--dry-run` for managed ACP targets, and never fall back to legacy
 `DELETE /api/v1/sessions/{id}`. Plain `agent-bridge end` (or
 `--legacy-selector`) retains its existing selector and options for compatibility.
 
@@ -656,6 +671,32 @@ unrelated owners/messages. Unconfirmed teardown, stalled cleanup timeouts,
 unstructured post-attempt server failures and transport drops retain
 unfinished ownership and report `native_end_unconfirmed` (502) without
 automatic retry.
+
+### Identity-pinned local CLI/mux end and stop
+
+The optional `live_exact_end: 1` and `live_exact_stop: 1` health capabilities add
+`POST /api/v1/live-sessions/{native_session_id}/end/exact` and
+`POST /api/v1/live-sessions/{native_session_id}/stop/exact` with strict JSON
+bodies binding `worktree_id`, `if_idle` (`end`), `force`, and `dry_run`.
+`BridgeClient.end_live_exact`, `BridgeClient.stop_live_exact`, and opt-in
+`agent-bridge end --bridge` / `stop --bridge` negotiate these capabilities for
+local represented CLI/mux sessions (`managed_session_id: null`,
+`control: registered`, including `hosting: session_host`, `mux`, or `cli`) without
+falling back to legacy routes or unguarded `restart`.
+
+Selection requires a current exact identifier (never a retired alias in
+`identity_aliases`). Both routes fence concurrent registration, CLI-mode
+reservations, inbox enqueue, and inbox delivery while verifying exact locality,
+retained custody, active managed ownership, standalone Session Host exit, fresh
+turn quiescence, sub-agents, in-flight tools/input, and `agent-worktrees
+end-session` pane topology, attachment, and lock-to-pane identity. `--dry-run`
+performs the same read-only eligibility check without writing stop intent or
+signaling the mux. `--force` selects hard pinned-pane kill only after every
+identity, custody, attachment, topology, and busyness check passes; it never
+bypasses identity, custody, or live-use protection. Confirmed `end` retires the
+exact live registration and releases its CLI placement assignment and self-claimed
+reservation while preserving workspace and native history; `stop` retires the
+exact live registration while preserving CLI placement assignment.
 
 ### Guarded placement admission and anchor break-glass
 

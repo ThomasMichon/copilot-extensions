@@ -1,9 +1,0 @@
-{
-  "comment": "supplementary: every registration applicable to this platform claims its parsed names and commands whatever its state (platform-exclusive variants may share a command); read failures expire after each plan; Git listing chunks are budgeted in UTF-16 units",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

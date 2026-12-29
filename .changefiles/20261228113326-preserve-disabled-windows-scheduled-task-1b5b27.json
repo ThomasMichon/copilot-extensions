@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve disabled Windows scheduled-task holds during install, update, provisioning, and startup.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

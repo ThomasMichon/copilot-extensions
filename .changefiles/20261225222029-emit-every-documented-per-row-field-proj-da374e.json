@@ -1,9 +1,0 @@
-{
-  "comment": "Emit every documented per-row field (project, dependencies, reasons, unresolved_sources, error) in supplementary plan/install JSON and name unresolved sources on converge rows.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

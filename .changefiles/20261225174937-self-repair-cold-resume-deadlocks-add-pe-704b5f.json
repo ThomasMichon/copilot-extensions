@@ -1,9 +1,0 @@
-{
-  "comment": "Self-repair cold-resume deadlocks, add per-lane model/reasoning_effort overrides, and support configurable idle re-check intervals and emitter wake filters.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

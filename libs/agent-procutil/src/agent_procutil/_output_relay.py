@@ -16,6 +16,22 @@ from typing import BinaryIO, cast
 
 
 _THREAD_START_CODE = getattr(threading.Thread.start, "__code__", None)
+_RECEIPT_LINE_LIMIT = 8192
+
+
+def _redacted_stderr_kind(line: bytes) -> str:
+    # Opaque stderr can include private paths or credentials. Report only fixed categories.
+    if len(line) == _RECEIPT_LINE_LIMIT and not line.endswith(b"\n"):
+        return "overlong line"
+    if line.startswith(b"Traceback (most recent call last):"):
+        return "Python traceback"
+    label, colon, _ = line.partition(b":")
+    if colon and label in {
+        b"FileNotFoundError", b"ImportError", b"MemoryError", b"ModuleNotFoundError",
+        b"OSError", b"PermissionError", b"RuntimeError", b"ValueError",
+    }:
+        return label.decode("ascii")
+    return "unrecognized line"
 
 
 class _OutputRelayStartupError(RuntimeError):
@@ -32,6 +48,14 @@ class OutputRelayCleanupError(RuntimeError):
     def __init__(self, relay: ByteRelay) -> None:
         super().__init__("native output relay cleanup is unverified")
         self.relay = relay
+
+
+class OutputRelayExitError(OSError):
+    """A relay exited without a structured receipt or another recorded error."""
+
+    def __init__(self, returncode: int) -> None:
+        super().__init__(f"native output relay exited {returncode} without an error receipt")
+        self.returncode = returncode
 
 
 class ByteRelay:
@@ -130,14 +154,18 @@ class ByteRelay:
 
     def _report(self) -> None:
         try:
-            while line := cast(BinaryIO, self.process.stderr).readline(8192):
+            while line := cast(BinaryIO, self.process.stderr).readline(_RECEIPT_LINE_LIMIT):
                 if line == b"p\n":
                     self.last_progress = time.monotonic()
                     continue
                 try:
                     detail = json.loads(line)
                 except (ValueError, UnicodeError):
-                    raise OSError("native output relay returned an invalid error receipt") from None
+                    kind = _redacted_stderr_kind(line)
+                    raise OSError(
+                        f"native output relay returned an invalid error receipt "
+                        f"(non-JSON stderr: {kind}; contents redacted)"
+                    ) from None
                 if (
                     not isinstance(detail, dict) or set(detail) != {"errno", "message"}
                     or type(detail["errno"]) not in (int, type(None))
@@ -158,10 +186,10 @@ class ByteRelay:
             raise self._native_error
         if not self._reported.is_set() and (code is not None or self._errors):
             return
-        if code is not None and code != 0:
-            raise OSError(f"native output relay exited {code} without an error receipt")
         if self._errors:
             raise self._errors[0]
+        if code is not None and code != 0:
+            raise OutputRelayExitError(code)
 
     def offer(self, chunk: bytes) -> bool:
         self.check()

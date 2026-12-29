@@ -64,23 +64,27 @@ def reconcile(
 ) -> dict[str, Any]:
     """Prepare safe original offers; native submission stays with the receiver."""
     db = _serving_database(request)
-    try:
-        prepared = compatible_inbox.reconcile_offers(
-            db,
-            session_id,
-            body.worktree_id,
-            body.consumer_incarnation,
-            after=body.after,
-            limit=body.limit,
-        )
-    except RuntimeCustodyError as exc:
-        raise HTTPException(
-            409,
-            detail={
-                "code": "pending_queue_reconcile_refused",
-                "message": str(exc),
-            },
-        ) from exc
+    from ..live_exact_end_state import live_inbox_custody_guard, raise_if_live_end_fenced
+
+    with live_inbox_custody_guard(session_id):
+        raise_if_live_end_fenced(session_id=session_id, worktree_id=body.worktree_id)
+        try:
+            prepared = compatible_inbox.reconcile_offers(
+                db,
+                session_id,
+                body.worktree_id,
+                body.consumer_incarnation,
+                after=body.after,
+                limit=body.limit,
+            )
+        except RuntimeCustodyError as exc:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "pending_queue_reconcile_refused",
+                    "message": str(exc),
+                },
+            ) from exc
     result = pending_queue.inspect(
         db,
         session_id,

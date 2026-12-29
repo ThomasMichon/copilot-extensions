@@ -154,13 +154,33 @@ def test_cli_stop_bridge_rejects_incompatible_flags_and_preserves_legacy_default
 ) -> None:
     for bad_argv in (
         ["stop", "--all-projects", "s1"],
-        ["stop", "--bridge", "--force", "s1"],
         ["stop", "--bridge", "--grace", "5", "s1"],
         ["stop", "--bridge", "--reap-host", "s1"],
     ):
         with pytest.raises(SystemExit) as refused:
             cli.main(bad_argv)
         assert refused.value.code == 2
+
+    # Managed bridge target refuses --bridge --force with exit code 2 and sends no POST.
+    managed_client = Mock()
+    managed_client.resolve_bridge.return_value = {
+        "bridge": {
+            "handle": "wt-example",
+            "worktree_id": "wt-example",
+            "session_id": "native-original",
+            "managed_session_id": "managed-original",
+            "status": "running",
+            "control": "managed",
+        },
+    }
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: managed_client)
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_PROJECT_ROUTED", False)
+    monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
+    with pytest.raises(SystemExit) as refused_force:
+        cli.main(["--project", "example", "stop", "--bridge", "--force", "native-original"])
+    assert refused_force.value.code == 2
+    managed_client.stop_managed_exact.assert_not_called()
 
     mock_client = Mock()
     monkeypatch.setattr(cli, "_get_client", lambda **_kw: mock_client)

@@ -4,6 +4,11 @@
 agent-worktrees <subcommand> [options]
 ```
 
+If stdout fails, the byte count describes output delivery, not the operation's
+outcome. Retry a read-only command in a fresh terminal. For a command that
+may have changed state, inspect or reconcile its original result or receipt
+before retrying, even if no output bytes arrived.
+
 ## Legacy management launchers
 
 Legacy global management launchers select external Python bytecode through the
@@ -184,6 +189,20 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
   liveness signals: they can include idle rows and dead or retained sessions.
 - Keep each row's `live_rest`, `fact_provenance`, and `observed_at` so a busy,
   live-idle, or awaiting-operator worktree stays distinguishable.
+- Turn evidence is separate from Worktrees lifecycle and process presence.
+  When `turn_state_source` is `registry`, JSON rows carry the exact Bridge
+  registration's `turn_state` (`running` or `idle`), `liveness`, and numeric
+  Unix-second `last_activity_at`, `registered_at`, and `updated_at` verbatim.
+  `running` is not translated to `busy`; it is not an independent observation
+  of model activity. Other supported sources (`registration`, `managed`, or
+  `mux`) retain their existing state and ISO 8601 activity formats.
+  `undelivered_inbox_depth` is a nonnegative integer when observed.
+  `null` means unknown; `0` is an observed empty inbox. The fleet makes one
+  bounded, best-effort Bridge read, matches the exact Worktrees head by
+  project, execution machine, worktree, and native session, and does not
+  start Bridge. Unavailable hosts, advisory rosters and ambiguous matches
+  do not acquire a turn state from liveness or from another session. An
+  explicitly unavailable machine identity cannot join via a hostname fallback.
 
 Coverage is explicit, never inferred:
 
@@ -613,6 +632,14 @@ declarations and enabled plugins. Committed harness settings remain the generic
 base; already-provided base entries are not duplicated, and unmanaged local
 settings are preserved. Exact managed values are recorded in the local file so
 re-pointing can retire stale entries without deleting operator edits.
+
+When a knowledge marketplace points to the harness checkout's GitHub origin,
+composition can use a committed directory marketplace instead of registering
+the remote. The local catalog must be inside the checkout and uniquely match
+the remote marketplace name, using `manifestName` if set. A remote `ref` or
+`sha` prevents substitution. A remote `path` must match the local directory.
+Composition keeps operator settings and tool ownership in effect and only
+enables plugins that the local catalog lists unambiguously.
 
 The command is also the launcher's idempotent safety preflight. A stale,
 missing, unbound, or binding-mismatched **tracked harness pair** retires only
@@ -1649,7 +1676,10 @@ when the read is served, so a stalled sweep loop ages out rather than vouching
 for an old roster, and it counts from when the resident began collecting that
 publication's facts, so a stalled collection cannot publish an old roster at
 age zero; an unpublished-since-election or overdue roster is labeled
-`availability.status: "stale"`. Worktree state-change notifications (every
+`availability.status: "stale"`. The point-read client also honors an explicit
+overdue age and bound if a compatible resident omits the label. Passive reads
+keep those rows as stale evidence; a waiting current read uses its existing
+deadline rather than returning the overdue publication. Worktree state-change notifications (every
 tracking-record save, such as create, resume, status and finalize, and every
 retirement removal) and mux lifecycle changes (a managed-mux session's live or
 attached-client change, or a registered session vanishing from the mux listing)
@@ -1674,6 +1704,13 @@ passive read then also returns the labeled saved roster, never a demand read. It
 cannot be combined with `--follow`, `--glance` or `--refresh`, and the feed
 refuses a passive subscription. Runtimes that
 predate it reject `--passive` as an unrecognized argument (exit 2).
+Ordinary JSON snapshots and `list-sessions` also carry the Bridge turn
+fields described under `fleet` when Bridge supplies matching evidence. Session
+rows match their own native ID, not the workspace's latest transcript. A
+listing with no matching Bridge evidence retains its older shape. Passive,
+cache-only, mux-detail and streaming worktree reads retain their existing
+output and do not query Bridge: these are also used by Bridge to discover
+Worktrees and must not reenter that inventory read.
 `--stream --follow` holds the engine-owned snapshot/update feed. See the
 [engine/Picker contract](engine-picker-contract.md) for barriers, order,
 selection, recovery and cutover rules.
@@ -1928,11 +1965,16 @@ that prompt again. Existing history selection is unchanged.
 The call-scoped `AGENT_WORKTREES_RETAINED_SEED_PLANS=1` hint requests a plan with
 `seed_preserved_id` and `seed_preservation_version: 1`. Manager forwards that identity as
 `resolve --worktree-id <id> --preserve-seed-id <seed-id>` when the local launcher
-resolves again. That selector never requests delivery, even if the original
+resolves again, and sets `AGENT_WORKTREES_DEFER_RETAINED_WARNING=1` on the
+initial pre-resolve so the retained-prompt notice prints once inside the
+interactive resume summary rather than twice. That selector never requests delivery, even if the original
 handoff has since been released. A missing, replaced or conflicting selection
 refuses before staging another intent. Combining preservation with `--restore`
 refuses before any bound-process recovery. The launchers also skip legacy prompt
-delivery for a preserved plan.
+delivery for a preserved plan. Verbose timestamped `launch/<Phase>` progress
+lines are gated behind `WORKTREE_VERBOSE=1` or `AGENT_WORKTREES_LAUNCH_PROGRESS=1`,
+while durable `activity.jsonl` timing and delayed slow-stage wait notices remain
+active by default.
 
 Older Managers do not request these plans and keep the original safe refusal.
 Older Engines may ignore the optional hint, but reject an unsupported explicit
@@ -2490,6 +2532,11 @@ Both a quoted literal and a string variable preserve the comma list through the
 PowerShell script boundary. Quote spaced values normally as well. This guidance
 does not claim that a native Windows shim is installed or repair arguments
 after PowerShell has already split them.
+
+The generated Worktrees PowerShell payload entry forwards object pipelines to
+the selected command as UTF-8 text. A new-footprint slot must advertise
+pipeline forwarding; otherwise piped calls stay on the compatible payload
+dispatcher. Native redirected standard input remains a separate byte stream.
 
 ### Bulk account resolution (`repos account list --json --with-resolutions`)
 

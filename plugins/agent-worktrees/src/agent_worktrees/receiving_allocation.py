@@ -218,6 +218,8 @@ def _classify_retained_receiving_operation(
     with path.open("rb") as stream:
         header = stream.read(20)
     if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
+        from . import failure_telemetry
+        failure_telemetry.note_failure_reason("rollback_journal_error")
         raise ValueError("original receiving classification requires a quiescent rollback journal")
     try:
         connection = sqlite3.connect(

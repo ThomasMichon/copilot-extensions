@@ -67,8 +67,8 @@ progress monitoring (`agent-roles:monitor-agent-fleet`), live in the separate
 Task and coordination skills:
 [agent-dispatch](skills/agent-dispatch/SKILL.md),
 [pick-and-claim](skills/pick-and-claim/SKILL.md),
-[auditing-worktree-conclusions](skills/auditing-worktree-conclusions/SKILL.md),
-and [troubleshooting-agent-dispatch](skills/troubleshooting-agent-dispatch/SKILL.md).
+[auditing-worktree-conclusions](runbooks/auditing-worktree-conclusions/RUNBOOK.md),
+and [troubleshooting-agent-dispatch](runbooks/troubleshooting-agent-dispatch/RUNBOOK.md).
 
 Native `uninstall` removes named runtime slots, snapshots, selectors, generated
 helpers and service launchers while retaining task databases, supervisor
@@ -244,6 +244,14 @@ worker-writable shared mount. This client loader does not establish container
 isolation or schedule automatic renewal on its own.
 
 ## Install
+
+Ordinary Dispatch clients without a retained application slot or an explicit
+`AGENT_DISPATCH_INSTALL_DIR` or `AGENT_DISPATCH_HOME` use the selected
+footprint for queue, rendezvous, and registrar state. Scoped application
+roots keep their paired Worktrees registry. Explicit state and registry
+overrides remain in effect; selecting a footprint does not migrate state.
+Opted-in WSL clients look for the Windows rendezvous file under the mounted
+profile's selected footprint unless `AGENT_DISPATCH_WINDOWS_RUN_DIR` is set.
 
 Dispatch's direct startup resolver accepts both flat versioned environments
 (`versions/<version>/bin|Scripts/python`) and physical application environments

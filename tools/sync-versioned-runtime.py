@@ -49,6 +49,7 @@ PLUGINS_DIR = REPO / "plugins"
 CANONICAL = REPO / "libs" / "versioned-runtime" / "versioned_runtime.py"
 VRT_NAME = "versioned_runtime.py"
 COMPONENT_NAMES = (
+    "_short_runtime_slot.py",
     "versioned_runtime_leases.py", "versioned_runtime_construction.py",
     "versioned_runtime_source.py", "versioned_runtime_readiness.py",
     "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
@@ -164,11 +165,15 @@ def main() -> int:
     arguments_bytes = DEPENDENCY_ARGUMENTS.read_bytes()
     component_bytes = {}
     for name in COMPONENT_NAMES:
-        source = CANONICAL.with_name(name)
+        source = (
+            REPO / "libs/agent-procutil/src/agent_procutil" / name
+            if name == "_short_runtime_slot.py" else CANONICAL.with_name(name)
+        )
         if source.is_symlink() or not source.is_file():
             print(f"canonical runtime component missing or linked: {name}", file=sys.stderr)
             return 1
         component_bytes[name] = source.read_bytes()
+    pairs.append((component_bytes["_short_runtime_slot.py"], CANONICAL.with_name("_short_runtime_slot.py")))
     standalone = ier.standalone_python_adopter_dirs(REPO)
     consumers = (*plugins, *standalone)
     for plugin in consumers:

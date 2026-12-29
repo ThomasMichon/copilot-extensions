@@ -238,6 +238,31 @@ def test_a_fence_is_renewed_only_while_it_still_holds(
     assert _expiry(home) == 1_000_120
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_fence_renewal_retries_only_after_rechecking_current_owner(
+    home: Path, monkeypatch: pytest.MonkeyPatch, lost: bool,
+) -> None:
+    follow.raise_fence(home, "m-1", 60)
+    original = follow._write
+    attempts: list[str] = []
+
+    def write(path: Path, data: bytes, **options: Any) -> None:
+        if path.name == "fence":
+            attempts.append(data.decode("ascii"))
+            if len(attempts) == 1:
+                if lost:
+                    original(path, f"{os.getpid()} {int(follow.now()) + 60} m-2\n".encode("ascii"))
+                raise PermissionError("fixture replacement error")
+        original(path, data, **options)
+
+    monkeypatch.setattr(follow, "_write", write)
+    assert (follow.renew_fence(home, "m-1", 120) is None) is lost
+    record = follow.read_fence(home)
+    assert record is not None
+    assert record["migrationId"] == ("m-2" if lost else "m-1")
+    assert len(attempts) == (1 if lost else 2)
+
+
 def test_a_fence_heartbeat_extends_until_stopped_and_reports_a_lost_fence(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -300,7 +325,7 @@ def test_a_fence_being_replaced_is_reread_and_an_unreadable_one_holds_writers(
     with pytest.raises(PermissionError):
         follow.read_fence(home)
     assert follow.fence_active(home)
-    with pytest.raises(follow.FenceRefused, match=r"migration \? is copying state"):
+    with pytest.raises(follow.FenceRefused, match=r"write fence is unreadable or invalid.*migrate --status"):
         follow.admit(home, timeout=0)
     heartbeat = follow.FenceHeartbeat(home, "m-1", seconds=30, interval=60)
     heartbeat.beat()

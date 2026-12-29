@@ -1,27 +1,6 @@
 ---
 name: agent-dispatch
-description: >
-  Coordinate agent work through the agent-dispatch task queue -- a portable,
-  single-writer queue with a per-host coordinator. Use it to enqueue,
-  browse/dedup, atomically claim, and drive tasks through their lifecycle so
-  multiple worktree/session agents cooperate without racing through
-  origin/master or needing an account per agent. Covers the CLI verbs, the
-  nine-state model, worker identity (machine/worktree), capability + affinity
-  routing, include/exclude selector matching, targeting, dedup-before-create,
-  atomic create-and-claim, spawning workers via agent-bridge,
-  and loopback-vs-remote coordinator config.
-  Trigger phrases include:
-  - 'agent-dispatch'
-  - 'agent-dispatch task queue'
-  - 'dispatch a task'
-  - 'queue an agent-dispatch task'
-  - 'claim an agent-dispatch task'
-  - 'pick up an agent-dispatch task'
-  - 'agent-dispatch inbox'
-  - 'worktree-status'
-  - 'agent-dispatch coordinator'
-  - 'graduate a handoff'
-  - 'dispatch work to an agent'
+description: 'Coordinate multi-agent work via the agent-dispatch task queue: enqueue, dedup, atomically claim, target, spawn workers, and drive task states.'
 ---
 
 # agent-dispatch -- Agent Task Queue + Coordinator
@@ -1119,3 +1098,7 @@ library, worked example) instead.
 - [docs/attention.md](../../docs/attention.md) -- `agent-dispatch attention`: the ordered "what needs the operator" queue across sources (tasks awaiting an answer, holds, completions to confirm, agent-bridge sessions parked on a question, permission or policy decision, tracked PRs whose merge bar failed, plus registered command sources), with a `degraded` status that never reads a failed source as all clear; every item offers its actions (a stalled handoff: resume or abandon) and can be dismissed until it changes, snoozed or ignored
 - [docs/entity-relationship-model.md](../../docs/entity-relationship-model.md) -- the suite-wide diagnostic playbook: given a task id, which command resolves its worktree/session/bridge state (and the reverse: session -> tasks via `find-by-session`)
 - `troubleshooting-agent-dispatch` -- a stalled/stuck lane, dead-lettered task, stuck exclude/hold, or "no logs anywhere" -- this skill covers the happy path; that one covers silent/stuck failures.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`auditing-worktree-conclusions`](../../runbooks/auditing-worktree-conclusions/RUNBOOK.md), [`troubleshooting-agent-dispatch`](../../runbooks/troubleshooting-agent-dispatch/RUNBOOK.md).

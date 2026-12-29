@@ -67,6 +67,7 @@ def note(text):
 def publish(state):
     temporary = path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         json.dump(state, handle)
     os.replace(temporary, path)
 

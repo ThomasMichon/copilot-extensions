@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ NAMES = (
 
 
 @pytest.fixture
-def repository(tmp_path, monkeypatch):
+def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     runtime = tmp_path / "libs" / "versioned-runtime"
     engine = tmp_path / "libs" / "installer-engine"
     scripts = tmp_path / "plugins" / "example" / "scripts"
@@ -30,6 +31,9 @@ def repository(tmp_path, monkeypatch):
         directory.mkdir(parents=True)
     (scripts / "install.sh").write_text("# fixture\n")
     (scripts.parent / "pyproject.toml").write_text("[project]\nname='example'\n")
+    helper = tmp_path / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("canonical _short_runtime_slot.py\n")
     for name in NAMES:
         source = (
             sync.installer_instance_sources(tmp_path)[name]
@@ -55,8 +59,9 @@ def repository(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("target_state", ["different", "matching", "dangling"])
 def test_main_refuses_linked_destinations_without_any_mutation(
-    repository, monkeypatch, capsys, check, name, target_state, native_file_symlink,
-):
+    repository: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    check: bool, name: str, target_state: str, native_file_symlink: Any,
+) -> None:
     scripts = repository
     destination = scripts / name
     canonical = destination.read_bytes()
@@ -89,8 +94,9 @@ def test_main_refuses_linked_destinations_without_any_mutation(
 
 @pytest.mark.parametrize("check", [False, True], ids=["sync", "check"])
 def test_main_refuses_linked_destination_ancestor(
-    repository, monkeypatch, capsys, check, native_file_symlink,
-):
+    repository: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    check: bool, native_file_symlink: Any,
+) -> None:
     scripts = repository
     actual = scripts.with_name("actual-scripts")
     scripts.rename(actual)
@@ -104,7 +110,9 @@ def test_main_refuses_linked_destination_ancestor(
     assert {path.name: path.read_bytes() for path in actual.iterdir()} == before
 
 
-def test_main_repairs_ordinary_missing_and_stale_files_and_is_idempotent(repository, monkeypatch):
+def test_main_repairs_ordinary_missing_and_stale_files_and_is_idempotent(
+    repository: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     scripts = repository
     (scripts / sync.VRT_NAME).write_bytes(b"stale runtime\n")
     (scripts / sync.DEPENDENCY_CONFIG.name).unlink()
@@ -126,7 +134,9 @@ def test_main_repairs_ordinary_missing_and_stale_files_and_is_idempotent(reposit
         assert (scripts / name).read_bytes() == source.read_bytes()
 
 
-def test_instance_only_sync_preserves_unrelated_runtime_bytes(repository, monkeypatch):
+def test_instance_only_sync_preserves_unrelated_runtime_bytes(
+    repository: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     scripts = repository
     unrelated = scripts / sync.VRT_NAME
     unrelated.write_bytes(b"concurrent runtime edit\n")
@@ -140,7 +150,9 @@ def test_instance_only_sync_preserves_unrelated_runtime_bytes(repository, monkey
         assert (scripts / name).read_bytes() == source.read_bytes()
 
 
-def test_instance_only_sync_ships_ps_binding_and_complete_source_to_wsl_payload(repository, monkeypatch):
+def test_instance_only_sync_ships_ps_binding_and_complete_source_to_wsl_payload(
+    repository: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     references = sync.REPO / "plugins" / "wsl-setup" / "skills" / "setting-up-wsl" / "references"
     references.mkdir(parents=True)
     (references / "wsl-keepalive.ps1").write_text("# explicit installer\n")
@@ -157,7 +169,9 @@ def test_instance_only_sync_ships_ps_binding_and_complete_source_to_wsl_payload(
     }
 
 
-def test_native_wheel_fanout_is_not_an_available_build_route(repository, monkeypatch):
+def test_native_wheel_fanout_is_not_an_available_build_route(
+    repository: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(sys, "argv", [
         str(SCRIPT), "--only-installer-instances", "--native-wheel", str(sync.REPO / "built.whl"),
     ])
@@ -166,7 +180,7 @@ def test_native_wheel_fanout_is_not_an_available_build_route(repository, monkeyp
     assert error.value.code == 2
 
 
-def test_lifecycle_source_archive_is_deterministic_and_contains_only_python():
+def test_lifecycle_source_archive_is_deterministic_and_contains_only_python() -> None:
     import io
     import zipfile
     from daemon_lifecycle_assets import lifecycle_archive
@@ -185,25 +199,26 @@ def test_lifecycle_source_archive_is_deterministic_and_contains_only_python():
         ).read_bytes().replace(b"\r\n", b"\n")
 
 
-def test_lifecycle_source_archive_is_independent_of_zlib_implementation(monkeypatch):
+def test_lifecycle_source_archive_is_independent_of_zlib_implementation(monkeypatch: pytest.MonkeyPatch) -> None:
     import io
     import zipfile
+    import zlib
     from daemon_lifecycle_assets import lifecycle_archive
 
     expected = lifecycle_archive(SCRIPT.parents[1])
-    original = zipfile.zlib.compressobj
+    original = zlib.compressobj
 
-    def alternate(_level, *args, **kwargs):
+    def alternate(_level: int, *args: Any, **kwargs: Any) -> Any:
         return original(0, *args, **kwargs)
 
-    monkeypatch.setattr(zipfile.zlib, "compressobj", alternate)
+    monkeypatch.setattr(zlib, "compressobj", alternate)
     content = lifecycle_archive(SCRIPT.parents[1])
     assert content == expected
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         assert archive.read("__main__.py")
 
 
-def test_lifecycle_source_archive_requires_native_accounting_dependency(tmp_path):
+def test_lifecycle_source_archive_requires_native_accounting_dependency(tmp_path: Path) -> None:
     from daemon_lifecycle_assets import lifecycle_archive
 
     package = tmp_path / "libs/agent-procutil/src/agent_procutil"
@@ -238,7 +253,9 @@ def test_lifecycle_source_archive_is_checkout_line_ending_independent(tmp_path: 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX source archive custody")
-def test_source_archive_publication_repairs_group_writable_bytes(repository, monkeypatch):
+def test_source_archive_publication_repairs_group_writable_bytes(
+    repository: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     archive = repository / sync.ARCHIVE_NAME
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--only-installer-instances"])
     original = os.umask(0o002)
@@ -256,7 +273,9 @@ def test_source_archive_publication_repairs_group_writable_bytes(repository, mon
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "redirected"])
-def test_package_archive_publishes_the_same_complete_closure(repository, monkeypatch, linked):
+def test_package_archive_publishes_the_same_complete_closure(
+    repository: Path, monkeypatch: pytest.MonkeyPatch, linked: bool,
+) -> None:
     package_archive = (
         sync.REPO / "libs/agent-procutil/src/agent_procutil" / sync.ARCHIVE_NAME
     )

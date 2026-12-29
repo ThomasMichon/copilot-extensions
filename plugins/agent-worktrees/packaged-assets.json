@@ -16,11 +16,11 @@
       "canonicalDir": "tools",
       "payloadDir": "scripts/project-manager-release/tools",
       "files": [
-        "bootstrap_manager_release.py", "_local_promoted_footprint_fs.py", "_local_promoted_footprint_liveness.py", "_local_promoted_footprint_linux.py", "_local_promoted_footprint_winproc.py", "local_install_source.py", "local_install_adopter.py", "local_install_export.py",
+        "bootstrap_manager_release.py", "_local_promoted_footprint_fs.py", "_local_promoted_footprint_liveness.py", "_local_promoted_footprint_linux.py", "_local_promoted_footprint_winproc.py", "local_install_source.py", "local_install_wheel_cache.py", "local_install_adopter.py", "local_install_export.py",
         "local_install_hash.py", "local_install_profile.py", "local_install_closed_wheels.py",
         "source_preparation_process.py", "runtime_application_project.py", "daemon_lifecycle_assets.py",
         "application_sources.py", "python_project_inventory.py", "prepare_runtime_source.py",
-        "materialize_main.py", "materialize_source_applications.py", "materialize_payload_invocation.py",
+        "materialize_main.py", "materialize_source_applications.py", "materialize_payload_invocation.py", "source_application_embedding.py",
         "materialize_installer_engine.py", "installer_engine_ref.py", "materialize_launch_wrapper_assets.py",
         "launch_wrapper_assets_ref.py", "uv_editable_ref.py", "nested_uv_editable_ref.py",
         "standalone_consumers.py", "build_python_artifacts.py", "build_toolchain_lock.py",
@@ -45,7 +45,8 @@
       "canonicalDir": "libs/installer-engine",
       "payloadDir": "scripts/project-manager-release/libs/installer-engine",
       "files": [
-        "installer_engine.py", "installer_engine_health.py", "runtime_launcher.py", "installer_driver.py",
+        "installer_engine.py", "installer_engine_health.py", "installer_engine_short_slot.py",
+        "runtime_launcher.py", "installer_driver.py",
         "install_source.py", "installer_wheel_inputs.py", "installer_wheel_snapshot.py",
         "installer_wheel_acquisition.py", "installer_native_feed.py", "installer_feed_policy.py",
         "installer_packaging_seed.py", "installer_source_build.py", "installer_source_wheel_cache.py",
@@ -64,14 +65,15 @@
       "files": [
         "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_source.py",
         "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py", "versioned_runtime_construction.py",
-        "versioned_runtime_publication.py", "versioned_runtime_cache.py", "standalone_build.py", "versioned_runtime_native.ps1"
+        "versioned_runtime_publication.py", "versioned_runtime_cache.py", "_short_runtime_slot.py",
+        "standalone_build.py", "versioned_runtime_native.ps1"
       ]
     },
     {
       "canonicalDir": "libs/installation-context",
       "payloadDir": "scripts/project-manager-release/libs/installation-context",
       "files": [
-        "installation_context.py", "_installation_context_base.py", "_installation_context_files.py",
+        "installation_context.py", "_installation_context_base.py", "_installation_context_files.py", "_installation_slot_binding.py",
         "_installation_context_source.py", "_installation_context_lock_recovery.py", "_installation_context_receipts.py",
         "_installation_context_snapshot.py", "_installation_context_runtime_slot_ownership.py",
         "_installation_context_runtime_slot_completion.py", "_installation_context_resolution.py",
@@ -87,7 +89,7 @@
       "payloadDir": "scripts/project-manager-release/libs/agent-procutil/src/agent_procutil",
       "files": [
         "__init__.py", "_async.py", "_caller_owned.py", "_daemon_instance_child.py", "_daemon_instance_cli.py",
-        "_daemon_instance_clock.py", "_daemon_instance_identity.py", "_daemon_instance_io.py",
+        "_daemon_instance_clock.py", "_daemon_instance_identity.py", "_daemon_instance_io.py", "_short_runtime_slot.py",
         "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
         "_daemon_instance_prune.py", "_daemon_instance_records.py", "_daemon_instance_reconcile.py", "_daemon_instance_shell_windows.py",
         "_daemon_instance_shell.py", "_daemon_instance_store.py", "_darwin_caller_owned.py",

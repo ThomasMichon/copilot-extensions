@@ -712,6 +712,13 @@ for the compatibility, cwd and acceptance boundaries.
 
 ### Platform-Specific Service Management
 
+Daemon PID observation uses native OS argument vectors and the same exact
+Bridge entrypoint parser on every platform. Windows uses the existing native
+process-query dependency instead of starting PowerShell/CIM within each short
+liveness probe. Missing, inaccessible or unrecognized processes remain negative
+observations; process recognition does not replace the serving-health check.
+Startup and launch-grace limits are unchanged.
+
 | Platform | Service manager | Install location | Config |
 |----------|----------------|-----------------|--------|
 | Windows | Scheduled task + PID | `~/.agent-bridge/` | At-logon, 15s delay |
@@ -1202,7 +1209,11 @@ listener, accept loop, middleware and event loop, so listener loss and loop
 stalls fail it exactly as before, but it skips the full response's slot,
 carrier and worktree-writer observations and does not wait on the default
 thread pool. The 5-second Windows cadence therefore costs one loopback request
-per tick instead of a full filesystem observation (720 per hour).
+per tick instead of a full filesystem observation (720 per hour). On Windows,
+hard socket/listener failures (for example `ConnectionRefusedError` or non-200
+responses) keep the 15-second serving grace so Proactor listener loss recovers
+promptly, while pure `TimeoutError` streaks on a live listener use the 60-second
+serving grace so transient host load does not falsely reap active ACP workers.
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
@@ -1352,6 +1363,27 @@ hosted. Mesh SSH sessions and elevated sessions still run as
 bridge-owned processes, so they do not yet survive a bridge restart. Their
 far-side and elevated Host launches are pending slices in the
 [Tier 1 local hosting plan](../../../efforts/active/installation-independent-sessions/tier-1-local-hosting.md).
+
+The registration-based remote Driver route uses SSH Manager's private Unix
+socket LocalForward on POSIX; Windows keeps its existing TCP loopback forward.
+Each generation gets a fresh short address under a verified owner-only
+directory. Probe and dial verify the held process and the same socket, but
+neither replaces the v2 Host challenge-response for attach, inspection or stop.
+Refresh and cancellation retire only the held generation; unknown exit or a
+changed path leaves cleanup pending and does not select a TCP fallback.
+Legacy index-based transport and reverse credential relays are unchanged.
+
+On POSIX, a registration-based mesh launch admits only an attributable
+direct profile exported by Agent SSH. The private session record retains the
+exact profile bytes, source revision, peer, digest, and verified remote home
+and machine ID. Each transport instance uses a private validated copy as its
+actual SSH `-F` input for commands and forwards. Recovery never substitutes
+the current profile for missing or mismatched proof. Host-key verification
+is required. Each new forward first authenticates the recorded v2 Host
+through that forward; the cached command-side identity is not that proof.
+Agent forwarding, backgrounding, includes, and proxy or
+conditional profile directives are not admitted. Legacy and Windows paths
+are unchanged.
 
 - **One identity source.** The launcher pins the Host's and the direct child's
   start tokens at the process-creation boundary and carries them through

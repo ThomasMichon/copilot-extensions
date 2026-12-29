@@ -1,28 +1,6 @@
 ---
 name: context-handoff
-description: >
-  Context handoff — generate continuation prompts for seamless session
-  transitions, store them safely, and resume from handoffs left by prior
-  sessions. Use this skill when preparing to hand off work to a new session or
-  when resuming from a prior session's handoff. Trigger phrases include:
-  - 'handoff'
-  - '/handoff'
-  - '/handoff-continue'
-  - '/consume-handoff'
-  - '/resume-handoff'
-  - 'resume handoff'
-  - 'resume from handoff'
-  - 'resume from a handoff'
-  - 'consume handoff'
-  - 'continuation prompt'
-  - 'hand off and continue'
-  - 'next session'
-  - 'context is getting large'
-  - 'pick up where we left off'
-  - 'pick up from last session'
-  - 'resume from last session'
-  - 'generate a handoff'
-  - 'session transition'
+description: 'Roll over context (native session_artifacts + new_context) or hand off work across sessions (quiesce, sync, save/trigger/consume handoff baton).'
 ---
 
 # Context Handoff
@@ -808,3 +786,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
      that has no owner at all (e.g. an anchor-repo session with no worktree
      to hold it), is this worktree's own unresolved obligation -- name it
      explicitly, never drop it as "someone else's."
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`context-handoff-setup`](../../runbooks/context-handoff-setup/RUNBOOK.md), [`diagnosing-handoff-cutover`](../../runbooks/diagnosing-handoff-cutover/RUNBOOK.md).

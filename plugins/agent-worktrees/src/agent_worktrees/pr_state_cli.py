@@ -107,6 +107,7 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--reason", default=None, required=True, help="Why this stale reservation is being retired locally")
     p.add_argument("--confirm", action="store_true", help="Proceed only after explicit operator approval")
     p.add_argument("--dry-run", action="store_true", help="Validate eligibility and preview retirement without modifying the ledger")
+    p.add_argument("--allow-absent-head", action="store_true", dest="allow_absent_head", help="Opt in to retiring closed/cancelled absent-head publishing attempts")
     p.add_argument("--json", action="store_true", help="JSON output mode")
     p.add_argument("--config", default=None)
 
@@ -358,6 +359,7 @@ def cmd_pr_reconcile_creation(args: argparse.Namespace) -> int:
         reason=getattr(args, "reason", None) or "",
         confirm=getattr(args, "confirm", False),
         dry_run=getattr(args, "dry_run", False),
+        allow_absent_head=bool(getattr(args, "allow_absent_head", False)),
     )
     if use_json:
         output._json_output(result)

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import subprocess
+import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from agent_containers import session_host_state
+from agent_containers import runtime_drivers, session_host_state
 from agent_containers.__main__ import main
+from agent_containers.config import ContainersConfig, FleetConfig
 from agent_containers.lifecycle import ContainerNotFoundError
 
 FULL_ID = "a" * 64
@@ -25,7 +29,7 @@ class _Drivers:
     def __init__(self, owners: dict[str, str] | None = None) -> None:
         self.owners = owners or {}
 
-    def discover(self, config: object, *, member: str) -> None:
+    def discover(self, config: object, *, member: str, fallback_timeout: float) -> None:
         return None
 
     def owner_of(self, name: str) -> str | None:
@@ -162,6 +166,79 @@ class _SlowDocker:
 # fleet is configured here, so discovery adds nothing.
 _BRIDGE_PROVIDER_DEADLINE_S = 45.0
 _START_UP_ALLOWANCE_S = 10.0
+
+
+@pytest.mark.parametrize("owned", [False, True], ids=["unrelated", "owning"])
+def test_state_query_budgets_unrelated_discovery_but_not_owning_driver(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, owned: bool,
+) -> None:
+    config = ContainersConfig(fleets={"external": FleetConfig(driver="synthetic")})
+    args = _args()
+    args.name = "external-1" if owned else "plain-docker"
+    docker = _SlowDocker([1.0, None], inspect_delay=30.0)
+    waits: list[float] = []
+
+    def exhausted(
+        _config: ContainersConfig, fleets: dict[str, FleetConfig], *,
+        timeout: float, failures: dict[str, str],
+    ) -> list[object]:
+        assert list(fleets) == ["external"]
+        waits.append(timeout)
+        docker.now += timeout + 1.0  # one bounded settlement allowance
+        failures["external"] = "driver did not answer"
+        return []
+
+    monkeypatch.setattr(runtime_drivers, "_query_fleets", exhausted)
+    monkeypatch.setattr(session_host_state, "_clock", docker.clock)
+    monkeypatch.setattr("agent_containers.lifecycle.subprocess.run", docker.run)
+    if owned:
+        with pytest.raises(RuntimeError, match="Runtime driver for 'external-1' is unavailable"):
+            session_host_state.run(args, runtime_drivers, config)
+        assert waits == [runtime_drivers.DISCOVERY_TIMEOUT]
+        assert not docker.info_timeouts and not capsys.readouterr().out
+    else:
+        assert session_host_state.run(args, runtime_drivers, config) == 0
+        reply = json.loads(capsys.readouterr().out)
+        assert reply["container_id"] == FULL_ID and reply["running"] is True
+        assert docker.info_elapsed == 4.0
+        assert docker.now <= _BRIDGE_PROVIDER_DEADLINE_S - 5.0
+
+
+def test_staggered_driver_results_do_not_renew_settlement_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = ContainersConfig(fleets={
+        name: FleetConfig(driver="synthetic") for name in ("first", "second", "last")
+    })
+    arrivals = [(2.25, "first"), (2.75, "second"), (3.5, "last")]
+    failures: dict[str, str] = {}
+    elapsed = 0.0
+
+    class Mailbox:
+        def get(self, *, timeout: float) -> tuple[str, list[object], RuntimeError]:
+            nonlocal elapsed
+            arrival, name = arrivals[0]
+            if arrival > elapsed + timeout:
+                elapsed += timeout
+                raise queue.Empty
+            arrivals.pop(0)
+            elapsed = arrival
+            return name, [], RuntimeError("late result")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(time, "monotonic", lambda: elapsed)
+        scoped.setattr(queue, "Queue", Mailbox)
+        scoped.setattr(runtime_drivers, "driver_for_fleet", lambda *_args: object())
+        scoped.setattr(runtime_drivers, "threading", SimpleNamespace(
+            Thread=lambda **_kwargs: SimpleNamespace(start=lambda: None),
+        ))
+        assert runtime_drivers._query_fleets(
+            config, config.fleets, timeout=2.0, failures=failures,
+        ) == []
+    assert elapsed == 3.0
+    assert failures == {
+        "first": "late result", "second": "late result", "last": "did not answer within 2s",
+    }
 
 
 @pytest.mark.parametrize(("info_delays", "reads", "engine"), [

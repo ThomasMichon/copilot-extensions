@@ -54,6 +54,15 @@ def _authority_v2(record: Any) -> bool:
 class _SessionHostRecoveryMixin:
     """Session Host authority recovery and reattach helpers."""
 
+    def unreattached_restart_sessions(self) -> list[str]:
+        """Return previously active/recoverable sessions still stopped after restart."""
+        from .daemon_skew import unreattached_legacy_restart_sessions
+
+        self = cast("SessionManager", self)
+        return unreattached_legacy_restart_sessions(
+            self._sessions, getattr(self, "_reattached_session_ids", set()),
+        )
+
     def _claim_host_record(self, rec: Any) -> bool:
         """Claim ``rec`` for this process's own generation (Phase 3).
 
@@ -181,7 +190,7 @@ class _SessionHostRecoveryMixin:
                 recovered,
             )
         self._prune_dead_hosts()
-        self._finish_interrupted_retirements()
+        await self._finish_interrupted_retirements()
         reattached = 0
         now = time.time()
         for rec in self._live_host_records():
@@ -248,7 +257,7 @@ class _SessionHostRecoveryMixin:
                                     HostDisposition.FORCE_REAP):
                 # REAP_STOPPED rests on a child-liveness reading, so a hosted
                 # launch needs exit evidence; FORCE_REAP is the age policy.
-                self._reap_unless_busy(
+                await self._reap_unless_busy(
                     rec, plan.reason,
                     require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
                 )
@@ -280,7 +289,7 @@ class _SessionHostRecoveryMixin:
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
                 # Orphan policy (no session to own it), not a liveness reading.
-                self._reap_unless_busy(
+                await self._reap_unless_busy(
                     rec, "no adoptable session on reattach", require_exit=False,
                 )
                 continue
@@ -370,6 +379,9 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             if attached:
+                reattached_ids: set[str] = getattr(self, "_reattached_session_ids", set())
+                reattached_ids.add(session.session_id)
+                self._reattached_session_ids = reattached_ids
                 reattached += 1
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)
@@ -728,6 +740,7 @@ class _SessionHostRecoveryMixin:
         on_acp_event: Any,
         permission_callback: Any | None,
         load_existing: bool = True,
+        resume_preferences: dict[str, str] | None = None,
     ) -> tuple[AcpClient, str] | None:
         """Replace a dead remote Host and load/create its ACP session."""
         self = cast("SessionManager", self)
@@ -824,11 +837,9 @@ class _SessionHostRecoveryMixin:
                         remote_cwd=remote_cwd if target.subdir else None,
                     ),
                     remote_cwd=remote_cwd,
-                    load_session_id=(
-                        session.acp_session_id if load_existing else None
-                    ),
-                    model=session.model_override,
-                    effort=session.effort_override,
+                    load_session_id=(session.acp_session_id if load_existing else None),
+                    model=session.model_override, effort=session.effort_override,
+                    resume_preferences=resume_preferences,
                 )
             except Exception as exc:
                 if isinstance(exc, RemoteSpawnCleanupPendingError):
@@ -921,8 +932,8 @@ class _SessionHostRecoveryMixin:
                 remote_child_argv=["bash", "-lc", relay_prelude + acp_command],
                 remote_cwd=remote_cwd,
                 load_session_id=(session.acp_session_id if load_existing else None),
-                model=session.model_override,
-                effort=session.effort_override,
+                model=session.model_override, effort=session.effort_override,
+                resume_preferences=resume_preferences,
             )
         except BaseException as exc:
             if isinstance(exc, RemoteSpawnCleanupPendingError):

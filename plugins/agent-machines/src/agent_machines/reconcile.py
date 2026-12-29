@@ -675,7 +675,7 @@ def restore(
         home_path = Path(home) if home is not None else Path.home()
         ctx = _resources.ResourceContext(
             home=home_path, repo_paths=_repo_paths(resolved), platform=plat,
-            git_config_plan_sha256=git_config_plan_sha256,
+            git_config_plan_sha256=git_config_plan_sha256, machine=machine,
         )
         if maintenance_safe and resource_types is None:
             resource_results.extend(

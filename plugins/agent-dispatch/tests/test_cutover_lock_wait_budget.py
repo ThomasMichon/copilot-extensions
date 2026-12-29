@@ -114,7 +114,8 @@ def test_source_replacement_waits_past_30s_for_concurrent_cutover_lock(
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(host="127.0.0.1"))
+    monkeypatch.setenv("AGENT_DISPATCH_HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "load_config", config.Config)
     monkeypatch.setattr(
         action_controls, "action_decision", lambda *_a, **_k: SimpleNamespace(inhibited=False),
     )

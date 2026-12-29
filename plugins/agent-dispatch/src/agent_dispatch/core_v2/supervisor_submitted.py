@@ -322,11 +322,9 @@ class _SupervisorSubmittedMixin:
                     slot_reserved_now = True
                 eff_key = persisted.pending_delivery_key or steer_key
                 eff_text = persisted.pending_delivery_prompt or steer_text
-                effective_sid = sup._ensure_live_transport_for_delivery(
-                    att.bridge_session_id, status.state.lower()
-                )
-                returned_sid = sup._submit_idempotent_prompt(
-                    effective_sid,
+                effective_sid, returned_sid = sup._deliver_with_receipt_reconciliation(
+                    att.bridge_session_id,
+                    status.state.lower(),
                     eff_text,
                     delivery_key=eff_key,
                     caller_id=eff_key,
@@ -532,11 +530,12 @@ class _SupervisorSubmittedMixin:
         try:
             sup._require_idempotent_delivery_support()
             sup._require_resume_support(status.state)
-            effective_sid = sup._ensure_live_transport_for_delivery(
-                bridge_session_id, status.state.lower()
-            )
-            returned_sid = sup._submit_idempotent_prompt(
-                effective_sid, nudge_text, delivery_key=nudge_key, caller_id=nudge_key
+            effective_sid, returned_sid = sup._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                status.state.lower(),
+                nudge_text,
+                delivery_key=nudge_key,
+                caller_id=nudge_key,
             )
             next_sid = returned_sid or effective_sid
             if next_sid and next_sid != bridge_session_id:

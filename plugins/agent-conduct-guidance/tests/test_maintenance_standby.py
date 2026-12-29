@@ -23,6 +23,8 @@ def test_always_applied_rule_contains_the_complete_bounded_standby_policy() -> N
         "native scheduled prompts are unavailable", "not an all-clear",
         "do not label a failure intentional maintenance",
         "native filesystem tools",
+        "reread and report changes",
+        "stay paused and keep polling on failure",
     ):
         assert required in text, required
 

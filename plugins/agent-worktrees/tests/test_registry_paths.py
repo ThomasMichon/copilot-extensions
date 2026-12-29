@@ -371,14 +371,22 @@ def test_registry_validator_does_not_retain_interleaved_fragment_code(monkeypatc
     original = fragment.read_text(encoding="utf-8") + "\nCACHE_PROBE = 'original'\n"
     fragment.write_text(original, encoding="utf-8")
     read_text = Path.read_text
+    target = fragment.resolve()
+    read_paths = {target}
+    if os.name == "nt":
+        # The loader may use an extended path to the same fixture.
+        spelling = str(target)
+        if not spelling.startswith("\\\\?\\"):
+            native = "\\\\?\\UNC\\" + spelling[2:] if spelling.startswith("\\\\") else "\\\\?\\" + spelling
+            read_paths.add(Path(native))
 
     def interleaved_read(path: Path, *args: Any, **kwargs: Any) -> str:
-        if path.name == fragment.name and path.samefile(fragment):
-            path.write_text(original.replace("'original'", "'interleaved'"), encoding="utf-8")
+        if path in read_paths:
+            target.write_text(original.replace("'original'", "'interleaved'"), encoding="utf-8")
             try:
                 return read_text(path, *args, **kwargs)
             finally:
-                path.write_text(original, encoding="utf-8")
+                target.write_text(original, encoding="utf-8")
         return read_text(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:

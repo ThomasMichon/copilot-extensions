@@ -1,27 +1,6 @@
 ---
 name: agent-bridge
-description: >
-  Persistent Agent-bridge control plane -- send prompts to persistent Copilot
-  sessions
-  over the local bridge service: local agents, SSH machines, CodeSpaces,
-  containers, and live interactive sessions. Use this for live cross-boundary
-  communication, not queued task-loop management or the Task tool.
-  Trigger phrases include:
-  - 'agent-bridge'
-  - 'agent-bridge send'
-  - 'agent-bridge create'
-  - 'agent-bridge status'
-  - 'remote agent'
-  - 'local bridge agent'
-  - 'send to agent'
-  - 'bridge to'
-  - 'cross-machine'
-  - 'container agent'
-  - 'external agent'
-  - 'inter-agent'
-  - 'relay to'
-  - 'talk to <machine>'
-  - 'send to <machine>'
+description: 'Send prompts to persistent Copilot sessions via local agent-bridge (local, SSH, CodeSpaces, containers, live peers). Not for queued dispatch or native Task sub-agents.'
 ---
 
 # Agent-Bridge Control Plane

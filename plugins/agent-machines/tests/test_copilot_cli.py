@@ -4,22 +4,26 @@ import argparse
 import contextlib
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
 from agent_machines import __main__ as cli
 from agent_machines import cli_copilot as control
 
+NativeFixture = tuple[Path, Path, list[tuple[list[str], dict[str, Any]]]]
+
 
 @pytest.fixture
 def native(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> tuple[Path, Path, list[tuple[list[str], dict[str, Any]]]]:
+) -> NativeFixture:
     home = tmp_path / "copilot-home"
     home.mkdir()
     settings = home / "settings.json"
@@ -62,7 +66,7 @@ def cached(cache: Path, version: str = "1.0.100-1") -> Path:
 
 
 def test_policy_preview_never_writes_or_invokes_native(
-    native: tuple, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings, _, calls = native
     before = settings.read_bytes()
@@ -75,7 +79,7 @@ def test_policy_preview_never_writes_or_invokes_native(
 
 @pytest.mark.parametrize("state", ["on", "off"])
 def test_live_toggle_uses_native_setting_not_environment_disable(
-    native: tuple, capsys: pytest.CaptureFixture[str], state: str,
+    native: NativeFixture, capsys: pytest.CaptureFixture[str], state: str,
 ) -> None:
     settings, _, calls = native
     original = json.loads(settings.read_text())
@@ -91,7 +95,7 @@ def test_live_toggle_uses_native_setting_not_environment_disable(
 
 
 def test_explicit_override_cleanup_is_after_native_readback_and_preserves_parent(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings, _, calls = native
     monkeypatch.setenv("COPILOT_AUTO_UPDATE", "false")
@@ -121,7 +125,7 @@ def test_explicit_override_cleanup_is_after_native_readback_and_preserves_parent
 
 @pytest.mark.parametrize("failure", ["unsupported", "native_failure", "readback"])
 def test_configuration_failure_never_clears_overrides_or_replays(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     failure: str,
 ) -> None:
     settings, _, _ = native
@@ -155,7 +159,7 @@ def test_configuration_failure_never_clears_overrides_or_replays(
 
 @pytest.mark.parametrize("error", [control.PluginStateError, PermissionError, UnicodeError])
 def test_post_write_readback_failure_preserves_overrides_and_reports_unknown(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     error: type[Exception],
 ) -> None:
     settings, _, calls = native
@@ -182,7 +186,7 @@ def test_post_write_readback_failure_preserves_overrides_and_reports_unknown(
 
 
 def test_status_reads_jsonc_and_exposes_overrides_without_changing_them(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings, cache, _ = native
     settings.write_text('// settings header\n{"autoUpdate": true, "autoUpdatesChannel": "prerelease"}')
@@ -199,7 +203,7 @@ def test_status_reads_jsonc_and_exposes_overrides_without_changing_them(
 
 
 def test_malformed_settings_refuse_without_native_write(
-    native: tuple, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings, _, calls = native
     settings.write_text('{"autoUpdate": false, "autoUpdate": true}')
@@ -210,7 +214,7 @@ def test_malformed_settings_refuse_without_native_write(
 
 @pytest.mark.parametrize("channel", [None, "stable", "prerelease"])
 def test_update_delegates_effective_channel_and_requires_apply(
-    native: tuple, capsys: pytest.CaptureFixture[str], channel: str | None,
+    native: NativeFixture, capsys: pytest.CaptureFixture[str], channel: str | None,
 ) -> None:
     _, _, calls = native
     arguments = ["copilot-cli", "update", "--json", *(["--channel", channel] if channel else [])]
@@ -224,7 +228,7 @@ def test_update_delegates_effective_channel_and_requires_apply(
 
 @pytest.mark.parametrize("damage", ["missing", "incomplete", "metadata", "oversize", "linked"])
 def test_unsafe_or_incomplete_cached_version_cannot_launch(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     damage: str,
 ) -> None:
     _, cache, _ = native
@@ -245,7 +249,7 @@ def test_unsafe_or_incomplete_cached_version_cannot_launch(
 
 
 def test_cached_launch_preserves_exact_version_and_never_persists_a_pin(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings, cache, calls = native
     cached(cache)
@@ -270,7 +274,7 @@ def test_version_parser_rejects_noncanonical_or_path_selection(version: str) -> 
 
 
 def test_forwarded_version_override_is_rejected(
-    native: tuple, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _, cache, _ = native
     cached(cache)
@@ -284,8 +288,8 @@ def test_cache_inspection_does_not_confuse_python_and_copilot_architectures(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("COPILOT_CACHE_HOME", str(tmp_path))
-    monkeypatch.setattr(control.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(control.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
     arm = tmp_path / "pkg" / "win32-arm64"
     arm.mkdir(parents=True)
     cached(arm)
@@ -297,7 +301,7 @@ def test_cache_inspection_does_not_confuse_python_and_copilot_architectures(
 
 
 def test_cached_launch_does_not_forward_arbitrary_native_args_through_cmd(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _, cache, _ = native
     cached(cache)
@@ -309,7 +313,7 @@ def test_cached_launch_does_not_forward_arbitrary_native_args_through_cmd(
 
 
 def test_launch_checks_native_selection_and_transfers_only_the_owned_invocation(
-    native: tuple, monkeypatch: pytest.MonkeyPatch,
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings, cache, calls = native
     cached(cache)
@@ -340,7 +344,7 @@ def test_launch_checks_native_selection_and_transfers_only_the_owned_invocation(
 
 @pytest.mark.parametrize("failure", ["wrong_version", "cache_changed"])
 def test_native_fallback_or_changed_cache_refuses_before_launch(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     failure: str,
 ) -> None:
     _, cache, _ = native
@@ -360,7 +364,7 @@ def test_native_fallback_or_changed_cache_refuses_before_launch(
 
 @pytest.mark.parametrize("phase", ["initial", "after_probe"])
 def test_ready_architecture_cannot_mask_another_existing_invalid_candidate(
-    native: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    native: NativeFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     tmp_path: Path, phase: str,
 ) -> None:
     architectures = [tmp_path / "win32-x64", tmp_path / "win32-arm64"]
@@ -433,6 +437,90 @@ def test_native_failure_retains_nonzero_outcome_and_process_bounds(
     assert failure.value.effects == "unknown"
     assert captured["timeout"] == 600
     assert captured["max_stdout_bytes"] == 512 * 1024
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_windows_alias_refuses_before_entering_the_owned_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    explicit: bool,
+) -> None:
+    alias = tmp_path / "copilot.exe"
+    monkeypatch.setattr(control, "_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _: str(alias))
+    monkeypatch.setattr(control, "_windows_executable_tag", lambda _: 0x8000001B)
+    monkeypatch.setattr(control, "_settings", lambda: {})
+    monkeypatch.setattr(control, "run_caller_owned", lambda *a, **kw: pytest.fail("alias was spawned"))
+    selection = ["--copilot", str(alias)] if explicit else []
+    assert cli.main(["copilot-cli", *selection, "status", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["effects"] == "none"
+    assert "App Execution Alias" in payload["error"]
+    assert "--copilot" in payload["error"] and "package executable" in payload["error"]
+
+
+def test_windows_alias_detection_does_not_require_listing_the_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    package = tmp_path / "WindowsApps" / "copilot.exe"
+    package.parent.mkdir()
+    package.touch()
+    monkeypatch.setattr(control, "_WINDOWS", True)
+    def tag(path: Path) -> int:
+        assert path == package
+        return 0
+
+    def cannot_list(*_: Any) -> NoReturn:
+        raise PermissionError("directory listing denied")
+
+    monkeypatch.setattr(shutil, "which", lambda argument: argument)
+    monkeypatch.setattr(control, "_windows_executable_tag", tag)
+    monkeypatch.setattr(os, "scandir", cannot_list)
+    assert control._executable(str(package)) == str(package)
+
+
+def test_windows_alias_detection_refuses_when_selected_file_metadata_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(control, "_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _: "copilot.exe")
+
+    def denied(_: Path) -> NoReturn:
+        raise PermissionError("file metadata denied")
+
+    monkeypatch.setattr(control, "_windows_executable_tag", denied)
+    with pytest.raises(control.CopilotControlError, match="Cannot inspect") as failure:
+        control._executable(None)
+    assert failure.value.effects == "none"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows App Execution Alias metadata")
+def test_existing_windows_alias_is_detected_without_executing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        pytest.skip("Windows alias directory is unavailable")
+    directory = Path(local) / "Microsoft" / "WindowsApps"
+    if not directory.is_dir():
+        pytest.skip("Windows alias directory is unavailable")
+    with os.scandir(directory) as entries:
+        alias = next((
+            entry.path for entry in entries
+            if entry.name.casefold().endswith(".exe")
+            and getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) == 0x8000001B
+        ), None)
+    if alias is None:
+        pytest.skip("No App Execution Alias is installed on the runner")
+    monkeypatch.setattr(shutil, "which", lambda _: alias)
+    with pytest.raises(control.CopilotControlError, match="App Execution Alias"):
+        control._executable(alias)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows owned process boundary")
+def test_direct_windows_executable_still_runs_under_owned_containment() -> None:
+    executable = control._executable(sys.executable)
+    assert Path(executable).samefile(sys.executable)
+    assert control._native(executable, ["-I", "-c", "print('owned-direct')"], timeout=10) == "owned-direct"
 
 
 @pytest.mark.parametrize("effectful", [False, True])

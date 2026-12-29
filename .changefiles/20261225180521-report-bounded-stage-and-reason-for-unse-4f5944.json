@@ -1,9 +1,0 @@
-{
-  "comment": "Report bounded stage and reason for unsettled GitHub snapshot batches.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

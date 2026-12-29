@@ -11,10 +11,10 @@ from typing import Any
 
 import pytest
 
-from agent_machines import fleet_update, fleet_update_tasks, self_update, self_update_tasks
+from agent_machines import fleet_update, fleet_update_tasks, resources, self_update, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
 from agent_machines.manifest import load_package
-from agent_machines.reconcile import Plan, RestoreResult, restore_result_to_dict
+from agent_machines.reconcile import Plan, RestoreResult, restore, restore_result_to_dict
 from agent_machines.resources import ResourceContext, RunOutcome, apply_resources
 from agent_machines.scheduler_retirement import RetirementBusy, RetirementRefused
 from agent_machines.scheduler_retirement import WINDOWS_BUSY_MARKER, WINDOWS_MUTATION_MARKER
@@ -367,6 +367,221 @@ def self_windows_payload(
         **overrides,
     )
 
+
+@pytest.mark.parametrize(
+    "present,old_machine,enabled",
+    [
+        (True, "box-1", True),
+        (False, None, True),
+        (True, None, True),
+        (True, None, False),
+        (True, "old-box", True),
+    ],
+    ids=["matching", "absent", "no-selector", "disabled-no-selector", "different-selector"],
+)
+def test_restore_preserves_windows_self_update_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    present: bool,
+    old_machine: str | None,
+    enabled: bool,
+) -> None:
+    machine = "box-1"
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    calls: list[str] = []
+    expected = self_windows_payload(tmp_path, machine)
+    runner = windows_registration_runner(
+        tmp_path,
+        self_windows_payload(
+            tmp_path, old_machine, present=present, enabled=enabled,
+            state="Ready" if enabled else "Disabled",
+        ),
+        calls,
+        registered=expected,
+    )
+    monkeypatch.setattr(resources, "subprocess", SimpleNamespace(run=runner))
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, manage={},
+                resources=[{"type": "self-update", "tier": "sweep"}],
+            ),
+        ),
+        source_repo="example",
+    )
+    expected_change = not present or old_machine != machine
+
+    def run_restore(dry_run: bool) -> dict[str, Any]:
+        payload = restore_result_to_dict(restore(
+            [package], machine, dry_run=dry_run, plat="windows", home=tmp_path,
+            only=["self-update:sweep"],
+        ))
+        assert payload["ok"], payload
+        outcome, = payload["resources"]
+        assert isinstance(outcome, dict)
+        return outcome
+
+    preview = run_restore(dry_run=True)
+    assert preview["changed"] is expected_change
+    assert preview["action"] == ("install" if expected_change else "none")
+    if expected_change:
+        assert ("would refresh" if present else "would register") in preview["detail"]
+    assert not any("Register-ScheduledTask" in script for script in calls)
+
+    applied = run_restore(dry_run=False)
+    assert applied["changed"] is expected_change
+    assert applied["action"] == preview["action"]
+    mutations = [script for script in calls if "Register-ScheduledTask" in script]
+    assert len(mutations) == int(expected_change)
+    if mutations:
+        action = mutations[0].split("$action = New-ScheduledTaskAction", 1)[1]
+        assert "--machine box-1" in expected["arguments"]
+        assert f"-Argument {self_update_tasks._ps_literal(expected['arguments'])}" in action
+
+    status = self_update.scheduled_task_status(
+        "sweep", opted_in=True, machine=machine, home=tmp_path, runner=runner,
+    )
+    assert status.registered and status.enabled and status.matching
+    assert run_restore(dry_run=True)["changed"] is False
+
+
+@pytest.mark.parametrize(
+    "old_machine,state,expected_remove",
+    [
+        ("box-1", "Ready", True),
+        (None, "Ready", True),
+        ("other-box", "Ready", False),
+        (None, "Running", False),
+    ],
+    ids=["matching", "legacy-unscoped", "other-machine", "legacy-running"],
+)
+def test_restore_absent_windows_self_update_machine_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_machine: str | None,
+    state: str,
+    expected_remove: bool,
+) -> None:
+    machine = "box-1"
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    calls: list[str] = []
+    runner = windows_runner(self_windows_payload(tmp_path, old_machine, state=state), calls)
+    monkeypatch.setattr(resources, "subprocess", SimpleNamespace(run=runner))
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, manage={},
+                resources=[{"type": "self-update", "tier": "sweep", "state": "absent"}],
+            ),
+        ),
+        source_repo="example",
+    )
+
+    def run_restore(dry_run: bool) -> dict[str, Any]:
+        payload = restore_result_to_dict(restore(
+            [package], machine, dry_run=dry_run, plat="windows", home=tmp_path,
+            only=["self-update:sweep"],
+        ))
+        outcome, = payload["resources"]
+        assert isinstance(outcome, dict)
+        return outcome
+
+    preview = run_restore(dry_run=True)
+    if old_machine == "other-box":
+        assert preview["changed"] is False
+        assert preview["action"] == "blocked"
+        assert preview["status"] == "blocked"
+        assert "preserved" in preview["detail"]
+    elif state in ("Running", "Queued"):
+        assert preview["changed"] is False
+        assert preview["action"] == "defer"
+        assert preview["status"] == "deferred"
+        assert state in preview["detail"]
+    else:
+        assert preview["changed"] is True
+        assert preview["action"] == "uninstall"
+        assert "would remove" in preview["detail"]
+    assert not any("Unregister-ScheduledTask" in script for script in calls)
+
+    applied = run_restore(dry_run=False)
+    removals = [script for script in calls if "Unregister-ScheduledTask" in script]
+    if expected_remove:
+        assert applied["changed"] is True
+        assert applied["action"] == "uninstall"
+        assert applied["status"] == "changed"
+        assert len(removals) == 1
+        assert run_restore(dry_run=True)["changed"] is False
+    else:
+        assert applied["changed"] is False
+        assert len(removals) == 0
+        if state == "Running":
+            assert applied["status"] == "deferred"
+        else:
+            assert applied["action"] == "error"
+            assert applied["status"] == "error"
+
+
+@pytest.mark.parametrize(
+    "unsafe_machine",
+    ["box-1&calc", "box-1|echo", "box-1%TEMP%", 'box-1" & calc', "box 1", "-box-1"],
+)
+def test_restore_windows_self_update_rejects_unsafe_cmd_machine_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe_machine: str,
+) -> None:
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    calls: list[str] = []
+    runner = windows_registration_runner(
+        tmp_path, self_windows_payload(tmp_path, None, present=False), calls,
+    )
+    monkeypatch.setattr(resources, "subprocess", SimpleNamespace(run=runner))
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, gate=["*"], manage={},
+                resources=[{"type": "self-update", "tier": "sweep"}],
+            ),
+        ),
+        source_repo="example",
+    )
+
+    preview = restore_result_to_dict(restore(
+        [package], unsafe_machine, dry_run=True, plat="windows", home=tmp_path,
+        only=["self-update:sweep"],
+    ))
+    assert preview["ok"] is False
+    outcome, = preview["resources"]
+    assert outcome["changed"] is False
+    assert outcome["action"] == "blocked"
+    assert outcome["status"] == "blocked"
+
+    applied = restore_result_to_dict(restore(
+        [package], unsafe_machine, dry_run=False, plat="windows", home=tmp_path,
+        only=["self-update:sweep"],
+    ))
+    assert applied["ok"] is False
+    applied_outcome, = applied["resources"]
+    assert applied_outcome["changed"] is False
+    assert applied_outcome["action"] == "error"
+    assert applied_outcome["status"] == "error"
+
+    with pytest.raises(ValueError, match="cmd.exe"):
+        self_update_tasks.register_scheduled_task(
+            "sweep", machine=unsafe_machine, home=tmp_path,
+            runner=runner, resolve_binary=lambda name: name,
+        )
+    assert calls == []
 
 
 @pytest.mark.parametrize("old,new", [("old-box", "new-box"), ("old-box", None), (None, "new-box")])

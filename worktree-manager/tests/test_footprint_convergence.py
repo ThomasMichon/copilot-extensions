@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 import pytest
 
 from worktree_manager import footprint_convergence as convergence
+from worktree_manager import footprint_follow as follow
+from worktree_manager import footprint_migration_state as states
+from worktree_manager import footprint_posix_autostart as autostart
 from worktree_manager import promoted_footprint
 from worktree_manager.footprint_migration_processes import ProcessInfo
 
@@ -131,6 +137,219 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
     assert not live["proves_unused"]
     assert "private-argument" not in json.dumps(document)
     assert "example.com" not in json.dumps(document)
+
+
+@pytest.mark.parametrize("legacy_name", [".sample", "sample-state"])
+def test_opt_in_late_write_preview_distinguishes_legacy_edits_from_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_name: str,
+) -> None:
+    suite = states.suite_root(tmp_path)
+    legacy, new = tmp_path / legacy_name, suite / "repos" / "sample"
+    root = states.StateRoot("sample", "project", legacy, new)
+    track = Path("worktrees") / "session.yaml"
+    attempt = Path("worktrees") / "launch-attempts" / "attempt" / "observation.json"
+    _write(legacy / track, "original tracking\n")
+    _write(legacy / attempt, '{"status":"original"}')
+    journal = states.new_journal(tmp_path, "legacy-to-new", "migration-1")
+    states.copy_forward(tmp_path, states.StateMap(roots=[root]), journal)
+    journal["state"] = "applied"
+    states.write_journal(tmp_path, journal)
+    follow.write_selected(tmp_path, migration_id="migration-1", direction="legacy-to-new",
+                          selector="new", roots=[root.report()])
+    _write(suite / "install-footprint", "new\n")
+    _write(legacy / track, "late tracking\n")
+    _write(legacy / attempt, '{"status":"late"}')
+    _write(new / attempt, '{"status":"different"}')
+    before = _file_inventory(tmp_path)
+
+    default = convergence.plan(tmp_path, tmp_path / ".copilot", None, enumerate_processes=list)
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+
+    assert "late_legacy_writes" not in default
+    observed = report["late_legacy_writes"]
+    assert observed["state"] == "observed" and observed["inspected"] == 2
+    assert {item["legacy"]: item["state"] for item in observed["findings"]} == {
+        str(legacy / track): "legacy-only", str(legacy / attempt): "both-changed",
+    }
+    monkeypatch.setattr(convergence, "_LATE_PAIR_LIMIT", 1)
+    partial = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )["late_legacy_writes"]
+    assert partial["state"] == "partial" and partial["truncated"] and partial["inspected"] == 1
+    assert before == _file_inventory(tmp_path)
+
+    monkeypatch.setattr(convergence, "_LATE_PAIR_LIMIT", 128)
+    for record in journal["entries"]:
+        if record["source"] == str(legacy / track):
+            record.pop("sha256Before")
+        else:
+            record["sha256After"] = "not-a-digest"
+    states.write_journal(tmp_path, journal)
+    invalid = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )["late_legacy_writes"]
+    assert invalid["state"] == "partial" and invalid["inspected"] == 0
+    assert invalid["unobserved"] == 2 and not invalid["truncated"] and not invalid["findings"]
+
+
+def test_late_write_preview_refuses_untrusted_selection_id(tmp_path: Path) -> None:
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    follow.write_selected(tmp_path, migration_id="../wrong", direction="legacy-to-new", selector="new", roots=[])
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+    assert report["late_legacy_writes"]["reason"] == "selection-record-incompatible"
+
+
+@pytest.mark.parametrize("invalid", [[], {}])
+def test_late_write_preview_reports_malformed_journal_states(tmp_path: Path, invalid: object) -> None:
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    follow.write_selected(tmp_path, migration_id="migration-1", direction="legacy-to-new", selector="new", roots=[])
+    journal = states.new_journal(tmp_path, "legacy-to-new", "migration-1")
+    journal["state"] = invalid
+    states.write_journal(tmp_path, journal)
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_late_writes=True,
+    )
+    assert report["late_legacy_writes"]["reason"] == "journal-incompatible"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
+@pytest.mark.parametrize(("override", "environment", "expected"), [
+    ({}, "", "verified"),
+    ({}, "EnvironmentFile=/example/foreign.env\n", "environment-unverified"),
+    ({"NeedDaemonReload": "yes"}, "", "manager-evidence-incomplete"),
+    ({"DropInPaths": "/example/override.conf"}, "", "manager-evidence-incomplete"),
+    ({"FragmentPath": "/example/foreign.service"}, "", "foreign-or-unloaded"),
+])
+def test_posix_autostart_reports_selected_targets_without_mutating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, str], environment: str, expected: str,
+) -> None:
+    suite = states.suite_root(tmp_path)
+    units = tmp_path / ".config/systemd/user"
+    vault, bridge, dispatch = (suite / "apps" / f"agent-{name}" for name in ("vault", "bridge", "dispatch"))
+    _write(suite / "install-footprint", "new\n")
+    monkeypatch.setattr(sys, "platform", "linux")
+    names = {
+        role: f"{role}-{hashlib.sha256(os.fsencode(root if role == 'agent-bridge' else str(root).lower())).hexdigest()[:12]}.service"
+        for role, root in (("agent-vault", vault), ("agent-bridge", bridge), ("agent-dispatch", dispatch),
+                           ("agent-dispatch-supervisor", dispatch))
+    }
+
+    def write_unit(role: str, directory: str, owner: str, command: str) -> None:
+        extra = environment if role == "agent-vault" else ""
+        _write(units / names[role], f"[Service]\nWorkingDirectory={directory}\nEnvironment={owner}\nExecStart={command}\n{extra}")
+
+    write_unit(
+        "agent-vault", str(vault), f"AGENT_VAULT_HOME={vault}",
+        f'/bin/sh "{vault}/bin/vault-service.sh" "{vault}/versions/1.0/bin/python" "{vault}" '
+        "--foreground --persistent --handoff-stdin --configuration-root /example/configuration",
+    )
+    write_unit("agent-bridge", f"{bridge}/.", f"AGENT_BRIDGE_INSTALL_DIR={bridge}", "/bin/bash bin/start-agent-bridge")
+    write_unit(
+        "agent-dispatch", str(dispatch), f"AGENT_DISPATCH_INSTALL_DIR={dispatch}",
+        f'/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash "{tmp_path}/.agent-dispatch/bin/runtime-gate.sh" serve',
+    )
+    requested: list[tuple[str, ...]] = []
+    dispatch_enabled = True
+
+    def fake_systemctl(argv: Sequence[str]) -> tuple[int, str]:
+        requested.append(tuple(argv))
+        assert argv[0] == "show"
+        rows = []
+        for name in argv[argv.index("--") + 1:]:
+            file = units / name
+            enabled = name in {names["agent-vault"], "agent-vault.service"} or (
+                name == names["agent-dispatch"] and dispatch_enabled
+            )
+            fields = {
+                "Id": name, "LoadState": "loaded" if file.is_file() else "not-found",
+                "UnitFileState": "enabled" if enabled else "disabled", "FragmentPath": str(file),
+                "NeedDaemonReload": "no", "DropInPaths": "",
+            }
+            if name == names["agent-vault"]:
+                fields.update(override)
+            rows.append("".join(f"{key}={value}\n" for key, value in fields.items()))
+        return 0, "\n".join(rows)
+
+    inspect = autostart.inspect
+    monkeypatch.setattr(autostart, "inspect", lambda home, **kw: inspect(home, systemctl=fake_systemctl, **kw))
+    before = _file_inventory(tmp_path)
+    plain = convergence.plan(tmp_path, tmp_path / ".copilot", None, enumerate_processes=list)
+    assert "posix_autostart" not in plain and not requested
+    report = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+    )["posix_autostart"]
+    assert len(requested) == 1 and before == _file_inventory(tmp_path)
+    assert report["state"] == "observed"
+    assert {unit["role"]: unit["state"] for unit in report["units"]} == {
+        "agent-vault": expected, "agent-bridge": "not-persistently-enabled",
+        "agent-dispatch": "target-mismatch", "agent-dispatch-supervisor": "missing",
+    }
+    assert report["units"][0]["legacy_unit_state"] == "enabled"
+    assert report["units"][2]["unit_file_state"] == "enabled"
+    dispatch_enabled = False
+    status = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+    )["posix_autostart"]["units"][2]
+    assert status["state"] == "target-mismatch" and status["unit_file_state"] == "disabled"
+
+
+@pytest.mark.parametrize("extra", ["", "ExecStartPre=/bin/bash /legacy/start\n",
+                                   "ExecCondition=/legacy/check\n", "ExecStartPost=/legacy/after\n",
+                                   "Environment=\n", "RootDirectory=/example/root\n",
+                                   "RootImage=/example/root.img\n"])
+def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
+    tmp_path: Path, extra: str,
+) -> None:
+    root = tmp_path / "home%name" / "agent-bridge"
+    escaped = str(root).replace("%", "%%")
+    text = (
+        f"[Service]\nExecStart=/bin/bash bin/start-agent-bridge\nWorkingDirectory={escaped}/.\n"
+        f'Environment="AGENT_BRIDGE_INSTALL_DIR={escaped}"\n{extra}'
+    )
+    assert autostart._target_matches(text, "agent-bridge", "agent-bridge.service", root) is (not extra)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher configuration escapes")
+def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    text = (
+        f"[Service]\nWorkingDirectory={root}\nEnvironment=AGENT_VAULT_HOME={root}\n"
+        f'ExecStart=/bin/sh "{root}/bin/vault-service.sh" "{root}/versions/1.0/bin/python" '
+        f'"{root}" --foreground --persistent --handoff-stdin --configuration-root "/example/%%literal$$name"\n'
+    )
+    assert autostart._target_matches(text, "agent-vault", "agent-vault.service", root)
+    assert not autostart._target_matches(
+        text.replace("%%literal$$name", "%h/$name"), "agent-vault", "agent-vault.service", root,
+    )
+    assert autostart._target_matches(
+        text.rstrip() + " --native-default-owner\n", "agent-vault", "agent-vault.service", root,
+    )
+    assert not autostart._target_matches(
+        text.rstrip() + " --stop\n", "agent-vault", "agent-vault.service", root,
+    )
+    assert not autostart._target_matches(
+        text.replace(' "/example/%%literal$$name"', ""), "agent-vault", "agent-vault.service", root,
+    )
+
+
+@pytest.mark.parametrize(("role", "filename"), [
+    ("agent-dispatch", "service.env"), ("agent-dispatch-supervisor", "supervisor.env"),
+])
+def test_canonical_optional_environment_file_is_unverified_when_present(
+    tmp_path: Path, role: str, filename: str,
+) -> None:
+    path = tmp_path / filename
+    optional_file = f"[Service]\nEnvironmentFile=-{path}\n"
+    assert autostart._startup_environment_observed(optional_file, role, tmp_path)
+    _write(path, "AGENT_DISPATCH_INSTALL_DIR=/example/legacy\n")
+    assert not autostart._startup_environment_observed(optional_file, role, tmp_path)
+    assert not autostart._startup_environment_observed(
+        '[Service]\nEnvironment="BASH_ENV=/example/legacy.sh"\n', "agent-bridge", tmp_path,
+    )
 
 
 @pytest.mark.parametrize("mirror", [False, True])
@@ -265,12 +484,19 @@ def test_doctor_routes_preview_without_admitting_apply(
 ) -> None:
     from worktree_manager import doctor_cli
 
-    def report(*_args: object, **_options: object) -> dict[str, object]:
-        return {"schema": convergence.SCHEMA, "version": 1}
+    def report(*_args: object, **options: object) -> dict[str, object]:
+        return {
+            "schema": convergence.SCHEMA, "version": 1, "late": options["inspect_late_writes"],
+            "autostart": options["inspect_posix_autostart"],
+        }
 
     monkeypatch.setattr(convergence, "plan", report)
-    assert doctor_cli.cmd_doctor(["--footprint-convergence", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"schema": convergence.SCHEMA, "version": 1}
+    assert doctor_cli.cmd_doctor([
+        "--footprint-convergence", "--inspect-late-writes", "--inspect-posix-autostart", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": convergence.SCHEMA, "version": 1, "late": True, "autostart": True,
+    }
     with pytest.raises(SystemExit) as exc:
         doctor_cli.cmd_doctor(["--footprint-convergence", "--apply-daemon-health"])
     assert exc.value.code == 2

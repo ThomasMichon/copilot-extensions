@@ -362,21 +362,54 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     if (-not [IO.Directory]::Exists($folder)) { return $Runtime }
     # A fence being replaced can be briefly unreadable; one that stays unreadable holds this reader.
     $fence = $null
+    $fencePath = [IO.Path]::Combine($folder, 'fence')
     for ($attempt = 0; $attempt -lt 50 -and $null -eq $fence; $attempt++) {
         try {
-            $fence = [IO.File]::ReadAllText([IO.Path]::Combine($folder, 'fence')).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+            $attrs = [IO.File]::GetAttributes($fencePath)
+            if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+                [IO.FileInfo]::new($fencePath).Length -gt 4096) {
+                $fence = @()
+                break
+            }
+            $stream = [IO.File]::OpenRead($fencePath)
+            try { $bytes = [IO.BinaryReader]::new($stream).ReadBytes(4097) } finally { $stream.Dispose() }
+            $badByte = $bytes.Length -gt 4096
+            foreach ($byte in $bytes) {
+                if ($byte -notin @(9, 10, 13) -and ($byte -lt 32 -or $byte -gt 126)) {
+                    $badByte = $true
+                    break
+                }
+            }
+            if ($badByte) { $fence = @(); break }
+            $fence = [Text.Encoding]::ASCII.GetString($bytes).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-            $fence = @()
+            break
         } catch {
             Start-Sleep -Milliseconds 10
         }
     }
-    if ($null -eq $fence) { throw "footprint migration ? is copying state" }
-    if ($fence.Count -eq 3 -and $fence[0] -cmatch '^\d+$' -and $fence[1] -cmatch '^\d+$' -and
-        [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$fence[1] -and
-        $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
-        (Get-Process -Id ([int]$fence[0]) -ErrorAction SilentlyContinue)) {
-        throw "footprint migration $($fence[2]) is copying state"
+    if ($attempt -ge 50 -or $null -ne $fence) {
+        $fencePid = 0
+        $fenceExpiry = 0L
+        if ($null -eq $fence -or $fence.Count -ne 3 -or
+            $fence[0] -cnotmatch '^[0-9]+$' -or -not [int]::TryParse($fence[0], [ref]$fencePid) -or $fencePid -le 0 -or
+            $fence[1] -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($fence[1], [ref]$fenceExpiry)) {
+            throw "footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'"
+        }
+        if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $fenceExpiry -and
+            $env:COPILOT_FOOTPRINT_FENCE_OWNER -cne $fence[2] -and
+            (Get-Process -Id $fencePid -ErrorAction SilentlyContinue)) {
+            throw "footprint migration $($fence[2]) is copying state"
+        }
+    }
+    $reconciliationHeld = $true
+    try {
+        $null = [IO.File]::GetAttributes([IO.Path]::Combine($folder, 'reconciliation-hold'))
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $reconciliationHeld = $false
+    } catch {}
+    if ($reconciliationHeld) {
+        throw "footprint migration reconciliation holds writers until the pending exchange is settled"
     }
     $selectorPath = [IO.Path]::Combine($suite, 'install-footprint')
     $selected = 'legacy'

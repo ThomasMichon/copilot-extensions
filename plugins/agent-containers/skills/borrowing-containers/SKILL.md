@@ -1,11 +1,6 @@
 ---
 name: borrowing-containers
-description: >-
-  Bind a borrowed local dev container to an effort, dispatch work to it, report
-  the effort-to-container mapping, and release it during effort wrap-up. Use
-  when asked to "borrow a container for an effort", "run this effort in a
-  container", "release the effort's container", or "show effort container
-  leases".
+description: 'Bind a borrowed local dev container to an effort, dispatch work, report effort-to-container leases, and release it at effort wrap-up.'
 ---
 
 # Borrowing Containers

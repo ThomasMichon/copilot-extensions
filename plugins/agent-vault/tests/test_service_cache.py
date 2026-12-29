@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import subprocess
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -87,6 +88,64 @@ def _store(
     persistent: cache.PersistentCache, kpdb: str, group: str = "Allowed",
 ) -> ServiceCacheStore:
     return ServiceCacheStore(persistent, kpdb, group)
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r"])
+@pytest.mark.parametrize("operation", ["add", "edit"])
+def test_keepass_rejects_multiline_password_before_subprocess(
+    cached_service: Cached, monkeypatch: pytest.MonkeyPatch, operation: str, separator: str,
+) -> None:
+    vault, _persistent, kpdb, _clock = cached_service
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_kw: pytest.fail("database write attempted"),
+    )
+    password = f"first{separator}second"
+    if operation == "add":
+        ok, message = vault.cli.add_entry(kpdb, "parent/entry", password=password)
+    else:
+        ok, message = vault.cli.edit_password(kpdb, "parent/entry", password)
+    assert not ok and "single-line" in message
+    assert "first" not in message and "second" not in message
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r"])
+@pytest.mark.parametrize("action", ["add", "set-password"])
+def test_multiline_password_mutations_preserve_cached_read(
+    cached_service: Cached, monkeypatch: pytest.MonkeyPatch, action: str, separator: str,
+) -> None:
+    vault, persistent, kpdb, _clock = cached_service
+    assert _get(vault)["ok"]
+    store = _store(persistent, kpdb)
+    before = _known(store.record("entry"))
+    monkeypatch.setattr(
+        vault, "ensure_unlocked", lambda *_a, **_kw: pytest.fail("validation tried to unlock"),
+    )
+    result = vault.handle_request({
+        "action": action, "group": "Allowed", "entry": "entry",
+        "password": f"first{separator}second",
+    })
+    assert not result["ok"] and "single-line" in result["error"]
+    assert store.record("entry") == before
+    assert persistent.pending_replace("Allowed/entry", "password") is None
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r"])
+@pytest.mark.parametrize("command", [cli.cmd_add, cli.cmd_set_password])
+def test_cli_rejects_multiline_password_before_service(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: Callable[[SimpleNamespace], int],
+    separator: str,
+) -> None:
+    monkeypatch.setattr(
+        cli, "_ensure_unlocked_service", lambda: pytest.fail("client contacted the service"),
+    )
+    assert command(SimpleNamespace(
+        entry="entry", username=None, url=None, generate=False, password=f"first{separator}second",
+    )) == 1
+    error = capsys.readouterr().err
+    assert "single-line" in error
+    assert "first" not in error and "second" not in error
 
 
 def test_service_cache_retains_attributed_hit_and_generation_after_password_expiry(

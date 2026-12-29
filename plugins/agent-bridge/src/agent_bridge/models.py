@@ -30,7 +30,7 @@ from .live_message_models import (  # noqa: F401 -- re-exported public models
     SendMessageResult as SendMessageResult,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
-from .preference_models import PreferencePolicyFields, SessionModes
+from .preference_models import AcpDefaults, PreferencePolicyFields, SessionModes
 from .session_start_models import StartSessionRequest  # noqa: F401 -- public model re-export
 from .execution_identity_models import ExecutionSpaceConfigFields
 from .session_status import SessionStatus
@@ -154,6 +154,7 @@ class SessionInfo(BaseModel):
     at_rest: bool = False
     stopping: bool = False
     resume_queued: bool = False
+    client_running: bool | None = None
     remote_relationship: dict[str, Any] | None = None
     dispatch_origin: dict[str, Any] | None = None
     active_background_tasks: list[str] = Field(default_factory=list)
@@ -241,6 +242,18 @@ class ResumeSessionRequest(BaseModel):
 
     worktree_writer: WorktreeWriterRequirement | None = None
     retained_recovery: RetainedRecoveryRequest | None = None
+    model: str | None = None
+    effort: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_resume_preferences(self) -> ResumeSessionRequest:
+        from .resume_preferences import normalize_preference_value
+
+        self.model = normalize_preference_value(self.model, "model")
+        self.effort = normalize_preference_value(self.effort, "effort")
+        if self.retained_recovery is not None and (self.model is not None or self.effort is not None):
+            raise ValueError("Retained recovery cannot override model or effort")
+        return self
 
 
 class AnswerAskUserRequest(BaseModel):
@@ -489,6 +502,8 @@ class LiveSessionInfo(BaseModel):
     status: str = "live"
     #: Coarse turn-state from the represented event tail: "running" | "idle" | None.
     turn_state: str | None = None
+    turn_state_source: Literal["registry"] | None = None
+    undelivered_inbox_depth: int | None = None
     last_activity_at: float | None = None
     #: Timestamp of the most recent observed root ``assistant.turn_end``,
     #: tracked separately from inbound-message ``last_activity_at``.
@@ -754,6 +769,7 @@ class RepoBridgeConfig(BaseModel):
     default_env: dict[str, str] = Field(default_factory=dict)
     remote_acp_bindings: dict[str, RemoteAcpBinding] = Field(default_factory=dict)
     session_modes: SessionModes = Field(default_factory=SessionModes)
+    acp_defaults: AcpDefaults = Field(default_factory=AcpDefaults)
 
 
 class ServiceConfig(ExecutionSpaceConfigFields):
@@ -770,6 +786,7 @@ class ServiceConfig(ExecutionSpaceConfigFields):
     schema_version: int = 2
     windows_scheduled_task: Literal["preserve", "enabled", "absent"] = "preserve"
     session_modes: SessionModes = Field(default_factory=SessionModes)
+    acp_defaults: AcpDefaults = Field(default_factory=AcpDefaults)
     remote_acp: dict[str, RemoteAcpTarget] = Field(default_factory=dict)
     remote_acp_bindings: dict[str, RemoteAcpBinding] = Field(default_factory=dict)
     remote_acp_auth_sources: dict[str, RemoteAuthApproval] = Field(default_factory=dict)

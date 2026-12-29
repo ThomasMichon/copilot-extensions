@@ -1,15 +1,6 @@
 ---
 name: managing-agent-topology
-description: >
-  Act as a conversational topology dispatcher over a compatible harness and
-  machine mesh: persist complete role assignments, select eligible machines,
-  allocate through native worktree owners, launch through Bridge when authorized,
-  retain assignment-to-worktree mappings, relay adjustments and status inquiries
-  to the current owner, and assess load and minimum semantic role coverage.
-  Use for "manage agent topology", "act as topology dispatcher", "set up these
-  agent roles", "which agent owns this request", "balance these role assignments",
-  or "ensure minimum role coverage". Not a worker, scheduler, task queue or
-  permission to activate a fleet.
+description: 'Act as conversational topology dispatcher across machines/harnesses: persist role assignments, map worktrees, balance load, and relay status/adjustments.'
 ---
 
 # Managing agent topology

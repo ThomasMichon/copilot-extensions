@@ -1705,11 +1705,14 @@ notion (per the vision's *derive-dont-duplicate*):
   predecessor (`handed-off`), and move the head to the successor through the
   same numbered ledger.
 
-`register_session` (the sessionStart hook) **initializes** the head for a
-worktree that has no current session yet, but **never moves an existing active
-head** — a second session arriving while one is still current is the contested
-case the agent-bridge creation guard prevents upstream; the ground layer only
-records it. A `bind-session --handoff-token <token>` call claims one exact
+`register_session` (the sessionStart hook) initializes a vacant head. It can
+also reclaim the head when the prior session is provably dead, when verified
+locks show both sessions share a process and no other process may still hold
+the prior session, or when the prior session ended in the same pane and has no
+other verified live process. Otherwise, registration records the second
+session without moving the head. Non-interactive prompt hooks do not register
+unless they carry explicit handoff authorization or a pending handoff token.
+A `bind-session --handoff-token <token>` call claims one exact
 pending handoff and performs the predecessor conclusion, two-way link, handoff
 state change, and head transition atomically.
 
@@ -2410,15 +2413,16 @@ First-owner initialization is separately confirmed, create-only and never the
 response to a cache miss or unavailable database.
 Key custody uses one portable owner-level 32-byte key, never a per-machine
 PR key. An explicit nonempty `AGENT_WORKTREES_IDENTITY_KEY` path overrides
-the optional `AGENT_WORKTREES_IDENTITY_VAULT_ARGV` source, whose JSON argv
-names the absolute vault payload command. That source reads the common
-`AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` (default `Identity/PR-attribution`)
+file-based vault selection. Authoritative vault configuration lives in
+installation-scoped `identity-vault.json` (the legacy
+`AGENT_WORKTREES_IDENTITY_VAULT_*` environment overrides are retired, ignored,
+and stripped by launchers, hooks, and subprocess wrappers). That source reads
+its configured common entry (default `Identity/PR-attribution`)
 with `--cache-only`; the synced vault holds the shared key, while each local
 protected cache serves routine lookup without vault unlock.
 Configured vault failure never silently falls back to a different key.
-Absent an explicit override, persisted setup supplies the selected vault
-source. Without either source, the legacy OneDrive file location remains
-compatible. File generation is only for file-key adopters and is refused
+Without an explicit file override or persisted vault setup, the legacy OneDrive
+file location remains compatible. File generation is only for file-key adopters and is refused
 when vault sourcing is configured. Vault provisioning and cache population
 are explicit; normal publish/decode never creates keys or unlocks the vault.
 Missing keys omit the encrypted field with sanitized failure reporting.
@@ -4121,10 +4125,12 @@ implementation and registers no SDK callback. Setting only
 `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` no longer activates a second hook.
 An invalid selection retains command mode and reports a bounded diagnostic.
 
-Exact `resident` selects the SDK implementation. Both platform command wrappers,
-the direct native entry and cached Python command entry yield only with the
-live-process handover proof described below. Otherwise they evaluate the event
-normally. The internal strict Python policy entry remains
+Exact `resident` selects the SDK implementation. Command paths yield only
+with the live-process handover proof described below. The PowerShell shell
+wrapper invokes the native entry before reading stdin; that entry leaves the
+payload directory, reads the event, and checks proof before evaluating
+command policy. Without valid proof, command paths evaluate the event normally.
+The internal strict Python policy entry remains
 available to the selected resident implementation; it is not a second hook.
 The same mode must be inherited by the host and its extension/command children.
 Changing one child environment or hot-editing a running session is unsupported.

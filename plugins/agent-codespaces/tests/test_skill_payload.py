@@ -5,6 +5,7 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SKILLS = PLUGIN_ROOT / "skills"
+RUNBOOKS = PLUGIN_ROOT / "runbooks"
 FORBIDDEN = (
     "odsp",
     "onedrive",
@@ -17,9 +18,12 @@ FORBIDDEN = (
 
 
 def _read(name: str) -> str:
-    path = SKILLS / name / "SKILL.md"
-    assert path.is_file()
-    return path.read_text(encoding="utf-8")
+    skill_path = SKILLS / name / "SKILL.md"
+    if skill_path.is_file():
+        return skill_path.read_text(encoding="utf-8")
+    runbook_path = RUNBOOKS / name / "RUNBOOK.md"
+    assert runbook_path.is_file(), f"Missing skill or runbook: {name}"
+    return runbook_path.read_text(encoding="utf-8")
 
 
 def test_session_start_hooks_use_payload_root_and_fail_open() -> None:

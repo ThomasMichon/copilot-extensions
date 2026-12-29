@@ -1,12 +1,6 @@
 ---
 name: recovering-operational-locks
-description: >-
-  Restores an already-authorized operation blocked by a stale lock, dead owner,
-  reboot residue, incomplete owner receipt or wedged coordination guard.
-  Provides explicit bounded authority to hand-edit operational lock state or
-  bypass a stale guard with evidence, quarantine, concurrency protection and
-  verification. Use for "repair a stale lock", "recover after reboot",
-  "hand-edit the lock", "bypass a wedged lock" or "explicit repair required".
+description: 'Recover an authorized operation blocked by a stale lock, dead owner, or reboot residue with evidence, quarantine, concurrency safety, and verification.'
 ---
 
 # Recovering Operational Locks

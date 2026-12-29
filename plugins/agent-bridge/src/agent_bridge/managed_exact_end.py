@@ -80,6 +80,7 @@ async def end_exact(
     if_idle: bool = False,
 ) -> ExactEndResult:
     """End only the selected local managed native conversation under shared locks."""
+    from .hosted_transport_prepare import settle_local_launch_for_session_end
     from .runtime_custody import RuntimeCustodyError
     from .session_manager import SessionBusyError
 
@@ -154,6 +155,7 @@ async def end_exact(
                 raise RuntimeCustodyError(
                     "Retained runtime custody requires outcome reconciliation before teardown",
                 )
+        await settle_local_launch_for_session_end(manager, session_id, exact=True)
         fence.commit()
         try:
             async with deadline_scope(deadline):

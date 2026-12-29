@@ -1,16 +1,6 @@
 ---
 name: capturing-client-requests
-description: >
-  Captures and locally interprets an operator-owned Copilot CLI request through
-  a temporary localhost-only fake provider, using current model settings.
-  Reports instruction/metadata/tool presence and byte accounting without
-  logging a shared inference service.
-  Trigger phrases include:
-  - 'capture the raw prompt'
-  - 'inspect the client request'
-  - 'what instructions actually get sent'
-  - 'analyze a snapshot'
-  - 'debug harness prompt composition'
+description: 'Capture and inspect a Copilot CLI request locally via a 127.0.0.1 fake provider for instruction/tool byte accounting (zero quota).'
 ---
 
 # Capturing Client Requests

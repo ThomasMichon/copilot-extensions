@@ -36,10 +36,10 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_shims as shims
 from . import footprint_migration_state as states
+from . import footprint_reconciliation_custody as reconciliation
 
 FORWARD = "legacy-to-new"
 BACKWARD = "new-to-legacy"
-_REFUSED, _STOPPED, _FAILED = 2, 3, 1
 _FOREIGN_SHOWN = 20
 # Drain-and-rebuild rounds before a still-changing state map stops the migration.
 _SETTLE_ROUNDS = 3
@@ -87,6 +87,7 @@ class Context:
     forwarded: bool = False
     # Keeps the fence up from just before the selector may move until the migration ends.
     heartbeat: follow.FenceHeartbeat | None = None
+    fence_expiry: int | None = None
     # Held maintenance: its token admits this migration's own lifecycle verbs.
     maintenance: Maintenance | None = field(default=None, repr=False)
     legacy_shims: bool | None = None  # Forward-switch legacy shims (None = default/env).
@@ -318,16 +319,23 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
                 "step": "plan", "reason": "target-has-foreign-state", "count": len(foreign),
                 "paths": foreign[:_FOREIGN_SHOWN],
             })
-        if context.direction == BACKWARD and applied is None:
-            refusals.append({"step": "plan", "reason": "no-applied-migration"})
+        refusals.extend(reconciliation.migration_refusals(home, applied, rollback=context.direction == BACKWARD))
+    write_fence = follow.describe_fence(home)
+    if write_fence["state"] in {"unreadable", "invalid"}:
+        refusals.append({"step": "drain", "reason": f"fence-{write_fence['state']}"})
     if os.path.lexists(states.suite_root(home) / "maintenance"):
         refusals.append({"step": "maintenance", "reason": "maintenance-active"})
-    found = processes.census(context.census_roots(), **context.census_options())
-    context.holders = found.holders
-    context.manager_daemons = tuple(
-        process for reason, process in found.excluded if reason == "manager-daemon"
-    )
-    if found.hosting:
+    try:
+        found = processes.census(context.census_roots(), **context.census_options())
+    except follow.WriterLeaseScanError as error:
+        found = None
+        refusals.append({"step": "drain", "reason": "writer-lease-scan-failed", "detail": str(error)})
+    if found is not None:
+        context.holders = found.holders
+        context.manager_daemons = tuple(
+            process for reason, process in found.excluded if reason == "manager-daemon"
+        )
+    if found is not None and found.hosting:
         refusals.append({
             "step": "drain", "reason": "hosted-by-state-writer",
             "detail": "an ancestor of this process writes migrated state and cannot exit "
@@ -343,10 +351,10 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
     if incoming_refusal is not None:
         refusals.append(incoming_refusal)
     report = {
-        "direction": context.direction, "home": str(home), "selector": selector,
+        "direction": context.direction, "home": str(home), "selector": selector, "writeFence": write_fence,
         "staged": states.staged_apps(home), "stateMap": state_summary,
-        "processes": found.report(),
-        "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders],
+        "processes": found.report() if found is not None else None,
+        "receivers": [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in context.holders],
         **({"incomingReceivers": incoming_blockers} if incoming_blockers else {}),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
@@ -473,7 +481,7 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
             else:
-                services.finish_deferred_restore(context, steps, result, _run)
+                services.finish_deferred_restore(context, steps, result, _run, maintenance=maintenance)
         if context.progress_error is not None:
             result["progressError"] = context.progress_error
     return {**base, "migrationId": context.migration_id, "ownerSessionId": owner,
@@ -506,7 +514,7 @@ def _fence(context: Context) -> None:
     seconds = _fence_window(context)
     # Lifecycle verbs this process runs go through the same resolvers: never fence them.
     os.environ[follow.FENCE_OWNER_ENV] = context.migration_id
-    follow.raise_fence(context.home, context.migration_id, seconds)
+    context.fence_expiry = follow.raise_fence(context.home, context.migration_id, seconds)
     context.emit("fence: raised")
 
 
@@ -514,37 +522,31 @@ def _fence_window(context: Context) -> float:
     return context.drain_timeout * _SETTLE_ROUNDS + _FENCE_MARGIN_SECONDS
 
 
-def _renew_fence(context: Context) -> None:
-    """Keep the fence up, or stop: once it lapsed, fenced writers may have resumed."""
-    try:
-        held = follow.renew_fence(context.home, context.migration_id, _fence_window(context))
-    except OSError as error:
-        raise RuntimeError(f"write fence could not be renewed: {error}") from error
-    if not held:
-        raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
-
-
-def _fence_ticker(context: Context) -> Callable[[], None]:
-    """Renew the fence now, then at most every ``_FENCE_RENEW_SECONDS`` while copying."""
-    _renew_fence(context)
-    last = [follow.now()]
-
-    def tick() -> None:
-        if follow.now() - last[0] >= _FENCE_RENEW_SECONDS:
-            _renew_fence(context)
-            last[0] = follow.now()
-
-    return tick
-
-
 def _hold_or_fail(context: Context, journal: dict[str, Any]) -> None:
-    """Renew the fence before the selector moves; a lapsed one fails the copy."""
+    """Keep the fence up or journal the refusal before copying/switching further."""
+    retries: list[str] = []
     try:
-        _renew_fence(context)
-    except RuntimeError:
-        journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
-        states.write_journal(context.home, journal)
-        raise
+        context.fence_expiry = follow.renew_fence(
+            context.home, context.migration_id, _fence_window(context), known_expiry=context.fence_expiry,
+            report_retry=lambda error: retries.append(f"{type(error).__name__}: {error}"),
+        )
+    except OSError as error:
+        retries.append(f"{type(error).__name__}: {error}")
+        journal.update(state="failed", problems=[{"reason": "fence-renewal-unconfirmed"}])
+        raise RuntimeError(f"write fence could not be renewed: {error}") from error
+    else:
+        if context.fence_expiry is None:
+            journal.update(state="failed", problems=[{"reason": "fence-lapsed"}])
+            raise RuntimeError("write fence lapsed before the selector settled; nothing was switched")
+    finally:
+        if retries:
+            journal.setdefault("fenceRenewalErrors", []).extend(retries)
+        if retries or journal.get("state") == "failed":
+            states.write_journal(context.home, journal)
+
+
+def _fence_ticker(context: Context, journal: dict[str, Any]) -> Callable[[], None]:
+    return follow.renewal_ticker(lambda: _hold_or_fail(context, journal), _FENCE_RENEW_SECONDS)
 
 
 def _drain(context: Context) -> processes.Census:
@@ -552,20 +554,6 @@ def _drain(context: Context) -> processes.Census:
         context.census_roots(), timeout=context.drain_timeout,
         interval=context.drain_interval, **context.census_options(),
     )
-
-
-def _stopped(found: processes.Census) -> dict[str, Any]:
-    return {
-        "outcome": "stopped-before-copy", "reason": "writers-still-running",
-        "holders": [_process_record(process) for process in found.holders],
-    }
-
-
-def _root_keys(state: states.StateMap) -> set[tuple[str, str, str]]:
-    return {
-        (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
-        for root in state.roots
-    }
 
 
 def _settle(context: Context) -> dict[str, Any] | None:
@@ -578,15 +566,22 @@ def _settle(context: Context) -> dict[str, Any] | None:
     """
     for _round in range(_SETTLE_ROUNDS):
         context.emit("drain: started")
-        found = _drain(context)
+        try:
+            found = _drain(context)
+        except follow.WriterLeaseScanError as error:
+            return {"outcome": "stopped-before-copy", "reason": "writer-lease-scan-failed",
+                    "detail": str(error)}
         context.record("drain", found.report())
         if found.holders:
-            return _stopped(found)
+            return {
+                "outcome": "stopped-before-copy", "reason": "writers-still-running",
+                "holders": [_process_record(process) for process in found.holders],
+            }
         rebuilt = states.build_map(context.home)
         if rebuilt.refusals:
             return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
                     "refusals": rebuilt.refusals}
-        stable = _root_keys(rebuilt) == _root_keys(context.state)
+        stable = rebuilt.root_keys() == context.state.root_keys()
         context.state = rebuilt
         if stable:
             return None
@@ -613,6 +608,8 @@ def _observed_selector(home: Path) -> tuple[str | None, str | None]:
 
 def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
     """The operator's steps once the selected footprint could not be read back."""
+    if context.uncertain == "lifecycle-cleanup-unconfirmed":
+        return "Verify and settle the outstanding lifecycle command before releasing maintenance or retrying migration."
     starts = []
     for app in _quiesced(context):
         try:
@@ -651,7 +648,8 @@ def _publish(context: Context) -> None:
     )
 
 
-def _record_restart_options(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+def _record_restarts(context: Context, journal: dict[str, Any], owed: list[str]) -> None:
+    journal["restart"] = owed
     opts = {app: list(v) for app, v in context.restart_options.items() if app in owed and v}
     if opts:
         journal["restartOptions"] = opts
@@ -672,16 +670,14 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
             field="shimRestoreError", prefix="", restart=owed,
         )
         if held is not None:
-            _record_restart_options(context, journal, owed)
+            _record_restarts(context, journal, owed)
             context.uncertain, context.recover_to = held
             return
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
         journal["keepError"] = f"{type(error).__name__}: {error}"
-        owed = _quiesced(context)
-        journal["restart"] = owed
-        _record_restart_options(context, journal, owed)
+        _record_restarts(context, journal, _quiesced(context))
 
 
 def _switch_and_verify(
@@ -724,9 +720,19 @@ def _switch_and_verify(
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
     except Exception as error:
+        if context.uncertain == "lifecycle-cleanup-unconfirmed":
+            journal.update(state="switched", uncertainty=context.uncertain, error=str(error))
+            _record_restarts(context, journal, _quiesced(context))
+            states.write_journal(home, journal)
+            raise
         try:
             _run(context, "unswitch", lambda: steps.unswitch(context))
         except Exception as compensation:
+            if context.uncertain == "lifecycle-cleanup-unconfirmed":
+                journal.update(state="switched", uncertainty=context.uncertain, compensationError=str(compensation))
+                _record_restarts(context, journal, _quiesced(context))
+                states.write_journal(home, journal)
+                raise
             # The incoming footprint may still be live: keep the selector and stay switched.
             journal.update(state="switched", error=f"{type(error).__name__}: {error}",
                            compensationError=f"{type(compensation).__name__}: {compensation}")
@@ -824,10 +830,13 @@ def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
-        tick = _fence_ticker(context)
         journal = states.new_journal(home, FORWARD, context.migration_id)
+        journal["reconciliationCustody"] = reconciliation.capture(
+            home, context.steps, forwarding_enabled=shims.shims_enabled(context.legacy_shims),
+            session_hosts=[root / "psmux" for root in context.census_roots()],
+        )
         context.emit("copy: started")
-        states.copy_forward(home, context.state, journal, tick)
+        states.copy_forward(home, context.state, journal, _fence_ticker(context, journal))
         context.record("copy", {"files": len(journal["entries"])})
         _switch_and_verify(context, steps, journal, "new", "legacy")
         journal["state"] = "applied"
@@ -842,9 +851,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
     context = _context(home, BACKWARD, **options)
 
     def body(_maintenance: Maintenance) -> dict[str, Any]:
-        applied = states.latest_applied(home)
-        if applied is None:
-            raise RuntimeError("no applied migration to roll back")
+        applied = reconciliation.applied_for_rollback(home)
         context.quiesced = True
         _run(context, "quiesce", lambda: steps.quiesce(context))
         # A legacy resolver an installer rewrote since the apply would write the
@@ -857,10 +864,9 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         stopped = _settle(context)
         if stopped is not None:
             return stopped
-        tick = _fence_ticker(context)
         journal = states.new_journal(home, BACKWARD, context.migration_id)
         context.emit("copy: started")
-        states.copy_back(home, context.state, applied, journal, tick)
+        states.copy_back(home, context.state, applied, journal, _fence_ticker(context, journal))
         context.record("copy", {
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
             "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
@@ -913,17 +919,9 @@ def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[st
             "receipt": str(path)}
 
 
-def _exit_code(result: dict[str, Any]) -> int:
-    outcome = result.get("outcome")
-    if result.get("mode") in ("plan", "status") or outcome in (
-        "applied", "rolled-back", "detached", "launch-settled",
-    ):
-        return 0
-    return {"refused": _REFUSED, "stopped-before-copy": _STOPPED}.get(str(outcome), _FAILED)
-
-
 _parser = _cli.parser
 _runner_arguments = _cli.runner_arguments
+_exit_code = _cli.exit_code
 
 
 def _detach(home: Path, args: argparse.Namespace, steps: Steps,
@@ -951,19 +949,15 @@ def _detach(home: Path, args: argparse.Namespace, steps: Steps,
 def main(argv: list[str] | None = None) -> int:
     from .footprint_migration_receivers import RealFootprints, ReceiverSteps
 
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if not 0 <= args.drain_timeout <= 3600:
-        parser.error("--drain-timeout must be seconds in [0, 3600]")
-    if (args.detach or args.runner_of is not None) and not (args.apply or args.rollback):
-        parser.error("--detach applies to --apply or --rollback")
-    if args.detach and args.runner_of is not None:
-        parser.error("--detach starts a runner; it cannot be one")
-    if args.footprint is not None and (args.source or args.ref):
-        parser.error("--footprint is already prepared; --source and --ref prepare one")
+    args = _cli.parse_arguments(argv)
+    if args.command == "reconcile":
+        return _cli.reconciliation(args)
+    if args.command == "leases":
+        from .footprint_lease_cleanup import main as leases
+
+        return leases(args)
     home = Path.home()
-    if args.status or args.settle_launch:
-        result = detaching.status(home) if args.status else detaching.settle(home)
+    if (result := _cli.inspection(home, args)) is not None:
         print(json.dumps(result, indent=2))
         return _exit_code(result)
     footprint = None if args.footprint is None else args.footprint.absolute()

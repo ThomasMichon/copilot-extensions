@@ -32,8 +32,8 @@ def test_external_collision_warning_does_not_assign_source_work(
 ) -> None:
     scripts = PLUGIN / "skills/reviewing-customizations/scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    import scan_skills
-    from scan_plugin_sources import PluginSource
+    import scan_skills  # type: ignore[import-not-found]
+    from scan_plugin_sources import PluginSource  # type: ignore[import-not-found]
 
     root = tmp_path / "consumer"
     owned = root / ".github/skills/owned/SKILL.md"
@@ -69,7 +69,7 @@ def test_external_collision_warning_does_not_assign_source_work(
 
 def test_authoring_standard_separates_product_delivery_from_tool_maintenance() -> None:
     text = " ".join(
-        (PLUGIN / "skills/authoring-harness-plugins/SKILL.md").read_text().split()
+        (PLUGIN / "runbooks/authoring-harness-plugins/RUNBOOK.md").read_text().split()
     )
     for clause in (
         "supporting tooling/harness source stays frozen",

@@ -616,7 +616,8 @@
       "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::_spawn::Popen": 1
     },
     "caller-contained": {
-      "s:probe.py::_probe_posix_async::create_subprocess_exec": 1,
+      "s:probe.py::_probe_posix_async_detail::create_subprocess_exec": 1,
+      "s:probe.py::_spawn_posix_probe::Popen": 1,
       "s:windows_command_init.py::main::Popen": 1,
       "l:sync/events_rotate.py::_ProcessTree.popen::Popen": 2,
       "t:dispatch_bridge_ipc_trial.py::main::Popen": 1,
@@ -632,6 +633,7 @@
       "t:core_native_feed_resolution.py::_serve::serve_forever": 1,
       "r:plugins/efforts/skills/driving-effort-agendas/scripts/agenda_publish.py::_invoke::create_subprocess_exec": 1,
       "wm:agenda_transport.py::_owned_process::Popen": 1,
+      "wm:footprint_migration_command.py::main::Popen": 1,
       "d:fleet_placement.py::_capture_posix::Popen": 1,
       "r:plugins/customizing-copilot/scripts/run-skill-selection-spike.mjs::<script>::fork": 1,
       "r:plugins/customizing-copilot/scripts/skill-selection-host.mjs::<script>::fork": 1,

@@ -9,15 +9,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import hashlib
-import json
 import logging
 import math
 import os
 import subprocess
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +28,11 @@ from .command_retry import (  # noqa: F401 -- re-exported for existing importers
     is_transient_ssh_failure,
 )
 from .config_sources import ConfigSource, SSHConfig
+from .confirmed_forwards import (
+    ForwardConfirmationError, confirm_session_forwards, session_forward_pairs,
+)
+from .connection_info import ConnectionInfo as ConnectionInfo
+from .connection_info import carrier_transport_identity as _carrier_transport_identity
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -60,25 +64,6 @@ log = logging.getLogger("ssh-manager")
 _STDIO_CHANNEL_LIMIT_BYTES = 50 * 1024 * 1024
 EXEC_COMMAND_CLEANUP_TIMEOUT = PROCESS_CLEANUP_TIMEOUT
 
-
-def _carrier_transport_identity(info: ConnectionInfo) -> str:
-    """Key a carrier by SSH routing plus tunnels inherited by its process."""
-    forwards = sorted(
-        " ".join(str(forward).split())
-        for forward in getattr(info, "port_forwards", [])
-    )
-    if not forwards:
-        return info.connection_identity
-    encoded = json.dumps(
-        {
-            "connection_identity": info.connection_identity,
-            "port_forwards": forwards,
-        },
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 # Module-level default instance (lazy-initialized)
 _default_manager: ConnectionManager | None = None
@@ -128,41 +113,6 @@ class CommandResult:
             raise subprocess.CalledProcessError(
                 self.exit_code, "ssh", self.stdout, self.stderr
             )
-
-
-@dataclass
-class ConnectionInfo:
-    """Information about an active SSH master connection."""
-
-    host: str
-    config: SSHConfig
-    socket_path: Path
-    master_process: asyncio.subprocess.Process | None
-    platform: PlatformInfo
-    port_forwards: list[str] = field(default_factory=list)
-    connection_identity: str = ""
-    child_processes: list[asyncio.subprocess.Process] = field(default_factory=list)
-    # Environment override for every SSH subprocess spawned for this
-    # connection (control master, exec_command, open_stdio_channel,
-    # disconnect's ``-O exit``, and -- critically -- the Windows proxy
-    # broker's actual ProxyCommand child, e.g. ``gh cs ssh --stdio``).
-    # Sourced from the ``ConfigSource`` used to establish this connection
-    # (see ``ensure_connected``): a multi-account ``ConfigSource`` such as
-    # ``CodespaceConfigSource``/``CodespaceSource`` already pins its own
-    # *config-fetch* subprocess (``gh codespace ssh --config``) to the
-    # right account via this same env, but until this field existed nothing
-    # threaded it onward to the actual connection -- every SSH spawn after
-    # that point silently fell back to the ambient process environment's gh
-    # identity, producing a confusing 404 ("getting full codespace details")
-    # whenever that ambient account differs from the CodeSpace's owner.
-    # ``None`` preserves the historical ambient-inherit behavior for any
-    # ``ConfigSource`` that doesn't expose one.
-    env: dict[str, str] | None = None
-
-    @property
-    def multiplexed(self) -> bool:
-        """Whether this connection uses ControlMaster multiplexing."""
-        return self.platform.supports_control_master
 
 
 class ConnectionManager:
@@ -226,6 +176,7 @@ class ConnectionManager:
         port_forwards: list[str] | None = None,
         *,
         preserve_existing_forwards: bool = False,
+        confirm_session_remote_forwards: bool = False,
         redact_diagnostics: Policy = False,
     ) -> ConnectionInfo:
         """Ensure a master connection exists for the given host.
@@ -233,6 +184,9 @@ class ConnectionManager:
         Idempotent -- if a matching connection already exists and is
         healthy, returns it. If port_forwards differ from an existing
         connection, disconnects and reconnects with the new forwards.
+        Multiplexed callers may require acknowledgement of session forwards
+        separately from any profile forwarding. Direct connections do not
+        provide this confirmation.
         ``redact_diagnostics``: see the class docstring.
         """
         redact = redact_diagnostics
@@ -242,7 +196,15 @@ class ConnectionManager:
             forwards = (
                 list(existing.port_forwards)
                 if preserve_existing_forwards and existing is not None
-                else port_forwards or []
+                else list(port_forwards or ())
+            )
+            if forwards and confirm_session_remote_forwards and not self._platform.supports_control_master:
+                raise ForwardConfirmationError()
+            confirm = bool(forwards) and (
+                confirm_session_remote_forwards or (
+                    existing is not None and existing.session_forwards_confirmed
+                    and sorted(existing.port_forwards) == sorted(forwards)
+                )
             )
 
             # Check existing connection
@@ -264,7 +226,9 @@ class ConnectionManager:
                         shown(redact, host),
                     )
                     await self._disconnect_unlocked(host)
-                elif sorted(existing.port_forwards) != sorted(forwards):
+                elif sorted(existing.port_forwards) != sorted(forwards) or (
+                    confirm and not existing.session_forwards_confirmed
+                ):
                     log.info(
                         "Port forwards changed for %s, reconnecting",
                         shown(redact, host),
@@ -283,7 +247,7 @@ class ConnectionManager:
             # Establish new connection
             config = await asyncio.to_thread(config_source.get_ssh_config)
             env = getattr(config_source, "gh_env", None)
-            return await self._connect(host, config, forwards, env=env, redact=redact)
+            return await self._connect(host, config, forwards, confirm=confirm, env=env, redact=redact)
 
     async def _connect(
         self,
@@ -291,24 +255,35 @@ class ConnectionManager:
         config: SSHConfig,
         port_forwards: list[str],
         *,
+        confirm: bool = False,
         env: dict[str, str] | None = None,
         redact: Policy = False,
     ) -> ConnectionInfo:
         """Establish a new master SSH connection."""
         ensure_socket_dir(self._platform)
 
+        pairs = session_forward_pairs(config, port_forwards) if confirm else []
         socket = socket_path_for_host(
             self._platform,
             config.hostname or config.host_alias,
             config.user,
             config.port,
-            namespace=host,
+            namespace=f"{host}:{uuid.uuid4().hex}" if pairs else host,
         )
 
         if self._platform.supports_control_master:
             proc = await self._connect_with_retry(
-                config, socket, port_forwards, env=env, target=host, redact=redact,
+                config, socket, [] if pairs else port_forwards, env=env, target=host, redact=redact,
+                foreground=bool(pairs),
             )
+            if pairs:
+                try:
+                    await confirm_session_forwards(config, socket, pairs, env=env, redact=redact)
+                    if proc.returncode is not None:
+                        raise ForwardConfirmationError()
+                except BaseException:
+                    await _terminate_process_tree(proc, redact=redact)
+                    raise
         else:
             # Direct mode -- no persistent master process
             proc = None
@@ -326,6 +301,7 @@ class ConnectionManager:
             port_forwards=port_forwards,
             connection_identity=config.connection_identity,
             env=env,
+            session_forwards_confirmed=bool(pairs),
         )
         self._connections[host] = info
 
@@ -347,6 +323,7 @@ class ConnectionManager:
         attempts: int = 3,
         target: str = "",
         redact: Policy = False,
+        foreground: bool = False,
     ) -> asyncio.subprocess.Process:
         """Start the ControlMaster, retrying a transient tunnel reset (2 s, 4 s).
         Each attempt is one dial-log line for *target* (none under ``redact``,
@@ -360,6 +337,7 @@ class ConnectionManager:
                                 attempt=attempt, account=account_of(env)) as dial:
                     proc = await self._start_control_master(
                         config, socket, port_forwards, env=env, redact=redact,
+                        **({"foreground": True} if foreground else {}),
                     )
                     dial.outcome = "ok"
                     return proc
@@ -385,15 +363,18 @@ class ConnectionManager:
         *,
         env: dict[str, str] | None = None,
         redact: Policy = False,
+        foreground: bool = False,
     ) -> asyncio.subprocess.Process:
         """Start an SSH ControlMaster process."""
         args = self._base_ssh_args(config)
         args.extend([
             "-o", f"ControlPath={socket}",
             "-o", "ControlMaster=yes",
-            "-o", "ControlPersist=yes",
+            "-o", f"ControlPersist={'no' if foreground else 'yes'}",
             "-N",  # no remote command -- just hold the connection
         ])
+        if foreground and any(key == "forkafterauthentication" for key, _ in config.effective_config):
+            args.extend(["-o", "ForkAfterAuthentication=no"])
 
         for fwd in port_forwards:
             args.append(fwd)  # e.g., "-R 9857:localhost:9857"
@@ -406,8 +387,8 @@ class ConnectionManager:
             *args,
             config=config,
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
             env=env,
             **redaction_kwargs(redact),
         )
@@ -481,7 +462,13 @@ class ConnectionManager:
         is no persistent master connection to carry them.
         """
         args = self._base_ssh_args(info.config)
-        if info.multiplexed:
+        if info.session_forwards_confirmed:
+            args[1:1] = [
+                "-S", str(info.socket_path), "-o", "ControlMaster=no",
+                "-o", "ControlPersist=no", "-o", "ProxyCommand=false",
+                "-o", "ClearAllForwardings=yes",
+            ]
+        elif info.multiplexed:
             args.extend([
                 "-o", f"ControlPath={info.socket_path}",
                 "-o", "ControlMaster=no",
@@ -611,6 +598,7 @@ class ConnectionManager:
         remote_cmd: str,
         *,
         discard_stderr: bool = False,
+        required_session_forwards: Sequence[str] = (),
     ) -> asyncio.subprocess.Process:
         """Open a bidirectional stdin/stdout channel for ACP sessions.
 
@@ -619,11 +607,19 @@ class ConnectionManager:
         over the existing ControlMaster when available.
         """
         if host not in self._connections:
+            if required_session_forwards:
+                raise ForwardConfirmationError()
             raise RuntimeError(
                 f"No connection to {host}. Call ensure_connected() first."
             )
 
         info = self._connections[host]
+        if required_session_forwards and (
+            not info.session_forwards_confirmed
+            or info.master_process is None or info.master_process.returncode is not None
+            or sorted(info.port_forwards) != sorted(required_session_forwards)
+        ):
+            raise ForwardConfirmationError()
         args = self._mux_ssh_args(info)
         args.append(info.config.ssh_target)
         args.append(remote_cmd)

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
+from retained_actor_presentation import legacy_guardian_projection
 
 _SPEC = "importlib.util.spec_from_file_location"
 _MODULE = "importlib.util.module_from_spec"
@@ -40,6 +41,7 @@ _RETAINED_PURE_COMPONENT_ACTOR_SHA256 = "1ba21cb3914ad97408bcd8e92d6fe9f36cb70f7
 _RETAINED_DIAGNOSTICS_ACTOR_SHA256 = "42b4d4b69890c1f4d3313c1192733ea9632a84d8a505bf3ae66a2c1325fb3818"
 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256 = "0ab4b8397a535026869799247d6601ecc77be6e23b6602d366e91bb1bb6698a8"
 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256 = "2364d090919b94804cc7f2d057137193eaa94201056ab712ff1516fa0b6acc69"
+_RETAINED_SHORT_SLOT_ACTOR_SHA256 = "ae2a3703c60c33f9ae828e685cbd7615564324a967d575369c45c9c4bc028bbc"
 _RESOURCE_ADAPTER = cast(ast.FunctionDef, ast.parse(
     "def _load_resource(name, path):\n"
     "    spec = importlib.util.spec_from_file_location(name, path)\n"
@@ -220,12 +222,19 @@ class _Discovery:
                 _RETAINED_DIAGNOSTICS_ACTOR_SHA256,
                 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
                 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
+                _RETAINED_SHORT_SLOT_ACTOR_SHA256,
             }:
-                self.fail(self.tree, "retained runtime actor source shape changed")
+                projected = legacy_guardian_projection(self.tree, _dump_ast)
+                if projected is None or hashlib.sha256(
+                    _dump_ast(projected).encode("utf-8"),
+                ).hexdigest() != _RETAINED_SHORT_SLOT_ACTOR_SHA256:
+                    self.fail(self.tree, "retained runtime actor source shape changed")
+                fingerprint = _RETAINED_SHORT_SLOT_ACTOR_SHA256
             if fingerprint in {
                 _RETAINED_DIAGNOSTICS_ACTOR_SHA256,
                 _RETAINED_OPTIONAL_ARCHIVE_ACTOR_SHA256,
                 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
+                _RETAINED_SHORT_SLOT_ACTOR_SHA256,
             }:
                 self.actor_adapter = next(
                     node for node in self.tree.body

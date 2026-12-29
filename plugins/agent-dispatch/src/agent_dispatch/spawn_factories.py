@@ -523,10 +523,42 @@ def _default_local_end(bridge_session_id: str) -> bool:
     return bridge.end_worker(bridge_session_id)
 
 
-def _default_local_resume(bridge_session_id: str, prompt: str) -> bool:
+def _default_local_resume(
+    bridge_session_id: str,
+    prompt: str,
+    *,
+    idempotency_key: str | None = None,
+) -> bool:
     from . import bridge
 
-    return bridge.resume_worker(bridge_session_id, prompt)
+    return bridge.resume_worker(
+        bridge_session_id, prompt, idempotency_key=idempotency_key,
+    )
+
+
+def make_local_resume(
+    *,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> Any:
+    """Build a ``local_resume_fn`` forwarding lane ``model``/``reasoning_effort`` overrides."""
+    if not model and not reasoning_effort:
+        return _default_local_resume
+
+    def _resume(
+        bridge_session_id: str,
+        prompt: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> bool:
+        from . import bridge
+
+        return bridge.resume_worker(
+            bridge_session_id, prompt, idempotency_key=idempotency_key,
+            model=model, reasoning_effort=reasoning_effort,
+        )
+
+    return _resume
 
 
 def _default_fleet_cold(host: str, bridge_session_id: str) -> bool:

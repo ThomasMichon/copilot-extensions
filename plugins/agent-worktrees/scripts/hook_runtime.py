@@ -10,13 +10,15 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict, cast
+from typing import ContextManager, TypedDict, cast
 
 
 class _GuidanceOwner(TypedDict):
@@ -576,8 +578,14 @@ _FOLLOW_FENCE_BUDGET_S = 5.0
 _FOLLOW_FENCE_READS = 50
 _FOLLOW_FENCE_READ_PAUSE_S = 0.01
 _follow_fence_deadline: list[float] = []
-_follow_lease_fd: list[int] = []
 _follow_lease_held: list[tuple[int, str]] = []
+_LeaseKey = tuple[int, str]
+_resident_scope: ContextVar[frozenset[_LeaseKey]] = ContextVar("resident_footprint_leases", default=frozenset())
+# The client and resident nudge can load this file under different module names.
+_lease_lock, _scoped_leases, _lifetime_writers = cast(
+    tuple[ContextManager[object], dict[_LeaseKey, Callable[[], None]], set[_LeaseKey]],
+    sys.__dict__.setdefault("_agent_worktrees_writer_scopes_v1", (threading.RLock(), {}, set())),
+)
 
 
 def _follow_selector(path: Path) -> str | None:
@@ -615,75 +623,135 @@ def _follow_alive(pid: int) -> bool:
     return True
 
 
+@cache
+def _writer_identity() -> ModuleType | None:
+    try:
+        return _load_runtime_file(Path(__file__).with_name("hook_process_identity.py"), "_aw_writer_identity")
+    except (ImportError, OSError):
+        return None
+
+
 def _follow_started() -> str:
-    """This process's start time in the migration census's units, or ``-``.
-
-    Windows: creation FILETIME ticks; Linux: ``/proc`` start time (stat field 22).
-    """
+    """This process's start time in the migration census's units, or ``-``."""
+    helper = _writer_identity()
+    if helper is None:
+        return "-"
     try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-            kernel.GetProcessTimes.restype = wintypes.BOOL
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(t) for t in times)):
-                return "-"
-            return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-        if sys.platform.startswith("linux"):
-            text = Path("/proc/self/stat").read_text(encoding="utf-8", errors="replace")
-            return str(int(text[text.rindex(")") + 2:].split()[19]))
-    except (OSError, ValueError, IndexError, AttributeError):
-        pass
-    return "-"
+        return str(helper.writer_lease_start(os.getpid()))
+    except (OSError, ValueError, AttributeError):
+        return "-"
 
 
-def _follow_lease(suite: Path) -> bool | None:
-    """Lease this process as a writer of ``suite``'s migrated roots; read the fence after.
+def _lease_key(suite: Path) -> _LeaseKey:
+    return os.getpid(), os.path.normcase(os.path.realpath(suite))
 
-    A hook runs under a shared interpreter, so the migration's census cannot
-    tell from its image or command line that it writes a migrated root. The
-    lease (``footprint-writers/<pid>.<start>`` in the census's units) makes it a
-    holder the drain waits for until this process exits. Each suite (profile)
-    a process writes is leased separately, and the suite is created when
-    absent, since a migration may still create it. ``True`` when this call
-    took it, ``False`` when this process already holds it (it may be writing
-    the root it resolved earlier) and ``None`` when it cannot.
-    """
-    key = (os.getpid(), os.path.normcase(os.path.abspath(str(suite))))
-    if key in _follow_lease_held:
-        return False
-    path = suite / "footprint-writers" / f"{os.getpid()}.{_follow_started()}"
+
+def _open_writer_lease(suite: Path) -> tuple[Path, Callable[[], None] | None]:
+    start = _follow_started()
+    path = suite / "footprint-writers" / f"{os.getpid()}.{start}"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+            except FileNotFoundError:
+                suite.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         if sys.platform == "win32":
-            # Held open for the process's life: deleted however it ends, never inherited.
-            _follow_lease_fd.append(os.open(path, flags | getattr(os, "O_TEMPORARY", 0), 0o600))
-        else:
-            os.close(os.open(path, flags, 0o600))
+            flags |= getattr(os, "O_TEMPORARY", 0)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
-        return False if path.is_file() else None
+        if path.is_file():
+            return path, None
+        raise
+    try:
+        identity = os.fstat(fd)
     except OSError:
-        return None
+        os.close(fd)
+        raise
     owner = os.getpid()
-    _follow_lease_held.append(key)
-    if sys.platform == "win32":
-        return True
+    if os.name == "posix" and start != "-" and (helper := _writer_identity()) is not None:
+        try:
+            domain = helper.writer_lease_domain()
+            if domain:
+                os.write(fd, f"v1 {domain}\n".encode("ascii"))
+        except (OSError, AttributeError):
+            pass  # The filename still fences writers; absent evidence cannot authorize cleanup.
 
     def release() -> None:
-        # A forked child runs this too; only the leasing process removes it.
-        if os.getpid() == owner:
-            try:
+        if os.getpid() != owner:
+            return
+        try:
+            if sys.platform != "win32" and os.path.samestat(identity, path.lstat()):
                 path.unlink()
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
             except OSError:
                 pass
 
-    atexit.register(release)
-    return True
+    return path, release
+
+
+@contextmanager
+def resident_writer_scope(home: Path) -> Iterator[bool]:
+    """Lease one resident evaluation without making its entire PID a fence waiter."""
+    suite = home / ".copilot-extensions"
+    key = _lease_key(suite)
+    if os.environ.get("AGENT_RT_FOLLOW") == "0" or key in _resident_scope.get():
+        yield True
+        return
+    release = None
+    with _lease_lock:
+        borrowed = False
+        try:
+            _path, release = _open_writer_lease(suite)
+            borrowed = key in _lifetime_writers
+            if borrowed and release is not None:
+                atexit.register(release)
+                release = None
+        except OSError:
+            pass
+        if release is not None:
+            _scoped_leases[key] = release
+    if release is None and not borrowed:
+        yield False
+        return
+    token = _resident_scope.set(_resident_scope.get() | {key})
+    try:
+        yield True
+    finally:
+        _resident_scope.reset(token)
+        with _lease_lock:
+            if release is not None and _scoped_leases.get(key) is release:
+                _scoped_leases.pop(key)
+                release()
+
+
+def _follow_lease(suite: Path) -> bool | None:
+    """True for a new lifetime lease, False if already leased, None on refusal."""
+    key = _lease_key(suite)
+    if key in _follow_lease_held or key in _resident_scope.get():
+        return False
+    with _lease_lock:
+        if release := _scoped_leases.pop(key, None):
+            atexit.register(release)
+            _follow_lease_held.append(key)
+            _lifetime_writers.add(key)
+            return False
+        try:
+            _path, release = _open_writer_lease(suite)
+        except OSError:
+            return None
+        if release is None:
+            return False
+        atexit.register(release)
+        _follow_lease_held.append(key)
+        return True
 
 
 def _follow_fence(folder: Path) -> str | None:
@@ -692,21 +760,40 @@ def _follow_fence(folder: Path) -> str | None:
     A fence being replaced can be briefly unreadable on Windows; one that stays
     unreadable holds this caller (``?``) rather than reading as no fence.
     """
+    path = folder / "fence"
     for attempt in range(_FOLLOW_FENCE_READS):
         try:
-            parts = (folder / "fence").read_text("ascii").split()
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                return "?"
+            text = path.read_text("ascii")
+            if any(char not in "\t\r\n" and not " " <= char <= "~" for char in text):
+                return "?"
+            parts = text.split()
             break
-        except (FileNotFoundError, NotADirectoryError, UnicodeError):
+        except FileNotFoundError:
             return None
+        except UnicodeError:
+            return "?"
         except OSError:
             if attempt + 1 >= _FOLLOW_FENCE_READS:
                 return "?"
             time.sleep(_FOLLOW_FENCE_READ_PAUSE_S)
-    if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+    max_pid = (1 << (32 if sys.platform == "win32" else 31)) - 1
+    if (len(parts) != 3 or len(parts[0]) > 10 or len(parts[1]) > 19
+            or not parts[0].isdigit() or not parts[1].isdigit()
+            or not 0 < (pid := int(parts[0])) <= max_pid
+            or (expires := int(parts[1])) > (1 << 63) - 1):
+        return "?"
+    if time.time() >= expires or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
         return None
-    if time.time() >= int(parts[1]) or os.environ.get("COPILOT_FOOTPRINT_FENCE_OWNER") == parts[2]:
-        return None
-    return parts[2] if _follow_alive(int(parts[0])) else None
+    return parts[2] if _follow_alive(pid) else None
+
+
+def _warn_damaged_fence() -> None:
+    print("footprint migration write fence is unreadable or invalid; inspect with "
+          "'worktree-manager footprint migrate --status'", file=sys.stderr)
 
 
 def _follow_same(left: Path, right: Path) -> bool:
@@ -733,12 +820,13 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     leased = _follow_lease(suite)
     if leased is None:
         return None
-    if not folder.is_dir():
-        return runtime
-    fence = _follow_fence(folder)
+    has_migration = folder.is_dir()
+    fence = _follow_fence(folder) if has_migration else None
     if fence is not None:
         if not leased:
             # Already a writer: parking would excuse it from the drain.
+            if fence == "?":
+                _warn_damaged_fence()
             return None
         if not _follow_fence_deadline:
             _follow_fence_deadline.append(time.monotonic() + _FOLLOW_FENCE_BUDGET_S)
@@ -751,8 +839,10 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
         except OSError:
             pass
         try:
-            while _follow_fence(folder) is not None:
+            while (current := _follow_fence(folder)) is not None:
                 if time.monotonic() >= _follow_fence_deadline[0]:
+                    if current == "?":
+                        _warn_damaged_fence()
                     return None
                 time.sleep(0.25)
         finally:
@@ -760,8 +850,14 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
                 waiter.unlink()
             except OSError:
                 pass
-    if _follow_recovery(suite):
+    if has_migration and (_reconciliation_held(folder) or _follow_recovery(suite)):
         return None
+    key = _lease_key(suite)
+    if key in _follow_lease_held and key not in _lifetime_writers:
+        with _lease_lock:
+            _lifetime_writers.add(key)
+    if not has_migration:
+        return runtime
     selected = _follow_record(suite)
     if selected is None:
         return runtime
@@ -770,6 +866,16 @@ def follow_runtime_root(home: Path, runtime: Path) -> Path | None:
     if selected[0] == "legacy" and _follow_same(runtime, app):
         return legacy
     return runtime
+
+
+def _reconciliation_held(folder: Path) -> bool:
+    try:
+        (folder / "reconciliation-hold").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _follow_recovery(suite: Path) -> bool:

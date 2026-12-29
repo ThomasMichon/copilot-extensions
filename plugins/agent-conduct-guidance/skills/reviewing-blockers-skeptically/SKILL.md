@@ -1,19 +1,6 @@
 ---
 name: reviewing-blockers-skeptically
-description: >
-  Runs a skeptical review before an agent declares itself blocked, parks or
-  defers work, escalates a purported prerequisite ("needs X installed /
-  granted / fixed first"), or asks a human or component owner to explain or
-  fix a failure. Separates real hard stops from assumed ones, enumerates the
-  alternate tools, routes, already-authorized credentials, and workarounds
-  actually available, tests each cheaply, and -- only when still blocked --
-  reports the remaining human-only action with evidence. Use when about to
-  write "blocked", "cannot proceed", "waiting on", or "needs someone to", or
-  to park, escalate, or hand off because something failed. Not for explicit
-  safety, policy, content-exclusion, or access denials (those still stop
-  immediately, without probing for a bypass), not for a decision genuinely
-  reserved for the operator, and not for routine progress reporting or an
-  ordinary suspend while waiting on an expected external event.
+description: 'Audit assumed blockers cheaply using authorized alternatives before declaring blocked or escalating; never bypass hard safety, policy, or access denials.'
 ---
 
 # Reviewing Blockers Skeptically

@@ -270,6 +270,8 @@ def _update_script(
         "function Invoke-RuntimeBrokerAdoption { throw 'UNEXPECTED-BROKER-ADOPTION' }",
         "function Invoke-VersionedActivate { Write-Host selected; return $true }; function Remove-VenvBackup {}",
         "function Write-Binstubs {}; function Write-DeployManifest { Write-Host manifest }; function Ensure-ScheduledTask {}",
+        "function Get-BridgeScheduledTask { $null }",
+        _function(shell, "Test-BridgeTaskDisabled"),
         "function FakePython {",
         "if ($args -contains 'deploy') { Write-Host legacy-cutover }",
         f"$global:LASTEXITCODE = {1 if outcome == 'failed' else 0}",

@@ -88,6 +88,7 @@ class CoreV2SessionFacade(
         self._crossed_thresholds: dict[str, set[str]] = {}
         self._adopted_hosts: set[str] = {r.session_id for r in self._registry.list_all() if r.state is SessionState.RUNNING}
         self._reattach_pending: set[str] = set()
+        self._unreattached_v2_sessions: set[str] = set()
         self._handoffs_in_progress: set[str] = set()
         self._reserved_ws_keys: dict[tuple[str, ...], str] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
@@ -282,19 +283,14 @@ class CoreV2SessionFacade(
             lid = actor.snapshot().launch_id if actor is not None else (record.launch_id if record is not None else None)
             restore_client_activity_from_event_log(client, self._event_log_for(session_id), launch_id=lid)
 
+        from agent_bridge.acp_defaults import driver_acp_meta
         return AcpDriverConfig(
-            cwd=cwd,
-            acp_session_id=acp_sid,
-            mcp_servers=mcp_servers,
-            on_acp_event=_on_acp_event,
-            on_acp_session_id=_on_acp_session_id,
-            on_before_adopt_streams=_on_before_adopt_streams,
-            permission_callback=perm_cb,
-            auto_approve=auto_approve,
-            model_override=model_override,
-            effort_override=effort_override,
-            initial_last_acked=last_acked,
-            default_adopt=bool(default_adopt and acp_sid),
+            cwd=cwd, acp_session_id=acp_sid, mcp_servers=mcp_servers,
+            on_acp_event=_on_acp_event, on_acp_session_id=_on_acp_session_id,
+            on_before_adopt_streams=_on_before_adopt_streams, permission_callback=perm_cb,
+            auto_approve=auto_approve, model_override=model_override, effort_override=effort_override,
+            initial_last_acked=last_acked, default_adopt=bool(default_adopt and acp_sid),
+            **driver_acp_meta(meta, cwd),
         )
 
     def _view_from_record(
@@ -738,17 +734,11 @@ class CoreV2SessionFacade(
             return self._view_from_record(self._require_record(sid), snapshot=snap)
 
     async def resume_session(
-        self,
-        session_id: str,
-        permission_callback: Any | None = None,
-        *,
-        drain: bool = True,
-        allow_recreate: bool = False,
-        owner_native_resume: bool = False,
-        acquisition_launch: Any | None = None,
-        recovery_operation: Any | None = None,
-        worktree_writer: Any | None = None,
-        **kwargs: Any,
+        self, session_id: str, permission_callback: Any | None = None, *,
+        drain: bool = True, allow_recreate: bool = False, owner_native_resume: bool = False,
+        acquisition_launch: Any | None = None, recovery_operation: Any | None = None,
+        worktree_writer: Any | None = None, model: str | None = None,
+        effort: str | None = None, **kwargs: Any,
     ) -> Any:
         """Resume a stopped or disconnected ``core_v2`` session, or delegate legacy IDs."""
         record = self._resolve_v2_record(session_id)
@@ -759,6 +749,8 @@ class CoreV2SessionFacade(
                 "owner_native_resume": owner_native_resume,
                 "acquisition_launch": acquisition_launch,
                 "recovery_operation": recovery_operation,
+                "model": model,
+                "effort": effort,
                 **kwargs,
             }
             if worktree_writer is not None:
@@ -769,6 +761,8 @@ class CoreV2SessionFacade(
                 **legacy_kwargs,
             )
         sid = record.session_id
+        if model is not None or effort is not None:
+            raise ValueError("Resume preference overrides are not supported for core_v2 sessions")
         if worktree_writer is not None:
             raise ValueError("worktree_writer is not supported for core_v2 resume")
         if self._is_draining():

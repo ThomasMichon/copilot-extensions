@@ -293,3 +293,208 @@ def test_compose_excludes_plugin_from_valid_empty_harness_local_catalog(
     assert summary["excluded_enabled_plugins"] == ["opt-in@harness-local"]
     assert summary["enabled_plugins"] == []
     assert "opt-in@harness-local" not in _read_overlay(harness).get("enabledPlugins", {})
+
+
+def test_compose_skips_absent_knowledge_local_plugin_and_caches_manifest_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(knowledge, "personal-local", ["active-tool"], rel_dir="custom-ai")
+    _write_settings(harness, {})
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./custom-ai"}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "retired-a@personal-local": True,
+                "retired-b@personal-local": True,
+            },
+        },
+    )
+
+    loads: list[Path] = []
+    real_load = marketplace_mod.load_marketplace
+
+    def spy_load(directory: str | Path) -> marketplace_mod.Marketplace | None:
+        loads.append(Path(directory))
+        return real_load(directory)
+
+    monkeypatch.setattr(overlay_mod, "load_marketplace", spy_load)
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+    marker = overlay["_agentWorktreesKnowledgePluginOverlay"]
+
+    assert loads == [(knowledge / "custom-ai").resolve()]
+    assert summary["enabled_plugins"] == ["active-tool@personal-local"]
+    assert summary["excluded_enabled_plugins"] == [
+        "retired-a@personal-local",
+        "retired-b@personal-local",
+    ]
+    assert overlay["enabledPlugins"] == {"active-tool@personal-local": True}
+    assert marker["enabledPlugins"] == {"active-tool@personal-local": True}
+
+
+def test_compose_retires_stale_knowledge_local_and_proven_legacy_absent_plugins(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(knowledge, "personal-local", ["active-tool"])
+    _write_settings(harness, {})
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "retired-tool@personal-local": True,
+            },
+        },
+    )
+    # Seed a markerless legacy overlay containing the now-retired plugin plus an
+    # unmanaged operator plugin from another marketplace.
+    _write_settings(
+        harness,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {
+                    "source": {
+                        "source": "directory",
+                        "path": (knowledge / ".ai").resolve().as_posix(),
+                    },
+                },
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "retired-tool@personal-local": True,
+                "manual-plugin@other-mp": True,
+            },
+        },
+        local=True,
+    )
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+    assert summary["changed"] is True
+    assert summary["excluded_enabled_plugins"] == ["retired-tool@personal-local"]
+    assert "retired-tool@personal-local" not in overlay["enabledPlugins"]
+    assert overlay["enabledPlugins"]["active-tool@personal-local"] is True
+    assert overlay["enabledPlugins"]["manual-plugin@other-mp"] is True
+
+
+def test_compose_fails_closed_when_knowledge_local_manifest_is_malformed(
+    tmp_path: Path,
+) -> None:
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    manifest = _write_marketplace(knowledge, "personal-local", ["active-tool"])
+    _write_settings(harness, {})
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"active-tool@personal-local": True},
+        },
+    )
+    first = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert first["enabled_plugins"] == ["active-tool@personal-local"]
+
+    manifest.write_text("{ malformed", encoding="utf-8")
+    second = kp.compose(harness, knowledge, pair_id="pair-1")
+    assert second["excluded_enabled_plugins"] == []
+    assert second["enabled_plugins"] == ["active-tool@personal-local"]
+    assert _read_overlay(harness)["enabledPlugins"]["active-tool@personal-local"] is True
+
+
+def test_compose_preserves_tool_owned_enables_and_tool_marketplace_dependents_on_catalog_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import copilot_plugin_profile as cpp
+
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(knowledge, "personal-local", ["active-tool"])
+    _write_settings(harness, {})
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./.ai"}},
+                "tool-mp": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "legacy-removed@personal-local": True,
+                "tool-removed@personal-local": True,
+                "dep-removed@tool-mp": True,
+            },
+        },
+    )
+    k_ai = (knowledge / ".ai").resolve().as_posix()
+    tool_receipt: dict[str, Any] = {
+        "version": 1,
+        "project": "harness",
+        "root": str(harness.resolve()),
+        "profile": str((harness / "profile.json").resolve()),
+        "extraKnownMarketplaces": {
+            "tool-mp": {"source": {"source": "directory", "path": k_ai}},
+        },
+        "enabledPlugins": {
+            "tool-removed@personal-local": True,
+        },
+    }
+    # Mixed-contributor settings with an empty version-2 personal guard (which
+    # activates markerless_legacy) plus tool-owned enable and marketplace receipts.
+    _write_settings(
+        harness,
+        {
+            overlay_mod._OVERLAY_KEY: {
+                "version": 2,
+                "marketplaces": {},
+                "enabledPlugins": {},
+            },
+            overlay_mod.KEY: tool_receipt,
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": k_ai}},
+                "tool-mp": {"source": {"source": "directory", "path": k_ai}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "legacy-removed@personal-local": True,
+                "tool-removed@personal-local": True,
+                "dep-removed@tool-mp": True,
+            },
+        },
+        local=True,
+    )
+    monkeypatch.setattr(cpp, "validate_marker", lambda existing, *_a, **_k: existing.get(overlay_mod.KEY))
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+
+    # Non-tool legacy absent plugin is retired; active personal plugin is composed.
+    assert "legacy-removed@personal-local" not in overlay["enabledPlugins"]
+    assert overlay["enabledPlugins"]["active-tool@personal-local"] is True
+    # Tool-owned enablement and dependent of tool-owned marketplace remain intact.
+    assert overlay["enabledPlugins"]["tool-removed@personal-local"] is True
+    assert overlay["enabledPlugins"]["dep-removed@tool-mp"] is True
+    assert overlay["extraKnownMarketplaces"]["tool-mp"] == tool_receipt["extraKnownMarketplaces"]["tool-mp"]
+    assert overlay[overlay_mod.KEY] == tool_receipt
+    assert "tool-mp" in summary["conflicts"]["marketplaces"]

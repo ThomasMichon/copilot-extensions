@@ -92,7 +92,9 @@ def run_stop(
             on_phase(name)
 
     session = _status(client, session_id)
-    if session is None or (session.get("status") == "stopped" and not reap_host):
+    # A live record can read STOPPED while its indexed Host is still running
+    # a turn across daemon restart. Only the daemon can settle that stop.
+    if session is None:
         phase("confirmed")
         result["outcome"] = "already_stopped"
         return result

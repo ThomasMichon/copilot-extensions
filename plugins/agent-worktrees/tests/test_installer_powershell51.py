@@ -539,12 +539,14 @@ def test_python_runtime_resolves_one_uv_application(
     tmp_path: Path, host: str | None, complete: bool, exit_code: int, contextual: bool,
     targeted: bool,
 ) -> None:
-    if os.name != "nt" or host is None:
-        pytest.skip("native Windows PowerShell application discovery")
+    if host is None:
+        pytest.skip("PowerShell application discovery")
     for name in ("first", "second"):
         directory = tmp_path / name
         directory.mkdir()
-        shutil.copyfile(sys.executable, directory / "uv.exe")
+        executable = directory / ("uv.exe" if os.name == "nt" else "uv")
+        shutil.copyfile(sys.executable, executable)
+        executable.chmod(0o700)
     slot = tmp_path / "root" / "versions" / "fixture"
     slot.mkdir(parents=True)
     if complete:
@@ -583,8 +585,11 @@ function Ensure-InstallDir { param($Path) [void][IO.Directory]::CreateDirectory(
 function Assert-SourceRuntime { }
 function Assert-ContextPublication { $script:publicationChecked = $true }
 function Write-ServiceOk { }
+function Write-InstallerDiagnosticPresentation { param([string]$Message) [Console]::Out.Write($Message) }
 function Invoke-Hidden {
-    param($FilePath, $ArgList, $ErrorOutput)
+    param($FilePath, $ArgList, [switch]$StreamErrorOutput)
+    if (-not $StreamErrorOutput) { throw 'Installer did not request streaming stderr' }
+    if ($FilePath -ne $env:FIXTURE_PYTHON) { throw 'Wrong base Python' }
     $uvIndex = [Array]::IndexOf($ArgList, '--uv')
     if ($uvIndex -lt 0 -or $ArgList[$uvIndex + 1] -ne $before[0] -or
         $ArgList[$uvIndex + 2] -ne '--base-python') { throw 'uv argument is not scalar' }
@@ -606,8 +611,9 @@ function Invoke-Hidden {
         deployment_manifest_published = $true; reused = $true
     } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($ArgList[$resultIndex + 1], $result)
-    $ErrorOutput.Value = 'fixture construction diagnostic'
+    [Console]::Error.WriteLine('fixture construction diagnostic')
     $global:LASTEXITCODE = [int]$env:FIXTURE_EXIT
+    return 'fixture construction output'
 }
 Deploy-PythonRuntime
 if ($ContextualInstall -and -not $script:publicationChecked) { throw 'missing publication check' }
@@ -640,6 +646,7 @@ if (@((Get-Command uv -CommandType Application).Source).Count -ne $before.Count)
     )
     assert result.returncode == (1 if exit_code else 0), result.stdout + result.stderr
     assert "fixture construction diagnostic" in result.stderr
+    assert "fixture construction output" in result.stdout
     if exit_code:
         assert "Python runtime lifecycle failed (exit 7)" in result.stderr
     assert not list((tmp_path / "root" / ".installer-inputs").glob("result-*.json"))

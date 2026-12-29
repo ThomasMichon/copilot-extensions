@@ -1,18 +1,6 @@
 ---
 name: using-scratch-space
-description: >
-  Resolves a portable scratch root and a per-task, owner-stamped dated subfolder
-  convention before an agent writes an ad hoc working file -- a downloaded
-  artifact, an intermediate log, a draft PR/issue body, a one-off JSON/text
-  dump, captured command output, or transient working notes, prompt copies, and
-  assignment/handoff briefs that must never be dropped into a disorganized
-  notes/ directory inside a repository or knowledge worktree. Use whenever such
-  a file is about to be written and no structured repo path or session-state
-  artifact already covers it. Not for committed repository content (source,
-  structured effort docs/journal, or durable notes filed in a timestamped
-  folder and published via repo flow), and not a replacement for native session
-  state (`session_artifacts` / session `files/`) for lightweight session-local
-  working notes or framework-managed handoff briefs.
+description: 'Resolve an owner-stamped, dated scratch directory outside checkouts for ad hoc logs, drafts, or dumps. Not for committed repo files or session_artifacts.'
 ---
 
 # Using Scratch Space

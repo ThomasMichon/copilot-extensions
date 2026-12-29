@@ -1,23 +1,6 @@
 ---
 name: codespaces-lifecycle
-description: >
-  GitHub Codespaces operations -- bridge dispatch to codespace agents,
-  diagnostic SSH, list/pool/wait/stop/finalize/delete/status, and credential
-  relay troubleshooting. Use this skill
-  for day-to-day codespace management.
-  Trigger phrases include:
-  - 'codespace'
-  - 'codespace ssh'
-  - 'ssh into codespace'
-  - 'list codespaces'
-  - 'stop codespace'
-  - 'delete codespace'
-  - 'codespace status'
-  - 'credential relay'
-  - 'relay status'
-  - 'codespace doctor'
-  - 'codespace troubleshooting'
-  - 'codespace agent'
+description: 'Day-to-day GitHub Codespaces management via agent-codespaces: list, pool, wait, SSH, stop, finalize, delete, bridge dispatch, and relay auth checks.'
 ---
 
 # Codespaces Lifecycle
@@ -729,3 +712,7 @@ by agent-codespaces.
   `499b84ac-1321-427f-aa17-267ca6975798` and `https://storage.azure.com/`
   unless the target repo's own `.copilot-extensions/agent-codespaces/config.yaml`
   grants more) -- test against one of those first.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`borrowing-codespaces`](../../runbooks/borrowing-codespaces/RUNBOOK.md), [`cleaning-codespaces`](../../runbooks/cleaning-codespaces/RUNBOOK.md), [`codespaces-setup`](../../runbooks/codespaces-setup/RUNBOOK.md), [`recovering-codespaces`](../../runbooks/recovering-codespaces/RUNBOOK.md).

@@ -40,7 +40,9 @@ def legacy_controller_error(
     }:
         return engine_client.EngineFeatureUnavailable(
             "the selected engine cannot determine the project update controller; "
-            "use the configured source's supported engine setup or recovery, then retry"
+            "run the configured source's supported engine setup or source recovery "
+            "(or pass 'worktree-manager update --no-project-controller' only on a confirmed standalone host "
+            "without a project update controller), then retry"
         )
     if project is None and detail in {
         "Could not resolve a project for 'get'.",

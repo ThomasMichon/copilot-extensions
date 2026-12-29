@@ -174,9 +174,13 @@ async def _run_bridge_ws(
         if isinstance(canonical, str) and canonical:
             agent_name = canonical
         else:
-            refresh = getattr(resolver, "refresh_provider_resolvers", None)
-            if callable(refresh):
-                refresh()
+            refresh_async = getattr(resolver, "refresh_provider_resolvers_async", None)
+            if callable(refresh_async):
+                await refresh_async()
+            else:
+                refresh = getattr(resolver, "refresh_provider_resolvers", None)
+                if callable(refresh):
+                    refresh()
             parse_namespaced = getattr(resolver, "_parse_namespaced_agent", None)
             namespaced = callable(parse_namespaced) and (
                 parse_namespaced(agent_name) is not None

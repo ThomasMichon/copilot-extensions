@@ -4,6 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
+_REGISTRY_FIELDS = (
+    "turn_state", "turn_state_source", "last_activity_at", "liveness",
+    "registered_at", "updated_at", "undelivered_inbox_depth",
+)
+
+
+def registry_activity(row: dict[str, Any] | None) -> dict[str, Any]:
+    return (
+        {field: row.get(field) for field in _REGISTRY_FIELDS}
+        if row is not None and row.get("turn_state_source") == "registry"
+        else dict.fromkeys(_REGISTRY_FIELDS)
+    )
+
 
 def recorded_native_sessions(metadata: dict[str, Any]) -> set[str]:
     identities = metadata.get("live_session_ids")

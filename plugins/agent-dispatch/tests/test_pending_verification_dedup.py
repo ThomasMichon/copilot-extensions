@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import multiprocessing
+import sqlite3
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Barrier
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_dispatch.coordinator import create_app
-from agent_dispatch.queue import Status, TaskQueue
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_dedup import DedupConflictError
+from agent_dispatch.queue_records import Status
 from agent_dispatch.verification import evaluate_submitted_task
 
 REPO = "github.com/example/project"
@@ -18,11 +24,11 @@ LEGACY_KEY = "recipe:reviewer:base=main:pr=42:repo=example/project"
 
 
 @pytest.fixture
-def queue(tmp_path):
+def queue(tmp_path: Path) -> TaskQueue:
     return TaskQueue(tmp_path / "tasks.db")
 
 
-def _submitted(queue, *, key=KEY, held=False):
+def _submitted(queue: TaskQueue, *, key: str = KEY, held: bool = False) -> Task:
     task = queue.create(
         "review",
         repo=REPO,
@@ -33,6 +39,7 @@ def _submitted(queue, *, key=KEY, held=False):
         evaluator_ref="review-lifecycle",
         labels=["review"],
     )
+    assert isinstance(task, Task)
     queue.claim_one("review-worker", repo=REPO, task_id=task.id)
     queue.start(task.id, "review-worker", owner_session_id=f"session-{task.id}")
     if held:
@@ -43,8 +50,8 @@ def _submitted(queue, *, key=KEY, held=False):
 
 
 def test_pending_verification_dedup_keeps_actual_submission_and_read_only_detail(
-    queue, monkeypatch
-):
+    queue: TaskQueue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     original = _submitted(queue, held=True)
     assert (
         queue.create(
@@ -62,14 +69,18 @@ def test_pending_verification_dedup_keeps_actual_submission_and_read_only_detail
         before = "\n".join(conn.iterdump())
     connect = queue._connect
 
-    def read_only_connection():
+    def read_only_connection() -> sqlite3.Connection:
         conn = connect()
         conn.execute("PRAGMA query_only = ON")
         return conn
 
     monkeypatch.setattr(queue, "_connect", read_only_connection)
     try:
-        expected = api.get(f"/tasks/{original.id}").json()
+        detail = api.get(f"/tasks/{original.id}")
+        assert detail.status_code == 200
+        expected = detail.json()
+        obligation = expected.pop("task_obligation")
+        assert obligation["task_id"] == original.id
         response = api.get("/tasks", params={"repo": REPO, "dedup_key": KEY})
         assert response.status_code == 200
         assert response.json() == [expected]
@@ -81,21 +92,23 @@ def test_pending_verification_dedup_keeps_actual_submission_and_read_only_detail
         assert "\n".join(conn.iterdump()) == before
 
 
-def _create_and_lookup(db_path, barrier, results):
+def _create_and_lookup(db_path: str, barrier: Barrier, results: Queue[list[str]]) -> None:
     queue = TaskQueue(db_path)
     barrier.wait(timeout=15)
-    ids = []
+    ids: list[str] = []
     for _ in range(3):
-        ids.append(queue.create("rediscovered", repo=REPO, dedup_key=KEY).id)
-        ids.append(queue.lookup_dedup(KEY, repo=REPO).id)
+        created = queue.create("rediscovered", repo=REPO, dedup_key=KEY)
+        matched = queue.lookup_dedup(KEY, repo=REPO)
+        assert isinstance(created, Task) and matched is not None
+        ids.extend((created.id, matched.id))
     results.put(ids)
 
 
-def test_pending_verification_dedup_serializes_independent_process_creates(queue):
+def test_pending_verification_dedup_serializes_independent_process_creates(queue: TaskQueue) -> None:
     original = _submitted(queue)
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(3)
-    results = ctx.Queue()
+    results: Queue[list[str]] = ctx.Queue()
     processes = [
         ctx.Process(target=_create_and_lookup, args=(queue.db_path, barrier, results))
         for _ in range(2)
@@ -120,7 +133,7 @@ def test_pending_verification_dedup_serializes_independent_process_creates(queue
         results.join_thread()
 
 
-def test_pending_verification_dedup_evaluator_rejection_retains_original(queue):
+def test_pending_verification_dedup_evaluator_rejection_retains_original(queue: TaskQueue) -> None:
     original = _submitted(queue)
     queue.register_registration(
         "evaluator",
@@ -139,6 +152,7 @@ def test_pending_verification_dedup_evaluator_rejection_retains_original(queue):
     )
     assert report["applied"][0]["decision"] == "reject"
     recovered = queue.get(original.id)
+    assert recovered is not None
     assert recovered.id == original.id
     assert recovered.status != Status.SUBMITTED
     assert queue.lookup_dedup(KEY, repo=REPO) == recovered
@@ -146,7 +160,7 @@ def test_pending_verification_dedup_evaluator_rejection_retains_original(queue):
 
 
 @pytest.mark.parametrize("original_key", [KEY, LEGACY_KEY])
-def test_pending_verification_dedup_preserves_legacy_reviewer_alias(queue, original_key):
+def test_pending_verification_dedup_preserves_legacy_reviewer_alias(queue: TaskQueue, original_key: str) -> None:
     original = _submitted(queue, key=original_key)
     other_key = LEGACY_KEY if original_key == KEY else KEY
     assert (
@@ -164,7 +178,9 @@ def test_pending_verification_dedup_preserves_legacy_reviewer_alias(queue, origi
 
 
 @pytest.mark.parametrize("alias", [False, True])
-def test_pending_verification_dedup_historical_conflict_is_local_not_startup_failure(queue, alias):
+def test_pending_verification_dedup_historical_conflict_is_local_not_startup_failure(
+    queue: TaskQueue, alias: bool,
+) -> None:
     first = _submitted(queue)
     second = _submitted(queue, key="other-subject")
     second_key = LEGACY_KEY if alias else KEY
@@ -186,7 +202,8 @@ def test_pending_verification_dedup_historical_conflict_is_local_not_startup_fai
         )
         before = "\n".join(conn.iterdump())
     if alias:
-        assert reopened.lookup_dedup(KEY, repo=REPO).id == first.id
+        matched = reopened.lookup_dedup(KEY, repo=REPO)
+        assert matched is not None and matched.id == first.id
     else:
         with pytest.raises(DedupConflictError) as caught:
             reopened.lookup_dedup(KEY, repo=REPO)
@@ -221,26 +238,30 @@ def test_pending_verification_dedup_historical_conflict_is_local_not_startup_fai
         )
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "dedup_conflict"
-        assert reopened.create("unrelated", repo=REPO, dedup_key="unrelated").id
+        unrelated = reopened.create("unrelated", repo=REPO, dedup_key="unrelated")
+        assert isinstance(unrelated, Task) and unrelated.id
     finally:
         api.close()
 
 
 @pytest.mark.parametrize("terminal", ["confirm", "abandon"])
-def test_pending_verification_dedup_explicit_terminal_releases_key(queue, terminal):
+def test_pending_verification_dedup_explicit_terminal_releases_key(queue: TaskQueue, terminal: str) -> None:
     original = _submitted(queue)
     if terminal == "confirm":
         queue.confirm(original.id, actor="evaluator")
     else:
         queue.abandon(original.id, permitted=True, reason="target abandoned")
     assert queue.lookup_dedup(KEY, repo=REPO) is None
-    assert queue.create("new generation", repo=REPO, dedup_key=KEY).id != original.id
+    successor = queue.create("new generation", repo=REPO, dedup_key=KEY)
+    assert isinstance(successor, Task) and successor.id != original.id
 
 
-def test_pending_verification_dedup_unverified_complete_releases_key(queue):
+def test_pending_verification_dedup_unverified_complete_releases_key(queue: TaskQueue) -> None:
     original = queue.create("self-attested", repo=REPO, dedup_key=KEY)
+    assert isinstance(original, Task)
     queue.claim_one("worker", repo=REPO, task_id=original.id)
     queue.start(original.id, "worker")
     assert queue.complete(original.id, "worker").status == Status.COMPLETED
     assert queue.lookup_dedup(KEY, repo=REPO) is None
-    assert queue.create("new generation", repo=REPO, dedup_key=KEY).id != original.id
+    successor = queue.create("new generation", repo=REPO, dedup_key=KEY)
+    assert isinstance(successor, Task) and successor.id != original.id

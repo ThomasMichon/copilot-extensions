@@ -140,6 +140,12 @@ def _linux_processes() -> list[ProcessInfo]:
 
 
 def _ps_processes() -> list[ProcessInfo]:
+    prior: dict[int, int | None] = {}
+    if sys.platform == "darwin":
+        ids = subprocess.run(
+            ["ps", "-ax", "-o", "pid="], capture_output=True, text=True, check=True, timeout=30,
+        )
+        prior = {int(word): start_ticks(int(word)) for word in ids.stdout.split() if word.isdigit()}
     completed = subprocess.run(
         ["ps", "-axww", "-o", "pid=,ppid=,command="],
         capture_output=True, text=True, check=True, timeout=30,
@@ -150,7 +156,12 @@ def _ps_processes() -> list[ProcessInfo]:
         if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
             continue
         command = fields[2] if len(fields) > 2 else None
-        result.append(ProcessInfo(int(fields[0]), int(fields[1]), None, command))
+        pid = int(fields[0])
+        # A PID reused around ps must not lend its old command line to a new birth.
+        started = prior.get(pid)
+        if started is not None and start_ticks(pid) != started:
+            started = None
+        result.append(ProcessInfo(pid, int(fields[1]), None, command, started))
     return result
 
 
@@ -167,6 +178,10 @@ def start_ticks(pid: int) -> int | None:
     """``pid``'s start time in the census's units, or ``None`` when unknowable."""
     if os.name == "nt":
         return _windows_started(pid)
+    if sys.platform == "darwin":
+        from .footprint_follow import _start_ticks
+
+        return _start_ticks(pid)
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -352,8 +367,8 @@ def _manager_daemon(launch: _Launch | None) -> bool:
     )
 
 
-_READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan"})
-_MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch"})
+_READ_ONLY_MIGRATION_MODES = frozenset({"--status", "--plan", "--repair-fence"})
+_MUTATING_MIGRATION_MODES = frozenset({"--apply", "--rollback", "--settle-launch", "--confirm-fence"})
 _SHELL_HOSTS = frozenset({"pwsh", "powershell", "bash", "sh", "dash", "zsh"})
 _PWSH_INLINE = frozenset({"-c", "-command", "-encodedcommand", "-ec", "-e", "-commandwithargs", "-cwa"})
 _SHELL_VALUED = frozenset({
@@ -503,7 +518,7 @@ def _script_stem(token: str) -> str:
 
 
 def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> bool:
-    """Whether ``process`` is a read-only ``footprint migrate --status`` or ``--plan`` observer."""
+    """Whether ``process`` is a read-only ``footprint migrate`` observer."""
     parsed = _launch(process) if launch is None else launch
     if parsed is None or parsed.inline:
         return False
@@ -531,7 +546,7 @@ def read_only_migration(process: ProcessInfo, launch: _Launch | None = None) -> 
         rest = trailing[2:]
     else:
         return False
-    flags = set(rest)
+    flags = {arg.partition("=")[0] for arg in rest}
     return bool(flags & _READ_ONLY_MIGRATION_MODES) and not (flags & _MUTATING_MIGRATION_MODES)
 
 
@@ -574,6 +589,10 @@ class Census:
             "excluded": [{"reason": reason, **asdict(process)} for reason, process in self.excluded],
             "hosting": [asdict(process) for process in self.hosting],
         }
+
+
+def is_native_session_host(executable: str, roots: Iterable[Path]) -> bool:
+    return _at((executable,), (_root_pattern(root) for root in roots))
 
 
 def census(
@@ -622,11 +641,18 @@ def census(
     for pid, start in leased() if leased is not None else ():
         leases.setdefault(pid, set()).add(start)
     for process in processes:
+        leased_writer = _holds_lease(process, leases)
         if not (
             _under(process.exe, patterns) or _under(process.cmdline, patterns)
-            or _holds_lease(process, leases)
+            or leased_writer
             or (writers is not None and writers(process))
         ):
+            continue
+        if leased_writer and process.started is None and process.pid != me:
+            # An unpaired command line cannot exempt a leased PID for another incarnation.
+            holders.append(process)
+            if process.pid in ancestors:
+                hosting.append(process)
             continue
         launch = _launch(process)
         program = _identities(process, launch)

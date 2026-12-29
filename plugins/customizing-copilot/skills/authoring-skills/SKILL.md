@@ -1,19 +1,6 @@
 ---
 name: authoring-skills
-description: >
-  Write or audit a Copilot skill, instruction, rule or hook. Choose the smallest
-  surface that preserves the capability and its constraints.
-  Trigger phrases include:
-  - 'create a skill'
-  - 'new skill'
-  - 'SKILL.md'
-  - 'skill folder structure'
-  - 'skill best practices'
-  - 'skill audit'
-  - 'write a hook'
-  - 'lifecycle hook'
-  - 'custom instructions'
-  - 'AGENTS.md'
+description: 'Write or audit a Copilot skill, instruction, rule, or hook using the smallest surface that preserves the capability and its constraints.'
 ---
 
 # Author guidance for a real task
@@ -149,3 +136,7 @@ intact until replacement is demonstrated. Do not create a second aggregator.
    and extra lookups separately. Shorter descriptions may admit more
    records. For performance claims use `evaluating-guidance-changes`;
    compare accepted outcomes and total cost, not source bytes alone.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`authoring-harness-plugins`](../../runbooks/authoring-harness-plugins/RUNBOOK.md), [`building-harnesses`](../../runbooks/building-harnesses/RUNBOOK.md), [`componentizing-modules`](../../runbooks/componentizing-modules/RUNBOOK.md), [`diagnosing-copilot-cli-startup`](../../runbooks/diagnosing-copilot-cli-startup/RUNBOOK.md), [`hoisting-plugin-agents`](../../runbooks/hoisting-plugin-agents/RUNBOOK.md), [`orchestrating-componentization-campaigns`](../../runbooks/orchestrating-componentization-campaigns/RUNBOOK.md), [`registering-mcp-servers`](../../runbooks/registering-mcp-servers/RUNBOOK.md), [`setting-up-release-pipeline`](../../runbooks/setting-up-release-pipeline/RUNBOOK.md).

@@ -50,7 +50,11 @@ from ..queued_resume import CAPABILITY as STATE_GATED_SEND_RESUME_CAPABILITY
 from ..client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
 from ..managed_exact_stop import CAPABILITY as MANAGED_EXACT_STOP_CAPABILITY
 from ..managed_exact_end import CAPABILITY as MANAGED_EXACT_END_CAPABILITY
+from ..live_exact_end import CAPABILITY as LIVE_EXACT_END_CAPABILITY
+from ..live_exact_end import STOP_CAPABILITY as LIVE_EXACT_STOP_CAPABILITY
 from ..placement_admission import CAPABILITY as PLACEMENT_ADMISSION_CAPABILITY
+from ..resume_preferences import CAPABILITY as RESUME_PREFERENCES_CAPABILITY
+from ..resume_preferences import CAPABILITY_VERSION as RESUME_PREFERENCES_CAPABILITY_VERSION
 from ..live_message_inspection import (
     LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
 )
@@ -137,6 +141,8 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             managed_stop_state.READ_CAPABILITY: 1,
             **({MANAGED_EXACT_STOP_CAPABILITY: 1} if managed_stop_state.WRITE_VERSION == 1 else {}),
             MANAGED_EXACT_END_CAPABILITY: 1,
+            LIVE_EXACT_END_CAPABILITY: 1,
+            LIVE_EXACT_STOP_CAPABILITY: 1,
             PLACEMENT_ADMISSION_CAPABILITY: 1,
             LIVE_QUESTION_ANSWERS_CAPABILITY: 1,
             LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
@@ -151,6 +157,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "native_consumption_inbox": 1,
             "versioned_messages": 1,
             "quiescent_stop": 1,
+            RESUME_PREFERENCES_CAPABILITY: RESUME_PREFERENCES_CAPABILITY_VERSION,
             LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
             **(
                 {"directory_keyed_creation": 1}

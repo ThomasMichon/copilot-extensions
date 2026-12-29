@@ -33,6 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 CANONICAL_DIR = REPO / "libs" / "installation-context"
 FILES = (
     "_installation_context_base.py",
+    "_installation_slot_binding.py",
     "_installation_context_files.py",
     "_installation_context_source.py",
     "_installation_context_lock_recovery.py",
@@ -104,6 +105,11 @@ STANDALONE_ASSETS: tuple[tuple[str, str], ...] = (
 
 def vendor_pairs() -> list[tuple[Path, Path]]:
     return [
+        (
+            REPO / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py",
+            CANONICAL_DIR / "_installation_slot_binding.py",
+        ),
+    ] + [
         (
             CANONICAL_DIR / name,
             REPO / "plugins" / plugin / "scripts" / "installation-context" / name,

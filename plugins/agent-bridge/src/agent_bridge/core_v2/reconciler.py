@@ -15,7 +15,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_bridge.session_host import far_side_client, far_side_v2
 
@@ -25,7 +25,11 @@ from .transports import (
     TunnelHandle,
     VenueTransport,
     select_registration,
+    tunnel_dial,
 )
+
+if TYPE_CHECKING:
+    from ssh_manager import UnixEndpoint
 
 
 class ReconcileOutcome(str, Enum):
@@ -94,14 +98,14 @@ class ReconcileResult:
 
 
 AttachFn = Callable[
-    [str, int, HostRegistration, SessionHostTarget],
+    ["str | UnixEndpoint", int | None, HostRegistration, SessionHostTarget],
     Awaitable[Any],
 ]
 
 
 async def attach_driver_v2(
-    connect_host: str,
-    connect_port: int,
+    connect_host: str | UnixEndpoint,
+    connect_port: int | None,
     reg: HostRegistration,
     target: SessionHostTarget,
     *,
@@ -274,7 +278,8 @@ class RegistrationReconciler:
             )
 
         try:
-            attachment = await self._attach_fn(tunnel.local_host, tunnel.local_port, reg, target)
+            connect_host, connect_port = tunnel_dial(tunnel)
+            attachment = await self._attach_fn(connect_host, connect_port, reg, target)
         except far_side_v2.FarSideError as exc:
             await self._close_or_retain(target.session_id, tunnel)
             if exc.code in {"unavailable", "timed_out"}:

@@ -1,25 +1,6 @@
 ---
 name: repairing-worktrees
-description: >
-  Diagnose and repair worktree/session health via the agent-worktrees `doctor`
-  command (corrupt records, empty registries, stale status, orphaned session
-  shells, cwd/path misalignment), and safely clean up / reap / close out
-  worktrees without reaping a live session. Use when asked to:
-  - 'repair worktrees' / 'repair sessions'
-  - 'upgrade psmux in place' / 'recover a renamed psmux.exe'
-  - 'worktree / session doctor'
-  - 'fix corrupt tracking records'
-  - 'clean up empty sessions'
-  - 'clean up / organize / backfill worktrees'
-  - 'backfill worktree status' / 'backfill sessions'
-  - 'recover worktrees' / 'New prompt staging failed'
-  - 'why is a worktree showing 0 turns' / 'picker shows wrong session'
-  - 'copilot -p stole the worktree head' / 'subprocess became head session'
-  - 'head points to a pre-handoff session'
-  - 'worktree shows active but only offers Resume'
-  For pruning worktree *directories* use `gc`/`cleanup`; for orphaned mux tabs
-  use `reap-sessions`. Covers record + session-state health and liveness-safe
-  cleanup.
+description: 'Diagnose and repair worktree/session health via agent-worktrees doctor (corrupt records, stolen head, orphaned mux tabs, psmux upgrades) safely.'
 ---
 
 # Repairing worktrees & sessions
@@ -388,12 +369,16 @@ first repair. Remove every foreign registration from the worktree through the
 version's supported repair surface, allow one complete reconciliation pass,
 then assert the real head and verify again after a fresh population pass.
 
-Until [#1553](https://github.com/ThomasMichon/copilot-extensions/issues/1553)
-provides a supported unregister/repair verb, stop after collecting the evidence
-and upgrade or escalate the repair. `deregister-session` only records the end of
-an activation; it does **not** remove a session from the worktree registry.
-Never hand-edit tracking YAML or call package internals to route around the
-Single-Writer Contract.
+Use the supported targeted `doctor` repair path to audit and reconcile exact
+foreign-CWD registrations through the Single-Writer Contract (`tracking_write`):
+
+- Read-only audit: `agent-worktrees -p <project> doctor --repair-foreign-session <WORKTREE_ID> --json`
+- Exact ledger-backed reconciliation:
+  `agent-worktrees -p <project> doctor --repair-foreign-session <WORKTREE_ID> --session-id <SESSION_ID> [--new-head <REPLACEMENT_ID>] --fix --json`
+
+`deregister-session` only records the end of an activation; it does **not**
+conclude or clear a foreign worktree registration. Never hand-edit tracking YAML
+or call package internals to route around the Single-Writer Contract.
 
 **G. Head stayed on a pre-handoff session → reconstruct the actual relay.**
 Legacy records may contain a later takeover session (its first user turn names

@@ -48,6 +48,7 @@ class LinuxRetirementCancelled(asyncio.CancelledError):
 async def _retire_on_bus(
     bus: MessageBus, path: Path, uid: int, names: tuple[str, ...], deadline: float,
     *, kind: str, tier: str, home: Path, machine: str | None,
+    allow_unscoped: bool = False,
     lock: LinuxSchedulerLock, progress: _Progress,
 ) -> LinuxRetirementResult:
     tasks = retirement._retirement_tasks(kind)
@@ -57,6 +58,7 @@ async def _retire_on_bus(
     files = retirement.LinuxUnitProof.capture(tuple(directory / name for name in names))
     retirement._inspect_linux_definition_proof(
         kind, tasks, tier, files, directory=directory, home=home, machine=machine,
+        allow_unscoped=allow_unscoped,
     )
     links = LinuxActivationLinks.capture(
         before.unit_path, directory, (names[0], names[1]),
@@ -124,7 +126,9 @@ async def _retire_on_bus(
         await fresh()
         return LinuxRetirementResult([], 0, changed=False)
 
-    guard = binding._BindingGuard(kind, (tier,), home, machine, tasks, directory, names)
+    guard = binding._BindingGuard(
+        kind, (tier,), home, machine, tasks, directory, names, allow_unscoped=allow_unscoped,
+    )
     service_body = timer_body = ""
     if loaded:
         if any(snapshot.contents is None for snapshot in files.files.values()):
@@ -204,6 +208,7 @@ async def _retire_on_bus(
 
 def retire_linux_scheduler(
     kind: str, tier: str, *, home: Path | None, machine: str | None = None,
+    allow_unscoped: bool = False,
     timeout: float = 30.0,
 ) -> LinuxRetirementResult:
     """Retire an owned idle pair on the account's explicit bus; never stop a service.
@@ -242,7 +247,7 @@ def retire_linux_scheduler(
             ) -> LinuxRetirementResult:
                 return await _retire_on_bus(
                     bus, path, uid, addressed, deadline, kind=kind, tier=tier, home=selected_home,
-                    machine=machine, lock=lock, progress=progress,
+                    machine=machine, allow_unscoped=allow_unscoped, lock=lock, progress=progress,
                 )
 
             return asyncio.run(reader._read_manager_bus(

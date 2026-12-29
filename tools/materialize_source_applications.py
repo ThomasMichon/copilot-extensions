@@ -32,6 +32,8 @@ _DECLARATION = "application-source.json"
 _APPLICATION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HELPER = "_standalone_runtime_build.py"
 _OUTSIDE = "application source requires first-party projects outside its source closure: "
+_EMBEDDED_SOURCE_APPS = {"agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch", "agent-index",
+                         "agent-logger", "agent-machines", "agent-mcp", "agent-pull-requests", "agent-remote-driver", "agent-ssh", "agent-vault"}
 
 
 class ApplicationOmitted(ValueError):
@@ -500,7 +502,7 @@ def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
         closure.files[f"{location}/{relative}"] = path
     if "setup.py" in members:
         closure.files[f"{location}/{_HELPER}"] = root / "libs/versioned-runtime/standalone_build.py"
-    closure.texts[f"{location}/MANIFEST.in"] = _manifest_in(members)
+    closure.texts[f"{location}/MANIFEST.in"] = published.source_manifest_in(members, _HELPER)
 
 
 def _carried_sources(
@@ -562,7 +564,7 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
 
 
 def _close_manifest(
-    text: str, source: Path, root: Path, first_party: dict[str, Path | None],
+    text: str, source: Path, root: Path, first_party: dict[str, Path | None], *, embed: bool = False,
 ) -> tuple[str, list[str], _Closure]:
     """Keep first-party requirements inside the project's own source closure.
 
@@ -592,7 +594,8 @@ def _close_manifest(
         copied.add(key)
         closure.names.add(key)
         closure.where.setdefault(key, local.relative_to(source).as_posix())
-        closure.origin.setdefault(key, local)
+        if closure.origin.setdefault(key, local) != local and embed:
+            raise ValueError(f"multiple local paths for embedded distribution: {key}")
         closure.directories[local] = local.relative_to(source).as_posix()
         if (manifest := local / "pyproject.toml").is_file():
             libraries += _register(closure, key, tomllib.loads(manifest.read_text(encoding="utf-8")))
@@ -732,14 +735,6 @@ def _resources(source: Path, root: Path) -> dict[str, Path]:
     return {}
 
 
-def _manifest_in(members: dict[str, Path]) -> str:
-    return (
-        ("include " + _HELPER + "\n" if "setup.py" in members else "")
-        + ("include _build_runtime_resource.py\n" if "_build_runtime_resource.py" in members else "")
-        + "recursive-include src *\n"
-    )
-
-
 def _project_members(
     root: Path, source: Path, data: dict[str, Any], resources: dict[str, Path], local: dict[str, Path],
 ) -> dict[str, Path]:
@@ -808,12 +803,24 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
     manifest = _project_manifest(source)
     if not isinstance(tomllib.loads(manifest).get("project"), dict):
         raise ValueError("application source requires a [project] table")
-    local = _local_members(source, _setting(tomllib.loads(manifest), "tool", "uv", "sources"))
+    local_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
     omitted: list[str] = []
     closure = _Closure(names=set())
     embedded = bool(_embedded(source))
+    embed = name in _EMBEDDED_SOURCE_APPS
+    frozen_inputs = not embedded and (source / "scripts/installer_source_build.py").is_file()
     if not embedded:
-        manifest, omitted, closure = _close_manifest(manifest, source, root, first_party())
+        manifest, omitted, closure = _close_manifest(manifest, source, root, first_party(), embed=embed)
+        frozen_inputs = frozen_inputs or "agent-procutil" in closure.origin
+    library_members: dict[str, Path] = {}
+    if embed:
+        from source_application_embedding import rewrite_embedded_source
+        if embedded or closure.placed or closure.conditional & closure.origin.keys():
+            raise ValueError("source application embedding requires an ordinary local library closure")
+        manifest, library_members = rewrite_embedded_source(source, manifest, closure.origin, first_party(), _table)
+        local_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
+        embedded = True
+    local = _local_members(source, local_sources)
     metadata = tomllib.loads(manifest)["project"]
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
@@ -836,6 +843,9 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
                 raise ValueError("application source commands collide")
             launchers[filename] = text
     members = _project_members(root, source, tomllib.loads(manifest), resources, local)
+    if library_members and _path_collision([*members, *library_members]):
+        raise ValueError("embedded library member collides with a project input")
+    members.update(library_members)
     for entry, path in closure.files.items():
         if members.setdefault(entry, path) != path and members[entry].read_bytes() != path.read_bytes():
             raise ApplicationOmitted("carried sibling application input collides with a project input")
@@ -878,7 +888,7 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
     texts = {
-        **closure.texts, "pyproject.toml": manifest, "MANIFEST.in": _manifest_in(members),
+        **closure.texts, "pyproject.toml": manifest, "MANIFEST.in": published.source_manifest_in(members, _HELPER),
         ".gitattributes": "* -text\n", ".python-version": python + "\n",
     }
     for entry, text in texts.items():
@@ -892,6 +902,11 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
             path.chmod(0o700)
     if problems := materialized_local_source_problems(destination):
         raise ValueError("; ".join(problems))
+    if frozen_inputs:
+        from source_application_embedding import verify_installer_process_owner
+
+        final_sources = _setting(tomllib.loads(manifest), "tool", "uv", "sources")
+        verify_installer_process_owner(destination, (local for _name, local in _path_sources(destination, final_sources)))
     note = f"; omitted outside its source closure: {', '.join(omitted)}" if omitted else ""
     if closure.placed:
         adopted = sorted(placed.name for placed in closure.placed if placed.name in closure.adopted)

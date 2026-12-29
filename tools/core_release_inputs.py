@@ -10,18 +10,20 @@ import subprocess
 import time
 import zipfile
 import zlib
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, BinaryIO
 
 from artifact_attestation import (
     INDEX_LIMIT,
     INDEX_NAME,
-    PromotionArtifactError,
-    _gh,
-    verify_attestation_subject,
+    _gh as _gh,
+    verify_attestation_subject as verify_attestation_subject,
 )
 from artifact_release_discovery import download, read_admitted_source_index
+from artifact_source_build import PromotionArtifactError
 from core_runtime_profile import _core_manifest
 from installer_dependency_config import native_retained_path
 from installer_dependency_policy import _private_retained_root, _temporary_inputs
@@ -61,9 +63,9 @@ class CoreReleaseInputs:
 
 @contextmanager
 def retain_reconstructed_core(
-    *, manifest_data: bytes, entry: dict, wheels: WheelSnapshot,
+    *, manifest_data: bytes, entry: dict[str, Any], wheels: WheelSnapshot,
     deadline: float, max_bytes: int, max_wheels: int,
-):
+) -> Iterator[Path]:
     """Hold the selected core ZIP reconstructed from already-retained wheels.
 
     The caller must independently authenticate the source index and entry,
@@ -111,7 +113,7 @@ def retain_reconstructed_core(
         with path.open("xb") as output, zipfile.ZipFile(
             _BoundedOutput(output, max_bytes, deadline), "w", compression=zipfile.ZIP_STORED,
         ) as bundle:
-            def write_wheel(wheel, info):
+            def write_wheel(wheel: dict[str, Any], info: zipfile.ZipInfo) -> None:
                 stream = retained.archives[wheel["filename"]]
                 stream.seek(0)
                 with bundle.open(info, "w") as target:
@@ -138,7 +140,10 @@ def retain_reconstructed_core(
         retained.verify()
 
 
-def _unpack_core(stream, entry, root, *, deadline, max_bytes, max_wheels):
+def _unpack_core(
+    stream: BinaryIO, entry: dict[str, Any], root: Path, *,
+    deadline: float, max_bytes: int, max_wheels: int,
+) -> tuple[bytes, dict[str, Path], dict[str, str]]:
     limits = WheelLimits(
         max_archive_bytes=max_bytes, max_expanded_bytes=max_bytes,
         max_member_bytes=max_bytes, max_metadata_bytes=min(max_bytes, 16 << 20),
@@ -197,8 +202,8 @@ def _unpack_core(stream, entry, root, *, deadline, max_bytes, max_wheels):
 @contextmanager
 def retain_released_core(
     *, repository: str, dev_head: str, main_head: str, content_tree: str,
-    is_ancestor, deadline: float, max_bytes: int, max_wheels: int,
-):
+    is_ancestor: Callable[[str, str], bool], deadline: float, max_bytes: int, max_wheels: int,
+) -> Iterator[CoreReleaseInputs]:
     """Authenticate and hold core inputs; caller owns source selection and admission.
 
     The caller supplies independent source facts and stages any output until this
@@ -208,26 +213,34 @@ def retain_released_core(
     if type(max_bytes) is not int or max_bytes <= 0 or type(max_wheels) is not int or max_wheels <= 0:
         raise WheelError("core release limits must be explicit positive integers")
 
-    def bounded_gh(argv, **kwargs):
+    def bounded_gh(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         _check_deadline(deadline)
         kwargs["timeout"] = min(kwargs.get("timeout", 120), deadline - time.monotonic())
         try:
             return _gh(argv, **kwargs)
         except subprocess.TimeoutExpired:
+            if argv[:2] == ["attestation", "trusted-root"]:
+                raise
             raise PromotionArtifactError("source release request timed out") from None
 
     with _temporary_inputs(None) as temporary:
         root = Path(native_retained_path(_private_retained_root(Path(temporary)).resolve()))
-        signed = {}
+        signed: dict[str, bytes] = {}
 
-        def verify_index(path, **identity):
+        def verify_index(
+            path: Path, *, repository: str, signer_digest: str, source_digest: str, source_ref: str,
+        ) -> None:
             before = _ordinary(path)
             with _open(path) as stream:
                 opened = _unchanged(path, before, stream)
                 data = stream.read(INDEX_LIMIT + 1)
                 if len(data) > INDEX_LIMIT:
                     raise PromotionArtifactError("source index exceeds its byte limit")
-                verify_attestation_subject(path, **identity, runner=bounded_gh)
+                verify_attestation_subject(
+                    path, repository=repository, signer_digest=signer_digest,
+                    source_digest=source_digest, source_ref=source_ref,
+                    runner=bounded_gh, deadline=deadline,
+                )
                 _unchanged(path, before, stream, opened=opened)
                 stream.seek(0)
                 if stream.read(INDEX_LIMIT + 1) != data:
@@ -274,7 +287,7 @@ def retain_released_core(
             verify_attestation_subject(
                 bundle_path, repository=repository, signer_digest=control["signer_digest"],
                 source_digest=control["source_digest"], source_ref=control["source_ref"],
-                runner=bounded_gh,
+                runner=bounded_gh, deadline=deadline,
             )
             try:
                 manifest_data, paths, expected = _unpack_core(

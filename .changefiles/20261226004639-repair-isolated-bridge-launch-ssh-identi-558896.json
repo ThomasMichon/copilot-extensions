@@ -1,9 +1,0 @@
-{
-  "comment": "Repair isolated Bridge launch, SSH identity, CodeSpace preparation and passive inventory test fixtures",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

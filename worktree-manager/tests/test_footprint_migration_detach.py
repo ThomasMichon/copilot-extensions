@@ -461,6 +461,20 @@ def test_runner_waits_for_its_invoker_and_records_a_crashed_migration(home: Path
     assert any("invoker 4242 still running after 30s" in line for line in report["progress"])
 
 
+def test_unsettled_deferred_restore_status_advises_settlement_without_a_restart(home: Path) -> None:
+    result = {
+        "outcome": "failed", "uncertain": "lifecycle-cleanup-unconfirmed",
+        "restoreError": "OwnedCleanupError: fixture",
+        "recovery": "Verify and settle the outstanding lifecycle command.",
+    }
+    detaching.run(home, 4242, lambda _progress: result, enumerator=list, wait=0)
+
+    receipt = detaching.status(home, list)["receipt"]
+    assert receipt["summary"]["advice"] == [result["recovery"]]
+    saved = json.loads(Path(receipt["path"]).read_text(encoding="utf-8"))
+    assert saved["result"]["restoreError"] == result["restoreError"]
+
+
 @pytest.mark.parametrize(("result", "advice"), [
     ({"outcome": "rolled-back"}, "to migrate again"),
     ({"outcome": "stopped-before-copy"}, "nothing was copied or switched"),

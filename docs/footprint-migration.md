@@ -50,6 +50,39 @@ promoted source, observed command frontdoors, registration layers, application
 markers, and process references separate; a successful command means the
 report was produced, not that the profile is converged.
 
+On the new footprint, add `--inspect-late-writes` to compare previously
+journaled worktree tracking and launch-attempt files with the copied versions.
+It reports legacy-only edits, two-sided divergence, and a missing target for a
+changed legacy file. It checks at most 128 pairs and only ordinary files up to
+128 KiB; an unreadable or larger journal makes the evidence unavailable. A
+partial or empty result does not prove that no legacy writer remains. This
+preview does not reconcile anything or report newly created files or databases.
+
+The explicit `footprint reconcile` preview also reports journaled Worktrees
+disposition-history pairs separately as `dispositionHistory`. It observes
+bounded file evidence without showing contents or including histories in
+reconciliation approval, settlement, or writes. The native history writer can
+trim old entries, so histories are not merged as append-only logs.
+
+On Linux or WSL with the new footprint selected, add `--inspect-posix-autostart`
+to compare the primary Vault, Bridge, Dispatch coordinator and Dispatch
+supervisor user-systemd registrations with their selected application launchers.
+The report distinguishes persistent enablement, missing or masked units, stale or
+foreign launcher targets, and incomplete manager evidence such as a pending
+reload or a drop-in. It also shows the corresponding legacy unit's enablement.
+Declared startup overrides or an existing environment file make the result
+unverified; the preview does not read potentially credential-bearing files.
+It checks the default scoped unit names, not named profiles, and does not infer
+that a missing or disabled unit should be enabled. It never writes a unit,
+reloads the manager, or checks whether the daemon is serving.
+
+The POSIX Worktrees pre-tool and post-tool hook entries use an explicitly
+bound plugin payload first. Without one, an ordinary profile follows
+`install-footprint` to its installed hook client. An invalid or redirected
+selector, or a missing client on the selected footprint, does not cause the
+opposite copy to run. Pre-tool continues to report unavailable policy evidence
+in that case. This does not replace a hook already loaded by an older session.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
@@ -72,6 +105,52 @@ is reported separately. `retain` means a protection was observed;
 are acquired, no GC is invoked, and neither legacy directories nor runtime
 slots are changed. The native GC owner must establish custody and recheck
 all protections for any eventual retirement.
+
+### Reconcile late Worktrees writes
+
+After a forward migration that recorded legacy writer custody, preview a
+bounded reconciliation from an independent Manager terminal:
+
+```shell
+worktree-manager footprint reconcile
+worktree-manager footprint reconcile --confirm <fingerprint> --owner-session <session>
+```
+
+Confirmation is an installation-owner action, not an automatic migration
+or a side effect of `--plan` or `--status`. It requires the original held-over
+writers to have exited and no active runner, maintenance, or writer in the
+affected roots. Linux/WSL can also prove the old cohort is gone after a reboot
+of the same verified machine and profile. A different PID namespace during
+the same boot is not proof of exit. Older migrations without writer
+custody cannot use confirmed reconciliation. This first writer-custody
+contract supports Linux/WSL and native Windows profiles. Recheck the preview
+if custody, the selector, or any compared file changes.
+Use reconciliation-aware Manager and Worktrees front doors before confirming
+the operation, including the shell and hook copies used by retained sessions.
+
+The sweep copies bounded Worktrees tracking files and eligible attempt
+records when the selected copy still matches its baseline or a new destination
+is absent. Both-changed files, deletions, and databases are not overwritten or
+merged. The applied migration journal points to the exact private reconciliation
+receipt, including preserved preimages, and stores the last verified hashes.
+Rollback uses those hashes to distinguish reconciled data from subsequent
+legacy edits and preserves displaced conflicts.
+
+Before its first confirmed exchange, reconciliation upgrades the applied
+journal to the reconciled schema. Managers without support for that schema
+refuse rollback rather than overlook an unsettled write or a newer baseline.
+Use a reconciliation-aware Manager for subsequent rollback.
+
+If publication was interrupted, `reconciliation-unsettled` points to the
+receipt. The same preview provides a `settlementFingerprint` only when
+readback matches the recorded before/after states. With installation-owner
+approval, `worktree-manager footprint reconcile --settle <fingerprint>
+--owner-session <session>` confirms this evidence without copying or replaying
+any data. If evidence does not match, leave the hold in place and investigate
+the receipt; do not remove the marker to continue.
+The durable `reconciliation-hold` blocks ordinary affected writers even after
+the temporary fence and maintenance end. It clears only after verification
+or a proven prepublication refusal. It is not the selector-recovery marker.
 
 ## Step 1 — Update Worktree Manager and legacy applications
 
@@ -125,12 +204,87 @@ Common refusals and how to resolve them before proceeding:
 | `registration-access-denied` (Windows) | One or more enabled legacy scheduled tasks are administrator-owned (`O:BA`) or `RunLevel=Highest`. From an **elevated** prompt on that host (with operator approval), run the exact `schtasks /Change /TN "<name>" /DISABLE` commands listed in the refusal, then re-run `--plan`. Tasks disabled by hand are not re-enabled automatically on rollback. |
 | `incoming-writers-running` | A writer is already active on the destination footprint. Stop it through its owner before re-running `--plan`. |
 | `hosted-by-state-writer` | Run with `--detach` (required in Step 4), or outside `agent-worktrees run`. |
+| `fence-unreadable`, `fence-invalid` | Inspect `writeFence` in `--plan` or `--status`, then follow [orphan fence recovery](#recover-an-orphaned-write-fence). Do not remove or replace the fence to force progress. |
+| `stage-chat-host-unqualified` | Have the Chat deployment owner qualify a separate migration of the existing installation, including its hosting profile and data. A core-only Chat artifact is not a substitute for an existing host. |
+| `writer-lease-scan-failed` | The writer census is unavailable. Have the installation owner inspect the lease directory and restore readability before re-planning. Do not remove leases to force the migration through. |
+
+Forward plans list `requiredApplicationExtras` for detected legacy application
+roles. An Index host requires `server` and `store`; a client-only Index needs
+neither. Preparation requests these extras and rejects a staged artifact that
+lacks them.
+
+### Recover an orphaned write fence
+
+When writers report an unreadable or invalid fence, inspect it without
+changing anything:
+
+```shell
+worktree-manager footprint migrate --status
+worktree-manager footprint migrate --repair-fence
+```
+
+Only if the preview says `ready: true`, and the installation owner approves
+the recovery, confirm the preview's `fingerprint` from the same profile:
+
+```shell
+worktree-manager footprint migrate --repair-fence --confirm-fence <fingerprint> --owner-session <session>
+```
+
+The command refuses if a runner may still migrate, maintenance is held, the
+original process may still write, or the observed fence has changed. Its
+owner witness covers the same file generation, including across renewals.
+An expired lease or an unrecognizable PID is not evidence that the owner
+exited. Older fences, non-file obstructions, unsupported filesystems or
+process domains (including a different Linux boot/PID namespace), and lost
+or damaged provenance may not be repairable by this command. Leave such
+fences closed and have the installation owner establish custody.
+
+On success the original file and a before/after `receipt.json` are in the
+reported private quarantine directory. Inspect the receipt and repeat
+`--status` before retrying writes. The repair does not rerun migration,
+change the selector, settle a launch, or release a separate selector-recovery
+hold. If a repair was interrupted, use its prepared receipt to inspect the
+source and destination before considering another action.
 
 ## Step 3 — Stop non-auto-quiesced writers through their owners
 
 `footprint migrate` automatically stops and restarts declared service receivers
 (`agent-worktrees`, `agent-dispatch` coordinator, `agent-index`, `agent-vault`)
-and holds user-modifiable legacy autostart registrations. Three writer classes
+and holds user-modifiable legacy autostart registrations. A timed-out lifecycle
+command settles its owned command tree before reporting a timeout. It does not
+kill a service that deliberately detached from that tree. If cleanup cannot
+be confirmed, do not release maintenance or start compensation until the
+outstanding command has been settled. For a timed-out start,
+the receipt and `services.log` record any observed service PIDs on the selected
+side. Those PIDs are observations, not proof of ancestry or permission to kill
+or retry them. Finite verbs keep a bounded diagnostic excerpt; service start
+and Manager hand-off append to `services.log` directly so inherited output
+remains writable after the command exits. A failed switch or deferred restore
+records cleanup uncertainty without erasing which footprint was selected.
+
+The resident Worktrees nudge hook holds its writer lease only while evaluating
+a callback. It yields without writing if the migration fence is already up.
+An in-flight writer remains visible until it finishes; finishing the nudge
+does not release a separate lifetime lease used by another writer.
+
+On Linux and macOS, the Python writer lease records the process's birth and,
+when available, the current boot and PID domain. Darwin lease birth values
+use native epoch microseconds, matching the migration census. Lease inventory
+and migration plan/status remain read-only by default. To inspect or prune
+provably stale Python leases outside a migration, use:
+
+```shell
+worktree-manager footprint leases
+worktree-manager footprint leases --confirm <fingerprint> --owner-session <session>
+```
+
+Confirmation uses user maintenance exclusion, rechecks the exact observation,
+and records which stale leases it removed. A missing domain, unreadable
+inventory, changed file, or live owner is not permission to remove anything.
+Older leases without the domain record are left alone by this command.
+Native PowerShell lease behavior is unchanged.
+
+Three writer classes
 are deliberately **not** stopped automatically and must exit before `--apply`
 so the drain does not time out:
 

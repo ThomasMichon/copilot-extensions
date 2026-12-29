@@ -14,6 +14,9 @@ availability does not authorize using conclusion as process cleanup.
 
 - **Managed worktree:** resolve its authoritative head through Worktrees.
   Preserve that native session ID even when no process or Bridge row exists.
+  One-shot `copilot -p` / `copilot --prompt` sessions get worktree context
+  without automatic registration or a head claim. Explicit binding and
+  handoff still work.
 - **Anchor or arbitrary working directory:** use the last-known current
   conversation for that directory through its existing session owner. A
   managed-worktree head is not required for these sessions.

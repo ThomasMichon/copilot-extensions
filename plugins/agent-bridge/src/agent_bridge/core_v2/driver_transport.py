@@ -21,7 +21,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from remote_login_shell import is_posix_login_shell, wrap_login_shell
 
@@ -34,7 +34,11 @@ from .transports import (
     VenueCapabilities,
     registration_from_driver_hint,
     select_registration,
+    tunnel_dial,
 )
+
+if TYPE_CHECKING:
+    from ssh_manager import UnixEndpoint
 
 log = logging.getLogger("agent-bridge.core-v2.driver-transport")
 
@@ -304,8 +308,8 @@ def _prefix_posix_env(command: str, env: Mapping[str, str] | None) -> str:
 
 
 async def _terminate_via_protocol(
-    connect_host: str,
-    connect_port: int,
+    connect_host: str | UnixEndpoint,
+    connect_port: int | None,
     reg: HostRegistration,
     secret_hex: str,
     *,
@@ -337,6 +341,7 @@ class ForwardTunnel:
     _forward: Any = field(repr=False)
     local_host: str
     local_port: int
+    on_close: Callable[[], None] | None = field(default=None, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
 
     async def close(self) -> None:
@@ -344,6 +349,8 @@ class ForwardTunnel:
             return
         await self._forward.cancel()
         self._closed = True
+        if self.on_close is not None:
+            self.on_close()
 
 
 class DriverRemoteVenueTransport:
@@ -414,6 +421,8 @@ class DriverRemoteVenueTransport:
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
+        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._cleanup_locks: dict[str, list[Any]] = {}
         self._relay_lock = asyncio.Lock()
         self._relays: dict[str, Any] = {}
@@ -478,24 +487,18 @@ class DriverRemoteVenueTransport:
         lock = self._borrow_cleanup_lock(session_id)
         try:
             async with lock:
-                pending = list(self._unclosed_tunnels.get(session_id, ()))
-                if not pending:
-                    return True
-                all_closed = True
-                for tunnel in pending:
-                    try:
-                        await tunnel.close()
-                    except Exception:
-                        all_closed = False
-                    else:
-                        bucket = self._unclosed_tunnels.get(session_id)
-                        if bucket is not None and tunnel in bucket:
-                            bucket.remove(tunnel)
-                            if not bucket:
-                                self._unclosed_tunnels.pop(session_id, None)
-                return all_closed and not self._unclosed_tunnels.get(session_id)
+                return await self._settle_tunnels_locked(session_id)
         finally:
             self._release_cleanup_lock(session_id)
+
+    async def _settle_tunnels_locked(self, session_id: str) -> bool:
+        for tunnel in tuple(self._unclosed_tunnels.get(session_id, ())):
+            if await self._close_or_retain(session_id, tunnel):
+                bucket = self._unclosed_tunnels[session_id]
+                bucket.remove(tunnel)
+                if not bucket:
+                    del self._unclosed_tunnels[session_id]
+        return not self._unclosed_tunnels.get(session_id)
 
     async def close_pending_tunnels(self) -> None:
         """Retry cleanup for any retained unclosed tunnels from prior ``stop_host`` calls."""
@@ -624,11 +627,8 @@ class DriverRemoteVenueTransport:
                 raise first_error
 
     async def aclose(self) -> None:
-        """Settle retained tunnels and stop shared venue credential relays."""
-        try:
-            await self.close_pending_tunnels()
-        finally:
-            await self.close_relays()
+        from .mesh_profile import close_venue_transport
+        await close_venue_transport(self)
 
     async def _resolve_remote_dir(self) -> str:
         if self._remote_dir is not None:
@@ -808,33 +808,23 @@ class DriverRemoteVenueTransport:
         regs = _registrations_from_listing(listing, session_id=session_id)
         return await self._filter_live_remote_registrations(regs)
 
-    async def _open_forward(self, remote_port: int) -> TunnelHandle:
-        """Open a pure ``-L`` local forward (decoupled from shared venue relays)."""
+    async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
+        lock = self._borrow_cleanup_lock(reg.session_id)
         try:
-            ensure_env = getattr(self._transport, "ensure_gh_env", None)
-            if callable(ensure_env):
-                await ensure_env()
-            config = self._transport.ssh_config()
-            if self._forward_factory is not None:
-                forward = self._forward_factory(config, remote_port)
-            else:
-                from ssh_manager import LocalForward
+            async with lock:
+                if self._closing:
+                    raise TransportUnavailableError("forward-owner-closing")
+                if not await self._settle_tunnels_locked(reg.session_id):
+                    raise TransportUnavailableError("pending-tunnel-cleanup")
+                from .mesh_profile import establish_owned_forward
 
-                forward = LocalForward(
-                    config,
-                    remote_port,
-                    redact_diagnostics=self._boundary == "ssh",
-                )
-            local_port = await forward.establish()
-        except Exception as exc:
-            raise TransportUnavailableError(
-                f"tunnel establish failed for remote port {remote_port} ({type(exc).__name__})"
-            ) from None
-        return ForwardTunnel(_forward=forward, local_host="127.0.0.1", local_port=int(local_port))
+                return await establish_owned_forward(self, reg)
+        finally:
+            self._release_cleanup_lock(reg.session_id)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         await self.ensure_relays()
-        return await self._open_forward(reg.remote_port)
+        return await self._open_forward(reg)
 
     async def launch(
         self,
@@ -926,23 +916,32 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
-            tunnel = await self._open_forward(reg.remote_port)
+            from .mesh_profile import GeneratedForwardUnavailable
+
+            tunnel = None
             unavailable = False
             complete = False
             try:
+                tunnel = await self._open_forward(reg)
+                connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
-                    tunnel.local_host,
-                    tunnel.local_port,
+                    connect_host,
+                    connect_port,
                     reg,
                     secret_hex,
                     timeout=self._terminate_timeout_s,
                 )
+            except GeneratedForwardUnavailable:
+                unavailable = True
             except far_side_v2.FarSideError as exc:
                 if exc.code != "unavailable":
                     return False
                 unavailable = True
             finally:
-                closed = await self._close_or_retain(reg.session_id, tunnel)
+                closed = (
+                    await self._close_or_retain(reg.session_id, tunnel)
+                    if tunnel is not None else not self._unclosed_tunnels.get(reg.session_id)
+                )
             if complete:
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
                 return closed

@@ -57,6 +57,9 @@ creation-time Job and finite cleanup owner.
 The POSIX guardian keeps these descriptors separate from its private framing
 and lifetime pipe; neither is application input. Ordinary captured calls and
 their stream limits are unchanged.
+On POSIX, the private request carries either the supplied environment (which
+may be empty) or a snapshot of the caller's environment. The native child
+receives it instead of inheriting changes made by the guardian's Python startup.
 
 On Linux, `spawn_daemon` also separates a durable resident from its launching
 systemd unit's cleanup cgroup. It uses an independently named transient user
@@ -1036,9 +1039,6 @@ add caller-death supervision: a dead caller is not settlement evidence.
 Descendants must remain in the inherited POSIX group; deliberate group/session
 escape is outside this contract, not a claimed whole-tree guarantee.
 
-The POSIX lifetime supervisor preserves the target's original `LC_CTYPE`
-value or absence even if Python coerces its own locale during startup.
-
 `run_caller_owned(..., timeout=None, ...)` also supports foreground admission
 without an elapsed execution limit. Per-stream byte limits, caller-death
 custody, cancellation and confirmed cleanup remain enforced. An explicit
@@ -1949,10 +1949,12 @@ It composes the helpers above, so its flags never drift from them:
   outlive their launcher: installers starting their services, daemon
   self-restart, watchdog/supervisor restarts and a CLI ensuring its own backing
   daemon. CLI-to-CLI calls, bounded helpers and request/tool/test children keep
-  ordinary creation and Jobs; WMI is never a general spawn fallback. A blocked
-  WMI creation (for example the Defender ASR rule "Block process creations
-  originating from PSExec and WMI commands", or a Windows container/silo)
-  raises `DaemonSpawnError` naming that cause. See
+  ordinary creation and Jobs; WMI is never a general spawn fallback. The WMI
+  route refuses a working directory longer than 258 UTF-16 units before
+  launching PowerShell and reports the measured length without exposing the
+  path. A native access-denial or insufficient-privilege result may carry a
+  policy hint; other failures keep their original diagnostic without that
+  suggestion. See
   `docs/patterns/windows-background-process-launch.md`.
   Finite workers keep native breakaway and start the Windows child suspended.
   Both paths use the canonical cleanup-scope checks before admission.

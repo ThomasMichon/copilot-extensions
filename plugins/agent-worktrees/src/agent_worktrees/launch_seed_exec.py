@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 from uuid import uuid4
@@ -62,13 +63,14 @@ def deferred_command(
     command: list[str], record_path: Path, *, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
     prepare_native: bool = True,
     environment: dict[str, str] | None = None,
     mux: bool = False,
 ) -> list[str]:
     native = None
-    if admission_only and prepare_native and native_resume_session is None:
+    if admission_only and prepare_native and native_resume_session is None and not automatic_restore:
         native = _headed_admission_command(
             command, record_path, preserve_seed_id=preserve_seed_id, correlation=correlation,
             environment=environment, mux=mux,
@@ -77,6 +79,7 @@ def deferred_command(
         native = _native_setup_command(
             command, record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, environment=environment, mux=mux,
         )
     if native is not None:
@@ -86,6 +89,8 @@ def deferred_command(
                 raise RuntimeError("Native POSIX setup requires the standard env utility")
             return [utility, "BASH_ENV=", *native]
         return native
+    if automatic_restore:
+        raise ValueError("Automatic restoration requires native post-setup admission")
     prefix = [
         sys.executable, "-m", "agent_worktrees.launch_seed_exec",
         "--record", str(record_path),
@@ -98,6 +103,8 @@ def deferred_command(
         prefix += ["--preserve-seed-id", preserve_seed_id]
     if native_resume_session:
         prefix += ["--native-resume-session", native_resume_session]
+    if automatic_restore:
+        prefix += ["--automatic-restore"]
     if correlation:
         prefix += correlation.options()
     return [*prefix, "--", *command]
@@ -193,6 +200,7 @@ def copied_setup_command(command: list[str], record_path: Path) -> list[str]:
 def _native_setup_command(
     command: list[str], record_path: Path, *, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None,
     copy_only: bool = False,
     environment: dict[str, str] | None = None,
@@ -215,6 +223,7 @@ def _native_setup_command(
         inner = _native_setup_command(
             command[delimiter + 1:], record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, copy_only=copy_only,
             environment=environment,
             mux=mux,
@@ -310,6 +319,8 @@ def _native_setup_command(
             "-LaunchParentId": "--launch-parent-id",
         }
         flags = [names.get(value, value) if i % 2 == 0 else value for i, value in enumerate(flags)]
+    if automatic_restore:
+        flags.append("--launch-automatic-restore" if posix else "-LaunchAutomaticRestore")
     return [*command[:index], str(prepared.wrapper), *flags, *command[index + 1:]]
 
 
@@ -453,6 +464,7 @@ def launch(
     record_path: Path, command: list[str], *, invoke: bool = False, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
 ) -> int:
     if (invoke or admission_only) and _headed_session(command) is not None and correlation is None:
@@ -461,7 +473,7 @@ def launch(
         return _admitted_launch(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
     return launch_execution.run(record_path, correlation, work) if correlation else work()
 
@@ -565,6 +577,7 @@ def _launch_headed(
 def _admitted_launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None,
 ) -> int:
     if not _valid_request(
@@ -579,12 +592,13 @@ def _admitted_launch(
                 record_path, command, invoke=invoke, seed_id=seed_id, admission_only=True,
                 preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session,
+                automatic_restore=automatic_restore,
                 execution=execution,
             )
     return _launch(
         record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-        execution=execution,
+        automatic_restore=automatic_restore, execution=execution,
     )
 
 
@@ -690,6 +704,7 @@ def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
     planned_status: str | None = None,
 ) -> PreparedLaunch | int:
@@ -716,6 +731,7 @@ def _prepare(
         else launch_seed_state.peek(record_path)
     )
     if native_resume_session:
+        from . import psmux_restore_store
         from .session_liveness import session_liveness
 
         effective_planned = planned_status
@@ -728,10 +744,11 @@ def _prepare(
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
+            or (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
             or getattr(record, "execution_leg_opaque", False)
             or getattr(record, "session_backend_opaque", False)
             or _native_status_refused(record, effective_planned)
-            or sessions.has_mux_session(record.worktree_id)
+            or psmux_restore_store.other_mux_live(record.worktree_id)
             or session_liveness(native_resume_session) != "dead"
         ):
             return launch_failure.refuse(
@@ -826,8 +843,10 @@ def _launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
+    started_at = time.time()
     # Head writers use this record lock, not the independent launch lease.
     with (
         worktree_lifecycle.guard(record_path)
@@ -840,7 +859,7 @@ def _launch(
         prepared = _prepare(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
         if isinstance(prepared, int):
             return prepared
@@ -881,6 +900,16 @@ def _launch(
                 execution=execution, error=exc,
             )
     cleanup_failed = False
+    if not automatic_restore:
+        from . import psmux_restore_store
+
+        try:
+            proj = tracking.load_record(record_path).repo
+        except Exception:
+            proj = None
+        psmux_restore_store.clear_explicit_stop_if_before(
+            record_path.stem, before_ts=started_at, project=proj,
+        )
     if execution:
         execution.spawned(process.pid, invoke=invoke)
     if receipt:
@@ -915,6 +944,7 @@ def main() -> int:
     parser.add_argument("--admission-only", action="store_true")
     parser.add_argument("--preserve-seed-id", default=None)
     parser.add_argument("--native-resume-session", default=None)
+    parser.add_argument("--automatic-restore", action="store_true")
     parser.add_argument("--launch-attempt-id", default=None)
     parser.add_argument("--launch-resolution-id", default=None)
     parser.add_argument("--launch-parent-id", default=None)
@@ -937,6 +967,7 @@ def main() -> int:
             admission_only=args.admission_only,
             preserve_seed_id=args.preserve_seed_id,
             native_resume_session=args.native_resume_session,
+            automatic_restore=args.automatic_restore,
             correlation=correlation,
         )
     except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:

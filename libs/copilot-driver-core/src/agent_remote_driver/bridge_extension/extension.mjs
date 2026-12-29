@@ -92,6 +92,9 @@ export async function activateBridgeExtension({
     "session.idle",
     "permission.requested",
     ...QUESTION_TYPES,
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
     "session.compaction_start",
     "session.compaction_complete",
   ]);
@@ -519,6 +522,7 @@ export async function activateBridgeExtension({
         mainTurn: state.mainTurn, log: extLog,
         onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
         onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
+        onHeld: (sid, id) => state.pendingInput.held(sid, id),
         pluginReadiness: true, isCurrent: () => state.registered && state.sessionId === sid
           && state.nativeSessionId === sid,
       });
@@ -689,6 +693,7 @@ export async function activateBridgeExtension({
     onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
     onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
     onConsumed: (sid, id) => state.pendingInput.confirmed(sid, id),
+    onHeld: (sid, id) => state.pendingInput.held(sid, id),
     onObservation: observeDelivery,
     onReadinessControlsPending: () => { pollControls().catch(() => {}); },
     longPollSignal: shutdownController?.signal ?? null,

@@ -367,8 +367,26 @@ retained packet/build-source/final-source/manifest assets in total). They retain
 generations without overwriting them. This data namespace grants no code-execution or
 qualification authority. The separately attested code/index inventory remains
 exact; foreign, malformed, duplicate or arbitrary extra assets are refused.
+An already complete pre-merge artifact release reuses the validated inventory
+for raw readback instead of listing it twice. The release ID and tag are checked again
+after readback; any upload still requires fresh verification.
 Actions artifacts remain the original producing-job evidence, while the
 release copy retains the verified packet after Actions retention expires.
+Candidate release creation backs off once for an explicit GitHub rate limit
+with a usable provider delay or exhausted-quota reset, inside an eight-minute
+create budget. It rechecks the exact tag and source before retrying; a
+matching release found during the wait is reused and still requires raw
+readback. A longer or unclassified denial does not authorize another write.
+An ambiguous supplementary upload timeout or explicit provider rate limit
+triggers a fresh release/tag and immutable asset inventory check. A timeout
+allows a bounded backoff and one retry for assets still absent; a rate limit
+allows that retry only when its advertised delay fits the short retry budget.
+Supplementary uploads target the verified release ID's GitHub upload URL
+directly, without resolving the tag again on the writer path. A 404 on a
+recently published release receives the same bounded retry only after
+rechecking the exact ID, URL, tag and admitted immutable inventory.
+Already uploaded assets are never replayed, and raw-byte readback is still
+required before the publication can qualify.
 
 Source support does not itself activate Main. Its independently reviewed
 controller selects the active qualification contract.
@@ -409,11 +427,18 @@ cannot hide an unadmitted dependency.
 The existing Windows retention guardian retains its separate runtime-actor
 contract: its exact legacy adapter/resource-call shapes or complete pinned
 retained-source actor are recognized as external runtime loads, never as
-qualified repository helpers. Fingerprints structurally omit only the empty
-definition `type_params` fields absent before Python 3.12 and retain empty-list
-dumping on Python 3.13. Nonempty type parameters and changed source remain
-pinned; string constants and caller ASTs are not rewritten. Release
-implementations cannot invoke that private loader interface.
+qualified repository helpers. The retained Windows presentation extension is
+qualified as a structural delta against the already admitted short-slot actor.
+The loader checks the event, activity observation, settlement and notice
+changes at their required AST sites, then verifies that its projection
+matches the existing historical fingerprint. The candidate itself remains
+bound to its tested Git commit. This path adds no fingerprint for changed source; only bounded literal
+notice text can vary within the extension. The projection never runs or
+modifies the original AST, and unknown changes still fail admission.
+Fingerprints omit empty definition `type_params` fields absent before Python
+3.12 and retain empty-list dumping on Python 3.13. Nonempty type parameters and
+other string constants remain significant. Release implementations cannot
+invoke the private loader interface.
 
 Source PR guards compare helper-required CLI inputs and complete-source
 construction/attestation/publication against both the prepared proposal and
@@ -741,11 +766,48 @@ makes (its manifest is copied unchanged) are not adopted; that application is om
 requirement selects on a copied library are followed through that library's own
 extras, so `lib[feature]` counts as a dependency on whatever `feature`
 requires, while an integration extra reaching a sibling is emptied of it like
-any other. An application needing neither adoption nor trimming keeps its
-project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
-has its project metadata rewritten. The declared set is
+any other. An application needing no adoption, trimming or embedding keeps its
+project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
+The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
+`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`, `agent-pull-requests`,
+`agent-remote-driver`, `agent-ssh`, and `agent-vault`:
+it puts their packages, typed-package markers, declared data and notices in
+`src/`, and rewrites its emitted requirements so selected library extras and
+platform markers still resolve to the appropriate external dependencies.
+If an app declares explicit uv cache keys, its emitted manifest adds the copied
+library inputs, including non-Python package data, without changing legacy keys.
+It retains `agent-procutil` as a declared, contained source distribution in
+`libs/agent-procutil`, not a duplicate import package under the application's
+`src/`, and retains the owner's own local source closure alongside it. The
+installer requires that distinct process owner in its frozen source graph
+or retained wheel set before it starts owned construction. The emitter
+verifies the final source graph for applications using the frozen-input
+loader, including subsequent opt-ins. Manager retains its dedicated embedded
+composition and installer path.
+Bridge, Codespaces, Containers, and Remote Driver also keep `agent-repository-policy`
+as a separate source distribution: receiving-policy archives and Session Host bundles
+use its installed license metadata. Remote Driver keeps its SDK dependency optional.
+Machines retains its noneditable flat `agent-installation-context` distribution
+instead of copying its top-level modules into the application package layout.
+MCP retains the Driver core and its source closure as separate distributions
+so the `headed` extra does not make Driver imports available to base installs.
+Vault keeps the installer process owner's `retirement-custody` extra and
+its own credential helper and extension entry points.
+Containers keeps its SSH provider implementation's optional `provider-exec` extra separate from the base install.
+Dispatch keeps its `mcp` dependency optional. Its client-only opt-in does not
+change the separate coordinator service's flat carried source.
+The Pull Requests client opt-in likewise leaves the subscription service's
+carried source and fleet role unchanged. `agent-pr-filters` stays a separate
+contained source until it has a project-local license notice for embedding.
+The SSH client opt-in keeps the existing fleet sibling trimming and does not
+change the separate SSH service's emitted source.
+This does not change how the application or its libraries build standalone.
+Index's emitted base keeps the client dependencies; the third-party indexing
+and server requirements remain in their existing optional roles.
+Chat is not part of this conversion: its standalone host role relies on an
+explicit service profile installing dependencies absent from the core.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
@@ -911,11 +973,20 @@ to four concurrent verifications, with the same pinned identities, read-only
 token and per-subject deadline. Every verification must pass and all workers
 are joined before the caller can publish or emit a success receipt.
 The CLI's exact Public Good verifier-initialization-unavailable error or
-`error creating Sigstore verifier: no valid Sigstore verifiers could be initialized` permits
-one explicitly logged retry with identical subject, identity constraints and
-read-only authority, sharing the original 120-second per-subject deadline.
-Signature, identity, policy and other failures are not retried; a second
-initialization failure or exhausted deadline still fails publication closed.
+`error creating Sigstore verifier: no valid Sigstore verifiers could be initialized`
+permits a trust-only refresh using `gh attestation trusted-root --verify-only`.
+The refresh retries only recognized transport failures, timeouts or HTTP 5xx
+from the default trust mirrors, with backoff under the original 120-second
+per-subject deadline or a stricter caller deadline. Waiting subjects using
+the same runner and cache can reuse a validated concurrent refresh. A
+successful validated refresh permits one verification
+with identical subject, identity constraints and read-only authority. No
+custom trust root is supplied. Signature, identity, policy and trust-metadata
+validation failures are not retried, and an exhausted deadline fails closed.
+The recovery uses the selected `gh` executable's `trusted-root`, `--hostname`
+and `--verify-only` support. An older executable that rejects this syntax
+fails recovery explicitly; a healthy verification does not use it. Exhausted
+recovery reports the last transport class, without raw URLs or command output.
 `promote_release.py --python-artifacts-dir <dir>`
 recomputes composition and refuses missing/corrupt/mis-targeted artifacts
 before pushing a candidate, including repeating the archive-content checks.
@@ -960,8 +1031,9 @@ publication, incomplete-set and byte-integrity failures fail the promotion job
 before any PR merge is attempted. A retry may fill missing assets but cannot replace
 existing bytes.
 
-Missing assets in the same readiness release share one `gh release upload`
-invocation, without `--clobber`. After complete metadata validation, readiness
+Missing assets in the same readiness release share one `gh release upload` invocation, without `--clobber`. If that command times out, readiness does not upload again. It checks whether GitHub stored the complete set and verifies every byte with the read-only token before it reports success.
+
+After complete metadata validation, readiness
 and final-publication raw readback use at most four concurrent downloads, each
 with the same consumer token and 120-second deadline. Every download must
 finish and pass its exact digest check before a success receipt is emitted;

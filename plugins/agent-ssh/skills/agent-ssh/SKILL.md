@@ -1,23 +1,6 @@
 ---
 name: agent-ssh
-description: >-
-  Create, verify, and use machine-name SSH profiles for the agent fabric, and
-  use the transport-provider contract for direct or tunnel transports. Use when
-  deriving ~/.ssh/config from a registry, validating reachability, adopting a
-  machine into an SSH mesh, exploring or connecting to a reachable SSH target,
-  running remote commands, launching agents on remote nodes, or authoring a
-  transport module.yaml. Trigger phrases include:
-  - "ssh"
-  - "remote command"
-  - "run on"
-  - "connect to"
-  - "other machine"
-  - "remote machine"
-  - "launch on"
-  - "derive SSH config"
-  - "audit agent-ssh fragments"
-  - "verify SSH reachability"
-  - "author an SSH transport module"
+description: 'Derive ~/.ssh/config machine-name SSH profiles from a registry, verify reachability, run remote commands, or author SSH transport module.yaml files.'
 ---
 
 # agent-ssh (core + transport-provider contract)
@@ -157,9 +140,12 @@ agent-ssh verify --timeout 8 machine-a machine-b
 ```
 
 A failure is fail-safe: the host is not considered reachable until the probe
-succeeds. A confirmed-stale managed alias is rejected before the network probe;
-ordinary connection failure remains reachability status and does not classify
-the fragment as stale.
+succeeds. `verify` retries transient probe failures a bounded number of times
+(`--retries`, default `2`; `0` disables retries) before reporting a sanitized
+failure reason (and noting when the managed profile was just generated). A
+confirmed-stale managed alias is rejected before the network probe; ordinary
+connection failure remains reachability status and does not classify the
+fragment as stale.
 
 ### Windows SSH stalls and diagnostic interference
 
@@ -287,3 +273,7 @@ profile, manages the managed Include, and verifies reachability.
 `agent-ssh emit-profile` and `agent-ssh verify` do not run transport setup
 scripts. Use the relevant transport skill (`setting-up-ssh-host`,
 `setting-up-ssh-client`, or provider-owned docs) for install/provision steps.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`setting-up-ssh-client`](../../runbooks/setting-up-ssh-client/RUNBOOK.md), [`setting-up-ssh-host`](../../runbooks/setting-up-ssh-host/RUNBOOK.md), [`sharing-ssh-keys`](../../runbooks/sharing-ssh-keys/RUNBOOK.md), [`troubleshooting-devtunnel-ssh`](../../runbooks/troubleshooting-devtunnel-ssh/RUNBOOK.md).

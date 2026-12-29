@@ -1,19 +1,6 @@
 ---
 name: backporting-visions
-description: >
-  Derive or reset a north-star vision from an existing component in two modes:
-  (A) Onboarding Superset for a healthy un-envisioned component, or (B)
-  Architecture Reset (Backport -> Prune against adopter invariants -> Blind
-  Re-Derive with transitional shims) to simplify accreted spaghetti and command
-  bloat. Also audits design/service invariant conformance. Composes envisioning
-  and planning-efforts.
-  Trigger phrases include:
-  - 'backport a vision'
-  - 'backport visions from reality'
-  - 'reverse-engineer a vision'
-  - 'derive a vision from what exists'
-  - 'prune and redesign from vision'
-  - 'audit design/service invariants'
+description: 'Derive or reset a north-star vision from an existing component (Onboarding Superset or Architecture Reset) and audit invariant conformance.'
 ---
 
 # Backporting Visions
@@ -205,8 +192,8 @@ is a review artifact + issues/effort, exactly like any other derived delta.
   derive-the-delta/generativity-check flow this skill specializes; its
   [`references/visions.md`](../envisioning/references/visions.md) is authoritative
   for the schema, the detail ceiling, and the positive/negative-intent asymmetry.
-- [`visions-setup`](../visions-setup/SKILL.md) and its
-  [vision-adherence-runbook](../visions-setup/references/vision-adherence-runbook.md)
+- [`visions-setup`](../../runbooks/visions-setup/RUNBOOK.md) and its
+  [vision-adherence-runbook](../../runbooks/visions-setup/references/vision-adherence-runbook.md)
   — wiring the "reconcile every change to the vision" habit, incl. binding
   invariants as design contracts down the guidance chain.
 - The efforts plugin's

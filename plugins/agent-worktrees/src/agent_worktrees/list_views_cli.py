@@ -638,6 +638,9 @@ def run_fleet(argv: list[str]) -> int:
     delegate_cli.annotate_fleet_hosts(rows)
 
     if args.json:
+        from . import bridge_turn_evidence
+
+        bridge_turn_evidence.annotate_fleet(rows, project, args.timeout)
         print(json.dumps({"version": 1, "hosts": public_host_rows(rows)}, default=str))
         return 0
 

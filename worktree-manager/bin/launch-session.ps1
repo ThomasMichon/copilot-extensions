@@ -674,18 +674,30 @@ function Get-ActiveMigrationFenceId {
     $parts = $null
     for ($i = 0; $i -lt 50 -and $null -eq $parts; $i++) {
         try {
-            $parts = [IO.File]::ReadAllText($Path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+            $attrs = [IO.File]::GetAttributes($Path)
+            if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+                [IO.FileInfo]::new($Path).Length -gt 4096) { return '?' }
+            $stream = [IO.File]::OpenRead($Path)
+            try { $bytes = [IO.BinaryReader]::new($stream).ReadBytes(4097) } finally { $stream.Dispose() }
+            if ($bytes.Length -gt 4096) { return '?' }
+            foreach ($byte in $bytes) {
+                if ($byte -notin @(9, 10, 13) -and ($byte -lt 32 -or $byte -gt 126)) { return '?' }
+            }
+            $parts = [Text.Encoding]::ASCII.GetString($bytes).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
             return ''
         } catch {
             Start-Sleep -Milliseconds 10
         }
     }
-    if ($null -eq $parts) { return '?' }
-    if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\d+$' -or $parts[1] -cnotmatch '^\d+$') { return '' }
-    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$parts[1]) { return '' }
+    $fencePid = 0
+    $fenceExpiry = 0L
+    if ($null -eq $parts -or $parts.Count -ne 3 -or
+        $parts[0] -cnotmatch '^[0-9]+$' -or -not [int]::TryParse($parts[0], [ref]$fencePid) -or $fencePid -le 0 -or
+        $parts[1] -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($parts[1], [ref]$fenceExpiry)) { return '?' }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $fenceExpiry) { return '' }
     if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ceq $parts[2]) { return '' }
-    if (-not (Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue)) { return '' }
+    if (-not (Get-Process -Id $fencePid -ErrorAction SilentlyContinue)) { return '' }
     return $parts[2]
 }
 
@@ -730,11 +742,25 @@ function Resolve-FallbackRuntimeRoot {
             try { [IO.File]::Delete($waiter) } catch {}
         }
         if ($fenceId) {
-            [Console]::Error.WriteLine("footprint migration $fenceId is copying state; retry shortly")
+            if ($fenceId -ceq '?') {
+                [Console]::Error.WriteLine("footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'")
+            } else {
+                [Console]::Error.WriteLine("footprint migration $fenceId is copying state; retry shortly")
+            }
             return $null
         }
     }
     $selected = Read-FootprintSelectorStrict (Join-Path $suite 'install-footprint')
+    $reconciliationHeld = $true
+    try {
+        $null = [IO.File]::GetAttributes((Join-Path $followDir 'reconciliation-hold'))
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $reconciliationHeld = $false
+    } catch {}
+    if ($reconciliationHeld) {
+        [Console]::Error.WriteLine("footprint migration reconciliation holds writers until the pending exchange is settled")
+        return $null
+    }
     $recoveryPath = Join-Path $followDir 'recovery'
     if (-not $selected -and [IO.File]::Exists($recoveryPath)) {
         $recoveryId = '?'

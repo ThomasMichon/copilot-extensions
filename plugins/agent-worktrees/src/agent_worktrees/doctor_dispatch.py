@@ -7,6 +7,17 @@ import argparse
 
 def dispatch_targeted(args: argparse.Namespace) -> int | None:
     """Return a selected scope's status, or None for ordinary maintenance."""
+    if (
+        getattr(args, "stitch_ownership", False)
+        or getattr(args, "worktree_id", None) is not None
+        or getattr(args, "stitch_max_sessions", None) is not None
+        or getattr(args, "stitch_max_bytes_mb", None) is not None
+    ):
+        from .ownership_doctor import targeted_doctor
+        return targeted_doctor(args)
+    if getattr(args, "reconcile_closeout", False) or getattr(args, "closeout_worktree", None) is not None:
+        from .closeout_reconcile import targeted_doctor
+        return targeted_doctor(args)
     if getattr(args, "agenda", None) is not None or any(
         getattr(args, "agenda_" + field, None) is not None
         for field in ("source_home", "export_home", "lane", "store_id", "operation_id", "expected_revision")
@@ -15,6 +26,13 @@ def dispatch_targeted(args: argparse.Namespace) -> int | None:
         return targeted_doctor(args)
     if getattr(args, "repair_orphaned_owner", None) is not None:
         from .orphaned_owner_repair import targeted_doctor
+        return targeted_doctor(args)
+    if (
+        getattr(args, "repair_foreign_session", None) is not None
+        or getattr(args, "session_id", None) is not None
+        or getattr(args, "new_head", None) is not None
+    ):
+        from .session_cwd_guard import targeted_doctor
         return targeted_doctor(args)
     if getattr(args, "recovery_report", None) is not None:
         from .recovery_doctor import targeted_report

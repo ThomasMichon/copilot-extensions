@@ -1,22 +1,6 @@
 ---
 name: planning-efforts
-description: >
-  Create, plan, resume, and archive efforts -- comprehensive planning folders
-  under efforts/ that represent a stretch of work (premise + plan + validation
-  plan + journal + participant coordination). Use when starting or organizing
-  multi-step work, turning an issue/plan/roadmap/idea into a tracked effort, or
-  resuming/closing one. NOT for filing issues or writing persistent docs.
-  Trigger phrases include:
-  - 'start an effort'
-  - 'new effort'
-  - 'plan this as an effort'
-  - 'resume the effort'
-  - 'continue the effort'
-  - 'archive the effort'
-  - 'efforts'
-  - 'plan a stretch of work'
-  - 'turn this into an effort'
-  - 'kick off an effort for'
+description: 'Create, plan, resume, journal, and archive tracked multi-step efforts under efforts/. Not for filing issues or writing standalone docs.'
 ---
 
 # Planning Efforts
@@ -36,7 +20,7 @@ extra sections). The full reference is
 [`assets/TEMPLATE.md`](assets/TEMPLATE.md).
 
 For a scoped backlog recovery with measurable count/age targets and ongoing
-original-owner supervision, use [driving-backlog-burndown](../driving-backlog-burndown/SKILL.md)
+original-owner supervision, use [driving-backlog-burndown](../../runbooks/driving-backlog-burndown/RUNBOOK.md)
 after establishing this canonical effort. It adds a charter and operating
 loop without replacing this skill's placement or completion lifecycle.
 
@@ -472,3 +456,7 @@ change that realizes it.
   recording an in-flight PR in the commit that opens it, or thrashing a PR per checkbox.
 - ❌ Stopping after opening or pushing a PR instead of driving it through review
   and merge before moving on.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`driving-backlog-burndown`](../../runbooks/driving-backlog-burndown/RUNBOOK.md), [`efforts-setup`](../../runbooks/efforts-setup/RUNBOOK.md).

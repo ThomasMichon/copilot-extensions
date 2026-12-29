@@ -122,6 +122,26 @@ def gh_token_for_target(selection: AccountSelection) -> str | None:
     return token
 
 
+def gh_env_for_repo(target: str) -> tuple[dict[str, str], str | None, bool]:
+    """Build a side-effect-free ``gh`` environment via ``GH_TOKEN`` injection."""
+    import os
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")
+    }
+    selection = account_selection(target)
+    login = selection.login
+    injected = False
+    if login:
+        token = gh_token_for_target(selection)
+        if token:
+            env["GH_TOKEN"] = token
+            injected = True
+    return env, login, injected
+
+
 class CredentialObservationError(RuntimeError):
     """Sanitized failure of a bounded read, without credential or child output."""
 

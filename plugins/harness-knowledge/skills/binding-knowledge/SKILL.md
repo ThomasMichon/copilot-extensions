@@ -1,25 +1,6 @@
 ---
 name: binding-knowledge
-description: >
-  Harness-first setup: bind a stateless Copilot CLI control harness to its
-  private knowledge repo on this machine. Use after cloning a stateless harness
-  (or forking one) when it has no knowledge repo bound yet -- it asks for (or
-  creates) the knowledge repo, registers both repos, writes the machine-local
-  knowledge_repo pointer, and lets agent-worktrees resolve the state/worktree
-  split natively. When given both repo paths, it also renders the harness's
-  machine-local personal-plugin overlay from the knowledge repo's local
-  marketplaces. Also use to re-point the harness at a different knowledge repo
-  or repair a broken binding.
-  Trigger phrases include:
-  - 'bind the knowledge repo'
-  - 'set up this harness'
-  - 'harness setup'
-  - 'connect my knowledge repo'
-  - 'bind knowledge'
-  - 'point the harness at my knowledge repo'
-  - 'no knowledge repo is bound'
-  - 'set knowledge_repo'
-  - 'onboard this machine to the harness'
+description: 'Bind or re-point a stateless Copilot CLI harness to its private knowledge repo, register both repos, and render local personal-plugin overlays.'
 ---
 
 # Binding a stateless harness to its knowledge repo (harness-first)

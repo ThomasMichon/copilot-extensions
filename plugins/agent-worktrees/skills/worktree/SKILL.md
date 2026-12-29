@@ -1,56 +1,13 @@
 ---
 name: worktree
-description: >
-  Worktree isolation system — lifecycle, finalization, cleanup, commit/push
-  policy, and cross-worktree safety. Use this skill when managing worktrees,
-  checking worktree state, finalizing, cleaning up stale worktrees, or
-  understanding the worktree-per-session model.
-  Trigger phrases include:
-  - 'worktree'
-  - 'worktrees'
-  - 'finalize'
-  - 'finalize worktree'
-  - 'mark complete'
-  - 'mark done'
-  - 'complete worktree'
-  - 'cleanup'
-  - 'clean up'
-  - 'clean worktrees'
-  - 'stale worktrees'
-  - 'orphan worktrees'
-  - 'wrap up'
-  - 'wrap-up'
-  - 'sign off'
-  - 'finish up'
-  - 'done with this'
-  - 'end session'
-  - 'push changes'
-  - 'push to main'
-  - 'push to master'
-  - 'merge to main'
-  - 'merge to master'
-  - 'merge branch'
-  - 'squash and merge'
-  - 'remove worktree'
-  - 'delete worktree'
-  - 'create PR'
-  - 'create pr'
-  - 'open PR'
-  - 'open a pull request'
-  - 'submit PR'
-  - 'submit for review'
-  - 'pull request'
-  - 'trace this PR'
-  - 'who opened this PR'
-  - 'resolve a codename'
-  - 'PR attribution'
+description: 'Managed git worktree lifecycle via agent-worktrees: create, status, commit/push boundaries, claims/obligations, finalize, and cross-worktree safety.'
 ---
 
 # Worktree Skill
 
 Focused discovery entrypoints are
-[finalizing-worktrees](../finalizing-worktrees/SKILL.md) and
-[cleaning-worktrees](../cleaning-worktrees/SKILL.md).
+[finalizing-worktrees](../../runbooks/finalizing-worktrees/RUNBOOK.md) and
+[cleaning-worktrees](../../runbooks/cleaning-worktrees/RUNBOOK.md).
 They route here rather than copying the lifecycle procedures.
 Read [closeout versus reclamation](references/closeout-and-reclamation.md) when
 artifact retention or finalized-but-retained children affect the task; it
@@ -450,18 +407,35 @@ When the user asks to clean up worktrees:
    cleanup` in report mode. For accumulated or stale worktrees, follow
    [references/fleet-sweep.md](references/fleet-sweep.md) before treating its
    eligibility list as an objective-completion verdict.
-2. **Verify and preview candidates** -- establish the source disposition, inactive
-   sessions, settled claims, resolved or explicitly transferred objectives,
-   and unambiguous ownership. State each candidate's subject and completion
-   evidence; honor the operator's exact approved scope and deletion policy.
-3. **Remove only approved candidates** -- use non-forced
-   `cleanup --worktree-id <full-id> --json` for a selected subset. Use
-   `cleanup --clean` only when the whole eligible set has been reviewed and
-   authorized. The tool refreshes safety evidence at removal time.
+2. **Verify and preview candidates** -- establish the source disposition (PR
+   merge and effort completion), zero open follow-ups, inactive sessions,
+   settled claims, paired-worktree joint-cleanup eligibility, history/artifact
+   and retention rules, unambiguous ownership, and absence of explicit holds.
+   Also inspect clone-wide `git stash list` (scoping to entries attributable to
+   the candidate or its branch, preserving uncertain entries without modifying
+   them, and leaving unrelated owners' stashes untouched) and check any claimed
+   child worktrees for unfinished, unmerged, or stashed WIP. State each
+   candidate's subject and completion evidence; honor the operator's exact
+   cleanup scope and deletion policy.
+3. **Remove eligible candidates through the native, non-forced operation** --
+   verified merged worktrees with zero open follow-ups that pass all checks
+   above (PR/effort disposition, claims, pairs, history/artifacts, liveness,
+   retention, exact cleanup scope, `git stash list`, claimed child-worktree
+   WIP, and explicit holds) may be finalized and removed through the native,
+   non-forced operation
+   (`agent-worktrees finalize --worktree-id <full-id>` and
+   `agent-worktrees cleanup --worktree-id <full-id> --json`, or joint
+   `agent-worktrees cleanup --worktree-id <harness-id> --paired --json` for
+   finalized pairs, selecting the harness member's full ID) without a separate
+   operator approval. Use `cleanup --clean` only when the whole eligible set
+   has been reviewed and matches the exact cleanup scope. The tool refreshes
+   safety evidence at removal time. Unmerged, dirty, uncertain (including
+   unresolved attributable or uncertain stash or child-worktree WIP), held, or
+   `--force` removals still require explicit operator approval.
 4. **Report empty and conversation-only work separately.** Neither is
-   automatically disposable. Ask before adding `--include-unused` or
-   `--include-conversations`; the former does not authorize removal of
-   conversation-only work.
+   automatically disposable. Ask for explicit operator permission before adding
+   `--include-unused` or `--include-conversations`; the former does not
+   authorize removal of conversation-only work.
 5. **Verify the requested outcome, not just successful commands.** For a
    per-repository target, count actual remaining checkouts in each repository,
    including retained finalized and system checkouts. Preserve live owners and
@@ -589,3 +563,7 @@ Copilot CLI session
 - [references/fleet-sweep.md](references/fleet-sweep.md) -- investigating a fleet-wide backlog of stale/`active` worktrees (claims release + session-content verification)
 - [references/leases.md](references/leases.md) -- the resource-lease primitive
 - [references/reference.md](references/reference.md) -- payload-command resolution, cross-machine inspection, finalization merge mechanics, session detection, titles
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-worktrees-related`](../../runbooks/agent-worktrees-related/RUNBOOK.md), [`agent-worktrees-repos`](../../runbooks/agent-worktrees-repos/RUNBOOK.md), [`agent-worktrees-wsl-provision`](../../runbooks/agent-worktrees-wsl-provision/RUNBOOK.md), [`cleaning-worktrees`](../../runbooks/cleaning-worktrees/RUNBOOK.md), [`create-setup-script`](../../runbooks/create-setup-script/RUNBOOK.md), [`finalizing-worktrees`](../../runbooks/finalizing-worktrees/RUNBOOK.md), [`git-collaboration`](../../runbooks/git-collaboration/RUNBOOK.md), [`resolving-state-home`](../../runbooks/resolving-state-home/RUNBOOK.md), [`service-lifecycle`](../../runbooks/service-lifecycle/RUNBOOK.md), [`setting-up-pr-identity`](../../runbooks/setting-up-pr-identity/RUNBOOK.md).

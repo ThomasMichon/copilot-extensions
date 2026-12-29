@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+from os import environ
 from pathlib import Path
 import select
 import signal
@@ -60,9 +61,9 @@ class _RequiredRequest(TypedDict):
 
 class _Request(_RequiredRequest, total=False):
     binary: bool
-    lc_ctype: str | None
     input_bytes: str
     budget: _BudgetFrame
+    target_env: dict[str, str]
     stdin_fd: int
     stdout_stream_fd: int
     stdout_fd: int
@@ -323,7 +324,7 @@ def _finish_posix_process(
 
 def _validate(request: object) -> _Request:
     if not isinstance(request, dict) or set(request) - {
-        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "lc_ctype",
+        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "target_env",
     } != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
@@ -346,9 +347,13 @@ def _validate(request: object) -> _Request:
         raise ValueError("native child capture must be a boolean")
     if type(request.get("binary", False)) is not bool:
         raise ValueError("native child binary capture must be a boolean")
-    locale = request.get("lc_ctype")
-    if locale is not None and (not isinstance(locale, str) or "\0" in locale):
-        raise ValueError("invalid native child locale")
+    if "target_env" in request:
+        target_env = request["target_env"]
+        if not isinstance(target_env, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in target_env.items()
+        ):
+            raise ValueError("native child environment must map strings to strings")
     if "input_bytes" in request:
         if request["input_text"] is not None or request.get("binary") is not True:
             raise ValueError("byte stdin requires binary capture and no text stdin")
@@ -515,8 +520,6 @@ def run(
         request = _validate({
             "argv": argv, "timeout": timeout, "input_text": input_text, "capture": capture,
             "limits": [max_stdout_bytes, max_stderr_bytes],
-            **({"lc_ctype": (os.environ if env is None else env).get("LC_CTYPE")}
-               if os.name != "nt" and not borrow_parent_scope else {}),
             **({"stdin_fd": stdin_fd} if stdin_fd is not None else {}),
             **({"stdout_stream_fd": stdout_stream_fd} if stdout_stream_fd is not None else {}),
             **({"input_bytes": base64.b64encode(input_bytes).decode("ascii")}
@@ -524,6 +527,10 @@ def run(
             **({"binary": binary} if binary is not False else {}),
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
+            **(
+                {"target_env": dict(environ if env is None else env)}
+                if os.name != "nt" and not borrow_parent_scope else {}
+            ),
             **({"stdout_fd": stdout_fd} if stdout_fd is not None else {}),
         })
         if budget is not None and os.name != "nt" and not borrow_parent_scope:
@@ -609,7 +616,7 @@ def run(
                 capture_limits=(frame_limit, 65536),
                 confirm_posix_group=True,
                 on_settled=lambda: native_settled.append(True),
-                budget=execution_budget, cwd=cwd, env=env,
+                budget=execution_budget, cwd=cwd, env=request.get("target_env", env),
             )
         except _PreparationTimeout as error:
             preparation_refused = True
@@ -719,25 +726,16 @@ def _main() -> None:
             os.fdopen(os.dup(request["stdout_stream_fd"]), "wb", buffering=0)
             if "stdout_stream_fd" in request else None
         )
-        # CPython can coerce LC_CTYPE during supervisor startup. Restore the
-        # original value or absence without serializing the whole environment.
-        target_env = None
-        if "lc_ctype" in request:
-            target_env = dict(os.environ)
-            if request["lc_ctype"] is None:
-                target_env.pop("LC_CTYPE", None)
-            else:
-                target_env["LC_CTYPE"] = request["lc_ctype"]
         try:
             result = _run_owned(
-                request["argv"], timeout=request["timeout"], env=target_env,
+                request["argv"], timeout=request["timeout"],
                 input_text=base64.b64decode(request["input_bytes"], validate=True)
                 if "input_bytes" in request else request["input_text"], capture=request["capture"],
                 inherit_process_group=True, completion_supervisor=True,
                 capture_limits=(request["limits"][0], request["limits"][1]),
                 binary=request.get("binary", False),
                 stdin_stream=stdin_stream, stdout_stream=stdout_stream,
-                budget=budget,
+                budget=budget, env=request.get("target_env"),
                 stdout_fd=request.get("stdout_fd"),
             )
             if request.get("binary", False) and request["capture"]:

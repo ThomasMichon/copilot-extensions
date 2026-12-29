@@ -29,6 +29,21 @@ _GONE = (
 ).encode("utf-8")
 
 
+@pytest.fixture(autouse=True)
+def isolated_codespace_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    def verified_environment(
+        name: str, *, account: str | None, force_refresh: bool, require_verified_access: bool,
+    ) -> tuple[str | None, dict[str, str]]:
+        assert name == "shared-box" and require_verified_access
+        assert not force_refresh
+        return account, {}
+
+    monkeypatch.setattr(
+        "agent_bridge.session_host.codespace_transport.resolve_codespace_gh_env",
+        verified_environment,
+    )
+
+
 def _codespace_endpoint(*, with_user_mux: bool = False) -> dict[str, Any]:
     extra_options: dict[str, str] = {"StrictHostKeyChecking": "no"}
     if with_user_mux:

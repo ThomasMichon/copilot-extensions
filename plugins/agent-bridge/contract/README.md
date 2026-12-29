@@ -1115,7 +1115,12 @@ fixtures are re-observed. Two fixed current fixtures, `messages` and
 `wrapper-settings-reader`, permit source-only relocation to their canonical
 core files only when both the Git blob and SHA-256 equal the prior capture.
 Their non-provenance payloads remain unchanged; relocation is not a new runtime
-observation. No other fixture is writable. Registry hashes/provenance use the
+observation. If a canonical source changed, the tool replays the frozen wire
+frames (including the preference tail and unknown frame) through the current
+writer and reader, or runs the frozen settings cases in isolated homes. It
+records that observation only when the expected behavior matches; changed
+behavior requires separately reviewed vectors. No other fixture is writable.
+Registry hashes/provenance use the
 canonical codec without reformatting unrelated records. Historical fixtures
 and their legacy source registrations remain unchanged.
 Review these six outputs and any immutable provenance chunks; do not replace

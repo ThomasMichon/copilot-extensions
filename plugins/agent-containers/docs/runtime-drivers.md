@@ -365,6 +365,13 @@ so a hung driver delays nothing beyond the deadline and leaves nothing
 running. A fleet whose driver fails or misses the deadline is skipped and
 logged; operations addressed to that fleet itself fail.
 
+The non-waking `session-host-state` query has a shorter deadline: Bridge
+waits 45 seconds. If no configured driver namespace owns the queried name,
+the best-effort fleet discovery gets four seconds plus one shared second
+for results to settle. This leaves time for Docker inspection and the
+optional engine identity reads. Queries to an owning driver keep their
+normal discovery deadline and fail explicitly if that driver is unavailable.
+
 ## Reference staging CLI contract
 
 `agent-containers stage-ref` accepts one regular, non-symlink file up to 256 MiB. The caller must pass the selected `fleet --json` row's `runtime_identity` as `--expected-runtime` together with its `lease` and `container_id`; a null or missing runtime cannot authorize delivery. With `--json`, a verified delivery returns `schema_version: 1`, `container`, `instance_id`, `path`, `size` (bytes) and `sha256` (lowercase hexadecimal). The worker can read the path outside the configured workspace. Without `--json`, the command prints only the path.

@@ -753,6 +753,28 @@ def test_captured_exec_and_copy_route_through_driver(
     assert stream_routed(argv) is argv
 
 
+@pytest.mark.parametrize("tty_flag", ["-t", "-it", "-ti", "--tty"])
+def test_external_stream_refuses_tty_without_changing_unrouted_docker(
+    fake: SimpleNamespace, no_docker: None, tty_flag: str,
+) -> None:
+    member = _provisioned(driver_config(size=1))
+    with pytest.raises(RuntimeError, match=r"streams stdio.*interactive terminal \(-t/--tty\)"):
+        stream_routed(["docker", "exec", tty_flag, member.container_id, "fixture-command"])
+
+    docker_argv = ["docker", "exec", tty_flag, "plain-1", "fixture-command"]
+    assert stream_routed(docker_argv) is docker_argv
+
+
+def test_external_stream_still_accepts_non_tty_interactive_flag(
+    fake: SimpleNamespace, no_docker: None,
+) -> None:
+    member = _provisioned(driver_config(size=1))
+    result = stream_routed(["docker", "exec", "-i", member.container_id, "fixture-command"])
+    assert result[:3] == [sys.executable, str(FAKE), "exec-stream"]
+    request = json.loads(result[result.index("--request") + 1])
+    assert request["argv"] == ["fixture-command"]
+
+
 @posix_only
 def test_streaming_exec_passes_stdio_through(
     fake: SimpleNamespace, no_docker: None, monkeypatch: pytest.MonkeyPatch,
@@ -1675,8 +1697,8 @@ def test_session_host_state_reports_recreated_incarnation_missing(
 
 
 @posix_only
-def test_copilot_login_operations_route_through_driver(
-    fake: SimpleNamespace, no_docker: None, monkeypatch: pytest.MonkeyPatch,
+def test_copilot_login_config_read_routes_through_driver(
+    fake: SimpleNamespace, no_docker: None,
 ) -> None:
     from agent_containers import copilot_login
 
@@ -1686,18 +1708,6 @@ def test_copilot_login_operations_route_through_driver(
         capture_output=True, text=True, timeout=30,
     )
     assert (read.returncode, read.stdout) == (0, "config\n")
-    seen: list[list[str]] = []
-    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.append(argv)
-        return subprocess.CompletedProcess(argv, 0)
-    monkeypatch.setattr(subprocess, "run", run)
-    copilot_login._run(
-        ["docker", "exec", "-it", "-u", "vscode", member.container_id, "copilot", "login"],
-        interactive=True,
-    )
-    request = json.loads(seen[0][seen[0].index("--request") + 1])
-    assert seen[0][2] == "exec-stream"
-    assert (request["id"], request["argv"]) == (member.container_id, ["copilot", "login"])
 
 
 def _two_driver_config(

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import shutil
+import sys
 from types import SimpleNamespace
 
 import pytest
+from agent_procutil.owned_process import run_caller_owned
 
-import ssh_manager.config_sources as config_sources
+from ssh_manager import config_sources
 from ssh_manager.config_sources import SSHProfileResolutionError, resolve_effective_config
 
 
@@ -53,3 +56,46 @@ def test_ignores_option_values_and_the_remote_command(
     monkeypatch.setattr(config_sources, "run_caller_owned", spawn)
     assert resolve_effective_config(argv, env=None, timeout=1)
     assert seen == [[argv[0], "-G", *argv[1:]]]
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") and sys.platform != "darwin",
+    reason="the POSIX caller-owned supervisor is not used on Windows",
+)
+@pytest.mark.parametrize(("environment", "expected"), [
+    ({}, b""),
+    ({"FIXTURE_PROBE": "exact"}, b"FIXTURE_PROBE=exact\n"),
+])
+def test_native_probe_receives_the_exact_supplied_environment(
+    environment: dict[str, str], expected: bytes,
+) -> None:
+    executable = shutil.which("env")
+    if executable is None:
+        pytest.skip("native env utility is unavailable")
+    result = run_caller_owned(
+        [executable], timeout=5, max_stdout_bytes=4096, max_stderr_bytes=4096,
+        binary=True, env=environment,
+    )
+    assert result.returncode == 0
+    assert result.stdout == expected and result.stderr == b""
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") and sys.platform != "darwin",
+    reason="the POSIX caller-owned supervisor is not used on Windows",
+)
+def test_native_probe_inherits_environment_before_guardian_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = shutil.which("printenv")
+    if executable is None:
+        pytest.skip("native printenv utility is unavailable")
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.delenv("LC_CTYPE", raising=False)
+    result = run_caller_owned(
+        [executable, "LC_CTYPE"], timeout=5,
+        max_stdout_bytes=4096, max_stderr_bytes=4096, binary=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == result.stderr == b""

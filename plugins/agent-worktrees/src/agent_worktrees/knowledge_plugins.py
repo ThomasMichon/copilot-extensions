@@ -68,6 +68,17 @@ def _overlay_transaction(path: Path, *, timeout: float = 30.0) -> Iterator[None]
         ) from exc
 
 
+def _assert_ordinary_settings_path(harness: Path, output_path: Path) -> None:
+    """Revalidate checkout settings path under the overlay lock to block symlink TOCTOU."""
+    from .promoted_footprint_ledger import PromotedFootprintOverlayError
+    from .promoted_footprint_overlay import _check_ordinary_checkout_settings
+
+    try:
+        _check_ordinary_checkout_settings(harness, output_path)
+    except PromotedFootprintOverlayError as exc:
+        raise KnowledgePluginError(str(exc)) from exc
+
+
 def _retire_invalid_pair_overlay_locked(
     harness_path: str | Path,
     *,
@@ -164,10 +175,12 @@ def _retire_invalid_pair_overlay(
     harness_path: str | Path,
     *,
     pair_error: str,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     harness = Path(harness_path).resolve()
     output_path = harness / ".github" / "copilot" / "settings.local.json"
-    with _overlay_transaction(output_path):
+    with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         return _retire_invalid_pair_overlay_locked(
             harness,
             pair_error=pair_error,
@@ -187,14 +200,17 @@ def compose(
     pair_id: str | None = None,
     pair_kind: str | None = None,
     legacy_knowledge_path: str | Path | None = None,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Compose settings under a cross-process overlay transaction lock."""
     harness = Path(harness_path).resolve()
     knowledge = Path(knowledge_path).resolve()
     _ensure_distinct_checkouts(harness, knowledge)
     output_path = harness / ".github" / "copilot" / "settings.local.json"
+    origin_slug = overlay.prepare_checkout_origin(harness, knowledge)
 
-    with _overlay_transaction(output_path):
+    with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         from .copilot_plugin_profile import validate_marker
         return overlay._compose_locked(
             harness,
@@ -203,6 +219,7 @@ def compose(
             pair_kind=pair_kind,
             legacy_knowledge_path=legacy_knowledge_path,
             validate_tool=validate_marker,
+            origin_slug=origin_slug,
         )
 
 
@@ -210,10 +227,19 @@ def _resolve_pair_state(
     *,
     cwd: str | Path | None = None,
     config: cfg.Config | None = None,
+    record: tracking.WorktreeRecord | None = None,
 ) -> tuple[state_root.StatePair, cfg.Config | None, str | None]:
     """Resolve pair metadata plus the harness config needed for validation."""
-    current_dir = str(Path(cwd or os.getcwd()).resolve())
-    resolution = state_root.resolve_pair(config, cwd=current_dir)
+    current_dir = (
+        str(Path(record.worktree_path).resolve())
+        if record is not None and record.worktree_path
+        else str(Path(cwd or os.getcwd()).resolve())
+    )
+    resolution = (
+        state_root.resolve_pair(config, cwd=current_dir, record=record)
+        if record is not None
+        else state_root.resolve_pair(config, cwd=current_dir)
+    )
     loaded_config = config
     config_error: str | None = None
     if loaded_config is None and resolution.current and resolution.current.repo:
@@ -227,13 +253,21 @@ def _resolve_pair_state(
         )
         repo = harness_entry.repo if harness_entry else resolution.current.repo
         try:
-            loaded_config = cfg.load_config(cfg.project_dir(repo) / "config.yaml")
+            loaded_config = (
+                cfg.load_config(cfg.project_dir(repo) / "config.yaml", project=repo)
+                if record is not None
+                else cfg.load_config(cfg.project_dir(repo) / "config.yaml")
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             config_error = f"cannot load project config for '{repo}': {exc}"
         else:
             # Anchor pairs need the binding-aware config to resolve their
             # sibling; worktree pairs are harmlessly revalidated.
-            resolution = state_root.resolve_pair(loaded_config, cwd=current_dir)
+            resolution = (
+                state_root.resolve_pair(loaded_config, cwd=current_dir, record=record)
+                if record is not None
+                else state_root.resolve_pair(loaded_config, cwd=current_dir)
+            )
     return resolution, loaded_config, config_error
 
 
@@ -321,7 +355,11 @@ def _is_tracked_harness(
     return bool(repo_config.stateless)
 
 
-def _retire_disabled_overlay(harness_path: str | Path) -> dict[str, Any]:
+def _retire_disabled_overlay(
+    harness_path: str | Path,
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
     """Retire a marker-owned overlay when composition is config-disabled
     (pair stays valid -- only composition is off; see `_retire_invalid_pair_overlay`)."""
     harness = Path(harness_path).resolve()
@@ -333,7 +371,8 @@ def _retire_disabled_overlay(harness_path: str | Path) -> dict[str, Any]:
             "settings_local": str(output_path), "harness_path": str(harness),
         }
 
-    with _overlay_transaction(output_path):
+    with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         existing = _load_json_object(output_path)
         marker = _managed_marker(existing, output_path)
         if marker is None or not marker.get("pairId"):
@@ -365,10 +404,12 @@ def compose_from_pair(
     *,
     cwd: str | Path | None = None,
     config: cfg.Config | None = None,
+    record: tracking.WorktreeRecord | None = None,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Compose a valid pair or safely sanitize its stale managed overlay."""
     resolution, loaded_config, config_error = _resolve_pair_state(
-        cwd=cwd, config=config
+        cwd=cwd, config=config, record=record,
     )
     if config_error:
         # A config read failure does not prove the pair is invalid. Preserve
@@ -383,7 +424,7 @@ def compose_from_pair(
         if _is_tracked_harness(resolution, loaded_config):
             assert resolution.current is not None
             return _retire_invalid_pair_overlay(
-                resolution.current.path, pair_error=pair_error,
+                resolution.current.path, pair_error=pair_error, timeout=timeout,
             )
         return {
             "action": "no-op",
@@ -398,7 +439,7 @@ def compose_from_pair(
     if repo_config is not None and not repo_config.compose_knowledge_plugins:
         # Opted out via `RepoConfig.compose_knowledge_plugins`: state-root
         # pairing stays valid; only the plugin overlay is retired/withheld.
-        summary = _retire_disabled_overlay(pair.harness_path)
+        summary = _retire_disabled_overlay(pair.harness_path, timeout=timeout)
         summary["knowledge_repo"] = pair.knowledge_repo
         return summary
 
@@ -413,6 +454,7 @@ def compose_from_pair(
         pair_id=pair.pair_id,
         pair_kind=pair.pair_kind,
         legacy_knowledge_path=legacy_anchor,
+        timeout=timeout,
     )
     summary["knowledge_repo"] = pair.knowledge_repo
     return summary

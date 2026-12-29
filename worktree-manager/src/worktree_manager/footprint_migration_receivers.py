@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agent_procutil.owned_process import OwnedCleanupError
+
 from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_preflight as preflight_mod
@@ -86,6 +88,7 @@ class ReceiverSteps:
         self.owed: list[str] = []
         self.started: list[str] = []
         self._incoming_start_blocked: bool = False
+        self._lifecycle_cleanup: OwnedCleanupError | None = None
         self.activated = False
         self.activation_failed = False
         self.incoming_snapshot: Path | None = None
@@ -122,9 +125,26 @@ class ReceiverSteps:
         return registrations_mod.NEW, registrations_mod.LEGACY
 
     def describe(self, context: Context) -> dict[str, Any]:
-        return self._registrations(context.home).describe()
+        report = self._registrations(context.home).describe()
+        if context.direction == FORWARD:
+            extras = lifecycle.footprint_extras(
+                context.home, installed_apps(context.home),
+                running_apps=services.services(context.holders),
+            )
+            report["requiredApplicationExtras"] = {app: list(values) for app, values in extras.items()}
+        return report
 
     # -- planning -------------------------------------------------------------
+
+    @staticmethod
+    def _chat_host_refusal(home: Path) -> list[dict[str, Any]]:
+        if "agent-chat-service" not in installed_apps(home):
+            return []
+        return [{
+            "step": "stage", "reason": "stage-chat-host-unqualified", "apps": ["agent-chat-service"],
+            "detail": "the existing Chat installation has no qualified host migration; "
+            "have its deployment owner validate a separate migration that preserves its hosting profile and data",
+        }]
 
     def _selection(self, home: Path, footprint: Path) -> tuple[list[AppPlan], list[dict[str, Any]]]:
         apps_root = states.suite_root(home) / "apps"
@@ -158,6 +178,7 @@ class ReceiverSteps:
         home = context.home
         refusals: list[dict[str, Any]] = []
         if context.direction == FORWARD:
+            refusals += self._chat_host_refusal(home)
             refusals += self.footprints.preflight(home, self.footprint is not None)
             if self.footprint is not None and not self.footprint.is_dir():
                 refusals.append({"step": "stage", "reason": "stage-footprint-missing",
@@ -234,7 +255,10 @@ class ReceiverSteps:
     def _verb(
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
         extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
+        may_detach: bool = False,
     ) -> int:
+        if self._lifecycle_cleanup is not None:
+            raise self._lifecycle_cleanup
         if side is not None:
             path, pin_root = services.side_launcher(context.home, app, side)
             env = services.side_environment(
@@ -250,11 +274,16 @@ class ReceiverSteps:
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
-        return self.runner(
-            services.launcher_argv(path, verb),
-            lifecycle.admitted_environment(env, token),
-            self.service_timeout, log,
-        )
+        argv = services.launcher_argv(path, verb)
+        admitted_env = lifecycle.admitted_environment(env, token)
+        try:
+            if may_detach and self.runner is run_logged:
+                return run_logged(argv, admitted_env, self.service_timeout, log, may_detach=True)
+            return self.runner(argv, admitted_env, self.service_timeout, log)
+        except OwnedCleanupError as error:
+            self._lifecycle_cleanup = error
+            context.uncertain = "lifecycle-cleanup-unconfirmed"
+            raise
 
     def _stop(
         self, context: Context, apps: Sequence[str],
@@ -286,6 +315,9 @@ class ReceiverSteps:
             except StepFailed as error:
                 error.partial.update(partial)
                 raise
+            except OwnedCleanupError as error:
+                setattr(error, "partial", partial)
+                raise
             except Exception as error:  # noqa: BLE001 - the stops already confirmed must survive
                 raise StepFailed([f"{app} stop failed: {_failure(error)}"], partial) from error
             if code not in (0, _NOT_RUNNING.get(app)):
@@ -300,16 +332,20 @@ class ReceiverSteps:
 
     def _surviving_service(self, context: Context, app: str, *, outgoing: bool) -> list[int]:
         """Return PIDs of ``app`` still running on ``outgoing``/incoming after its stop."""
-        incoming = not outgoing
         deadline = time.monotonic() + context.drain_timeout
         while True:
-            found = processes.census(
-                context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
-            )
-            still = [process.pid for process in services.services(found.holders).get(app, ())]
+            still = self._observe_service_pids(context, app, incoming=not outgoing)
             if not still or time.monotonic() >= deadline:
                 return still
             time.sleep(context.drain_interval)
+
+    @staticmethod
+    def _observe_service_pids(context: Context, app: str, *, incoming: bool) -> list[int]:
+        found = processes.census(
+            context.census_roots(incoming=incoming), **context.census_options(incoming=incoming),
+        )
+        matches = services.service(app).matches
+        return [process.pid for process in found.holders if matches(process)]
 
     def _options(
         self, app: str, holders: Mapping[str, Sequence[processes.ProcessInfo]],
@@ -348,7 +384,8 @@ class ReceiverSteps:
 
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
-        admit_maintenance: bool = True,
+        admit_maintenance: bool = True, enclosing: Mapping[str, Any] | None = None,
+        earlier_failures: Sequence[str] = (),
     ) -> tuple[list[str], list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
@@ -356,6 +393,25 @@ class ReceiverSteps:
         advice: list[str] = []
         order = services.service_order()
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
+
+        def invoke(
+            app: str, verb: tuple[str, ...], *, may_detach: bool = False,
+            extra_env: Mapping[str, str] | None = None,
+        ) -> int:
+            try:
+                return self._verb(
+                    context, app, verb, side=side, admit_maintenance=admit_maintenance,
+                    may_detach=may_detach, extra_env=extra_env,
+                )
+            except OwnedCleanupError as error:
+                partial = getattr(error, "partial", None)
+                setattr(error, "partial", {
+                    **(enclosing or {}), **(partial if isinstance(partial, dict) else {}),
+                    "started": list(done), "failures": [*earlier_failures, *failures],
+                    "notes": [*self._notes(done), *advice],
+                })
+                raise
+
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
             entry = services.service(app)
@@ -363,9 +419,27 @@ class ReceiverSteps:
             verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
+                code = invoke(app, verb, may_detach=True)
+            except OwnedCleanupError:
+                raise
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
+                continue
+            if code == _TIMED_OUT:
+                try:
+                    pids = self._observe_service_pids(
+                        context, app, incoming=side != self._side(context, outgoing=True),
+                    )
+                    observation = ", ".join(str(pid) for pid in pids) if pids else "none observed"
+                except (OSError, RuntimeError, ValueError):
+                    observation = "unknown"
+                detail = f"{app} start exited {code}; selected-side service PIDs: {observation}"
+                failures.append(detail)
+                try:
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write(detail + "\n")
+                except OSError:
+                    failures.append(f"{app} start timeout observation could not be written to services.log")
                 continue
             if code != 0:
                 if app == "agent-vault":
@@ -379,10 +453,7 @@ class ReceiverSteps:
                 failures.append(f"{app} start exited {code}")
                 continue
             if entry.verify:
-                vcode = self._verb(
-                    context, app, (*options, *entry.verify), side=side,
-                    extra_env=dict(entry.verify_env), admit_maintenance=admit_maintenance,
-                )
+                vcode = invoke(app, (*options, *entry.verify), extra_env=dict(entry.verify_env))
                 if vcode != 0:
                     self.started.pop()
                     failures.append(f"{app} readiness check exited {vcode}")
@@ -408,6 +479,8 @@ class ReceiverSteps:
         if context.direction != FORWARD:
             return {"status": "not-applicable"}
         home = context.home
+        if blocked := self._chat_host_refusal(home):
+            raise StepFailed(["legacy Chat requires a separately qualified host migration"], {"refusals": blocked})
         deadline = time.monotonic() + self.stage_deadline
         footprint = self.footprint
         produced = footprint is None
@@ -461,15 +534,16 @@ class ReceiverSteps:
                 context, running, holders, self.stopped,
                 side=self._side(context, outgoing=True), verify_exit=True,
             )
-        except StepFailed as error:
-            done = error.partial["stopped"]
-            error.partial.update({
+        except (StepFailed, OwnedCleanupError) as error:
+            partial = getattr(error, "partial")
+            done = partial["stopped"]
+            partial.update({
                 "waitingFor": [*waiting, *self._unretired(holders)], "notes": self._notes(done),
             })
             if held_regs["held"]:
-                error.partial["registrations"] = held_regs
+                partial["registrations"] = held_regs
             if self.retired:
-                error.partial["retired"] = list(self.retired)
+                partial["retired"] = list(self.retired)
             raise
         result: dict[str, Any] = {
             "stopped": stopped, "waitingFor": [*waiting, *self._unretired(holders)],
@@ -560,6 +634,7 @@ class ReceiverSteps:
             reg_errors = [*reg_errors, *(logon_report.get("errors") or ())]
         result["started"], failures, advice = self._attempt_start(
             context, starting, side=self._side(context, outgoing=False),
+            enclosing=result, earlier_failures=reg_errors,
         )
         result["notes"] = [*self._notes(result["started"]), *advice]
         failures = [*reg_errors, *failures]
@@ -584,7 +659,7 @@ class ReceiverSteps:
         activated = any(app.name == "worktree-manager" for app in self.apps)
         if not context.manager_daemons and not activated:
             return {"status": "no-manager-daemon"}
-        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"), side=side)
+        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"), side=side, may_detach=True)
         if code != 0:
             raise RuntimeError(f"worktree-manager mux-daemon ensure exited {code}")
         retired = self.retire(manager)
@@ -719,6 +794,9 @@ class ReceiverSteps:
                     context, self._manager_root(context, outgoing=False),
                     side=self._side(context, outgoing=False),
                 )
+            except OwnedCleanupError as error:
+                setattr(error, "partial", result)
+                raise
             except Exception as error:  # noqa: BLE001 - the services still start
                 failures.append(f"manager hand-off failed: {_failure(error)}")
         _outgoing, incoming = self._sides(context)
@@ -737,6 +815,7 @@ class ReceiverSteps:
             failures.append(f"registration alignment failed: {_failure(error)}")
         result["started"], started_failures, advice = self._attempt_start(
             context, [*self.stopped, *self.owed], side=self._side(context, outgoing=False),
+            enclosing=result, earlier_failures=failures,
         )
         if advice:
             result["notes"] = [*self._notes(result["started"]), *advice]
@@ -763,6 +842,7 @@ class ReceiverSteps:
             failures.append(f"registration alignment failed: {_failure(error)}")
         started, start_failures, advice = self._attempt_start(
             context, self.stopped, side=self._side(context, outgoing=True),
+            enclosing=result, earlier_failures=failures,
         )
         result["started"] = started
         if advice:
@@ -796,6 +876,11 @@ class ReceiverSteps:
                         f"promoted-footprint overlay refresh finished with status "
                         f"{overlay_report.get('status')!r}; run 'agent-worktrees refresh-promoted-overlays' to inspect"
                     )
+            except OwnedCleanupError as error:
+                setattr(error, "partial", result)
+                self._lifecycle_cleanup = error
+                context.uncertain = "lifecycle-cleanup-unconfirmed"
+                raise
             except Exception as error:  # noqa: BLE001 - overlay refresh is best-effort post-switch
                 result["promotedOverlays"] = {"status": "error", "error": _failure(error), "side": side}
                 notes.append(f"promoted-footprint overlay refresh skipped: {_failure(error)}")

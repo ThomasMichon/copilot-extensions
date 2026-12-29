@@ -14,12 +14,14 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol, cast
 
 import pytest
 
 from agent_machines import resources as R
 from agent_machines import self_update as SU
+from agent_machines import self_update_tasks
 from agent_machines.manifest import ManifestError, RequirementPackage, load_package
 from agent_machines.resources import (
     ResourceContext,
@@ -31,6 +33,7 @@ from agent_machines.resources import (
 )
 
 from agent_machines.self_update_tasks import ScheduledTaskReconcileResult
+from agent_machines.self_update_types import CommandResult
 
 from ._helpers import base_package, write_package
 
@@ -2372,36 +2375,41 @@ def test_self_update_resource_removes_opted_out_task_without_retry_command(tmp_p
     assert res.commands == []
 
 
-def test_self_update_resource_applies_on_linux_and_wsl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression: the self-update resource's platform gate hard-coded
-    'windows' only, so a Linux/WSL package opting a machine into the
-    watchdog/sweep tiers was silently dropped during resolution -- even
-    after self_update_tasks.py grew a systemd --user backend, the resource
-    itself never reached it because it never resolved on those platforms."""
+@pytest.mark.parametrize("plat", ["linux", "wsl"])
+@pytest.mark.parametrize("context_machine", [None, "override-box"])
+def test_self_update_resource_passes_machine_to_linux_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plat: str, context_machine: str | None,
+) -> None:
+    monkeypatch.setattr(SU, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="linux"))
     pkg = _pkg(tmp_path, "acme/watchdog", [{"type": "self-update", "tier": "watchdog"}])
-    monkeypatch.setattr(
-        "agent_machines.resource_self_update._self_update.reconcile_scheduled_task",
-        lambda tier, **kwargs: ScheduledTaskReconcileResult(
-            tier=tier,
-            desired_state="present",
-            status="changed",
-            changed=True,
-            detail="registered the systemd --user timer",
-        ),
-    )
-    for plat in ("linux", "wsl"):
-        results = apply_resources(
-            [pkg],
-            "box-1",
-            plat,
-            _ctx(tmp_path, FakeRunner(), plat=plat),
-            dry_run=False,
-        )
-        assert len(results) == 1, f"self-update resource did not resolve on {plat!r}"
-        res = results[0]
-        assert res.type == "self-update"
-        assert res.action == "install"
-        assert res.changed is True
+    calls: list[tuple[str, str | None]] = []
+
+    def query(tier: str, *, machine: str | None, **kwargs: Any) -> self_update_tasks.ScheduledTaskSnapshot:
+        calls.append(("query", machine))
+        return self_update_tasks.ScheduledTaskSnapshot(task_name=tier, present=False)
+
+    def register(tier: str, *, machine: str | None, **kwargs: Any) -> CommandResult:
+        calls.append(("register", machine))
+        return CommandResult([], 0)
+
+    monkeypatch.setattr(self_update_tasks, "query_systemd_timer", query)
+    monkeypatch.setattr(self_update_tasks, "register_systemd_timer", register)
+    ctx = ResourceContext(tmp_path, {}, plat, runner=FakeRunner(), machine=context_machine)
+
+    preview, = apply_resources([pkg], "box-1", plat, ctx, dry_run=True)
+    assert preview.action == "install" and preview.changed
+    assert calls == [("query", "box-1")]
+
+    applied, = apply_resources([pkg], "box-1", plat, ctx, dry_run=False)
+    assert applied.action == "install" and applied.changed
+    assert calls == [("query", "box-1"), ("query", "box-1"), ("register", "box-1")]
+    assert ctx.machine == context_machine
+
+    resolved, _ = resolve_resources([pkg], "box-1", plat)
+    calls.clear()
+    R.HANDLERS["self-update"].apply(resolved[0], ctx, dry_run=True)
+    assert calls == [("query", context_machine)]
 
 
 def test_self_update_resource_absent_on_unsupported_platform(tmp_path: Path) -> None:

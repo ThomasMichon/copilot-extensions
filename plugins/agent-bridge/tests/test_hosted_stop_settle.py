@@ -1436,6 +1436,54 @@ async def test_a_restart_during_a_queue_recoverys_backoff_still_delivers_the_que
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["host", "lock", "resume", "disconnected-idle"])
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_startup_queue_waits_for_a_temporary_owner_then_rechecks_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str, stopped: bool,
+) -> None:
+    mgr, session = await _exhausted_recovery(tmp_path, monkeypatch)
+    queued_recovery.settle(session)  # Simulate the restart's loss of the retry marker.
+    index = mgr._host_index
+    assert index is not None and index.get("s1") is None
+    original_get = index.get
+    if blocker == "host":
+        monkeypatch.setattr(index, "get", lambda sid: object() if sid == "s1" else original_get(sid))
+    else:
+        await session._lifecycle_lock.acquire()
+        if blocker in ("resume", "disconnected-idle"):
+            session.status = SessionStatus.STARTING
+
+    assert queued_recovery.restore(mgr) == 1
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    ran = _record_prompts(mgr, monkeypatch)
+    await mgr.refresh_host_reapable()
+    assert resumed == ran == []
+    assert queued_recovery.owed(session)
+
+    if blocker == "host":
+        monkeypatch.setattr(index, "get", original_get)
+    else:
+        session.status = (
+            SessionStatus.IDLE if blocker == "disconnected-idle" else SessionStatus.STOPPED
+        )
+        session._lifecycle_lock.release()
+    if stopped:
+        await mgr.stop_session("s1")
+    else:
+        assert mgr.heartbeat_work_pending()
+    await mgr.refresh_host_reapable()
+    if not stopped:
+        assert session._prompt_task is not None
+        await session._prompt_task
+        assert resumed == ["s1"] and ran == ["queued follow-up"]
+    else:
+        assert resumed == ran == []
+    assert mgr._db.count_pending_prompts("s1") == int(stopped)
+    assert not queued_recovery.owed(session)
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [True, False], ids=["explicit stop", "dormant"])
 async def test_a_restart_does_not_recover_a_queue_whose_session_was_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,

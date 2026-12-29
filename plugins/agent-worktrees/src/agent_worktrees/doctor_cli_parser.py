@@ -67,6 +67,12 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     add_doctor_arguments(sp)
     from . import orphaned_owner_repair
     orphaned_owner_repair.add_doctor_arguments(sp)
+    from . import session_cwd_guard
+    session_cwd_guard.add_doctor_arguments(sp)
+    from . import ownership_doctor
+    ownership_doctor.add_doctor_arguments(sp)
+    from . import closeout_reconcile
+    closeout_reconcile.add_doctor_arguments(sp)
     sp.add_argument(
         "--repair-machine-record", metavar="WORKTREE_ID",
         help="Read-only compatibility notice for retired machine-label repair; "

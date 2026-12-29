@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 from pathlib import Path
 import sqlite3
 import shutil
@@ -52,15 +53,23 @@ def test_native_interrupt_waits_for_original_consumption_before_its_one_grant(
     first = db.enqueue_live_message(consumer.session_id, "peer", "original", time.time())
     original = poll(client, body)
     assert original["id"] == first
-    assert client.post(PREFIX + "/begin", json=attempt(body, original)).json() == {"begin": True}
-    assert client.post(PREFIX + "/outcome", json=report(body, original, outcome)).status_code == 200
     response = client.post("/api/v1/live-sessions/native-a/messages", json={
         "sender": "peer", "body": "interrupt only after original consumption", "delivery": "interrupt",
     })
     assert response.status_code == 200, response.text
-    interrupted = poll(client, body)
+    pending = client.post(PREFIX + "/poll", json=current(body)).json()["messages"]
+    interrupted = next(message for message in pending if message["id"] == response.json()["message_id"])
+    assert client.post(PREFIX + "/begin", json=attempt(body, original)).json() == {"begin": True}
+    assert client.post(PREFIX + "/outcome", json=report(body, original, outcome)).status_code == 200
     blocked = client.post(PREFIX + "/begin", json=attempt(body, interrupted))
     assert blocked.status_code == 409 and "no abort or replay" in blocked.text
+    empty = client.post(PREFIX + "/poll", json={**current(body), "limit": 1})
+    assert empty.status_code == 200 and empty.json()["messages"] == []
+    next_id = db.enqueue_live_message(consumer.session_id, "peer", "ordinary follower", time.time())
+    for _ in range(2):
+        next_offer = client.post(PREFIX + "/poll", json={**current(body), "limit": 1})
+        assert next_offer.status_code == 200
+        assert [item["id"] for item in next_offer.json()["messages"]] == [next_id]
     observed = client.post(
         f"/api/v1/live-sessions/native-a/messages/{interrupted['id']}/delivery", json={"timeout": 0},
     ).json()
@@ -70,6 +79,9 @@ def test_native_interrupt_waits_for_original_consumption_before_its_one_grant(
     before = db.live_message_handoff_receipt(consumer.session_id, interrupted["id"])
     assert before is not None and before["handoff_started_at"] is None
     assert client.post(PREFIX + "/outcome", json=report(body, original, "consumed")).status_code == 200
+    released_offers = client.post(PREFIX + "/poll", json={**current(body), "limit": 1})
+    assert released_offers.status_code == 200
+    assert [item["id"] for item in released_offers.json()["messages"]] == [interrupted["id"]]
     released = client.post(
         f"/api/v1/live-sessions/native-a/messages/{interrupted['id']}/delivery", json={"timeout": 0},
     ).json()
@@ -104,6 +116,42 @@ def test_unversioned_native_poll_rejects_unsupported_interrupt_without_blocking_
     assert rejected["disposition"]["code"] == "unsupported_reader"
     original = db.execute_read("SELECT * FROM live_messages WHERE id=?", (interrupted_id,))[0]
     assert original["handoff_started_at"] is None and original["consumed_at"] is None
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_node_successor_submits_ordinary_input_behind_a_fenced_interrupt(
+    serving: Serving, tmp_path: Path,
+) -> None:
+    app, client, db, consumer = serving
+    _ready_native_delivery(app, consumer)
+    previous = native_enroll(client, replace(consumer, message_base=1))
+    original_id = db.enqueue_live_message(consumer.session_id, "peer", "previous input", time.time())
+    original = poll(client, previous)
+    assert original["id"] == original_id
+    response = client.post("/api/v1/live-sessions/native-a/messages", json={
+        "sender": "peer", "body": "do not interrupt unrelated input", "delivery": "interrupt",
+    })
+    assert response.is_success, response.text
+    interrupt_id = response.json()["message_id"]
+    offers = client.post(PREFIX + "/poll", json=current(previous)).json()["messages"]
+    old_interrupt = next(item for item in offers if item["id"] == interrupt_id)
+    assert client.post(PREFIX + "/begin", json=attempt(previous, original)).json() == {"begin": True}
+    assert client.post(PREFIX + "/outcome", json=report(previous, original, "sdk_accepted")).is_success
+    follower_id = db.enqueue_live_message(consumer.session_id, "peer", "ordinary follower", time.time())
+    effects, events = (tmp_path / name for name in ("sdk-effects.jsonl", "sdk-events.jsonl"))
+    code, calls, logs = consume(client, {
+        "sid": consumer.session_id, "cwd": str(tmp_path), "incarnation": "current-versioned-consumer",
+        "effects": str(effects), "events": str(events), "ticks": 2, "receivingApi": "native-sdk-v1",
+    })
+    assert code == 0 and effects.is_file(), logs
+    [send] = [json.loads(line) for line in effects.read_text().splitlines()]
+    assert "ordinary follower" in send["prompt"]
+    assert [call["body"]["message_id"] for call in calls if call["path"].endswith("/begin")] == [follower_id]
+    interrupt = db.live_message_handoff_receipt(consumer.session_id, interrupt_id)
+    assert interrupt is not None and interrupt["handoff_started_at"] is None
+    assert interrupt["handoff_id"] == old_interrupt["handoff_id"]
+    first = db.live_message_receipt(consumer.session_id, original_id)
+    assert first is not None and first["stage"] == "sdk_accepted" and first["consumed_at"] is None
 
 
 @pytest.mark.parametrize("kind,body", [

@@ -4,13 +4,18 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import re
+import subprocess
 import tempfile
+import time
 from typing import Any
+from urllib.parse import urlencode
 import zipfile
 
-from artifact_attestation import INDEX_NAME, _check
+from artifact_attestation import INDEX_NAME
+from artifact_source_build import PromotionArtifactError
 from candidate_qualification_receipt import (
     PACKET_FILES, canonical_digest, regular_bytes,
 )
@@ -24,6 +29,36 @@ from artifact_release_discovery import (
 )
 
 _SHA = re.compile(r"[0-9a-f]{40}")
+_UPLOAD_TIMEOUT = 120
+_UPLOAD_BACKOFF = 5
+_FRESH_RELEASE_SECONDS = 20 * 60
+_STATUS = re.compile(r"^HTTP/[0-9.]+ ([0-9]{3})\b")
+_RATE_LIMIT = re.compile(r"API rate limit|secondary rate limit", re.I)
+_RETRY_AFTER = re.compile(r"(?im)^\s*retry-after:\s*([0-9]{1,2})\s*$")
+
+
+def _upload_endpoint(repository: str, release: dict[str, Any]) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("invalid release evidence repository")
+    release_id = release.get("id")
+    if type(release_id) is not int or release_id <= 0:
+        raise ValueError("invalid release evidence ID")
+    endpoint = f"https://uploads.github.com/repos/{repository}/releases/{release_id}/assets"
+    if release.get("upload_url") != endpoint + "{?name,label}":
+        raise ValueError("release evidence upload URL does not match its repository and ID")
+    return endpoint
+
+
+def _fresh_release(release: dict[str, Any]) -> bool:
+    value = release.get("published_at")
+    if not isinstance(value, str):
+        return False
+    try:
+        published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - published).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age <= _FRESH_RELEASE_SECONDS
 
 
 def evidence_name(dev_sha: str, candidate_sha: str, digest: str) -> str:
@@ -124,6 +159,8 @@ def _publish_subjects(
 
     if tag != f"python-artifacts-{dev_sha}":
         raise ValueError("supplementary subjects have a different release owner")
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", name) for name in subjects):
+        raise ValueError("invalid supplementary asset name")
     digests = {name: hashlib.sha256(raw).hexdigest() for name, raw in subjects.items()}
     expected = {**readiness._expected(directory, index), **digests}
     release = readiness._read_release(repository, tag)
@@ -134,16 +171,63 @@ def _publish_subjects(
         raise ValueError("release code-artifact readiness changed before evidence publication")
     missing = [name for name in subjects if name not in assets]
     if missing:
+        endpoint = _upload_endpoint(repository, release)
         with tempfile.TemporaryDirectory(prefix="promotion-unit-evidence-") as temporary:
             for name in missing:
                 (Path(temporary) / name).write_bytes(subjects[name])
             # Resolve gh through the publisher at call time: it is the seam tests replace.
             gh = getattr(publisher, "_gh")
-            _check(gh([
-                "release", "upload", tag, "--repo", repository,
-                *(str(Path(temporary) / name) for name in missing),
-            ], timeout=120))
-        assets = readiness._assets(repository, release, expected)
+            allow_retry = True
+            while missing:
+                deadline = time.monotonic() + _UPLOAD_TIMEOUT
+                try:
+                    for name in missing:
+                        args = [
+                            "api", "--hostname", "github.com", "--include", "--method", "POST",
+                            "--header", "Content-Type: application/octet-stream",
+                            "--input", str(Path(temporary) / name),
+                            endpoint + "?" + urlencode({"name": name}),
+                        ]
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(args, _UPLOAD_TIMEOUT)
+                        upload = gh(args, timeout=remaining)
+                        if upload.returncode:
+                            break
+                    else:
+                        assets = readiness._assets(repository, release, expected)
+                        break
+                except subprocess.TimeoutExpired as error:
+                    failure: Exception = error
+                    delay = _UPLOAD_BACKOFF
+                else:
+                    failure = PromotionArtifactError(f"release evidence upload failed: {upload.stderr.strip()}")
+                    headers = upload.stdout.partition("\r\n\r\n")[0].partition("\n\n")[0]
+                    status_match = _STATUS.match(headers)
+                    status = int(status_match[1]) if status_match else None
+                    if status == 404 and _fresh_release(release):
+                        delay = _UPLOAD_BACKOFF
+                    elif status == 429 or status == 403 and _RATE_LIMIT.search(upload.stderr):
+                        match = _RETRY_AFTER.search(headers)
+                        delay = max(_UPLOAD_BACKOFF, int(match[1])) if match else 0
+                    else:
+                        raise failure
+                if 0 < delay <= 15:
+                    time.sleep(delay)
+                # An upload can finish on the server after the client loses its response.
+                fresh = readiness._read_release(repository, tag)
+                if (
+                    fresh is None or fresh["id"] != release["id"] or _upload_endpoint(repository, fresh) != endpoint
+                    or publisher._tag_commit(repository, tag) != dev_sha
+                ):
+                    raise ValueError("release evidence owner changed after an unconfirmed upload") from failure
+                assets = readiness._assets(repository, fresh, expected, pending_evidence=tuple(subjects))
+                if set(expected) - set(assets) - subjects.keys():
+                    raise ValueError("release code-artifact readiness changed after an unconfirmed upload") from failure
+                missing = [name for name in missing if name not in assets]
+                if missing and (not allow_retry or not 0 < delay <= 15):
+                    raise failure
+                allow_retry = False
     if assets.keys() != expected.keys():
         raise ValueError("release evidence or code-artifact publication is incomplete")
     publisher.verify_asset_downloads(repository, [

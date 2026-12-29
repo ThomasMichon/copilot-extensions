@@ -412,6 +412,9 @@ agent-vault show "API/OpenAI" -s
 agent-vault lock
 ```
 
+Passwords supplied to `add` or `set-password` must be single-line. For a
+multi-line value, use a single-line encoding or store it as an attachment.
+
 For API requests, let a supported authenticated CLI/MCP tool hold the credential.
 For generic gaps, use [URL-bound authenticated curl](docs/authenticated-http.md)
 with an owner-approved opt-in binding, never a manual token/header construction:
@@ -1183,7 +1186,7 @@ Set `VAULT_SUDO_ENTRY`; there is no default.
 
 - Plugin architecture: [`docs/architecture.md`](docs/architecture.md)
 - Usage skill: [`skills/agent-vault/SKILL.md`](skills/agent-vault/SKILL.md)
-- Setup skill: [`skills/agent-vault-setup/SKILL.md`](skills/agent-vault-setup/SKILL.md)
+- Setup skill: [`runbooks/agent-vault-setup/RUNBOOK.md`](runbooks/agent-vault-setup/RUNBOOK.md)
 - Native crypto qualification: [opt-in long-prefix recipe](tests/native/README.md), excluded from default test discovery.
 - Patterns referenced by the implementation: [`service-lifecycle-supervision`](../../docs/patterns/service-lifecycle-supervision.md), [`graceful-daemon-cutover`](../../docs/patterns/graceful-daemon-cutover.md), [`local-endpoint-discovery`](../../docs/patterns/local-endpoint-discovery.md), and [`service-transport`](../../docs/patterns/service-transport.md)
 

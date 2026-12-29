@@ -2202,11 +2202,19 @@ function Assert-OwnedBridgeTask {
     }
 }
 
-function Get-SchedulingPolicyTask {
-    param([string]$Policy)
+function Test-BridgeTaskDisabled {
+    param([Parameter(Mandatory=$false)]$Task)
+    if ($null -eq $Task) { return $false }
+    if ($Task.PSObject.Properties['State'] -and "$($Task.State)" -eq 'Disabled') { return $true }
+    return ($Task.PSObject.Properties['Settings'] -and $Task.Settings -and
+        $Task.Settings.PSObject.Properties['Enabled'] -and ($Task.Settings.Enabled -eq $false))
+}
+
+function Get-BridgeScheduledTask {
+    param([switch]$RequireModule)
     if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
-        if ($Policy -eq 'preserve') { return $null }
-        throw 'Cannot reconcile Bridge scheduling: ScheduledTasks module unavailable'
+        if ($RequireModule) { throw 'Cannot reconcile Bridge scheduling: ScheduledTasks module unavailable' }
+        return $null
     }
     try {
         return (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop)
@@ -2216,6 +2224,11 @@ function Get-SchedulingPolicyTask {
         }
         throw
     }
+}
+
+function Get-SchedulingPolicyTask {
+    param([string]$Policy)
+    return (Get-BridgeScheduledTask -RequireModule:($Policy -ne 'preserve'))
 }
 
 function Ensure-ScheduledTask {
@@ -2251,7 +2264,7 @@ function Ensure-ScheduledTask {
     if ($policy -eq 'absent') {
         if ($existing) {
             Assert-OwnedBridgeTask -Task $existing
-            if ($existing.State -eq 'Disabled') {
+            if (Test-BridgeTaskDisabled -Task $existing) {
                 throw 'Disabled Bridge task retains a startup hold; clear that intent explicitly before task retirement'
             }
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
@@ -2263,6 +2276,10 @@ function Ensure-ScheduledTask {
         $mode = if ($existing.Principal.LogonType -in @('S4U', 'Password')) {
             'headless boot'
         } else { 'at logon' }
+        if (Test-BridgeTaskDisabled -Task $existing) {
+            Write-Skip "Scheduled task present ($mode, disabled) -- left disabled; startup hold preserved"
+            return
+        }
         Write-Ok "Scheduled task present ($mode) -- left untouched (version updates never rewrite it; run 'install.ps1 provision' elevated to change/repair it)"
         return
     }
@@ -3199,6 +3216,10 @@ function Invoke-Install {
         Write-Ok 'Runtime ready; service restore and verification remain with the caller'
         return
     }
+    if (-not (Get-RunningProcess) -and (Test-BridgeTaskDisabled -Task (Get-BridgeScheduledTask))) {
+        Write-Skip "agent-bridge $SrcVersion runtime installed and selected; service start inhibited because scheduled task '$TaskName' is disabled (enable the task explicitly to start it)"
+        return
+    }
     $__ep = Get-ActiveEndpoint
     Write-Host "  API:         http://$($__ep.Bind):$($__ep.Port)"
 
@@ -3266,7 +3287,7 @@ function Invoke-Provision {
         $explicitNonInteractive = $NonInteractive -or $policyS4U -or
             ($env:AGENT_BRIDGE_NONINTERACTIVE -in @('1', 'true', 'yes', 'on'))
         $existing = Get-SchedulingPolicyTask -Policy 'enabled'
-        if ($existing -and $existing.State -eq 'Disabled') {
+        if (Test-BridgeTaskDisabled -Task $existing) {
             Write-Skip 'Bridge scheduled task is disabled; startup hold preserved'
             return
         }
@@ -3574,10 +3595,8 @@ function Invoke-Start {
         return
     }
 
-    $task = if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
-        Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    }
-    if ($task -and $task.State -eq 'Disabled') {
+    $task = Get-BridgeScheduledTask
+    if (Test-BridgeTaskDisabled -Task $task) {
         throw 'Bridge scheduled task is disabled; refusing direct-start fallback'
     }
 
@@ -3640,6 +3659,10 @@ function Invoke-Start {
             }
             Write-Warn 'agent-bridge did not become healthy within 30s via the scheduled task -- check agent-bridge-err.log'
             return
+        }
+        $recheckedTask = Get-BridgeScheduledTask
+        if (Test-BridgeTaskDisabled -Task $recheckedTask) {
+            throw 'Bridge scheduled task was disabled during startup wait; refusing direct-start fallback'
         }
         Write-Warn 'at-logon scheduled task did not yield a healthy daemon (no interactive session?) -- falling back to a direct start'
         Write-Warn '  For an always-on host reached over SSH, reinstall headless: install.ps1 update -NonInteractive'
@@ -4097,6 +4120,8 @@ function Invoke-Update {
     # Stop running instance first -- a rebuild/repair of the venv (below) must
     # not race a live bridge holding python.exe open.
     $wasRunning = (-not $NoService) -and (-not $activeForward) -and ($null -ne (Get-RunningProcess))
+    # A drain that loses its target does not turn a live update into a cold start.
+    $coldStart = -not $wasRunning
 
     # Thread B: the ZDD active/passive cutover is now the DEFAULT whenever a live
     # daemon is running -- activation always cuts over automatically (no opt-in).
@@ -4131,6 +4156,13 @@ function Invoke-Update {
     }
     if ($useCutover) {
         Write-Step 'Graceful cutover: building the new runtime; will cut over (no stop)'
+    }
+
+    if ($wasRunning -and -not $useCutover) {
+        $classicTask = Get-BridgeScheduledTask
+        if (Test-BridgeTaskDisabled -Task $classicTask) {
+            throw 'Bridge scheduled task is disabled; refusing classic stop-and-restart while service activation is inhibited'
+        }
     }
 
     # Snapshot the current healthy venv so a failed install can roll back to the
@@ -4269,6 +4301,7 @@ function Invoke-Update {
     # collapsed. The classic path just (re)starts -- the old daemon was already
     # stopped above. Launch via the `venv` link ($LinkPython) so the process
     # resolves through the junction (never a versions/<v> absolute).
+    $startInhibited = $false
     if ($activeForward) {
         Write-Step 'Forwarded host bridge route still active -- not starting a local daemon'
     }
@@ -4290,19 +4323,26 @@ function Invoke-Update {
         if ($RequireGracefulCutover) { Invoke-RequiredGracefulCutover }
         else { Invoke-RequiredGracefulCutover -Ordinary }
     } else {
-        if (Invoke-UpdateStart -Signature $predecessorSignature) {
+        $coldTask = if ($coldStart) { Get-BridgeScheduledTask }
+        if (Test-BridgeTaskDisabled -Task $coldTask) {
+            $startInhibited = $true
+            Write-Skip "agent-bridge $SrcVersion runtime built and selected; service start inhibited because scheduled task '$TaskName' is disabled (enable the task explicitly to start it)"
+        } elseif (Invoke-UpdateStart -Signature $predecessorSignature) {
             Confirm-ServingActivation -WaitSeconds 180
         }
     }
 
-    # Versioned layout: prune old version slots now that the new one is healthy
-    # and active, keeping current + the previous-good (rollback) + any live-pid-
-    # pinned slot (a daemon still draining mid-cutover). Best-effort.
+    # Versioned layout: prune old slots after selecting the new one and completing
+    # any required serving checks. Keep current, previous-good, and live-pinned slots.
     if ($VersionedRuntime) {
         Invoke-VersionedGc -KeepPrev $prevVersion
     }
 
-    Write-Ok 'Update complete'
+    if ($startInhibited) {
+        Write-Ok 'Update complete (runtime selected; service start inhibited by disabled scheduled task)'
+    } else {
+        Write-Ok 'Update complete'
+    }
     } finally {
         if (-not $NoService) { Clear-UpdateMarker }
     }

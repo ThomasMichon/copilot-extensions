@@ -1,9 +1,0 @@
-{
-  "comment": "supplementary: registration fields and repository manifest entries validate independently, so a malformed registration keeps its valid name and command claims",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

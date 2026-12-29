@@ -72,7 +72,7 @@ class Resolver:
         )
         self.observed_candidate = before
         rows = discussions(self.reader, iterations)
-        matches = [row for row in rows if row["id"] == self.thread]
+        matches = [row for row in rows if row.get("id") == self.thread]
         if len(matches) != 1:
             raise RemediationError("Selected discussion is unavailable")
         row = matches[0]

@@ -19,6 +19,12 @@ footprint selector and the root named by the Windows startup registration.
 Use `--url` only for an independently verified, explicitly chosen endpoint.
 Discovery does not change receipts, registrations, or the running coordinator.
 
+When `AGENT_DISPATCH_HOST` is unset, Windows startup and deployment bind to
+loopback for mirrored WSL networking, or the specific WSL adapter address for
+NAT. An explicit host still takes precedence. Source installation can replace
+a coordinator left on loopback by an earlier release if its process and other
+configuration match; it verifies the new coordinator at the resolved address.
+
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command
 override. Each approved root supplies the shared `.agent-telemetry` declaration.
@@ -26,7 +32,7 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 
 | Variables (`AGENT_DISPATCH_` prefix) | Type / default |
 |---|---|
-| `HOST`, `PORT` | String/integer; `127.0.0.1` / 9847 |
+| `HOST`, `PORT` | String/integer; Windows bind as described above, otherwise `127.0.0.1` / 9847 |
 | `DB` | Path; installation-owned `tasks.db` |
 | `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; never source portable YAML |
 | `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | On-demand credential command; never fetched by unrelated configuration reads. The coordinator never fetches `CONTROL_TOKEN_COMMAND` at startup: it resolves on first use in a background fetch that no request waits on, caches only success, retries failures after a bounded backoff, and answers control requests with a retryable `503` while unavailable |

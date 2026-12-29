@@ -35,6 +35,7 @@ from .footprint_migration_receipt import (
 
 SUITE_NAME = ".copilot-extensions"
 JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal"
+RECONCILED_JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal.reconciled"
 
 APPLICATIONS = (
     "fleet-manager", "agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
@@ -200,6 +201,12 @@ class StateMap:
 
     def new_roots(self) -> list[Path]:
         return _unique(root.new for root in self.roots)
+
+    def root_keys(self) -> set[tuple[str, str, str]]:
+        return {
+            (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
+            for root in self.roots
+        }
 
 
 def _unique(paths: Any) -> list[Path]:
@@ -445,6 +452,13 @@ def staged_apps(home: Path) -> list[dict[str, Any]]:
     return result
 
 
+def supported_journal(journal: dict[str, Any]) -> bool:
+    schema, version = journal.get("schema"), journal.get("version", 1)
+    return type(version) is int and (schema, version) in (
+        (JOURNAL_SCHEMA, 1), (RECONCILED_JOURNAL_SCHEMA, 2),
+    )
+
+
 def read_journals(home: Path) -> list[dict[str, Any]]:
     """Every journal, oldest first; an unreadable journal raises rather than vanishing.
 
@@ -466,7 +480,7 @@ def read_journals(home: Path) -> list[dict[str, Any]]:
         value = json.loads(text)
         if (
             not isinstance(value, dict)
-            or value.get("schema") != JOURNAL_SCHEMA
+            or not supported_journal(value)
             or value.get("migrationId") != directory.name
         ):
             raise ValueError(f"unrecognized footprint migration journal: {path}")
@@ -511,14 +525,17 @@ def forward_pairs(
     return pairs
 
 
-def _known(home: Path) -> set[str]:
+def _known(home: Path, state: StateMap) -> set[str]:
     """Paths an earlier journal owns: every source, and targets whose copy completed.
 
     A planned target is owned only once its copy finished, so a foreign file that
     later appears where a failed copy never wrote is not mistaken for migrated state.
     """
+    from .footprint_reconciliation_records import owned_targets
+
     known: set[str] = set()
     for journal in read_journals(home):
+        known.update(_key(path) for path in owned_targets(journal, state))
         migration_id = journal.get("migrationId")
         done = _completed(migration_dir(home, migration_id)) if isinstance(
             migration_id, str
@@ -628,7 +645,7 @@ def _admitted(state: StateMap, target: Path) -> bool:
 
 def foreign_state(home: Path, state: StateMap) -> list[str]:
     """New-side state files that no earlier journal of this migration accounts for."""
-    known = _known(home)
+    known = _known(home, state)
     return sorted({str(path) for _root, _rel, path in _new_side(state) if _key(path) not in known})
 
 
@@ -657,7 +674,7 @@ def copy_forward(
     existing = [path for _root, _rel, path in _new_side(state, skipped)]
     # Checked again here, after quiesce: a file that appeared at any new-side path
     # since preflight, a planned target included, is never overwritten or moved.
-    known = _known(home)
+    known = _known(home, state)
     unknown = [str(path) for path in existing if _key(path) not in known]
     if unknown:
         raise RuntimeError(f"new side holds state no journal accounts for: {unknown[:20]}")
@@ -782,6 +799,15 @@ def _root_of(entry: dict[str, Any], side: str) -> Path:
     return Path(value) if isinstance(value, str) else Path(entry[side]).parent
 
 
+def reconciled_digest(applied: dict[str, Any], legacy: Path, selected: Path) -> str | None:
+    rows = applied.get("reconciled")
+    row = rows.get(str(legacy)) if isinstance(rows, dict) else None
+    if not isinstance(row, dict) or row.get("selected") != str(selected):
+        return None
+    digest = row.get("sha256")
+    return digest if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) else None
+
+
 def copy_back(
     home: Path, state: StateMap, applied: dict[str, Any], journal: dict[str, Any],
     tick: Callable[[], None] = lambda: None,
@@ -794,6 +820,7 @@ def copy_back(
     present: list[dict[str, Any]] = []
     deleted: list[str] = []
     skipped: list[str] = []
+    conflicts: list[str] = []
     for entry in applied.get("entries", []):
         target, legacy = Path(entry["target"]), Path(entry["source"])
         if not _admitted(state, target):
@@ -808,17 +835,23 @@ def copy_back(
             deleted.append(str(target))
             continue
         present.append(entry)
-        changed, mine = _changed(entry), earlier.get(_key(legacy), set())
-        current = sha256(legacy) if (changed or mine) and legacy.is_file() else None
+        reconciled = reconciled_digest(applied, legacy, target) if entry.get("kind") == "file" else None
+        changed, mine = _changed(entry, reconciled), earlier.get(_key(legacy), set())
+        current = sha256(legacy) if (reconciled or changed or mine) and legacy.is_file() else None
         # Legacy still holding a failed rollback's write is refreshed even when the
         # new side has since returned to its applied content.
-        if changed or (current is not None and current in mine):
+        if changed or (reconciled is not None and current != reconciled) or (current is not None and current in mine):
+            if (reconciled is not None and current == reconciled and sha256(target) == reconciled
+                    and first_indirect(_root_of(entry, "source").parent, legacy) is None):
+                continue
             # A legacy file changed since apply is kept in the journal, not overwritten.
             # A commit still in a legacy database's log leaves the main file's hash unchanged.
             moved = current is not None and (
-                current != entry.get("sha256Before")
+                current != (reconciled or entry.get("sha256Before"))
                 or (entry.get("kind") == "sqlite" and _pending_log(legacy))
             )
+            if moved and reconciled is not None:
+                conflicts.append(str(legacy))
             pairs.append((
                 "changed", target, legacy, _root_of(entry, "target"), _root_of(entry, "source"),
                 moved,
@@ -826,7 +859,19 @@ def copy_back(
     linked = len(skipped)
     for root, rel, path in _new_side(state, skipped):
         if _key(path) not in recorded:
-            pairs.append(("created", path, root.legacy.joinpath(*rel), root.new, root.legacy, True))
+            legacy = root.legacy.joinpath(*rel)
+            reconciled = reconciled_digest(applied, legacy, path)
+            moved = True
+            if (reconciled is not None and legacy.is_file()
+                    and first_indirect(root.legacy.parent, legacy) is None):
+                moved = sha256(legacy) != reconciled
+                if not moved and sha256(path) == reconciled:
+                    present.append({"source": str(legacy), "target": str(path),
+                                    "sourceRoot": str(root.legacy), "targetRoot": str(root.new)})
+                    continue
+                if moved:
+                    conflicts.append(str(legacy))
+            pairs.append(("created", path, legacy, root.new, root.legacy, moved))
     _refuse_indirect_targets([(pair[4], pair[2]) for pair in pairs])
     journal["entries"] = [
         {"change": change, "source": str(source), "target": str(target),
@@ -836,6 +881,8 @@ def copy_back(
     journal["revertsMigrationId"] = applied["migrationId"]
     # A file deleted on the new side is reported, never deleted from legacy.
     journal["deletedOnNew"] = deleted
+    if conflicts:
+        journal["lateWriteConflicts"] = sorted(conflicts)
     journal["skippedIndirect"] = sorted(set(skipped))
     journal["state"] = "copying"
     write_journal(home, journal)
@@ -893,14 +940,14 @@ def verify(journal: dict[str, Any]) -> list[str]:
     return [entry["target"] for entry in journal.get("entries", []) if _changed(entry)]
 
 
-def _changed(entry: dict[str, Any]) -> bool:
+def _changed(entry: dict[str, Any], baseline: str | None = None) -> bool:
     target = Path(entry["target"])
     if not target.is_file():
         return True
     # Committed pages still in a database log are changes the main file does not show.
     if entry.get("kind") == "sqlite" and _pending_log(target):
         return True
-    return sha256(target) != entry.get("sha256After")
+    return sha256(target) != (baseline if baseline is not None else entry.get("sha256After"))
 
 
 def _pending_log(path: Path) -> bool:

@@ -67,8 +67,13 @@ adding signal. At the start of each recurring cycle:
 5. **Execute the continuous round-robin rotation pass (when granted).** Under a
    recorded round-robin / planned-lifecycle grant, check vacated or below-cap
    host slots on every recurring tick: process verified-clean `parked-closeout`
-   candidates (under closeout authorization, after checking `git stash list`
-   and claimed child worktrees), cycle clean idle merged or externally-waiting
+   candidates (verified merged worktrees with zero open follow-ups may be
+   finalized and removed through the native, non-forced operation without a
+   separate operator approval after verifying PR/effort disposition, claims,
+   pairs, history/artifacts, liveness, retention, exact cleanup scope,
+   `git stash list`, claimed child worktrees, and explicit holds; unmerged,
+   uncertain, unused, conversation-only, and forced removals still require
+   explicit operator authorization), cycle clean idle merged or externally-waiting
    headed sessions out via graceful `/exit` (retaining `required_wait` or
    `productive_wait` ledger records) and explicitly retire finished headless
    burst/triage ACP sessions, and rotate the next qualified dormant or
@@ -177,6 +182,19 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   text and thread exit criteria) on demand. Delegate deeper investigation of
   flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
   into the coordinator's context.
+
+**The ledger tracks steward prose; core services own fresh runtime state.**
+Keep `fleet-steward-ledger` focused on steward prose and governance — themes,
+root goals, next steps, analyzed dependencies, blocking info, grants/holds,
+threads, and steers — rather than reimplementing mechanical process/turn/mux
+state tracking. All idle, turn, live, status, and mux readings come fresh from
+`agent-worktrees` and `agent-bridge` (requiring current core-service liveness
+evidence separately from busy state, never equating mux or cache presence with
+busy or live work, and using read-only mux scanning when turn state is unset or
+in doubt). Consumer adapters should carry only assertiveness
+overrides (such as drive posture, standing grants/holds, and capacity bounds)
+and venue-specific inventory (such as extra hosts or services to manage), not
+custom state management duplicating these defaults.
 
 **The ledger is an index and working cache, not an authoritative override of
 live state.** Rank eligible `required_wait`, `parked-closeout`, and

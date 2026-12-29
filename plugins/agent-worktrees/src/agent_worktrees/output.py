@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -74,31 +75,72 @@ def _human(message: str, state: str | None = None) -> bool:
 #: Envelope schema version for :func:`_json_output`'s versioned JSON mode.
 _JSON_SCHEMA_VERSION = 1
 
+#: Maximum bytes passed to a single ``os.write(1, ...)`` call.
+#: Staying at or below 16 KiB avoids Windows console/ConPTY/CRT single-write
+#: buffer ceilings (which can surface as ``OSError: [Errno 22]`` on large
+#: payloads) while keeping syscall overhead negligible for big JSON envelopes.
+_STDOUT_WRITE_CHUNK_BYTES = 16384
 
-def write_real_stdout(payload: str) -> None:
+
+def _utf8_chunk_end(data: bytes, start: int, max_bytes: int) -> int:
+    """Return an end index in ``(start, len(data)]`` that avoids splitting a
+    UTF-8 codepoint across ``os.write`` chunks whenever possible."""
+    total = len(data)
+    limit = min(start + max(1, max_bytes), total)
+    if limit >= total:
+        return total
+    end = limit
+    while end > start and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return end if end > start else limit
+
+
+def write_real_stdout(payload: str, *, read_only: bool = False) -> None:
     """Write *payload* once to the real stdout, never replaying on failure.
 
     :func:`capture_json_output` swaps ``sys.__stdout__`` for an in-memory
     :class:`io.StringIO`; write straight to that (no OS handle involved, so
     nothing can be partially delivered). Otherwise write directly to the
-    real OS fd 1 -- bypassing ``sys.__stdout__``'s buffered TextIOWrapper
-    (and its separate ``flush()`` step) entirely, so a transient console/
-    handle fault (observed on Windows as ``OSError`` 22) can never leave an
-    indeterminate amount already delivered that a retry would then
-    duplicate. A write failure here is unrecoverable; report it clearly
-    instead of an unhandled traceback.
+    real OS fd 1 in bounded UTF-8-aligned chunks -- bypassing
+    ``sys.__stdout__``'s buffered TextIOWrapper (and its separate ``flush()``
+    step) while handling POSIX/Windows short writes and avoiding oversized
+    single writes that fail with ``OSError`` 22 on Windows console/SSH
+    handles. Already-delivered bytes are never replayed; any write error
+    reports clearly to stderr (including incomplete-output status when bytes
+    were already emitted) and exits non-zero. The failure does not establish
+    the operation's outcome; opt in to direct retry guidance only for a
+    proven read-only command.
     """
     stream = sys.__stdout__
     if isinstance(stream, io.StringIO):
         stream.write(payload)
         return
+    raw = payload.encode("utf-8", errors="replace")
+    total = len(raw)
+    written = 0
     try:
-        os.write(1, payload.encode("utf-8", errors="replace"))
+        while written < total:
+            end = _utf8_chunk_end(raw, written, _STDOUT_WRITE_CHUNK_BYTES)
+            chunk = raw[written:end]
+            count = os.write(1, chunk)
+            if count <= 0 or count > len(chunk):
+                raise OSError(
+                    errno.EIO,
+                    f"invalid stdout write byte count ({count} for {len(chunk)} bytes)",
+                )
+            written += count
     except OSError as exc:
+        detail = "; emitted output is incomplete" if written else ""
+        recovery = (
+            "Retry this read-only command in a fresh terminal."
+            if read_only else
+            "A known read-only command can be retried in a fresh terminal. "
+            "Otherwise, the operation may already have taken effect: inspect "
+            "or reconcile the original result or receipt before any retry."
+        )
         print(
-            f"agent-worktrees: could not write to stdout ({exc}). This "
-            "terminal's stdout handle appears to be broken; close it and "
-            "retry in a fresh terminal.",
+            f"agent-worktrees: stdout write failed after {written} of {total} bytes "
+            f"({exc}){detail}. The stdout handle appears to be broken. {recovery}",
             file=sys.stderr,
         )
         raise SystemExit(1) from exc
@@ -126,13 +168,17 @@ def with_launch_trace_support(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "launch": decorated} if isinstance(nested, dict) else decorated
 
 
-def _json_output(data: dict[str, Any]) -> None:
+def _json_output(data: dict[str, Any], *, read_only: bool = False) -> None:
     """Write a versioned JSON envelope to the real stdout.
 
     Always writes to ``sys.__stdout__`` so it works inside
     :func:`stdout_to_stderr` blocks.
     """
-    write_real_stdout(json_output_text(with_launch_trace_support(data)))
+    text = json_output_text(with_launch_trace_support(data))
+    if read_only:
+        write_real_stdout(text, read_only=True)
+    else:
+        write_real_stdout(text)
 
 
 def _json_error(message: str, exit_code: int = 1) -> int:

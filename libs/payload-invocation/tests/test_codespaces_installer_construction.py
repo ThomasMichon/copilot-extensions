@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from typing import TypedDict
 
 import pytest
 
@@ -43,6 +45,50 @@ def _run(seed: Seed, shell: str, program: str, *, cwd: Path | None = None) -> su
         command, capture_output=True, text=True, env=seed.env,
         cwd=cwd or seed.root.parent, timeout=40, creationflags=support.FLAGS,
     )
+
+
+class CandidateFiles(TypedDict):
+    logical_bytes: int
+    allocated_bytes: int | None
+
+
+def measure_candidate_files(root: Path) -> CandidateFiles:
+    """Count regular-file allocations once per inode, without following venv symlinks."""
+    seen: set[tuple[int, int]] = set()
+    logical = 0
+    allocated: int | None = 0 if os.name == "posix" else None
+    for path in root.rglob("*"):
+        info = path.lstat()
+        identity = (info.st_dev, info.st_ino)
+        if not stat.S_ISREG(info.st_mode) or identity in seen:
+            continue
+        seen.add(identity)
+        logical += info.st_size
+        if allocated is not None:
+            blocks = getattr(info, "st_blocks", None)
+            allocated = allocated + blocks * 512 if blocks is not None else None
+    return {"logical_bytes": logical, "allocated_bytes": allocated}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX inode and allocation accounting")
+def test_candidate_file_measurement_counts_hardlinks_but_not_symlink_targets(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    source = candidate / "owned"
+    source.write_bytes(b"sample")
+    (candidate / "hardlink").hardlink_to(source)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"not part of the candidate")
+    (candidate / "symlink").symlink_to(outside)
+
+    blocks = getattr(source.stat(), "st_blocks", None)
+    assert type(blocks) is int
+    assert measure_candidate_files(candidate) == {
+        "logical_bytes": len(b"sample"),
+        "allocated_bytes": blocks * 512,
+    }
 
 
 @pytest.mark.parametrize("shell", support.HOSTS)

@@ -151,6 +151,16 @@ def _assume_interactive_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_is_noninteractive_invocation", lambda: False)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_hook_ancestry(monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[int]]:
+    """Do not inherit the process chain of the CLI running pytest."""
+    from agent_worktrees import session_liveness
+
+    probe = session_liveness._current_process_ancestors
+    monkeypatch.setattr(session_liveness, "_current_process_ancestors", lambda: [])
+    return probe
+
+
 # ---------------------------------------------------------------------------
 # Headless subprocess launches (Windows) -- keep the suite from flashing windows.
 #

@@ -20,6 +20,7 @@ from _footprint_migration_fixtures import (
     run,
     selector,
     tree,
+    write,
 )
 
 from worktree_manager import application_footprints as footprints
@@ -456,6 +457,35 @@ def test_without_a_raised_fence_no_registered_waiter_is_excused(home: Path) -> N
     assert [entry["pid"] for entry in result["processes"]["holders"]] == [4300]
 
 
+@pytest.mark.parametrize("kind", ["unreadable", "invalid-text", "invalid-pid"])
+def test_plan_and_status_report_fence_failure_without_changing_it(home: Path, kind: str) -> None:
+    legacy_profile(home)
+    path = follow.folder(home) / "fence"
+    payload = "invalid fence" if kind == "invalid-text" else "9999999999 9999999999 m-1"
+    if kind == "unreadable":
+        path.mkdir(parents=True)
+    else:
+        path.parent.mkdir(parents=True)
+        path.write_text(payload, encoding="ascii")
+
+    report = run(migration.plan, home, FakeSteps(home), enumerator=_fake())
+    status = detaching.status(home, enumerator=_fake())
+
+    assert not report["ready"]
+    assert report["writeFence"] == status["writeFence"]
+    state = kind.split("-")[0]
+    assert report["writeFence"]["state"] == state
+    assert report["writeFence"]["path"] == str(path)
+    assert any(r["reason"] == f"fence-{state}" for r in report["refusals"])
+    if kind == "unreadable":
+        assert report["writeFence"]["error"] and path.is_dir()
+    else:
+        assert path.read_text("ascii") == payload
+        if kind == "invalid-pid":
+            assert report["writeFence"]["error"] == "unsupported fence owner PID"
+            assert follow.fence_active(home)
+
+
 def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> None:
     # A hook running a payload script under a PATH interpreter names no migrated
     # root; the lease it took before reading the fence makes it a holder unless it
@@ -489,9 +519,48 @@ def test_a_leased_writer_under_a_shared_interpreter_is_a_holder(home: Path) -> N
     assert sorted(os.listdir(leases)) == names
 
 
+def test_plan_refuses_an_unreadable_writer_lease_directory(home: Path) -> None:
+    legacy_profile(home)
+    directory = follow.writers_folder(home)
+    write(directory, "not a directory\n")
+
+    report = run(migration.plan, home, FakeSteps(home), enumerator=_fake())
+
+    assert not report["ready"]
+    assert report["processes"] is None
+    assert any(r["reason"] == "writer-lease-scan-failed" for r in report["refusals"])
+    assert directory.read_text(encoding="utf-8") == "not a directory\n"
+
+
+def test_a_writer_lease_scan_failure_during_drain_stops_before_copy(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    directory = follow.writers_folder(home)
+    directory.mkdir(parents=True)
+    original = os.listdir
+
+    def listdir(path: Any = ".") -> list[str]:
+        if path == directory and follow.fence_active(home):
+            raise PermissionError("fixture cannot read leases")
+        return original(path)
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
+    monkeypatch.setattr(os, "listdir", listdir)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps, enumerator=_fake())
+
+    assert result["outcome"] == "stopped-before-copy"
+    assert result["reason"] == "writer-lease-scan-failed"
+    assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
+    assert migration.read_selector(home) == "legacy"
+    assert not follow.fence_active(home)
+
+
 def test_a_migration_drains_leased_writers_and_prunes_only_exited_leases(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Synthetic-Footprint-Test")
     legacy_profile(home)
     python = home / "tools" / "python.exe"
     leases = follow.writers_folder(home)

@@ -168,6 +168,10 @@ def _auth_token_for_account(data: object, account: str) -> str | None:
     return token or None
 
 
+if TYPE_CHECKING:
+    from .copilot_cli_login_state import HostCopilotLoginDiagnosis
+
+
 def host_copilot_cli_token(
     account: str, config_path: Path | str | None = None
 ) -> str | None:
@@ -175,40 +179,37 @@ def host_copilot_cli_token(
     Copilot CLI login (``~/.copilot/config.json``'s ``authTokens``, falling
     back to Windows Credential Manager when no explicit config path is pinned).
     """
+    from .copilot_cli_login_state import copilot_cli_config_is_pinned
+
     path = Path(config_path) if config_path is not None else copilot_cli_config_path()
     try:
         raw = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         raw = ""
-    if raw:
-        cleaned = "\n".join(line for line in raw.splitlines() if not line.strip().startswith("//"))
-        try:
-            token = _auth_token_for_account(json.loads(cleaned), account)
-        except json.JSONDecodeError:
-            token = None
-        if token:
-            return token
-    if config_path is not None or os.environ.get("AGENT_CONTAINERS_COPILOT_CLI_CONFIG"):
+    if raw and (token := copilot_cli_token_from_json_text(account, raw)):
+        return token
+    if copilot_cli_config_is_pinned(config_path):
         return None
     from ._copilot_keyring import windows_copilot_cli_token
     return windows_copilot_cli_token(account)
 
 
-def copilot_cli_account_missing_hint(account: str, container_name: str) -> str:
-    """Shared guidance string for a missing ``copilot_cli_account`` login.
+def diagnose_host_copilot_cli_login(
+    account: str, config_path: Path | str | None = None,
+) -> HostCopilotLoginDiagnosis:
+    """Explain a failed token lookup without querying the credential store again."""
+    from .copilot_cli_login_state import diagnose_host_copilot_cli_login as _diagnose
 
-    Used by every launch site that fails (closed or soft) when
-    ``copilot_cli_account`` is configured but :func:`host_copilot_cli_token`
-    found nothing -- keeps the three call sites' messages identical and out
-    of their own line-count budget.
-    """
-    return (
-        f"copilot_cli_account is set to '{account}' but no matching Copilot "
-        f"CLI login was found on this host -- run `copilot login` as "
-        f"{account} on this host, or `agent-containers copilot-login "
-        f"{container_name} --account {account}` to bootstrap one via "
-        "device-code auth inside the container"
-    )
+    return _diagnose(account, config_path, default_config_path=copilot_cli_config_path())
+
+
+def copilot_cli_account_missing_hint(
+    account: str, container_name: str, *, diagnosis: HostCopilotLoginDiagnosis | None = None,
+) -> str:
+    """Shared launch guidance when no token was found for the configured account."""
+    from .copilot_cli_login_state import copilot_cli_account_missing_hint as _hint
+
+    return _hint(account, container_name, diagnosis=diagnosis)
 
 
 def resolve_copilot_cli_token_or_raise(
@@ -229,7 +230,8 @@ def resolve_copilot_cli_token_or_raise(
         return None
     token = host_copilot_cli_token(account)
     if not token:
-        raise RuntimeError(copilot_cli_account_missing_hint(account, container_name))
+        diagnosis = diagnose_host_copilot_cli_login(account)
+        raise RuntimeError(copilot_cli_account_missing_hint(account, container_name, diagnosis=diagnosis))
     return token
 
 
@@ -242,11 +244,10 @@ def copilot_cli_token_from_json_text(account: str, raw: str) -> str | None:
     CONTAINER's own freshly-logged-in config.json via ``docker exec``, not a
     local file.
     """
-    cleaned = "\n".join(
-        line for line in raw.splitlines() if not line.strip().startswith("//")
-    )
+    from .copilot_cli_login_state import parse_copilot_cli_config
+
     try:
-        data = json.loads(cleaned)
+        data = parse_copilot_cli_config(raw)
     except json.JSONDecodeError:
         return None
     return _auth_token_for_account(data, account)
