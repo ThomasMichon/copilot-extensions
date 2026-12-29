@@ -248,7 +248,14 @@ def register_steering_commands(sub: Any) -> None:
     cs.add_argument("--worktree", help="override the resolved worktree id")
     cs.set_defaults(func=_core()._cmd_card_set)
 
-    ch = csub.add_parser("show", help="show a task's current card + its steer inbox")
+    from .cli_help_examples import CARD_SHOW_HELP_EPILOG
+
+    ch = csub.add_parser(
+        "show",
+        help="show a task's current card + its steer inbox",
+        epilog=CARD_SHOW_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ch.add_argument("task_id")
     ch.set_defaults(func=_core()._cmd_card_show)
 
