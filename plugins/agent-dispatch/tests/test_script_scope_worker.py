@@ -31,6 +31,42 @@ from tests.test_supervisor import QueueBackedClient
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup receipts")
 
 
+def test_lane_runner_requalifies_after_environment_and_executable_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = tmp_path / "systemd-run"
+    runner.write_text("first", encoding="ascii")
+    runner.chmod(0o700)
+    calls: list[str] = []
+    monkeypatch.setattr(linux_daemon_scope, "caller_unit", lambda: "fixture.service")
+
+    def version(path: str, env: dict[str, str], *, cwd: str) -> int:
+        assert path == str(runner) and cwd == str(tmp_path)
+        calls.append(env.get("LANG", ""))
+        return 254 if runner.read_text(encoding="ascii") == "first" else 253
+
+    monkeypatch.setattr(linux_daemon_scope, "runner_version", version)
+    qualification = linux_daemon_scope.RunnerQualification()
+    env = {"PATH": str(tmp_path)}
+
+    def argv(instance: str) -> list[str]:
+        return linux_daemon_scope.scope_command(
+            ["fixture-worker"], instance, env, cwd=str(tmp_path), qualification=qualification,
+        )
+
+    assert "--unit=agent-daemon-first.scope" in argv("first")
+    assert "--unit=agent-daemon-second.scope" in argv("second")
+    assert calls == [""]
+    env["LANG"] = "C"
+    assert "--expand-environment=no" in argv("third")
+    replacement = tmp_path / "new-runner"
+    replacement.write_text("second", encoding="ascii")
+    replacement.chmod(0o700)
+    replacement.replace(runner)
+    assert "--expand-environment=no" not in argv("fourth")
+    assert calls == ["", "C", "C"]
+
+
 @pytest.mark.parametrize("admitted", [True, False])
 def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,

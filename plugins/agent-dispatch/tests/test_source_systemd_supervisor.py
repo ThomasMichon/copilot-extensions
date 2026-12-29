@@ -167,7 +167,7 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
 @pytest.mark.parametrize(
     "after_wait", [
         "permit", "generation", "operator", "unit", "expiry", "staged-release", "between-reads",
-        "standing-marker", "during-inspection",
+        "standing-marker", "during-inspection", "first-observation", "open-race",
     ],
 )
 def test_finite_maintenance_wait_and_exact_readmission(
@@ -200,6 +200,20 @@ def test_finite_maintenance_wait_and_exact_readmission(
     inspect_maintenance = getattr(_installation_context, "_maintenance_inspection", None)
     assert callable(inspect_maintenance)
 
+    def release_records() -> None:
+        notice_path.unlink()
+        marker.unlink()
+        notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+
+    real_open = os.open
+
+    def open_record(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int,
+                    mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if after_wait == "open-race" and clock == 31 and path == notice_path and marker.exists():
+            release_records()
+            raise FileNotFoundError(path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
     def observe(path: Path) -> tuple[bytes, os.stat_result] | None:
         original = read_record(path)
         if clock == 31 and path == marker and original is not None:
@@ -211,10 +225,8 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return original
 
     def inspect(**kwargs: object) -> object:
-        if after_wait == "during-inspection" and clock == 31 and marker.exists():
-            notice_path.unlink()
-            marker.unlink()
-            notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+        if (after_wait, clock) in {("during-inspection", 31), ("first-observation", 0)}:
+            release_records()
         return inspect_maintenance(**kwargs)
 
     def sleep(delay: float) -> None:
@@ -222,7 +234,10 @@ def test_finite_maintenance_wait_and_exact_readmission(
         assert not starts
         waits.append(delay)
         clock += delay
-        if after_wait in {"between-reads", "standing-marker", "during-inspection"}:
+        if after_wait in {
+            "between-reads", "standing-marker", "during-inspection", "first-observation",
+            "open-race",
+        }:
             return
         if after_wait == "staged-release":
             if clock == 31:
@@ -250,6 +265,7 @@ def test_finite_maintenance_wait_and_exact_readmission(
 
     monkeypatch.setattr(source_systemd_hold, "await_release", fake_wait)
     monkeypatch.setattr(source_systemd_hold, "_read", observe)
+    monkeypatch.setattr(os, "open", open_record)
     monkeypatch.setattr(_installation_context, "_maintenance_inspection", inspect)
     monkeypatch.setattr(source_start, "require_selected_source", lambda: active_root)
     monkeypatch.setattr(supervise_cli, "_cmd_supervise", launch)
@@ -262,19 +278,24 @@ def test_finite_maintenance_wait_and_exact_readmission(
         supervisor_native_lifecycle, "native_restart_unit",
         lambda: None if after_wait == "unit" else native._scoped_names(root, "alpha")[1],
     )
-    admitted = after_wait in {"permit", "staged-release", "between-reads", "during-inspection"}
+    retry_cases = {"between-reads", "during-inspection", "first-observation", "open-race"}
+    admitted = after_wait in retry_cases | {"permit", "staged-release"}
     assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (0 if admitted else 78)
     if after_wait == "standing-marker":
         assert waits == [1, 2, 4, 8, 16] and marker.is_file() and not starts
+        return
+    if after_wait in retry_cases:
+        expected = [] if after_wait == "first-observation" else [1, 2, 4, 8, 16]
+        assert waits == [*expected, 0.1] and starts == [True]
         return
     assert waits[:6] == [1, 2, 4, 8, 16, 30]
     assert waits[6:] == ([29] if after_wait == "expiry" else [])
     assert starts == ([True] if admitted else [])
 
 
-@pytest.mark.parametrize("outcome", ["released", "foreign", "wait-budget"])
+@pytest.mark.parametrize("outcome", ["released", "foreign", "wait-budget", "final-stat"])
 def test_migration_retry_requires_exact_local_inode_and_owner(
-    selected: tuple[Path, Path], outcome: str,
+    selected: tuple[Path, Path], outcome: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_procutil._daemon_instance_identity import birth_identity
 
@@ -298,6 +319,18 @@ def test_migration_retry_requires_exact_local_inode_and_owner(
         "scope": scope if outcome != "foreign" else "not-local",
     }))
     waits: list[float] = []
+    owned = source_systemd_hold._owned
+    reads = 0
+
+    def stat_record(path: Path) -> os.stat_result:
+        nonlocal reads
+        if path == fence:
+            reads += 1
+            if outcome == "final-stat" and reads == 3:
+                fence.unlink()
+        return owned(path)
+
+    monkeypatch.setattr(source_systemd_hold, "_owned", stat_record)
 
     def sleep(delay: float) -> None:
         waits.append(delay)
@@ -312,6 +345,8 @@ def test_migration_retry_requires_exact_local_inode_and_owner(
 
     if outcome == "released":
         assert admit() and waits == [1]
+    elif outcome == "final-stat":
+        assert admit() and waits == [0.1] and not fence.exists()
     elif outcome == "foreign":
         with pytest.raises(ValueError, match="matching live owner"):
             admit()

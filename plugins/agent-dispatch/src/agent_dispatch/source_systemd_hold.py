@@ -19,11 +19,21 @@ from typing import Any
 _RECORD_LIMIT = 8192
 _MAX_WAIT = 3600.0
 _MAX_BACKOFF = 30.0
+_SNAPSHOT_WAIT = 3.0
 _FENCE_RECORD = re.compile(rb"([1-9][0-9]{0,9}) ([0-9]{1,19}) ([!-~]{1,256})\n")
 
 
 class _ReleaseInProgress(ValueError):
-    pass
+    def __init__(
+        self, *, maintenance: bool = True, owner: tuple[str, str] | None = None,
+    ) -> None:
+        super().__init__("hold records changed during observation")
+        self.maintenance = maintenance
+        self.owner = owner
+
+
+def _changing(path: Path) -> _ReleaseInProgress:
+    return _ReleaseInProgress(maintenance=path.name in {"maintenance", "maintenance.json"})
 
 
 @dataclass(frozen=True)
@@ -50,13 +60,19 @@ def _read(path: Path) -> tuple[bytes, os.stat_result] | None:
         info = _owned(path)
     except FileNotFoundError:
         return None
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("hold record changed while opening")
-        raw = stream.read(_RECORD_LIMIT + 1)
-    if len(raw) > _RECORD_LIMIT or not os.path.samestat(info, _owned(path)):
-        raise ValueError("hold record changed while reading")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise _changing(path)
+            raw = stream.read(_RECORD_LIMIT + 1)
+        after = _owned(path)
+    except FileNotFoundError as error:
+        raise _changing(path) from error
+    if len(raw) > _RECORD_LIMIT:
+        raise ValueError("hold record exceeds its read budget")
+    if not os.path.samestat(info, after):
+        raise _changing(path)
     return raw, info
 
 
@@ -89,7 +105,15 @@ def _fence(path: Path, now: float) -> tuple[tuple[int, str, str], float] | None:
     )).encode()).hexdigest()
     if os.readlink("/proc/self") != str(os.getpid()):
         raise ValueError("unproved migration PID namespace")
-    birth = birth_identity(pid)
+    try:
+        birth = birth_identity(pid)
+        same_namespace = os.readlink(f"/proc/{pid}/ns/pid") == os.readlink("/proc/self/ns/pid")
+    except (FileNotFoundError, ProcessLookupError) as error:
+        try:
+            _owned(path)
+        except FileNotFoundError:
+            raise _changing(path) from error
+        raise
     for suffix in ("0", "1"):
         witness = path.with_name(f".fence-owner-{suffix}")
         try:
@@ -107,14 +131,25 @@ def _fence(path: Path, now: float) -> tuple[tuple[int, str, str], float] | None:
             and proof.get("fileId") == [info.st_dev, info.st_ino]
             and proof.get("migrationId") == migration_id and proof.get("scope") == local_scope
             and proof.get("start") == birth.rsplit(":", 1)[-1]
-            and os.readlink(f"/proc/{pid}/ns/pid") == os.readlink("/proc/self/ns/pid")
-            and os.path.samestat(info, _owned(path))
+            and same_namespace
         ):
-            return (pid, birth, migration_id), float(expiry)
+            try:
+                if os.path.samestat(info, _owned(path)):
+                    return (pid, birth, migration_id), float(expiry)
+            except FileNotFoundError as error:
+                raise _changing(path) from error
+            raise _changing(path)
+    try:
+        if not os.path.samestat(info, _owned(path)):
+            raise _changing(path)
+    except FileNotFoundError as error:
+        raise _changing(path) from error
     raise ValueError("migration fence lacks a matching live owner")
 
 
-def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str, str] | None]:
+def _observe(
+    root: Path, now: float, previous: _Hold, *, awaiting_snapshot: bool,
+) -> tuple[_Hold, tuple[str, str] | None]:
     from . import _installation_context as contract
 
     suite = root.parent.parent
@@ -140,15 +175,16 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
             raise ValueError("ambiguous conduct maintenance notice")
         if data.get("status") == "complete":
             if marker is not None:
-                if (marker[0] or previous.maintenance != (owner, started)
-                        or previous.marker_id != marker_id or previous.until is None
-                        or now >= previous.until):
+                if marker[0] or (previous.maintenance is not None and (
+                    previous.maintenance != (owner, started) or previous.marker_id != marker_id
+                    or previous.until is None or now >= previous.until
+                )):
                     raise ValueError("maintenance completion contradicts the current marker")
                 if _read(suite / "maintenance") is not None:
                     raise ValueError("maintenance completion left a standing marker")
                 # Restart the entire observation rather than combine an old
                 # marker snapshot with a newer completion notice.
-                raise _ReleaseInProgress("maintenance changed during observation")
+                raise _ReleaseInProgress(owner=(owner, started))
             completion = (owner, started)
         else:
             from agent_procutil._daemon_instance_identity import birth_identity
@@ -177,8 +213,10 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
             )
             if (
                 marker is not None and not marker[0] and data.get("status") == "active"
-                and previous.maintenance == (owner, started) and previous.marker_id == marker_id
-                and previous.until is not None and now < previous.until
+                and (previous.maintenance is None or (
+                    previous.maintenance == (owner, started) and previous.marker_id == marker_id
+                    and previous.until is not None and now < previous.until
+                ))
                 and (not notice_matches or not marker_matches)
                 and (latest_marker is None or marker_matches)
                 and (
@@ -186,11 +224,11 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
                         latest_marker is None and (replacement := _object(latest_notice[0]))
                         and replacement.get("status") == "complete"
                         and (replacement.get("ownerSessionId"), replacement.get("startedAt"))
-                        == previous.maintenance
+                        == (owner, started)
                     )
                 )
             ):
-                raise _ReleaseInProgress("maintenance changed during inspection")
+                raise _ReleaseInProgress(owner=(owner, started))
             if (
                 marker is None or marker[0] or data.get("status") != "active"
                 or result.get("state") != "active" or result.get("scope") != "user"
@@ -204,6 +242,8 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
             maintenance_pid = result["pid"]
             deadlines.append(datetime.fromisoformat(result["expectedUntil"]).timestamp())
     elif marker is not None:
+        if not marker[0] and previous.maintenance is None and awaiting_snapshot:
+            raise _ReleaseInProgress()
         if (marker[0] or previous.maintenance is None or previous.marker_id != marker_id
                 or previous.until is None or now >= previous.until):
             raise ValueError("maintenance has no owner proof")
@@ -231,13 +271,42 @@ def await_release(
     deadline = clock() + _MAX_WAIT if deadline is None else deadline
     interval = 1.0
     proof: _Hold = _Hold()
+    retry_deadline: float | None = None
+    snapshot_requires_notice = False
+    snapshot_owner = None
+    reobserved = False
     while True:
         validate()
         now = wall()
         try:
-            current, completion = _observe(root, now, proof)
-        except _ReleaseInProgress:
-            current, completion = proof, None
+            current, completion = _observe(
+                root, now, proof, awaiting_snapshot=snapshot_requires_notice,
+            )
+        except _ReleaseInProgress as release:
+            reobserved = True
+            if retry_deadline is None:
+                retry_deadline = deadline if proof.until is not None else min(
+                    deadline, clock() + _SNAPSHOT_WAIT,
+                )
+            if release.owner is not None:
+                if snapshot_owner is not None and snapshot_owner != release.owner:
+                    raise ValueError("maintenance release owner changed") from release
+                snapshot_owner = release.owner
+            snapshot_requires_notice |= release.maintenance and proof.maintenance is None
+            remaining = retry_deadline - clock()
+            if proof.until is not None:
+                remaining = min(remaining, proof.until - now)
+            if remaining <= 0:
+                raise ValueError("hold snapshot did not settle") from release
+            sleep(min(0.1, remaining))
+            continue
+        if snapshot_requires_notice:
+            observed_owner = current.maintenance or completion
+            if observed_owner is None or (
+                snapshot_owner is not None and snapshot_owner != observed_owner
+            ):
+                raise ValueError("unconfirmed maintenance release")
+        snapshot_requires_notice, snapshot_owner, retry_deadline = False, None, None
         if (
             (proof.maintenance and current.maintenance
              and proof.maintenance != current.maintenance)
@@ -246,7 +315,7 @@ def await_release(
             raise ValueError("hold ownership changed")
         waiting_notice = proof.maintenance is not None and completion != proof.maintenance
         if current.until is None and not waiting_notice:
-            return proof.until is not None
+            return reobserved or proof.until is not None
         until = current.until if current.until is not None else proof.until
         if until is None:
             raise ValueError("maintenance completion was not proved")

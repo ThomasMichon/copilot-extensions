@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
 
 
 def _native_paths(text: str) -> dict[str, PurePosixPath]:
@@ -71,14 +72,48 @@ def resolve_runner(environment: Mapping[str, str], *, cwd: str) -> str:
     return os.path.abspath(runner)
 
 
+class RunnerQualification:
+    """Keep only the latest compatible executable and environment for a caller lane."""
+
+    def __init__(self) -> None:
+        self._entry: tuple[tuple[object, ...], int] | None = None
+
+    @staticmethod
+    def _key(runner: str, scope: bytes, cwd: str) -> tuple[object, ...]:
+        path = Path(runner)
+        resolved = path.resolve(strict=True)
+        info = resolved.stat()
+        return (
+            runner, resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, scope, cwd,
+        )
+
+    def version(self, runner: str, environment: Mapping[str, str], *, cwd: str) -> int:
+        environment_bytes = repr(sorted(environment.items())).encode(errors="surrogateescape")
+        scope = hashlib.sha256(environment_bytes).digest()
+        key = self._key(runner, scope, cwd)
+        if self._entry is not None and key == self._entry[0]:
+            return self._entry[1]
+        self._entry = None
+        version = runner_version(runner, environment, cwd=cwd)
+        if self._key(runner, scope, cwd) != key:
+            raise RuntimeError("resident systemd runner changed during qualification")
+        self._entry = key, version
+        return version
+
+
 def scope_command(
     command: list[str], instance_id: str, environment: Mapping[str, str], *, cwd: str,
+    qualification: RunnerQualification | None = None,
 ) -> list[str]:
     """systemd-run's scope mode execs the target in its own PID after admission."""
     if caller_unit() is None:
         return command
     runner = resolve_runner(environment, cwd=cwd)
-    version = runner_version(runner, environment, cwd=cwd)
+    version = (
+        runner_version(runner, environment, cwd=cwd) if qualification is None
+        else qualification.version(runner, environment, cwd=cwd)
+    )
     prefix = [
         runner, "--user", "--scope", "--quiet", "--collect", "--no-ask-password",
         "--unit=agent-daemon-" + instance_id + ".scope",

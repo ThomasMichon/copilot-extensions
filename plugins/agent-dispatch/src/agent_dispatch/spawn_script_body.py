@@ -29,6 +29,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from agent_procutil.linux_daemon_scope import RunnerQualification
+
 SpawnFn = Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]]
 ScriptBodyVerdictFn = Callable[[int, "str | None"], str]
 
@@ -285,7 +287,7 @@ def _tracking() -> _Tracking:
 
 def _start_scoped_script(
     task: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
-    argv: list[str], cwd: str | None, env: dict[str, str],
+    argv: list[str], cwd: str | None, env: dict[str, str], qualification: RunnerQualification,
 ) -> tuple[bool, dict[str, Any]]:
     from agent_procutil.linux_daemon_scope import scope_command
 
@@ -302,7 +304,9 @@ def _start_scoped_script(
         "reservation": startup["key"], "revision": startup["revision"],
     }
     prep = prepare_worker(task_file, scope, argv, env)
-    command = scope_command(prep, instance, os.environ, cwd=os.getcwd())
+    command = scope_command(
+        prep, instance, os.environ, cwd=os.getcwd(), qualification=qualification,
+    )
     if command == prep:
         raise ValueError("script worker has no independent systemd scope")
     handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
@@ -351,6 +355,8 @@ def make_script_spawn(
     abandon lifecycle through :mod:`agent_dispatch.script_worker` without ever
     invoking an LLM.
     """
+
+    qualification = RunnerQualification()
 
     def spawn(task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         worker_id = f"script-{uuid.uuid4().hex[:8]}"
@@ -421,7 +427,7 @@ def make_script_spawn(
 
             if native_scope and isinstance(startup, dict):
                 return _start_scoped_script(
-                    task, startup, worker_id, Path(task_file_path), argv, cwd, env,
+                    task, startup, worker_id, Path(task_file_path), argv, cwd, env, qualification,
                 )
             from .procutil import _process_tree_kwargs
 
