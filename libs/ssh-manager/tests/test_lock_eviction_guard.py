@@ -370,6 +370,51 @@ def test_release_retries_under_guard_and_never_deletes_unguarded(
         other.release()
 
 
+def test_delayed_drain_cannot_delete_newly_acquired_lock_and_is_nonblocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    old_lock = _make("cs-reacq", lock_dir, op="session-host")
+    old_lock.acquire()
+    seen_timeouts: list[float] = []
+
+    @contextmanager
+    def fail_guard(*, timeout: float = 5.0) -> Any:
+        seen_timeouts.append(timeout)
+        raise OSError("contended guard")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(old_lock, "_mutation_guard", fail_guard)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with pytest.raises(OSError, match="contended guard"):
+        old_lock.release()
+
+    # Non-blocking drain on unrelated acquire uses timeout=0.0 and single attempt (no stall).
+    seen_timeouts.clear()
+    unrelated = _make("cs-unrelated", lock_dir, op="remote-cmd")
+    unrelated.acquire()
+    try:
+        assert seen_timeouts == [0.0]
+    finally:
+        unrelated.release()
+
+    # Replace old_lock with a fresh re-acquisition in the same process; delayed drain must not unlink it.
+    old_lock.path.unlink()
+    fresh_lock = _make("cs-reacq", lock_dir, op="session-host")
+    fresh_lock.acquire()
+    try:
+        monkeypatch.setattr(old_lock, "_mutation_guard", old_lock.__class__._mutation_guard.__get__(old_lock, TargetLock))
+        old_lock.release(_draining=True)
+        assert fresh_lock.path.exists()
+        holder = fresh_lock.read_holder()
+        assert holder is not None and holder.pid == os.getpid()
+    finally:
+        fresh_lock.release()
+
+
 def test_first_time_guard_initialization_serializes_concurrent_contenders(tmp_path: Path) -> None:
     import threading
 

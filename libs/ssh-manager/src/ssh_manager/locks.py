@@ -368,6 +368,7 @@ class TargetLock:
         self.op = op
         self._dir = directory or locks_dir()
         self._held = False
+        self._owned_stat: os.stat_result | None = None
 
     @property
     def path(self) -> Path:
@@ -482,6 +483,7 @@ class TargetLock:
                 if self._publish_self():
                     with _PENDING_LOCK:
                         _PENDING_RELEASES.pop(self.path, None)
+                    _, self._owned_stat, _ = self._read_lock_state()
                     self._held = True
                     return self
                 holder, holder_stat, raw = self._read_lock_state()
@@ -499,6 +501,7 @@ class TargetLock:
                 elif holder.pid == os.getpid():
                     with _PENDING_LOCK:
                         _PENDING_RELEASES.pop(self.path, None)
+                    self._owned_stat = holder_stat
                     self._held = True
                     return self
                 elif not pid_alive(holder.pid):
@@ -538,31 +541,63 @@ class TargetLock:
         except OSError:
             pass
 
-    def release(self, *, _draining: bool = False) -> None:
+    def release(self, *, _draining: bool = False, _guard_timeout: float = 5.0) -> None:
         """Release the lock if this process holds it."""
         if not self._held:
             return
         if not _draining:
             drain_pending_releases(exclude=self.path)
+        attempts = 1 if _draining else 3
+        guard_timeout = 0.0 if _draining else _guard_timeout
         last_error: OSError | None = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
-                with self._mutation_guard():
-                    holder, holder_stat, _ = self._read_lock_state()
-                    if holder is not None and holder.pid == os.getpid():
-                        self._unlink_if_same(holder_stat, holder)
-                    remaining = self.read_holder()
-                    if remaining is None or remaining.pid != os.getpid():
-                        self._held = False
+                with self._mutation_guard(timeout=guard_timeout):
+                    if _draining:
                         with _PENDING_LOCK:
-                            _PENDING_RELEASES.pop(self.path, None)
+                            if _PENDING_RELEASES.get(self.path) is not self:
+                                self._held = False
+                                return
+                    holder, holder_stat, _ = self._read_lock_state()
+                    same_inode = (
+                        holder_stat is not None
+                        and (
+                            self._owned_stat is None
+                            or (
+                                holder_stat.st_dev == self._owned_stat.st_dev
+                                and holder_stat.st_ino == self._owned_stat.st_ino
+                            )
+                        )
+                    )
+                    if holder is not None and holder.pid == os.getpid() and same_inode:
+                        self._unlink_if_same(holder_stat, holder)
+                    remaining, remaining_stat, _ = self._read_lock_state()
+                    still_owned = (
+                        remaining is not None
+                        and remaining.pid == os.getpid()
+                        and remaining_stat is not None
+                        and (
+                            self._owned_stat is None
+                            or (
+                                remaining_stat.st_dev == self._owned_stat.st_dev
+                                and remaining_stat.st_ino == self._owned_stat.st_ino
+                            )
+                        )
+                    )
+                    if not still_owned:
+                        self._held = False
+                        self._owned_stat = None
+                        with _PENDING_LOCK:
+                            if _PENDING_RELEASES.get(self.path) is self:
+                                _PENDING_RELEASES.pop(self.path, None)
                         return
             except OSError as exc:
                 last_error = exc
-            if attempt < 2:
+            if attempt < attempts - 1:
                 time.sleep(0.05)
-        with _PENDING_LOCK:
-            _PENDING_RELEASES[self.path] = self
+        if not _draining:
+            with _PENDING_LOCK:
+                _PENDING_RELEASES[self.path] = self
         if last_error is not None:
             raise last_error
 
@@ -573,8 +608,8 @@ class TargetLock:
         self.release()
 
 
-def drain_pending_releases(*, exclude: Path | None = None) -> None:
-    """Retry any previously failed guarded releases retained by this process."""
+def drain_pending_releases(*, exclude: Path | None = None, guard_timeout: float = 0.0) -> None:
+    """Non-blocking retry for any previously failed guarded releases in this process."""
     with _PENDING_LOCK:
         items = [
             lock for path, lock in list(_PENDING_RELEASES.items())
@@ -582,9 +617,9 @@ def drain_pending_releases(*, exclude: Path | None = None) -> None:
         ]
     for lock in items:
         try:
-            lock.release(_draining=True)
+            lock.release(_draining=True, _guard_timeout=guard_timeout)
         except OSError:
             pass
 
 
-atexit.register(drain_pending_releases)
+atexit.register(drain_pending_releases, guard_timeout=0.5)
