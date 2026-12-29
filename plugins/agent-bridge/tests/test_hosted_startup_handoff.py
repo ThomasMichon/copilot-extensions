@@ -29,6 +29,7 @@ from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_manager import SessionManager
 from agent_remote_driver.session_host import host_custody
+from agent_remote_driver.session_host import host_shutdown
 from agent_remote_driver.session_host import launcher
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
 from agent_remote_driver.session_host.startup_admission import (
@@ -357,6 +358,48 @@ async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
         assert claimed is not None and claimed.owner_generation == manager._generation_id
         reap.assert_awaited_once_with(claimed, "failed hosted startup has no ACP identity")
     attach.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux descendant custody")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", ["enumeration", "pidfd open", "pidfd signal"])
+async def test_startup_pipe_refuses_unavailable_pinned_drain_before_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied: str,
+) -> None:
+    monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *args: None)
+    monkeypatch.setattr(launcher, "apply_host_survival", lambda: None)
+    monkeypatch.setattr(host_shutdown, "set_child_subreaper", lambda: True)
+    monkeypatch.setattr(host_shutdown, "list_children", lambda: None if denied == "enumeration" else set())
+    monkeypatch.setattr(host_shutdown, "_stat_parent", lambda pid: os.getppid())
+    spawn = AsyncMock(side_effect=AssertionError("startup must refuse before exec"))
+    monkeypatch.setattr(launcher, "_spawn_child", spawn)
+    descriptors: list[int] = []
+
+    def open_probe(pid: int) -> int:
+        assert pid == os.getpid()
+        if denied == "pidfd open":
+            raise PermissionError("pidfd open denied")
+        fd = os.open(tmp_path, os.O_RDONLY)
+        descriptors.append(fd)
+        return fd
+
+    def signal_probe(fd: int, number: int) -> None:
+        assert fd == descriptors[0] and number == 0
+        raise PermissionError("pidfd signaling denied")
+
+    monkeypatch.setattr(host_shutdown, "open_pidfd", open_probe)
+    monkeypatch.setattr(host_shutdown, "send_pidfd_signal", signal_probe)
+    state = tmp_path / "host.json"
+    with pytest.raises(RuntimeError, match="pinned descendant drain is unavailable"):
+        await launcher.run_host(["fixture-command"], state_file=str(state), startup_commit_pipe=True)
+    spawn.assert_not_awaited()
+    assert not state.exists()
+    if denied == "pidfd signal":
+        assert len(descriptors) == 1
+        with pytest.raises(OSError):
+            os.fstat(descriptors[0])
+    else:
+        assert not descriptors
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")

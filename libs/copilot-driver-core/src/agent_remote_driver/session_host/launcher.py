@@ -648,10 +648,12 @@ async def run_host(
 
     try:
         if drain_local:
-            from .host_shutdown import set_child_subreaper
+            from .host_shutdown import pinned_child_drain_available, set_child_subreaper
 
             if not set_child_subreaper():
                 raise RuntimeError("Local Session Host descendant custody is unavailable")
+            if startup_commit_pipe and not pinned_child_drain_available():
+                raise RuntimeError("Local Session Host pinned descendant drain is unavailable")
         if admission is not None or startup is not None:
             admit_execution()
         from ..preference_attestation import SHELL_MARKER
