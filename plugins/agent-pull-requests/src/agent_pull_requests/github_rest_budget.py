@@ -554,6 +554,9 @@ class GitHubRestBudget:
         for cache_key in list(self._key_generations):
             if cache_key[0] == ident_key and cache_key[1] in targets:
                 affected.add(cache_key)
+        for cache_key in list(self._in_flight_keys):
+            if cache_key[0] == ident_key and cache_key[1] in targets:
+                affected.add(cache_key)
         for cache_key in affected:
             if self._in_flight_keys.get(cache_key, 0) > 0:
                 self._key_generations[cache_key] = self._key_generations.get(cache_key, 0) + 1
@@ -633,11 +636,9 @@ class GitHubRestBudget:
                 if is_get:
                     self._in_flight_keys[cache_key] = self._in_flight_keys.get(cache_key, 0) + 1
                     tracked_in_flight = True
+                    start_gen = self._key_generations.setdefault(cache_key, 0)
                     if not caller_supplied_conditional:
                         cached_snapshot = self._etag_cache.get(cache_key)
-                        if cached_snapshot is not None:
-                            start_gen = self._key_generations.get(cache_key, 0)
-                            self._key_generations.setdefault(cache_key, start_gen)
 
         req_headers = dict(headers)
         sent_etag = ""
@@ -757,30 +758,28 @@ class GitHubRestBudget:
                 return status, payload
 
             if is_get:
+                gen_unchanged = self._key_generations.get(cache_key, 0) == start_gen
                 if status == 200:
                     b.etag_misses += 1
-                    etag = _header_get(resp_headers, "etag")
-                    if etag:
-                        self._key_generations[cache_key] = (
-                            self._key_generations.get(cache_key, 0) + 1
-                        )
-                        self._store_etag_locked(cache_key, etag, payload)
+                    if gen_unchanged:
+                        self._key_generations[cache_key] = start_gen + 1
+                        etag = _header_get(resp_headers, "etag")
+                        if etag:
+                            self._store_etag_locked(cache_key, etag, payload)
+                        else:
+                            self._etag_cache.pop(cache_key, None)
+                            self._cleanup_generation_locked(cache_key)
                     else:
+                        self._cleanup_generation_locked(cache_key)
+                elif status in (401, 403, 404, 410):
+                    if gen_unchanged:
                         self._etag_cache.pop(cache_key, None)
                         if self._in_flight_keys.get(cache_key, 0) > 0:
-                            self._key_generations[cache_key] = (
-                                self._key_generations.get(cache_key, 0) + 1
-                            )
+                            self._key_generations[cache_key] = start_gen + 1
                         else:
                             self._key_generations.pop(cache_key, None)
-                elif status in (401, 403, 404, 410):
-                    self._etag_cache.pop(cache_key, None)
-                    if self._in_flight_keys.get(cache_key, 0) > 0:
-                        self._key_generations[cache_key] = (
-                            self._key_generations.get(cache_key, 0) + 1
-                        )
                     else:
-                        self._key_generations.pop(cache_key, None)
+                        self._cleanup_generation_locked(cache_key)
                 else:
                     self._cleanup_generation_locked(cache_key)
             elif 200 <= status < 300:

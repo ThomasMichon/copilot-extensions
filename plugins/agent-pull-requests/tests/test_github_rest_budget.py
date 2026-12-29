@@ -597,6 +597,72 @@ def test_caller_conditional_header_monotonic_server_remaining_and_stale_304_race
     )
     assert seen_etags == ['"v2"']
 
+    # 5. Delayed 200 (initially uncached) must NOT repopulate cache after a PATCH invalidation,
+    # nor overwrite a newer 200 that completed while it was in flight.
+    clock.advance(3601.0)
+    uncached_url = f"{rest_base}/repos/octo/demo/pulls/2"
+    g1_started, g1_release = threading.Event(), threading.Event()
+
+    def _slow_uncached_200(
+        m: str, u: str, headers: dict[str, str], json_body: Any,
+    ) -> tuple[int, Any, dict[str, str]]:
+        g1_started.set()
+        g1_release.wait(timeout=5.0)
+        return 200, {"sha": "stale-200"}, {"etag": '"stale-e"'}
+
+    t_patch = threading.Thread(
+        target=lambda: budget.request_json(
+            "GET", uncached_url, rest_base=rest_base, token=tok, headers={},
+            lane="watch", http_call=_slow_uncached_200,
+        ),
+    )
+    t_patch.start()
+    assert g1_started.wait(timeout=2.0)
+    budget.request_json(
+        "PATCH", uncached_url, rest_base=rest_base, token=tok, headers={},
+        http_call=lambda m, u, headers, json_body: (200, {"sha": "patched"}, {}),
+    )
+    g1_release.set()
+    t_patch.join(timeout=5.0)
+    seen_etags.clear()
+    budget.request_json(
+        "GET", uncached_url, rest_base=rest_base, token=tok, headers={},
+        lane="watch", http_call=_capture_etag,
+    )
+    assert seen_etags == [""]
+
+    g2_started, g2_release = threading.Event(), threading.Event()
+
+    def _slow_200(
+        m: str, u: str, headers: dict[str, str], json_body: Any,
+    ) -> tuple[int, Any, dict[str, str]]:
+        g2_started.set()
+        g2_release.wait(timeout=5.0)
+        return 200, {"sha": "old-200"}, {"etag": '"old-e"'}
+
+    t_newer = threading.Thread(
+        target=lambda: budget.request_json(
+            "GET", uncached_url, rest_base=rest_base, token=tok, headers={},
+            lane="watch", http_call=_slow_200,
+        ),
+    )
+    t_newer.start()
+    assert g2_started.wait(timeout=2.0)
+    budget.request_json(
+        "GET", uncached_url, rest_base=rest_base, token=tok, headers={},
+        lane="watch", http_call=lambda m, u, headers, json_body: (
+            200, {"sha": "new-200"}, {"etag": '"new-e"'},
+        ),
+    )
+    g2_release.set()
+    t_newer.join(timeout=5.0)
+    seen_etags.clear()
+    budget.request_json(
+        "GET", uncached_url, rest_base=rest_base, token=tok, headers={},
+        lane="watch", http_call=_capture_etag,
+    )
+    assert seen_etags == ['"new-e"']
+
 
 def test_watch_daemon_honest_status_and_shared_standalone_rest_poll(
     monkeypatch: pytest.MonkeyPatch,
