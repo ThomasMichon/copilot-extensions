@@ -43,6 +43,9 @@ _DURATION_RE = re.compile(r"\[duration\s+(?P<sec>\d+(?:\.\d+)?)s\]")
 _PHASE_DONE_RE = re.compile(
     r"^update/(?:engine/|manager/)?(?P<phase>[a-zA-Z0-9_.-]+)\s+(?P<state>done|failed|current|skipped)\b"
 )
+_APP_PREFIX_RE = re.compile(
+    r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\b"
+)
 _APP_START_RE = re.compile(
     r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\s+starting\b"
 )
@@ -158,6 +161,7 @@ def parse_log_text(
     saw_noop_completion = False
 
     current_attempt: str | None = None
+    active_app_attempts: dict[str, str] = {}
     app_attempt_counts: dict[str, int] = {}
     explicit_missing_diag = False
     timeout_attempts: set[str] = set()
@@ -192,8 +196,16 @@ def parse_log_text(
             if start_match:
                 app_name = start_match.group("app")
                 app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
-                current_attempt = f"{app_name}#{app_attempt_counts[app_name]}"
-                line_attempt = current_attempt
+                attempt_id = f"{app_name}#{app_attempt_counts[app_name]}"
+                active_app_attempts[app_name] = attempt_id
+                current_attempt = attempt_id
+                line_attempt = attempt_id
+            else:
+                prefix_match = _APP_PREFIX_RE.match(body)
+                if prefix_match is not None:
+                    prefixed_app = prefix_match.group("app")
+                    if prefixed_app in active_app_attempts:
+                        line_attempt = active_app_attempts[prefixed_app]
 
             if _MANAGER_UPDATED_RE.match(body):
                 manager_updated = True
@@ -215,7 +227,10 @@ def parse_log_text(
                 app_state = app_match.group("state")
                 detail = app_match.group("detail").strip()
                 detail_clean = _DURATION_RE.sub("", detail).strip()
-                if current_attempt is not None and current_attempt.startswith(f"{app_name}#"):
+                active = active_app_attempts.pop(app_name, None)
+                if active is not None:
+                    line_attempt = active
+                elif current_attempt is not None and current_attempt.startswith(f"{app_name}#"):
                     line_attempt = current_attempt
                 else:
                     app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
@@ -241,6 +256,7 @@ def parse_log_text(
             else:
                 phase_match = _PHASE_DONE_RE.match(body)
                 if phase_match:
+                    active_app_attempts.clear()
                     current_attempt = None
                     if duration_s is not None:
                         phase_name = phase_match.group("phase")

@@ -13,17 +13,20 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 from types import TracebackType
 from typing import Any, Protocol, TypedDict, cast
 
 _ut: Any
-
 try:
-    import update_telemetry as _ut
+    import update_telemetry as _ut_mod
 except ImportError:  # pragma: no cover - a runtime built before the library existed
     _ut = None
+else:
+    _ut = _ut_mod
 
+_LOCK = threading.Lock()
 _run = None
 _human_phase: _PhaseScope | None = None
 _human_phase_failed = False
@@ -187,23 +190,24 @@ def record(phase: str, component: str, status: str, *, required: bool = True,
     # These are the update owner's own success/skip statuses, independent of
     # whether the optional telemetry library or durable event store exists.
     text = str(status).strip()
-    if required and not (
-        text.startswith(("OK", "SKIPPED")) or text == "payload-only"
-    ):
-        _human_phase_failed = True
-        _required_failures.add("auth" if text == "auth_required" else "other")
-    if _run is None:
-        return
-    try:
-        outcome, code = classify_status(status)
-        duration = int((time.monotonic() - started) * 1000) if started is not None else None
-        detail = None if status in ("OK", "SKIPPED (current)") else status
-        error = {"code": code, "message": status} if code else None
-        options: _TargetOptions = {"action": action} if action is not None else {}
-        _run.target(phase, component, outcome, required=required, changed=changed,
-                    detail=detail, duration_ms=duration, error=error, **options)
-    except Exception:  # telemetry never affects the update
-        pass
+    with _LOCK:
+        if required and not (
+            text.startswith(("OK", "SKIPPED")) or text == "payload-only"
+        ):
+            _human_phase_failed = True
+            _required_failures.add("auth" if text == "auth_required" else "other")
+        if _run is None:
+            return
+        try:
+            outcome, code = classify_status(status)
+            duration = int((time.monotonic() - started) * 1000) if started is not None else None
+            detail = None if status in ("OK", "SKIPPED (current)") else status
+            error = {"code": code, "message": status} if code else None
+            options: _TargetOptions = {"action": action} if action is not None else {}
+            _run.target(phase, component, outcome, required=required, changed=changed,
+                        detail=detail, duration_ms=duration, error=error, **options)
+        except Exception:  # telemetry never affects the update
+            pass
 
 
 def finish(rc: int | None, exc: BaseException | None = None, *, partial: bool = False) -> int | None:
@@ -255,12 +259,13 @@ def installer_diagnostics(
     component: str, reference: dict[str, Any] | None, *, phase: str = "engine_runtime",
 ) -> None:
     """Publish exact discovery evidence separately from installation authority."""
-    try:
-        if _run is not None and reference is not None:
-            _run.emit(phase, component, "info",
-                      details={"installer_diagnostics": reference})
-    except Exception:
-        pass
+    with _LOCK:
+        try:
+            if _run is not None and reference is not None:
+                _run.emit(phase, component, "info",
+                          details={"installer_diagnostics": reference})
+        except Exception:
+            pass
 
 
 def auth_used(summary: dict[str, Any]) -> None:

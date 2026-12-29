@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 import dataclasses
 import enum
 import functools
@@ -485,6 +487,103 @@ def _module_names(plugin_dir: Path) -> set[str]:
     return out
 
 
+_DEFAULT_RECONCILE_WORKERS = 3
+_MAX_RECONCILE_WORKERS = 4
+_PARALLELISM_ENV = "AGENT_WORKTREES_UPDATE_PARALLELISM"
+
+
+def _reconcile_max_workers() -> int:
+    """Return bounded worker count (1..4, default 3) for independent runtime steps."""
+    raw = os.environ.get(_PARALLELISM_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_RECONCILE_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_RECONCILE_WORKERS
+    return max(1, min(_MAX_RECONCILE_WORKERS, parsed))
+
+
+def _can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
+    return not step.status and step.phase != "runtime_retirement"
+
+
+def _step_target_keys(step: update_runtime_plan.RuntimeUpdateStep) -> tuple[str, str | None]:
+    root_key = (
+        os.path.normcase(os.path.abspath(step.runtime_root))
+        if step.runtime_root is not None
+        else None
+    )
+    return step.name, root_key
+
+
+def _execute_planned_steps(
+    plan: tuple[update_runtime_plan.RuntimeUpdateStep, ...],
+) -> list[tuple[str, float]]:
+    """Execute independent planned runtime steps with bounded parallelism.
+
+    Pre-decided skips, retirement steps, and any steps sharing a component name
+    or runtime root run serially on the caller thread. Distinct runnable steps
+    run concurrently up to :func:`_reconcile_max_workers`, inheriting the
+    caller's ``contextvars`` (including ``HumanOperation``) per task, and
+    return ``(status, elapsed_s)`` in deterministic plan order.
+    """
+    def _run_one(step: update_runtime_plan.RuntimeUpdateStep) -> tuple[str, float]:
+        started = time.monotonic()
+        return _execute_runtime_step(step), max(0.0, time.monotonic() - started)
+
+    name_counts: dict[str, int] = {}
+    root_counts: dict[str, int] = {}
+    for step in plan:
+        if _can_parallelize_step(step):
+            name_key, root_key = _step_target_keys(step)
+            name_counts[name_key] = name_counts.get(name_key, 0) + 1
+            if root_key is not None:
+                root_counts[root_key] = root_counts.get(root_key, 0) + 1
+
+    serial_indices: list[int] = []
+    parallel_indices: list[int] = []
+    for idx, step in enumerate(plan):
+        if _can_parallelize_step(step):
+            name_key, root_key = _step_target_keys(step)
+            if name_counts.get(name_key, 0) == 1 and (
+                root_key is None or root_counts.get(root_key, 0) == 1
+            ):
+                parallel_indices.append(idx)
+                continue
+        serial_indices.append(idx)
+
+    outcomes: dict[int, tuple[str, float]] = {}
+    for idx in serial_indices:
+        outcomes[idx] = _run_one(plan[idx])
+
+    max_workers = _reconcile_max_workers()
+    if len(parallel_indices) <= 1 or max_workers <= 1:
+        for idx in parallel_indices:
+            outcomes[idx] = _run_one(plan[idx])
+    else:
+        with ThreadPoolExecutor(
+            max_workers=min(max_workers, len(parallel_indices)),
+            thread_name_prefix="update-reconcile",
+        ) as pool:
+            futures = {
+                pool.submit(contextvars.copy_context().run, _run_one, plan[idx]): idx
+                for idx in parallel_indices
+            }
+            first_exc: BaseException | None = None
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    outcomes[idx] = future.result()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+
+    return [outcomes[idx] for idx in range(len(plan))]
+
+
 def _reconcile_registered_runtimes(
     plugin_dir: Path,
     platform_name: str,
@@ -500,13 +599,12 @@ def _reconcile_registered_runtimes(
         return True
 
     if plan is not None:
+        outcomes = _execute_planned_steps(plan)
         planned_results: list[str] = []
-        for step in plan:
-            started = time.monotonic()
-            status = _execute_runtime_step(step)
+        for step, (status, elapsed_s) in zip(plan, outcomes, strict=True):
             update_events.record(
                 step.phase, f"{step.name}@copilot-extensions", status,
-                changed=status.startswith("OK"), started=started,
+                changed=status.startswith("OK"), started=time.monotonic() - elapsed_s,
             )
             planned_results.append(status)
             if status not in ("SKIPPED (current)", "payload-only"):
@@ -940,11 +1038,13 @@ def _update_modules(
             plugin_dir, platform_name, skip_modules, force=force,
             targets=targets, force_runtimes=force_runtimes,
         )
-    results = [(step.name, _execute_runtime_step(step)) for step in plan]
+    outcomes = _execute_planned_steps(plan)
+    results = [(step.name, status) for step, (status, _elapsed_s) in zip(plan, outcomes, strict=True)]
 
-    for step, (name, status) in zip(plan, results, strict=True):
-        update_events.record("module_update", f"{name}@copilot-extensions", status,
+    for step, (status, elapsed_s) in zip(plan, outcomes, strict=True):
+        update_events.record("module_update", f"{step.name}@copilot-extensions", status,
                              changed=status.startswith("OK"),
+                             started=time.monotonic() - elapsed_s,
                              required=step.required)
     if results:
         output.header("Module Update Summary")
