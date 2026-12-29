@@ -252,12 +252,13 @@ def _short_frontdoor_selector(slot: Path, app: Path) -> tuple[Path, str] | None:
     return bootstrap, reader.decode("utf-8")
 
 
-def _short_frontdoor_helper_matches(path: Path, expected: str) -> bool:
+def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
     getuid = getattr(os, "getuid", None)
     info = path.lstat()
     return (
-        getuid is not None and info.st_uid == getuid() and not info.st_mode & 0o022
-        and _read_file(path, _MAX_FRONTDOOR_BYTES) == expected.encode("utf-8")
+        getuid is not None and stat.S_ISREG(info.st_mode)
+        and info.st_uid == getuid() and not info.st_mode & 0o022
+        and (not executable or os.access(path, os.X_OK))
     )
 
 
@@ -303,7 +304,12 @@ def _expected_frontdoors(
                 publication = renderer(command, environment, default, root=app, short_selector=selector)
                 helper = f"{command}-select-slot.py"
                 try:
-                    if not _short_frontdoor_helper_matches(global_bin / helper, publication[helper]):
+                    companion = global_bin / helper
+                    if (
+                        not _owned_publication_file(companion)
+                        or _read_file(companion, _MAX_FRONTDOOR_BYTES) != publication[helper].encode("utf-8")
+                        or not _owned_publication_file(slot / f"{command}.sh", executable=True)
+                    ):
                         continue
                 except (KeyError, OSError, ValueError):
                     continue

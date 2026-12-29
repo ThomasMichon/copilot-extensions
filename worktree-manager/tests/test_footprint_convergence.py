@@ -412,6 +412,11 @@ def test_convergence_requires_the_published_bridge_launcher(
         _write(companion, "not the selected companion\n").chmod(0o600)
         assert state() == "launcher-unverified"
         _write(companion, published[companion.name]).chmod(0o600)
+        assert state() == "launcher-unverified"
+        entry = _write(slot / "agent-bridge.sh", "#!/bin/sh\nexit 0\n")
+        entry.chmod(0o600)
+        assert state() == "launcher-unverified"
+        entry.chmod(0o700)
     assert state() == "verified"
 
     _write(path, text.replace("KillMode=process", "KillMode=control-group"))
