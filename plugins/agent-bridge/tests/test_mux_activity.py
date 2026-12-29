@@ -15,6 +15,7 @@ import pytest
 from agent_bridge._peer_launch import ContextRefused
 from agent_bridge.bridge_inventory import project_bridges
 from agent_bridge.bridge_merge import merge_rows
+from agent_bridge.bridge_native_activity import turn_activity
 from agent_bridge.bridge_runtime_activity import annotate_inventory_activity
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
@@ -28,7 +29,7 @@ from agent_bridge.session_status import SessionStatus
 from test_bridge_inventory import sources, workspace
 
 
-def _event(kind: str, stamp: int | float, **data: Any) -> dict[str, Any]:
+def _event(kind: str, stamp: int | float | str, **data: Any) -> dict[str, Any]:
     return {"type": kind, "timestamp": stamp, "data": data}
 
 
@@ -59,6 +60,39 @@ def test_native_terminal_and_generation_boundaries(end: str, state: str | None) 
     events = [_event("session.idle", 1), _event("tool.execution_start", 2, toolCallId="a"), _event(end, 3)]
     assert fold_mux_turn(events, started=1) == ((state, 3) if state is not None else None)
     assert fold_mux_turn(events, started=4) is None
+
+
+def test_input_resolution_and_idle_boundaries_use_parsed_root_utc_evidence() -> None:
+    started = 1767312000.0
+    pending = [
+        _event("session.idle", "2026-01-01T23:59:59Z"),
+        _event("permission.requested", "2026-01-01T20:00:01-04:00", requestId="shared"),
+        _event("assistant.turn_end", "2026-01-02T00:00:02Z"),
+        _event("elicitation.completed", "2026-01-02T00:00:03Z", requestId="shared"),
+    ]
+    assert fold_mux_turn(pending, started=started) == ("input_required", started + 2)
+    done = _event("permission.completed", "2026-01-02T00:00:04Z", requestId="shared")
+    assert fold_mux_turn([*pending, done], started=started) == ("busy", started + 4)
+    reset = _event("session.reset", "2026-01-02T00:00:05Z")
+    assert fold_mux_turn([*pending, reset, done], started=started) is None
+    idle = _event("session.idle", "2026-01-02T00:00:05Z")
+    assert fold_mux_turn([*pending, idle, done], started=started) == ("idle", started + 5)
+
+
+def test_unknown_turn_remains_unknown_when_only_process_liveness_is_positive() -> None:
+    observed_only = {"live": True, "active": True, "liveness": "active", "updated_at": 2_000_000_000}
+    assert fold_mux_turn([_event("assistant.turn_end", 2)], started=1) is None
+    assert turn_activity(observed_only)["turn_state"] is None
+    current = {
+        "turn_state": "idle", "turn_state_source": "mux", "last_activity_at": "2026-01-01T20:00:01-04:00",
+    }
+    older = {
+        "turn_state": "running", "turn_state_source": "registry", "last_activity_at": 1767312000.0,
+    }
+    assert turn_activity(observed_only, current, older) == {
+        "turn_state": "idle", "turn_state_source": "mux", "last_activity_at": "2026-01-02T00:00:01Z",
+        "waiting": None,
+    }
 
 
 def _owner_rows(requests: list[dict[str, Any]], *, reuse: bool = False) -> dict[str, Any]:
