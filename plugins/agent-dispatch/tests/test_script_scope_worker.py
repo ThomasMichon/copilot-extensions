@@ -187,12 +187,15 @@ def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
     queue = TaskQueue(tmp_path / "tasks.db")
     task = queue.create("controlled script worker")
     reservation, _ = queue.reserve_spawn(task.id)
-    directory = tmp_path / "script-worker-scopes" / ("a" * 32)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    directory = tmp_path / "run" / "script-worker-scopes" / ("a" * 32)
     directory.mkdir(mode=0o700, parents=True)
     task_file = directory / "task.json"
     task_file.write_text("{}", encoding="utf-8")
     receipt = directory / "started.json"
-    scope = {"worker": "script-1"}
+    scope = {
+        "worker": "script-1", "task": task.id, "reservation": reservation.key, "revision": 1,
+    }
     receipt.write_text(json.dumps({"binding": scope}), encoding="utf-8")
     receipt.chmod(0o600)
     handle = spawn_script_body._encode_script_body_handle(
@@ -227,3 +230,72 @@ def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
     retained = queue.latest_reservation(task.id)
     assert retained is not None and retained.state == SpawnState.SETTLED
     assert attempts == 2 and not directory.exists()
+
+
+@pytest.mark.parametrize("release_first", [False, True])
+def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_first: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    folder = tmp_path / "run" / "script-worker-scopes" / ("b" * 32)
+    folder.mkdir(mode=0o700, parents=True)
+    task_file = folder / "task.json"
+    task_file.write_text("{}", encoding="utf-8")
+    receipt = folder / "started.json"
+    scope = {
+        "worker": "script-1", "task": task.id, "reservation": reservation.key, "revision": 1,
+    }
+    receipt.write_text(json.dumps({"binding": scope}), encoding="utf-8")
+    receipt.chmod(0o600)
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-1", 0, None, task_file=str(task_file), scope=scope,
+    )
+    if release_first:
+        queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
+        releasing = queue.request_spawn_release(reservation.key, disposition="settled")
+        assert not releasing.startup_complete
+    else:
+        queue.record_spawn(
+            reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
+        )
+        queue.claim_one("script-1", repo=TEST_REPO, task_id=task.id)
+        queue.start(task.id, "script-1")
+        queue.complete(task.id, "script-1")
+    status = "live"
+    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: status)
+    client = cast(DispatchClient, QueueBackedClient(queue))
+
+    def replacement() -> Supervisor:
+        return Supervisor(
+            client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+        )
+
+    sup = replacement()
+    if release_first:
+        assert spawn_script_body.complete_proved_script_startups(sup) == 1
+        assert sup.release_requested_bodies() == 0
+    else:
+        assert sup.reconcile() == 1
+    current = queue.get_reservation(reservation.key)
+    assert current is not None
+    assert current.state == (SpawnState.RELEASING if release_first else SpawnState.SETTLED)
+    if not release_first:
+        assert current.conclusion_state == "pending"
+    assert receipt.exists() and task_file.exists()
+
+    sup = replacement()
+    status = "unknown"
+    sup.reconcile()
+    assert sup.release_requested_bodies() == 0
+    assert receipt.exists()
+    status = "gone"
+    if release_first:
+        assert sup.release_requested_bodies() == 1
+    else:
+        sup.reconcile()
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and current.state == SpawnState.SETTLED
+    assert current.conclusion_state == "complete" and not folder.exists()

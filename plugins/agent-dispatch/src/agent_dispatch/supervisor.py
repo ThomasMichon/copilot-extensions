@@ -1377,6 +1377,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
 
     def release_requested_bodies(self, *, now: float | None = None) -> int:
         """Retire proven-absent bodies and preserve cleanup obligations."""
+        from .script_scope_settlement import is_scoped, release_scoped
+
         now = time.time() if now is None else now
         released = 0
         try:
@@ -1406,6 +1408,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             except DispatchError:
                 continue
             if not self._matches_pool(task):
+                continue
+            if is_scoped(res):
+                released += release_scoped(self, res)
                 continue
             from .supervisor_pool_retry import reconcile_retry_completion
             completed_retry = reconcile_retry_completion(self, res, task)
@@ -2288,6 +2293,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         double-launch. Verification-gated submissions remain recoverable until
         accepted or abandoned. Returns the number settled.
         """
+        from .script_scope_settlement import is_scoped, retry_scoped_cleanup, settle_scoped
+
         settled = 0
         reservations = self._pool_reservations(
             state=(f"{SpawnState.RESERVING},{SpawnState.SPAWNED},{SpawnState.COLD}")
@@ -2313,6 +2320,12 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if task.get("status") in terminal:
                 if res.get("state") == SpawnState.RESERVING:
                     self._retain_terminal_startup(res, task)
+                    continue
+                if is_scoped(res):
+                    if res.get("state") == SpawnState.SETTLED:
+                        retry_scoped_cleanup(self, res)
+                    elif self._fence_terminal_startup(res, task):
+                        settled += int(settle_scoped(self, res, detail=self._completion_detail(task)))
                     continue
                 conclusion_claim_token: str | None = None
                 if (
@@ -3182,6 +3195,13 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         )
                     except DispatchError:
                         log.exception("failed to abandon gone script task %s", task["id"])
+                        continue
+                    from .script_scope_settlement import is_scoped, settle_scoped
+
+                    if is_scoped(res):
+                        recovered += int(settle_scoped(
+                            self, res, detail=detail, release_requested=True,
+                        ))
                         continue
                     try:
                         self.client.settle_spawn(
