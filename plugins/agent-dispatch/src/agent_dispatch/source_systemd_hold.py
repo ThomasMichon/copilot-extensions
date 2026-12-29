@@ -275,7 +275,14 @@ def await_release(
     snapshot_requires_notice = False
     snapshot_owner = None
     reobserved = False
+
+    def remaining_budget(bound: float) -> float:
+        remaining = bound - clock()
+        return min(remaining, proof.until - wall()) if proof.until is not None else remaining
+
     while True:
+        if remaining_budget(deadline) <= 0:
+            raise ValueError("finite boot hold did not clear within its wait budget")
         validate()
         now = wall()
         try:
@@ -293,23 +300,19 @@ def await_release(
                     raise ValueError("maintenance release owner changed") from release
                 snapshot_owner = release.owner
             snapshot_requires_notice |= release.maintenance and proof.maintenance is None
-            remaining = retry_deadline - clock()
-            if proof.until is not None:
-                remaining = min(remaining, proof.until - now)
+            remaining = remaining_budget(retry_deadline)
             if remaining <= 0:
                 raise ValueError("hold snapshot did not settle") from release
             sleep(min(0.1, remaining))
             continue
-        if retry_deadline is not None and (
-            clock() >= retry_deadline or (proof.until is not None and wall() >= proof.until)
-        ):
+        if remaining_budget(retry_deadline if retry_deadline is not None else deadline) <= 0:
             raise ValueError("hold snapshot settled outside its wait budget")
         if snapshot_requires_notice:
             observed_owner = current.maintenance or completion
             if observed_owner is None:
                 # The Manager publishes completion after unlinking both files.
                 # Absence never authorizes admission after a changing snapshot.
-                if retry_deadline is None or (remaining := retry_deadline - clock()) <= 0:
+                if retry_deadline is None or (remaining := remaining_budget(retry_deadline)) <= 0:
                     raise ValueError("unconfirmed maintenance release")
                 sleep(min(0.1, remaining))
                 continue
@@ -328,7 +331,7 @@ def await_release(
         until = current.until if current.until is not None else proof.until
         if until is None:
             raise ValueError("maintenance completion was not proved")
-        delay = min(interval, deadline - clock(), until - now)
+        delay = min(interval, remaining_budget(deadline), until - wall())
         if delay <= 0:
             raise ValueError("finite boot hold did not clear within its wait budget")
         proof = _Hold(

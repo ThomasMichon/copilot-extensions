@@ -169,6 +169,7 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
         "permit", "generation", "operator", "unit", "expiry", "staged-release", "between-reads",
         "standing-marker", "during-inspection", "first-observation", "open-race",
         "first-release-gap", "first-no-completion", "late-completion", "late-proved-completion",
+        "owner-oversleep", "caller-oversleep", "ordinary-read-overrun",
     ],
 )
 def test_finite_maintenance_wait_and_exact_readmission(
@@ -216,7 +217,10 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     def observe(path: Path) -> tuple[bytes, os.stat_result] | None:
+        nonlocal clock
         original = read_record(path)
+        if after_wait == "ordinary-read-overrun" and clock == 1 and path == notice_path:
+            clock = 91
         if clock == 31 and path == marker and original is not None:
             if after_wait == "between-reads":
                 marker.unlink()
@@ -242,6 +246,11 @@ def test_finite_maintenance_wait_and_exact_readmission(
         assert not starts
         waits.append(delay)
         clock += delay
+        if after_wait in {"owner-oversleep", "caller-oversleep", "ordinary-read-overrun"}:
+            release_records()
+            clock = {"owner-oversleep": 91, "caller-oversleep": 3,
+                     "ordinary-read-overrun": 1}[after_wait]
+            return
         if after_wait == "late-completion":
             clock = 4
             notice_path.write_text(json.dumps({**notice, "status": "complete"}))
@@ -277,6 +286,7 @@ def test_finite_maintenance_wait_and_exact_readmission(
     def fake_wait(root: Path, validate: Callable[[], None], **_: object) -> bool:
         return await_release(
             root, validate, clock=lambda: clock,
+            deadline=2.0 if after_wait == "caller-oversleep" else None,
             wall=lambda: start.timestamp() + clock, sleep=sleep,
         )
 
@@ -313,6 +323,10 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return
     if after_wait == "late-proved-completion":
         assert waits == [1, 2, 4, 8, 16, 0.1] and clock == 91 and not starts
+        return
+    if after_wait in {"owner-oversleep", "caller-oversleep", "ordinary-read-overrun"}:
+        assert waits == [1] and not starts
+        assert json.loads(notice_path.read_text())["status"] == "complete"
         return
     if after_wait == "standing-marker":
         assert waits == [1, 2, 4, 8, 16] and marker.is_file() and not starts
