@@ -76,6 +76,9 @@ def run_repos_gh(
     """Execute ``repos gh`` while preserving ``repos_cli`` monkeypatch seams."""
     from . import git_ops, repos
 
+    if host_mod is None and explicit_project:
+        _activate_lightweight_project(explicit_project)
+
     args = list(rest)
     require_account = bool(args and args[0] == "--require-account")
     if require_account:

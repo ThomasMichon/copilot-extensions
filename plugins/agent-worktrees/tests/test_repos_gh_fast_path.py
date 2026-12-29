@@ -162,6 +162,7 @@ def _subprocess_env(tmp_path: Path) -> dict[str, str]:
         "HOME": str(tmp_path),
         "USERPROFILE": str(tmp_path),
         "AGENT_HOME": str(tmp_path),
+        "AGENT_WORKTREES_HOME": str(tmp_path / ".agent-worktrees"),
     }
     env.pop("GH_TOKEN", None)
     env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
@@ -234,3 +235,63 @@ def test_readonly_repos_gh_fast_path_skips_heavy_modules_and_preserves_auth(
         timeout=30,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_readonly_repos_gh_honors_explicit_project_anchor_routing(tmp_path: Path) -> None:
+    """``-p <project> repos gh <target> -- <readonly>`` chdirs to the selected anchor."""
+    anchor = tmp_path / "sample-anchor"
+    anchor.mkdir()
+    (anchor / ".git").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    state_dir = tmp_path / ".agent-worktrees"
+    proj_dir = state_dir / "projects" / "sample"
+    proj_dir.mkdir(parents=True)
+    (state_dir / "projects.yaml").write_text(
+        f"projects:\n  sample:\n    anchor: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    (state_dir / "repos.yaml").write_text(
+        "schema_version: 1\n"
+        "account_map:\n"
+        "  example: fixture-login\n"
+        "repos:\n"
+        "  sample:\n"
+        "    class: worktree\n"
+        "    remote: https://github.com/example/sample.git\n"
+        f"    windows: {anchor.as_posix()}\n"
+        f"    linux: {anchor.as_posix()}\n"
+        f"    wsl: {anchor.as_posix()}\n",
+        encoding="utf-8",
+    )
+    code = (
+        "import os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from agent_worktrees.current_roster_entry import select_repos_gh\n"
+        "seen_cwds = []\n"
+        "def fake_run(cmd, **kwargs):\n"
+        "    if cmd[0] == '/fake/gh' and cmd[1:4] == ['auth', 'token', '--user']:\n"
+        "        return SimpleNamespace(returncode=0, stdout='fixture-tok\\n')\n"
+        "    if cmd[0] == '/fake/gh':\n"
+        "        seen_cwds.append(Path.cwd().resolve())\n"
+        "    return SimpleNamespace(returncode=0, stdout='')\n"
+        "shutil.which = lambda name: '/fake/gh'\n"
+        "subprocess.run = fake_run\n"
+        "argv = ['-p', 'sample', 'repos', 'gh', 'example/sample', '--', 'issue', 'view', '1']\n"
+        "fn = select_repos_gh(argv)\n"
+        "assert fn is not None and fn() == 0\n"
+        f"assert seen_cwds == [Path({str(anchor)!r}).resolve()], f'wrong cwd: {{seen_cwds}}'\n"
+        "assert 'agent_worktrees.__main__' not in sys.modules\n"
+        "assert 'agent_worktrees.auto_attribution' not in sys.modules\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=outside,
+        env=_subprocess_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+

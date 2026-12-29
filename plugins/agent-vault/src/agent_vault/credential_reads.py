@@ -61,8 +61,39 @@ def read_credential(args: Any, *, non_persisting: bool = False) -> CredentialRea
     refresh = getattr(args, "refresh", False)
     cache_only = getattr(args, "cache_only", False)
     max_cache_age = getattr(args, "max_cache_age", None)
-    cache = get_cache()
     pinned = config.PINNED_CONTEXT_ENV in os.environ
+    if cache_only and pinned and os.environ.get(config.HOME_ENV):
+        from pathlib import Path
+        from .identity_context import identity_cache_digest, validate_payload_cache
+
+        try:
+            cache_dir_env = os.environ.get("AGENT_VAULT_CACHE_DIR", "")
+            if os.environ.get("AGENT_VAULT_ENFORCE_PAYLOAD_CACHE_SCOPE") == "1":
+                validate_payload_cache(
+                    os.environ.get(config.PINNED_CONTEXT_ENV, ""),
+                    os.environ.get("AGENT_VAULT_CACHE", ""),
+                    cache_dir_env,
+                    os.environ.get(config.HOME_ENV, ""),
+                    os.environ.get(config.INSTALLATION_ID_ENV, ""),
+                    str(config.home_dir().resolve()),
+                    config.installation_id() or "",
+                )
+            elif cache_dir_env:
+                if not context.kpdb:
+                    raise RuntimeError("Pinned vault context requires a database path")
+                expected_digest = identity_cache_digest(
+                    context.kpdb, str(config.home_dir()), config.installation_id() or "",
+                )
+                selected_parts = Path(cache_dir_env).resolve().parts
+                if len(selected_parts) < 2 or selected_parts[-2:] != ("identity", expected_digest):
+                    raise RuntimeError("Identity cache pin does not match pinned database/home digest")
+        except (OSError, RuntimeError, ValueError):
+            return CredentialRead(
+                1,
+                error="context_invalid; repair configured or pinned vault selection and retry",
+                source="none",
+            )
+    cache = get_cache()
     legacy_entry = legacy_cache_entry(entry, cache_entry)
     strict_cache = getattr(args, "strict_cache", False)
     require_running = non_persisting or getattr(args, "require_running", False)

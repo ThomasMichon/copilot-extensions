@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import binascii
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
@@ -168,6 +169,50 @@ def _resolve_direct_vault_python(vault_home: Path) -> Path | None:
     return _valid_venv_python(vault_home / ".venv")
 
 
+def _expected_identity_cache_dir(
+    kpdb: str, vault_home: Path, installation_id: str,
+) -> Path:
+    """Compute the canonical vault-owned identity cache directory for a pinned database."""
+    identity = json.dumps(
+        {
+            "version": 1,
+            "database": os.path.normcase(str(Path(kpdb).resolve())),
+            "home": os.path.normcase(str(vault_home.resolve())),
+            "installation_id": installation_id,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()
+    return (vault_home.resolve() / "cache" / "identity" / digest).resolve()
+
+
+def _cache_scope_matches_pinned_home(env: dict[str, Any], vault_home: Path) -> bool:
+    """Verify ``AGENT_VAULT_CACHE_DIR`` matches the pinned database/home/installation scope."""
+    raw_pin = env.get("AGENT_VAULT_PINNED_CONTEXT", "")
+    cache_dir = env.get("AGENT_VAULT_CACHE_DIR", "")
+    cache_enabled = env.get("AGENT_VAULT_CACHE", "")
+    installation_id = env.get("AGENT_VAULT_INSTALLATION_ID", "")
+    if (
+        cache_enabled != "1"
+        or not isinstance(raw_pin, str)
+        or not isinstance(cache_dir, str)
+        or not isinstance(installation_id, str)
+        or not cache_dir
+        or not os.path.isabs(cache_dir)
+    ):
+        return False
+    try:
+        pin = json.loads(raw_pin)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(pin, dict) or not isinstance(pin.get("kpdb"), str) or not pin["kpdb"]:
+        return False
+    expected = _expected_identity_cache_dir(pin["kpdb"], vault_home, installation_id)
+    selected = Path(cache_dir).resolve()
+    return os.path.normcase(str(selected)) == os.path.normcase(str(expected))
+
+
 def resolve_cache_lookup_argv(
     argv: list[str], settings: dict[str, Any] | None,
 ) -> tuple[list[str], bool]:
@@ -175,7 +220,8 @@ def resolve_cache_lookup_argv(
 
     Avoids spawning nested ``cmd.exe`` / PowerShell / shell payload launchers on
     every write while staying bound to the pinned ``AGENT_VAULT_HOME`` runtime
-    (never searching PATH or selecting another installation).
+    and preserving vault-owned database/home/installation cache-scope validation
+    (never searching PATH, bypassing managed receipts, or selecting another installation).
     """
     if settings is None or len(argv) != 1:
         return list(argv), False
@@ -184,13 +230,16 @@ def resolve_cache_lookup_argv(
     env = settings.get("env")
     if not isinstance(env, dict):
         return list(argv), False
-    context_receipt = env.get("COPILOT_EXTENSIONS_CONTEXT", "")
-    if context_receipt and not _is_ordinary_file(Path(context_receipt), max_size=65536):
+    # Managed namespaced receipts are validated by the owning payload gate.
+    if env.get("COPILOT_EXTENSIONS_CONTEXT"):
         return list(argv), False
     vault_home = env.get("AGENT_VAULT_HOME", "")
     if not isinstance(vault_home, str) or not vault_home or not os.path.isabs(vault_home):
         return list(argv), False
-    python_exe = _resolve_direct_vault_python(Path(vault_home))
+    vault_home_path = Path(vault_home)
+    if not _cache_scope_matches_pinned_home(env, vault_home_path):
+        raise ValueError("context_invalid")
+    python_exe = _resolve_direct_vault_python(vault_home_path)
     if python_exe is None:
         return list(argv), False
     return [str(python_exe), "-I", "-X", "utf8", "-B", "-m", "agent_vault"], True
@@ -416,9 +465,14 @@ def load_cached_vault_keys_result(source: dict[str, Any] | None = None) -> Vault
     except (OSError, ValueError, RuntimeError):
         return VaultCacheResult((), "config_invalid", format_cache_failure("config_invalid"))
 
-    exec_argv, is_direct = resolve_cache_lookup_argv(argv, settings)
+    try:
+        exec_argv, is_direct = resolve_cache_lookup_argv(argv, settings)
+    except ValueError:
+        return VaultCacheResult((), "context_invalid", format_cache_failure("context_invalid"))
     command = [*exec_argv, "get", entry, "password", "--cache-only"]
     read_env = source_environment(settings) if settings is not None else None
+    if is_direct and read_env is not None:
+        read_env["AGENT_VAULT_ENFORCE_PAYLOAD_CACHE_SCOPE"] = "1"
     if settings is not None:
         read_timeout: float | None = (
             _DIRECT_READ_TIMEOUT if is_direct else _PAYLOAD_READ_TIMEOUT

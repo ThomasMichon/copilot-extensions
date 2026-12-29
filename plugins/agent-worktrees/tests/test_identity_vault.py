@@ -299,6 +299,8 @@ def test_direct_vault_executable_resolved_from_pinned_home(
 ) -> None:
     vault_home, expected_py = _make_fake_vault_home(tmp_path, layout=layout)
     wrapper = str((tmp_path / "payload" / "bin" / wrapper_name).resolve())
+    kpdb = str((tmp_path / "owner.kdbx").resolve())
+    expected_cache = identity_vault._expected_identity_cache_dir(kpdb, vault_home, "")
     settings = {
         "version": 1,
         "argv": [wrapper],
@@ -307,10 +309,10 @@ def test_direct_vault_executable_resolved_from_pinned_home(
             "COPILOT_EXTENSIONS_CONTEXT": "",
             "AGENT_VAULT_HOME": str(vault_home),
             "AGENT_VAULT_CACHE": "1",
-            "AGENT_VAULT_CACHE_DIR": str(tmp_path / "cache"),
+            "AGENT_VAULT_CACHE_DIR": str(expected_cache),
             "AGENT_VAULT_PINNED_CONTEXT": json.dumps({
                 "version": 1,
-                "kpdb": str(tmp_path / "owner.kdbx"),
+                "kpdb": kpdb,
                 "group": "",
                 "vault_name": "",
                 "port": 19999,
@@ -328,6 +330,8 @@ def test_direct_vault_resolution_rejects_incomplete_slot_without_fallback_to_pat
     vault_home, _ = _make_fake_vault_home(tmp_path, layout="application")
     (vault_home / "versions" / "1.0.0" / ".install-complete.json").unlink()
     wrapper = str((tmp_path / "payload" / "bin" / "agent-vault.cmd").resolve())
+    kpdb = str((tmp_path / "owner.kdbx").resolve())
+    expected_cache = identity_vault._expected_identity_cache_dir(kpdb, vault_home, "")
     settings = {
         "version": 1,
         "argv": [wrapper],
@@ -336,10 +340,10 @@ def test_direct_vault_resolution_rejects_incomplete_slot_without_fallback_to_pat
             "COPILOT_EXTENSIONS_CONTEXT": "",
             "AGENT_VAULT_HOME": str(vault_home),
             "AGENT_VAULT_CACHE": "1",
-            "AGENT_VAULT_CACHE_DIR": str(tmp_path / "cache"),
+            "AGENT_VAULT_CACHE_DIR": str(expected_cache),
             "AGENT_VAULT_PINNED_CONTEXT": json.dumps({
                 "version": 1,
-                "kpdb": str(tmp_path / "owner.kdbx"),
+                "kpdb": kpdb,
                 "group": "",
                 "vault_name": "",
                 "port": 19999,
@@ -349,6 +353,44 @@ def test_direct_vault_resolution_rejects_incomplete_slot_without_fallback_to_pat
     resolved, is_direct = identity_vault.resolve_cache_lookup_argv([wrapper], settings)
     assert is_direct is False
     assert resolved == [wrapper]
+
+
+def test_direct_vault_lookup_rejects_mismatched_cache_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pin pointing to another owner's cache directory must fail closed with context_invalid."""
+    vault_home, _ = _make_fake_vault_home(tmp_path, layout="application")
+    wrapper = str((tmp_path / "payload" / "bin" / "agent-vault.cmd").resolve())
+    owner_kpdb = str((tmp_path / "owner-a.kdbx").resolve())
+    foreign_kpdb = str((tmp_path / "owner-b.kdbx").resolve())
+    foreign_cache = identity_vault._expected_identity_cache_dir(foreign_kpdb, vault_home, "")
+    foreign_cache.mkdir(parents=True)
+    source = {
+        "version": 1,
+        "argv": [wrapper],
+        "entry": "Identity/PR-attribution",
+        "env": {
+            "COPILOT_EXTENSIONS_CONTEXT": "",
+            "AGENT_VAULT_HOME": str(vault_home),
+            "AGENT_VAULT_CACHE": "1",
+            "AGENT_VAULT_CACHE_DIR": str(foreign_cache),
+            "AGENT_VAULT_PINNED_CONTEXT": json.dumps({
+                "version": 1,
+                "kpdb": owner_kpdb,
+                "group": "",
+                "vault_name": "",
+                "port": 19999,
+            }),
+        },
+    }
+    monkeypatch.setattr(
+        identity_vault, "_read_command_result",
+        lambda *a, **k: pytest.fail("mismatched cache scope must fail closed before spawn"),
+    )
+    result = identity_vault.load_cached_vault_keys_result(source)
+    assert result.keys == ()
+    assert result.reason == "context_invalid"
+    assert result.message is not None and "invalid" in result.message.lower()
 
 
 @pytest.mark.parametrize(
