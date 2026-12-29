@@ -31,11 +31,12 @@ def select_fast_entry(argv: list[str]) -> Callable[[], int] | None:
 
 
 def _run_version() -> int:
-    from . import __version__
     from ._peer_launch import ContextRefused
-    from .source_build import effective_runtime_version
 
     try:
+        from . import __version__
+        from .source_build import effective_runtime_version
+
         try:
             from ._build_info import BUILD_INFO  # type: ignore[import-not-found]
 
