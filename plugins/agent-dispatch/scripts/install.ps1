@@ -1980,14 +1980,14 @@ function Get-DispatchWorktreesMachine {
     try {
         $null = Get-DispatchOrdinaryEntry $registry
         $null = Get-DispatchOrdinaryEntry (Split-Path -Parent $registry)
-        if ($registry -match '^(.*[\\/]\.agent-worktrees)[\\/]projects\.yaml$') {
-            $root = $Matches[1]
-            $peerHome = Split-Path -Parent $root
+        $profileDir = Get-DispatchWorktreesProfile
+        if (-not $profileDir) { return }
+        if ($registry -match '^(.*)[\\/]\.agent-worktrees[\\/]projects\.yaml$') {
+            $peerHome = $Matches[1]
+            $root = Join-Path $profileDir '.agent-worktrees' # footprint-path: allow legacy-fallback
         } elseif ($registry -match '^(.*)[\\/]registry[\\/]projects\.yaml$') {
             $app = $true
             $suite = $Matches[1]
-            $profileDir = Get-DispatchWorktreesProfile
-            if (-not $profileDir) { return }
             $profileSuite = Join-Path $profileDir '.copilot-extensions'
             if ((Get-DispatchWorktreesFootprint $profileSuite) -ne 'new') { return }
             $apps = Join-Path $suite 'apps'

@@ -1005,15 +1005,15 @@ _worktrees_machine() {
     [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]] || return 1
     selected="$(_selected_worktrees_registry)" || return 1
     reg="$(_registry_path_key "$selected")" || return 1
+    default_home="$(_registry_path_key "${HOME:-}")" || return 1
     [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 1
     case "$reg" in
         */.agent-worktrees/projects.yaml)
-            root="${reg%/projects.yaml}"
-            peer_home="${root%/.agent-worktrees}"
+            root="$default_home/.agent-worktrees" # footprint-path: allow legacy-fallback
+            peer_home="${reg%/.agent-worktrees/projects.yaml}"
             ;;
         */registry/projects.yaml)
             app=1
-            default_home="$(_registry_path_key "${HOME:-}")" || return 1
             [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
             root="${reg%/registry/projects.yaml}/apps/agent-worktrees"
             [[ ! -L "${root%/apps/agent-worktrees}" && ! -L "${root%/agent-worktrees}" ]] || return 1

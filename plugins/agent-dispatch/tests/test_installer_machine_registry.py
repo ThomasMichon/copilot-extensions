@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_action_native_sh import BASH, SCRIPTS, _function
-from tests.test_windows_scheduling_policy import SHELL, quote
+from tests.test_windows_scheduling_policy import SHELL
 
 bash_only = pytest.mark.skipif(not BASH or os.name == "nt", reason="native POSIX bash")
 
@@ -117,13 +117,14 @@ def test_installer_preserves_explicit_and_scoped_registry_boundaries(tmp_path: P
 def _ps_helper(home: Path, name: str, **env: str) -> list[str]:
     env_clean = {key: value for key, value in os.environ.items()
                  if not key.startswith(("AGENT_", "COPILOT_EXTENSIONS_"))}
+    installer = str(SCRIPTS / "install.ps1").replace("'", "''")
     body = f"""
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version 2
 $InstallDir=$env:INSTALL_DIR
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile(
-    {quote(SCRIPTS / 'install.ps1')},[ref]$tokens,[ref]$errors)
+    '{installer}',[ref]$tokens,[ref]$errors)
 if ($errors.Count) {{ throw ($errors | Out-String) }}
 $names=@('Get-DispatchRegistryPathKey','Get-DispatchOrdinaryEntry','Get-DispatchWorktreesFootprint',
     'Get-DispatchWorktreesProfile','Get-DispatchSelectedWorktreesRegistry',
@@ -163,6 +164,7 @@ def _write_receiver(root: Path, flavor: str, identity: str, *, app: bool = True)
             encoding="utf-8",
         )
         body = ('#!/bin/sh\nproject=direct\n[ "$4" != --project ] || project="$5"\n'
+                '[ -z "${EXPECTED_HOME:-}" ] || [ "$AGENT_HOME" = "$EXPECTED_HOME" ] || exit 2\n'
                 f'printf "%s:%s\\n" {identity} "$project" >> "$CALLS"\n'
                 f'case "$project" in shared|{identity}-only) printf "%s\\n" {identity};;'
                 ' *) exit 1;; esac\n')
@@ -178,6 +180,7 @@ def _write_receiver(root: Path, flavor: str, identity: str, *, app: bool = True)
         )
         body = (
             "$project = if ($args[3] -eq '--project') { $args[4] } else { 'direct' }\n"
+            "if ($env:EXPECTED_HOME -and $env:AGENT_HOME -ne $env:EXPECTED_HOME) { exit 2 }\n"
             f"[IO.File]::AppendAllText($env:CALLS, '{identity}:'+$project+\"`n\")\n"
             f"if ($project -in @('shared','{identity}-only')) {{ '{identity}'; exit 0 }}\nexit 1\n"
         )
@@ -233,6 +236,11 @@ def test_installer_machine_resolution_binds_executable_and_namespace(
     assert resolve(AGENT_WORKTREES_HOME=str(legacy)) == (
         ["legacy"], ["legacy:direct", "legacy:shared"],
     )
+    alternate = tmp_path / "alternate"
+    _projects(alternate / ".agent-worktrees" / "projects.yaml", "legacy-only")
+    assert resolve(AGENT_HOME=str(alternate), EXPECTED_HOME=str(alternate)) == (
+        ["legacy"], ["legacy:direct", "legacy:legacy-only"],
+    )
     assert resolve(
         AGENT_WORKTREES_PROJECTS_YAML=str(scoped_registry), AGENT_WORKTREES_HOME=str(legacy),
     ) == (
@@ -255,3 +263,37 @@ def test_powershell_registry_does_not_fall_back_on_invalid_selected_marker(tmp_p
     assert _ps_helper(tmp_path, "Get-AdoptedProjects") == ["new-project"]
     marker.write_bytes(b"new\0")
     assert _ps_helper(tmp_path, "Get-AdoptedProjects") == []
+
+
+@bash_only
+def test_shipped_resolver_cannot_redirect_explicit_legacy_registry_lookup(tmp_path: Path) -> None:
+    legacy = tmp_path / ".agent-worktrees"
+    suite = tmp_path / ".copilot-extensions"
+    selected = suite / "apps" / "agent-worktrees"
+    registry = legacy / "projects.yaml"
+    _projects(registry, "legacy-only")
+    _projects(suite / "registry" / "projects.yaml", "shared")
+    resolver = _write_receiver(legacy, "sh", "legacy", app=False)
+    _write_receiver(selected, "sh", "opposite")
+    shipped = SCRIPTS.parent.parent / "agent-worktrees" / "scripts" / "resolve-runtime.sh"
+    resolver.write_bytes(shipped.read_bytes())
+    for root in (legacy, selected):
+        (root / "current-version").write_text("1.0\n", encoding="ascii")
+        (root / "versions" / "1.0" / ".install-complete.json").write_text(
+            '{"version": "1.0", "completed_at": "fixture", "pid": 0}\n', encoding="ascii",
+        )
+    follow = suite / "footprint-migration"
+    follow.mkdir()
+    (follow / "selected.json").write_text(
+        '{\n  "schema": "copilot-extensions.footprint-follow",\n  "version": 1\n}\n',
+        encoding="ascii",
+    )
+    marker = suite / "install-footprint"
+    calls = tmp_path / "calls"
+    env = {"CALLS": str(calls), "AGENT_WORKTREES_PROJECTS_YAML": str(registry)}
+    marker.write_bytes(b"legacy\n")
+    assert _shell_helper(tmp_path, "_worktrees_machine", **env) == ["legacy"]
+    calls.write_bytes(b"")
+    marker.write_bytes(b"new\n")
+    assert _shell_helper(tmp_path, "_worktrees_machine", **env) == []
+    assert calls.read_bytes() == b""

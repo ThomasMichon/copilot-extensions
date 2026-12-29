@@ -887,6 +887,10 @@ directory takes precedence; a scoped application uses its sibling registry.
 Worktrees app receivers still require the OS profile to opt in to the `new`
 footprint (`HOME` on POSIX, `USERPROFILE` on Windows). A scoped Dispatch path
 or registry override does not grant that opt-in.
+For legacy Worktrees, `AGENT_HOME` selects the project state, not the
+executable installed under the OS profile. An explicit legacy registry does
+not reactivate a runtime retired by migration. If Worktrees follows the
+migration to another receiver, Dispatch declines the mismatched lookup.
 If the runtime cannot be bound to the selected registry or returns no machine
 identity, the installers retain their hostname fallback rather than trying
 another Worktrees footprint.
