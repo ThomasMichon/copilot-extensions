@@ -15,8 +15,10 @@ import os
 import re
 import runpy
 import sys
+import sysconfig
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 _ISOLATED_PREFIXES = (
     "versioned_runtime",
@@ -37,6 +39,41 @@ def _matches_isolated_prefix(name: str) -> bool:
     )
 
 
+def _trusted_interpreter_paths() -> list[str]:
+    """Return trusted stdlib/site-packages roots, excluding ambient CWD/PYTHONPATH."""
+    roots: list[Path] = []
+    for raw in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        if raw:
+            try:
+                roots.append(Path(raw).resolve())
+            except OSError:
+                pass
+    paths_cfg = sysconfig.get_paths()
+    trusted: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        if entry and entry not in seen:
+            seen.add(entry)
+            trusted.append(entry)
+
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        val = paths_cfg.get(key)
+        if val:
+            _add(val)
+
+    for entry in sys.path:
+        if not entry or entry in (".", "./"):
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if any(resolved == root or resolved.is_relative_to(root) for root in roots):
+            _add(entry)
+    return trusted
+
+
 @contextlib.contextmanager
 def isolated_preflight_context(
     script_dirs: Sequence[Path],
@@ -49,18 +86,26 @@ def isolated_preflight_context(
     saved_modules = dict(sys.modules)
     saved_env = dict(os.environ)
     saved_cwd = os.getcwd() if cwd is not None else None
+    has_fork_reg = hasattr(os, "register_at_fork")
+    saved_register_at_fork: Any = getattr(os, "register_at_fork", None)
     try:
         for mod_name in list(sys.modules):
             if _matches_isolated_prefix(mod_name):
                 sys.modules.pop(mod_name, None)
-        sys.path[:0] = [str(directory) for directory in script_dirs]
+        sys.path[:] = [str(directory) for directory in script_dirs] + _trusted_interpreter_paths()
         importlib.invalidate_caches()
+        if has_fork_reg:
+            # Read-only ephemeral preflight probes tear down their modules on exit;
+            # suppress process-lifetime POSIX at-fork registrations to avoid leaks.
+            setattr(os, "register_at_fork", lambda **_kw: None)
         os.environ.clear()
         os.environ.update(environment)
         if cwd is not None:
             os.chdir(cwd)
         yield
     finally:
+        if has_fork_reg:
+            setattr(os, "register_at_fork", saved_register_at_fork)
         if saved_cwd is not None:
             try:
                 os.chdir(saved_cwd)
@@ -126,6 +171,13 @@ def runtime_footprint_current(
     environment: Mapping[str, str],
 ) -> bool:
     """Verify deployed runtime slot completeness in-process against deploy-manifest.json."""
+    if (
+        not (scripts_dir / "versioned_runtime.py").is_file()
+        or not (scripts_dir / "versioned_runtime_readiness.py").is_file()
+    ):
+        return False
+    if not prepared and plugin == "agent-containers" and not (scripts_dir / "runtime_profile.py").is_file():
+        return False
     try:
         with isolated_preflight_context((scripts_dir,), environment=environment):
             runtime = importlib.import_module("versioned_runtime")
@@ -194,5 +246,7 @@ def runtime_footprint_current(
                     for sub in runtime.SLOT_PYTHON_SUBPATHS
                 )
             )
-    except (OSError, ValueError, KeyError, TypeError, ImportError, AttributeError, RuntimeError):
+    except (
+        OSError, ValueError, KeyError, TypeError, ImportError, AttributeError, RuntimeError, SyntaxError,
+    ):
         return False

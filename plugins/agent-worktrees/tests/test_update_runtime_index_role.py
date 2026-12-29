@@ -108,3 +108,129 @@ def test_runtime_footprint_current_verifies_slot_in_process_without_spawning_pyt
     # Missing completion marker must fail closed (False).
     (slot / ".install-complete.json").unlink()
     assert update_runtime_plan._runtime_footprint_current(step) is False
+
+
+def test_runtime_footprint_current_rejects_ambient_sys_path_fallback_and_syntax_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import sys
+
+    # Decoy helper on ambient sys.path must NEVER mask missing helpers in payload/scripts.
+    decoy = tmp_path / "ambient-decoy"
+    decoy.mkdir()
+    (decoy / "versioned_runtime.py").write_text(
+        "SLOT_PYTHON_SUBPATHS = ()\n"
+        "def is_complete(*_a, **_kw): return True\n"
+        "def slot_python(*_a, **_kw): return 'decoy'\n",
+        encoding="utf-8",
+    )
+    (decoy / "versioned_runtime_readiness.py").write_text(
+        "def deployment_runtime_version(*_a, **_kw): return '1.2.3'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(decoy))
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    (root / "deploy-manifest.json").write_text(
+        json.dumps({"schema_version": 3, "runtime_version": "1.2.3", "source": {"version": "1.2.3"}}),
+        encoding="utf-8",
+    )
+    (root / "current-version").write_text("1.2.3\n", encoding="utf-8")
+
+    empty_payload = tmp_path / "missing-helpers"
+    (empty_payload / "scripts").mkdir(parents=True)
+    missing_step = update_runtime_plan.RuntimeUpdateStep(
+        name="agent-example",
+        phase="runtime_reconcile",
+        payload=empty_payload,
+        runtime_root=root,
+        target_version="1.2.3",
+    )
+    assert update_runtime_plan._runtime_footprint_current(missing_step) is False
+
+    # Malformed payload helper (SyntaxError) must return False rather than aborting.
+    bad_payload = tmp_path / "malformed-helpers"
+    (bad_payload / "scripts").mkdir(parents=True)
+    (bad_payload / "scripts" / "versioned_runtime.py").write_text("def broken(:\n", encoding="utf-8")
+    (bad_payload / "scripts" / "versioned_runtime_readiness.py").write_text(
+        "def deployment_runtime_version(*_a, **_kw): return '1.2.3'\n", encoding="utf-8",
+    )
+    bad_step = update_runtime_plan.RuntimeUpdateStep(
+        name="agent-example",
+        phase="runtime_reconcile",
+        payload=bad_payload,
+        runtime_root=root,
+        target_version="1.2.3",
+    )
+    assert update_runtime_plan._runtime_footprint_current(bad_step) is False
+    assert str(decoy) in sys.path
+
+
+def test_preflight_inprocess_isolates_colliding_payloads_and_restores_state_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+    from agent_worktrees import _preflight_inprocess
+
+    # 1. Two distinct payloads with colliding helper module names must never cross-bleed.
+    for tag in ("alpha", "beta"):
+        sdir = tmp_path / tag / "scripts"
+        sdir.mkdir(parents=True)
+        (sdir / "resolve_effective_config.py").write_text(f"TAG = {tag!r}\n", encoding="utf-8")
+        (sdir / "probe.py").write_text(
+            "import resolve_effective_config\nprint(resolve_effective_config.TAG)\n",
+            encoding="utf-8",
+        )
+    rc_a, out_a = _preflight_inprocess.run_preflight_script(
+        tmp_path / "alpha" / "scripts" / "probe.py", [], cwd=tmp_path / "alpha", environment={},
+    )
+    rc_b, out_b = _preflight_inprocess.run_preflight_script(
+        tmp_path / "beta" / "scripts" / "probe.py", [], cwd=tmp_path / "beta", environment={},
+    )
+    assert (rc_a, out_a.strip()) == (0, "alpha")
+    assert (rc_b, out_b.strip()) == (0, "beta")
+    assert "resolve_effective_config" not in sys.modules
+
+    # 2. Mutating env, cwd, sys.path, sys.argv, stdout/stderr, and raising Exception or SystemExit
+    #    must leave caller state 100% restored, and POSIX register_at_fork must not accumulate.
+    fork_calls: list[object] = []
+    monkeypatch.setattr(os, "register_at_fork", lambda **kw: fork_calls.append(kw), raising=False)
+
+    other_dir = tmp_path / "mutated-cwd"
+    other_dir.mkdir()
+    orig_env = dict(os.environ)
+    orig_cwd = os.getcwd()
+    orig_path = list(sys.path)
+    orig_argv = list(sys.argv)
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+
+    for mode, expected_rc in (("raise", 1), ("exit", 3)):
+        script = tmp_path / f"fail_{mode}.py"
+        body = (
+            "import os, sys\n"
+            "os.environ['LEAKED_PREFLIGHT_VAR'] = '1'\n"
+            f"os.chdir({str(other_dir)!r})\n"
+            "sys.path.insert(0, '/nonexistent-leaked-path')\n"
+            "sys.argv = ['mutated']\n"
+            "if hasattr(os, 'register_at_fork'): os.register_at_fork(after_in_child=lambda: None)\n"
+            "print('noisy stdout')\n"
+            "print('noisy stderr', file=sys.stderr)\n"
+            + ("raise RuntimeError('boom')\n" if mode == "raise" else "raise SystemExit(3)\n")
+        )
+        script.write_text(body, encoding="utf-8")
+        rc, out = _preflight_inprocess.run_preflight_script(
+            script, ["--flag"], cwd=tmp_path, environment={"ONLY_CHILD": "yes"},
+        )
+        assert rc == expected_rc
+        assert "noisy stdout" in out
+        assert dict(os.environ) == orig_env
+        assert os.getcwd() == orig_cwd
+        assert list(sys.path) == orig_path
+        assert list(sys.argv) == orig_argv
+        assert sys.stdout is orig_stdout
+        assert sys.stderr is orig_stderr
+    assert fork_calls == []
