@@ -252,6 +252,7 @@ class ReplayWindow:
         self.available.set()
         self._drain_timeout = drain_timeout
         self._drain_timer: asyncio.TimerHandle | None = None
+        self._finished = False
         self.expired = False
 
     def record(self, size: int) -> None:
@@ -284,7 +285,7 @@ class ReplayWindow:
             self.begin_stop(reader)
 
     def begin_stop(self, reader: asyncio.Task[None] | None) -> None:
-        if self._drain_timer is None and reader is not None and not reader.done():
+        if not self._finished and self._drain_timer is None and reader is not None and not reader.done():
             self._drain_timer = asyncio.get_running_loop().call_later(
                 self._drain_timeout, self._expire, reader,
             )
@@ -294,8 +295,16 @@ class ReplayWindow:
         reader.cancel()
 
     def finish(self) -> None:
+        self._finished = True
         if self._drain_timer is not None:
             self._drain_timer.cancel()
+
+    async def send_terminal(self, front: Front, send: Awaitable[None]) -> None:
+        # Output drain is decided before this independent transport write.
+        try:
+            await asyncio.wait_for(send, 1)
+        except (TimeoutError, asyncio.TimeoutError):
+            front.close()
 
 
 class ChildWritePump:

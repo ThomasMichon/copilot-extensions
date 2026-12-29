@@ -50,7 +50,10 @@ replay window applies child-output backpressure rather than discarding unacked
 frames. ACKs release that window. Observed child exit or explicit termination
 gives final output a bounded drain. If it cannot complete, the client receives
 an incomplete-drain error rather than a successful terminal marker. No output
-is implicitly ACKed.
+is implicitly ACKed. The Host decides output completeness before sending
+terminal liveness. If that separate transport write stalls, it closes with
+delivery unconfirmed rather than following a possibly delivered terminal with
+a contradictory incomplete-drain message.
 DETACH requests a bounded disconnect and returns `input-unconfirmed`.
 Queued input might have reached the child pipe or been cancelled when the
 controller disconnected. No close code or terminal message confirms that

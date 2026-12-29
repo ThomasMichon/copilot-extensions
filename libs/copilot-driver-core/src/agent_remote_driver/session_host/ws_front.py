@@ -97,6 +97,7 @@ class _WebSocketFront(Front):
         self.done = asyncio.Event()
         self.replied = False
         self.incomplete = False
+        self.terminal_uncertain = False
         self._terminal_started = False
 
     async def receive(self) -> proto.Message | None:
@@ -113,10 +114,11 @@ class _WebSocketFront(Front):
             await self._messages.send(mtype, payload)
         except asyncio.CancelledError:
             if terminal:
-                self._terminal_started = False
-                self.incomplete = True
+                self.terminal_uncertain = True
+                self.close()
             raise
         except ConnectionError:
+            self.terminal_uncertain = terminal
             self.close()
             raise
         self.replied = True
@@ -175,6 +177,8 @@ class DirectWebSocket(LoopbackWebSocket):
                 task.result()
             if front.incomplete:
                 code, reason = 1011, "Host output drain incomplete"
+            elif front.terminal_uncertain:
+                code, reason = 1011, "Host terminal delivery unconfirmed"
             elif not front.replied:
                 code, reason = 1013, "Host controller unavailable"
         except WebSocketMessageError as error:

@@ -485,7 +485,7 @@ async def test_tcp_can_stop_while_ordered_detach_is_waiting_on_stdin(
 
 
 @pytest.mark.asyncio
-async def test_replay_expiry_replaces_a_cancelled_clean_terminal(
+async def test_replay_expiry_emits_only_incomplete_when_a_final_frame_stalls(
     direct: Direct, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     child, host, _, support, facts = direct
@@ -494,7 +494,7 @@ async def test_replay_expiry_replaces_a_cancelled_clean_terminal(
     sent: list[protocol.MsgType] = []
 
     async def send(channel: WebSocketMessages, kind: protocol.MsgType, payload: bytes = b"") -> None:
-        if kind == protocol.MsgType.LIVENESS:
+        if kind == protocol.MsgType.FRAME:
             attempted.set()
             await asyncio.Future[None]()
         await original(channel, kind, payload)
@@ -504,6 +504,7 @@ async def test_replay_expiry_replaces_a_cancelled_clean_terminal(
     client = await connect_receiving_host(support, facts, transport="acp.v1")
     try:
         await client.attach()
+        child.stdout.feed_data(b"last frame\n")
         child.kill()
         await asyncio.wait_for(attempted.wait(), 1)
         with pytest.raises(ConnectionError, match="output drain incomplete"):
@@ -512,6 +513,44 @@ async def test_replay_expiry_replaces_a_cancelled_clean_terminal(
         assert sent == [protocol.MsgType.ATTACH, protocol.MsgType.HELLO, protocol.MsgType.DRAIN_INCOMPLETE]
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_completed_replay_does_not_retract_a_written_terminal_when_transport_stalls(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, websocket, _, facts = direct
+    original = WebSocketMessages.send
+    sent: list[protocol.MsgType] = []
+
+    async def send(channel: WebSocketMessages, kind: protocol.MsgType, payload: bytes = b"") -> None:
+        await original(channel, kind, payload)
+        sent.append(kind)
+        if kind == protocol.MsgType.LIVENESS:
+            await asyncio.Future[None]()
+
+    monkeypatch.setattr(WebSocketMessages, "send", send)
+    async with connect(
+        facts["websocket"]["host_control_url"],
+        subprotocols=[Subprotocol("acp.v1"), Subprotocol("bearer." + websocket.nonce)], proxy=None,
+    ) as client:
+        await client.send(protocol.MsgType.ATTACH.value + protocol.pack_attach(0, websocket.nonce.encode()))
+        hello = await asyncio.wait_for(client.recv(), 1)
+        assert isinstance(hello, bytes) and hello.startswith(protocol.MsgType.HELLO.value)
+        child.stdout.feed_data(b"last frame\n")
+        assert await asyncio.wait_for(client.recv(), 1) == (
+            protocol.MsgType.FRAME.value + protocol.pack_frame(1, b"last frame\n")
+        )
+        child.kill()
+        assert await asyncio.wait_for(client.recv(), 1) == (
+            protocol.MsgType.LIVENESS.value + protocol.pack_liveness(False, 0)
+        )
+        with pytest.raises(ConnectionClosed) as closed:
+            await asyncio.wait_for(client.recv(), 2)
+        assert closed.value.rcvd is not None
+        assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (1011, "Host terminal delivery unconfirmed")
+    await asyncio.wait_for(host.wait_child(), 1)
+    assert sent == [protocol.MsgType.HELLO, protocol.MsgType.FRAME, protocol.MsgType.LIVENESS]
 
 
 @pytest.mark.asyncio

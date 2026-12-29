@@ -240,7 +240,6 @@ class SessionHost:
             raise RuntimeError("Host is not admitted")
         publish_file_observation(self._instance_guard.receipt, "session_host_state", Path(path))
 
-    # -- child reader ------------------------------------------------------
     async def _reader_loop(self) -> None:
         if self._shutdown is None:
             try:
@@ -283,7 +282,6 @@ class SessionHost:
             front = self._front
             if front is not None and not front.closed:
                 await self._flush_front(front)
-        # child stdout closed -> child exiting
         if self._shutdown is not None:
             await self._shutdown.follow_exit(self._relay_exit)
             return
@@ -305,12 +303,15 @@ class SessionHost:
                 log.warning("failed to publish child exit state", exc_info=True)
 
     async def _relay_exit(self, code: int) -> None:
-        self._record_exit(code)
         front = self._front
-        if front is not None and not front.closed:
+        if front is not None and front.replay_ready and not front.closed:
             await self._flush_front(front)
-            await self._safe_send(front, proto.MsgType.LIVENESS,
-                                  proto.pack_liveness(False, self._child_exit or 0))
+        if self._replay_window is not None:
+            self._replay_window.finish()
+        self._record_exit(code)
+        if (front := self._front) is not None and front.replay_ready and not front.closed:
+            terminal = self._safe_send(front, proto.MsgType.LIVENESS, proto.pack_liveness(False, self._child_exit or 0))
+            await (self._replay_window.send_terminal(front, terminal) if self._replay_window is not None else terminal)
 
     def _accept_front(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._closing or not self._accepting:
