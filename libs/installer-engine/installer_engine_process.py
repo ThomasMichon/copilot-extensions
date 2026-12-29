@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace, REMAINDER
 from contextlib import contextmanager
 import logging
 import importlib.util
@@ -401,11 +401,11 @@ def run_owned(
     else:
         owner_read, owner_write = os.pipe()
         try:
-
+            held = globals().get("_retained_guardian_sources")
+            entry = ("-c", held["_installer_process.py"]) if held is not None else (str(Path(__file__).resolve()),)
             try:
                 process = subprocess.Popen(
-                    [sys.executable, "-I", str(Path(__file__).resolve()),
-                     "--owner-fd", str(owner_read), "--", *argv],
+                    [sys.executable, "-I", *entry, "--owner-fd", str(owner_read), "--", *argv],
                     pass_fds=(owner_read,) if construction_fd is None else (owner_read, construction_fd),
                     start_new_session=True, **options,
                 )
@@ -462,9 +462,10 @@ def _guardian_packet(
             **{name: procutil_path.with_name(Path(name).name) for name in _GUARDIAN_MEMBERS[8:]},
             **({_SHORT_MEMBER: runtime_path.with_name(_SHORT_MEMBER)} if short else {}),
         }
-        sources = {}
-        for name, path in paths.items():
-            with path.open("rb") as incoming:
+        held = globals().get("_retained_guardian_sources")
+        sources = {name: held[name] for name in members if not name.startswith("_construction_procutil/")} if held is not None else {}
+        for name in (name for name in members if name not in sources):
+            with paths[name].open("rb") as incoming:
                 sources[name] = incoming.read(_GUARDIAN_SOURCE_LIMIT + 1)
     if (
         type(sources) is not dict or set(sources) != set(members)
@@ -963,9 +964,7 @@ def _supervise(owner_fd: int, argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
+    parser = ArgumentParser()
     ownership = parser.add_mutually_exclusive_group(required=True)
     ownership.add_argument("--owner-fd", type=int)
     ownership.add_argument("--owner-handle", type=int)
@@ -979,7 +978,7 @@ if __name__ == "__main__":
     parser.add_argument("--progress-output", action="store_true")
     parser.add_argument("--allow-breakaway", action="store_true")
     parser.add_argument("--retention-scope", type=Path)
-    parser.add_argument("command", nargs=argparse.REMAINDER)
+    parser.add_argument("command", nargs=REMAINDER)
     args = parser.parse_args()
     if not args.command or args.command[0] != "--" or len(args.command) < 2:
         parser.error("a child argv after -- is required")

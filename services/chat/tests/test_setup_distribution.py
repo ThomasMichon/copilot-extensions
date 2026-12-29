@@ -94,6 +94,96 @@ print(json.dumps({"construction":"ready","artifact_contained":True}))
     )
 
 
+def test_installed_guardians_use_the_held_wheel_bytes(
+    tmp_path: Path, installed_chat: SimpleNamespace,
+) -> None:
+    probe = """
+import base64,json,os,sys
+from contextlib import nullcontext
+from pathlib import Path
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+from unittest.mock import patch
+import agent_procutil
+from agent_chat_service.construction import _construction
+
+with _construction(installer=True) as held:
+    process=sys.modules["agent_chat_service.installer_engine_process"]
+    resource=Path(held.runtime.__file__).with_name("versioned_runtime_leases.py")
+    original=resource.read_bytes()
+    def guardian(argv, **options):
+        assert options["procutil"] is agent_procutil
+        packet=json.loads(process._guardian_packet(
+            options["procutil"], options["runtime_path"], options["guardian_sources"],
+        ))
+        assert base64.b64decode(packet[resource.name]) == original
+        assert base64.b64decode(packet["_installer_process.py"]) == held.sources["installer_engine_process.py"]
+        procutil_entry=Path(agent_procutil.__file__)
+        assert base64.b64decode(packet["_construction_procutil/__init__.py"]) == procutil_entry.read_bytes()
+        return CompletedProcess(argv, 0, "verified", "")
+    resource.write_bytes(original+b"\\n# changed after catalog verification\\n")
+    try:
+        cwd=Path.cwd()
+        with patch.object(held.engine,"retained_procutil",lambda *a,**kw:nullcontext(agent_procutil)), \\
+                patch.object(process,"os",SimpleNamespace(name="nt")), \\
+                patch.object(process,"_retained_windows",guardian):
+            result=held.engine._child(
+                ["fixture-child"], inputs=held.engine.FrozenInputs(cwd,(),"fixture"),
+                descriptor=None, timeout=5, cwd=cwd,
+                candidate=cwd/"versions"/"1.0", environment={}, on_progress=lambda:None,
+            )
+        assert result.stdout == "verified"
+    finally:
+        resource.write_bytes(original)
+    if os.name != "nt":
+        helper=Path(process.__file__)
+        original=helper.read_bytes()
+        helper.write_bytes(b"raise AssertionError('guard reopened unverified helper')\\n")
+        try:
+            with patch.object(held.engine,"retained_procutil",lambda *a,**kw:nullcontext(agent_procutil)):
+                result=held.engine._child(
+                    [sys.executable,"-I","-c","print('verified')"],
+                    inputs=held.engine.FrozenInputs(cwd,(),"fixture"), descriptor=None,
+                    timeout=5, cwd=cwd, candidate=cwd/"versions"/"1.0", environment={},
+                )
+            assert result.stdout.strip() == "verified"
+        finally:
+            helper.write_bytes(original)
+print(json.dumps({"guardian":"verified"}))
+"""
+    assert json.loads(installed_chat.run(
+        [str(installed_chat.interpreter), "-I", "-B", "-c", probe], cwd=tmp_path,
+    )) == {"guardian": "verified"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork callbacks")
+def test_installed_finite_construction_does_not_retain_fork_callbacks(
+    tmp_path: Path, installed_chat: SimpleNamespace,
+) -> None:
+    probe = """
+import gc,json,os,weakref
+from unittest.mock import patch
+from agent_chat_service.construction import _construction
+
+references=[]
+with patch.object(os,"register_at_fork",wraps=os.register_at_fork) as register:
+    for installer in (False, True, False, True):
+        with _construction(installer=installer) as held:
+            references.extend(weakref.ref(item) for item in (held.runtime,held.publication,held.launcher))
+        del held
+    assert not any(
+        (getattr(callback,"__module__",None) or "").startswith("agent_chat_service.")
+        for call in register.call_args_list for callback in call.kwargs.values()
+    )
+gc.collect()
+assert all(reference() is None for reference in references)
+print(json.dumps({"construction":"collected"}))
+"""
+    assert json.loads(installed_chat.run(
+        [str(installed_chat.core_python), "-I", "-B", "-c", probe], cwd=tmp_path,
+    )) == {"construction": "collected"}
+
+
 def test_installed_construction_refuses_foreign_imports_without_mutation(
     tmp_path: Path, installed_chat: SimpleNamespace,
 ) -> None:

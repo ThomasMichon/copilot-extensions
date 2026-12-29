@@ -128,8 +128,7 @@ def _construction(*, installer: bool = False) -> Iterator[_Construction]:
                 components[name] = load(name)
             publication = component("versioned_runtime_publication")
             setattr(publication, "_leases", component("versioned_runtime_leases"))
-            runtime = load("_versioned_runtime", _retained_runtime_components=components)
-            setattr(runtime, "_runtime_component", component)
+            runtime = load("_versioned_runtime", _retained_runtime_component=component)
             if installer:
                 bind("versioned_runtime", runtime)
             name = _RUNTIME_NAMES[-1]
@@ -141,10 +140,15 @@ def _construction(*, installer: bool = False) -> Iterator[_Construction]:
                 for name, inputs in _INSTALLER_HELPERS.items():
                     helpers[name] = load(name, **{key: helpers[dep] for key, dep in inputs.items()})
                 for name in _INSTALLER_NAMES:
-                    kwargs = (
-                        {"_retained_configuration": helpers["installer_dependency_config"]}
-                        if name == "installer_dependency_policy" else {}
-                    )
+                    kwargs: dict[str, Any] = {}
+                    if name == "installer_dependency_policy":
+                        kwargs["_retained_configuration"] = helpers["installer_dependency_config"]
+                    if name == "installer_engine_process":
+                        kwargs["_retained_guardian_sources"] = {
+                            "_installer_process.py": sources["installer_engine_process.py"],
+                            **{resource: sources[resource] for resource in _BOOTSTRAP
+                               if resource != "runtime_launcher.py"},
+                        }
                     engine = load(name, **kwargs)
             if any(sys.modules.get(name) is not module for name, module in owned.items()):
                 raise _import_conflict()

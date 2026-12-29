@@ -82,11 +82,13 @@ def _reset_runtime_component_lock() -> None:
     _runtime_components_lock = threading.RLock()
 
 
-if hasattr(os, "register_at_fork"):
+if "_retained_runtime_component" not in globals() and hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_runtime_component_lock)
 
 
 def _runtime_component(name: str) -> Any:
+    if (retained := globals().get("_retained_runtime_component")) is not None:
+        return retained(name)
     with _runtime_components_lock:
         if name not in _runtime_components:
             source = Path(__file__).with_name(name + ".py")
