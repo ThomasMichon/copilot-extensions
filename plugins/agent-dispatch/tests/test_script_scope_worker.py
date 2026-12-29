@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,6 +17,7 @@ from agent_procutil import linux_daemon_scope
 from agent_dispatch import (
     install_paths,
     script_scope_runner,
+    script_scope_settlement,
     script_scope_worker,
     spawn_script_body,
     supervisor_lane_status,
@@ -72,14 +72,17 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,
 ) -> None:
     events: list[str] = []
-    current: dict[str, Any] = {"key": "reservation:fixture", "task_id": "task-fixture"}
+    current: dict[str, Any] = {
+        "key": "reservation:fixture", "task_id": "task-fixture", "state": SpawnState.SPAWNED,
+    }
     cgroup = ""
     birth = "linux:boot:123:456"
 
-    def publish(key: str, **kwargs: Any) -> None:
+    def publish(key: str, **kwargs: Any) -> dict[str, Any]:
         assert key == current["key"]
         events.append("complete" if kwargs.get("startup_complete") else "reserve")
         current.update(kwargs)
+        return current
 
     client = SimpleNamespace(record_spawn=publish)
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
@@ -145,11 +148,8 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     finally:
         supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
 
-    replacement = SimpleNamespace(
-        client=client,
-        _pool_reservations=lambda state: [current] if state == SpawnState.SPAWNED else [],
-    )
-    assert spawn_script_body.complete_proved_script_startups(replacement) == int(admitted)
+    replacement = cast(Supervisor, SimpleNamespace(client=client))
+    script_scope_settlement.complete_proved_script_startup(replacement, current)
     assert ("complete" in events) is admitted
     if admitted:
         assert result["session"] == current["session_handle"]
@@ -166,12 +166,15 @@ def test_replacement_completes_only_proved_startup_during_release(
     queue = TaskQueue(tmp_path / "tasks.db")
     task = queue.create("controlled script worker")
     reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     scope = {
         "reservation": reservation.key, "task": task.id, "worker": "script-fixture",
         "revision": reservation.startup_revision,
     }
     handle = spawn_script_body._encode_script_body_handle(
-        "script-fixture", 0, None, task_file=str(tmp_path / "task.json"), scope=scope,
+        "script-fixture", 0, None,
+        task_file=str(tmp_path / "run" / "script-worker-scopes" / ("a" * 32) / "task.json"),
+        scope=scope,
     )
     queue.record_spawn(
         reservation.key, session_handle=handle, startup_revision=reservation.startup_revision,
@@ -179,11 +182,11 @@ def test_replacement_completes_only_proved_startup_during_release(
     released = queue.request_spawn_release(reservation.key, detail="concurrent release")
     assert released.state == SpawnState.RELEASING and not released.startup_complete
     monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: "live" if proved else "unknown")
-    replacement = SimpleNamespace(
-        client=queue,
-        _pool_reservations=lambda state: [asdict(released)] if state == released.state else [],
+    replacement = Supervisor(
+        cast(DispatchClient, QueueBackedClient(queue)),
+        spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
     )
-    assert spawn_script_body.complete_proved_script_startups(replacement) == int(proved)
+    assert replacement.release_requested_bodies() == 0
     current = queue.get_reservation(reservation.key)
     assert current is not None
     assert current.state == SpawnState.RELEASING and current.release_requested
@@ -291,12 +294,12 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
 
     sup = replacement()
     if release_first:
-        assert spawn_script_body.complete_proved_script_startups(sup) == 1
         assert sup.release_requested_bodies() == 0
     else:
         assert sup.reconcile() == 0
     current = queue.get_reservation(reservation.key)
     assert current is not None
+    assert current.startup_complete
     assert current.state == (SpawnState.RELEASING if release_first else SpawnState.SPAWNED)
     assert receipt.exists() and task_file.exists()
 
@@ -331,9 +334,7 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
     queue = TaskQueue(tmp_path / "tasks.db")
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     receipts: list[Path] = []
-    from agent_dispatch import script_scope_settlement
-
-    pending = getattr(script_scope_settlement, "_DETAIL")
+    pending = script_scope_settlement._DETAIL
     for index in range(12):
         task = queue.create(f"controlled script worker {index}")
         reservation, _ = queue.reserve_spawn(task.id, now=1000 + index)
@@ -381,8 +382,6 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
 def test_scoped_receipt_retries_final_parent_fsync_after_rmdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_empty: bool,
 ) -> None:
-    from agent_dispatch import script_scope_settlement
-
     parent = tmp_path / "script-worker-scopes"
     folder = parent / ("c" * 32)
     folder.mkdir(mode=0o700, parents=True)
@@ -469,11 +468,12 @@ def test_scoped_process_creation_failure_releases_exact_startup_revision(
     assert not list((tmp_path / "run" / "script-worker-scopes").iterdir())
 
 
-def test_legacy_after_rollback_can_retire_exact_application_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("release_first", [False, True])
+def test_legacy_after_rollback_recovers_incomplete_application_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_first: bool,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
-    task = queue.create("controlled script worker")
+    task = queue.create("controlled script worker", exclusive_key="fixture:exclusive")
     reservation, _ = queue.reserve_spawn(task.id)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(install_paths, "install_dir", install_paths.legacy_install_dir)
@@ -491,19 +491,92 @@ def test_legacy_after_rollback_can_retire_exact_application_receipt(
     handle = spawn_script_body._encode_script_body_handle(
         "script-1", 0, None, task_file=str(path), scope=scope,
     )
-    queue.record_spawn(
-        reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
-    )
-    queue.request_spawn_release(reservation.key, disposition="settled")
-    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: "gone")
+    queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
+    if release_first:
+        queue.request_spawn_release(reservation.key, disposition="settled")
+    else:
+        queue.claim_one("script-1", repo=TEST_REPO, task_id=task.id)
+        queue.start(task.id, "script-1")
+        queue.complete(task.id, "script-1")
+    verdict = "live"
+    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: verdict)
     sup = Supervisor(
         cast(DispatchClient, QueueBackedClient(queue)),
         spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
     )
     (suite / "install-footprint").write_text("new\n", encoding="ascii")
-    assert sup.release_requested_bodies() == 0 and path.exists()
+    sweep = sup.release_requested_bodies if release_first else sup.reconcile
+    assert sweep() == 0 and path.exists()
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and not current.startup_complete
     (suite / "install-footprint").write_text("legacy\n", encoding="ascii")
-    assert sup.release_requested_bodies() == 1
+    assert sweep() == 0 and path.exists()
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and current.startup_complete
+    contender = queue.create("another task", exclusive_key="fixture:exclusive")
+    assert not queue.reserve_spawn(contender.id)[1]
+    verdict = "gone"
+    assert sweep() == 1
     current = queue.get_reservation(reservation.key)
     assert current is not None and current.state == SpawnState.SETTLED
     assert current.conclusion_state == "complete" and not parent.exists()
+    assert queue.reserve_spawn(contender.id)[1]
+
+
+def test_unclaimed_scoped_worker_preserves_cleanup_across_payload_unlink_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    folder = tmp_path / "run" / "script-worker-scopes" / ("c" * 32)
+    folder.mkdir(mode=0o700, parents=True)
+    payload = folder / "task.json"
+    payload.write_text("{}", encoding="utf-8")
+    receipt = folder / "started.json"
+    receipt.write_text("{}", encoding="utf-8")
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-1", 0, None, task_file=str(payload), scope={
+            "worker": "script-1", "task": task.id, "reservation": reservation.key, "revision": 1,
+        },
+    )
+    queue.record_spawn(
+        reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
+    )
+    monkeypatch.setattr(
+        script_scope_worker, "verdict", lambda *_: "gone" if receipt.exists() else "unknown",
+    )
+    sup = Supervisor(
+        cast(DispatchClient, QueueBackedClient(queue)),
+        spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+    )
+    original_unlink = Path.unlink
+
+    def interrupt_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == payload:
+            assert receipt.exists()
+            failed = queue.get_reservation(reservation.key)
+            assert failed is not None and failed.state == SpawnState.FAILED
+            assert failed.release_requested and failed.conclusion_state == "pending"
+            raise OSError("payload unlink interrupted")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as transient:
+        transient.setattr(Path, "unlink", interrupt_unlink)
+        assert sup.recover_gone() == 1
+    assert receipt.exists() and payload.exists()
+    replacement = Supervisor(
+        cast(DispatchClient, QueueBackedClient(queue)),
+        spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+    )
+    assert replacement.release_requested_bodies() == 0
+    assert receipt.exists() and payload.exists()
+    failed = queue.get_reservation(reservation.key)
+    assert failed is not None and failed.cleanup_claim_expires_at is not None
+    after_expiry = failed.cleanup_claim_expires_at + 1
+    monkeypatch.setattr(queue, "_now", lambda now: now if now is not None else after_expiry)
+    assert replacement.release_requested_bodies() == 0
+    failed = queue.get_reservation(reservation.key)
+    assert failed is not None and failed.conclusion_state == "complete"
+    assert not folder.exists()

@@ -72,6 +72,34 @@ def is_scoped(row: dict[str, Any]) -> bool:
     return _scope_binding(row.get("session_handle")) is not None
 
 
+def complete_proved_script_startup(owner: Supervisor, row: dict[str, Any]) -> dict[str, Any]:
+    if (
+        row.get("state") not in {SpawnState.SPAWNED, SpawnState.RELEASING}
+        or row.get("startup_complete") is True or row.get("startup_fenced") is True
+    ):
+        return row
+    binding = _binding(row)
+    if binding is None:
+        return row
+    path, scope = binding
+    from .script_scope_worker import launch_failed, verdict
+
+    try:
+        if launch_failed(path, scope):
+            return owner.client.request_spawn_release(
+                row["key"], detail="scoped script process was not created",
+                finished_startup_revision=row["startup_revision"],
+            )
+        if verdict(path, scope) in {"live", "gone"}:
+            return owner.client.record_spawn(
+                row["key"], session_handle=row["session_handle"], startup_complete=True,
+                startup_revision=row["startup_revision"],
+            )
+    except (DispatchError, httpx.TransportError):
+        pass
+    return row
+
+
 def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
     from .script_scope_worker import _FAILED, _directory, launch_failed, sync_scope_dir, verdict
 
@@ -149,13 +177,15 @@ def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
 
 def settle_scoped(
     owner: Supervisor, row: dict[str, Any], *, detail: str, release_requested: bool = False,
+    unclaimed: bool = False,
 ) -> bool:
     if _binding(row) is None or (
         script_body_verdict(row["session_handle"], 0, None, lambda *_: "unknown") != "gone"
     ):
         return False
     try:
-        settled = owner.client.settle_spawn(
+        close = owner.client.fail_spawn if unclaimed else owner.client.settle_spawn
+        settled = close(
             row["key"], detail=detail, conclusion_state=_PENDING, conclusion_detail=_DETAIL,
             release_requested=release_requested,
         )
@@ -169,6 +199,8 @@ def release_scoped(owner: Supervisor, row: dict[str, Any]) -> int:
     if row.get("state") in {SpawnState.FAILED, SpawnState.SETTLED}:
         retry_scoped_cleanup(owner, row)
         return 0
+    if row.get("state") == SpawnState.RELEASING:
+        row = complete_proved_script_startup(owner, row)
     if (
         row.get("state") != SpawnState.RELEASING or _binding(row) is None
         or (row.get("startup_complete") is not True and row.get("startup_fenced") is not True)

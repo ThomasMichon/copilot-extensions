@@ -2294,7 +2294,12 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         double-launch. Verification-gated submissions remain recoverable until
         accepted or abandoned. Returns the number settled.
         """
-        from .script_scope_settlement import is_scoped, retry_scoped_cleanup, settle_scoped
+        from .script_scope_settlement import (
+            complete_proved_script_startup,
+            is_scoped,
+            retry_scoped_cleanup,
+            settle_scoped,
+        )
 
         settled = 0
         reservations = self._pool_reservations(
@@ -2320,6 +2325,11 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             self._conclusion_scan_after = None
         now = time.time()
         for res in reservations:
+            scoped = is_scoped(res)
+            if scoped and res.get("state") == SpawnState.SPAWNED:
+                res = complete_proved_script_startup(self, res)
+                if res.get("state") == SpawnState.RELEASING:
+                    continue
             if (
                 res.get("release_requested")
                 and isinstance(self._conclusion_retry_payload(res).get("worktree_cleanup"), dict)
@@ -2334,7 +2344,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 if res.get("state") == SpawnState.RESERVING:
                     self._retain_terminal_startup(res, task)
                     continue
-                if is_scoped(res):
+                if scoped:
                     if res.get("state") == SpawnState.SETTLED:
                         retry_scoped_cleanup(self, res)
                     elif self._script_scope_verdict(res, 0, None) == _tracking().GONE and (
@@ -3023,6 +3033,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         Returns the count recovered.
         """
         from . import tracking
+        from .script_scope_settlement import is_scoped, settle_scoped
 
         recovered = 0
         for res in self._pool_reservations(state=SpawnState.SPAWNED):
@@ -3184,10 +3195,16 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                             or action_inhibited("worker-admission", logger=log)
                         ):
                             continue
+                        detail = "script body exited before acquiring the task"
+                        if is_scoped(res):
+                            recovered += int(settle_scoped(
+                                self, res, detail=detail, release_requested=True, unclaimed=True,
+                            ))
+                            continue
                         try:
                             self.client.fail_spawn(
                                 res["key"],
-                                detail="script body exited before acquiring the task",
+                                detail=detail,
                                 release_requested=True,
                             )
                             _cleanup_script_task_file(task_file)
@@ -3211,8 +3228,6 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                     except DispatchError:
                         log.exception("failed to abandon gone script task %s", task["id"])
                         continue
-                    from .script_scope_settlement import is_scoped, settle_scoped
-
                     if is_scoped(res):
                         recovered += int(settle_scoped(
                             self, res, detail=detail, release_requested=True,

@@ -139,49 +139,6 @@ def script_body_verdict(
     return verdict(Path(parsed[3]), scope)
 
 
-def complete_proved_script_startups(supervisor: Any) -> int:
-    from .client import DispatchError
-    from .queue_records import SpawnState
-    from .script_scope_worker import launch_failed
-
-    completed = 0
-    rows = (
-        row for state in (SpawnState.SPAWNED, SpawnState.RELEASING)
-        for row in supervisor._pool_reservations(state=state)
-    )
-    for row in rows:
-        if row.get("startup_complete") is True or row.get("startup_fenced") is True:
-            continue
-        handle = row.get("session_handle")
-        scope, parsed = _scope_binding(handle), _parse_script_body_handle(handle)
-        if (scope is None or parsed is None or scope.get("reservation") != row["key"]
-                or scope.get("task") != row["task_id"]
-                or scope.get("revision") != row.get("startup_revision")):
-            continue
-        if parsed[3] and launch_failed(Path(parsed[3]), scope):
-            try:
-                supervisor.client.request_spawn_release(
-                    row["key"], detail="scoped script process was not created",
-                    finished_startup_revision=row["startup_revision"],
-                )
-            except (DispatchError, httpx.TransportError):
-                continue
-            completed += 1
-            continue
-        observed = script_body_verdict(handle, 0, None, _default_script_body_verdict)
-        if observed == _tracking().UNKNOWN:
-            continue
-        try:
-            supervisor.client.record_spawn(
-                row["key"], session_handle=handle, startup_complete=True,
-                startup_revision=row["startup_revision"],
-            )
-        except DispatchError:
-            continue
-        completed += 1
-    return completed
-
-
 def _default_script_body_verdict(pid: int, start_token: str | None) -> str:
     """Resolve a local script body's liveness to a tri-state verdict.
 
