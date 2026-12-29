@@ -102,10 +102,23 @@ async def finish_host_tasks(
     server: asyncio.Task[Any], child: asyncio.Task[Any], *,
     host: Any, startup: asyncio.Task[bool] | None,
     owner_stop: asyncio.Future[asyncio.Task[None]] | None, stop: Callable[[], asyncio.Task[None]] | None,
+    native_child: Any,
 ) -> None:
     if startup is not None:
         assert owner_stop is not None and stop is not None
-        done, _ = await asyncio.wait((startup, owner_stop, child, server), return_when=asyncio.FIRST_COMPLETED)
+        async def watch_exit() -> None:
+            # asyncio publishes returncode independently of pipe EOF and wait().
+            while native_child.returncode is None:
+                await asyncio.sleep(0.025)
+
+        native_exit = asyncio.create_task(watch_exit())
+        try:
+            done, _ = await asyncio.wait(
+                (startup, owner_stop, native_exit, server), return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            native_exit.cancel()
+            await asyncio.gather(native_exit, return_exceptions=True)
         if owner_stop in done:
             await asyncio.shield(owner_stop.result())
             return

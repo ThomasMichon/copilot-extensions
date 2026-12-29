@@ -811,7 +811,7 @@ async def run_host(
                 startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.fileno(), stop=stop))
                 tasks.append(startup_task)
             await finish_host_tasks(
-                server_task, child_task, host=host, startup=startup_task, owner_stop=owner_stop, stop=stop,
+                server_task, child_task, host=host, startup=startup_task, owner_stop=owner_stop, stop=stop, native_child=native_child,
             )
     finally:
         if uninstall_stop is not None:
