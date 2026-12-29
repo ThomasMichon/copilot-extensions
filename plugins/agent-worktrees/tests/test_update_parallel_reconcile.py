@@ -478,10 +478,12 @@ def test_prepared_runtime_source_validate_cancels_promptly_through_runtime_step(
 def test_cancellable_subprocess_terminates_descendant_tree_on_cancel(
     tmp_path: Path,
 ) -> None:
+    import importlib
     import sys
     import time
-    import psutil
     from agent_worktrees import _update_parallel
+
+    psutil_mod: Any = importlib.import_module("psutil")
 
     pid_file = tmp_path / "descendant.pid"
     launcher = tmp_path / "spawn_descendant.py"
@@ -521,9 +523,9 @@ def test_cancellable_subprocess_terminates_descendant_tree_on_cancel(
     descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
     # Allow brief OS process-table settlement after tree kill.
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and psutil.pid_exists(descendant_pid):
+    while time.monotonic() < deadline and psutil_mod.pid_exists(descendant_pid):
         time.sleep(0.05)
-    assert not psutil.pid_exists(descendant_pid)
+    assert not psutil_mod.pid_exists(descendant_pid)
 
 
 def test_cancellable_subprocess_preserves_cleanup_error_and_live_job_on_failure(
@@ -576,8 +578,10 @@ def test_cancellable_subprocess_preserves_cleanup_error_and_live_job_on_failure(
         timer.cancel()
         _update_parallel._CANCEL_EVENT.reset(tok)
 
-    assert caught.value.job is fake_job
-    assert caught.value.process is fake_proc
+    from typing import cast
+
+    assert cast(object, caught.value.job) is fake_job
+    assert cast(object, caught.value.process) is fake_proc
     assert fake_job.closed is False
 
 
