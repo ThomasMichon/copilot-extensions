@@ -31,8 +31,8 @@ _ACTIVITY = {
     "user.message", "assistant.turn_start", "assistant.message", "assistant.reasoning",
     "tool.execution_start", "tool.execution_complete",
 }
-_START = {"session.start", "session.resume"}
-_SETTLED = {"assistant.turn_end", "assistant.idle", "session.idle"}
+_START = {"session.start", "session.resume", "session.reset"}
+_IDLE = {"assistant.idle", "session.idle", "abort"}
 _INPUT = {"permission.requested", "elicitation.requested", "user_input.requested"}
 _INPUT_DONE = {"permission.completed", "elicitation.completed", "user_input.completed"}
 _REPRESENTED = {
@@ -169,51 +169,56 @@ def managed_turn(row: dict[str, Any]) -> BridgeTurnObservation:
 def _event_observation(events: list[dict[str, Any]], born: datetime) -> BridgeTurnObservation:
     state: Turn | None = None
     at = None
-    pending: set[str] = set()
-    uncorrelated = 0
+    pending: set[tuple[str, str]] = set()
+    uncorrelated: set[str] = set()
     for event in events:
         kind, stamp = event.get("type"), _timestamp(event.get("timestamp"))
         if not isinstance(kind, str) or stamp is None or stamp < born or is_subagent_event(event):
             continue
         data = event.get("data")
         details = data if isinstance(data, dict) else {}
-        request = details.get("requestId") or details.get("toolCallId") or event.get("id")
+        family = "permission" if kind.startswith("permission.") else "tool" if kind.startswith("tool.") else "input"
+        request = details.get("requestId") or details.get("toolCallId")
+        if kind in _INPUT and not request:
+            request = event.get("id")
         key = request if isinstance(request, str) else ""
         if kind in _START or kind == "session.shutdown":
             pending.clear()
-            uncorrelated = 0
+            uncorrelated.clear()
             state = None
         elif kind == "session.autopilot_stopped":
             pending.clear()
-            uncorrelated = 0
+            uncorrelated.clear()
             state = "autopilot_stopped"
         elif kind == "session.error":
             pending.clear()
-            uncorrelated = 0
+            uncorrelated.clear()
             state = "error"
         elif kind in _INPUT or (kind == "tool.execution_start" and details.get("toolName") == "ask_user"):
             if key:
-                pending.add(key)
+                pending.add((family, key))
             else:
-                uncorrelated += 1
+                uncorrelated.add(family)
             state = "input_required"
-        elif kind in _INPUT_DONE or (kind == "tool.execution_complete" and key in pending):
-            if key:
-                pending.discard(key)
-            elif uncorrelated:
-                uncorrelated -= 1
+        elif kind in _INPUT_DONE or (kind == "tool.execution_complete" and (family, key) in pending):
+            if (family, key) not in pending:
+                continue
+            pending.remove((family, key))
             if state == "input_required" and not pending and not uncorrelated:
                 state = "busy"
-        elif kind in _SETTLED:
+        elif kind in _IDLE:
             pending.clear()
-            uncorrelated = 0
+            uncorrelated.clear()
             if state not in {"error", "autopilot_stopped"}:
                 state = "idle"
+        elif kind == "assistant.turn_end":
+            if state == "busy":
+                state = None
+            elif state != "input_required":
+                continue
         elif kind in _ACTIVITY:
             if kind in {"user.message", "assistant.turn_start"}:
-                pending.clear()
-                uncorrelated = 0
-                state = "busy"
+                state = "input_required" if pending or uncorrelated else "busy"
             elif kind == "tool.execution_start" and state in {None, "idle"}:
                 state = "busy"
             elif state not in {"busy", "input_required"}:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
@@ -138,4 +139,24 @@ def test_mux_recognizes_only_root_tool_start_after_idle_or_a_missing_prefix(
         "".join(json.dumps(item) + "\n" for item in [*prefix, event]), encoding="utf-8",
     )
     evidence = turns.read_mux_turn(tmp_path, "native-a", 50)
-    assert evidence.turn_state == (("idle" if prefix else None) if nested else "busy")
+    assert evidence.turn_state == (None if nested else "busy")
+
+
+def test_observed_input_survives_turn_end_until_its_own_completion_or_reset() -> None:
+    born = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    pending = [
+        {"type": "permission.requested", "timestamp": "2026-01-01T20:00:01-04:00",
+         "data": {"requestId": "shared"}},
+        {"type": "assistant.turn_end", "timestamp": "2026-01-02T00:00:02Z"},
+        {"type": "elicitation.completed", "timestamp": "2026-01-02T00:00:03Z",
+         "data": {"requestId": "shared"}},
+    ]
+    observed = turns._event_observation(pending, born)
+    assert observed.turn_state == "input_required"
+    assert observed.last_activity_at == "2026-01-02T00:00:02Z"
+    done = {"type": "permission.completed", "timestamp": "2026-01-02T00:00:04Z",
+            "data": {"requestId": "shared"}}
+    assert turns._event_observation([*pending, done], born).turn_state == "busy"
+    for event, expected in (("session.reset", None), ("session.idle", "idle")):
+        boundary = {"type": event, "timestamp": "2026-01-02T00:00:04Z"}
+        assert turns._event_observation([*pending, boundary], born).turn_state == expected
