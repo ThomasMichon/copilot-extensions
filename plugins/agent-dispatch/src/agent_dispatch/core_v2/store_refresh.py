@@ -49,6 +49,7 @@ class _StoreRefreshMixin:
         supervisor_id: str,
         *,
         supports_cooperative_refresh: bool = True,
+        lease_horizon: float | None = None,
         now: float | None = None,
     ) -> None:
         """Advertise that ``supervisor_id`` supports cooperative Pass-1 refresh reconciliation."""
@@ -59,12 +60,13 @@ class _StoreRefreshMixin:
             try:
                 store._conn.execute(
                     "INSERT INTO v2_supervisor_capabilities "
-                    "(supervisor_id, supports_cooperative_refresh, updated_at) "
-                    "VALUES (?, ?, ?) "
+                    "(supervisor_id, supports_cooperative_refresh, last_lease_until, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(supervisor_id) DO UPDATE SET "
                     "supports_cooperative_refresh = excluded.supports_cooperative_refresh, "
+                    "last_lease_until = COALESCE(excluded.last_lease_until, v2_supervisor_capabilities.last_lease_until), "
                     "updated_at = excluded.updated_at",
-                    (supervisor_id, 1 if supports_cooperative_refresh else 0, ts),
+                    (supervisor_id, 1 if supports_cooperative_refresh else 0, lease_horizon, ts),
                 )
                 store._conn.execute("COMMIT")
             except BaseException:
@@ -78,8 +80,8 @@ class _StoreRefreshMixin:
         if not owner:
             raise TaskStoreError("Task has no owning supervisor; refusing cooperative refresh")
         row = conn.execute(
-            "SELECT supports_cooperative_refresh, updated_at FROM v2_supervisor_capabilities "
-            "WHERE supervisor_id = ? LIMIT 1",
+            "SELECT supports_cooperative_refresh, last_lease_until, updated_at "
+            "FROM v2_supervisor_capabilities WHERE supervisor_id = ? LIMIT 1",
             (owner,),
         ).fetchone()
         if row is None or not int(row["supports_cooperative_refresh"] or 0):
@@ -89,14 +91,20 @@ class _StoreRefreshMixin:
             )
         # Bind capability proof to the current supervisor incarnation: if a capable supervisor
         # was rolled back to an older binary under the same supervisor_id, that older binary
-        # claims/starts/renews tasks without refreshing v2_supervisor_capabilities.updated_at,
-        # so the task's incarnation timestamps move ahead of the stale capability row.
+        # claims/starts new rounds (advancing claimed_at/round_started_at) OR renews leases
+        # on already-started tasks (advancing lease_until) without updating capabilities.
         cap_ts = float(row["updated_at"] or 0.0)
         incarnation_floor = max(
             float(task.claimed_at or 0.0),
             float(task.round_started_at or 0.0),
         )
-        if cap_ts < incarnation_floor:
+        cap_lease_horizon = row["last_lease_until"]
+        lease_exceeded = (
+            cap_lease_horizon is not None
+            and task.lease_until is not None
+            and float(task.lease_until) > float(cap_lease_horizon)
+        )
+        if cap_ts < incarnation_floor or lease_exceeded:
             raise TaskStoreError(
                 f"Owning supervisor {owner!r} capability advertisement is stale for the current "
                 "task incarnation (possible same-ID rollback); refusing cooperative refresh"

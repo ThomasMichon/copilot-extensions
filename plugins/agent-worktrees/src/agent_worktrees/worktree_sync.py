@@ -276,28 +276,52 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
             else:
                 if progress is not None:
                     progress.stage("Inspecting and synchronizing worktree")
-                result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
-                    rec, repo, active_paths,
-                )
-                if fetch_verified and not result.get("fetch_error"):
-                    result["fetch_verified"] = True
-                    if getattr(args, "paired", False) and result.get("reason") in {"updated", "up-to-date"}:
-                        from . import local_cache_refresh
+                drift_blocked = False
+                if getattr(args, "paired", False) and fetch_verified:
+                    from . import worktree_git_facts
 
-                        if progress is not None:
-                            progress.stage("Preparing worktree instructions")
-                        prepared = local_cache_refresh.prepare_for_launch(
-                            Path(rec.worktree_path), config=config,
-                        )
-                        if prepared.status in {"ready", "skipped"}:
-                            result["plugins"] = "ready"
-                        else:
-                            result.update(
-                                ok=False,
-                                reason="plugin-preparation-failed",
-                                detail=prepared.detail,
-                                plugins="failed",
+                    raw_info = git_ops.classify_worktree(
+                        rec.worktree_path,
+                        rec.branch,
+                        fetch=False,
+                        remote=repo.remote,
+                        default_branch=repo.default_branch,
+                        active_paths=active_paths,
+                    )
+                    checked = worktree_git_facts.apply_tracking_override(rec, raw_info)
+                    if checked.current_branch is None or checked.branch_drift:
+                        result = {
+                            "worktree_id": rec.worktree_id,
+                            "ok": False,
+                            "updated": False,
+                            "reason": "branch-drift",
+                            "detail": f"{rec.repo}: branch-drift",
+                            "behind": checked.behind,
+                        }
+                        drift_blocked = True
+                if not drift_blocked:
+                    result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
+                        rec, repo, active_paths,
+                    )
+                    if fetch_verified and not result.get("fetch_error"):
+                        result["fetch_verified"] = True
+                        if getattr(args, "paired", False) and result.get("reason") in {"updated", "up-to-date"}:
+                            from . import local_cache_refresh
+
+                            if progress is not None:
+                                progress.stage("Preparing worktree instructions")
+                            prepared = local_cache_refresh.prepare_for_launch(
+                                Path(rec.worktree_path), config=config,
                             )
+                            if prepared.status in {"ready", "skipped"}:
+                                result["plugins"] = "ready"
+                            else:
+                                result.update(
+                                    ok=False,
+                                    reason="plugin-preparation-failed",
+                                    detail=prepared.detail,
+                                    plugins="failed",
+                                )
         except Exception as error:
             if progress is None:
                 raise

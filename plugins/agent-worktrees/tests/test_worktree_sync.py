@@ -894,3 +894,29 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     assert rc_no_remote == 0
     assert len(captured) == 1
     assert captured[0].get("fetch_verified") is not True
+
+    # When branch drift is detected on an unpaired worktree, refuse BEFORE mutating Git!
+    captured.clear()
+    called_sync_one: list[object] = []
+    monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: True)
+    monkeypatch.setattr(git_ops, "fetch", lambda _r, cwd=None: None)
+    monkeypatch.setattr(
+        git_ops,
+        "classify_worktree",
+        lambda *_a, **_kw: SimpleNamespace(current_branch="other-branch", branch_drift=True, behind=2),
+    )
+    monkeypatch.setattr(
+        worktree_git_facts,
+        "apply_tracking_override",
+        lambda _rec, raw: raw,
+    )
+    monkeypatch.setattr(
+        worktree_ops_cli,
+        "_sync_one_record",
+        lambda *_a, **_kw: called_sync_one.append(True) or {"worktree_id": "wt-unpaired", "updated": True, "reason": "updated"},
+    )
+    rc_drift = worktree_sync.cmd_sync(args)
+    assert rc_drift == 1
+    assert called_sync_one == []
+    assert len(captured) == 1
+    assert captured[0]["ok"] is False and captured[0]["reason"] == "branch-drift"

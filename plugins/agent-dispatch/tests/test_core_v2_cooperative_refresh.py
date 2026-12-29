@@ -1118,6 +1118,29 @@ def test_mixed_version_supervisor_without_refresh_capability_is_rejected_and_ord
     r_rb = client.post(f"/tasks/{tid_rolled_back}/refresh", json={"reason": "upgrade"})
     assert r_rb.status_code == 409
     assert "stale for the current task incarnation" in r_rb.json()["detail"]
+
+    # Also test same-ID rollback on an ALREADY-STARTED task whose lease is later renewed
+    # by the rolled-back binary (advancing lease_until past the capable supervisor's horizon).
+    tid_existing = store.create_task(repo="owner/repo", prompt="existing started", now=2500.0).task.id
+    store.claim_next("sup-existing", repo="owner/repo", lease_seconds=60.0, now=2501.0)
+    store.attach_session(
+        tid_existing, bridge_session_id="sid-ex", worktree_id="wt-ex", now=2501.5
+    )
+    store.start_task(tid_existing, "sup-existing", now=2502.0)
+    store.record_supervisor_capability(
+        "sup-existing", supports_cooperative_refresh=True, lease_horizon=2562.0, now=2502.0
+    )
+    # Rolled-back binary renews the existing task's lease to 2600 without updating capabilities.
+    att_ex = store.active_attachment(tid_existing)
+    assert att_ex is not None
+    store.adopt_or_renew_lease(
+        tid_existing, "sup-existing", lease_seconds=60.0,
+        expected_attempt=1, expected_owner="sup-existing", expected_attachment_id=att_ex.id,
+        now=2540.0,
+    )
+    r_rb_existing = client.post(f"/tasks/{tid_existing}/refresh", json={"reason": "upgrade"})
+    assert r_rb_existing.status_code == 409
+    assert "stale for the current task incarnation" in r_rb_existing.json()["detail"]
     store.close()
 
 

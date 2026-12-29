@@ -222,7 +222,10 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         ts = time.time() if now is None else float(now)
         report = CycleReport()
         self._store.record_supervisor_capability(
-            self._supervisor_id, supports_cooperative_refresh=True, now=ts
+            self._supervisor_id,
+            supports_cooperative_refresh=True,
+            lease_horizon=ts + self._lease_seconds,
+            now=ts,
         )
 
         # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.

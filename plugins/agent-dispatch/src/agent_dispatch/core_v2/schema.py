@@ -391,9 +391,17 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             CREATE TABLE IF NOT EXISTS v2_supervisor_capabilities (
                 supervisor_id TEXT PRIMARY KEY,
                 supports_cooperative_refresh INTEGER NOT NULL DEFAULT 0,
+                last_lease_until REAL,
                 updated_at REAL NOT NULL
             )
             """
+        )
+        sc_cap_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(v2_supervisor_capabilities)")
+        }
+        _add_column_if_missing(
+            conn, "v2_supervisor_capabilities", "last_lease_until", "REAL", sc_cap_cols
         )
         # When upgrading a shared coordinator DB that already ran an earlier core_v2
         # version (which has ``lease_expires_at`` and no ``core_v2_managed`` yet),
