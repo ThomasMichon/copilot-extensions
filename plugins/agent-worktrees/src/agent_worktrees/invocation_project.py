@@ -19,11 +19,19 @@ def _override(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
 
 
 _pre_routing_cwd: str | None = None
+_unanchored_author_project: str | None = None
 
 
 def pre_routing_cwd() -> str | None:
     """Return the process CWD captured before explicit ``-p`` routing chdir'd to an anchor."""
     return _pre_routing_cwd
+
+
+def take_unanchored_author_project() -> str | None:
+    global _unanchored_author_project
+    project = _unanchored_author_project
+    _unanchored_author_project = None
+    return project
 
 
 def resolve_invocation_project(
@@ -33,8 +41,9 @@ def resolve_invocation_project(
     contains_cwd: Callable[[Any], bool],
     is_no_project: Callable[[list[str]], bool],
 ) -> bool:
-    global _pre_routing_cwd
+    global _pre_routing_cwd, _unanchored_author_project
     _pre_routing_cwd = None
+    _unanchored_author_project = None
     if args_list[:1] == ["doctor"] and any(
         option.startswith("--rec") and "--recovery-report".startswith(option)
         for option in (arg.partition("=")[0] for arg in args_list[1:])
@@ -57,13 +66,21 @@ def resolve_invocation_project(
         cfg.set_active_project(metadata_project(explicit))
         return bool(cfg.active_project())
     needs_project = not is_no_project(args_list)
+    author_probe = args_list[:1] == ["pr-author-capabilities"]
     optional_project = (
         bool(args_list)
-        and args_list[0] in {"config-root", "launch-update", "job", "space"}
-        and is_no_project(args_list)
+        and not needs_project
+        and (
+            args_list[0] in {"config-root", "launch-update", "job", "space"}
+            or (author_probe and not any(arg.split("=", 1)[0] == "--config" for arg in args_list[1:]))
+        )
     )
     if explicit:
         project, assumed = resolve_project(explicit)
+        if author_probe and not project:
+            raise ValueError("Explicit project is unavailable for author capability discovery")
+        if author_probe and assumed is None:
+            _unanchored_author_project = project
     elif needs_project or optional_project:
         project, assumed = resolve_project(None)
     else:
