@@ -236,3 +236,31 @@ def test_inherited_report_allows_profile_under_aliased_home_ancestor(
     result = delivered_context({CONTEXT_ENV: json.dumps(report)})
     assert result is not None
     assert result["repository_machine_root"] == record["roots"][1]["new"]
+
+
+def test_inherited_report_routes_only_the_manager_filtered_suite_project(
+    inherited: _Inherited,
+) -> None:
+    report, selector, receipt, record = inherited
+    pair = record["roots"][1]
+    original = pair["legacy"]
+    suite = str(selector.parent)
+    exclusions = [
+        "apps", "registry", "repos", "footprint-migration", "footprint-writers", "maintenance",
+        "maintenance.json", "install-footprint", "update", "update-driver",
+        "installer-diagnostics", "bin", "logs",
+    ]
+    pair.update(legacy=suite, skip=exclusions)
+    report["repository_machine_root"] = suite
+    receipt.write_text(json.dumps(record), encoding="utf-8")
+    moved = delivered_context({CONTEXT_ENV: json.dumps(report)})
+    assert moved is not None and moved["repository_machine_root"] == pair["new"]
+    selector.write_text("legacy\n", encoding="ascii")
+    assert delivered_context({CONTEXT_ENV: json.dumps(moved)}) == report
+
+    selector.write_text("new\n", encoding="ascii")
+    pair["legacy"] = original
+    report["repository_machine_root"] = original
+    receipt.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="routing is unconfirmed"):
+        delivered_context({CONTEXT_ENV: json.dumps(report)})

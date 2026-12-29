@@ -21,7 +21,7 @@ from . import _peer_launch
 def read_configuration_report(
     own: Mapping[str, str] | None, root: Path,
 ) -> dict[str, Any] | None:
-    delivered = delivered_context()
+    delivered = delivered_context(repository_root=root if own is None else None)
     if delivered is not None:
         context = context_from_owner(delivered)
         if own is not None and context["installation_cell"] != str(own["cellRoot"]):

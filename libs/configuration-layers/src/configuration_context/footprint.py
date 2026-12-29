@@ -144,6 +144,14 @@ def _no_duplicates(entries: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+# The Manager's suite-root project map excludes these installation-owned children.
+_SUITE_OWNED = frozenset({
+    "apps", "registry", "repos", "footprint-migration", "footprint-writers", "maintenance",
+    "maintenance.json", "install-footprint", "update", "update-driver", "installer-diagnostics",
+    "bin", "logs",
+})
+
+
 def _project_pair(row: dict[str, Any], home: Path, suite: Path) -> tuple[Path, Path]:
     name, old, new = row.get("app"), row.get("legacy"), row.get("new")
     if (
@@ -153,10 +161,15 @@ def _project_pair(row: dict[str, Any], home: Path, suite: Path) -> tuple[Path, P
         raise ValueError("invalid project routing root")
     legacy, current = Path(old), Path(new)
     if (
-        legacy.parent != home or legacy in (suite, home / LEGACY_REGISTRY_DIRECTORY)
-        or current != suite / "repos" / name or row.get("only") or row.get("skip")
+        legacy.parent != home or legacy == home / LEGACY_REGISTRY_DIRECTORY
+        or current != suite / "repos" / name or "only" in row
     ):
         raise ValueError("project pair is not within the default profile")
+    skip = row.get("skip", [])
+    if not isinstance(skip, list) or not all(isinstance(item, str) for item in skip):
+        raise ValueError("invalid project routing exclusions")
+    if (legacy == suite and set(skip) != _SUITE_OWNED) or (legacy != suite and skip):
+        raise ValueError("unexpected project routing exclusions")
     return legacy, current
 
 

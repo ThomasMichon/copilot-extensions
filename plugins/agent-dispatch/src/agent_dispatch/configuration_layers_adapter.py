@@ -34,7 +34,7 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
         from .peer_launch import validate_owner
 
         own = validate_owner("agent-dispatch", install_dir(), raw_context)
-    delivered = delivered_context()
+    delivered = delivered_context(repository_root=root if own is None else None)
     if delivered is not None:
         context = context_from_owner(delivered)
         if own is not None and context["installation_cell"] != str(own["cellRoot"]):
