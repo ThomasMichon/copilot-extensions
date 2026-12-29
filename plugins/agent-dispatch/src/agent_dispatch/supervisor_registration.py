@@ -646,6 +646,8 @@ def _emitter_entitled_to_local_control_command(
     """True only for local relevance-enabled ``emitter serve`` registrations needing control authority."""
     from .install_paths import CONTROL_TOKEN_COMMAND_ENV, _get_env_key, normalized_path
 
+    if sys.platform != "win32" and not sys.platform.startswith("linux"):
+        return False
     if reg.get("kind") != RegistrationKind.EMITTER:
         return False
     spec = reg.get("spec")

@@ -224,25 +224,31 @@ def apply_service_env_overlay(
                 line for line in parse_bytes.decode("utf-8").splitlines()
                 if not line.lstrip().startswith(";")
             ).encode("utf-8")
-        for key, value in _parse_env_file(env_file, strict=True, content=parse_bytes).items():
-            norm_key = key.upper() if windows else key
-            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-                continue
-            env[norm_key] = _expand_service_env_value(value, env)
+        found_cmd, resolved_cmd = (False, None)
         if raw_bytes is not None:
             from .emitter_control_env import resolve_overlay_control_command
 
-            found, resolved_cmd = resolve_overlay_control_command(
+            found_cmd, resolved_cmd = resolve_overlay_control_command(
                 raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
             )
-            if found and resolved_cmd is not None:
-                env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
+        for key, value in _parse_env_file(env_file, strict=True, content=parse_bytes).items():
+            norm_key = key.upper() if windows else key
+            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                if found_cmd and resolved_cmd is not None:
+                    env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
+                continue
+            env[norm_key] = _expand_service_env_value(value, env)
         return env
     if env_file.is_file():
         try:
             raw_bytes = env_file.read_bytes()
         except OSError:
             return env
+        from .emitter_control_env import resolve_overlay_control_command
+
+        found_cmd, resolved_cmd = resolve_overlay_control_command(
+            raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
+        )
         text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")
         for line in text.splitlines():
             s = line.strip()
@@ -251,15 +257,10 @@ def apply_service_env_overlay(
             k, v = s.split("=", 1)
             norm_key = k.strip().upper() if windows else k.strip()
             if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                if found_cmd and resolved_cmd is not None:
+                    env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
                 continue
             env[norm_key] = _expand_service_env_value(v.strip(), env)
-        from .emitter_control_env import resolve_overlay_control_command
-
-        found, resolved_cmd = resolve_overlay_control_command(
-            raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
-        )
-        if found and resolved_cmd is not None:
-            env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
     return env
 
 

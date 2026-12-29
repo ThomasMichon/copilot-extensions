@@ -55,6 +55,27 @@ def strip_control_credential_env(
     return {k: v for k, v in env.items() if k not in CONTROL_CREDENTIAL_ENV_KEYS}
 
 
+def _has_unclosed_systemd_quote(value: str) -> bool:
+    """True when a POSIX assignment opens a quote that does not close on the same physical line."""
+    if not value or value[0] not in ("'", '"'):
+        return False
+    if value[0] == "'":
+        return len(value) < 2 or "'" not in value[1:]
+    idx = 1
+    end = len(value)
+    while idx < end:
+        ch = value[idx]
+        if ch == "\\":
+            if idx + 1 >= end:
+                return True
+            idx += 2
+            continue
+        if ch == '"':
+            return False
+        idx += 1
+    return True
+
+
 def _parse_service_env_assignments(
     raw_bytes: bytes, *, windows: bool, strict: bool = True,
 ) -> list[tuple[str, str]] | None:
@@ -79,7 +100,10 @@ def _parse_service_env_assignments(
         clean_key = key.strip()
         if strict and _ENV_KEY_RE.fullmatch(clean_key) is None:
             return None
-        assignments.append((clean_key.upper() if windows else clean_key, value.strip()))
+        val = value.strip()
+        if not windows and _has_unclosed_systemd_quote(val):
+            return None
+        assignments.append((clean_key.upper() if windows else clean_key, val))
     return assignments
 
 
@@ -112,9 +136,20 @@ def _parse_systemd_env_value(raw_value: str) -> str | None:
                 out.append(ch)
                 idx += 1
         return None
-    if "\\" in raw_value:
-        return None
-    return raw_value
+    out = []
+    idx = 0
+    end = len(raw_value)
+    while idx < end:
+        ch = raw_value[idx]
+        if ch == "\\":
+            if idx + 1 >= end:
+                return None
+            out.append(raw_value[idx + 1])
+            idx += 2
+        else:
+            out.append(ch)
+            idx += 1
+    return "".join(out)
 
 
 def _expand_windows_percent_bounded(
@@ -200,7 +235,10 @@ def _expand_windows_command_assignments(
         total_expanded_bytes += encoded_len
         if total_expanded_bytes > _MAX_TOTAL_EXPANDED_BYTES:
             return None
-        scratch[norm_key] = val
+        if val == "":
+            scratch.pop(norm_key, None)
+        else:
+            scratch[norm_key] = val
         if idx == target_idx:
             expanded = val
     return expanded

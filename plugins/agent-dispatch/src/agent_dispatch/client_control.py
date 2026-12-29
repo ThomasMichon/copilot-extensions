@@ -217,6 +217,9 @@ def _verify_routing_instance(
     root: Path,
     table: dict[str, Any],
     ep: Any,
+    *,
+    pinned_host: str | None = None,
+    allow_restricted_windows: bool = False,
 ) -> tuple[str, str, int] | None:
     """Prove the live listener at ``ep`` belongs to this installation; return ``(url, host, port)``."""
     from zdd import routing
@@ -225,9 +228,15 @@ def _verify_routing_instance(
 
     if type(ep.pid) is not int or ep.pid <= 0 or not ep.process_start_time:
         return None
-    if _route_owner_state(ep) != "matching":
-        return None
-    resolved_host = _resolve_numeric_host(ep.client_host, ep.port)
+    state = _route_owner_state(ep)
+    if state != "matching":
+        if not (allow_restricted_windows and sys.platform == "win32" and state == "unknown"):
+            return None
+        from .windows_listener_birth import restricted_listener_birth
+
+        if restricted_listener_birth(ep.pid) != ep.process_start_time:
+            return None
+    resolved_host = pinned_host if pinned_host is not None else _resolve_numeric_host(ep.client_host, ep.port)
     if resolved_host is None:
         return None
     numeric_url = f"http://{routing.format_authority(resolved_host, ep.port)}"
@@ -245,7 +254,19 @@ def _verify_routing_instance(
             return None
     else:
         return None
-    if _route_owner_state(ep) != "matching" or routing.read_table(root, strict=True) != table:
+    if state == "matching":
+        if _route_owner_state(ep) != "matching":
+            return None
+    else:
+        from .windows_listener_birth import restricted_listener_birth
+
+        if restricted_listener_birth(ep.pid) != ep.process_start_time:
+            return None
+    try:
+        current_table = routing.read_table(root, strict=True)
+    except Exception:
+        return None
+    if current_table != table:
         return None
     return numeric_url, resolved_host, ep.port
 
@@ -261,6 +282,12 @@ def _make_verified_local_transport(
     import httpcore
     import httpx
 
+    def _safe_verify() -> bool:
+        try:
+            return bool(verify_peer())
+        except Exception:
+            return False
+
     class _VerifiedPeerBackend(httpcore.NetworkBackend):
         def __init__(self, inner: httpcore.NetworkBackend) -> None:
             self._inner = inner
@@ -273,12 +300,12 @@ def _make_verified_local_transport(
             local_address: str | None = None,
             socket_options: Iterable[Any] | None = None,
         ) -> httpcore.NetworkStream:
-            if host != expected_host or port != expected_port or not verify_peer():
+            if host != expected_host or port != expected_port or not _safe_verify():
                 raise httpcore.ConnectError("forwarded coordinator peer ownership could not be verified")
             stream = self._inner.connect_tcp(
                 host, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
             )
-            if not verify_peer():
+            if not _safe_verify():
                 stream.close()
                 raise httpcore.ConnectError("forwarded coordinator peer changed during connect")
             return stream
@@ -344,10 +371,13 @@ def _resolve_local_verified_target(
     from . import config as cfg_mod
 
     if cfg_mod._windows_application_discovery():
+        from zdd import routing
+
         from .windows_application_endpoint import OwnerUnresolved, selected_url
 
+        routing_root = cfg_mod.routing_dir()
         url = selected_url(
-            cfg_mod.routing_dir(),
+            routing_root,
             cfg_mod.run_dir(),
             client_observation=True,
             token=token or cfg_mod.client_token(),
@@ -360,18 +390,36 @@ def _resolve_local_verified_target(
         host, port = parsed.hostname, parsed.port
         if not host or not port:
             return url, None
+        try:
+            app_table = routing.read_table(routing_root, strict=True)
+        except Exception:
+            return url, None
+        app_raw = app_table.get("active") if isinstance(app_table, dict) else None
+        app_ep = routing.Endpoint.from_dict(app_raw) if isinstance(app_raw, dict) else None
+        if (
+            app_table is None
+            or app_ep is None
+            or app_ep.port != port
+            or _verify_routing_instance(
+                routing_root, app_table, app_ep, pinned_host=host, allow_restricted_windows=True,
+            ) is None
+        ):
+            return url, None
+        pinned_app_table: dict[str, Any] = app_table
+        pinned_app_host: str = host
 
-        def _verify_app_peer() -> bool:
-            try:
-                current = selected_url(
-                    cfg_mod.routing_dir(),
-                    cfg_mod.run_dir(),
-                    client_observation=True,
-                    token=token or cfg_mod.client_token(),
+        def _verify_app_peer(
+            r: Path = routing_root,
+            t: dict[str, Any] = pinned_app_table,
+            e: Any = app_ep,
+            h: str = pinned_app_host,
+        ) -> bool:
+            return (
+                _verify_routing_instance(
+                    r, t, e, pinned_host=h, allow_restricted_windows=True,
                 )
-            except Exception:
-                return False
-            return bool(current and current.rstrip("/") == url.rstrip("/"))
+                is not None
+            )
 
         transport = _make_verified_local_transport(
             expected_host=host, expected_port=port, verify_peer=_verify_app_peer,
@@ -404,9 +452,12 @@ def _resolve_local_verified_target(
                         verified_table: dict[str, Any] = table
 
                         def _verify_route_peer(
-                            r: Path = root, t: dict[str, Any] = verified_table, e: Any = ep,
+                            r: Path = root,
+                            t: dict[str, Any] = verified_table,
+                            e: Any = ep,
+                            h: str = expected_host,
                         ) -> bool:
-                            return _verify_routing_instance(r, t, e) is not None
+                            return _verify_routing_instance(r, t, e, pinned_host=h) is not None
 
                         transport = _make_verified_local_transport(
                             expected_host=expected_host,
@@ -489,6 +540,12 @@ def ensure_or_resolve_forwarded_target(
             pass
     ensure_local(args)
     url, transport = _resolve_local_verified_target(bound_root, token=token)
+    if transport is not None and not _verified_transport_health_ok(url, transport, token=token):
+        try:
+            transport.close()
+        except Exception:
+            pass
+        transport = None
     return url, token, transport
 
 

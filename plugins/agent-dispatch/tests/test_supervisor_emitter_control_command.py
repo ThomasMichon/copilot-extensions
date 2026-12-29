@@ -163,10 +163,24 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         "/opt/sentinel/helper", "get", "Inert/Entry", "--pat", "a\\pb", "--apos", "x\\'y",
     ]
 
-    # Ambiguous multi-segment POSIX quotes and line continuations fail closed.
+    # Unquoted single-line systemd values decode backslash pairs (e.g. \" -> ") identically across paths.
+    _write_service_env(
+        tmp_path,
+        r'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/helper --name \"Inert Entry\"' + "\n",
+    )
+    resolved_uq_bs = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
+    assert resolved_uq_bs == '/opt/sentinel/helper --name "Inert Entry"'
+    assert shlex.split(resolved_uq_bs) == ["/opt/sentinel/helper", "--name", "Inert Entry"]
+    for strict_mode in (False, True):
+        overlay_bs: dict[str, str] = {}
+        install_paths.apply_service_env_overlay(overlay_bs, tmp_path, strict=strict_mode)
+        assert overlay_bs["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == resolved_uq_bs
+
+    # Ambiguous multi-segment POSIX quotes, multiline quoted values, and line continuations fail closed.
     for bad_posix in (
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper" get "Inert/Entry"\n',
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/helper \\\n  get\n",
+        'OTHER="multiline start\nAGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/evil\n"\n',
     ):
         _write_service_env(tmp_path, bad_posix)
         assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
@@ -192,7 +206,15 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         "C:/Windows/tool.exe", "--dir", "C:/Sentinel/$LITERAL", "--home", "C:/Users/sentinel/bin", "--lit", "$USERPROFILE",
     ]
     # Coordinator lazy-startup/cutover overlay produces identical argv on Windows
-    # (including BOM, indirect $LITERAL in helper var, and post-command reassignment).
+    # (including BOM, indirect $LITERAL in helper var, post-command reassignment,
+    # empty-value deletion, and later settings referencing %AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%).
+    win_extended = (
+        bom_service_env
+        + "EMPTY_VAR=before\n"
+        + "EMPTY_VAR=\n"
+        + "MIRROR_CMD=%AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%\n"
+    )
+    (tmp_path / "service.env").write_bytes(win_extended.encode("utf-8"))
     for strict_mode in (False, True):
         overlay_win: dict[str, str] = {
             "SYSTEMROOT": "C:/Windows",
@@ -200,6 +222,18 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         }
         install_paths.apply_service_env_overlay(overlay_win, tmp_path, strict=strict_mode)
         assert shlex.split(overlay_win["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"]) == shlex.split(resolved_win)
+        assert overlay_win["MIRROR_CMD"] == resolved_win
+
+    # Empty Windows assignment removes the variable from expansion (matching .NET SetEnvironmentVariable).
+    _write_service_env(
+        tmp_path,
+        "CLEARED=C:/Before\n"
+        "CLEARED=\n"
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=tool --arg "%CLEARED%"\n',
+    )
+    assert install_paths.resolve_emitter_control_token_command(
+        tmp_path, base_env={"CLEARED": "C:/Inherited"},
+    ) == 'tool --arg "%CLEARED%"'
 
     # Stale supervisor-forwarded command is cleared if removed from service.env; unmarked override kept.
     _write_service_env(tmp_path, "AGENT_DISPATCH_HOST=127.0.0.1\n")
@@ -634,6 +668,16 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "explicit-operator-sentinel")
     launcher.launch(pr_reg, pr_cmd)
     assert launched[-1][1].get("env") is None
+    monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND")
+
+    # 6. Unsupported macOS launch leaves BOTH env and command arguments (no --local) unchanged.
+    orig_plat = sys.platform
+    monkeypatch.setattr(sys, "platform", "darwin")
+    launcher.launch(pr_reg, pr_cmd)
+    mac_cmd, mac_kw = launched[-1]
+    assert mac_kw.get("env") is None
+    assert "--local" not in mac_cmd
+    monkeypatch.setattr(sys, "platform", orig_plat)
 
 
 @pytest.mark.skipif(
@@ -886,6 +930,14 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
                     json={"reports": []},
                     headers=client._control_headers(),
                 )
+            # Reconnect after corrupt active.json must also fail cleanly with ConnectError (never leak JSON error).
+            (tmp_path / "active.json").write_text("{corrupt-on-reconnect", encoding="utf-8")
+            with pytest.raises(httpx.ConnectError):
+                client._http.post(
+                    f"{RELEVANCE_PATH}/reports",
+                    json={"reports": []},
+                    headers=client._control_headers(),
+                )
             assert seen_auth == []
         # Restore active.json for subsequent cases.
         (tmp_path / "active.json").write_text(
@@ -895,7 +947,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         assert resolver_calls == [SENTINEL_CMD]
 
         # Case A2: Owned but unresponsive listener (accepts TCP, never answers HTTP /health)
-        # MUST NOT skip _ensure_local_coordinator() startup/recovery!
+        # MUST NOT skip _ensure_local_coordinator() AND keeps control command disabled if still hung!
         monkeypatch.delenv("HTTP_PROXY", raising=False)
         monkeypatch.delenv("ALL_PROXY", raising=False)
         hung_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -914,8 +966,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
                 ensure_local=lambda _a: hung_ensure.append(1),
             )
             assert hung_ensure == [1]
-            if res_hung is not None and res_hung[2] is not None:
-                res_hung[2].close()
+            assert res_hung is not None and res_hung[2] is None
         finally:
             hung_sock.close()
         (tmp_path / "active.json").write_text(
