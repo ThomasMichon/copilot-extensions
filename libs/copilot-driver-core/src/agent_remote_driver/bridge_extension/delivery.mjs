@@ -99,7 +99,7 @@ export function buildDeliveredSendOptions(msg) {
   };
 }
 
-export const RUNTIME_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>\r?\n\r?\n/;
+const LEGACY_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>(?:\r?\n){1,2}/;
 const LEADING_MESSAGE_HEADER = /^\s*<agent-message(?=\s|>)([^>]*)>/;
 const MESSAGE_ATTR = /(?:^|\s)([\w-]+)="([^"]*)"(?=\s|$)/g;
 
@@ -111,7 +111,7 @@ export function consumedMessageId(event) {
   if (data.source !== undefined && data.source !== DELIVERY_SOURCE) return null;
   const content = data.transformedContent ?? data.content;
   if (typeof content !== "string") return null;
-  const header = LEADING_MESSAGE_HEADER.exec(content.replace(RUNTIME_DATETIME_PREFIX, ""));
+  const header = LEADING_MESSAGE_HEADER.exec(content.replace(LEGACY_DATETIME_PREFIX, ""));
   if (!header) return null;
   const ids = [...header[1].matchAll(MESSAGE_ATTR)].filter((match) => match[1] === "msg-id");
   const id = ids.length === 1 && /^\d+$/.test(ids[0][2]) ? Number(ids[0][2]) : null;

@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import {
-  DELIVERY_SOURCE, RUNTIME_DATETIME_PREFIX, buildDeliveredSendOptions, controlPlan, deliveryPlan, escAttr,
+  DELIVERY_SOURCE, buildDeliveredSendOptions, controlPlan, deliveryPlan, escAttr,
   isSubAgentEvent, modeApplied,
 } from "./delivery.mjs";
 import { observePluginReadiness, readinessContextMatches } from "./plugin-readiness.mjs";
@@ -64,6 +64,8 @@ function retainedHeader(receipt) {
     + `retained-consumer="${escAttr(receipt.consumer.incarnation)}" `
     + `retained-handoff="${escAttr(receipt.handoff_id)}" `;
 }
+
+const RUNTIME_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>\r?\n\r?\n/;
 
 function headerMessageId(header) {
   const ids = [...header.matchAll(/(?:^| )msg-id="(\d+)"(?= |$)/g)];
