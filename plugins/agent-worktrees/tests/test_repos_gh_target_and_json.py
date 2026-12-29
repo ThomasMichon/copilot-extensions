@@ -87,6 +87,44 @@ from agent_worktrees.github_credentials import AccountSelection
             ],
         ),
         (
+            ["issue", "close", "42", "--duplicate-of", "https://github.com/other/repo/issues/9"],
+            [
+                "issue", "close", "-R", "example/demo", "42",
+                "--duplicate-of", "https://github.com/other/repo/issues/9",
+            ],
+        ),
+        (
+            [
+                "issue", "edit", "42",
+                "--add-blocked-by", "https://github.com/other/repo/issues/9",
+                "--parent", "https://github.com/other/repo/issues/1",
+            ],
+            [
+                "issue", "edit", "-R", "example/demo", "42",
+                "--add-blocked-by", "https://github.com/other/repo/issues/9",
+                "--parent", "https://github.com/other/repo/issues/1",
+            ],
+        ),
+        (
+            ["issue", "artifact", "create", "42", "https://example.com/report"],
+            [
+                "issue", "artifact", "create", "-R", "example/demo",
+                "42", "https://example.com/report",
+            ],
+        ),
+        (
+            ["issue", "transfer", "42", "https://github.com/other/dest"],
+            ["issue", "transfer", "-R", "example/demo", "42", "https://github.com/other/dest"],
+        ),
+        (
+            ["issue", "develop", "--list", "42"],
+            ["issue", "develop", "-R", "example/demo", "--list", "42"],
+        ),
+        (
+            ["issue", "develop", "42", "--branch-repo", "fork/repo"],
+            ["issue", "develop", "-R", "example/demo", "42", "--branch-repo", "fork/repo"],
+        ),
+        (
             ["pr", "checkout", "12", "--", "--detach"],
             ["pr", "checkout", "-R", "example/demo", "12", "--", "--detach"],
         ),
@@ -109,6 +147,15 @@ def test_default_repo_args_injects_selected_repo_for_supported_forms(
         ["-R", "other/repo", "pr", "view", "123"],
         ["pr", "view", "https://github.com/other/repo/pull/123"],
         ["issue", "comment", "https://github.com/other/repo/issues/7", "--body", "hi"],
+        [
+            "issue", "artifact", "create",
+            "https://github.com/other/repo/issues/42", "https://example.com/report",
+        ],
+        ["issue", "develop", "--list", "--issue-repo", "other/repo", "42"],
+        ["issue", "develop", "--list", "--issue-repo=other/repo", "42"],
+        ["issue", "develop", "42", "-i", "other/repo", "--branch-repo", "fork/repo"],
+        ["issue", "develop", "42", "-iother/repo", "--name", "feat"],
+        ["issue", "develop", "-li", "other/repo", "42"],
         ["pr", "view", "-w", "https://github.com/other/repo/pull/123"],
         ["run", "list", "--repo", "other/repo"],
         ["release", "view", "v1", "-R", "other/repo"],
@@ -150,6 +197,7 @@ def test_default_repo_args_preserves_explicit_repository_selectors(gh_args: list
         ["issue", "list", "--help"],
         ["repo", "view", "--help"],
         ["repo", "autolink"],
+        ["issue", "artifact"],
         ["--version"],
     ],
 )
@@ -267,37 +315,37 @@ def test_repos_gh_write_invocation_still_runs_attribution_with_defaulted_repo(
 
 
 @pytest.mark.parametrize(
-    ("gh_args", "stderr_text", "exit_code", "expected_suggestion"),
+    ("gh_args", "stderr_text", "exit_code"),
     [
         (
             ["issue", "list", "--json", "number", "title"],
             'unknown argument "title"; please quote all values that have spaces\n',
             1,
-            "--json 'number,title'",
         ),
         (
             ["pr", "list", "--json", "number", "title", "state"],
             'unknown arguments ["title" "state"]; please quote all values that have spaces\n',
             1,
-            "--json 'number,title,state'",
         ),
         (
             ["run", "list", "--json", "databaseId", "status"],
             'unknown command "status" for "gh run list"\n',
             1,
-            "--json 'databaseId,status'",
         ),
         (
             ["issue", "view", "17697", "--json", "field1", "field2"],
             "accepts 1 arg(s), received 2\n",
             2,
-            "--json 'field1,field2'",
         ),
         (
             ["pr", "view", "42", "--json=field1", "field2"],
             "accepts at most 1 arg(s), received 2",
             1,
-            "--json 'field1,field2'",
+        ),
+        (
+            ["pr", "view", "--json", "number", "title", "main"],
+            "accepts at most 1 arg(s), received 2\n",
+            1,
         ),
     ],
 )
@@ -307,7 +355,6 @@ def test_powershell_split_json_diagnostic_preserves_failure_and_prints_one_hint_
     gh_args: list[str],
     stderr_text: str,
     exit_code: int,
-    expected_suggestion: str,
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda _name: "/fake/gh")
     monkeypatch.setattr(repos, "is_unresolved_registered_target", lambda _target: False)
@@ -328,7 +375,8 @@ def test_powershell_split_json_diagnostic_preserves_failure_and_prints_one_hint_
     assert stderr_text.strip() in captured.err
     hint_lines = [line for line in captured.err.splitlines() if line.startswith("Hint:")]
     assert len(hint_lines) == 1
-    assert expected_suggestion in hint_lines[0]
+    assert "--json 'field1,field2'" in hint_lines[0]
+    assert "main" not in hint_lines[0]
 
 
 @pytest.mark.parametrize(
@@ -409,7 +457,7 @@ def test_require_account_preserves_verification_defaults_repo_and_emits_split_js
     ]
     captured = capsys.readouterr()
     assert 'unknown argument "title"' in captured.err
-    assert "--json 'number,title'" in captured.err
+    assert "--json 'field1,field2'" in captured.err
 
 
 def test_fast_path_subprocess_emits_split_json_hint_without_heavy_imports(tmp_path: Path) -> None:

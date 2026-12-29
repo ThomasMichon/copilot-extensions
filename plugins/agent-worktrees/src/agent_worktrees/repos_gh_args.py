@@ -26,6 +26,7 @@ _GH_ARG_ERROR_RE = re.compile(
 
 _FLAG_SCOPED_GROUPS = frozenset({"pr", "issue", "run", "release", "workflow"})
 _URL_SELECTOR_GROUPS = frozenset({"pr", "issue"})
+_ISSUE_NESTED_SUBCMDS = frozenset({"artifact"})
 _REPO_NESTED_FLAG_SUBCMDS = frozenset({"autolink", "deploy-key"})
 _REPO_DIRECT_FLAG_SUBCMDS = frozenset({"read-dir", "read-file", "rename"})
 
@@ -39,6 +40,9 @@ _PR_ISSUE_LONG_VALUED = _SHARED_LONG_VALUED | frozenset({
     "--remove-project", "--recover", "--search", "--state", "--author", "--app",
     "--mention", "--type", "--reason", "--match-head-commit", "--subject",
     "--author-email", "--branch", "--branch-repo", "--interval", "--name",
+    "--duplicate-of", "--add-blocked-by", "--remove-blocked-by", "--add-blocking",
+    "--remove-blocking", "--add-sub-issue", "--remove-sub-issue", "--parent",
+    "--attach", "--worktree", "--issue-repo",
 })
 _RUN_LONG_VALUED = _SHARED_LONG_VALUED | frozenset({
     "--branch", "--commit", "--created", "--event", "--status", "--user", "--workflow",
@@ -113,7 +117,7 @@ def _valued_flags_for(group: str, verb: str) -> tuple[frozenset[str], frozenset[
         elif verb == "checks":
             shorts.add("i")
         elif verb == "develop":
-            shorts.add("n")
+            return frozenset(longs), frozenset({"R", "b", "n", "i"})
         return frozenset(longs), frozenset(shorts)
     if group == "run":
         shorts = {"R", "q", "t", "L", "b", "c", "e", "s", "u", "D", "n", "p", "j", "i"}
@@ -196,23 +200,29 @@ def _scan_tail(
     start: int,
     long_valued: frozenset[str],
     short_valued: frozenset[str],
-) -> tuple[bool, bool, bool, bool]:
-    """Scan *args[start:]* before ``--`` for repo flags, help, URLs, or positionals.
+    *,
+    extra_repo_longs: frozenset[str] = frozenset(),
+    extra_repo_shorts: frozenset[str] = frozenset(),
+) -> tuple[bool, bool, str | None, bool]:
+    """Scan *args[start:]* for repo flags, help, first positional, and any positional.
 
-    Returns ``(saw_repo_flag, saw_help, saw_url_positional, saw_any_positional)``.
+    Returns ``(saw_repo_flag, saw_help, first_positional, saw_any_positional)``.
     """
+    repo_longs = frozenset({"--repo"}) | extra_repo_longs
+    repo_shorts = frozenset({"R"}) | extra_repo_shorts
+    repo_prefixes = tuple(f"{flag}=" for flag in repo_longs)
     saw_repo = False
     saw_help = False
-    saw_url = False
+    first_positional: str | None = None
     saw_positional = False
     i = start
     while i < len(args):
         tok = args[i]
         if tok == "--":
             for post in args[i + 1 :]:
+                if first_positional is None:
+                    first_positional = post
                 saw_positional = True
-                if _URL_PREFIX_RE.match(post):
-                    saw_url = True
             break
         if tok in {"-h", "--help"}:
             saw_help = True
@@ -222,11 +232,11 @@ def _scan_tail(
             saw_help = saw_help or _parse_pflag_bool(tok.split("=", 1)[1])
             i += 1
             continue
-        if tok in {"-R", "--repo"}:
+        if tok in repo_longs or tok == "-R":
             saw_repo = True
             i += 2 if i + 1 < len(args) else 1
             continue
-        if tok.startswith("--repo="):
+        if tok.startswith(repo_prefixes):
             saw_repo = True
             i += 1
             continue
@@ -242,7 +252,7 @@ def _scan_tail(
                 bools, v_short, inline_val = short
                 if _short_has_help(tok, bools, v_short):
                     saw_help = True
-                if v_short == "R":
+                if v_short in repo_shorts:
                     saw_repo = True
                 if v_short is not None and inline_val is None and i + 1 < len(args):
                     i += 2
@@ -251,11 +261,11 @@ def _scan_tail(
                 continue
             i += 1
             continue
+        if first_positional is None:
+            first_positional = tok
         saw_positional = True
-        if _URL_PREFIX_RE.match(tok):
-            saw_url = True
         i += 1
-    return saw_repo, saw_help, saw_url, saw_positional
+    return saw_repo, saw_help, first_positional, saw_positional
 
 
 def default_repo_args(target: str, gh_args: Sequence[str]) -> list[str]:
@@ -275,7 +285,13 @@ def default_repo_args(target: str, gh_args: Sequence[str]) -> list[str]:
 
     mode: str
     insert_idx: int
-    if group in _FLAG_SCOPED_GROUPS:
+    if group == "issue" and verb in _ISSUE_NESTED_SUBCMDS:
+        subverb_idx, sub_repo, sub_help = _scan_leading_flags(args, verb_idx + 1)
+        if subverb_idx is None or sub_repo or sub_help:
+            return args
+        mode = "flag"
+        insert_idx = subverb_idx + 1
+    elif group in _FLAG_SCOPED_GROUPS:
         mode = "flag"
         insert_idx = verb_idx + 1
     elif verb in _REPO_DIRECT_FLAG_SUBCMDS:
@@ -294,12 +310,24 @@ def default_repo_args(target: str, gh_args: Sequence[str]) -> list[str]:
         return args
 
     long_valued, short_valued = _valued_flags_for(group, verb)
-    tail_repo, tail_help, tail_url, tail_positional = _scan_tail(
-        args, insert_idx, long_valued, short_valued,
+    extra_repo_longs = (
+        frozenset({"--issue-repo"}) if (group == "issue" and verb == "develop") else frozenset()
+    )
+    extra_repo_shorts = (
+        frozenset({"i"}) if (group == "issue" and verb == "develop") else frozenset()
+    )
+    tail_repo, tail_help, first_positional, tail_positional = _scan_tail(
+        args,
+        insert_idx,
+        long_valued,
+        short_valued,
+        extra_repo_longs=extra_repo_longs,
+        extra_repo_shorts=extra_repo_shorts,
     )
     if tail_help or tail_repo:
         return args
-    if mode == "flag" and group in _URL_SELECTOR_GROUPS and tail_url:
+    first_is_url = bool(first_positional and _URL_PREFIX_RE.match(first_positional))
+    if mode == "flag" and group in _URL_SELECTOR_GROUPS and first_is_url:
         return args
     if mode == "positional" and tail_positional:
         return args
@@ -373,10 +401,10 @@ def is_split_json_argument_error(stderr_text: str) -> bool:
     return bool(stderr_text and _GH_ARG_ERROR_RE.search(stderr_text))
 
 
-def format_split_json_hint(fields: Sequence[str]) -> str:
+def format_split_json_hint(fields: Sequence[str] = ()) -> str:
     """Format the one-line PowerShell quoting hint for a split ``--json`` value."""
-    joined = ",".join(fields) if len(fields) >= 2 else "field1,field2"
+    _ = fields
     return (
         "Hint: PowerShell splits unquoted comma-separated --json values; "
-        f"quote them as --json '{joined}'."
+        "quote them as --json 'field1,field2'."
     )
