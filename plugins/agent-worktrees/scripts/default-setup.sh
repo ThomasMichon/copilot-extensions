@@ -179,6 +179,11 @@ if [[ -n "$SESSION_PATH" ]]; then
     export PATH="${SESSION_PATH}:${PATH}"
 fi
 
+for _aw_retired_var in "${!AGENT_WORKTREES_IDENTITY_VAULT_@}"; do
+    unset "$_aw_retired_var"
+done
+unset _aw_retired_var
+
 # -- Enlistment env priming (repo env_script) -----------------------------
 # Source the repo's env-priming script so the vars it exports reach the Copilot
 # exec below (UNLIKE the setup hook, which runs as a child and loses its env).
@@ -205,6 +210,11 @@ if [[ -x "$_AW_PY" ]]; then
 fi
 [[ -z "$PROJECT" ]] && PROJECT="${PWD##*/}"
 export WORKTREE_MACHINE="$MACHINE"
+
+for _aw_retired_var in "${!AGENT_WORKTREES_IDENTITY_VAULT_@}"; do
+    unset "$_aw_retired_var"
+done
+unset _aw_retired_var
 
 # -- Repo setup hook (vault / MCP; repo-specific) -------------------------
 # Runs before launch, context passed by argument. Skipped in recovery so a

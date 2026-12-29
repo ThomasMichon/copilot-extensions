@@ -436,30 +436,23 @@ _DEFAULT_READ_KEY_OUTPUT = _read_key_output
 
 
 def legacy_argv_override() -> str | None:
-    encoded = os.environ.get(ARGV_ENV)
-    return encoded if encoded and encoded.strip() else None
+    """Retired: ``AGENT_WORKTREES_IDENTITY_VAULT_*`` env overrides are no longer honored."""
+    return None
 
 
 def load_cached_vault_keys_result(source: dict[str, Any] | None = None) -> VaultCacheResult:
-    """Fetch all usable owner keys from the vault cache with a sanitized diagnostic."""
+    """Fetch all usable owner keys from the authoritative file-configured vault cache."""
     from . import identity_github
     from .identity_vault_settings import load_settings, source_environment, validate_argv, validate_settings
 
     try:
-        encoded = legacy_argv_override() if source is None else None
-        settings: dict[str, Any] | None
-        if source is not None:
-            settings = validate_settings(source)
-        else:
-            settings = load_settings() if encoded is None else None
-        if encoded is not None:
-            argv = validate_argv(json.loads(encoded))
-            entry = os.environ.get(ENTRY_ENV, DEFAULT_ENTRY)
-        else:
-            if settings is None:
-                return VaultCacheResult(())
-            argv = validate_argv(settings["argv"])
-            entry = str(settings["entry"])
+        settings: dict[str, Any] | None = (
+            validate_settings(source) if source is not None else load_settings()
+        )
+        if settings is None:
+            return VaultCacheResult(())
+        argv = validate_argv(settings["argv"])
+        entry = str(settings["entry"])
         if not entry or entry.startswith("-") or any(char in entry for char in "\r\n\x00"):
             raise ValueError("invalid vault entry")
     except (OSError, ValueError, RuntimeError):
@@ -470,23 +463,14 @@ def load_cached_vault_keys_result(source: dict[str, Any] | None = None) -> Vault
     except ValueError:
         return VaultCacheResult((), "context_invalid", format_cache_failure("context_invalid"))
     command = [*exec_argv, "get", entry, "password", "--cache-only"]
-    read_env = source_environment(settings) if settings is not None else None
-    if is_direct and read_env is not None:
+    read_env = source_environment(settings)
+    if is_direct:
         read_env["AGENT_VAULT_ENFORCE_PAYLOAD_CACHE_SCOPE"] = "1"
-    if settings is not None:
-        read_timeout: float | None = (
-            _DIRECT_READ_TIMEOUT if is_direct else _PAYLOAD_READ_TIMEOUT
-        )
-    else:
-        read_timeout = None
+    read_timeout: float = _DIRECT_READ_TIMEOUT if is_direct else _PAYLOAD_READ_TIMEOUT
 
     try:
         if _read_key_output is not _DEFAULT_READ_KEY_OUTPUT:
-            output = (
-                _read_key_output(command, env=read_env, timeout=read_timeout)
-                if settings is not None
-                else _read_key_output(command)
-            )
+            output = _read_key_output(command, env=read_env, timeout=read_timeout)
         else:
             status, output, stderr = _read_command_result(
                 command,

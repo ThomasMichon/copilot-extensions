@@ -46,6 +46,7 @@ class SelectedGitHubAccount:
                 "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                 "GH_HOST", "GH_REPO", "GH_DEBUG", "GH_FORCE_TTY", "GH_HTTP_UNIX_SOCKET",
             }
+            and not key.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")
         }
         self._environment["GH_PROMPT_DISABLED"] = "1"
         self._environment["GH_PAGER"] = "cat"

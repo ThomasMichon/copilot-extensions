@@ -319,7 +319,7 @@ def load_identity_keys_with_diagnostic() -> tuple[tuple[bytes, ...], str | None]
         return slot[0]
 
     from . import identity_github
-    from .identity_vault import legacy_argv_override, load_cached_vault_keys_result
+    from .identity_vault import load_cached_vault_keys_result
     from .identity_vault_settings import configured as vault_configured
 
     result: tuple[tuple[bytes, ...], str | None]
@@ -338,7 +338,7 @@ def load_identity_keys_with_diagnostic() -> tuple[tuple[bytes, ...], str | None]
             if slot is not None:
                 slot.append(result)
             return result
-        if legacy_argv_override() is not None or vault_configured():
+        if vault_configured():
             vault_res = load_cached_vault_keys_result()
             if vault_res.reason is not None:
                 log.warning(
@@ -378,8 +378,8 @@ def load_identity_keys() -> tuple[bytes, ...]:
     1. Explicit ``AGENT_WORKTREES_IDENTITY_KEY`` file override (raw key or keyring JSON).
     2. Configured private GitHub repo cache (``identity-github.json``); fails closed
        rather than falling back to an unrelated source.
-    3. Configured vault cache (``identity-vault.json`` / ``AGENT_WORKTREES_IDENTITY_VAULT_ARGV``);
-       fails closed rather than falling back to an unrelated source.
+    3. Configured vault cache (``identity-vault.json``); fails closed
+       rather than falling back to an unrelated source.
     4. Legacy OneDrive shared file discovery.
     """
     return load_identity_keys_with_diagnostic()[0]
@@ -421,7 +421,6 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     under the old key (they would stop decrypting, with no warning).
     """
     from . import identity_github
-    from .identity_vault import legacy_argv_override
     from .identity_vault_settings import configured
 
     if identity_github.configured():
@@ -429,7 +428,7 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
             "GitHub-backed identity uses one shared private-repo keyring; "
             "provision it with `agent-worktrees identity-github setup`, not a machine file"
         )
-    if legacy_argv_override() is not None or configured():
+    if configured():
         raise IdentityMarkerError(
             "vault-backed identity uses one shared owner key; provision it in the vault, "
             "not as a new machine file"
@@ -579,7 +578,6 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
     candidate_keys = (key,) if key is not None else load_identity_keys()
     if not candidate_keys:
         from . import identity_github
-        from .identity_vault import legacy_argv_override
         from .identity_vault_settings import configured
 
         if not os.environ.get(KEY_ENV_VAR) and identity_github.configured():
@@ -587,18 +585,10 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
                 "configured GitHub identity key unavailable -- run "
                 "`agent-worktrees identity-github refresh` to populate the local cache"
             )
-        override = legacy_argv_override()
-        if not os.environ.get(KEY_ENV_VAR) and (override is not None or configured()):
-            if override is None:
-                raise IdentityMarkerError(
-                    "configured shared vault key unavailable -- run agent-worktrees "
-                    "identity-vault setup to refresh its selected protected cache"
-                )
+        if not os.environ.get(KEY_ENV_VAR) and configured():
             raise IdentityMarkerError(
-                "configured shared vault key unavailable -- explicitly populate or "
-                "refresh its protected cache with agent-vault cache-populate --entry "
-                "<the configured AGENT_WORKTREES_IDENTITY_VAULT_ENTRY, or "
-                "Identity/PR-attribution when unset>"
+                "configured shared vault key unavailable -- run agent-worktrees "
+                "identity-vault setup to refresh its selected protected cache"
             )
         raise IdentityMarkerError(
             "no identity key configured -- set "

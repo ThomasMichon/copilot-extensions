@@ -136,16 +136,41 @@ and portable encryption/decryption using a synthetic identity; it returns
 `ready`, `cache_only` and `roundtrip`, never the key or decrypted production
 identities. Neither command proves another machine or cloud synchronization.
 
-Setup and verification refuse conflicting explicit file/legacy argv overrides.
-Resolve those deliberately, preserving the old configuration until the user
-chooses the source. Existing explicit nonempty `AGENT_WORKTREES_IDENTITY_KEY`
-still wins for normal reads; nonblank `AGENT_WORKTREES_IDENTITY_VAULT_ARGV`
-and its `AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` retain legacy ambient-selection
-semantics and take precedence over persisted setup. Empty or whitespace-only
-argv is treated as unset; malformed nonblank argv still fails closed. Without
-either explicit override, the persisted source is used. A selected source's failure never falls
-back to a different legacy key. With no selected source, legacy OneDrive file
-discovery remains available.
+Setup and verification refuse a conflicting explicit `AGENT_WORKTREES_IDENTITY_KEY`
+file override. Resolve that override deliberately, preserving the old configuration
+until the user chooses the source. Existing explicit nonempty
+`AGENT_WORKTREES_IDENTITY_KEY` still wins for normal reads.
+
+`identity-vault.json` is the sole authoritative vault configuration; the legacy
+`AGENT_WORKTREES_IDENTITY_VAULT_ARGV` and `AGENT_WORKTREES_IDENTITY_VAULT_ENTRY`
+environment overrides are retired. Stale, empty, or malformed inherited
+`AGENT_WORKTREES_IDENTITY_VAULT_*` values are ignored when valid file-based
+configuration is present (and do not activate vault lookups when absent), and
+launchers, hooks, and subprocess wrappers strip them rather than propagating
+them to child processes. When `identity-vault.json` is present but invalid or
+unreadable, lookup still fails closed without falling back to another identity.
+With no configured file source and no explicit `AGENT_WORKTREES_IDENTITY_KEY`,
+legacy OneDrive file discovery remains available.
+
+## Migrating from retired `AGENT_WORKTREES_IDENTITY_VAULT_*` overrides
+
+Callers that previously exported `AGENT_WORKTREES_IDENTITY_VAULT_ARGV` or
+`AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` should switch to file-based configuration:
+
+1. Run setup once per machine/installation cell (pass `--entry <group/entry>` if
+   using a non-default entry path, and `--require-encrypted` if strict
+   enforcement is desired):
+   ```text
+   agent-worktrees identity-vault setup [--entry <group/entry>] [--require-encrypted] --json
+   ```
+2. Confirm the persisted `identity-vault.json` and protected cache:
+   ```text
+   agent-worktrees identity-vault status --json
+   agent-worktrees identity-vault verify --json
+   ```
+3. Remove `AGENT_WORKTREES_IDENTITY_VAULT_ARGV` and
+   `AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` from shell profiles, repository
+   `session_env` settings, profile configs, and wrapper scripts.
 
 A failed setup leaves previous source configuration intact. Cache and
 authoritative vault failures do not authorize key replacement. Use the selected

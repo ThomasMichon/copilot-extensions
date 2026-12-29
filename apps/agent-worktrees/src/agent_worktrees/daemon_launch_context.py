@@ -94,12 +94,15 @@ def build(
         keep_profile_env = app_slot is not None and app_slot() is not None
         overrides = {
             key: value for key, value in env.items()
-            if key.upper().startswith(prefixes)
-            or key.upper() in {
-                "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
-                "GH_CONFIG_DIR", "GH_HOST",
-            }
-            or (keep_profile_env and key.upper() in _PROFILE_KEYS)
+            if (
+                key.upper().startswith(prefixes)
+                or key.upper() in {
+                    "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
+                    "GH_CONFIG_DIR", "GH_HOST",
+                }
+                or (keep_profile_env and key.upper() in _PROFILE_KEYS)
+            )
+            and not key.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")
         }
         _, mux = monitor_mux(env)
         if mux:
@@ -138,5 +141,7 @@ def build(
         key: _anchor(os.path.expanduser(value))
         if key.upper() in anchored and value.strip() and not Path(value.strip()).anchor
         else value
-        for key, value in env.items() if key.upper() not in excluded
+        for key, value in env.items()
+        if key.upper() not in excluded
+        and not key.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")
     }

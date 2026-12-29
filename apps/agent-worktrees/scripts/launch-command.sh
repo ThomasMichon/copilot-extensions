@@ -61,5 +61,9 @@ if [[ -z "$_aw_uses_default_setup" ]]; then
     fi
 fi
 unset _aw_uses_default_setup
+for _aw_retired_var in "${!AGENT_WORKTREES_IDENTITY_VAULT_@}"; do
+    unset "$_aw_retired_var"
+done
+unset _aw_retired_var
 
 exec "$@"
