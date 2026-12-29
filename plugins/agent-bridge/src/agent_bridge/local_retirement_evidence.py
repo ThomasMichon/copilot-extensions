@@ -14,6 +14,23 @@ from .session_host.index_writer import LedgerJob, held_wait, run_index_job
 
 log = logging.getLogger(__name__)
 
+# A proven exit restricts the next launch admission until the index accepts its
+# exact empty-slot registration; a rejected attempt does not discard the guard.
+_empty_slot_guards: dict[str, object] = {}
+
+
+def keep_empty_slot_guard(session_id: str) -> None:
+    _empty_slot_guards.setdefault(session_id, object())
+
+
+def empty_slot_guard(session_id: str) -> object | None:
+    return _empty_slot_guards.get(session_id)
+
+
+def settle_empty_slot_guard(session_id: str, captured: object | None) -> None:
+    if captured is not None and _empty_slot_guards.get(session_id) is captured:
+        del _empty_slot_guards[session_id]
+
 
 @dataclass(frozen=True)
 class LocalRetirementIdentity:

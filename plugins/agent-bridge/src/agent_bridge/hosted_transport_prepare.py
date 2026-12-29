@@ -316,6 +316,7 @@ async def _settle_unsettled(
 async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> bool:
     """Require positive evidence; report if a cleared holder required an empty index."""
     from .hosted_relaunch import LocalRetirement
+    from .local_retirement_evidence import empty_slot_guard, keep_empty_slot_guard
     from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
     from .session_host.pinned_host import PinnedSpawnedHost
     from .session_host_launch_fence import LaunchFencePendingError
@@ -376,6 +377,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
             raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
         verify_holder()
         if current is None and exit_settled():
+            keep_empty_slot_guard(session_id)
             del _UNSETTLED[session_id]
             return True
     if custody is not None:
@@ -385,6 +387,15 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
                 "the existing session owner must settle it through explicit retirement"
             )
         raise hosted_cleanup_pending.HostedCleanupPendingError()
+    if empty_slot_guard(session_id) is not None:
+        try:
+            current = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError) as exc:
+            raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+        verify_holder()
+        if current is not None:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        return True
     return False
 
 
@@ -456,14 +467,14 @@ class _HostedTransportMixin:
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
-        await settle_local_launch_for_admission(manager, session.session_id)
+        require_empty = await settle_local_launch_for_admission(manager, session.session_id)
         await hosted_cleanup_pending.require_settled_async(session.session_id)
         # A strict fresh read: another writer's committed ``retiring`` marker
         # must not hide behind this process's cache, and unreadable storage
         # refuses (``LaunchFencePendingError``) instead of reading as none.
         # On the index writer: the read waits on the cross-process index lock.
         previous = await manager._admitted_record_off_loop(session.session_id)
-        if previous is not None and is_retiring(previous):
+        if previous is not None and (require_empty or is_retiring(previous)):
             # A committed reap whose exit is not yet confirmed: a launch now
             # would run a second agent beside the stopping one.
             raise hosted_cleanup_pending.HostedCleanupPendingError()

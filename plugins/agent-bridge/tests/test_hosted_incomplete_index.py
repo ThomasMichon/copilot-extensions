@@ -14,12 +14,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_bridge import hosted_cleanup_pending as ledger
+from agent_bridge import hosted_cleanup_pending as ledger, local_retirement_evidence
 from agent_bridge.db import Database
 from agent_bridge.hosted_relaunch import LocalRetirement
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
-from agent_bridge.session_host.host_index import HostRecord
+from agent_bridge.session_host.host_index import HostIndexFenceError, HostRecord
 from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
@@ -50,6 +50,7 @@ def indexed_host(manager: SessionManager, *, group: bool | None = True) -> HostR
 @pytest.fixture
 def retained(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> HostedLaunchCustody:
     monkeypatch.setattr(ledger, "_directory", lambda: tmp_path / "cleanup")
+    monkeypatch.setattr(local_retirement_evidence, "_empty_slot_guards", {})
     custody = HostedLaunchCustody()
     custody.spawned = PinnedSpawnedHost(
         local_port=1234, host_pid=123, child_pid=124, protocol_version=1, nonce=NONCE,
@@ -521,9 +522,35 @@ async def test_hosted_admission_does_not_clear_holder_beside_indexed_replacement
     if arrival == "after-empty-index":
         admitted = await settle_local_launch_for_admission(manager, SID)
         assert admitted and SID not in _UNSETTLED
-        await asyncio.to_thread(index.register, replacement)
-        with pytest.raises(LaunchFencePendingError, match=r"\(superseded\)"):
-            await manager._retire_before_owned_spawn(SimpleNamespace(session_id=SID), require_empty=admitted)
+        read_index = manager._admitted_record_off_loop
+
+        async def insert_after_empty_read(sid: str) -> Any:
+            row = await read_index(sid)
+            if row is None:
+                await asyncio.to_thread(index.register, replacement)
+            return row
+
+        session = SimpleNamespace(session_id=SID)
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_admitted_record_off_loop", insert_after_empty_read)
+            with pytest.raises(LaunchFencePendingError, match=r"\(superseded\)"):
+                await manager._retire_before_owned_spawn(session)
+        for _ in range(2):
+            with pytest.raises(ledger.HostedCleanupPendingError):
+                await manager._retire_before_owned_spawn(session)
+
+        assert isinstance(retained.spawned, PinnedSpawnedHost)
+        candidate = replace(retained.spawned, nonce="new-launch", host_pid=127, child_pid=128)
+        monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda pid: f"start-{pid}")
+        with pytest.raises(HostIndexFenceError, match=r"\(superseded\)"):
+            await manager._register_host_launch_off_loop(candidate, SID)
+        assert index.get(SID) == replacement
+        assert await asyncio.to_thread(index.remove, SID)  # Simulate the replacement owner settling its row.
+        await manager._register_host_launch_off_loop(candidate, SID)
+        assert local_retirement_evidence.empty_slot_guard(SID) is None
+        record = index.get(SID)
+        assert record is not None and record.nonce == "new-launch"
+        return
     else:
         with pytest.raises(ledger.HostedCleanupPendingError):
             await settle_local_launch_for_admission(manager, SID)

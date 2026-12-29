@@ -9,6 +9,8 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from .local_retirement_evidence import empty_slot_guard, settle_empty_slot_guard
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
@@ -30,7 +32,13 @@ class _SessionHostLaunchCustodyMixin:
             return spawned.v2  # Journalled ``live`` by its launch; never re-registered.
         record = self._host_record(spawned, session_id, extra)
         if record is not None:
-            cast(Any, self._host_index).register(record)
+            index = cast(Any, self._host_index)
+            guard = empty_slot_guard(session_id)
+            if guard is None:
+                index.register(record)
+            else:
+                index.fenced_launch(session_id, None, replacement=record)
+                settle_empty_slot_guard(session_id, guard)
             self._note_adopted_launch(record)
         return record
 
@@ -94,6 +102,8 @@ class _SessionHostLaunchCustodyMixin:
         record = self._host_record(spawned, session_id, extra)
         if record is None:
             return None, None
+        if empty_slot_guard(session_id) is not None:
+            return record, IndexJob(self._host_index, "fenced_launch", (session_id, None), {"replacement": record})
         return record, IndexJob(self._host_index, "register", (record,))
 
     async def _register_host_launch_off_loop(
@@ -110,9 +120,11 @@ class _SessionHostLaunchCustodyMixin:
         """
         from .session_host.index_writer import run_index_job
 
+        guard = empty_slot_guard(session_id)
         record, job = self._registration_job(spawned, session_id, extra)
         if job is not None:
             await run_index_job(job, f"Session Host registration for {session_id}")
+            settle_empty_slot_guard(session_id, guard)
         if record is not None:
             cast("SessionManager", self)._note_adopted_launch(record)
         return record
@@ -278,6 +290,7 @@ class UnownedLaunch:
         """
         from .session_host.index_writer import index_job_outcome
 
+        guard = empty_slot_guard(self.session_id)
         record, job = self.manager._registration_job(self.spawned, self.session_id, extra)
         if job is None:
             # No index, or a v2 launch already journalled ``live`` by its launch.
@@ -287,6 +300,7 @@ class UnownedLaunch:
         failure = None if work.cancelled() else work.exception()
         if not work.cancelled() and failure is None:
             self.record = record
+            settle_empty_slot_guard(self.session_id, guard)
         if interrupted:
             raise asyncio.CancelledError
         if work.cancelled():

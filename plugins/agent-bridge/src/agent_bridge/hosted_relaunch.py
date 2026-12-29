@@ -274,11 +274,10 @@ async def relaunch_hosted(
 
     target = prepared.target
     sid = session.session_id
-    require_empty = await settle_local_launch_for_admission(manager, sid)
+    await settle_local_launch_for_admission(manager, sid)
     await hosted_cleanup_pending.require_settled_async(sid)
     await manager._retire_before_owned_spawn(
         session, target, reason="replaced by a hosted relaunch",
-        **({"require_empty": True} if require_empty else {}),
     )
     from .subtree_targeting import effective_session_cwd
 
