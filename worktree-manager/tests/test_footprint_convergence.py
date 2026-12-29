@@ -506,6 +506,80 @@ def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Linux compact boot publication")
+def test_vault_convergence_requires_the_exact_compact_companion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    source = repo / "plugins/agent-vault/src/agent_vault/boot_enrollment.py"
+    parsed = ast.parse(source.read_text(encoding="utf-8"))
+    helpers = ast.Module(body=[
+        node for node in parsed.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"render_unit", "_literal", "_token"}
+    ], type_ignores=[])
+    scope: dict[str, Any] = {"Path": Path}
+    exec(compile(helpers, str(source), "exec"), scope)
+    root = states.suite_root(tmp_path) / "apps/agent-vault"
+    launcher = tmp_path / ".local/bin/agent-vault"
+    name = autostart._selected_unit("agent-vault", root)
+    fragment = _write(
+        tmp_path / ".config/systemd/user" / name,
+        scope["render_unit"](
+            root, launcher, "/example/project", "/example/settings.json", unit=name, native_default=True,
+        ),
+    )
+    version = "1.0"
+    slot = root / "versions" / _short_runtime_slot.short_runtime_name(version)
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    _write(root / "current-version", version + "\n")
+    _write(slot / ".runtime-slot-ownership.json", json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+        "runtime": {"version": version, "root": str(slot)},
+    }))
+    _write(slot / "application.json", json.dumps({
+        "name": "agent-vault", "commands": ["agent-vault"],
+        "root_environment": "AGENT_VAULT_HOME", "default_directory": ".agent-vault",
+    }))
+    reader_path = _short_runtime_slot.__file__
+    assert reader_path is not None
+    reader = Path(reader_path).read_text(encoding="utf-8")
+    _write(slot / ".runtime-bootstrap/_short_runtime_slot.py", reader)
+    bootstrap = Path(sys.executable).resolve(strict=True)
+    python = slot / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(bootstrap)
+    renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))["global_binstubs"]
+    publication = renderer(
+        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(bootstrap, reader),
+    )
+    _write(launcher, publication[launcher.name]).chmod(0o700)
+    companion = launcher.with_name("agent-vault-select-slot.py")
+    monkeypatch.setattr(convergence, "_launcher_renderer", lambda: renderer)
+    monkeypatch.setattr(sys, "platform", "linux")
+    inspect = autostart.inspect
+
+    def systemctl(args: Sequence[str]) -> tuple[int, str]:
+        assert args[0] == "show" and name in args
+        return 0, (
+            f"Id={name}\nLoadState=loaded\nUnitFileState=enabled\nFragmentPath={fragment}\n"
+            "NeedDaemonReload=no\nDropInPaths=\n"
+        )
+
+    monkeypatch.setattr(autostart, "inspect", lambda home, **kw: inspect(home, systemctl=systemctl, **kw))
+
+    def state() -> str:
+        report = convergence.plan(
+            tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+        )["posix_autostart"]
+        return str(next(row["state"] for row in report["units"] if row["role"] == "agent-vault"))
+
+    assert state() == "launcher-unverified"
+    _write(companion, "not the selected companion\n").chmod(0o600)
+    assert state() == "launcher-unverified"
+    _write(companion, publication[companion.name]).chmod(0o600)
+    assert state() == "verified"
+
+
 @pytest.mark.parametrize(("role", "filename"), [
     ("agent-dispatch", "service.env"), ("agent-dispatch-supervisor", "supervisor.env"),
 ])
