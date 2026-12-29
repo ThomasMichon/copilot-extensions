@@ -92,7 +92,7 @@ DEFAULT_TARGETS: dict[str, dict[str, int]] = {
         "no_bytecode_flag_sites": 0,
     },
     "io": {
-        "closed_wheel_freeze_hash_passes": 1,
+        "closed_wheel_freeze_hash_passes": 2,
         "closed_wheel_include_generated": 0,
     },
     "deadline": {

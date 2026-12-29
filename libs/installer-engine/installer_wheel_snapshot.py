@@ -14,8 +14,6 @@ import re
 import stat
 import struct
 import sys
-import tempfile
-import threading
 from types import MappingProxyType, ModuleType
 from typing import Any, BinaryIO, Mapping, Protocol, TypeVar
 import zipfile
@@ -714,60 +712,22 @@ def snapshot_regular_file_sigs(
     return out
 
 
-def buffer_closed_sources(
-    files: tuple[Path, ...], buf: tempfile.SpooledTemporaryFile[bytes], limit: int, *,
-    np: Callable[[Path], str], check_time: Callable[[], None],
-    on_progress: Callable[[], None] | None = None,
-) -> dict[Path, tuple[int, int]]:
-    offs: dict[Path, tuple[int, int]] = {}
-    for s in files:
-        check_time()
-        d = Path(np(s)).read_bytes()
-        pos = buf.tell()
-        offs[s] = (pos, len(d))
-        if pos + len(d) > limit:
-            buf.rollover()
-        if buf.write(d) != len(d):
-            raise OSError(_MUTATED)
-        if on_progress:
-            on_progress()
-    return offs
-
-
-def verify_closed_freeze(
+def verify_closed_sources(
     files: tuple[Path, ...], before: Mapping[Path, _FileSig], offs: Mapping[Path, tuple[int, int]],
-    buf: tempfile.SpooledTemporaryFile[bytes], *, common: Path, dest: Path, frozen_files: tuple[Path, ...],
-    fp: Callable[..., str], np: Callable[[Path], str],
-    check_time: Callable[[], None], on_progress: Callable[[], None] | None = None,
-) -> str:
-    lk = threading.Lock()
-    def _rb(loc: tuple[int, int]) -> bytes:
-        with lk:
-            buf.seek(loc[0])
-            raw = buf.read(loc[1])
-        if len(raw) != loc[1]:
-            raise OSError(_MUTATED)
-        return raw
+    *, np: Callable[[Path], str], check_time: Callable[[], None],
+    on_progress: Callable[[], None] | None = None,
+) -> bool:
+    """Return True if all closed-wheel source stat/ChangeTime signatures match; False if Windows ChangeTime is unavailable."""
+    needs_byte_recheck = False
     for s in files:
         check_time()
         bs, af = before[s], _file_sig(s, np)
-        if af != bs or offs[s][1] != af[0] or (os.name == "nt" and None in (bs[5], af[5]) and Path(np(s)).read_bytes() != _rb(offs[s])):
+        if af != bs or offs[s][1] != af[0]:
             raise RuntimeError(_MUTATED)
+        if os.name == "nt" and None in (bs[5], af[5]):
+            needs_byte_recheck = True
         if on_progress:
             on_progress()
-    exp = {Path(np(dest / s.relative_to(common))): offs[s] for s in files}
-    if set(frozen_files) != set(exp):
-        raise RuntimeError(_MUTATED)
-    seen: set[Path] = set()
-    def _chk(t: Path, data: bytes) -> None:
-        check_time()
-        loc = exp.get(t)
-        if loc is None or data != _rb(loc):
-            raise RuntimeError(_MUTATED)
-        seen.add(t)
-    h = fp(frozen_files, on_file=_chk, **({"on_progress": on_progress} if on_progress else {}))
-    if len(seen) != len(exp):
-        raise RuntimeError(_MUTATED)
-    return h
+    return not needs_byte_recheck
 
 

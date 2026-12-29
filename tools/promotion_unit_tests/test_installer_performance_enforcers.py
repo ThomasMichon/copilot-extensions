@@ -73,7 +73,7 @@ def test_enforcer1_budget_config_is_well_formed_and_shrink_only() -> None:
     assert targets["timings_s"]["max_log_silence_s"] <= 30
     assert targets["preflight"]["subprocess_call_sites"] == 0
     assert targets["preflight"]["no_bytecode_flag_sites"] == 0
-    assert targets["io"]["closed_wheel_freeze_hash_passes"] == 1
+    assert targets["io"]["closed_wheel_freeze_hash_passes"] == 2
     assert targets["deadline"]["wheel_deadline_clamps_child_timeout"] == 0
 
 
@@ -434,6 +434,48 @@ def test_enforcer2_closed_wheel_freeze_rejects_equal_length_dest_and_mtime_prese
             on_progress=_expiring_progress,
         )
     assert not dest_expired.exists()
+
+    # 4. Retained-buffer equal-length corruption before copying (both in-memory and
+    #    rolled-to-disk SpooledTemporaryFile) must fail closed against the independent
+    #    source baseline fingerprint.
+    import tempfile as _tempfile
+
+    real_spool = _tempfile.SpooledTemporaryFile
+    for rolled_to_disk in (False, True):
+        class _CorruptingSpool:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                if rolled_to_disk:
+                    kwargs["max_size"] = 1
+                self._inner = real_spool(*args, **kwargs)
+
+            def __enter__(self) -> _CorruptingSpool:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._inner.__exit__(*args)
+
+            def tell(self) -> int:
+                return self._inner.tell()
+
+            def rollover(self) -> None:
+                self._inner.rollover()
+
+            def seek(self, pos: int) -> int:
+                return self._inner.seek(pos)
+
+            def write(self, data: bytes) -> int:
+                tampered = data.replace(b"VALUE = 1", b"VALUE = 9")
+                return self._inner.write(tampered)
+
+            def read(self, size: int = -1) -> bytes:
+                return self._inner.read(size)
+
+        monkeypatch.setattr(engine.tempfile, "SpooledTemporaryFile", _CorruptingSpool)
+        dest_buf = tmp_path / f"frozen-buf-corrupt-{rolled_to_disk}"
+        with pytest.raises(RuntimeError, match="Runtime input content changed while freezing inputs"):
+            engine.freeze_inputs(plugin, dest_buf, closed_wheel_source=True)
+        assert not dest_buf.exists()
 
 
 # ── Enforcer 3: Preflight subprocess-hop & -B cold-spawn accounting gate ────

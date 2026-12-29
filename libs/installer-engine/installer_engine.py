@@ -46,7 +46,7 @@ from installer_provider_roots import check_construction
 from installer_wheel_snapshot import (
     WheelInstallInputs, WheelReuseInputs as WheelReuseInputs, _digest as _snapshot_digest,
     _open as _snapshot_open, _unchanged as _snapshot_unchanged, retained_procutil,
-    buffer_closed_sources as _buf_c, snapshot_regular_file_sigs as _sig_c, verify_closed_freeze as _ver_c)
+    snapshot_regular_file_sigs as _sig_c, verify_closed_sources as _ver_c)
 
 _open, _unchanged, _digest = _snapshot_open, _snapshot_unchanged, _snapshot_digest
 from installer_source_build import (
@@ -231,18 +231,16 @@ def freeze_inputs(
         spool_dir = _native_retained_path(destination.parent)
         with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
-            before = ""
-            if closed_wheel_source:
-                offsets = _buf_c(files, buffer, buffer_limit, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
-            else:
-                def retain_source(source: Path, data: bytes) -> None:
-                    check_time()
-                    offsets[source] = (buffer.tell(), len(data))
-                    if buffer.tell() + len(data) > buffer_limit:
-                        buffer.rollover()
-                    if buffer.write(data) != len(data):
-                        raise OSError("Frozen source buffer write was incomplete")
-                before = runtime.fingerprint_source(files, on_file=retain_source, **progress)
+
+            def retain_source(source: Path, data: bytes) -> None:
+                check_time()
+                offsets[source] = (buffer.tell(), len(data))
+                if buffer.tell() + len(data) > buffer_limit:
+                    buffer.rollover()
+                if buffer.write(data) != len(data):
+                    raise OSError("Frozen source buffer write was incomplete")
+
+            before = runtime.fingerprint_source(files, on_file=retain_source, **progress)
             # Finish the full baseline before copying, preserving the mutation barrier.
             def retained_sources() -> Iterator[tuple[Path, bytes]]:
                 for source in files:
@@ -270,32 +268,33 @@ def freeze_inputs(
                 write_source, retained_sources(),
                 **({"on_result": lambda _result: on_progress()} if on_progress is not None else {}),
             )
-            frozen_roots = tuple(destination / root.relative_to(common) for root in roots)
-            frozen_plugin = destination / plugin.relative_to(common)
-            frozen_applications = tuple(
-                destination / application.resolve(strict=True).relative_to(common)
-                for application in applications
+        frozen_roots = tuple(destination / root.relative_to(common) for root in roots)
+        frozen_plugin = destination / plugin.relative_to(common)
+        frozen_applications = tuple(
+            destination / application.resolve(strict=True).relative_to(common)
+            for application in applications
+        )
+        if tuple(sorted({
+            package for application in frozen_applications for package in _package_roots(
+                application, **({"closed_wheels": True} if closed_wheel_source else {}),
             )
-            if tuple(sorted({
-                package for application in frozen_applications for package in _package_roots(
-                    application, **({"closed_wheels": True} if closed_wheel_source else {}),
-                )
-            })) != tuple(sorted(frozen_roots)):
-                raise RuntimeError("Runtime dependency graph changed while freezing inputs")
-            after_files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
-            if after_files != files:
-                changed = sorted(set(after_files).symmetric_difference(files))
-                detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
-                raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
-            native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
-            frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
-            if closed_wheel_source:
-                frozen_hash = _ver_c(files, before_stats, offsets, buffer, common=common, dest=destination, frozen_files=frozen_files, fp=runtime.fingerprint_source, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
-            else:
-                after = runtime.fingerprint_source(files, **progress)
-                frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
-                if before != after or before != frozen_hash:
-                    raise RuntimeError("Runtime input content changed while freezing inputs")
+        })) != tuple(sorted(frozen_roots)):
+            raise RuntimeError("Runtime dependency graph changed while freezing inputs")
+        after_files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
+        if after_files != files:
+            changed = sorted(set(after_files).symmetric_difference(files))
+            detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
+            raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
+        native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
+        frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
+        source_verified = (
+            _ver_c(files, before_stats, offsets, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
+            if closed_wheel_source else False
+        )
+        after = before if source_verified else runtime.fingerprint_source(files, **progress)
+        frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
+        if before != after or before != frozen_hash:
+            raise RuntimeError("Runtime input content changed while freezing inputs")
         check_time()
         return FrozenInputs(frozen_plugin, frozen_roots, frozen_hash, closed_wheel_source=closed_wheel_source)
     except BaseException:
