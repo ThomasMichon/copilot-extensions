@@ -410,7 +410,7 @@ class _StoreRefreshMixin:
                         f"Active attachment changed for task {task_id!r}; refusing update ack"
                     )
                 if (
-                    req.phase == "awaiting_park"
+                    req.phase in {"awaiting_park", "syncing_worktree"}
                     and task.status is TaskStatusV2.SUSPENDED
                     and task.monitor_kind == "update"
                 ):

@@ -910,11 +910,11 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
         "apply_tracking_override",
         lambda _rec, raw: raw,
     )
-    monkeypatch.setattr(
-        worktree_ops_cli,
-        "_sync_one_record",
-        lambda *_a, **_kw: called_sync_one.append(True) or {"worktree_id": "wt-unpaired", "updated": True, "reason": "updated"},
-    )
+    def _unexpected_sync_one(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        called_sync_one.append(True)
+        return {"worktree_id": "wt-unpaired", "updated": True, "reason": "updated"}
+
+    monkeypatch.setattr(worktree_ops_cli, "_sync_one_record", _unexpected_sync_one)
     rc_drift = worktree_sync.cmd_sync(args)
     assert rc_drift == 1
     assert called_sync_one == []

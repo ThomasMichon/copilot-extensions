@@ -691,7 +691,11 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                         self._try_auto_suspend_quiescent(
                             task, att.id, att.bridge_session_id, ts=ts, report=report
                         )
-                    elif not self._auto_suspend_on_idle and status.is_quiescent_for_suspend:
+                    elif (
+                        not self._auto_suspend_on_idle
+                        and not self._store.has_active_refresh(task.id)
+                        and status.is_quiescent_for_suspend
+                    ):
                         self._maybe_nudge_idle_worker(
                             task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
                         )
