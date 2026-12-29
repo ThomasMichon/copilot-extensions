@@ -307,6 +307,38 @@ def test_completion_received_first_does_not_reopen_the_tool(tmp_db: Database) ->
     assert client.get(ROOT).json()["turn_state"] == "running"
 
 
+@pytest.mark.parametrize(
+    ("latest", "stamp", "expected"),
+    [
+        ("assistant.idle", 130, "idle"),
+        ("assistant.turn_start", 130, "running"),
+        ("assistant.turn_start", None, None),
+    ],
+)
+def test_a_late_completion_only_reconciles_the_latest_qualified_idle(
+    tmp_db: Database,
+    latest: str,
+    stamp: int | None,
+    expected: str | None,
+) -> None:
+    client, _store, producer = _setup(tmp_db)
+    tool = {"toolCallId": "root", "toolName": "example"}
+    _send(client, SID, producer, _event("tool.execution_start", "start", 100, data=tool))
+    if stamp is None:
+        _send(client, SID, producer, _event("assistant.message", "preceding-known", 130))
+    _send(client, SID, producer, _event(latest, "known-signal", stamp))
+    assert client.get(ROOT).json()["turn_state"] == ("running" if stamp is not None else None)
+    _send(
+        client, SID, producer, _event("tool.execution_complete", "older-completion", 95, data=tool)
+    )
+    assert client.get(ROOT).json()["turn_state"] == ("running" if stamp is not None else None)
+    _send(
+        client, SID, producer, _event("tool.execution_complete", "late-completion", 120, data=tool)
+    )
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (expected, 130)
+
+
 def test_exact_live_event_renews_only_the_lease(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
     previous = time.time() - 300

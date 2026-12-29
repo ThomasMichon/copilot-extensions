@@ -65,6 +65,14 @@ class ProducerPin:
 class _TurnEvidence:
     watermark: float | None = None
     tools: ProducerTools = field(default_factory=ProducerTools)
+    latest_live_signal: str | None = None
+
+    def project(self, state: str | None) -> str | None:
+        if state != "idle":
+            return state
+        if self.tools.incomplete:
+            return None
+        return "running" if self.tools.open else "idle"
 
 
 class ProducerTurnEvidence:
@@ -113,6 +121,11 @@ class ProducerTurnEvidence:
                 evidence = _TurnEvidence(
                     watermark=max((stamp for stamp in stamps if stamp is not None), default=None),
                     tools=evidence.tools.merge(new.tools, cap=_MAX_OPEN_TOOLS),
+                    latest_live_signal=(
+                        evidence.latest_live_signal
+                        if evidence.latest_live_signal == new.latest_live_signal
+                        else None
+                    ),
                 )
             del self._watermarks[old_id]
             self._remember(pin, evidence)
@@ -205,13 +218,26 @@ class ProducerTurnEvidence:
                     completed = stamp
             if not observed:
                 if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
+                    if (
+                        not alias_only
+                        and not replay
+                        and previous is not None
+                        and previous[0] == pin
+                    ):
+                        prior_evidence = previous[1]
+                        old = prior_evidence.project(prior_evidence.latest_live_signal)
+                        new = evidence.project(evidence.latest_live_signal)
+                        if old != new:
+                            db.execute_write(
+                                f"UPDATE live_sessions SET turn_state=? WHERE {_PIN_WHERE} "
+                                "AND last_activity_at IS ? AND turn_state IS ?",
+                                (new, *pin.parameters(), evidence.watermark, old),
+                            )
                     self._remember(pin, evidence)
                 return
-            if state == "idle":
-                if evidence.tools.incomplete:
-                    state = None
-                elif evidence.tools.open:
-                    state = "running"
+            if not replay:
+                evidence.latest_live_signal = state
+            state = evidence.project(state)
             changed = db.execute_write(
                 "UPDATE live_sessions SET "
                 "turn_state=CASE WHEN ? THEN COALESCE(turn_state, ?) ELSE ? END, "
