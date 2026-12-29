@@ -9,13 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent_bridge.acquisition_contract import AcquisitionRefused
-from agent_bridge.models import SessionStatus
-from agent_bridge.session_manager import (
-    _REQUEST_OVERRIDES_KEY,
-    SessionManager,
-    _codespace_claim_key,
-)
-from agent_bridge.transport import SpawnTarget
+from agent_bridge.session_manager import SessionManager, _codespace_claim_key
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY, SpawnTarget
 from agent_bridge.venue_plugins import resolve_controller_cwd
 
 
@@ -71,7 +67,7 @@ async def test_codespace_context_refusal_records_no_claim_and_ends_without_relea
     )
     assert failed.status == SessionStatus.FAILED
     assert isinstance(failed.target.venue, dict)
-    overrides = failed.target.venue[_REQUEST_OVERRIDES_KEY]
+    overrides = failed.target.venue[REQUEST_OVERRIDES_KEY]
     assert isinstance(overrides, dict)
     assert overrides["codespace_claim"] is None
     assert _codespace_claim_key(failed.target) is None
