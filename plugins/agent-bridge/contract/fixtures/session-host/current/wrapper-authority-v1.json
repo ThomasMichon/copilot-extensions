@@ -1,6 +1,6 @@
 {
   "captured_from": {
-    "commit": "84a560c43643bbe4f4f17dca4b5461c0b9b07ee9",
+    "commit": "8fb00589b41723889d0280ec8f24ba2d14a26a0d",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/preference_attestation.py",
@@ -32,7 +32,7 @@
     },
     "authority": {
       "kind": "wrapper-v1",
-      "digest": "1acec0226c82ae9a150b9b7a95bae7c0e22365c2ffd3cf4aae4120ff8df8eedf",
+      "digest": "1cc4c3acf1784fc92815cbaec96ce2a81dc23712cab53517c1f2344a91a62f4b",
       "mode": "defaults",
       "target": "9032997c94da9512223bde48704c19c2d587c4ff4f1105f61204524b68662819",
       "space": {
