@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ def _make(target: str, lock_dir: Path, *, op: str = "remote-cmd") -> TargetLock:
     [
         ({"pid": 424242, "op": "session-host", "target": "cs-prot", "started_at": 100.0}, "protected"),
         ({"pid": "424242", "op": "session-host", "target": "cs-prot", "started_at": 100.0, "protected": True}, "protected"),
+        ({"pid": 424242.0, "op": "session-host", "target": "cs-prot", "started_at": 100.0, "protected": True}, "protected"),
         ({"pid": 424242, "op": "session-host", "target": "cs-prot", "started_at": "bad-ts"}, "protected"),
         ({"pid": 424242, "op": "stdio", "target": "cs-prot", "started_at": 100.0, "protected": True}, "protected"),
         ({"pid": 424242, "target": "cs-prot", "started_at": 100.0}, "ambiguous"),
@@ -217,3 +219,120 @@ def test_session_host_acquire_writes_protected_flag(tmp_path: Path) -> None:
         assert data["protected"] is True
     finally:
         lock.release()
+
+
+@pytest.mark.parametrize("pid_value", ["424242", 424242.0])
+def test_integral_numeric_and_string_pids_preserved_without_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid_value: Any,
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock = _make("cs-num-pid", lock_dir)
+    raw = json.dumps({
+        "pid": pid_value,
+        "op": "session-host",
+        "target": "cs-num-pid",
+        "started_at": 100.0,
+        "protected": True,
+    })
+    lock.path.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(locks_mod, "pid_alive", lambda pid: pid == 424242)
+
+    with pytest.raises(TargetBusyError) as exc_info:
+        lock.acquire(force=False)
+
+    assert exc_info.value.holder.pid == 424242
+    assert lock.path.read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_paused_legacy_empty_reservation_is_not_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    force: bool,
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock = _make("cs-legacy-empty", lock_dir)
+    lock.path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    with pytest.raises(TargetBusyError) as exc_info:
+        lock.acquire(force=force)
+
+    assert exc_info.value.refusal_reason == "ambiguous"
+    assert lock.path.exists() and lock.path.read_text(encoding="utf-8") == ""
+
+
+def test_release_preserves_held_state_when_guard_fails_and_retry_releases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    lock = _make("cs-release-retry", lock_dir)
+    lock.acquire()
+    assert lock.path.exists()
+
+    original_guard = lock._mutation_guard
+    calls = 0
+
+    @contextmanager
+    def flaky_guard(*, timeout: float = 5.0) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporary guard contention")
+        with original_guard(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(lock, "_mutation_guard", flaky_guard)
+    with pytest.raises(OSError, match="temporary guard contention"):
+        lock.release()
+    assert lock.path.exists()
+
+    lock.release()
+    assert not lock.path.exists()
+
+
+def test_first_time_guard_initialization_serializes_concurrent_contenders(tmp_path: Path) -> None:
+    import threading
+
+    lock_dir = tmp_path / "locks"
+    first = _make("cs-first-guard", lock_dir)
+    second = _make("cs-first-guard", lock_dir)
+    entered = threading.Event()
+    release_first = threading.Event()
+    second_acquired = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_guard() -> None:
+        try:
+            with first._mutation_guard(timeout=2.0):
+                entered.set()
+                release_first.wait(timeout=2.0)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def contend_guard() -> None:
+        try:
+            assert entered.wait(timeout=2.0)
+            with second._mutation_guard(timeout=2.0):
+                second_acquired.set()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=hold_guard)
+    t2 = threading.Thread(target=contend_guard)
+    t1.start()
+    t2.start()
+    assert entered.wait(timeout=2.0)
+    assert not second_acquired.wait(timeout=0.05)
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert errors == []
+    assert second_acquired.is_set()

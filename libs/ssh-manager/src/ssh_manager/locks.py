@@ -242,11 +242,8 @@ class LockHolder:
 
     def to_json_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
-            "pid": self.pid,
-            "op": self.op,
-            "target": self.target,
-            "started_at": self.started_at,
-            "host": self.host,
+            "pid": self.pid, "op": self.op, "target": self.target,
+            "started_at": self.started_at, "host": self.host,
         }
         if self.protected:
             payload["protected"] = True
@@ -264,48 +261,36 @@ class LockHolder:
         pid: int | None = None
         if type(raw_pid) is int:
             pid = raw_pid
-        elif isinstance(raw_pid, str):
-            stripped = raw_pid.strip()
-            if stripped.isdigit():
-                pid = int(stripped)
+        elif isinstance(raw_pid, float) and math.isfinite(raw_pid) and raw_pid.is_integer():
+            pid = int(raw_pid)
+        elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+            pid = int(raw_pid.strip())
         if pid is None or pid <= 0:
             return None
         raw_op = data.get("op")
         op = raw_op.strip() if isinstance(raw_op, str) else ""
-        raw_target = data.get("target")
-        target = raw_target if isinstance(raw_target, str) else ""
-        raw_host = data.get("host")
-        host = raw_host if isinstance(raw_host, str) else ""
+        target = data["target"] if isinstance(data.get("target"), str) else ""
+        host = data["host"] if isinstance(data.get("host"), str) else ""
         raw_started = data.get("started_at")
-        if (
-            isinstance(raw_started, (int, float))
+        started_at = (
+            float(raw_started)
+            if isinstance(raw_started, (int, float))
             and not isinstance(raw_started, bool)
             and math.isfinite(float(raw_started))
-        ):
-            started_at = float(raw_started)
-        else:
-            started_at = 0.0
+            else 0.0
+        )
         protected = False
         ambiguous = False
         if "protected" in data:
-            raw_protected = data["protected"]
-            if type(raw_protected) is bool:
-                protected = raw_protected
+            if type(data["protected"]) is bool:
+                protected = data["protected"]
             else:
                 ambiguous = True
-        return cls(
-            pid=pid,
-            op=op,
-            target=target,
-            started_at=started_at,
-            host=host,
-            protected=protected,
-            ambiguous=ambiguous,
-        )
+        return cls(pid, op, target, started_at, host, protected, ambiguous)
 
 
 def eviction_refusal_reason(holder: LockHolder) -> str | None:
-    """Return why ``--force`` must refuse to evict ``holder``, or None if evictable."""
+    """Return why ``--force`` must refuse eviction, or None if evictable."""
     if holder.protected or holder.op in PROTECTED_LOCK_OPS:
         return "protected"
     if holder.ambiguous or holder.op not in EVICTABLE_LOCK_OPS:
@@ -317,98 +302,60 @@ class TargetBusyError(RuntimeError):
     """Raised when a target lock is held by another live process."""
 
     def __init__(
-        self,
-        target: str,
-        holder: LockHolder,
-        *,
-        force_refused: bool = False,
+        self, target: str, holder: LockHolder, *, force_refused: bool = False,
     ) -> None:
         self.target = target
         self.holder = holder
         self.force_refused = force_refused
         self.refusal_reason = eviction_refusal_reason(holder)
-        op_label = holder.op or "unknown"
-        if force_refused and self.refusal_reason == "protected":
+        op = holder.op or "unknown"
+        if force_refused and self.refusal_reason in ("protected", "ambiguous"):
+            kind = "protected shared" if self.refusal_reason == "protected" else "ambiguous"
             detail = (
                 f"Refusing --force eviction on SSH target '{target}': "
-                f"held by protected shared holder pid {holder.pid} "
-                f"(op={op_label}, age={holder.age_seconds:.0f}s)"
-            )
-        elif force_refused and self.refusal_reason == "ambiguous":
-            detail = (
-                f"Refusing --force eviction on SSH target '{target}': "
-                f"held by ambiguous or unrecognized holder pid {holder.pid} "
-                f"(op={op_label}, age={holder.age_seconds:.0f}s)"
+                f"held by {kind} holder pid {holder.pid} (op={op}, age={holder.age_seconds:.0f}s)"
             )
         else:
             detail = (
                 f"SSH target '{target}' is busy: held by pid {holder.pid} "
-                f"(op={op_label}, age={holder.age_seconds:.0f}s)"
+                f"(op={op}, age={holder.age_seconds:.0f}s)"
             )
         super().__init__(detail)
 
     def user_message(self) -> str:
-        """A multi-line, actionable message for a CLI/agent caller.
-
-        Deliberately worded so an LLM caller makes a judgement call -- wait and
-        observe the in-flight operation (it may be doing exactly what is needed)
-        versus deliberately taking it over when eviction is allowed.
-        """
+        """A multi-line, actionable message for a CLI/agent caller."""
         h = self.holder
-        op_label = h.op or "unknown"
+        op = h.op or "unknown"
         if self.refusal_reason == "protected":
             return (
-                f"[BUSY] Refusing to evict protected shared SSH lock holder on "
-                f"'{self.target}'.\n"
-                f"  holder: pid {h.pid}, op={op_label}, running for {h.age_seconds:.0f}s\n"
-                "  This lock is held by a protected shared daemon (such as agent-bridge) "
-                "hosting active sessions and the shared credential relay. --force will "
-                "not terminate it.\n"
-                "  Decide:\n"
-                "    - WAIT / OBSERVE: monitor active sessions (e.g. 'agent-bridge list') "
-                "until the owning service finishes.\n"
-                "    - RELEASE VIA OWNER: ask the owning service to release its hold on "
-                "this target rather than terminating the shared daemon."
+                f"[BUSY] Refusing to evict protected shared SSH lock holder on '{self.target}'.\n"
+                f"  holder: pid {h.pid}, op={op}, running for {h.age_seconds:.0f}s\n"
+                "  Held by a protected shared daemon (such as agent-bridge); --force will not terminate it.\n"
+                "  Wait or ask the owning service to release its hold on this target."
             )
         if self.refusal_reason == "ambiguous":
             return (
-                f"[BUSY] Refusing to evict ambiguous or unrecognized SSH lock holder "
-                f"on '{self.target}'.\n"
-                f"  holder: pid {h.pid}, op={op_label}, running for {h.age_seconds:.0f}s\n"
-                "  The lock metadata does not positively identify a single-operation "
-                "evictable CLI process, so --force refuses to terminate it.\n"
-                "  Decide:\n"
-                "    - WAIT / INSPECT: inspect the holder PID and lock file before "
-                "taking any manual recovery action."
+                f"[BUSY] Refusing to evict ambiguous SSH lock holder on '{self.target}'.\n"
+                f"  holder: pid {h.pid}, op={op}, running for {h.age_seconds:.0f}s\n"
+                "  Lock metadata does not positively identify an evictable CLI process; --force refuses.\n"
+                "  Inspect the holder PID and lock file before manual recovery."
             )
         return (
-            f"[BUSY] An SSH operation is already in progress against "
-            f"'{self.target}'.\n"
-            f"  holder: pid {h.pid}, op={op_label}, running for {h.age_seconds:.0f}s\n"
-            f"  This is usually a live agent-bridge dispatch. A second "
-            f"connection would collide on the credential relay and can collapse "
-            f"the in-flight session.\n"
-            f"  Decide:\n"
-            f"    - WAIT / OBSERVE: monitor it (e.g. 'agent-bridge read <id>') "
-            f"instead of opening a second SSH; it may already be doing the work.\n"
-            f"    - TAKE OVER: re-run with --force to terminate the in-flight "
-            f"operation and reclaim the target (discards its in-progress work)."
+            f"[BUSY] An SSH operation is already in progress against '{self.target}'.\n"
+            f"  holder: pid {h.pid}, op={op}, running for {h.age_seconds:.0f}s\n"
+            "  This is usually a live agent-bridge dispatch. A second connection would collide on "
+            "the credential relay and can collapse the in-flight session.\n"
+            "  Decide:\n"
+            "    - WAIT / OBSERVE: monitor it (e.g. 'agent-bridge read <id>') instead of opening a second SSH.\n"
+            "    - TAKE OVER: re-run with --force to terminate the in-flight operation and reclaim the target."
         )
 
 
 class TargetLock:
-    """A cross-process advisory lock keyed by SSH target name.
-
-    Use as a context manager or via explicit ``acquire()`` / ``release()``.
-    Holding the lock means "this process owns SSH access to ``target``".
-    """
+    """A cross-process advisory lock keyed by SSH target name."""
 
     def __init__(
-        self,
-        target: str,
-        *,
-        op: str = "ssh",
-        directory: Path | None = None,
+        self, target: str, *, op: str = "ssh", directory: Path | None = None,
     ) -> None:
         self.target = target
         self.op = op
@@ -425,41 +372,28 @@ class TargetLock:
 
     @contextmanager
     def _mutation_guard(self, *, timeout: float = 5.0) -> Iterator[None]:
-        """Serialize lock-file publication, validation, and unlinking across processes."""
         self._dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self._guard_path, os.O_CREAT | os.O_RDWR, 0o600)
         locked = False
         try:
-            if sys.platform == "win32":
-                import msvcrt
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
 
-                # Ensure at least 1 byte exists for Windows byte-range locking.
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"\x00")
-                deadline = time.monotonic() + timeout
-                while True:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.01)
-            else:
-                import fcntl
+                    else:
+                        import fcntl
 
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.01)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
             yield
         finally:
             if locked:
@@ -479,32 +413,27 @@ class TargetLock:
 
     def read_holder(self) -> LockHolder | None:
         """Return the current holder, or None if unheld/unreadable."""
-        holder, _ = self._read_holder_with_stat()
+        holder, _, _ = self._read_lock_state()
         return holder
 
-    def _read_holder_with_stat(self) -> tuple[LockHolder | None, os.stat_result | None]:
+    def _read_lock_state(self) -> tuple[LockHolder | None, os.stat_result | None, str | None]:
         try:
             info = self.path.lstat()
             raw = self.path.read_text(encoding="utf-8")
         except OSError:
-            return None, None
-        return LockHolder.from_json(raw), info
+            return None, None, None
+        return LockHolder.from_json(raw), info, raw
 
     def _publish_self(self) -> bool:
         holder = LockHolder(
-            pid=os.getpid(),
-            op=self.op,
-            target=self.target,
-            started_at=time.time(),
-            host="",
-            protected=self.op in PROTECTED_LOCK_OPS,
+            os.getpid(), self.op, self.target, time.time(), "",
+            self.op in PROTECTED_LOCK_OPS,
         )
-        payload = json.dumps(holder.to_json_dict())
         temp = self._dir / f".{self.path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(payload)
+                stream.write(json.dumps(holder.to_json_dict()))
             try:
                 os.link(temp, self.path)
             except FileExistsError:
@@ -517,101 +446,76 @@ class TargetLock:
                 pass
 
     def _unlink_if_same(
-        self,
-        expected_stat: os.stat_result | None,
-        expected_holder: LockHolder | None,
+        self, expected_stat: os.stat_result | None, expected_holder: LockHolder | None,
     ) -> None:
-        current_holder, current_stat = self._read_holder_with_stat()
+        current, current_stat, _ = self._read_lock_state()
         if current_stat is None:
             return
         if expected_stat is not None and (
-            current_stat.st_dev != expected_stat.st_dev
-            or current_stat.st_ino != expected_stat.st_ino
+            current_stat.st_dev != expected_stat.st_dev or current_stat.st_ino != expected_stat.st_ino
         ):
             return
         if expected_holder is None:
-            if current_holder is not None:
+            if current is not None:
                 return
-        elif (
-            current_holder is None
-            or current_holder.pid != expected_holder.pid
-            or current_holder.op != expected_holder.op
-        ):
+        elif current is None or current.pid != expected_holder.pid or current.op != expected_holder.op:
             return
         self._force_unlink()
 
     def acquire(self, *, force: bool = False) -> TargetLock:
-        """Acquire the lock, failing fast rather than waiting.
-
-        Reclaims a stale lock (holder pid no longer alive) automatically. If a
-        *live* holder exists and ``force`` is False, raises
-        :class:`TargetBusyError`. If ``force`` is True, terminates only an
-        evictable single-operation holder and refuses protected or ambiguous
-        holders without terminating them or unlinking their lock.
-        """
+        """Acquire the lock, refusing ``--force`` eviction of protected/ambiguous holders."""
         self._dir.mkdir(parents=True, exist_ok=True)
-        # Bounded retry loop: each iteration either wins the atomic link under
-        # the per-target guard or resolves an existing lock.
+        empty_waits = 0
         for _ in range(50):
             evict_holder: LockHolder | None = None
             evict_stat: os.stat_result | None = None
+            empty_reservation = False
             with self._mutation_guard():
                 if self._publish_self():
                     self._held = True
                     return self
-                holder, holder_stat = self._read_holder_with_stat()
+                holder, holder_stat, raw = self._read_lock_state()
                 if holder_stat is None:
                     continue
                 if holder is None:
-                    # Unreadable/corrupt lock file -- treat as stale only while guarded.
-                    self._unlink_if_same(holder_stat, None)
-                    continue
-                if holder.pid == os.getpid():
-                    # Re-entrant within the same process.
+                    if raw is not None and raw == "":
+                        # Preserve an in-progress legacy O_EXCL empty reservation.
+                        empty_reservation = True
+                    else:
+                        self._unlink_if_same(holder_stat, None)
+                        continue
+                elif holder.pid == os.getpid():
                     self._held = True
                     return self
-                if not pid_alive(holder.pid):
-                    log.info(
-                        "Reclaiming stale SSH lock on %s (dead pid %d)",
-                        self.target, holder.pid,
-                    )
+                elif not pid_alive(holder.pid):
+                    log.info("Reclaiming stale SSH lock on %s (dead pid %d)", self.target, holder.pid)
                     self._unlink_if_same(holder_stat, holder)
                     continue
-                if force:
+                elif force:
                     refusal = eviction_refusal_reason(holder)
                     if refusal is not None:
                         log.warning(
-                            "Refusing --force eviction of %s SSH lock holder pid %d "
-                            "(op=%s) on %s",
-                            refusal,
-                            holder.pid,
-                            holder.op or "unknown",
-                            self.target,
+                            "Refusing --force eviction of %s SSH lock holder pid %d (op=%s) on %s",
+                            refusal, holder.pid, holder.op or "unknown", self.target,
                         )
-                        raise TargetBusyError(
-                            self.target, holder, force_refused=True,
-                        ) from None
-                    evict_holder = holder
-                    evict_stat = holder_stat
+                        raise TargetBusyError(self.target, holder, force_refused=True) from None
+                    evict_holder, evict_stat = holder, holder_stat
                 else:
                     raise TargetBusyError(self.target, holder) from None
-            # Keep potentially slow process termination outside the mutation guard.
+            if empty_reservation:
+                empty_waits += 1
+                if empty_waits >= 5:
+                    pending = LockHolder(-1, "", self.target, time.time(), ambiguous=True)
+                    raise TargetBusyError(self.target, pending, force_refused=force)
+                time.sleep(0.05)
+                continue
             if evict_holder is not None:
-                log.warning(
-                    "Force-evicting SSH lock holder pid %d on %s",
-                    evict_holder.pid, self.target,
-                )
-                # TODO(#118): surface a takeover notice from the evicted
-                # holder before termination so its caller sees "taken over"
-                # rather than a generic interrupted/killed channel.
+                log.warning("Force-evicting SSH lock holder pid %d on %s", evict_holder.pid, self.target)
                 _terminate(evict_holder.pid)
                 with self._mutation_guard():
                     self._unlink_if_same(evict_stat, evict_holder)
                 continue
-        # Lost too many races -- surface whatever holder we can see.
-        holder = self.read_holder() or LockHolder(
-            pid=-1, op="unknown", target=self.target, started_at=time.time()
-        )
+        holder = self.read_holder() or LockHolder(-1, "unknown", self.target, time.time())
         raise TargetBusyError(self.target, holder)
 
     def _force_unlink(self) -> None:
@@ -624,13 +528,11 @@ class TargetLock:
         """Release the lock if this process holds it."""
         if not self._held:
             return
-        try:
-            with self._mutation_guard():
-                holder, holder_stat = self._read_holder_with_stat()
-                if holder is not None and holder.pid == os.getpid():
-                    self._unlink_if_same(holder_stat, holder)
-        finally:
-            self._held = False
+        with self._mutation_guard():
+            holder, holder_stat, _ = self._read_lock_state()
+            if holder is not None and holder.pid == os.getpid():
+                self._unlink_if_same(holder_stat, holder)
+        self._held = False
 
     def __enter__(self) -> TargetLock:
         return self.acquire()
