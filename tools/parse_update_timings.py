@@ -157,7 +157,8 @@ def parse_log_text(
     manager_updated = False
     saw_noop_completion = False
 
-    current_app: str | None = None
+    current_attempt: str | None = None
+    app_attempt_counts: dict[str, int] = {}
     explicit_missing_diag = False
     timeout_attempts: set[str] = set()
     complete_diag_attempts: set[str] = set()
@@ -166,6 +167,7 @@ def parse_log_text(
         line = raw_line.rstrip("\r\n")
         parsed = _parse_timestamp_seconds(line, prev_ts, day_offset)
         body_for_diag = line
+        line_attempt = current_attempt or "__global__"
         if parsed is not None:
             ts_sec, day_offset, raw_ts, body = parsed
             body_for_diag = body
@@ -188,7 +190,10 @@ def parse_log_text(
 
             start_match = _APP_START_RE.match(body)
             if start_match:
-                current_app = start_match.group("app")
+                app_name = start_match.group("app")
+                app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
+                current_attempt = f"{app_name}#{app_attempt_counts[app_name]}"
+                line_attempt = current_attempt
 
             if _MANAGER_UPDATED_RE.match(body):
                 manager_updated = True
@@ -210,8 +215,11 @@ def parse_log_text(
                 app_state = app_match.group("state")
                 detail = app_match.group("detail").strip()
                 detail_clean = _DURATION_RE.sub("", detail).strip()
-                if _TIMEOUT_RE.search(detail_clean):
-                    timeout_attempts.add(app_name)
+                if current_attempt is not None and current_attempt.startswith(f"{app_name}#"):
+                    line_attempt = current_attempt
+                else:
+                    app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
+                    line_attempt = f"{app_name}#{app_attempt_counts[app_name]}"
                 apps[app_name] = {
                     "state": app_state,
                     "detail": detail_clean,
@@ -228,12 +236,12 @@ def parse_log_text(
                     changed_apps.add(app_name)
                     failed_apps.discard(app_name)
                     skipped_apps.discard(app_name)
-                if current_app == app_name:
-                    current_app = None
+                if current_attempt == line_attempt:
+                    current_attempt = None
             else:
                 phase_match = _PHASE_DONE_RE.match(body)
                 if phase_match:
-                    current_app = None
+                    current_attempt = None
                     if duration_s is not None:
                         phase_name = phase_match.group("phase")
                         if phase_name in _NESTED_TOP_PHASES:
@@ -245,13 +253,12 @@ def parse_log_text(
                                 phases.get(phase_name, 0.0) + duration_s, 3,
                             )
 
-        attempt_key = current_app or "__global__"
         if _MISSING_DIAG_RE.search(body_for_diag):
             explicit_missing_diag = True
         if _COMPLETE_DIAG_RE.search(body_for_diag):
-            complete_diag_attempts.add(attempt_key)
+            complete_diag_attempts.add(line_attempt)
         if _TIMEOUT_RE.search(body_for_diag):
-            timeout_attempts.add(attempt_key)
+            timeout_attempts.add(line_attempt)
 
     if first_ts is None or prev_ts is None:
         raise ValueError("log contains no timestamped records")

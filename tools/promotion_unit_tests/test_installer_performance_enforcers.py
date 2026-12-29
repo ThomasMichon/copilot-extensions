@@ -465,6 +465,24 @@ def test_enforcer4_diagnostics_completeness_is_attempt_scoped_and_respects_resul
         explicit_missing, result={"missing_diagnostics": False},
     )["missing_diagnostics"] is True
 
+    # 5. Terminal timeout line uses matched app identity (does not leak __global__),
+    #    and retry attempt #2 cannot reuse attempt #1's completed diagnostics.
+    single_complete = "\n".join([
+        "[11:30:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:30:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+    ])
+    assert timings.parse_log_text(single_complete)["missing_diagnostics"] is False
+
+    retry_missing = "\n".join([
+        "[11:30:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:30:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+        "[11:30:06.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[11:30:12.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 6.0s]",
+    ])
+    assert timings.parse_log_text(retry_missing)["missing_diagnostics"] is True
+
 
 # ── Enforcer 5: Deadline-isolation & diagnostics-completeness contract ──────
 
