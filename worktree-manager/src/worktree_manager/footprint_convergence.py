@@ -547,7 +547,15 @@ def plan(
         if sys.platform != "linux" or selector.get("value") != "new":
             autostart = {"state": "unavailable", "reason": "requires-linux-new-footprint"}
         else:
-            autostart = footprint_posix_autostart.inspect(home, read_unit=_read_file)
+            qualified = frozenset(
+                Path(door["path"])
+                for app in applications
+                for door in app["global_frontdoors"]
+                if door["state"] == "matches-application-frontdoor" and door.get("target") == app["root"]
+            )
+            autostart = footprint_posix_autostart.inspect(
+                home, read_unit=_read_file, qualified_frontdoors=qualified,
+            )
     return {
         "schema": SCHEMA,
         "version": 1,

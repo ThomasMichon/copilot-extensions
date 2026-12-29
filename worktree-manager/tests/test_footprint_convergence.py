@@ -315,8 +315,11 @@ def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
-def test_convergence_accepts_the_bridge_enrollment_renderer(tmp_path: Path) -> None:
-    source = Path(__file__).resolve().parents[2] / "plugins/agent-bridge/src/agent_bridge/boot_enrollment.py"
+def test_convergence_requires_the_published_bridge_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    source = repo / "plugins/agent-bridge/src/agent_bridge/boot_enrollment.py"
     parsed = ast.parse(source.read_text(encoding="utf-8"))
     # Use the actual pure renderer without installing Bridge in Worktree Manager.
     helpers = ast.Module(body=[
@@ -332,17 +335,47 @@ def test_convergence_accepts_the_bridge_enrollment_renderer(tmp_path: Path) -> N
     name = autostart._selected_unit("agent-bridge", root)
     path = _write(home / ".config/systemd/user" / name, text)
     evidence = {
-        "LoadState": "loaded", "UnitFileState": "enabled", "FragmentPath": str(path),
+        "Id": name, "LoadState": "loaded", "UnitFileState": "enabled", "FragmentPath": str(path),
         "NeedDaemonReload": "no", "DropInPaths": "",
     }
-    def read(file: Path, _limit: int) -> bytes:
-        return file.read_bytes()
+    _write(states.suite_root(home) / "install-footprint", "new\n")
+    _write(root / "current-version", "1.0\n")
+    _write(root / "versions/1.0/application.json", json.dumps({
+        "name": "agent-bridge", "commands": ["agent-bridge"],
+        "root_environment": "AGENT_BRIDGE_INSTALL_DIR", "default_directory": ".agent-bridge",
+    }))
+    trusted = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
+    monkeypatch.setattr(convergence, "_launcher_renderer", lambda: trusted["global_binstubs"])
+    monkeypatch.setattr(sys, "platform", "linux")
+    inspect = autostart.inspect
 
-    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "verified"
+    def systemctl(args: Sequence[str]) -> tuple[int, str]:
+        assert args[0] == "show" and name in args
+        return 0, "".join(f"{key}={value}\n" for key, value in evidence.items())
+
+    monkeypatch.setattr(autostart, "inspect", lambda home, **kw: inspect(home, systemctl=systemctl, **kw))
+
+    def state() -> str:
+        report = convergence.plan(
+            home, home / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+        )["posix_autostart"]
+        return str(next(row["state"] for row in report["units"] if row["role"] == "agent-bridge"))
+
+    assert state() == "launcher-unverified"
+    published = trusted["global_binstubs"](
+        "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root,
+    )[launcher.name]
+    _write(launcher, "not the selected publication\n").chmod(0o700)
+    assert state() == "launcher-unverified"
+    _write(launcher, published).chmod(0o600)
+    assert state() == "launcher-unverified"
+    launcher.chmod(0o700)
+    assert state() == "verified"
+
     _write(path, text.replace("KillMode=process", "KillMode=control-group"))
-    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "target-mismatch"
+    assert state() == "target-mismatch"
     _write(path, text.replace("KillMode=process", "EnvironmentFile=/example/escape.env\nKillMode=process"))
-    assert autostart._target_status("agent-bridge", name, root, path, evidence, read) == "environment-unverified"
+    assert state() == "environment-unverified"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX launcher configuration escapes")
