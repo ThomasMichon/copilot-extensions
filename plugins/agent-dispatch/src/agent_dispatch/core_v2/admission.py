@@ -126,6 +126,7 @@ def has_retained_v2_work(
     repo: str | None = None,
     labels: Sequence[str] | None = None,
     reject_labels: Sequence[str] | None = None,
+    owner: str | None = None,
     machine: str | None = None,
 ) -> bool:
     """Return ``True`` when ``db_path`` has any retained V2 task, attachment, or cleanup in scope."""
@@ -141,8 +142,9 @@ def has_retained_v2_work(
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
         if "core_v2_managed" not in task_cols:
             return False
+        eff_owner = owner if (owner and has_table(conn, "task_events")) else None
         label_sql, label_params = build_label_filter_sql(
-            labels, reject_labels=reject_labels, table_alias="tasks"
+            labels, reject_labels=reject_labels, allow_owner=eff_owner, table_alias="tasks"
         )
         has_tm = "target_machine" in task_cols
         tm_col = ", target_machine" if has_tm else ""
@@ -157,9 +159,29 @@ def has_retained_v2_work(
         for row in rows:
             if not has_tm or row_machine_matches(row["target_machine"], machine):
                 return True
+        if has_table(conn, "task_attachments"):
+            att_label_sql, att_label_params = build_label_filter_sql(
+                labels,
+                reject_labels=reject_labels,
+                allow_owner=eff_owner,
+                table_alias="t",
+                require_task_row=True,
+            )
+            att_rows = conn.execute(
+                f"SELECT t.target_machine AS target_machine FROM task_attachments a "  # noqa: S608
+                "JOIN tasks t ON t.id = a.task_id "
+                "WHERE a.detached_at IS NULL AND t.core_v2_managed = 1 "
+                "AND (? IS NULL OR t.repo = ?) "
+                f"{att_label_sql}",
+                (repo, repo, *att_label_params),
+            ).fetchall()
+            for arow in att_rows:
+                if not has_tm or row_machine_matches(arow["target_machine"], machine):
+                    return True
         cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
             labels,
             reject_labels=reject_labels,
+            allow_owner=eff_owner,
             table_alias="t",
             require_task_row=bool(labels),
         )

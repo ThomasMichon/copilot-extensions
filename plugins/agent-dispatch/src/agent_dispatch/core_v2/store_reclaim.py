@@ -659,13 +659,14 @@ class _StoreReclaimMixin:
         machine: str | None = None,
         labels: Sequence[str] | None = None,
         reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[TaskRecordV2]:
         """List submitted tasks with pending closeout notices whose attachment is already gone."""
         store = cast("TaskStoreV2", self)
         from .store import _TASK_SELECT_COLS
 
         label_sql, label_params = build_label_filter_sql(
-            labels, reject_labels=reject_labels, table_alias="tasks"
+            labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
         )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
@@ -705,13 +706,14 @@ class _StoreReclaimMixin:
         machine: str | None = None,
         labels: Sequence[str] | None = None,
         reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[TaskRecordV2]:
         """List capacity-gated rejected submissions (``started`` with ``parked_at IS NOT NULL``)."""
         store = cast("TaskStoreV2", self)
         from .store import _TASK_SELECT_COLS
 
         label_sql, label_params = build_label_filter_sql(
-            labels, reject_labels=reject_labels, table_alias="tasks"
+            labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
         )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")

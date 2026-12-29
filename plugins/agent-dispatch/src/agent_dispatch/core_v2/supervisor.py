@@ -193,6 +193,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
             machine=self._machine,
             labels=self._labels,
             reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         )
 
     def _release_workspace_scoped(
@@ -243,6 +244,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
             machine=self._machine,
             labels=self._labels,
             reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -738,6 +740,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                 machine=self._machine,
                 labels=self._labels,
                 reject_labels=self._reject_labels,
+                allow_owner=self._supervisor_id,
                 exclude_attached=True,
                 only_v2_managed=True,
                 now=ts,

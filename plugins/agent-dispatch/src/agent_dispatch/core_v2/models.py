@@ -336,11 +336,18 @@ def build_label_filter_sql(
     labels: Sequence[str] | None,
     *,
     reject_labels: Sequence[str] | None = None,
+    allow_owner: str | None = None,
     table_alias: str = "tasks",
     require_task_row: bool = False,
     match_any: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build parameterized SQL clauses matching tasks containing all (or any) labels and none of ``reject_labels``."""
+    """Build parameterized SQL clauses matching tasks containing all (or any) labels and none of ``reject_labels``.
+
+    When ``allow_owner`` is supplied alongside ``reject_labels``, tasks currently owned by
+    ``allow_owner`` (or concluded tasks whose latest ``started`` event belongs to ``allow_owner``)
+    remain visible so an already-owned task can finish reconciling and drain its cleanups even if
+    its label is later added to ``reject_labels`` across a restart.
+    """
     norm = normalize_labels(labels)
     norm_reject = normalize_labels(reject_labels)
     if not norm and not norm_reject:
@@ -364,11 +371,23 @@ def build_label_filter_sql(
         params.extend(norm)
     if norm_reject:
         placeholders = ", ".join("?" for _ in norm_reject)
-        clauses.append(
+        reject_check = (
             f"({table_alias}.labels IS NULL OR TRIM({table_alias}.labels) = '' "
             f"OR (json_valid({table_alias}.labels) AND NOT EXISTS ("
             f"SELECT 1 FROM json_each({table_alias}.labels) WHERE json_each.value IN ({placeholders}))))"
         )
+        if allow_owner:
+            clauses.append(
+                f"({table_alias}.owner = ? "
+                f"OR ({table_alias}.status IN ('completed', 'abandoned', 'dead_letter', 'submitted') "
+                f"AND (SELECT te.worker FROM task_events te "
+                f"WHERE te.task_id = {table_alias}.id AND te.to_status = 'started' "
+                f"ORDER BY te.id DESC LIMIT 1) = ?) "
+                f"OR {reject_check})"
+            )
+            params.extend((allow_owner, allow_owner))
+        else:
+            clauses.append(reject_check)
         params.extend(norm_reject)
     prefix = f" AND {table_alias}.id IS NOT NULL AND " if (require_task_row and norm) else " AND "
     return prefix + " AND ".join(clauses), params

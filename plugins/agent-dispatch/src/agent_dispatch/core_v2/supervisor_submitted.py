@@ -211,6 +211,7 @@ class _SupervisorSubmittedMixin:
                 machine=sup._machine,
                 labels=sup._labels,
                 reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ),
             key=lambda t: (0 if t.pending_launch_attempted else 1, t.updated_at, t.id),
         )
@@ -455,6 +456,7 @@ class _SupervisorSubmittedMixin:
             machine=sup._machine,
             labels=sup._labels,
             reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
         ):
             sup._store.reconcile_lost_submitted_closeout(
                 obs_sub.id, supervisor_id=sup._supervisor_id, now=ts
@@ -465,6 +467,7 @@ class _SupervisorSubmittedMixin:
             machine=sup._machine,
             labels=sup._labels,
             reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
             supervisor_id=sup._supervisor_id,
             now=ts,
         ):

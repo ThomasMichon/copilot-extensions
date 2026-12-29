@@ -1511,9 +1511,75 @@ def test_mixed_v2_reconciler_honors_reject_labels_and_never_claims_recipe_review
     # Malformed labels row MUST fail closed under reject_labels!
     mal_after = store.get_task(malformed_task.id)
     assert mal_after is not None and mal_after.status is TaskStatusV2.QUEUED
-    # Reviewer task does NOT count against general-task-worker's active slots.
+    # Make the rejected reviewer task hold an active slot under another lane, then assert BOTH
+    # unfiltered (2 slots) and filtered (1 slot) counts so ignored reject_labels would fail.
+    claimed_rev = store.claim_next("review-lane-worker", repo=repo, labels=["review-lane"], now=110.0)
+    assert claimed_rev is not None and claimed_rev.id == reviewer_task.id
+    store.attach_session(reviewer_task.id, bridge_session_id="sid-rev-1", worktree_id="wt-rev-live", now=111.0)
+    store.start_task(reviewer_task.id, "review-lane-worker", now=112.0)
+    assert store.count_active_slots(repo=repo, machine="host-1") == 2
     assert store.count_active_slots(
-        repo=repo, machine="host-1", reject_labels=["recipe:reviewer"]
+        repo=repo,
+        machine="host-1",
+        reject_labels=["recipe:reviewer"],
+        allow_owner="declared:worker-pools:general-task-worker",
     ) == 1
+
+    # Restart regression: if a lane already owns a STARTED V2 task whose label is later added
+    # to --reject-label across a restart, mixed_v2_reconciler MUST still discover and settle
+    # that owned task (and drain its cleanup upon completion) while refusing new rejected claims!
+    db2 = tmp_path / "restart_owned.db"
+    TaskQueue(db2)
+    store2 = TaskStoreV2(db2)
+    owned_sid = "declared:worker-pools:general-task-worker"
+    t_owned = store2.create_task(
+        repo=repo, prompt="Owned prior work", labels=["recipe:reviewer"], now=200.0
+    ).task
+    t_new_rejected = store2.create_task(
+        repo=repo, prompt="New rejected work", labels=["review-lane", "recipe:reviewer"], now=201.0
+    ).task
+    claimed_owned = store2.claim_next(owned_sid, repo=repo, now=202.0)
+    assert claimed_owned is not None and claimed_owned.id == t_owned.id
+    store2.attach_session(t_owned.id, bridge_session_id="sid-owned-1", worktree_id="wt-owned-1", now=203.0)
+    store2.start_task(t_owned.id, owned_sid, now=204.0)
+    bridge2 = _SharedDbFakeBridge()
+    bridge2.sessions["sid-owned-1"] = "running"
+    workspaces2 = _FakeWorkspaces()
+
+    def _patched_create_2(**kwargs: Any) -> Any:
+        kwargs["bridge"] = bridge2
+        kwargs["workspaces"] = workspaces2
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _patched_create_2)
+    assert has_retained_v2_work(
+        db2, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=owned_sid, machine="host-1"
+    ) is True
+
+    # While t_owned is STARTED, restarted lane monitors it (no new claim of t_new_rejected).
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db2, override_file=tmp_path / "ov2.json", machine="host-1"
+    ) as (reconcile_2, _gate_2):
+        rep_live = reconcile_2()
+        assert rep_live is not None
+        assert rep_live.dispatched == []
+        assert store2.get_task(t_new_rejected.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+
+    # Once t_owned completes, the restarted lane settles its attachment and drains its workspace cleanup.
+    store2.complete_task(t_owned.id, worker=owned_sid, result={"ok": True}, now=210.0)
+    assert has_retained_v2_work(
+        db2, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=owned_sid, machine="host-1"
+    ) is True
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db2, override_file=tmp_path / "ov2.json", machine="host-1"
+    ) as (reconcile_3, _gate_3):
+        rep_done = reconcile_3()
+        assert rep_done is not None
+        assert rep_done.dispatched == []
+        assert rep_done.cleaned_attachments == [t_owned.id]
+    assert store2.active_attachment(t_owned.id) is None
+    assert store2.list_workspace_cleanups(repo=repo) == []
+    assert store2.get_task(t_new_rejected.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
+    store2.close()
     store.close()
 

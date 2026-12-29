@@ -888,14 +888,14 @@ class TaskStoreV2(
         repo: str | None = None,
         target: str | None = None,
         machine: str | None = None,
-        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None, allow_owner: str | None = None,
         exclude_attached: bool = False,
         only_v2_managed: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
         ts = time.time() if now is None else float(now)
-        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:

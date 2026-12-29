@@ -607,6 +607,7 @@ class _StoreLifecycleMixin:
         machine: str | None = None,
         labels: Sequence[str] | None = None,
         reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
         supervisor_id: str | None = None,
         now: float | None = None,
     ) -> list[TaskRecordV2]:
@@ -616,7 +617,7 @@ class _StoreLifecycleMixin:
 
         ts = time.time() if now is None else float(now)
         label_sql, label_params = build_label_filter_sql(
-            labels, reject_labels=reject_labels, table_alias="tasks"
+            labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
         )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")

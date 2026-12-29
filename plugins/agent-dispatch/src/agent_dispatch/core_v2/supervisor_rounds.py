@@ -88,6 +88,7 @@ class _SupervisorRoundsMixin:
             machine=sup._machine,
             labels=sup._labels,
             reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
         ):
             try:
                 if known_sid is not None:
@@ -140,6 +141,7 @@ class _SupervisorRoundsMixin:
                 machine=sup._machine,
                 labels=sup._labels,
                 reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ):
                 try:
                     if sup._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
@@ -154,6 +156,7 @@ class _SupervisorRoundsMixin:
                 machine=sup._machine,
                 labels=sup._labels,
                 reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ):
                 try:
                     if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):

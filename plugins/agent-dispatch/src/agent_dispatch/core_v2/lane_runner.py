@@ -591,6 +591,10 @@ def mixed_v2_reconciler(
             else (getattr(args, "machine", None) or resolve_machine())
         )
     )
+    supervisor_id = (
+        getattr(args, "supervisor_id", None)
+        or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
+    )
     candidate_scopes: list[list[str] | None] = (
         [[lbl] for lbl in raw_labels if lbl not in reject_set] if raw_labels else [None]
     )
@@ -602,6 +606,7 @@ def mixed_v2_reconciler(
             repo=canonical_repo,
             labels=scope,
             reject_labels=raw_reject_labels or None,
+            owner=supervisor_id,
             machine=eff_machine,
         )
     ]
@@ -619,10 +624,6 @@ def mixed_v2_reconciler(
         label for label in (getattr(args, "idle_nudge_exempt_label", None) or []) if label
     ]
     exempt_set = set(exempt_labels)
-    supervisor_id = (
-        getattr(args, "supervisor_id", None)
-        or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
-    )
     target_agent = getattr(args, "headless_agent", None) or "task-worker"
     max_concurrent = max(1, int(getattr(args, "max_concurrent", 1) or 1))
     raw_max_attempts = getattr(args, "max_attempts", 3)
@@ -667,6 +668,7 @@ def mixed_v2_reconciler(
                 machine=eff_machine,
                 labels=raw_labels or None,
                 reject_labels=raw_reject_labels or None,
+                allow_owner=supervisor_id,
                 match_any_label=len(raw_labels) > 1,
             )
         )
