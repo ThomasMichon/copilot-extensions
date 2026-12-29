@@ -1199,3 +1199,148 @@ def test_keyed_workspace_retry_pins_sender_and_reply_to_after_lookup_recovery(
     assert len(tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id='live-ws-1'")) == 1
 
 
+def test_specialized_uuid_send_binds_exact_session_and_refuses_rollover(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    now = time.time()
+    tmp_db.register_live_session(
+        UUID_A, machine="local-box", cwd="/workspace", worktree_id="wt-a", repo="demo",
+        branch="dev", pid=42, role=None, process_started_at=now - 60, now=now,
+    )
+    tmp_db.execute_write("UPDATE live_sessions SET cli_mode=1 WHERE session_id=?", (UUID_A,))
+    client = BridgeClient("http://fixture", token="fixture")
+    seen_posts: list[dict[str, Any]] = []
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        if method == "POST":
+            seen_posts.append(dict(body or {}))
+            # Roll over UUID_A -> UUID_B right before enqueue.
+            assert tmp_db.register_live_session(
+                UUID_B, machine="local-box", cwd="/workspace", worktree_id="wt-a", repo="demo",
+                branch="dev", pid=42, role=None, process_started_at=now - 60, now=now + 1,
+            ) == "live"
+            assert tmp_db.get_live_session(UUID_A)["session_id"] == UUID_B
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "heads up", "--notify"])
+    assert exc.value.code == 69
+    out = json.loads(capsys.readouterr().out)
+    assert out["outcome"] == "refused_unavailable"
+    assert len(seen_posts) == 1
+    assert seen_posts[0]["exact_session"] is True
+    assert seen_posts[0]["expected_session_id"] == UUID_A
+    assert tmp_db.execute_read("SELECT * FROM live_messages") == []
+
+
+def test_keyed_legacy_selector_managed_uuid_deduplicates_after_lost_response(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    session_manager: Any,
+    tmp_db: Any,
+    mock_acp_client: Any,
+) -> None:
+    from agent_bridge.routes.sessions import router as sessions_router
+
+    prepare = importlib.import_module("tests.test_native_bound_prompt").prepare
+    _isolate_unmanaged(monkeypatch)
+    prepare(session_manager, tmp_db, mock_acp_client)
+    mock_acp_client.is_running = False
+    tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id='bridge-a'", (UUID_A,))
+    app = FastAPI()
+    app.state.session_manager = session_manager
+    app.include_router(sessions_router)
+    http = TestClient(app)
+
+    client = BridgeClient("http://fixture", token="fixture")
+    attempt = 0
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        nonlocal attempt
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {
+                    "bridge_uuid_resolution": 1,
+                    "durable_managed_messages": 1,
+                },
+            }
+        response = http.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        result = response.json()
+        if method == "POST":
+            attempt += 1
+            if attempt == 1:
+                raise BridgeClientError(500, "lost response after commit")
+        return result
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "submit_prompt",
+        lambda *_a, **_k: pytest.fail("keyed managed UUID send must not call unkeyed submit_prompt"),
+    )
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(
+                UUID_A, machine="local-box", project="demo", registered=False, managed_id="bridge-a",
+            ),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as first_exc:
+        cli.main([
+            "--json", "send", UUID_A, "managed retry", "--legacy-selector", "--key", "mgd-uuid-k1",
+        ])
+    assert first_exc.value.code == 70
+    capsys.readouterr()
+
+    cli.main([
+        "--json", "send", UUID_A, "managed retry", "--legacy-selector", "--key", "mgd-uuid-k1",
+    ])
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["outcome"] == "duplicate"
+    assert len(tmp_db.execute_read("SELECT * FROM pending_prompts")) == 1
+
+
+

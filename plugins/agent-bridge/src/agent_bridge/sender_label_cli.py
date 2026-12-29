@@ -223,7 +223,19 @@ def send_bare_uuid_specialized(
                 file=sys.stderr,
             )
             sys.exit(2)
-        deliver_live(client, args, registered, prompt)
+        bound = argparse.Namespace(**vars(args))
+        bound.expected_session_id = registered
+        bound.exact_session = True
+        args._bridge_send_identity = {
+            "session_id": native,
+            "managed_session_id": None,
+            "registered_session_id": registered,
+        }
+        try:
+            deliver_live(client, bound, registered, prompt)
+        finally:
+            if getattr(bound, "idempotency_key", None) is not None:
+                args.idempotency_key = bound.idempotency_key
         return
 
     if getattr(args, "wait_delivery", False):
@@ -244,6 +256,32 @@ def send_bare_uuid_specialized(
                 target=target,
                 error="managed bare-UUID targets do not support live-inbox delivery flags",
             )
+        if getattr(args, "idempotency_key", None) is not None or getattr(args, "idem_key", None) is not None:
+            from .bridge_send_cli import _unknown
+            from .client import BridgeClientError, BridgeConnectionError
+            from .managed_message_cli import send as send_managed
+            import http.client
+            import json
+
+            args._bridge_send_identity = {
+                "session_id": native,
+                "managed_session_id": managed,
+                "registered_session_id": None,
+            }
+            try:
+                send_managed(client, args, managed, native, prompt)
+            except SendRefused:
+                raise
+            except (
+                BridgeClientError,
+                BridgeConnectionError,
+                OSError,
+                http.client.HTTPException,
+                UnicodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                _unknown(exc)
+            return
         core._submit_and_stream(
             client, args, managed, prompt, caller_id=core._caller_id_for(args),
         )

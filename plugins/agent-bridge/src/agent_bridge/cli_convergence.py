@@ -440,10 +440,14 @@ def _select_send_admission_identity(
                     "bridge_row": dict(bridge_info),
                     "resolved_host": resolved_host,
                 }
-                if (
-                    not bridge_info.get("managed_session_id")
-                    and bridge_info.get("registered_session_id") == bridge_info["session_id"]
-                ):
+                uses_registered_inbox = (
+                    bridge_info.get("registered_session_id") == bridge_info["session_id"]
+                    and (
+                        not bridge_info.get("managed_session_id")
+                        or (not bool(routing.get("bridge_enabled")) and not resolved_host)
+                    )
+                )
+                if uses_registered_inbox:
                     _pin_live_inbox_fields(
                         identity, args, core, client, include_reply_to=not resolved_host,
                     )
