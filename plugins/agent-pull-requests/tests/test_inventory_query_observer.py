@@ -291,15 +291,43 @@ def test_repeated_unknown_inventory_exhausts_recovery_slots_without_losing_evide
     assert len(set(recovery_ids)) == 64
     assert [r["pending"] for r in state["recoveries"]] == pending_tokens[:64]
     assert {r["disposition"] for r in state["recoveries"]} == {"outcome-unknown"}
+
+    # Past cooldown on the 65th unknown inventory, automatic stale-pending recovery
+    # archives all 64 prior receipts to generation 1 and restores 63 active slots.
+    from agent_pull_requests import snapshot_batch_recovery as recovery
     clock[0] += 301
-    for _ in range(2):
-        assert cycle()["observed"] == 0
-        assert control["queries"] == 65 and not control["snapshots"]
-        assert batch() == state
-        assert projection.query(identity.key, expires_at=int(clock[0]) + 60)["inventory"]["error"] == (
-            "native-admission-recovery-capacity"
-        )
-        clock[0] += 300
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 65 and not control["snapshots"]
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    archived = json.loads((tmp_path / recovery.RECOVERY_ARCHIVE_FILE).read_bytes())
+    assert [r["pending"] for r in archived["recoveries"]] == pending_tokens[:64]
+    after_rotate = batch()
+    assert [r["pending"] for r in after_rotate["recoveries"]] == [pending_tokens[64]]
+    assert projection.query(identity.key, expires_at=int(clock[0]) + 60)["inventory"]["error"] == (
+        "native-admission-recovery-cooldown"
+    )
+    coverage, = owner.passive_view.coverage(expires_at=int(clock[0]) + 60, checkpoint=None)
+    assert coverage["snapshot_recovery_slots_remaining"] == 63
+
+    # Even once MAX_ARCHIVE_GENERATIONS is reached, automatic recovery slides the
+    # bounded archive window to generation 2, prunes superseded generation 1, and
+    # restores observation after backoff without manual intervention.
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 1)
+    clock[0] += 60
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 66 and not control["snapshots"]
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 66 and not control["snapshots"]
+    assert not (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).exists()
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
+    assert projection.query(
+        identity.key, expires_at=int(clock[0]) + 60,
+    )["inventory"]["error"] == "native-admission-recovery-cooldown"
+    clock[0] += 60
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 67 and not control["snapshots"]
 
 
 @pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])
