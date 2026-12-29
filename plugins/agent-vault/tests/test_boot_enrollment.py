@@ -15,7 +15,7 @@ import pytest
 
 from agent_procutil._short_runtime_slot import short_runtime_name
 from agent_vault import boot_enrollment as boot
-from agent_vault import cli, config, configuration
+from agent_vault import cli, config, configuration, source_start
 from agent_vault._peer_launch import _vault_service_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux user systemd enrollment")
@@ -256,10 +256,16 @@ def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
 ) -> None:
     suite = tmp_path / ".copilot-extensions"
     root = suite / "apps/agent-vault"
-    slot = root / "versions" / short_runtime_name("1.2+fixture")
+    version = "1.2+fixture"
+    slot = root / "versions" / short_runtime_name(version)
     prefix = slot / ".venv"
     prefix.mkdir(parents=True)
     (suite / "install-footprint").write_text("new\n")
+    (root / "current-version").write_text(version + "\n")
+    (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+        "runtime": {"version": version, "root": str(slot)},
+    }))
     (slot / "application.json").write_text(json.dumps({
         "name": "agent-vault", "commands": ["agent-vault"],
         "root_environment": "AGENT_VAULT_HOME", "default_directory": ".agent-vault",
@@ -268,8 +274,10 @@ def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
     renderer = slot / "runtime_application_binstubs.py"
     shutil.copyfile(repo / "libs/installer-engine/runtime_application_binstubs.py", renderer)
     reader = slot / ".runtime-bootstrap/_short_runtime_slot.py"
-    reader.parent.mkdir()
+    shutil.copytree(repo / "libs/versioned-runtime", reader.parent, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copyfile(repo / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py", reader)
+    marker = slot / ".install-complete.json"
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
     generate = runpy.run_path(str(renderer))["global_binstubs"]
     bootstrap = Path(sys.executable).resolve(strict=True)
     monkeypatch.setattr(sys, "_base_executable", str(bootstrap), raising=False)
@@ -287,10 +295,14 @@ def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
         owner_file.chmod(0o644)
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setattr(config, "home_dir", lambda: root)
-    monkeypatch.setattr(boot, "require_selected_slot", lambda: None)
+    monkeypatch.setattr(source_start, "__file__", str(prefix / "site-packages/agent_vault/source_start.py"))
     check_directory = boot._directory
     monkeypatch.setattr(boot, "_directory", lambda _path: None)
     assert boot._selected(tmp_path) == (root, launcher)
+    marker.write_text(json.dumps({"version": "stale", "completed_at": "fixture", "pid": 1}))
+    with pytest.raises(ValueError, match="requires canonical complete construction"):
+        boot._selected(tmp_path)
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
     selector.write_text("not the published reader\n")
     with pytest.raises(ValueError, match="does not match the selected application"):
         boot._selected(tmp_path)
