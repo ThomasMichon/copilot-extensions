@@ -487,9 +487,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 raise
             except Exception as exc:
                 app.state.ready = False
-                app.state.readiness_error = "initialization failed"
+                err_msg = getattr(exc, "readiness_error", None)
+                app.state.readiness_error = err_msg if isinstance(err_msg, str) and err_msg else "initialization failed"
                 app.state.readiness_exception = exc
-                log.error("Background readiness initialization failed", exc_info=True)
+                log.error("Background readiness initialization failed (%s)", app.state.readiness_error, exc_info=True)
                 if not getattr(app.state, "background_readiness", False):
                     return
                 await asyncio.sleep(retry_delay)

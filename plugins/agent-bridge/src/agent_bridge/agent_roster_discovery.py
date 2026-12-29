@@ -121,8 +121,19 @@ class _DiscoveryMixin:
     _discovery_started_at: float | None
     _discovery_ok_at: float | None
     _discovery_ever_ok: bool
+    _last_discovery_result: DiscoveryResult | None = None
     _watchdog_timeout: float
     _freshness_deadline: float
+
+    @property
+    def last_discovery_result(self) -> DiscoveryResult | None:
+        """Most recent recorded discovery outcome for readiness diagnostics."""
+        return self._last_discovery_result
+
+    @property
+    def discovery_in_flight(self) -> bool:
+        """Whether an initial or refresh discovery scan is still running."""
+        return self._discovery_task is not None and not self._discovery_task.done()
 
     if TYPE_CHECKING:
         def _reconcile_namespace_set(self) -> None: ...
@@ -287,7 +298,12 @@ class _DiscoveryMixin:
         :meth:`get_snapshot`'s) could observe "discovery ok, zero known
         namespaces" and wrongly treat readiness as warm before any actual
         namespace has even been discovered yet."""
-        outcome = await _run_in_daemon_thread(self._resolver._scan_provider_report, force=True)
+        try:
+            outcome = await _run_in_daemon_thread(self._resolver._scan_provider_report, force=True)
+        except Exception:
+            if generation == self._discovery_generation:
+                self._last_discovery_result = DiscoveryResult(ok=False, raised=True)
+            raise
         if generation != self._discovery_generation:
             return
         if isinstance(outcome, DiscoveryResult):
@@ -295,6 +311,7 @@ class _DiscoveryMixin:
         else:
             report, start_generation = outcome
             discovery = self._resolver._apply_provider_report(report, start_generation)
+        self._last_discovery_result = discovery
         if discovery.ok:
             self._discovery_ok_at = time.monotonic()
             self._discovery_ever_ok = True
