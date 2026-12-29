@@ -83,6 +83,34 @@ def serialized_status_write() -> Iterator[None]:
         yield
 
 
+def publish_prepared_status(path: Path, document: dict[str, Any]) -> tuple[str, str]:
+    from contextlib import suppress
+    from tempfile import NamedTemporaryFile
+    from agent_procutil._daemon_instance_identity import delete_owned_file, path_identity
+
+    pending: Path | None = None
+    identity: tuple[str, str] | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=path.stem + ".", suffix=".pending",
+            delete=False,
+        ) as stream:
+            pending = Path(stream.name)
+            identity = path_identity(pending)
+            json.dump(document, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            raise RuntimeError("supervisor preparation already has a publisher")
+        os.rename(pending, path)
+        pending = None
+        return identity
+    finally:
+        if pending is not None and identity is not None:
+            with suppress(FileNotFoundError):
+                delete_owned_file(pending, identity)
+
+
 def write_runtime_status(
     scope: str, summary: Any, *, cycle_id: int | None = None,
     started_at: float | None = None,
