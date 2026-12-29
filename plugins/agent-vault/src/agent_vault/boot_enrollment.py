@@ -24,6 +24,7 @@ from .source_start import require_selected_slot
 UNIT = "agent-vault.service"
 BOOT_SCRIPT = "vault-foreground-boot.py"
 _SYSTEMD_TIMEOUT = 30
+_DISTRO_STOP_POLICY = Path("/usr/lib/systemd/user/service.d/10-timeout-abort.conf")
 _HISTORICAL_ENV = frozenset({
     "PYTHONUTF8", "AGENT_VAULT_HOME", "AGENT_VAULT_RUN_DIR", "AGENT_VAULT_CORE_RUN_DIR",
     "AGENT_VAULT_CACHE_DIR", "AGENT_VAULT_SOCKET", "AGENT_VAULT_PID", "AGENT_VAULT_LOG",
@@ -67,32 +68,59 @@ def render_unit(
     )
 
 
-def _read(path: Path) -> bytes:
+def _read(path: Path, *, owner: int | None = None) -> bytes:
     if sys.platform != "linux":
         raise ValueError("Vault boot registration requires Linux")
+    expected_uid = os.getuid() if owner is None else owner
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
-            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
             or info.st_mode & 0o022 or info.st_size > 1 << 20
         ):
             raise ValueError(f"Unverified owner file: {path.name}")
         return stream.read((1 << 20) + 1)
 
 
-def _directory(path: Path) -> None:
+def _directory(path: Path, *, owner: int | None = None) -> None:
     if sys.platform != "linux":
         raise ValueError("Vault boot registration requires Linux")
     if path.resolve() != path:
         raise ValueError("Boot registration directory is redirected")
+    allowed_uids = (0, os.getuid()) if owner is None else (owner,)
     for ancestor in (path, *path.parents):
         if ancestor.exists():
             info = ancestor.stat()
             if (
-                not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                not stat.S_ISDIR(info.st_mode) or info.st_uid not in allowed_uids
                 or info.st_mode & 0o022
             ):
                 raise ValueError("Boot registration directory is not account controlled")
+
+
+def _supported_drop_ins(paths: str) -> bool:
+    if not paths:
+        return True
+    if paths != str(_DISTRO_STOP_POLICY):
+        return False
+    try:
+        _directory(_DISTRO_STOP_POLICY.parent, owner=0)
+        body = _read(_DISTRO_STOP_POLICY, owner=0)
+    except (OSError, ValueError):
+        return False
+    directives = [
+        line for raw in body.splitlines()
+        if (line := raw.strip()) and not line.startswith((b"#", b";"))
+    ]
+    return directives == [b"[Service]", b"TimeoutStopFailureMode=abort"]
+
+
+def _loaded_owned_unit(properties: dict[str, str], path: Path, root: Path, content: bytes) -> bool:
+    return (
+        properties["LoadState"] == "loaded" and properties["FragmentPath"] == str(path)
+        and _supported_drop_ins(properties["DropInPaths"])
+        and Path(properties["WorkingDirectory"]) == root and _read(path) == content
+    )
 
 
 def _selected(home: Path) -> tuple[Path, Path]:
@@ -260,7 +288,7 @@ def _legacy_fingerprint(home: Path, directory: Path) -> str | None:
         return None
     if (
         properties["LoadState"] != "loaded" or properties["FragmentPath"] != str(path)
-        or properties["DropInPaths"] or properties["UnitFileState"] != "disabled"
+        or properties["UnitFileState"] != "disabled" or not _supported_drop_ins(properties["DropInPaths"])
     ):
         raise ValueError("The legacy Vault unit must already be disabled and unambiguous")
     data = _read(path)
@@ -301,7 +329,7 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         before = None
     content = body.encode("utf-8")
     properties = _properties(name)
-    if properties["DropInPaths"] or properties["LoadState"] not in ("loaded", "not-found"):
+    if not _supported_drop_ins(properties["DropInPaths"]) or properties["LoadState"] not in ("loaded", "not-found"):
         raise ValueError("Vault unit has overrides or ambiguous native registration")
     if properties["LoadState"] == "loaded" and (
         before is None or properties["FragmentPath"] != str(path)
@@ -338,11 +366,7 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
             os.link(candidate, path, follow_symlinks=False)
     _native("systemctl", "--user", "daemon-reload")
     properties = _properties(name)
-    if (
-        properties["LoadState"] != "loaded" or properties["FragmentPath"] != str(path)
-        or properties["DropInPaths"] or Path(properties["WorkingDirectory"]) != root
-        or _read(path) != content
-    ):
+    if not _loaded_owned_unit(properties, path, root, content):
         raise ValueError("The user manager did not load the owned Vault boot definition")
     if _legacy_fingerprint(home, directory) != digest:
         raise ValueError("Legacy Vault unit changed before enablement")
@@ -353,8 +377,10 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
     if properties["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)
     link = directory / "default.target.wants" / name
-    if _properties(name)["UnitFileState"] != "enabled" or (
-        not link.is_symlink() or link.resolve(strict=True) != path
+    properties = _properties(name)
+    if (
+        properties["UnitFileState"] != "enabled" or not _loaded_owned_unit(properties, path, root, content)
+        or not link.is_symlink() or link.resolve(strict=True) != path
     ):
         raise ValueError("Vault boot enrollment was not verified in default.target")
     return f"Enabled {name} for future startup (no daemon restart).\n"
