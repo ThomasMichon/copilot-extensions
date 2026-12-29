@@ -8,6 +8,7 @@ directory isolation.
 from __future__ import annotations
 
 import builtins
+from concurrent.futures import Future as _Future
 import contextlib
 import importlib
 import inspect
@@ -193,11 +194,12 @@ def _reject_blocking_special_file(file: Any, deadline: float) -> None:
 
 @contextlib.contextmanager
 def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
-    """Clamp nested subprocess timeouts, sleeps, and special-file opens to ``deadline``."""
+    """Clamp nested subprocess timeouts, sleeps, Future waits, and special-file opens to ``deadline``."""
     orig_run = getattr(_subprocess_mod, "run")
     orig_sleep = time.sleep
     orig_builtin_open = builtins.open
     orig_io_open = io.open
+    orig_future_result = _Future.result
 
     def _clamped_run(*args: Any, **kwargs: Any) -> Any:
         remaining = deadline - time.monotonic()
@@ -223,10 +225,18 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
         _reject_blocking_special_file(file, deadline)
         return orig_io_open(file, *args, **kwargs)
 
+    def _clamped_future_result(self: _Future[Any], timeout: float | None = None) -> Any:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("preflight future wait deadline expired")
+        effective = remaining if timeout is None else min(float(timeout), remaining)
+        return orig_future_result(self, timeout=effective)
+
     setattr(_subprocess_mod, "run", _clamped_run)
     setattr(time, "sleep", _clamped_sleep)
     setattr(builtins, "open", _guarded_open)
     setattr(io, "open", _guarded_open)
+    setattr(_Future, "result", _clamped_future_result)
     try:
         yield
     finally:
@@ -234,6 +244,29 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
         setattr(time, "sleep", orig_sleep)
         setattr(builtins, "open", orig_builtin_open)
         setattr(io, "open", orig_io_open)
+        setattr(_Future, "result", orig_future_result)
+
+
+@contextlib.contextmanager
+def _deadline_cpu_trace(deadline: float) -> Iterator[None]:
+    """Abort runaway CPU-only loops inside preflight scripts when ``deadline`` expires."""
+    prev_trace = sys.gettrace()
+    ticks = 0
+
+    def _trace(frame: Any, event: Any, arg: Any) -> Any:
+        nonlocal ticks
+        ticks += 1
+        if (ticks & 255) == 0 and time.monotonic() > deadline:
+            raise TimeoutError("preflight script CPU deadline expired")
+        if prev_trace is not None:
+            prev_trace(frame, event, arg)
+        return _trace
+
+    sys.settrace(_trace)
+    try:
+        yield
+    finally:
+        sys.settrace(prev_trace)
 
 
 def run_preflight_script(
@@ -256,6 +289,7 @@ def run_preflight_script(
         with (
             isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
             _bounded_blocking_operations(deadline),
+            _deadline_cpu_trace(deadline),
             contextlib.redirect_stdout(stdout_buf),
             contextlib.redirect_stderr(stderr_buf),
         ):
@@ -345,10 +379,38 @@ def runtime_footprint_current(
                     and isinstance(rv, str)
                 ):
                     vrs = importlib.import_module("versioned_runtime_source")
-                    if "on_progress" in inspect.signature(vrs.assembly_hash).parameters:
-                        digest = vrs.assembly_hash(payload, on_progress=_check_deadline)
-                    else:
-                        digest = vrs.assembly_hash(payload)
+                    fp_comp = getattr(runtime, "_runtime_component", None)
+                    fp_mod = fp_comp("versioned_runtime_fingerprint") if callable(fp_comp) else None
+                    orig_tpe = getattr(fp_mod, "ThreadPoolExecutor", None) if fp_mod is not None else None
+                    if fp_mod is not None and orig_tpe is not None:
+                        class _BoundedInlineExecutor:
+                            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                                pass
+
+                            def __enter__(self) -> _BoundedInlineExecutor:
+                                return self
+
+                            def __exit__(self, *_a: Any) -> None:
+                                return None
+
+                            def submit(self, fn: Any, *a: Any, **kw: Any) -> _Future[Any]:
+                                _check_deadline()
+                                fut: _Future[Any] = _Future()
+                                try:
+                                    fut.set_result(fn(*a, **kw))
+                                except BaseException as exc:
+                                    fut.set_exception(exc)
+                                return fut
+
+                        setattr(fp_mod, "ThreadPoolExecutor", _BoundedInlineExecutor)
+                    try:
+                        if "on_progress" in inspect.signature(vrs.assembly_hash).parameters:
+                            digest = vrs.assembly_hash(payload, on_progress=_check_deadline)
+                        else:
+                            digest = vrs.assembly_hash(payload)
+                    finally:
+                        if fp_mod is not None and orig_tpe is not None:
+                            setattr(fp_mod, "ThreadPoolExecutor", orig_tpe)
                     _check_deadline()
                     expected_base = vrs.runtime_version(package, promoted_commit, digest)
                     rv_ok = (

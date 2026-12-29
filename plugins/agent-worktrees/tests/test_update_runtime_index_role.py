@@ -432,3 +432,28 @@ def test_preflight_inprocess_enforces_positive_deadlines_during_reader_hashing_a
         finally:
             setattr(os, "stat", orig_os_stat)
         assert rc_fifo == 1 and out_fifo == ""
+
+    # 5. Non-sleep Future.result() wait and CPU-only infinite loop both abort cleanly at timeout_s.
+    future_script = tmp_path / "wait_future.py"
+    future_script.write_text(
+        "from concurrent.futures import Future\nFuture().result()\nprint('unreachable')\n",
+        encoding="utf-8",
+    )
+    t_fut = time.monotonic()
+    rc_fut, out_fut = _preflight_inprocess.run_preflight_script(
+        future_script, [], cwd=tmp_path, environment={}, timeout_s=0.05,
+    )
+    assert rc_fut == 1 and out_fut == ""
+    assert (time.monotonic() - t_fut) < 1.0
+
+    cpu_script = tmp_path / "spin_cpu.py"
+    cpu_script.write_text(
+        "x = 0\nwhile True:\n    x += 1\n",
+        encoding="utf-8",
+    )
+    t_cpu = time.monotonic()
+    rc_cpu, out_cpu = _preflight_inprocess.run_preflight_script(
+        cpu_script, [], cwd=tmp_path, environment={}, timeout_s=0.05,
+    )
+    assert rc_cpu == 1 and out_cpu == ""
+    assert (time.monotonic() - t_cpu) < 1.0
