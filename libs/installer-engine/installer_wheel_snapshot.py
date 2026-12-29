@@ -5,7 +5,6 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
-import ctypes
 import hashlib
 import json
 import math
@@ -13,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import tempfile
 from types import MappingProxyType, ModuleType
@@ -674,10 +674,6 @@ _FileSig = tuple[int, int, int, int, int, int | None]
 _MUTATED = "Runtime input content changed while freezing inputs"
 
 
-class _WinBasic(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_int64) for n in ("a", "b", "c", "chg")] + [("d", ctypes.c_uint32)]
-
-
 def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
     p = native(src)
     st = Path(p).lstat()
@@ -685,7 +681,7 @@ def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
         raise ValueError(f"Runtime input file is not ordinary: {src}")
     chg: int | None = None
     if sys.platform == "win32":
-        import msvcrt
+        import ctypes, msvcrt
         try:
             fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0))
         except OSError:
@@ -695,9 +691,11 @@ def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
                 f = os.fstat(fd)
                 if not stat.S_ISREG(f.st_mode) or (f.st_size, f.st_mtime_ns, f.st_ino, f.st_dev) != (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev):
                     raise RuntimeError(_MUTATED)
-                bi = _WinBasic()
-                if getattr(ctypes, "windll").kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, ctypes.byref(bi), ctypes.sizeof(bi)) and bi.chg > 0:
-                    chg = int(bi.chg)
+                buf = ctypes.create_string_buffer(40)
+                if getattr(ctypes, "windll").kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, buf, 40):
+                    val = struct.unpack_from("<q", buf.raw, 24)[0]
+                    if val > 0:
+                        chg = int(val)
             finally:
                 os.close(fd)
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, chg)
