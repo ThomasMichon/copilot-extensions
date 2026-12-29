@@ -187,9 +187,10 @@ def finalize_visible_before_registration_handoff(
         entry = held.get(hold_key)
         if entry is None or entry.get("side") != registrations.LEGACY:
             raise ValueError("visible pending registration lacks an exact legacy hold")
+        captured: Mapping[str, Any] = entry
         body = _read(fragment)
 
-        def validate(key: str = hold_key, snapshot: Mapping[str, Any] = entry) -> None:
+        def validate(key: str = hold_key, snapshot: Mapping[str, Any] = captured) -> None:
             if (application_footprints.install_footprint(home) != selected
                     or registrations.read_ledger(home).get(key) != snapshot):
                 raise ValueError("footprint or legacy hold changed before registration handoff")
