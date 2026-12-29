@@ -111,6 +111,11 @@ class _WebSocketFront(Front):
             self.incomplete = mtype == proto.MsgType.DRAIN_INCOMPLETE
         try:
             await self._messages.send(mtype, payload)
+        except asyncio.CancelledError:
+            if terminal:
+                self._terminal_started = False
+                self.incomplete = True
+            raise
         except ConnectionError:
             self.close()
             raise

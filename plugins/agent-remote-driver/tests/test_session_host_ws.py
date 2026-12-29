@@ -485,6 +485,36 @@ async def test_tcp_can_stop_while_ordered_detach_is_waiting_on_stdin(
 
 
 @pytest.mark.asyncio
+async def test_replay_expiry_replaces_a_cancelled_clean_terminal(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, _, support, facts = direct
+    attempted = asyncio.Event()
+    original = WebSocketMessages.send
+    sent: list[protocol.MsgType] = []
+
+    async def send(channel: WebSocketMessages, kind: protocol.MsgType, payload: bytes = b"") -> None:
+        if kind == protocol.MsgType.LIVENESS:
+            attempted.set()
+            await asyncio.Future[None]()
+        await original(channel, kind, payload)
+        sent.append(kind)
+
+    monkeypatch.setattr(WebSocketMessages, "send", send)
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        child.kill()
+        await asyncio.wait_for(attempted.wait(), 1)
+        with pytest.raises(ConnectionError, match="output drain incomplete"):
+            await asyncio.wait_for(anext(client.frames(), None), 1)
+        await asyncio.wait_for(host.wait_child(), 1)
+        assert sent == [protocol.MsgType.ATTACH, protocol.MsgType.HELLO, protocol.MsgType.DRAIN_INCOMPLETE]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_expiry_settlement_during_hello_cannot_overtake_replay(
     direct: Direct, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
