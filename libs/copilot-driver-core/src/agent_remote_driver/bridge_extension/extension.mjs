@@ -200,11 +200,13 @@ export async function activateBridgeExtension({
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
   const HEALTH_CACHE_MS = 60_000;
+  const HEALTH_RETRY_MS = 2_000;
   const CONTROLS_BACKSTOP_MS = 30_000;
   let lastControlsPollAt = 0;
   const shutdownController = typeof AbortController === "function" ? new AbortController() : null;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
+  let healthBackoff = null;
   let eventRegistration = null;
 
   async function getCachedHealth() {
@@ -214,13 +216,19 @@ export async function activateBridgeExtension({
     if (healthCache && healthCache.base === base && now - healthCache.fetchedAt < HEALTH_CACHE_MS) {
       return healthCache.data;
     }
+    if (healthBackoff?.base === base && now < healthBackoff.until) return null;
     if (healthInFlight && healthInFlight.base === base) {
       return healthInFlight.promise;
     }
     const promise = (async () => {
       const data = await bridgeGetJson("/health");
-      if (data && state.base === base) {
-        healthCache = { base, fetchedAt: Date.now(), data };
+      if (state.base === base) {
+        if (data) {
+          healthCache = { base, fetchedAt: Date.now(), data };
+          healthBackoff = null;
+        } else {
+          healthBackoff = { base, until: Date.now() + HEALTH_RETRY_MS };
+        }
       }
       return state.base === base ? data : null;
     })().finally(() => {
@@ -260,6 +268,7 @@ export async function activateBridgeExtension({
     state.token = endpoint.ep.token;
     if (prevBase && state.base && state.base !== prevBase) {
       healthCache = null;
+      healthBackoff = null;
       state.questions.lastEmptyPoll = null;
       state.questions.capability = null;
       scheduleQuestionPoll();
@@ -638,7 +647,7 @@ export async function activateBridgeExtension({
     let wire = await producerWire();
     if (!wire && state.base === originalBase && !state.closing) {
       // No replay was sent: allow a bounded refresh on the original daemon.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_MS));
       if (state.base === originalBase && !state.closing) wire = await producerWire();
     }
     if (!wire || wire.expectedBase !== originalBase || state.closing || state.sessionId !== sid) return false;

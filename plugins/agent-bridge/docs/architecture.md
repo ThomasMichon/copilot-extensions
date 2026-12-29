@@ -522,7 +522,8 @@ contain only `events`). Legacy delivery still represents events but does not
 establish producer-fenced turn evidence. An unavailable handshake defers
 event delivery without downgrading. An address change requires fresh
 selection and registration, not a retry of an attempted POST on another daemon.
-Replay may repeat a failed health read on the original address before sending;
+Failed reads use a short per-address cooldown. Replay may repeat a failed
+health read on the original address before sending;
 once a replay POST has been attempted, the extension does not resend it.
 Only root events with explicit
 SDK timestamps provide positive turn evidence for that exact registration.

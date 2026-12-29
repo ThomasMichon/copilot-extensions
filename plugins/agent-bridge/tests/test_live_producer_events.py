@@ -949,7 +949,7 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
     ("ingress", "kind"),
     [(ingress, kind) for ingress in ("predecessor", "successor")
      for kind in ("tool", "message", "subagent", "held-subagent", "before-admission")]
-    + [("alias", "held-subagent")],
+    + [("alias", "held-subagent"), ("predecessor", "seen-before-admission")],
 )
 def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str, kind: str,
@@ -964,6 +964,9 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
     if kind in {"subagent", "held-subagent"}:
         _send(client, previous, producer, _event("subagent.started", f"{child}-start", 150, agentId=child))
         assert active_live_subagents(previous) == [child]
+    duplicate = _event("assistant.turn_start", "seen-start", 100)
+    if kind == "seen-before-admission":
+        _send(client, previous, producer, duplicate)
     _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
     preparing, write_fold, committed = Event(), Event(), Event()
     original = store.ingest
@@ -996,7 +999,7 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
         return result
 
     monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_before_fold)
-    if kind == "before-admission":
+    if kind in {"before-admission", "seen-before-admission"}:
         monkeypatch.setattr(live_backfill, "ingest", race_before_admission)
     elif kind == "held-subagent":
         monkeypatch.setattr(live_backfill, "ingest", race_after_hold)
@@ -1015,12 +1018,17 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
                 if kind in {"subagent", "held-subagent"}
                 else _event("assistant.message", "racing-message", 300, data={"content": "working"})
                 if kind == "message"
+                else duplicate if kind == "seen-before-admission"
                 else _event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})
             )
             landed = await api.post(f"{source}/events", json={
                 "producer": producer, "events": [event],
             })
             assert (await fold).is_success
+            if kind == "seen-before-admission":
+                assert landed.status_code == 409
+                assert (await api.get(target)).json()["turn_state"] == "idle"
+                return
             if kind == "before-admission":
                 assert landed.status_code == 409
                 assert (await api.get(target)).json()["turn_state"] is None

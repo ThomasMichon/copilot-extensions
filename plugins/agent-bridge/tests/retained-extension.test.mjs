@@ -218,8 +218,8 @@ async function load(selected, version = 50, {
     setInterval: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; },
     clearInterval: () => {},
     setTimeout: (fn, ms) => {
-      if (historyProbeFailure && ms === 100) {
-        replayProbeRetry = fn;
+      if (historyProbeFailure && ms > 0) {
+        replayProbeRetry = () => { now += ms; fn(); };
         return { unref() {} };
       }
       if (ms !== 0) return setTimeout(fn, ms);
@@ -412,6 +412,7 @@ async function load(selected, version = 50, {
     publishBridge: () => { bridgeReady = true; },
     publishRetained: () => { compatibleReady = true; now += 60_000; },
     setHealthProbe: (mode) => { healthProbeMode = mode; now += 60_001; },
+    advanceClock: (ms) => { now += ms; },
     runReplayProbeRetry: () => replayProbeRetry?.(),
     rename: (sid) => { session.sessionId = sid; nativeId = sid; },
   };
@@ -822,6 +823,28 @@ for (const mode of ["fail", "move"]) {
     }
   });
 }
+
+test("failed health results back off sequential flush attempts without discarding queued work", async () => {
+  const f = await load(undefined, 50);
+  const flush = f.timers.find((timer) => timer.ms === 1_000);
+  f.setHealthProbe("fail");
+  f.handlers[0]({
+    id: "queued-backoff", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+    timestamp: "2026-01-01T00:00:00.125Z",
+  });
+  const before = f.calls.filter((call) => call.route === "/health").length;
+  flush.fn();
+  await settle();
+  f.advanceClock(1_000);
+  flush.fn();
+  await settle();
+  assert.equal(f.calls.filter((call) => call.route === "/health").length, before + 1);
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events")).length, 0);
+  f.setHealthProbe(null);
+  flush.fn();
+  await settle();
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events"))[0].body.events[0].id, "queued-backoff");
+});
 
 test("accepted empty or deduplicated replay still completes with zero ingested events", async () => {
   const f = await load("1", 50, {
