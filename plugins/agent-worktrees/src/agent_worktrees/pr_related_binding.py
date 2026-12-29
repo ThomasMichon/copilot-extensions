@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .config import Config, PRConfig, RepoConfig
 
 
 def parse_repository(value: object) -> str:
@@ -15,7 +18,10 @@ def parse_repository(value: object) -> str:
     return value
 
 
-def remember_checkout_free_pr(bindings, name, machine_repo, related_pr):
+def remember_checkout_free_pr(
+    bindings: dict[str, PRConfig], name: str,
+    machine_repo: dict[str, Any], related_pr: dict[str, Any],
+) -> None:
     from . import config as cfg
     if "pr" in machine_repo:
         raw = cfg._deep_merge({"pr": related_pr}, machine_repo)
@@ -25,16 +31,20 @@ def remember_checkout_free_pr(bindings, name, machine_repo, related_pr):
 def control_plane_pr_map(*, strict: bool = False) -> dict[str, dict[str, Any]]:
     """Share discovery only within an explicitly scoped config acquisition."""
     from . import config as cfg
+    from .config_acquisition import owner_call
+    from .config_cache import memoize_in_scope
 
-    return cfg.memoize_in_scope(
-        cfg.config_acquisition.owner_call,
+    return memoize_in_scope(
+        owner_call,
         cfg._control_plane_related_pr_map, cfg._CONTROL_PLANE_PR_OWNER,
         source="control-plane-related-pr",
         **({"strict": True} if strict else {}),
     )
 
 
-def resolve_related_binding(config, repo_slug, *, include_control_plane=True):
+def resolve_related_binding(
+    config: Config, repo_slug: str, *, include_control_plane: bool = True,
+) -> tuple[RepoConfig | None, str, str]:
     from . import config as cfg
     entries = control_plane_pr_map() if include_control_plane else {}
     targets = dict(config.repos)
@@ -42,8 +52,9 @@ def resolve_related_binding(config, repo_slug, *, include_control_plane=True):
         name: cfg.RepoConfig(anchor="", worktree_root="", default_branch="", pr=pr)
         for name, pr in getattr(config, "checkout_free_pr", {}).items()
     })
-    matches = [(name, value) for name, value in targets.items()
-               if value.pr.repository == repo_slug]
+    matches: list[tuple[str, RepoConfig | dict[str, Any]]] = [
+        (name, value) for name, value in targets.items() if value.pr.repository == repo_slug
+    ]
     matches.extend((name, raw) for name, raw in entries.items() if name not in targets
                    and parse_repository(raw.get("repository", "")) == repo_slug)
     if len(matches) > 1:
