@@ -602,3 +602,41 @@ def test_project_refresh_refuses_acknowledgement_when_custom_managed_mux_cache_i
         assert mux_map_pr["wt-custom"].exists is True
     finally:
         rt.shutdown()
+
+
+def test_project_refresh_rejects_on_corrupt_tracking_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_worktrees import sessions
+
+    rt, _wake = _runtime(tmp_path)
+    try:
+        tracking_dir = tmp_path / "tracking"
+        tracking_dir.mkdir()
+        # Corrupt YAML tracking record that tracking.list_records() would silently skip.
+        (tracking_dir / "broken-0001.yaml").write_text("::: [unclosed yaml\n", encoding="utf-8")
+
+        req_id = "5" * 32
+        payload: dict[str, Any] = {
+            "contract_version": 1,
+            "project": "demo",
+            "include_missing": False,
+            "project_refresh_id": req_id,
+        }
+        assert rt.handle(payload)["error"]["code"] == "unready"
+
+        monkeypatch.setattr(aw_cfg, "tracking_dir", lambda _p: tracking_dir)
+        monkeypatch.setattr(aw_cfg, "project_dir", lambda _p: tmp_path)
+        monkeypatch.setattr(aw_cfg, "load_config", lambda *_a, **_kw: SimpleNamespace(default_repo=SimpleNamespace(anchor=tmp_path)))
+        monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _r: sessions.SessionContext())
+        monkeypatch.setattr(sessions, "mux_status_for_display", lambda _ids: {})
+
+        producer._publish_active_project(rt, "demo", allow_incremental=False, sweep_mode="full")
+        res = rt.handle(payload)
+        assert res["ok"] is False
+        assert res["error"]["code"] == "refresh-unavailable"
+        assert "tracking read failed" in res["error"]["message"]
+    finally:
+        rt.shutdown()

@@ -390,3 +390,37 @@ async def test_source_binding_change_clears_negative_project_refresh_verdict_wit
         assert cache.get_all()["local"][0].id == "new-cli-wt"
     finally:
         await cache.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "legacy_payload",
+    [
+        json.dumps({"worktrees": [{"id": "legacy-wt"}]}),
+        json.dumps([{"id": "bare-wt"}]),
+    ],
+)
+async def test_project_refresh_retry_rejects_non_projection_legacy_responses(
+    monkeypatch: pytest.MonkeyPatch, legacy_payload: str,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample")},
+        inventory_sources={},
+    )
+    cache._resolver = resolver
+
+    async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str, str]:
+        if "--current" in args and "--refresh" in args:
+            return legacy_payload, ""
+        return json.dumps(_envelope(worktree_id="cached", age=1.0, include_receipt=False)), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        result = await cache.refresh_live()
+        assert result["outcome"] == "partial"
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] == "source-refresh-unsupported"
+        assert "local" not in cache._project_refresh_sources
+        assert "local" in cache._project_refresh_unsupported
+    finally:
+        await cache.stop()

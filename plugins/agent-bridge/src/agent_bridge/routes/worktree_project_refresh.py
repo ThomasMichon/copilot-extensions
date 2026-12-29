@@ -113,6 +113,18 @@ async def run_project_refresh_source(
             raise error_cls("source-refresh-unsupported")
         raise error_cls("source-read-failed")
     try:
+        doc = json.loads(proj_raw)
+    except json.JSONDecodeError:
+        raise error_cls("source-malformed") from None
+    if not (
+        isinstance(doc, dict)
+        and type(doc.get("contract_version")) is int
+        and doc["contract_version"] == 1
+        and isinstance(doc.get("projection"), dict)
+    ):
+        on_unsupported()
+        raise error_cls("source-refresh-unsupported")
+    try:
         observed = observe(proj_raw)
     except Exception as err:
         if isinstance(err, error_cls) and str(err) == "source-refresh-unsupported":

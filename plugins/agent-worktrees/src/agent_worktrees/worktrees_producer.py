@@ -482,11 +482,19 @@ def _publish_active_project(
     with worktrees_refresh.project_refresh_scope(runtime.refreshes, project, now=collected_from) as project_refresh_ids:
         with config_cache.cached_load_config_scope():
             tracking_dir = cfg.tracking_dir(project)
-            records = (
-                tracking.list_records(tracking_dir, copy_records=False)
-                if tracking.list_records is _DEFAULT_LIST_RECORDS
-                else tracking.list_records(tracking_dir)
-            )
+            if project_refresh_ids and tracking.list_records is _DEFAULT_LIST_RECORDS:
+                try:
+                    records = worktrees_refresh.list_records_strict(tracking_dir)
+                except Exception as exc:
+                    runtime.refreshes.reject_project_many(project_refresh_ids, f"Project-refresh tracking read failed: {exc}")
+                    project_refresh_ids.clear()
+                    records = tracking.list_records(tracking_dir, copy_records=False)
+            else:
+                records = (
+                    tracking.list_records(tracking_dir, copy_records=False)
+                    if tracking.list_records is _DEFAULT_LIST_RECORDS
+                    else tracking.list_records(tracking_dir)
+                )
             snapshot = runtime.incremental.get(project) if hasattr(runtime, "incremental") else None
             inc_allowed = allow_incremental is not False and sweep_mode != "full" and not project_refresh_ids
             if inc_allowed and snapshot is not None:

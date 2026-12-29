@@ -338,6 +338,36 @@ def project_refresh_scope(
         raise
 
 
+def list_records_strict(tracking_path: Any) -> list[Any]:
+    """Enumerate and load every tracking YAML strictly, raising on directory or record errors."""
+    import os
+    from pathlib import Path
+
+    from . import tracking
+
+    root = Path(tracking_path)
+    if not root.exists():
+        return []
+    entries: list[Path] = []
+    with os.scandir(root) as it:
+        for entry in it:
+            if entry.name.endswith(".yaml") and entry.is_file():
+                entries.append(Path(entry.path))
+    entries.sort(key=lambda p: p.name)
+    records: list[Any] = []
+    reporting_context = None
+    default_loader = getattr(tracking.load_record, "__module__", "").endswith(".tracking")
+    for yaml_file in entries:
+        rec = (
+            tracking.load_record(yaml_file, copy_result=False, reporting_context=reporting_context)
+            if default_loader
+            else tracking.load_record(yaml_file, copy_result=False)
+        )
+        reporting_context = rec._reporting_context
+        records.append(rec)
+    return records
+
+
 def attach_refresh_receipt(
     result: _Document,
     point_receipt: _Document | None,
