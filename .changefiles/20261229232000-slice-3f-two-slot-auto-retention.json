@@ -2,7 +2,7 @@
   "comment": "Automatically prune retired unreferenced application version slots beyond current-version and last-known-good during post-update maintenance while preserving dev slots, active leases, durable references, and live processes.",
   "changes": [
     {
-      "component": "worktree-manager",
+      "plugin": "worktree-manager",
       "type": "patch"
     }
   ]
