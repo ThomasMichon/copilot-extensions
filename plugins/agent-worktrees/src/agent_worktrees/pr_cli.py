@@ -893,9 +893,16 @@ def cmd_pr_research_dispatch(argv: list[str]) -> int:
         base = (args.host or getattr(prcfg, "api_base", "") or "").strip()
         branch = args.default_branch or repo_cfg.default_branch or ""
         tok = args.token if args.token is not None else account_token_for_slug(args.repo, prcfg)
-        policy = provider.get_repo_policy(
-            args.repo, default_branch=branch, api_base=base, token=tok
-        )
+        from .providers.github import GitHubProvider
+
+        if isinstance(provider, GitHubProvider):
+            policy = provider.get_repo_policy(
+                args.repo, default_branch=branch, api_base=base, token=tok, retry_transient=True,
+            )
+        else:
+            policy = provider.get_repo_policy(
+                args.repo, default_branch=branch, api_base=base, token=tok,
+            )
     except ProviderError as exc:
         output.err(f"pr-research: {exc}")
         return 1
