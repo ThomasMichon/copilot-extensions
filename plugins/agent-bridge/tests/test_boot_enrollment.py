@@ -26,6 +26,7 @@ class Manager:
     calls: list[tuple[str, ...]] = field(default_factory=list)
     legacy_state: str = "disabled"
     enabled: bool = False
+    drop_ins: str = ""
 
     def native(self, *args: str) -> str:
         self.calls.append(args)
@@ -38,7 +39,8 @@ class Manager:
             return (
                 f"LoadState={'loaded' if loaded else 'not-found'}\n"
                 f"UnitFileState={unit_state}\n"
-                f"FragmentPath={self.path if loaded else ''}\nDropInPaths=\n"
+                f"FragmentPath={self.path if loaded else ''}\n"
+                f"DropInPaths={self.drop_ins if loaded else ''}\n"
                 f"WorkingDirectory={str(self.root) if loaded else ''}\n"
             )
         if args[2] == "enable":
@@ -80,6 +82,69 @@ def test_preview_is_read_only_and_enrollment_never_activates_a_service(manager: 
     assert manager.enabled
     assert {call[2] for call in manager.calls} == {"show", "verify", "daemon-reload", "enable"}
     assert [call[-1] for call in manager.calls if call[2] == "enable"] == [manager.path.name]
+
+
+_VENDOR_DROP_IN = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+_STOP_POLICY = b"# Distribution service policy\n[Service]\nTimeoutStopFailureMode=abort\n"
+
+
+def _mock_vendor_policy(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, *, root_owned: bool = True,
+) -> None:
+    read_owner_file = boot._owner_file
+
+    def read(path: Path, *, owner: int | None = None) -> bytes:
+        if path == Path(_VENDOR_DROP_IN):
+            assert owner == 0
+            if not root_owned:
+                raise ValueError("Unverified distributor file")
+            return body
+        return read_owner_file(path)
+
+    monkeypatch.setattr(boot, "_owner_file", read)
+    monkeypatch.setattr(boot, "_check_path", lambda path, **_kwargs: None)
+
+
+@pytest.mark.parametrize("already_loaded", [False, True])
+def test_enrollment_accepts_only_the_distribution_stop_policy(
+    manager: Manager, monkeypatch: pytest.MonkeyPatch, already_loaded: bool,
+) -> None:
+    manager.drop_ins = _VENDOR_DROP_IN
+    _mock_vendor_policy(monkeypatch, _STOP_POLICY)
+    body = boot.enroll(dry_run=True)
+    if already_loaded:
+        manager.path.parent.mkdir(parents=True)
+        manager.path.write_text(body)
+        manager.path.chmod(0o644)
+        assert boot.enroll(dry_run=True) == body
+    assert "no daemon restart" in boot.enroll(dry_run=False)
+    assert manager.path.read_text() == body
+    assert manager.enabled
+    assert any(call[0] == "systemd-analyze" for call in manager.calls) == (not already_loaded)
+
+
+@pytest.mark.parametrize(
+    ("listed", "body", "root_owned"),
+    [
+        (_VENDOR_DROP_IN, _STOP_POLICY + b"WorkingDirectory=/foreign\n", True),
+        (_VENDOR_DROP_IN, _STOP_POLICY, False),
+        (_VENDOR_DROP_IN + " /etc/systemd/user/agent-bridge.service.d/foreign.conf", _STOP_POLICY, True),
+        ("/etc/systemd/user/service.d/10-timeout-abort.conf", _STOP_POLICY, True),
+    ],
+)
+def test_enrollment_refuses_unverified_drop_ins_before_enablement(
+    manager: Manager, monkeypatch: pytest.MonkeyPatch, listed: str, body: bytes, root_owned: bool,
+) -> None:
+    preview = boot.enroll(dry_run=True)
+    manager.path.parent.mkdir(parents=True)
+    manager.path.write_text(preview)
+    manager.path.chmod(0o644)
+    manager.drop_ins = listed
+    _mock_vendor_policy(monkeypatch, body, root_owned=root_owned)
+    with pytest.raises(ValueError, match="overrides"):
+        boot.enroll(dry_run=False)
+    assert not manager.enabled and all(call[2] == "show" for call in manager.calls)
+    assert manager.path.read_text() == preview
 
 
 def test_refuses_enablement_if_selection_changes_during_reload(
