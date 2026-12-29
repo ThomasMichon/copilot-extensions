@@ -121,11 +121,11 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
         name = adapter.FriendlyName or ""
         alias = name.casefold()
         base, _, suffix = alias.rpartition(" ")
-        verified_suffix = (
+        known_alias = alias in _WSL_ALIASES or (
             base in _WSL_ALIASES and re.fullmatch(r"[1-9][0-9]*", suffix) is not None
-            and _HYPER_V_DESCRIPTION.fullmatch((adapter.Description or "").casefold()) is not None
         )
-        if alias not in _WSL_ALIASES and not verified_suffix:
+        hyper_v = _HYPER_V_DESCRIPTION.fullmatch((adapter.Description or "").casefold()) is not None
+        if not (known_alias and hyper_v):
             if unrecognized is None and alias.startswith("vethernet (wsl"):
                 unrecognized = name
             continue

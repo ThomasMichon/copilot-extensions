@@ -63,7 +63,10 @@ def test_bind_fails_closed_when_matching_adapter_has_no_usable_ipv4(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     wildcard, address = _unicast("0.0.0.0")  # noqa: S104 -- invalid observed address, never bound
-    adapter = native._Adapter(FriendlyName="vEthernet (WSL)", FirstUnicastAddress=ctypes.pointer(wildcard))
+    adapter = native._Adapter(
+        FriendlyName="vEthernet (WSL)", Description="Hyper-V Virtual Ethernet Adapter",
+        FirstUnicastAddress=ctypes.pointer(wildcard),
+    )
     result = native._find_wsl_ipv4(ctypes.pointer(adapter))
     assert result == (True, None)
     monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
@@ -84,15 +87,21 @@ def test_native_failure_is_not_treated_as_an_absent_adapter(
 
 
 @pytest.mark.parametrize(("alias", "description"), [
+    ("vEthernet (WSL)", "Ethernet device"),
+    ("vEthernet (WSL (Hyper-V firewall))", "Ethernet device"),
     ("vEthernet (WSL) 2", "Ethernet device"),
     ("vEthernet (WSL-NAT)", "Hyper-V Virtual Ethernet Adapter"),
 ])
 def test_unrecognized_wsl_alias_is_not_treated_as_absent(alias: str, description: str) -> None:
-    adapter = native._Adapter(FriendlyName=alias, Description=description)
+    lan, sockaddr = _unicast("192.0.2.4")
+    adapter = native._Adapter(
+        FriendlyName=alias, Description=description, FirstUnicastAddress=ctypes.pointer(lan),
+    )
     with pytest.raises(native.WslAdapterError) as error:
         native._find_wsl_ipv4(ctypes.pointer(adapter))
     assert alias in str(error.value)
     assert "AGENT_DISPATCH_HOST" in str(error.value)
+    del sockaddr
 
 
 def test_lan_only_scan_does_not_supply_a_nat_bind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
