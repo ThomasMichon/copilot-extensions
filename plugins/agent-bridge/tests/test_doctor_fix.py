@@ -331,8 +331,226 @@ def test_cmd_doctor_fix_json_emits_removed_and_exits_zero_when_clean(
     config_cli._cmd_doctor(args)
     payload = json.loads(capsys.readouterr().out)
     assert payload["fixed"] is True
+    assert payload["dry_run"] is False
     assert payload["removed"] == [str(stale_cs)]
     assert payload["cold_store_removed"] == []
     assert payload["findings"] == []
     assert payload["cold_store_findings"] == []
     assert payload["active"] == ["codespace"]
+
+
+def test_doctor_fix_preserves_inactive_identity_mismatch_without_live_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dropin_registry import Finding
+
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    broken_cs = tmp_path / "broken-plugins" / "agent-codespaces"
+    broken_cs_shim = _make_shim(
+        broken_cs / "bin" / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    )
+    cs_dropin = prov_dir / "agent-codespaces.json"
+    cs_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "plugin_root": str(broken_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(broken_cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    broken_log = tmp_path / "broken-plugins" / "agent-logger"
+    broken_log_shim = _make_shim(
+        broken_log / "bin" / ("agent-logger.cmd" if os.name == "nt" else "agent-logger")
+    )
+    log_dropin = cold_dir / "agent-logger.json"
+    log_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": "agent-logger@copilot-extensions",
+            "plugin_root": str(broken_log.resolve()),
+            "capability": "session-fetch",
+            "command": [str(broken_log_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    inactive_activation = ActivationReport(
+        authority=ScanAuthority.COMPLETE,
+        decisions={
+            "agent-codespaces@copilot-extensions": EntryDecision.inactive(
+                Finding(
+                    registry="plugin-activation",
+                    entry=str(broken_cs),
+                    status="inactive",
+                    reason="identity-mismatch",
+                    detail="plugin.json name mismatch",
+                )
+            ),
+            "agent-logger@copilot-extensions": EntryDecision.inactive(
+                Finding(
+                    registry="plugin-activation",
+                    entry=str(broken_log),
+                    status="inactive",
+                    reason="identity-mismatch",
+                    detail="plugin.json name mismatch",
+                )
+            ),
+        },
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+
+    result = prune_stale_provider_dropins(activation_resolver=lambda **_: inactive_activation)
+
+    assert result.providers_removed == ()
+    assert result.cold_store_removed == ()
+    assert cs_dropin.exists()
+    assert log_dropin.exists()
+
+
+def test_doctor_fix_skips_candidate_replaced_between_collection_and_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    live_cs = tmp_path / "main-marketplace" / "plugins" / "agent-codespaces"
+    cs_source, _, _ = _make_plugin(
+        live_cs,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    old_cs = tmp_path / "installed-plugins" / "agent-codespaces"
+    old_cs_shim = _make_shim(
+        old_cs / "bin" / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    )
+    dropin = prov_dir / "agent-codespaces.json"
+    dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(old_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(old_cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    replacement_payload = json.dumps({
+        "schema_version": 0,
+        "namespace": "codespace",
+        "command": [str(old_cs_shim)],
+        "description": "concurrently replaced standalone",
+    })
+
+    def replace_atomically() -> None:
+        tmp_file = prov_dir / ".agent-codespaces.json.tmp"
+        tmp_file.write_text(replacement_payload, encoding="utf-8")
+        os.replace(tmp_file, dropin)
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+
+    activation = _activation([(cs_source, live_cs)])
+    result = prune_stale_provider_dropins(
+        activation_resolver=lambda **_: activation,
+        before_unlink=replace_atomically,
+    )
+
+    assert result.providers_removed == ()
+    assert dropin.exists()
+    assert dropin.read_text(encoding="utf-8") == replacement_payload
+
+
+def test_doctor_fix_dry_run_previews_without_deleting_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from agent_bridge import config_cli, doctor_remediation
+
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    live_cs = tmp_path / "main-marketplace" / "plugins" / "agent-codespaces"
+    cs_source, _, _ = _make_plugin(
+        live_cs,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    old_cs = tmp_path / "installed-plugins" / "agent-codespaces"
+    old_cs_shim = _make_shim(
+        old_cs / "bin" / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    )
+    stale_cs = prov_dir / "agent-codespaces.json"
+    stale_cs.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(old_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(old_cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    activation = _activation([(cs_source, live_cs)])
+    monkeypatch.setattr(
+        doctor_remediation, "resolve_active_plugins", lambda **_: activation,
+    )
+
+    args = argparse.Namespace(json=True, fix=True, dry_run=True)
+    with pytest.raises(SystemExit) as exc_info:
+        config_cli._cmd_doctor(args)
+    assert exc_info.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fixed"] is False
+    assert payload["dry_run"] is True
+    assert payload["removed"] == []
+    assert payload["would_remove"] == [str(stale_cs)]
+    assert stale_cs.exists()
