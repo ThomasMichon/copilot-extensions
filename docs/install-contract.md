@@ -4714,8 +4714,12 @@ replace protocol stdout or native process ownership.
 Module and runtime reconciliation also reserve private, per-app caller
 attempts. Non-Worktrees installers are not given a producer identity by this
 reservation. On the Windows runtime path, the caller collects at most 4 KiB
-per stream before presentation. It retains recognized phase labels and a
-redacted stderr log from complete lines; it does not archive opaque stdout.
+per stream before presentation, plus the last 4 KiB of stderr. It retains
+recognized phase labels and a redacted stderr log from complete lines.
+For a failed or interrupted launch that exceeds the stderr prefix, it also
+retains a separate redacted stderr tail from complete lines. It treats the
+first tail record as a possible continuation of an omitted credential line.
+The caller does not archive opaque stdout.
 This evidence is not an
 installer-owned log or proof that the installer entered. The terminal record
 keeps relay exit, native installer exit observed before cleanup, and a matched

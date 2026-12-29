@@ -75,6 +75,45 @@ def test_module_failure_records_redacted_caller_evidence(
     assert "xxxx" not in stderr
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_module_failure_retains_complete_terminal_stderr_after_noisy_prefix(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    clipped_header = "ization:\nsynthetic-tail-credential\n"
+    terminal = "Successor ready; startup completion failed\nincomplete record"
+    padding = "x" * (4096 - len(clipped_header) - len(terminal) - 1)
+    stderr_tail = f"Author{clipped_header}{padding}\n{terminal}"
+    program = (
+        "import sys\n"
+        "print('Source wheel phase: phase=retention state=starting', flush=True)\n"
+        "sys.stderr.write('retention started\\n' + 'install progress\\n'*500)\n"
+        f"sys.stderr.write({stderr_tail!r})\n"
+        f"sys.exit({exit_code})\n"
+    )
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c", program],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert result.rc == exit_code
+    assert result.diagnostics is not None
+    directory = Path(result.diagnostics["directory"])
+    caller = result.diagnostics["caller_output"]
+    assert caller["phases"]["stdout"] == {"phase": "retention", "state": "starting"}
+    assert "Successor ready" not in (directory / "caller-stderr.log").read_text(encoding="utf-8")
+    if exit_code:
+        stderr = (directory / caller["stderr_tail_log"]).read_text(encoding="utf-8")
+        assert "Successor ready; startup completion failed" in stderr
+        assert "synthetic-tail-credential" not in stderr
+        assert "incomplete record" not in stderr
+    else:
+        assert "stderr_tail_log" not in caller
+        assert not (directory / "caller-stderr-tail.log").exists()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
 @pytest.mark.parametrize("require_tree_exit", [False, True])
 def test_receiptless_relay_exit_does_not_invent_an_installer_exit(

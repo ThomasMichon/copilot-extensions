@@ -318,29 +318,31 @@ _CALLER_PHASE = re.compile(
 )
 
 
-def _caller_output(directory: Path, prefix: Mapping[str, bytes]) -> dict[str, Any]:
+def _caller_output(directory: Path, prefix: Mapping[str, bytes], *, failed: bool) -> dict[str, Any]:
     result: dict[str, Any] = {"status": "available" if any(prefix.values()) else "empty", "phases": {}}
-    for channel in ("stdout", "stderr"):
+    for channel in ("stdout", "stderr", "stderr_tail") if failed else ("stdout", "stderr"):
         data = prefix.get(channel, b"")
-        if len(data) > 4096 or (data and not data.endswith(b"\n")):
-            raise ValueError("caller output is not a bounded complete-line prefix")
-        matches = list(_CALLER_PHASE.finditer(data))
-        if matches:
+        if not data:
+            continue
+        if len(data) > 4096 or not data.endswith(b"\n"):
+            raise ValueError("caller output is not bounded complete-line evidence")
+        if channel != "stderr_tail" and (matches := list(_CALLER_PHASE.finditer(data))):
             phase, state = matches[-1].groups()
-            result["phases"][channel] = {
-                "phase": phase.decode("ascii"), "state": state.decode("ascii"),
-            }
-    stderr = prefix.get("stderr", b"")
-    if stderr:
+            result["phases"][channel] = {"phase": phase.decode("ascii"), "state": state.decode("ascii")}
+        if channel == "stdout":
+            continue
         redact = _redactor()
         lines: list[str] = []
         records = Lines(lambda text: lines.append(_safe(redact, text)))
-        records.feed(stderr.decode("utf-8", errors="replace"))
+        tail = channel == "stderr_tail"
+        if tail:
+            records.line("Authorization:")  # The omitted prefix may end in a credential header.
+        records.feed(data.decode("utf-8", errors="replace"))
         records.finish()
-        path = directory / "caller-stderr.log"
-        with os.fdopen(files().open_file(path, create=True), "w", encoding="utf-8") as handle:
+        name = "caller-stderr-tail.log" if tail else "caller-stderr.log"
+        with os.fdopen(files().open_file(directory / name, create=True), "w", encoding="utf-8") as handle:
             handle.write("\n".join(lines)[:4096] + "\n")
-        result["stderr_log"] = path.name
+        result["stderr_tail_log" if tail else "stderr_log"] = name
     return result
 
 
@@ -364,12 +366,11 @@ def complete_launch(
     )
     if output_prefix is not None:
         try:
-            result["caller_output"] = _caller_output(directory, output_prefix)
+            failed = outcome != "returned" or native_exit not in (None, 0)
+            result["caller_output"] = _caller_output(directory, output_prefix, failed=failed)
         except Exception:
             result["caller_output"] = {"status": "missing"}
-    _record(directory / "launch-result.json", {
-        **result, "finished": datetime.now(timezone.utc).isoformat(),
-    })
+    _record(directory / "launch-result.json", {**result, "finished": datetime.now(timezone.utc).isoformat()})
     return result
 
 
