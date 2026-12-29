@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import open_connection as open_fixture_tcp
 from collections.abc import AsyncIterator, Awaitable
 import json
 from pathlib import Path
@@ -327,6 +328,68 @@ async def test_buffered_write_burst_gives_healthy_child_a_turn(direct: Direct) -
                 break
             await asyncio.sleep(.005)
         assert child.writes == payloads
+
+
+@pytest.mark.asyncio
+async def test_same_host_preserves_tcp_order_during_ws_opt_in(
+    direct: Direct, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child, host, _, support, facts = direct
+    client = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await client.attach()
+        child.stdout.feed_data(b"one\n")
+        assert await asyncio.wait_for(anext(client.frames()), 1) == (1, b"one\n")
+        assert await client.detach(reapable=False) == "input-unconfirmed"
+    finally:
+        await client.close()
+    await _released(host)
+    began, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def drain() -> None:
+        began.set()
+        await release.wait()
+        drained.set()
+
+    monkeypatch.setattr(child, "drain", drain)
+    reader, writer = await open_fixture_tcp("127.0.0.1", facts["port"])
+    try:
+        await protocol.write_message(writer, protocol.MsgType.ATTACH, protocol.pack_attach(0, facts["nonce"].encode()))
+        assert (await asyncio.wait_for(protocol.read_message(reader), 1))[0] == protocol.MsgType.HELLO
+        assert (await asyncio.wait_for(protocol.read_message(reader), 1))[0] == protocol.MsgType.FRAME
+        await protocol.write_message(writer, protocol.MsgType.WRITE, b"one input\n")
+        await asyncio.wait_for(began.wait(), 1)
+        writer.write(
+            protocol.encode(protocol.MsgType.WRITE, b"two input\n")
+            + protocol.encode(protocol.MsgType.DETACH, protocol.pack_flag(False))
+            + protocol.encode(protocol.MsgType.ACK, protocol.pack_u64(1)),
+        )
+        await writer.drain()
+        # The legacy TCP front must wait for its already-received writes.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(reader.read(1), .15)
+        release.set()
+        await asyncio.wait_for(drained.wait(), 1)
+        await _released(host)
+        assert child.writes == [b"one input\n", b"two input\n"]
+        assert child.returncode is None and host.ack_cursor == 0
+    finally:
+        release.set()
+        writer.close()
+        await writer.wait_closed()
+    final = await connect_receiving_host(support, facts, transport="acp.v1")
+    try:
+        await final.attach()
+        assert await asyncio.wait_for(anext(final.frames()), 1) == (1, b"one\n")
+        assert not child.stdout.at_eof() and host.buffered_seqs == [1]
+        child.returncode = 0
+        child.done.set()
+        with pytest.raises(ConnectionError, match="output drain incomplete"):
+            await asyncio.wait_for(anext(final.frames(), None), 1)
+        await asyncio.wait_for(host.wait_child(), 1)
+        assert host.child_exit_code == 0 and not child.stdout.at_eof()
+    finally:
+        await final.close()
 
 
 @pytest.mark.asyncio

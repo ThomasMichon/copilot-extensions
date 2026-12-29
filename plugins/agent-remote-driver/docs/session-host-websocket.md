@@ -55,8 +55,13 @@ DETACH requests a bounded disconnect and returns `input-unconfirmed`.
 Queued input might have reached the child pipe or been cancelled when the
 controller disconnected. No close code or terminal message confirms that
 input, and it is never replayed automatically.
-Clients may select `tcp-frame` explicitly
-for older receivers; a refused or malformed upgrade never triggers fallback.
+The same Host's TCP controller retains its ordered write-and-drain behavior:
+enabling WS does not apply the WS input queue to TCP. The opt-in replay
+controller checks for exact child exit independently of stdout EOF; an open
+stdout pipe can consume the bounded drain interval but cannot report a clean
+terminal result. This check adds no process or connection. Clients may select
+`tcp-frame` explicitly for older receivers; a refused or malformed upgrade
+never triggers fallback.
 
 The default compact zipapp remains a dependency-free TCP receiving export.
 `build_session_host_bundle(websocket=True)` is an opt-in receiver containing the

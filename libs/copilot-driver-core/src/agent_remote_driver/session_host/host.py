@@ -534,7 +534,7 @@ class SessionHost:
         await self._serve_front(front)
 
     async def _serve_front(self, front: Front) -> None:
-        writes = proto.ChildWritePump(self._on_write) if self._replay_window is not None else None
+        writes = proto.ChildWritePump(self._on_write) if front.queued_writes and self._replay_window is not None else None
         try:
             await self._safe_send(
                 front, proto.MsgType.HELLO,
@@ -918,6 +918,10 @@ class SessionHost:
                     self._shutdown_watch = asyncio.create_task(self._shutdown.watch())
                     self._shutdown.supervise(self._reader_task, "reader")
                     self._shutdown.supervise(self._shutdown_watch, "watch")
+                elif self._replay_window is not None:
+                    self._shutdown_watch = asyncio.create_task(
+                        self._replay_window.watch_child_exit(self._reader_task, lambda: self.child_alive),
+                    )
                 await self._server.start_serving()
                 return int(self._server.sockets[0].getsockname()[1])
         except BaseException:

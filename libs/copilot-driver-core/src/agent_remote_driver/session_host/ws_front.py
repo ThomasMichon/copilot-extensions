@@ -90,6 +90,7 @@ class _PlainMessages:
 
 
 class _WebSocketFront(Front):
+    queued_writes = True
     def __init__(self, channel: MessageChannel) -> None:
         super().__init__(self)
         self._messages = channel

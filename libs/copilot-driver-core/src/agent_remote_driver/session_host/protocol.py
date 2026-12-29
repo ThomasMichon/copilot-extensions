@@ -206,6 +206,7 @@ class AcpFrontProtocol(asyncio.StreamReaderProtocol):
 
 
 class Front:
+    queued_writes = False
     def __init__(self, channel: MessageChannel, next_seq: int = 0) -> None:
         self.channel = channel
         self.next_seq = next_seq
@@ -273,6 +274,13 @@ class ReplayWindow:
                 self.begin_stop(asyncio.current_task())
             with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                 await asyncio.wait_for(self.available.wait(), .05)
+
+    async def watch_child_exit(self, reader: asyncio.Task[None], child_alive: Callable[[], bool]) -> None:
+        # The asyncio Process can report exit before its wait() settles stdout.
+        while not reader.done() and child_alive():
+            await asyncio.wait((reader,), timeout=.2)
+        if not child_alive():
+            self.begin_stop(reader)
 
     def begin_stop(self, reader: asyncio.Task[None] | None) -> None:
         if self._drain_timer is None and reader is not None and not reader.done():
