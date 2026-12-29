@@ -1436,29 +1436,28 @@ are unchanged.
   that authorizes another launch or cleanup.
   A fresh frontend checks the receipt before launch, and
   a failed write still refuses admission without discarding custody. A bridge
-  exit before the receipt can be persisted in that double-failure window drops the
-  in-memory custody, and that is a residual limitation. The Host runs with
-  the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
-  sweep finds a Host that has no index record. That Host and its child keep
-  running until they are stopped manually.
+  exit before the receipt can be persisted drops the in-memory custody.
+  For a new hosted startup the pipe below still bounds the Host's pre-handoff
+  lifetime. Older launches without the pipe retain the existing limitation:
+  no sweep finds a Host with no index record.
 - **Startup handoff.** The original launcher owns a private, one-way pipe to
   the new local Host. The index writer requires both creation pins, durably
   publishes a retirement-only record, writes the commitment byte, then
   publishes the adoptable record under the same lock. Losing the launcher
   before the byte closes the writer and invokes the Host's bounded
   owner-stop path, including its own POSIX process group when it leads one.
-  A direct child exit does not discard that decision while the launcher
-  still owns the pipe. An already-admitted Host stop never waits for that
-  writer to close. This works even when neither the index record nor cleanup
+  If the child exits before commitment, the Host still drains its surviving
+  tree without waiting for the writer to close. This works even when neither the index record nor cleanup
   hold could be written. The final atomic replacement makes the byte-committed
   record adoptable. An error after replacement can leave that record visible even
   if the final flush did not confirm; a crash can also leave the earlier
   retirement-only row. After the byte is sent, an interrupted or unconfirmed
   registration detaches without competing with recovery: the index holds
   either an adoptable launch or a retirement obligation. The child never
-  inherits the pipe. Active startup recovery claims the exact observed record
-  before scheduling retirement of a failed first handoff without an ACP ID;
-  it neither adopts the failed session nor claims a replacement. A published
+  inherits the pipe. Startup recovery and the periodic sweep use the same
+  retirement owner for a failed first handoff without an ACP ID. It claims the
+  exact observed record on the index writer under the lifecycle lock, then
+  retires only that launch. It neither adopts the failed session nor claims a replacement. A published
   handoff with usable session metadata keeps ordinary `acp` survival. This
   is not a process census, a frontend stop signal, or proof that teardown
   has finished; existing retirement and native identity rules still apply.

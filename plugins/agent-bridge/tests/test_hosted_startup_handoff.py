@@ -292,7 +292,9 @@ async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
             asyncio.get_running_loop()
         if swapped:
             index.register(replacement)
-        return original_claim(*args, **kwargs)
+        claimed = original_claim(*args, **kwargs)
+        assert isinstance(claimed, HostRecord)
+        return claimed
 
     monkeypatch.setattr(manager, "_prune_dead_hosts", lambda: None)
     monkeypatch.setattr(manager, "_live_host_records", scan)
