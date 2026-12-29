@@ -168,6 +168,7 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
     "after_wait", [
         "permit", "generation", "operator", "unit", "expiry", "staged-release", "between-reads",
         "standing-marker", "during-inspection", "first-observation", "open-race",
+        "first-release-gap", "first-no-completion",
     ],
 )
 def test_finite_maintenance_wait_and_exact_readmission(
@@ -227,6 +228,9 @@ def test_finite_maintenance_wait_and_exact_readmission(
     def inspect(**kwargs: object) -> object:
         if (after_wait, clock) in {("during-inspection", 31), ("first-observation", 0)}:
             release_records()
+        elif after_wait in {"first-release-gap", "first-no-completion"} and clock == 0:
+            notice_path.unlink()
+            marker.unlink()
         return inspect_maintenance(**kwargs)
 
     def sleep(delay: float) -> None:
@@ -234,6 +238,11 @@ def test_finite_maintenance_wait_and_exact_readmission(
         assert not starts
         waits.append(delay)
         clock += delay
+        if after_wait in {"first-release-gap", "first-no-completion"}:
+            assert not marker.exists()
+            if after_wait == "first-release-gap" and len(waits) == 2:
+                notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+            return
         if after_wait in {
             "between-reads", "standing-marker", "during-inspection", "first-observation",
             "open-race",
@@ -279,8 +288,14 @@ def test_finite_maintenance_wait_and_exact_readmission(
         lambda: None if after_wait == "unit" else native._scoped_names(root, "alpha")[1],
     )
     retry_cases = {"between-reads", "during-inspection", "first-observation", "open-race"}
-    admitted = after_wait in retry_cases | {"permit", "staged-release"}
+    admitted = after_wait in retry_cases | {"permit", "staged-release", "first-release-gap"}
     assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (0 if admitted else 78)
+    if after_wait == "first-release-gap":
+        assert waits == [0.1, 0.1] and starts == [True]
+        return
+    if after_wait == "first-no-completion":
+        assert sum(waits) == pytest.approx(3.0) and not starts
+        return
     if after_wait == "standing-marker":
         assert waits == [1, 2, 4, 8, 16] and marker.is_file() and not starts
         return

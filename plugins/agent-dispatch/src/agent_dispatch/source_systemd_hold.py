@@ -302,9 +302,14 @@ def await_release(
             continue
         if snapshot_requires_notice:
             observed_owner = current.maintenance or completion
-            if observed_owner is None or (
-                snapshot_owner is not None and snapshot_owner != observed_owner
-            ):
+            if observed_owner is None:
+                # The Manager publishes completion after unlinking both files.
+                # Absence never authorizes admission after a changing snapshot.
+                if retry_deadline is None or (remaining := retry_deadline - clock()) <= 0:
+                    raise ValueError("unconfirmed maintenance release")
+                sleep(min(0.1, remaining))
+                continue
+            if snapshot_owner is not None and snapshot_owner != observed_owner:
                 raise ValueError("unconfirmed maintenance release")
         snapshot_requires_notice, snapshot_owner, retry_deadline = False, None, None
         if (
