@@ -313,7 +313,13 @@ def _sender_repo() -> str | None:
     return _worktrees_get("project")
 
 
+_UNSET_CALLER = object()
+
+
 def _caller_id_for(args: argparse.Namespace) -> str | None:
+    pinned = getattr(args, "_pinned_caller_id", _UNSET_CALLER)
+    if pinned is not _UNSET_CALLER:
+        return cast(str | None, pinned)
     explicit = getattr(args, "caller", None)
     if explicit:
         return cast(str, explicit)

@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from typing import Any, cast
+import uuid
 
 _SAFE_SENDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")
 _DISALLOWED_SENDER_CHARS = re.compile(r"[^A-Za-z0-9._:@-]+")
@@ -282,8 +283,17 @@ def send_bare_uuid_specialized(
             ) as exc:
                 _unknown(exc)
             return
+        bound = argparse.Namespace(**vars(args))
+        bound.expected_native_session_id = native
+        bound.no_resume = True
+        bound.idempotency_key = uuid.uuid4().hex
+        args._bridge_send_identity = {
+            "session_id": native,
+            "managed_session_id": managed,
+            "registered_session_id": None,
+        }
         core._submit_and_stream(
-            client, args, managed, prompt, caller_id=core._caller_id_for(args),
+            client, bound, managed, prompt, caller_id=core._caller_id_for(args),
         )
         return
 

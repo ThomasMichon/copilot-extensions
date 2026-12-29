@@ -451,6 +451,11 @@ def _select_send_admission_identity(
                     _pin_live_inbox_fields(
                         identity, args, core, client, include_reply_to=not resolved_host,
                     )
+                else:
+                    caller_fn = getattr(core, "_caller_id_for", None)
+                    identity["effective_caller_id"] = (
+                        caller_fn(args) if callable(caller_fn) else getattr(args, "caller", None)
+                    )
                 return identity
             return None
         with contextlib.suppress(Exception):
@@ -535,6 +540,8 @@ def _bind_args_to_admission_identity(
         bound._pinned_bridge_row = dict(identity["bridge_row"])
         if "resolved_host" in identity:
             bound._pinned_resolved_host = identity.get("resolved_host")
+        if "effective_caller_id" in identity:
+            bound._pinned_caller_id = identity.get("effective_caller_id")
     elif kind == "live_session" and isinstance(identity.get("session_id"), str):
         sid = identity["session_id"]
         caller_exp = identity.get("expected_session_id")
@@ -656,9 +663,11 @@ def run_converged_send(
     from .session_targeting_cli import _resolve_prompt
 
     if is_bare_uuid(str(getattr(args, "target", "") or "")):
-        verify_custody = getattr(core, "_verify_caller_custody", None)
-        if callable(verify_custody):
-            verify_custody()
+        if not getattr(args, "_custody_verified", False):
+            verify_custody = getattr(core, "_verify_caller_custody", None)
+            if callable(verify_custody):
+                verify_custody()
+            args._custody_verified = True
 
     routing = _effective_send_routing(args, core)
     prompt = _resolve_prompt(args, required=True)

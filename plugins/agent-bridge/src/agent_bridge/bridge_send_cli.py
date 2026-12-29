@@ -116,9 +116,11 @@ def resolve_send_target(
 
     host = getattr(args, "host", None)
     if _is_bare_uuid(args.target):
-        verify_custody = getattr(core, "_verify_caller_custody", None)
-        if callable(verify_custody):
-            verify_custody()
+        if not getattr(args, "_custody_verified", False):
+            verify_custody = getattr(core, "_verify_caller_custody", None)
+            if callable(verify_custody):
+                verify_custody()
+            args._custody_verified = True
         explicit_project = (
             None
             if getattr(args, "all_projects", False)

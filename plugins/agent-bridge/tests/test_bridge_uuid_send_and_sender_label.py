@@ -1622,5 +1622,175 @@ def test_legacy_fallback_detects_local_host_without_local_field_and_revalidates_
     assert expired.value.detail["reason"] == "bridge_inventory_incomplete"
 
 
+def test_unkeyed_legacy_selector_managed_uuid_refuses_rollover(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    session_manager: Any,
+    tmp_db: Any,
+    mock_acp_client: Any,
+) -> None:
+    from agent_bridge.routes.sessions import router as sessions_router
+
+    prepare = importlib.import_module("tests.test_native_bound_prompt").prepare
+    _isolate_unmanaged(monkeypatch)
+    session = prepare(session_manager, tmp_db, mock_acp_client)
+    mock_acp_client.is_running = False
+    tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id='bridge-a'", (UUID_A,))
+    session.acp_session_id = UUID_B  # Rolled over to UUID_B before admission.
+    tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id='bridge-a'", (UUID_B,))
+    app = FastAPI()
+    app.state.session_manager = session_manager
+    app.include_router(sessions_router)
+    http = TestClient(app)
+
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {
+                    "bridge_uuid_resolution": 1,
+                    "native_send_no_resume": 1,
+                },
+            }
+        response = http.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "submit_prompt",
+        lambda *_a, **_k: pytest.fail("unkeyed managed UUID send must use native-bound no-resume admission"),
+    )
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(
+                UUID_A, machine="local-box", project="demo", registered=False, managed_id="bridge-a",
+            ),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "no rollover", "--legacy-selector"])
+    assert exc.value.code == 69
+    out = json.loads(capsys.readouterr().out)
+    assert out["reason"] == "expected_native_mismatch"
+    assert session.turn_count == 0
+
+
+def test_keyed_managed_uuid_pins_caller_id_and_checks_custody_once_per_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    session_manager: Any,
+    tmp_db: Any,
+    mock_acp_client: Any,
+) -> None:
+    from agent_bridge import provider_process
+    from agent_bridge.routes.sessions import router as sessions_router
+
+    prepare = importlib.import_module("tests.test_native_bound_prompt").prepare
+    _isolate_unmanaged(monkeypatch)
+    prepare(session_manager, tmp_db, mock_acp_client)
+    mock_acp_client.is_running = False
+    tmp_db.execute_write("UPDATE sessions SET acp_session_id=? WHERE id='bridge-a'", (UUID_A,))
+    app = FastAPI()
+    app.state.session_manager = session_manager
+    app.include_router(sessions_router)
+    http = TestClient(app)
+
+    client = BridgeClient("http://fixture", token="fixture")
+    attempt = 0
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        nonlocal attempt
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {
+                    "bridge_uuid_resolution": 1,
+                    "durable_managed_messages": 1,
+                },
+            }
+        response = http.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        result = response.json()
+        if method == "POST":
+            attempt += 1
+            if attempt == 1:
+                raise BridgeClientError(500, "lost response after commit")
+        return result
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(
+                UUID_A, machine="local-box", project="demo", registered=False, managed_id="bridge-a",
+            ),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    custody_calls = 0
+    orig_custody = cli._verify_caller_custody
+
+    def counting_custody() -> str | None:
+        nonlocal custody_calls
+        custody_calls += 1
+        return orig_custody()
+
+    monkeypatch.setattr(cli, "_verify_caller_custody", counting_custody)
+
+    # Attempt 1: worktree lookup times out -> commits with caller_id=None, loses response.
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(
+        provider_process,
+        "run_captured",
+        lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=argv, timeout=8)),
+    )
+    with pytest.raises(SystemExit) as first_exc:
+        cli.main(["--json", "send", UUID_A, "managed caller retry", "--key", "mgd-caller-k1"])
+    assert first_exc.value.code == 70
+    assert custody_calls == 1
+    capsys.readouterr()
+
+    # Attempt 2: worktree lookup recovers, yet pinned caller_id=None is reused so
+    # duplicate detection returns duplicate instead of managed_message_key_conflict.
+    monkeypatch.setattr(
+        cli,
+        "_worktrees_get",
+        lambda k: "/work/wt-recovered" if k == "worktree-dir" else (
+            "host/demo/wt-recovered" if k == "owner-ref" else None
+        ),
+    )
+    cli.main(["--json", "send", UUID_A, "managed caller retry", "--key", "mgd-caller-k1"])
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["outcome"] == "duplicate"
+    assert custody_calls == 2
+    assert len(tmp_db.execute_read("SELECT * FROM pending_prompts")) == 1
+
+
+
 
 
