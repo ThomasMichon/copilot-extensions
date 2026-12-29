@@ -1,6 +1,0 @@
-{
-  "comment": "Reduce release unit packet cost by copying only AST branches changed during actor fingerprint normalization.",
-  "changes": [
-    {"plugin": "worktree-manager", "type": "patch"}
-  ]
-}

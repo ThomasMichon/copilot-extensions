@@ -1,9 +1,0 @@
-{
-  "comment": "Discover the current branch open pull request when worktree tracking is missing or stale and add a three-line quickstart to top-level --help",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

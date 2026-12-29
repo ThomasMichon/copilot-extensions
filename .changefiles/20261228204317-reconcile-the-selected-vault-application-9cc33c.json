@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile the selected Vault application Linux boot unit without restarting a healthy live Vault.",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

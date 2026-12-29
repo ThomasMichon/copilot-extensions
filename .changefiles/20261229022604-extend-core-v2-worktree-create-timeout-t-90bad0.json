@@ -1,9 +1,0 @@
-{
-  "comment": "Extend core_v2 worktree create timeout to 180s, reconcile rc=3 pending creations, and distinguish pending from terminal allocations",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

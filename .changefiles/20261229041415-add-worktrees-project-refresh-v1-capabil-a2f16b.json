@@ -1,9 +1,0 @@
-{
-  "comment": "Add worktrees-project-refresh-v1 capability and list --json --current --refresh project-wide publication barrier with receipt verification",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add owner-native --reconcile-pending recovery for interrupted keyed worktree creations with per-key live-creator lock",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

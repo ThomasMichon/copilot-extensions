@@ -1,9 +1,0 @@
-{
-  "comment": "Update pyyaml minimum requirement to >=6.0.5.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

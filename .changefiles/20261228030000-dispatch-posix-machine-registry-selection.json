@@ -1,6 +1,0 @@
-{
-  "comment": "Resolve Dispatch installer machine identity from the same selected Worktrees runtime and project registry on POSIX and Windows.",
-  "changes": [
-    {"plugin": "agent-dispatch", "type": "patch"}
-  ]
-}

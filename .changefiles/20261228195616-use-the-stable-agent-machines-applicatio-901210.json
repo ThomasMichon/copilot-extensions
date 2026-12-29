@@ -1,9 +1,0 @@
-{
-  "comment": "Use the stable Agent Machines application directory for Linux self-update services while retaining exact legacy unit adoption.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}
