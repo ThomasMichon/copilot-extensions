@@ -1,0 +1,9 @@
+{
+  "comment": "Add early fast-entry path for namespace-list, version, and acp-model-flags without eagerly importing __main__ (#17733)",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
