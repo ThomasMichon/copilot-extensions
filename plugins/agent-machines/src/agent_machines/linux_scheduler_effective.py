@@ -13,7 +13,7 @@ from .systemd_manager_defaults import ManagerDefaults
 from .systemd_referenced_reader import ReferencedUnit
 from .systemd_service_controls import SERVICE_CONTROL_PROPERTIES, service_control_properties_match
 from .systemd_timer_definition import timer_properties_match_rendered
-from .systemd_unit_definition import unit_properties_match_rendered
+from .systemd_unit_definition import literal_working_directory, unit_properties_match_rendered
 
 
 def _execution(
@@ -35,14 +35,15 @@ def _execution(
     ]
     directories = [line.removeprefix("WorkingDirectory=") for line in body.splitlines()
                    if line.startswith("WorkingDirectory=")]
+    directory = literal_working_directory(directories[0]) if len(directories) == 1 else None
     assignments = [line for line in body.splitlines() if line.startswith("Environment=")]
     path = f"PATH={home / '.local' / 'bin'}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if (
-        len(selected) != 1 or len(directories) != 1
+        len(selected) != 1 or directory is None
         or assignments not in ([], ["Environment=" + tasks._systemd_quote(path)])
     ):
         raise RetirementRefused("canonical execution projection is unsupported")
-    return selected[0], directories[0], (path,) if assignments else ()
+    return selected[0], directory, (path,) if assignments else ()
 
 
 def require_effective_linux_pair(

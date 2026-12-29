@@ -128,6 +128,39 @@ def install(bus: RegistrationBus) -> Any:
     )
 
 
+@pytest.mark.parametrize("old_directory", ["legacy", "foreign"])
+def test_sweep_registration_adopts_only_the_owned_legacy_working_directory(
+    bus: RegistrationBus, monkeypatch: pytest.MonkeyPatch, old_directory: str,
+) -> None:
+    service = bus.directory / bus.names[0]
+    timer = bus.directory / bus.names[1]
+    old_timer = timer.read_bytes()
+    legacy = bus.home / ".agent-machines"
+    application = bus.home / "Runtime % Services" / "apps" / "agent-machines"
+    prefix = application / "versions" / "release" / ".venv"
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(
+        self_update_tasks, "__file__", str(prefix / "site-packages/agent_machines/tasks.py"),
+    )
+
+    if old_directory == "foreign":
+        service.write_text(service.read_text().replace(str(legacy), str(bus.home / "foreign")))
+        with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+            install(bus)
+        assert not any(call.member in {"Reload", "StopUnit", "StartUnit"} for call in bus.calls)
+        return
+
+    assert f"WorkingDirectory={legacy}" in service.read_text().splitlines()
+    result = install(bus)
+    assert result.returncode == 0 and result.changed
+    upgraded = service.read_text().splitlines()
+    assert "WorkingDirectory=" + str(application).replace("%", "%%") in upgraded
+    binstub = bus.home / ".local/bin/agent-machines"
+    assert f"ExecStart={binstub} self-update run --tier sweep" in upgraded
+    assert timer.read_bytes() == old_timer
+    assert bus.stop_count == bus.start_count == 1
+
+
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("present", [False, True])
 def test_registration_loads_the_activation_link_in_its_final_reload(

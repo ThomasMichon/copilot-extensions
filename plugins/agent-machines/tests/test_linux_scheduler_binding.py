@@ -107,11 +107,12 @@ class BindingBus(ReloadBus):
         inherited = fixture_defaults()
         body = self.bodies[name] if name in self.bodies else (self.directory / name).read_text()
         fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+        working_directory = fields.get("WorkingDirectory", "").replace("%%", "%")
         stem = name.rsplit(".", 1)[0]
         if interface == reader._MANAGER + ".Unit":
             values = unit_properties(
                 name=name, description=fields["Description"],
-                directory=fields.get("WorkingDirectory", ""),
+                directory=working_directory,
             )
             values["FragmentPath"] = FrozenVariant("s", str(self.directory / name))
         elif name.endswith(".service"):
@@ -119,7 +120,7 @@ class BindingBus(ReloadBus):
             environment = tuple(shlex.split(fields.get("Environment", "")))
             values = {
                 **service_properties(argv, inherited.service),
-                **execution_properties(inherited.execution, fields["WorkingDirectory"], environment),
+                **execution_properties(inherited.execution, working_directory, environment),
                 **cgroup_properties(inherited.cgroup),
             }
         else:

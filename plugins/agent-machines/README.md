@@ -741,7 +741,10 @@ requested. `self-update install` resolves the declarative `self-update`
 resources first and only attempts Scheduled Task registration for tiers whose
 resolved state is `present`; the registered task/timer invokes the stable
 `agent-machines` binstub so runtime slot cutovers do not strand it on an old
-interpreter. The sweep tier likewise drives the owning repo's `update`
+interpreter. On Linux, an application-footprint install uses the stable
+Agent Machines application directory as the timer's working directory;
+legacy installations keep their existing directory. The sweep tier
+likewise drives the owning repo's `update`
 command, then runs `restore --apply` through the same stable `agent-machines`
 binstub. `restore --apply` reconciles the same task presence
 declaratively, including removing tasks that have since been opted out.
