@@ -36,6 +36,7 @@ from .cleanup_blockers import _closure_blockers, _enrich_reason_with_blockers
 from .retirement_safety import retirement_blocker
 
 SCHEMA = "agent-worktrees.cleanup-preview/v1"
+CAPABILITIES_SCHEMA = "agent-worktrees.cleanup-preview-capabilities/v1"
 VERSION = 1
 
 _PRESERVED_BUCKETS = frozenset({"unused", "conversation", "dirty", "wip"})
@@ -173,7 +174,8 @@ def _gone_branch_merge_status(
             return "unknown", "unable to resolve merge base for missing worktree branch"
 
         changed = git_ops.git(
-            "diff", "-z", "--name-only", mb_sha, branch_ref, cwd=anchor, check=False,
+            "diff", "--no-ext-diff", "--no-textconv", "-z", "--name-only",
+            mb_sha, branch_ref, cwd=anchor, check=False,
         )
         if changed.returncode != 0:
             return "unknown", "unable to inspect changed files for missing worktree branch"
@@ -184,7 +186,8 @@ def _gone_branch_merge_status(
         # Content equivalence (squash-merge): exit 0 = identical, 1 = differs, >1 = error.
         literal_paths = [f":(literal){path}" for path in touched]
         eq = git_ops.git(
-            "diff", "--quiet", upstream, branch_ref, "--", *literal_paths,
+            "diff", "--no-ext-diff", "--no-textconv", "--quiet",
+            upstream, branch_ref, "--", *literal_paths,
             cwd=anchor, check=False,
         )
         if eq.returncode == 0:
@@ -560,9 +563,23 @@ def run_cleanup_preview_json(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
+def run_cleanup_capabilities() -> int:
+    """Emit static read-only cleanup preview capability JSON without config or Git I/O."""
+    output._json_output({
+        "schema": CAPABILITIES_SCHEMA,
+        "version": VERSION,
+        "ok": True,
+        "preview_schema": SCHEMA,
+        "read_only_json_preview": True,
+    })
+    return 0
+
+
 __all__ = [
+    "CAPABILITIES_SCHEMA",
     "SCHEMA",
     "VERSION",
     "build_cleanup_preview_report",
+    "run_cleanup_capabilities",
     "run_cleanup_preview_json",
 ]

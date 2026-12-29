@@ -60,6 +60,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument("--force", action="store_true", help="With --worktree-id: override content checks (never active sessions, open PRs, or held resource obligations)")
     p.add_argument("--automatic", action="store_true", help="With --worktree-id and without --force: preserve dispatch allocations for their owner conclusion")
     p.add_argument("--json", action="store_true", help="With --worktree-id or --paired: emit structured JSON result; otherwise emit a read-only preview report")
+    p.add_argument("--capabilities", action="store_true", help="Emit read-only cleanup preview capability JSON without reading config or running Git")
     p.add_argument("--include-unused", action="store_true", help="Also clean truly-empty worktrees (no commits, zero conversation turns)")
     p.add_argument("--include-conversations", action="store_true", help="Also clean conversation-only worktrees (no commits but the session held turns); implies --include-unused")
     p.add_argument("--reconcile-prs", action="store_true", help="Refresh tracked PR state from the provider before deciding (heals stale 'open' PRs merged externally); requires network + provider credentials")
@@ -402,6 +403,9 @@ def _revalidate_cleanup_safety(
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
+    if getattr(args, "capabilities", False):
+        from . import cleanup_preview_report
+        return cleanup_preview_report.run_cleanup_capabilities()
     from . import paired_cleanup_bulk
 
     try:

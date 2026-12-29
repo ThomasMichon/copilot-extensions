@@ -706,3 +706,46 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
     monkeypatch.setenv("GIT_DIR", str(anchor / ".git"))
     scrubbed_env = {k: v for k, v in os.environ.items() if k != "GIT_DIR"}
     assert git_process._is_partial_clone("git", valueless_repo, env=scrubbed_env) is True
+    monkeypatch.delenv("GIT_DIR", raising=False)
+
+    # 4. textconv filters must NOT mask differing stored blob content or write caches.
+    tc_anchor = tmp_path / "textconv-anchor"
+    _init_git_repo(tc_anchor)
+    (tc_anchor / ".gitattributes").write_text("*.bin diff=const\n", encoding="utf-8")
+    (tc_anchor / "data.bin").write_text("version-a\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tc_anchor, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "base bin"], cwd=tc_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "diff.const.textconv", "echo constant"],
+        cwd=tc_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "diff.const.cachetextconv", "true"],
+        cwd=tc_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "worktree/wt-bin"],
+        cwd=tc_anchor, check=True, capture_output=True,
+    )
+    (tc_anchor / "data.bin").write_text("version-b-different\n", encoding="utf-8")
+    subprocess.run(["git", "add", "data.bin"], cwd=tc_anchor, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "diff bin"], cwd=tc_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "checkout", "main"], cwd=tc_anchor, check=True, capture_output=True)
+    st_bin, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-bin", "main", anchor=str(tc_anchor),
+    )
+    assert st_bin == "unmerged"
+
+    # 5. cleanup --capabilities advertises read_only_json_preview without loading config or Git.
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: pytest.fail("must not load config"))
+    cap_ns = argparse.Namespace(capabilities=True)
+    with output.capture_json_output() as buf:
+        assert cleanup_gc_cli.cmd_cleanup(cap_ns) == 0
+    cap = json.loads(buf.getvalue())
+    assert cap["schema"] == cleanup_preview_report.CAPABILITIES_SCHEMA
+    assert cap["preview_schema"] == cleanup_preview_report.SCHEMA
+    assert cap["read_only_json_preview"] is True
