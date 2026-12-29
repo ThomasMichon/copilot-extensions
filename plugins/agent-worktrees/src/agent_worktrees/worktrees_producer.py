@@ -866,14 +866,16 @@ def _publish_active_project_records(
     if captured_refresh_ids and (not mux_observed or unobserved_mux_ids):
         runtime.refreshes.reject_project_many(captured_refresh_ids, "Project-refresh publication lacks complete mux observations")
         captured_refresh_ids.clear()
-    if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
-        bare_orphan_wts, bare_orphan_sessions = worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
-    else:
-        bare_orphan_wts, bare_orphan_sessions = reclaim.bare_orphan_worktree_ids(), {}
-    if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
-        bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = worktrees_incremental_liveness.collect_bridge_live_observations()
-    else:
-        bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = reclaim.live_bridge_worktrees(), {}, None, frozenset()
+    liveness_ctx = worktrees_incremental_liveness.fresh_liveness_scope() if captured_refresh_ids else contextlib.nullcontext()
+    with liveness_ctx:
+        if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
+            bare_orphan_wts, bare_orphan_sessions = worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
+        else:
+            bare_orphan_wts, bare_orphan_sessions = reclaim.bare_orphan_worktree_ids(), {}
+        if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
+            bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = worktrees_incremental_liveness.collect_bridge_live_observations()
+        else:
+            bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = reclaim.live_bridge_worktrees(), {}, None, frozenset()
     repo = cfg.load_config(cfg.project_dir(project) / "config.yaml", project=project).default_repo
     # Idle records reuse unchanged display observations; point/project refreshes do not.
     reuse = display_observation_memo.tiers(

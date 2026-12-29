@@ -48,6 +48,16 @@ def sweep_liveness_scope() -> Iterator[None]:
         _SWEEP_LIVENESS.reset(token)
 
 
+@contextlib.contextmanager
+def fresh_liveness_scope() -> Iterator[None]:
+    """Isolate a fresh sweep liveness cache for a captured project-refresh batch."""
+    token = _SWEEP_LIVENESS.set(_SweepLivenessCache(bare_orphans_by_project={}))
+    try:
+        yield
+    finally:
+        _SWEEP_LIVENESS.reset(token)
+
+
 def _scan_session_state_dirs(
     cache: _SweepLivenessCache | None,
 ) -> tuple[bool, int | None, tuple[tuple[str, str, os.stat_result | None], ...]] | None:

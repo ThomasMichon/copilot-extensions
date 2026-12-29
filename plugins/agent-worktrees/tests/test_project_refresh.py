@@ -659,3 +659,72 @@ def test_project_refresh_rejects_on_corrupt_tracking_record(
         assert "tracking read failed" in res["error"]["message"]
     finally:
         rt.shutdown()
+
+
+def test_two_project_sweep_isolates_liveness_cache_for_project_b_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_worktrees import sessions, worktrees_incremental_liveness as liveness
+
+    state_dir = tmp_path / "session-state"
+    state_dir.mkdir()
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+
+    rt, _wake = _runtime(tmp_path)
+    try:
+        # Project A populates the outer shared sweep liveness cache when state_dir is empty.
+        with liveness.sweep_liveness_scope():
+            wts_a, _, _, _ = liveness.collect_bridge_live_observations()
+            assert wts_a == set()
+
+            # A live bridge session starts BEFORE Project B's project refresh is admitted.
+            sess_dir = state_dir / "sess-b"
+            sess_dir.mkdir()
+            (sess_dir / "bridge.lock").write_text(
+                json.dumps({"pid": 12345, "worktree_id": "wt-b"}), encoding="utf-8",
+            )
+            from agent_worktrees import locks
+
+            monkeypatch.setattr(locks, "read_lock", lambda p: json.loads(Path(p).read_text(encoding="utf-8")))
+            monkeypatch.setattr(locks, "lock_is_live", lambda _d: True)
+
+            # Without fresh_liveness_scope, the outer sweep cache still holds A's empty scan.
+            cached_wts, _, _, _ = liveness.collect_bridge_live_observations()
+            assert cached_wts == set()
+
+            # Project B's project-refresh batch runs inside fresh_liveness_scope() via producer.
+            req_b = "4" * 32
+            assert rt.handle({
+                "contract_version": 1,
+                "project": "proj-b",
+                "include_missing": False,
+                "project_refresh_id": req_b,
+            })["error"]["code"] == "unready"
+
+            observed_bridge_wts: set[str] = set()
+            orig_collect = liveness.collect_bridge_live_observations
+
+            def spy_collect() -> Any:
+                res = orig_collect()
+                observed_bridge_wts.update(res[0])
+                return res
+
+            monkeypatch.setattr(liveness, "collect_bridge_live_observations", spy_collect)
+            monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _r: sessions.SessionContext())
+            monkeypatch.setattr(aw_cfg, "project_dir", lambda _p: tmp_path)
+            monkeypatch.setattr(aw_cfg, "load_config", lambda *_a, **_kw: SimpleNamespace(default_repo=SimpleNamespace(anchor=tmp_path)))
+
+            producer._publish_active_project_records(
+                rt,
+                "proj-b",
+                [],
+                collected_from=rt.clock(),
+                pre_refreshed=((), set()),
+                pre_mux=({}, True, set()),
+                project_refresh_ids=[req_b],
+            )
+            assert observed_bridge_wts == {"wt-b"}
+    finally:
+        rt.shutdown()
