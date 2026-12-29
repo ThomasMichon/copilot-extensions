@@ -1281,7 +1281,7 @@ def _main(argv: list[str] | None = None) -> int | None:
 
     p = sub.add_parser("enroll-boot", help="Enroll the selected Linux application without restarting")
     p.add_argument("--dry-run", action="store_true", help="Preview the unit and legacy fingerprint")
-    p.add_argument("--expect-sha256", help="Accept this exact historical unit as the replacement base")
+    p.add_argument("--expect-sha256", help="Confirm this exact disabled historical unit")
     p.set_defaults(func=cmd_boot_enrollment)
 
     p = sub.add_parser("__serve-boot", help=argparse.SUPPRESS, allow_abbrev=False)

@@ -17,6 +17,7 @@ from agent_procutil.owned_process import run_caller_owned
 from agent_procutil._short_runtime_slot import is_short_runtime_name
 
 from . import config, configuration
+from ._peer_launch import _vault_service_suffix
 from .source_start import require_selected_slot
 
 UNIT = "agent-vault.service"
@@ -40,7 +41,7 @@ def _token(value: str, *, argument: bool = False) -> str:
 
 
 def render_unit(
-    root: Path, launcher: Path, source: str, config_path: str, *, native_default: bool,
+    root: Path, launcher: Path, source: str, config_path: str, *, unit: str, native_default: bool,
 ) -> str:
     default_flag = " --native-default-owner" if native_default else ""
     command = f"{_token(str(launcher))} __serve-boot --source {_token(source, argument=True)}"
@@ -50,7 +51,7 @@ def render_unit(
         "UnsetEnvironment=AGENT_VAULT_HOME AGENT_VAULT_RUN_DIR AGENT_VAULT_CACHE_DIR "
         "AGENT_VAULT_CORE_RUN_DIR AGENT_VAULT_SOCKET "
         "AGENT_VAULT_INSTALLATION_ID\n"
-        f"Environment=AGENT_VAULT_SYSTEMD_UNIT={UNIT}\n"
+        f"Environment=AGENT_VAULT_SYSTEMD_UNIT={unit}\n"
         f"Environment={_token(f'AGENT_VAULT_CONFIG={config_path}')}\n"
         f"ExecStart={command}{default_flag}\nRestart=on-failure\nRestartSec=5\n\n"
         "[Install]\nWantedBy=default.target\n"
@@ -134,9 +135,9 @@ def _native(*argv: str) -> str:
     return stdout
 
 
-def _properties() -> dict[str, str]:
+def _properties(name: str) -> dict[str, str]:
     fields = ("LoadState", "UnitFileState", "FragmentPath", "DropInPaths", "WorkingDirectory")
-    text = _native("systemctl", "--user", "show", "--all", f"--property={','.join(fields)}", UNIT)
+    text = _native("systemctl", "--user", "show", "--all", f"--property={','.join(fields)}", name)
     values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if len(text.splitlines()) != len(fields) or set(values) != set(fields):
         raise ValueError("Incomplete systemd definition for Vault")
@@ -178,7 +179,7 @@ def _historical_unit(data: bytes, legacy: Path) -> bool:
             if len(assignments) != 1:
                 return False
             name, delimiter, setting = assignments[0].partition("=")
-            if not delimiter or name in environment or not setting:
+            if not delimiter or name in environment or (not setting and name != "AGENT_VAULT_INSTALLATION_ID"):
                 return False
             environment[name] = setting
         elif key in fields:
@@ -218,6 +219,22 @@ def _historical_unit(data: bytes, legacy: Path) -> bool:
     return len(relative) == 3 and relative[0] != ".." and relative[1:] == ("bin", "python")
 
 
+def _legacy_fingerprint(home: Path, directory: Path) -> str | None:
+    path = directory / UNIT
+    properties = _properties(UNIT)
+    if properties["LoadState"] == "not-found" and not path.exists() and not path.is_symlink():
+        return None
+    if (
+        properties["LoadState"] != "loaded" or properties["FragmentPath"] != str(path)
+        or properties["DropInPaths"] or properties["UnitFileState"] != "disabled"
+    ):
+        raise ValueError("The legacy Vault unit must already be disabled and unambiguous")
+    data = _read(path)
+    if not _historical_unit(data, home / ".agent-vault"):  # marketplace-isolation: allow legacy-compatibility
+        raise ValueError("Legacy Vault unit is not the historical owner definition")
+    return hashlib.sha256(data).hexdigest()
+
+
 def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
     if sys.platform != "linux":
         raise ValueError("Vault boot registration requires a Linux user systemd manager")
@@ -226,8 +243,9 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
     if not configuration.runtime_activation():
         raise ValueError("Vault configuration does not opt in to a local service")
     snapshot = configuration.service_configuration_snapshot()
+    name = f"agent-vault-{_vault_service_suffix(str(root))}.service"
     body = render_unit(
-        root, launcher, snapshot["root"], snapshot["config"],
+        root, launcher, snapshot["root"], snapshot["config"], unit=name,
         native_default=snapshot.get("native_default_owner") == "1",
     )
     configured = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -235,75 +253,58 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Nonstandard systemd user unit directory requires native operator setup")
     directory = home / ".config/systemd/user"
     _directory(directory)
-    path = directory / UNIT
+    path = directory / name
+    digest = _legacy_fingerprint(home, directory)
     try:
         before = _read(path)
     except FileNotFoundError:
         before = None
     content = body.encode("utf-8")
-    properties = _properties()
+    properties = _properties(name)
     if properties["DropInPaths"] or properties["LoadState"] not in ("loaded", "not-found"):
         raise ValueError("Vault unit has overrides or ambiguous native registration")
     if properties["LoadState"] == "loaded" and (
         before is None or properties["FragmentPath"] != str(path)
     ):
         raise ValueError("The user manager loaded a different Vault unit")
-    digest = None
     if before is not None and before != content:
-        old_root = home / ".agent-vault"  # marketplace-isolation: allow legacy-compatibility
-        if not _historical_unit(before, old_root):
-            raise ValueError("Same-name Vault unit is not the historical owner definition")
-        digest = hashlib.sha256(before).hexdigest()
+        raise ValueError("Same-name Vault unit is not the owned boot definition")
     if dry_run:
         return f"Legacy unit SHA-256: {digest}\n{body}" if digest else body
-    if digest and digest != expect_sha256:
-        raise ValueError("Preview the legacy unit and pass its exact SHA-256 before replacing it")
+    if digest != expect_sha256:
+        raise ValueError("Preview the legacy unit and pass its exact SHA-256 before enrollment")
 
-    if before != content:
+    if before is None:
         directory.mkdir(parents=True, exist_ok=True)
         _directory(directory)
         with TemporaryDirectory(prefix=".vault-boot-", dir=directory) as stage:
-            candidate = Path(stage) / UNIT
+            candidate = Path(stage) / name
             candidate.write_bytes(content)
             candidate.chmod(0o644)
             _native("systemd-analyze", "--user", "verify", str(candidate))
-            if _selected(home) != (root, launcher) or _properties() != properties:
+            if _selected(home) != (root, launcher) or _properties(name) != properties:
                 raise ValueError("Vault publication or native registration changed during preview")
-            if before is None:
-                os.link(candidate, path, follow_symlinks=False)
-            else:
-                backups = root / "boot-unit-preimages"
-                backups.mkdir(mode=0o700, exist_ok=True)
-                _directory(backups)
-                preimage = backups / f"{digest}.service"
-                try:
-                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                    with os.fdopen(os.open(preimage, flags, 0o600), "wb") as stream:
-                        stream.write(before)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                except FileExistsError:
-                    if _read(preimage) != before:
-                        raise ValueError("Existing Vault boot preimage does not match")
-                if _read(path) != before:
-                    raise ValueError("Legacy unit changed before replacement")
-                os.replace(candidate, path)
+            if _legacy_fingerprint(home, directory) != digest:
+                raise ValueError("Legacy Vault unit changed before publication")
+            os.link(candidate, path, follow_symlinks=False)
     _native("systemctl", "--user", "daemon-reload")
-    properties = _properties()
+    properties = _properties(name)
     if (
         properties["LoadState"] != "loaded" or properties["FragmentPath"] != str(path)
         or properties["DropInPaths"] or Path(properties["WorkingDirectory"]) != root
         or _read(path) != content
     ):
         raise ValueError("The user manager did not load the owned Vault boot definition")
+    if _legacy_fingerprint(home, directory) != digest:
+        raise ValueError("Legacy Vault unit changed before enablement")
     if properties["UnitFileState"] != "enabled":
-        _native("systemctl", "--user", "enable", UNIT)
-    link = directory / "default.target.wants" / UNIT
-    if _properties()["UnitFileState"] != "enabled" or (
+        _native("systemctl", "--user", "enable", name)
+    link = directory / "default.target.wants" / name
+    if _properties(name)["UnitFileState"] != "enabled" or (
         not link.is_symlink() or link.resolve(strict=True) != path
     ):
         raise ValueError("Vault boot enrollment was not verified in default.target")
-    return f"Enabled {UNIT} for future startup (no daemon restart).\n"
+    return f"Enabled {name} for future startup (no daemon restart).\n"
 
 
 def serve(*, source: str, native_default: bool) -> None:

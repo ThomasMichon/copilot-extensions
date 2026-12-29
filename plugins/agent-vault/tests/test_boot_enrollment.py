@@ -7,6 +7,8 @@ import runpy
 import shlex
 import shutil
 import sys
+from collections.abc import Sequence
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ import pytest
 from agent_procutil._short_runtime_slot import short_runtime_name
 from agent_vault import boot_enrollment as boot
 from agent_vault import cli, config, configuration
+from agent_vault._peer_launch import _vault_service_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux user systemd enrollment")
 
@@ -40,7 +43,7 @@ def deployed(
         f"Environment=AGENT_VAULT_PID={legacy}/run/vault.pid\n"
         f"Environment=AGENT_VAULT_LOG={legacy}/run/vault.log\n"
         "Environment=AGENT_VAULT_TASK_NAME=AgentVault\nEnvironment=AGENT_VAULT_SYSTEMD_UNIT=agent-vault.service\n"
-        "Environment=AGENT_VAULT_INSTALLATION_ID=fixture\n"
+        "Environment=AGENT_VAULT_INSTALLATION_ID=\n"
         'Environment="AGENT_VAULT_CONFIG=/example/config/settings.json"\n'
         f'ExecStart=/bin/sh "{legacy}/bin/vault-service.sh" '
         f'"{legacy}/versions/release/bin/python" "{legacy}" '
@@ -50,21 +53,29 @@ def deployed(
     path.write_bytes(original)
     path.chmod(0o644)
     link = path.parent / "default.target.wants" / path.name
-    link.parent.mkdir()
-    link.symlink_to(path)
+    selected = path.with_name(f"agent-vault-{_vault_service_suffix(str(root))}.service")
     calls: list[str] = []
 
     def native(*args: str) -> str:
         action = args[2]
         calls.append(action)
         if action == "show":
-            directory = root if "selected application" in path.read_text() else legacy
+            observed = path.parent / args[-1]
+            assert observed in (path, selected)
+            directory = root if observed == selected else legacy
+            enabled = (link.parent / observed.name).is_symlink()
             return (
-                f"LoadState=loaded\nUnitFileState=enabled\nFragmentPath={path}\n"
+                f"LoadState={'loaded' if observed.is_file() else 'not-found'}\n"
+                f"UnitFileState={'enabled' if enabled else 'disabled'}\nFragmentPath={observed}\n"
                 f"DropInPaths=\nWorkingDirectory={directory}\n"
             )
         if action == "verify":
             assert "AGENT_VAULT_PIPE" not in Path(args[-1]).read_text()
+        elif action == "enable":
+            assert args[-1] == selected.name
+            link.parent.mkdir(exist_ok=True)
+            selected_link = link.parent / selected.name
+            selected_link.symlink_to(selected)
         else:
             assert action == "daemon-reload"
         return ""
@@ -81,7 +92,7 @@ def deployed(
     return root, path, original, calls
 
 
-def test_legacy_replacement_requires_exact_preimage_and_never_restarts(
+def test_enrollment_requires_exact_held_preimage_and_never_restarts(
     deployed: tuple[Path, Path, bytes, list[str]],
 ) -> None:
     root, path, original, calls = deployed
@@ -91,13 +102,86 @@ def test_legacy_replacement_requires_exact_preimage_and_never_restarts(
     assert "--native-default-owner" in preview
     with pytest.raises(ValueError, match="exact SHA-256"):
         boot.enroll(dry_run=False, expect_sha256="changed")
-    assert calls == ["show", "show"]
+    assert calls and set(calls) == {"show"}
     assert path.read_bytes() == original
     calls.clear()
     assert "no daemon restart" in boot.enroll(dry_run=False, expect_sha256=expected)
-    assert "AGENT_VAULT_PIPE" not in path.read_text()
-    assert (root / "boot-unit-preimages" / f"{expected}.service").read_bytes() == original
-    assert set(calls) == {"show", "verify", "daemon-reload"}
+    name = f"agent-vault-{_vault_service_suffix(str(root))}.service"
+    selected = path.with_name(name)
+    assert "AGENT_VAULT_PIPE" not in selected.read_text()
+    assert path.read_bytes() == original
+    assert (path.parent / "default.target.wants" / name).resolve(strict=True) == selected
+    assert not (path.parent / "default.target.wants" / path.name).exists()
+    assert set(calls) == {"show", "verify", "daemon-reload", "enable"}
+
+
+def test_rollback_and_reapply_preserve_both_boot_registrations(
+    deployed: tuple[Path, Path, bytes, list[str]], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, legacy, original, calls = deployed
+    selected = legacy.with_name(f"agent-vault-{_vault_service_suffix(str(root))}.service")
+    wants = legacy.parent / "default.target.wants"
+    wants.mkdir()
+    (wants / legacy.name).symlink_to(legacy)
+    repo = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo / "worktree-manager/src"))
+    backends = import_module("worktree_manager.footprint_migration_registration_backends")
+    registrations = import_module("worktree_manager.footprint_migration_registrations")
+
+    def systemctl(args: Sequence[str]) -> tuple[int, str]:
+        if args[0] == "is-active":
+            return 0, "\n".join("inactive" for _ in args[1:])
+        assert tuple(args) == ("daemon-reload",)
+        return 0, ""
+
+    manager = registrations.Registrations(
+        tmp_path, backends.SystemdBackend(legacy.parent, systemctl=systemctl), windows=False,
+    )
+    with pytest.raises(ValueError, match="must already be disabled"):
+        boot.enroll(dry_run=True, expect_sha256=None)
+    assert manager.hold("apply", registrations.LEGACY)["held"] == [f"systemd-unit:{legacy.name}"]
+    expected = hashlib.sha256(original).hexdigest()
+    boot.enroll(dry_run=False, expect_sha256=expected)
+    selected_content = selected.read_bytes()
+    autostart = import_module("worktree_manager.footprint_posix_autostart")
+    launcher = tmp_path / ".local/bin/agent-vault"
+    launcher.parent.mkdir(parents=True)
+    renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
+    launcher.write_text(renderer["global_binstubs"](
+        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root,
+    )[launcher.name])
+    launcher.chmod(0o700)
+
+    def status(args: Sequence[str]) -> tuple[int, str]:
+        assert args[0] == "show" and selected.name in args and legacy.name in args
+        return 0, "\n".join(
+            f"Id={fragment.name}\nLoadState=loaded\nUnitFileState={state}\n"
+            f"FragmentPath={fragment}\nNeedDaemonReload=no\nDropInPaths=\n"
+            for fragment, state in ((selected, "enabled"), (legacy, "disabled"))
+        )
+
+    summary = autostart.inspect(
+        tmp_path, systemctl=status, read_unit=lambda fragment, _limit: fragment.read_bytes(),
+        qualified_frontdoors=frozenset({launcher}),
+    )
+    vault_row = next(row for row in summary["units"] if row["role"] == "agent-vault")
+    assert vault_row["unit"] == selected.name and vault_row["state"] == "verified"
+    assert vault_row["legacy_unit"] == legacy.name and vault_row["legacy_unit_state"] == "disabled"
+    assert set(registrations.read_ledger(tmp_path)) == {f"systemd-unit:{legacy.name}"}
+    assert manager.hold("rollback", registrations.NEW)["held"] == [f"systemd-unit:{selected.name}"]
+    restored, errors = manager.align("rollback", registrations.LEGACY)
+    assert not errors and restored["enabled"] == [f"systemd-unit:{legacy.name}"]
+    assert (wants / legacy.name).resolve(strict=True) == legacy and not (wants / selected.name).exists()
+    assert legacy.read_bytes() == original and selected.read_bytes() == selected_content
+    manager.hold("reapply", registrations.LEGACY)
+    restored, errors = manager.align("reapply", registrations.NEW)
+    assert not errors and restored["enabled"] == [f"systemd-unit:{selected.name}"]
+    assert (wants / selected.name).resolve(strict=True) == selected and not (wants / legacy.name).exists()
+    assert legacy.read_bytes() == original and selected.read_bytes() == selected_content
+    calls.clear()
+    boot.enroll(dry_run=False, expect_sha256=expected)
+    assert "enable" not in calls
 
 
 def test_never_overwrites_a_foreign_same_name_unit(
@@ -119,13 +203,13 @@ def test_never_overwrites_a_foreign_same_name_unit(
 def test_matching_launcher_does_not_authorize_replacing_custom_directives(
     deployed: tuple[Path, Path, bytes, list[str]], override: str,
 ) -> None:
-    root, path, original, calls = deployed
+    _, path, original, calls = deployed
     modified = original.replace(b"[Service]\n", f"[Service]\n{override}\n".encode())
     path.write_bytes(modified)
     with pytest.raises(ValueError, match="not the historical owner"):
         boot.enroll(dry_run=False, expect_sha256=hashlib.sha256(modified).hexdigest())
     assert calls == ["show"]
-    assert path.read_bytes() == modified and not (root / "boot-unit-preimages").exists()
+    assert path.read_bytes() == modified and not (path.parent / "default.target.wants").exists()
 
 
 @pytest.mark.parametrize("absolute", [False, True])

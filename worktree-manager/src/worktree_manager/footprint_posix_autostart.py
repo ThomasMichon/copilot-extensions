@@ -81,6 +81,8 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
         fields.get(key) for key in ("ExecCondition", "ExecStartPre", "ExecStartPost", *_FILESYSTEM_OVERRIDES)
     ):
         return False
+    if role == "agent-vault" and workdirs == [str(root).replace("%", "%%") + "/."]:
+        return _selected_vault_target(fields, name, root, shlex.split(entries[0]))
     owner_root = str(root).replace("%", "%%") if role == "agent-bridge" else str(root)
     if workdirs[0] != owner_root + ("/." if role == "agent-bridge" else ""):
         return False
@@ -133,6 +135,34 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
             str(root / "bin/runtime-gate.sh"), "serve",
         ]
     return argv == [str(root / "supervise-service.sh"), "--systemd-unit", name]
+
+
+def _selected_vault_target(fields: dict[str, list[str]], name: str, root: Path, argv: list[str]) -> bool:
+    launcher = _published_launcher("agent-vault", root)
+    if (
+        launcher is None
+        or name != _selected_unit("agent-vault", root)
+        or len(argv) not in (4, 5)
+        or argv[:3] != [str(launcher).replace("%", "%%"), "__serve-boot", "--source"]
+        or not Path(argv[3]).is_absolute()
+        or any(char in argv[3].replace("%%", "").replace("$$", "") for char in "%$\r\n")
+        or argv[4:] not in ([], ["--native-default-owner"])
+        or fields.get("UnsetEnvironment") != [
+            "AGENT_VAULT_HOME AGENT_VAULT_RUN_DIR AGENT_VAULT_CACHE_DIR AGENT_VAULT_CORE_RUN_DIR "
+            "AGENT_VAULT_SOCKET AGENT_VAULT_INSTALLATION_ID",
+        ]
+    ):
+        return False
+    bindings = [value.partition("=") for value in _environment(fields)]
+    if len(bindings) != 2 or any(not delimiter for _, delimiter, _ in bindings):
+        return False
+    environment = {key: value for key, _, value in bindings}
+    path = environment.get("AGENT_VAULT_CONFIG", "")
+    return (
+        environment.get("AGENT_VAULT_SYSTEMD_UNIT") == name
+        and Path(path).is_absolute()
+        and not any(char in path.replace("%%", "") for char in "%\r\n")
+    )
 
 
 def _startup_environment_observed(text: str, role: str, root: Path) -> bool:
