@@ -20,20 +20,23 @@ module's own docstrings cross-reference.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from dropin_registry import Finding
+from dropin_registry import Finding, WarningTracker
 
 from .agent_registry_namespace import (
     CliNamespaceResolver,
+    NamespaceResolver,
     RestrictedCliNamespaceResolver,
 )
-from .provider_sources import scan_provider_registry
+from .provider_sources import ProviderManifest, scan_provider_registry
 
 if TYPE_CHECKING:
     from .provider_sources import ProviderRegistryReport
+    from .remote_acp_catalog import RemoteAcpCatalog
 
 log = logging.getLogger("agent-bridge")
 
@@ -44,22 +47,43 @@ class DiscoveryResult:
 
     Distinguishes a scan-level exception (``raised``), a scan that completed
     but left one or more per-manifest construction failures
-    (``failed_namespaces``), and a genuinely clean pass (``ok`` and no
-    failures). :class:`AgentRosterCache` (pivot-streaming-transport Phase
-    3b) only advances its own discovery-generation freshness on a clean
-    pass -- a stale discovery generation (this scan never clean, or past its
-    own freshness deadline) means additions/removals/replacements are
-    unknown, independent of whether already-known namespaces still retain
-    their own last-known-good cache entries.
+    (``failed_namespaces``), an indeterminate activation/evidence pass
+    (``indeterminate`` / ``indeterminate_namespaces``), a superseded apply
+    (``superseded``), and a genuinely clean pass (``ok`` and no failures).
+    :class:`AgentRosterCache` (pivot-streaming-transport Phase 3b) only
+    advances its own discovery-generation freshness on a clean pass -- a stale
+    discovery generation (this scan never clean, or past its own freshness
+    deadline) means additions/removals/replacements are unknown, independent
+    of whether already-known namespaces still retain their own last-known-good
+    cache entries.
     """
 
     ok: bool
     raised: bool = False
     failed_namespaces: list[str] = field(default_factory=list)
+    indeterminate: bool = False
+    indeterminate_namespaces: list[str] = field(default_factory=list)
+    superseded: bool = False
 
 
 class _ProviderDiscoveryMixin:
     """Declarative-provider-discovery half of :class:`AgentResolver`."""
+
+    _namespace_resolvers: dict[str, NamespaceResolver]
+    _provider_scan_ts: float
+    _provider_scan_ttl: float
+    _provider_entries: dict[str, ProviderManifest]
+    _provider_manifests: dict[str, ProviderManifest]
+    _provider_namespaces: set[str]
+    _provider_warning_tracker: WarningTracker
+    _apply_generation: int
+    _scan_attempts_in_flight: int
+    _scan_lock: threading.Lock
+    remote_acp_catalog: RemoteAcpCatalog | None
+
+    if TYPE_CHECKING:
+        def register_namespace_resolver(self, resolver: NamespaceResolver) -> None: ...
+        def unregister_namespace_resolver(self, prefix: str) -> None: ...
 
     def refresh_provider_resolvers(self, *, force: bool = False) -> "DiscoveryResult":
         """Register namespace resolvers from the ``providers.d`` manifest registry.
@@ -158,7 +182,7 @@ class _ProviderDiscoveryMixin:
                 "applied while this one was still in flight",
                 start_generation, self._apply_generation,
             )
-            return DiscoveryResult(ok=False)
+            return DiscoveryResult(ok=False, superseded=True)
         if self.remote_acp_catalog is not None and report.remote_acp is not None:
             self.remote_acp_catalog.apply(report.remote_acp)
         findings = list(report.findings)
@@ -270,7 +294,24 @@ class _ProviderDiscoveryMixin:
         # a clean pass just because nothing outright failed or raised.
         # Remote contribution failures are isolated in the catalog as
         # unavailable entries; they must not fail baseline daemon readiness.
-        indeterminate = any(finding.status == "indeterminate" for finding in report.findings)
+        indeterminate_findings = [
+            finding for finding in report.findings if finding.status == "indeterminate"
+        ]
+        indeterminate = bool(indeterminate_findings)
+        indeterminate_map = getattr(report, "indeterminate_namespaces", None) or {}
+        indeterminate_namespaces = sorted({
+            namespace
+            for finding in indeterminate_findings
+            for namespace in (
+                indeterminate_map.get(finding.entry)
+                or (
+                    report.entries[finding.entry].namespace
+                    if finding.entry in report.entries
+                    else ""
+                ),
+            )
+            if namespace
+        })
         # Only now -- actually applied -- is it safe to advance both the
         # generation (so a stale, still-in-flight scan is rejected rather
         # than rolling this state back) and the scan-TTL timestamp (so a
@@ -280,4 +321,6 @@ class _ProviderDiscoveryMixin:
         return DiscoveryResult(
             ok=not failed_namespaces and not indeterminate,
             failed_namespaces=failed_namespaces,
+            indeterminate=indeterminate,
+            indeterminate_namespaces=indeterminate_namespaces,
         )
