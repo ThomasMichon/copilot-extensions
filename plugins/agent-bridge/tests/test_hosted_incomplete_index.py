@@ -410,6 +410,37 @@ async def test_background_retirement_publishes_only_to_original_holder_after_ver
             assert current is not None and current.nonce == "replacement"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable", [True, False])
+async def test_failed_ledger_hold_still_requires_readback_after_exact_exit(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, readable: bool,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    holder = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, holder)
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: True)
+    monkeypatch.setattr("agent_bridge.hosted_transport_launch._reap_original_host", lambda *_: None)
+
+    def failed_write(*_: object) -> None:
+        raise OSError("fixture ledger write refusal")
+
+    monkeypatch.setattr(ledger, "_write", failed_write)
+    if not readable:
+        path = ledger._path(SID, NONCE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("invalid ledger content", encoding="utf-8")
+        with pytest.raises(LaunchFencePendingError, match=r"\(flush\)"):
+            await manager._reap_launch(record, "synthetic retirement")
+    else:
+        await manager._reap_launch(record, "synthetic retirement")
+
+    assert holder.retirement is not None and holder.retirement.settled is readable
+    assert manager._host_index is not None
+    assert (manager._host_index.get(SID) is None) is readable
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
 @pytest.mark.asyncio
 async def test_exact_retirement_refuses_changed_group_evidence_before_stopping(

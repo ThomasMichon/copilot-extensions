@@ -393,8 +393,7 @@ def retire_launch(
         held_durably=held_durably,
     )
     if retired.gone:
-        if held_durably:
-            retired = replace(retired, ledger_settled=hosted_cleanup_pending.release(session_id, nonce))
+        retired = replace(retired, ledger_settled=hosted_cleanup_pending.release(session_id, nonce))
     else:
         log.warning(
             "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
