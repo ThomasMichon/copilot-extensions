@@ -393,18 +393,29 @@ def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_er
     retained_submit: list[push_timeout.ObservationCleanupError] = []
     orig_submit = ThreadPoolExecutor.submit
     submit_count = 0
+    wt0_entered = threading.Event()
+    wt1_entered = threading.Event()
+    release_workers = threading.Event()
 
     def flaky_submit(self: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal submit_count
         submit_count += 1
         fut = orig_submit(self, fn, *args, **kwargs)
         if submit_count == 2:
-            # Simulate _adjust_thread_count failing after enqueuing the work item.
+            # Wait deterministically until both workers have entered submit_worker
+            # so shutdown(cancel_futures=True) cannot race ahead of wt-1 starting.
+            assert wt0_entered.wait(timeout=5.0)
+            assert wt1_entered.wait(timeout=5.0)
+            release_workers.set()
             raise RuntimeError("thread-start-failed")
         return fut
 
     def submit_worker(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
-        time.sleep(0.02)
+        if rec.worktree_id == "wt-0":
+            wt0_entered.set()
+        else:
+            wt1_entered.set()
+        assert release_workers.wait(timeout=5.0)
         raise err_first if rec.worktree_id == "wt-0" else err_unreturned
 
     with monkeypatch.context() as scoped:
@@ -421,3 +432,39 @@ def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_er
                 )
     assert exc_info2.value in (err_first, err_unreturned)
     assert set(retained_submit) == {err_first, err_unreturned}
+
+    # 3. KeyboardInterrupt during executor.shutdown() join still finishes joining
+    # the active worker and hands off its ObservationCleanupError before escaping.
+    err_join = _make_err("shutdown-join-interrupt")
+    retained_join: list[push_timeout.ObservationCleanupError] = []
+    orig_shutdown = ThreadPoolExecutor.shutdown
+    shutdown_calls = 0
+
+    def interrupted_shutdown(
+        self: ThreadPoolExecutor, wait: bool = True, *, cancel_futures: bool = False,
+    ) -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        if shutdown_calls == 1:
+            raise KeyboardInterrupt
+        orig_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+    def join_worker(_rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        time.sleep(0.02)
+        raise err_join
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ThreadPoolExecutor, "shutdown", interrupted_shutdown)
+        with pytest.raises(push_timeout.ObservationCleanupError) as exc_info3:
+            with batch_classify.cleanup_error_scope(retained_join.append):
+                batch_classify.classify_records_bounded(
+                    [_record("wt-0"), _record("wt-1")],
+                    None,
+                    repo=_repo(),
+                    active_paths=set(),
+                    classify_one=join_worker,
+                    max_workers=2,
+                )
+    assert shutdown_calls == 2
+    assert exc_info3.value is err_join
+    assert retained_join == [err_join]

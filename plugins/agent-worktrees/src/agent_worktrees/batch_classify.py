@@ -129,6 +129,7 @@ def classify_records_bounded(
     )
     pending: dict[Future[git_ops.WorktreeStateInfo], tracking.WorktreeRecord] = {}
     drained: set[Future[git_ops.WorktreeStateInfo]] = set()
+    interrupt_during_shutdown: BaseException | None = None
     try:
         for rec in records:
             if deadline is not None and deadline.expired():
@@ -167,7 +168,15 @@ def classify_records_bounded(
         for fut in pending:
             fut.cancel()
     finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+        # Defer KeyboardInterrupt while joining active workers so no running
+        # worker outlives the roster observation ticket or loses cleanup ownership.
+        while True:
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+                break
+            except KeyboardInterrupt as ki:
+                if interrupt_during_shutdown is None:
+                    interrupt_during_shutdown = ki
         for fut in pending:
             if fut in drained or fut.cancelled():
                 continue
@@ -190,6 +199,8 @@ def classify_records_bounded(
         if handler_error is not None:
             raise handler_error
         raise cleanup_errors[0]
+    if interrupt_during_shutdown is not None:
+        raise interrupt_during_shutdown
     if first_error is not None:
         raise first_error
 
