@@ -21,6 +21,7 @@ from .install_paths import effective_config_dir, legacy_install_dir, systemd_uni
 from .source_start import _usable_slot_python
 
 _SYSTEMD_TIMEOUT = 30
+_DISTRO_STOP_POLICY = Path("/usr/lib/systemd/user/service.d/10-timeout-abort.conf")
 
 
 def _literal_path(path: Path) -> str:
@@ -42,13 +43,14 @@ def render_unit(root: Path, launcher: Path) -> str:
     )
 
 
-def _owner_file(path: Path) -> bytes:
+def _owner_file(path: Path, *, owner: int | None = None) -> bytes:
     if sys.platform != "linux":
         raise ValueError("Boot enrollment requires Linux")
+    expected_uid = os.getuid() if owner is None else owner
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
-            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
             or info.st_mode & 0o022 or info.st_size > 1 << 20
         ):
             raise ValueError(f"Unverified owner file: {path.name}")
@@ -160,19 +162,45 @@ def _properties(name: str) -> dict[str, str]:
     return values
 
 
-def _check_path(path: Path) -> None:
+def _check_path(path: Path, *, owner: int | None = None) -> None:
     if sys.platform != "linux":
         raise ValueError("Boot enrollment requires Linux")
     if path != path.resolve():
         raise ValueError("Systemd registration directory must not be redirected")
+    allowed_uids = (0, os.getuid()) if owner is None else (owner,)
     for ancestor in (path, *path.parents):
         if not ancestor.exists():
             continue
         info = ancestor.stat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in allowed_uids:
             raise ValueError("Systemd registration directory is not account controlled")
         if info.st_mode & 0o022:
             raise ValueError("Systemd registration directory is writable by other users")
+
+
+def _supported_drop_ins(paths: str) -> bool:
+    if not paths:
+        return True
+    if paths != str(_DISTRO_STOP_POLICY):
+        return False
+    try:
+        _check_path(_DISTRO_STOP_POLICY.parent, owner=0)
+        body = _owner_file(_DISTRO_STOP_POLICY, owner=0)
+    except (OSError, ValueError):
+        return False
+    directives = [
+        line for raw in body.splitlines()
+        if (line := raw.strip()) and not line.startswith((b"#", b";"))
+    ]
+    return directives == [b"[Service]", b"TimeoutStopFailureMode=abort"]
+
+
+def _loaded_owned_unit(current: dict[str, str], path: Path, root: Path, body: str) -> bool:
+    return (
+        current["LoadState"] == "loaded" and current["FragmentPath"] == str(path)
+        and _supported_drop_ins(current["DropInPaths"]) and Path(current["WorkingDirectory"]) == root
+        and _owner_file(path) == body.encode("utf-8")
+    )
 
 
 def _require_legacy_disabled() -> None:
@@ -199,7 +227,7 @@ def enroll(*, dry_run: bool) -> str:
     body = render_unit(root, launcher)
     _require_legacy_disabled()
     current = _properties(name)
-    if current["DropInPaths"] or current["LoadState"] not in ("loaded", "not-found"):
+    if not _supported_drop_ins(current["DropInPaths"]) or current["LoadState"] not in ("loaded", "not-found"):
         raise ValueError("Bridge unit has overrides or ambiguous native registration")
     try:
         original = _owner_file(path)
@@ -227,11 +255,7 @@ def enroll(*, dry_run: bool) -> str:
             os.link(candidate, path, follow_symlinks=False)
     _native("systemctl", "--user", "daemon-reload")
     current = _properties(name)
-    if (
-        current["LoadState"] != "loaded" or current["FragmentPath"] != str(path)
-        or current["DropInPaths"] or Path(current["WorkingDirectory"]) != root
-        or _owner_file(path) != body.encode("utf-8")
-    ):
+    if not _loaded_owned_unit(current, path, root, body):
         raise ValueError("The user manager did not load the owned Bridge boot definition")
     _require_legacy_disabled()
     if _selected_launcher(home) != (root, launcher):
@@ -239,8 +263,10 @@ def enroll(*, dry_run: bool) -> str:
     if current["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)
     link = directory / "default.target.wants" / name
-    if _properties(name)["UnitFileState"] != "enabled" or (
-        not link.is_symlink() or link.resolve(strict=True) != path
+    current = _properties(name)
+    if (
+        current["UnitFileState"] != "enabled" or not _loaded_owned_unit(current, path, root, body)
+        or not link.is_symlink() or link.resolve(strict=True) != path
     ):
         raise ValueError("Bridge boot enrollment was not verified in default.target")
     return f"Enabled {name} for future startup (no daemon restart).\n"
