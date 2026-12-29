@@ -141,11 +141,11 @@ def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
         return _call_standalone_main(termination, main)
     finally:
         termination.exiting = True
+        for settle in reversed(termination.writer_settlements):
+            settle()
         try:
             termination.releases.close()
         finally:
-            for settle in reversed(termination.writer_settlements):
-                settle()
             termination.restore_native_exit()
 
 

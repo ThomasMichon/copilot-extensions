@@ -75,11 +75,14 @@ if mode in {"guidance-child", "guidance-wait-failure", "guidance-late"}:
     writer = plugins / "fixture-guidance" / "scripts" / "write_session_guidance.py"
     writer.parent.mkdir(parents=True)
     pid_file = home / "writer.pid"
-    duration = {"guidance-child": 30, "guidance-wait-failure": 1.0, "guidance-late": 4.0}[mode]
+    proof_file = home / "writer-held-lease"
+    duration = {"guidance-child": 5.0, "guidance-wait-failure": 1.0, "guidance-late": 4.0}[mode]
     writer.write_text(
         "import os, time\\nfrom pathlib import Path\\n"
         + f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\\n"
         + f"time.sleep({duration})\\n"
+        + f"assert len(list(Path({str(Path(suite) / 'footprint-writers')!r}).iterdir())) == 1\\n"
+        + f"Path({str(proof_file)!r}).write_text('lease present just before normal child exit')\\n"
     )
     raise_signal = signal.raise_signal
     child_pid = None
@@ -100,6 +103,8 @@ if mode in {"guidance-child", "guidance-wait-failure", "guidance-late"}:
             assert child_pid is not None
             assert not Path(f"/proc/{child_pid}").exists()
             assert not list((Path(suite) / "footprint-writers").iterdir())
+            if mode != "guidance-child":
+                assert proof_file.read_text() == "lease present just before normal child exit"
             session_dir = home / ".copilot" / "session-state"
             assert not list(session_dir.glob("*.stg-*"))
             print("reaped guidance writer before signal exit", flush=True)
