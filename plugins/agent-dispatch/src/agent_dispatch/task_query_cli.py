@@ -153,7 +153,12 @@ def register_list_command(
     *,
     handler: Callable[[argparse.Namespace], int],
 ) -> None:
-    p = sub.add_parser("list", help="list tasks (scoped to the calling repo by default)")
+    from .cli_help_examples import LIST_HELP_EPILOG
+
+    p = sub.add_parser(
+        "list", help="list tasks (scoped to the calling repo by default)",
+        epilog=LIST_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("--category", choices=("work", "maintenance", "all"), default="work")
     scope = p.add_mutually_exclusive_group()
     scope.add_argument("--repo", help="lane to list (local name or remote URL); default: calling repo")
