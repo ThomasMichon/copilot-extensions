@@ -463,13 +463,21 @@ def test_refresh_for_checkout_avoids_loading_unrelated_projects_or_admitting_unr
 
     # Register two unrelated projects and two unrelated worktrees.
     state_home = tmp_path / "state"
-    extra_dirs: dict[str, Path] = {}
+    extra_dirs = {
+        name: state_home / name for name in ("unrelated-a", "unrelated-b")
+    }
+    all_dirs = {
+        "harness": state_home / "harness",
+        "knowledge": state_home / "knowledge",
+        **extra_dirs,
+    }
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: all_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: all_dirs[name or "harness"] / "worktrees")
+
     machine_name = cfg.detect_machine()
     platform_name = cfg.detect_platform()
-    for name in ("unrelated-a", "unrelated-b"):
-        pdir = state_home / name
+    for name, pdir in extra_dirs.items():
         (pdir / "worktrees").mkdir(parents=True)
-        extra_dirs[name] = pdir
         wt_path = tmp_path / f"{name}-wt"
         wt_path.mkdir()
         rec = tracking.WorktreeRecord(
@@ -488,17 +496,10 @@ def test_refresh_for_checkout_avoids_loading_unrelated_projects_or_admitting_unr
         )
         tracking.save_record(rec, pdir / "worktrees" / f"wt-{name}.yaml")
 
-    all_dirs = {
-        "harness": state_home / "harness",
-        "knowledge": state_home / "knowledge",
-        **extra_dirs,
-    }
     configs = {"harness": harness_cfg, "knowledge": knowledge_cfg}
     config_loads: list[str] = []
     admission_checks: list[str] = []
 
-    monkeypatch.setattr(cfg, "project_dir", lambda name=None: all_dirs[name or "harness"])
-    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: all_dirs[name or "harness"] / "worktrees")
     monkeypatch.setattr(
         installer,
         "read_projects_registry",
