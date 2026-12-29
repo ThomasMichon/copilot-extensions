@@ -165,7 +165,10 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
 
 
 @pytest.mark.parametrize(
-    "after_wait", ["permit", "generation", "operator", "unit", "expiry", "staged-release"],
+    "after_wait", [
+        "permit", "generation", "operator", "unit", "expiry", "staged-release", "between-reads",
+        "standing-marker",
+    ],
 )
 def test_finite_maintenance_wait_and_exact_readmission(
     selected: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, after_wait: str,
@@ -191,12 +194,25 @@ def test_finite_maintenance_wait_and_exact_readmission(
     waits: list[float] = []
     starts: list[bool] = []
     await_release = source_systemd_hold.await_release
+    read_record = source_systemd_hold._read
+
+    def observe(path: Path) -> tuple[bytes, os.stat_result] | None:
+        original = read_record(path)
+        if clock == 31 and path == marker and original is not None:
+            if after_wait == "between-reads":
+                marker.unlink()
+                notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+            elif after_wait == "standing-marker":
+                notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+        return original
 
     def sleep(delay: float) -> None:
         nonlocal clock, active_root
         assert not starts
         waits.append(delay)
         clock += delay
+        if after_wait in {"between-reads", "standing-marker"}:
+            return
         if after_wait == "staged-release":
             if clock == 31:
                 notice_path.unlink()
@@ -222,6 +238,7 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return 0
 
     monkeypatch.setattr(source_systemd_hold, "await_release", fake_wait)
+    monkeypatch.setattr(source_systemd_hold, "_read", observe)
     monkeypatch.setattr(source_start, "require_selected_source", lambda: active_root)
     monkeypatch.setattr(supervise_cli, "_cmd_supervise", launch)
     monkeypatch.setattr(install_paths, "coordinator_config_identity", lambda *a, **kw: "approved")
@@ -233,12 +250,14 @@ def test_finite_maintenance_wait_and_exact_readmission(
         supervisor_native_lifecycle, "native_restart_unit",
         lambda: None if after_wait == "unit" else native._scoped_names(root, "alpha")[1],
     )
-    assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (
-        0 if after_wait in {"permit", "staged-release"} else 78
-    )
+    admitted = after_wait in {"permit", "staged-release", "between-reads"}
+    assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (0 if admitted else 78)
+    if after_wait == "standing-marker":
+        assert waits == [1, 2, 4, 8, 16] and marker.is_file() and not starts
+        return
     assert waits[:6] == [1, 2, 4, 8, 16, 30]
     assert waits[6:] == ([29] if after_wait == "expiry" else [])
-    assert starts == ([True] if after_wait in {"permit", "staged-release"} else [])
+    assert starts == ([True] if admitted else [])
 
 
 @pytest.mark.parametrize("outcome", ["released", "foreign", "wait-budget"])

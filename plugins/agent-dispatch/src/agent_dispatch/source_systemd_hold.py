@@ -22,6 +22,10 @@ _MAX_BACKOFF = 30.0
 _FENCE_RECORD = re.compile(rb"([1-9][0-9]{0,9}) ([0-9]{1,19}) ([!-~]{1,256})\n")
 
 
+class _ReleaseInProgress(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class _Hold:
     maintenance: tuple[str, str] | None = None
@@ -134,7 +138,17 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
             or not isinstance(summary, str) or not summary.strip()
         ):
             raise ValueError("ambiguous conduct maintenance notice")
-        if marker is None and data.get("status") == "complete":
+        if data.get("status") == "complete":
+            if marker is not None:
+                if (marker[0] or previous.maintenance != (owner, started)
+                        or previous.marker_id != marker_id or previous.until is None
+                        or now >= previous.until):
+                    raise ValueError("maintenance completion contradicts the current marker")
+                if _read(suite / "maintenance") is not None:
+                    raise ValueError("maintenance completion left a standing marker")
+                # Restart the entire observation rather than combine an old
+                # marker snapshot with a newer completion notice.
+                raise _ReleaseInProgress("maintenance changed during observation")
             completion = (owner, started)
         else:
             from agent_procutil._daemon_instance_identity import birth_identity
@@ -197,7 +211,10 @@ def await_release(
     while True:
         validate()
         now = wall()
-        current, completion = _observe(root, now, proof)
+        try:
+            current, completion = _observe(root, now, proof)
+        except _ReleaseInProgress:
+            current, completion = proof, None
         if (
             (proof.maintenance and current.maintenance
              and proof.maintenance != current.maintenance)
