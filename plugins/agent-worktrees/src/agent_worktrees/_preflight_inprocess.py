@@ -8,6 +8,7 @@ directory isolation.
 from __future__ import annotations
 
 import builtins
+import concurrent.futures as _concurrent_futures
 from concurrent.futures import Future as _Future
 import contextlib
 import importlib
@@ -200,6 +201,27 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
     orig_builtin_open = builtins.open
     orig_io_open = io.open
     orig_future_result = _Future.result
+    orig_tpe = _concurrent_futures.ThreadPoolExecutor
+
+    class _BoundedInlineExecutor:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _BoundedInlineExecutor:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def submit(self, fn: Any, *a: Any, **kw: Any) -> _Future[Any]:
+            if time.monotonic() > deadline:
+                raise TimeoutError("preflight executor deadline expired")
+            fut: _Future[Any] = _Future()
+            try:
+                fut.set_result(fn(*a, **kw))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
 
     def _clamped_run(*args: Any, **kwargs: Any) -> Any:
         remaining = deadline - time.monotonic()
@@ -237,6 +259,7 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
     setattr(builtins, "open", _guarded_open)
     setattr(io, "open", _guarded_open)
     setattr(_Future, "result", _clamped_future_result)
+    setattr(_concurrent_futures, "ThreadPoolExecutor", _BoundedInlineExecutor)
     try:
         yield
     finally:
@@ -245,6 +268,7 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
         setattr(builtins, "open", orig_builtin_open)
         setattr(io, "open", orig_io_open)
         setattr(_Future, "result", orig_future_result)
+        setattr(_concurrent_futures, "ThreadPoolExecutor", orig_tpe)
 
 
 @contextlib.contextmanager
@@ -379,38 +403,10 @@ def runtime_footprint_current(
                     and isinstance(rv, str)
                 ):
                     vrs = importlib.import_module("versioned_runtime_source")
-                    fp_comp = getattr(runtime, "_runtime_component", None)
-                    fp_mod = fp_comp("versioned_runtime_fingerprint") if callable(fp_comp) else None
-                    orig_tpe = getattr(fp_mod, "ThreadPoolExecutor", None) if fp_mod is not None else None
-                    if fp_mod is not None and orig_tpe is not None:
-                        class _BoundedInlineExecutor:
-                            def __init__(self, *_a: Any, **_kw: Any) -> None:
-                                pass
-
-                            def __enter__(self) -> _BoundedInlineExecutor:
-                                return self
-
-                            def __exit__(self, *_a: Any) -> None:
-                                return None
-
-                            def submit(self, fn: Any, *a: Any, **kw: Any) -> _Future[Any]:
-                                _check_deadline()
-                                fut: _Future[Any] = _Future()
-                                try:
-                                    fut.set_result(fn(*a, **kw))
-                                except BaseException as exc:
-                                    fut.set_exception(exc)
-                                return fut
-
-                        setattr(fp_mod, "ThreadPoolExecutor", _BoundedInlineExecutor)
-                    try:
-                        if "on_progress" in inspect.signature(vrs.assembly_hash).parameters:
-                            digest = vrs.assembly_hash(payload, on_progress=_check_deadline)
-                        else:
-                            digest = vrs.assembly_hash(payload)
-                    finally:
-                        if fp_mod is not None and orig_tpe is not None:
-                            setattr(fp_mod, "ThreadPoolExecutor", orig_tpe)
+                    if "on_progress" in inspect.signature(vrs.assembly_hash).parameters:
+                        digest = vrs.assembly_hash(payload, on_progress=_check_deadline)
+                    else:
+                        digest = vrs.assembly_hash(payload)
                     _check_deadline()
                     expected_base = vrs.runtime_version(package, promoted_commit, digest)
                     rv_ok = (

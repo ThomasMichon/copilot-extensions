@@ -457,3 +457,62 @@ def test_preflight_inprocess_enforces_positive_deadlines_during_reader_hashing_a
     )
     assert rc_cpu == 1 and out_cpu == ""
     assert (time.monotonic() - t_cpu) < 1.0
+
+    # 6. Real versioned_runtime_source.assembly_hash on a multi-file payload uses the inline
+    #    executor on vrs._runtime()'s fingerprint component and starts 0 worker threads.
+    import shutil
+    import threading
+
+    real_payload = tmp_path / "real-source-payload"
+    real_scripts = real_payload / "scripts"
+    real_scripts.mkdir(parents=True)
+    src_vr = Path(__file__).resolve().parents[3] / "libs" / "versioned-runtime"
+    for helper in src_vr.glob("versioned_runtime*.py"):
+        shutil.copyfile(helper, real_scripts / helper.name)
+    for idx in range(12):
+        (real_payload / f"mod_{idx}.py").write_text(f"X = {idx}\n", encoding="utf-8")
+    (real_payload / "pyproject.toml").write_text(
+        '[project]\nname = "agent-example"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    real_root = tmp_path / "real-source-root"
+    real_root.mkdir()
+    (real_root / "deploy-manifest.json").write_text(
+        json.dumps({
+            "runtime_version": "1.0.0+source." + "a" * 40 + ".0000000000000000",
+            "runtime_source": {
+                "plugin": "agent-example",
+                "package_version": "1.0.0",
+                "source_commit": "a" * 40,
+                "assembly_hash": "0" * 64,
+                "runtime_version": "1.0.0+source." + "a" * 40 + ".0000000000000000",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (real_root / "current-version").write_text(
+        "1.0.0+source." + "a" * 40 + ".0000000000000000\n", encoding="utf-8",
+    )
+    started_threads: list[object] = []
+    orig_thread_start = threading.Thread.start
+
+    def _forbid_thread_start(self: threading.Thread) -> None:
+        started_threads.append(self)
+        orig_thread_start(self)
+
+    setattr(threading.Thread, "start", _forbid_thread_start)
+    try:
+        # Digest mismatch returns False after hashing all 12+ files inline with 0 threads.
+        assert _preflight_inprocess.runtime_footprint_current(
+            scripts_dir=real_scripts,
+            payload=real_payload,
+            root=real_root,
+            package="1.0.0",
+            plugin="agent-example",
+            prepared=False,
+            promoted_commit="a" * 40,
+            environment={},
+            deadline_s=15.0,
+        ) is False
+    finally:
+        setattr(threading.Thread, "start", orig_thread_start)
+    assert started_threads == []
