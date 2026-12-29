@@ -363,6 +363,7 @@ def make_script_spawn(
             native_scope = RESTART_NATIVE_LANE.get()
             if native_scope:
                 from .install_paths import install_dir
+                from .script_scope_worker import sync_scope_dir
 
                 if not isinstance(startup, dict):
                     return False, {"error": "named supervisor has no script reservation binding"}
@@ -385,11 +386,7 @@ def make_script_spawn(
                     file.flush()
                     os.fsync(file.fileno())
                 for directory in (scope_dir, parent):
-                    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
+                    sync_scope_dir(directory)
             else:
                 with tempfile.NamedTemporaryFile(
                     mode="w", encoding="utf-8", suffix=f"-{task.get('id') or 'task'}.json",

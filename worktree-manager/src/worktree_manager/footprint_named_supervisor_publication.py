@@ -7,13 +7,14 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from . import footprint_migration_copy as copying
-from .atomic_no_replace import move_no_replace
+from .atomic_no_replace import move_no_replace as move_no_replace
 from .footprint_follow import folder
 
 _STAGE_TOKEN = re.compile(r"\.dispatch-supervisor-[a-zA-Z0-9_]+")
@@ -90,6 +91,8 @@ class Publication:
         return data
 
     def prepare(self) -> None:
+        if sys.platform != "linux":
+            raise ValueError("named systemd publication requires Linux")
         self.validate()
         if not _ordinary_dir(self.fragment.parent):
             raise ValueError("unit publication directory is redirected or foreign-owned")

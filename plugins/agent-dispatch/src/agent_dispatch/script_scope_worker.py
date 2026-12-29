@@ -27,10 +27,12 @@ def _cgroup(pid: int) -> str:
 
 
 def _directory(task_file: Path) -> Path:
+    if sys.platform != "linux":
+        raise ValueError("native script receipt requires Linux")
     folder = task_file.parent
     info = folder.lstat()
     if (
-        not stat.S_ISDIR(info.st_mode) or info.st_uid != getattr(os, "getuid")()
+        not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
         or stat.S_IMODE(info.st_mode) != 0o700 or folder.resolve(strict=True) != folder
         or _NONCE.fullmatch(folder.name) is None or task_file.name != "task.json"
     ):
@@ -39,10 +41,12 @@ def _directory(task_file: Path) -> Path:
 
 
 def _read_receipt(path: Path) -> dict[str, Any]:
+    if sys.platform != "linux":
+        raise ValueError("native script receipt requires Linux")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != getattr(os, "getuid")()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _LIMIT):
             raise ValueError("unqualified native script receipt")
         raw = stream.read(_LIMIT + 1)
@@ -101,6 +105,16 @@ def prepare_worker(
     return [sys.executable, "-IB", "-m", "agent_dispatch.script_scope_worker", "--", *args]
 
 
+def sync_scope_dir(path: Path) -> None:
+    if sys.platform != "linux":
+        raise ValueError("native script receipt requires Linux")
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def enter_worker(args: list[str]) -> None:
     raw_binding = os.environ.pop("AGENT_DISPATCH_SCRIPT_SCOPE_BINDING")
     binding = json.loads(raw_binding)
@@ -125,12 +139,8 @@ def enter_worker(args: list[str]) -> None:
         stream.flush()
         os.fsync(stream.fileno())
         os.link(stream.name, folder / "started.json")
-        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    os.execvpe(args[1], args[1:], os.environ)
+        sync_scope_dir(folder)
+    os.execvpe(args[1], args[1:], os.environ)  # noqa: S606 -- supervisor-bound task argv
 
 
 if __name__ == "__main__":

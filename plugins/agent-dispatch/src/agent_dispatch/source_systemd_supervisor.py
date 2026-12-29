@@ -32,7 +32,7 @@ def render(home: Path, root: Path, name: str) -> str:
         or _PATH.fullmatch(str(root)) is None or _PROFILE.fullmatch(name) is None
     ):
         raise ValueError("unsupported native supervisor root or profile name")
-    coordinator, unit = _scoped_names(root, name)
+    coordinator, _unit = _scoped_names(root, name)
     search = (
         f"{home}/.local/bin:{home}/.bun/bin:"
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

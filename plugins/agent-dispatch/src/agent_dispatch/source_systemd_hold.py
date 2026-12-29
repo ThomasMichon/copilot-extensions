@@ -39,6 +39,8 @@ def _owned(path: Path) -> os.stat_result:
 
 
 def _read(path: Path) -> tuple[bytes, os.stat_result] | None:
+    if sys.platform != "linux":
+        raise ValueError("named boot hold evidence requires Linux")
     try:
         info = _owned(path)
     except FileNotFoundError:
@@ -141,7 +143,10 @@ def _observe(root: Path, now: float) -> tuple[_Hold, tuple[str, str] | None]:
                 except (OSError, ValueError):
                     return False
 
-            result = getattr(contract, "_maintenance_inspection")(
+            inspect = getattr(contract, "_maintenance_inspection", None)
+            if not callable(inspect):
+                raise ValueError("maintenance contract is unavailable")
+            result = inspect(
                 profile=suite.parent, plugin_root=None,
                 current_time=datetime.fromtimestamp(now, timezone.utc),
                 host=socket.gethostname(), pid_is_live=live,

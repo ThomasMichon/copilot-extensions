@@ -209,7 +209,7 @@ def test_enable_link_failure_does_not_strand_the_owned_unit(
     legacy = sd.legacy("alpha")
     selected = sd.selected("alpha")
     link = sd.wants / selected.name
-    move = getattr(publication, "move_no_replace")
+    move = publication.move_no_replace
 
     def fail_selected(source: Path, target: Path) -> None:
         if target == link:
@@ -250,7 +250,7 @@ def test_new_receiver_reconciles_only_its_durable_publication(
     held = {"heldBy": "incoming", "name": "agent-dispatch-supervisor-alpha.service"}
     body = (named._MARKER + "[Service]\nExecStart=/bin/true\n").encode()
     tx = publication.Publication(home, target, link, body, held, lambda: None)
-    move = getattr(publication, "move_no_replace")
+    move = publication.move_no_replace
     unlink = Path.unlink
 
     def run() -> str:
