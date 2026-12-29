@@ -1,0 +1,9 @@
+{
+  "comment": "Make file-based identity-vault.json authoritative, retire AGENT_WORKTREES_IDENTITY_VAULT_* env overrides, and strip them from launchers and subprocess wrappers",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
