@@ -18,6 +18,8 @@ from agent_procutil import _short_runtime_slot
 from worktree_manager import footprint_convergence as convergence
 from worktree_manager import footprint_follow as follow
 from worktree_manager import footprint_migration_state as states
+from worktree_manager import footprint_migration_registration_backends as backends
+from worktree_manager import footprint_migration_registrations as registrations
 from worktree_manager import footprint_posix_autostart as autostart
 from worktree_manager import promoted_footprint
 from worktree_manager.footprint_migration_processes import ProcessInfo
@@ -426,6 +428,37 @@ def test_convergence_requires_the_published_bridge_launcher(
         assert state() == "launcher-unverified"
         entry.chmod(0o700)
     assert state() == "verified"
+    if not short:
+        legacy_root = home / ".agent-bridge"
+        legacy = _write(
+            path.with_name("agent-bridge.service"),
+            f"[Service]\nWorkingDirectory={legacy_root}\nExecStart=/bin/bash bin/start-agent-bridge\n",
+        )
+        wants = path.parent / "default.target.wants"
+        wants.mkdir()
+        legacy_link, selected_link = wants / legacy.name, wants / name
+        legacy_link.symlink_to(legacy)
+
+        def migration_systemctl(args: Sequence[str]) -> tuple[int, str]:
+            if args[0] == "is-active":
+                return 0, "\n".join("inactive" for _ in args[1:])
+            assert list(args) == ["daemon-reload"]
+            return 0, ""
+
+        manager = registrations.Registrations(
+            home, backends.SystemdBackend(path.parent, systemctl=migration_systemctl), windows=False,
+        )
+        assert manager.hold("apply", registrations.LEGACY)["held"] == [f"systemd-unit:{legacy.name}"]
+        selected_link.symlink_to(path)
+        assert manager.hold("rollback", registrations.NEW)["held"] == [f"systemd-unit:{name}"]
+        restored, errors = manager.align("rollback", registrations.LEGACY)
+        assert not errors and restored["enabled"] == [f"systemd-unit:{legacy.name}"]
+        assert legacy_link.resolve(strict=True) == legacy and not selected_link.is_symlink()
+        assert path.read_text() == text
+        manager.hold("reapply", registrations.LEGACY)
+        restored, errors = manager.align("reapply", registrations.NEW)
+        assert not errors and restored["enabled"] == [f"systemd-unit:{name}"]
+        assert selected_link.resolve(strict=True) == path and not legacy_link.is_symlink()
     if short:
         wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
         wrong.chmod(0o700)

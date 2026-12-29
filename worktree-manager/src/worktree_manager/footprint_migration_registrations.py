@@ -113,10 +113,19 @@ class Matcher:
             start = index + 1
         return False
 
-    def match(self, command: str) -> Match | None:
+    def match(self, command: str, *, systemd: bool = False) -> Match | None:
         """The side and apps ``command`` names; None for none, or an SSH carrier's root."""
         text = self.normalize(command)
-        hits = [(app, side) for root, app, side in self.roots if self._names(text, root)]
+        # Match only the exact escaped working directory of the scoped boot
+        # unit; keep the raw command for ledger identity and restore.
+        directories = {
+            line.removeprefix("WorkingDirectory=")
+            for line in command.splitlines() if line.startswith("WorkingDirectory=")
+        } if systemd and not self.windows else set()
+        hits = [
+            (app, side) for root, app, side in self.roots
+            if self._names(text, root) or ("%" in root and root.replace("%", "%%") + "/." in directories)
+        ]
         if not hits or any(app in states.SSH_CARRIERS for app, _side in hits):
             return None
         sides = {side for _app, side in hits}
@@ -199,7 +208,7 @@ class Registrations:
     def _matched(self) -> list[tuple[Registration, Match]]:
         return [
             (registration, match) for registration in self.backend.scan()
-            if (match := self.matcher.match(registration.command)) is not None
+            if (match := self.matcher.match(registration.command, systemd=registration.kind == SYSTEMD_UNIT)) is not None
         ]
 
     @staticmethod
