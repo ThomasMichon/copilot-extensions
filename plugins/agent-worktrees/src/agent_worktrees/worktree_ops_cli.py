@@ -256,6 +256,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "--paired", action="store_true",
         help="Sync both registered worktree members before preparing local plugins",
     )
+    p.add_argument("--require-verified-sync", action="store_true", help="Require verified fetch, branch identity, and plugin preparation before Git mutation")
     p.add_argument(
         "--worktree-id",
         default=None,

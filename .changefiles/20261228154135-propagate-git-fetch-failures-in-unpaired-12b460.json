@@ -1,0 +1,9 @@
+{
+  "comment": "Propagate git fetch failures in unpaired worktree sync JSON output instead of reporting stale up-to-date",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

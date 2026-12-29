@@ -1,0 +1,9 @@
+{
+  "comment": "Add cooperative Pass-1 runtime and guidance refresh using suspended + MonitorKind.UPDATE, workspace sync, and atomic resume",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

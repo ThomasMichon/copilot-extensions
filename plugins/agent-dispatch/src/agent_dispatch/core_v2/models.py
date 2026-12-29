@@ -149,6 +149,57 @@ class TaskRecordV2:
     pending_closeout_delivery_prompt: str | None = None
     pending_closeout_delivery_inbox_ids: tuple[int, ...] = ()
     hold_reason: str | None = None
+    monitor_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class RefreshRequestV2:
+    """Durable cooperative/forced runtime & guidance refresh request for one V2 task."""
+
+    task_id: str
+    request_id: str
+    attachment_id: int
+    bridge_session_id: str
+    worktree_id: str | None
+    attempt: int
+    pass_num: int
+    phase: str  # nudge_pending | nudge_sent | awaiting_park | syncing_worktree | resuming | completed | expired | held | cancelled
+    reason: str
+    requested_at: float
+    grace_seconds: float
+    grace_deadline_at: float | None
+    nudge_inbox_id: int | None
+    nudge_delivered_at: float | None
+    acked_at: float | None
+    parked_at: float | None
+    sync_result_json: str | None
+    resume_inbox_id: int | None
+    hold_detail: str | None
+    updated_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "request_id": self.request_id,
+            "attachment_id": self.attachment_id,
+            "bridge_session_id": self.bridge_session_id,
+            "worktree_id": self.worktree_id,
+            "attempt": self.attempt,
+            "pass_num": self.pass_num,
+            "phase": self.phase,
+            "reason": self.reason,
+            "requested_at": self.requested_at,
+            "grace_seconds": self.grace_seconds,
+            "grace_deadline_at": self.grace_deadline_at,
+            "nudge_inbox_id": self.nudge_inbox_id,
+            "nudge_delivered_at": self.nudge_delivered_at,
+            "acked_at": self.acked_at,
+            "parked_at": self.parked_at,
+            "sync_result": parse_optional_json_dict(self.sync_result_json),
+            "resume_inbox_id": self.resume_inbox_id,
+            "hold_detail": self.hold_detail,
+            "updated_at": self.updated_at,
+        }
 
 
 @dataclass(frozen=True)

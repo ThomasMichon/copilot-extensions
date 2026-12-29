@@ -1,0 +1,9 @@
+{
+  "comment": "Make quiescent reaping stop idempotent when the child Host is already retired while still rejecting detached live Hosts",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
