@@ -9,6 +9,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from .live_turn_state import derive_turn_state
+from .producer_tool_evidence import ProducerTools
 
 if TYPE_CHECKING:
     from .db import Database
@@ -63,8 +64,7 @@ class ProducerPin:
 @dataclass
 class _TurnEvidence:
     watermark: float | None = None
-    open_tools: dict[str, float] = field(default_factory=dict)
-    tools_incomplete: bool = False
+    tools: ProducerTools = field(default_factory=ProducerTools)
 
 
 class ProducerTurnEvidence:
@@ -112,16 +112,7 @@ class ProducerTurnEvidence:
                 stamps = (evidence.watermark, new.watermark)
                 evidence = _TurnEvidence(
                     watermark=max((stamp for stamp in stamps if stamp is not None), default=None),
-                    open_tools={
-                        tool: started
-                        for tool, started in evidence.open_tools.items()
-                        if new.open_tools.get(tool) == started
-                    },
-                    tools_incomplete=(
-                        evidence.tools_incomplete
-                        or new.tools_incomplete
-                        or evidence.open_tools != new.open_tools
-                    ),
+                    tools=evidence.tools.merge(new.tools, cap=_MAX_OPEN_TOOLS),
                 )
             del self._watermarks[old_id]
             self._remember(pin, evidence)
@@ -144,9 +135,9 @@ class ProducerTurnEvidence:
                 return
             if previous is not None:
                 evidence = (
-                    replace(previous[1], open_tools=previous[1].open_tools.copy())
+                    replace(previous[1], tools=previous[1].tools.copy())
                     if previous[0] == pin
-                    else _TurnEvidence(tools_incomplete=prior_open_tool)
+                    else _TurnEvidence(tools=ProducerTools(incomplete=prior_open_tool))
                 )
             elif not self._reserve_room(db):
                 if self._skipped_through is None or pin.registered_at > self._skipped_through:
@@ -162,11 +153,13 @@ class ProducerTurnEvidence:
                 # An older registration may have lost part of its tool history
                 # while the census was full. Its SDK clock has not advanced here.
                 evidence = _TurnEvidence(
-                    tools_incomplete=(
-                        prior_open_tool
-                        or (
-                            self._skipped_through is not None
-                            and pin.registered_at <= self._skipped_through
+                    tools=ProducerTools(
+                        incomplete=(
+                            prior_open_tool
+                            or (
+                                self._skipped_through is not None
+                                and pin.registered_at <= self._skipped_through
+                            )
                         )
                     )
                 )
@@ -187,29 +180,22 @@ class ProducerTurnEvidence:
                 )
                 kind = event["type"]
                 tool_id = event["data"].get("toolCallId")
-                if kind == "tool.execution_complete" and isinstance(tool_id, str):
-                    started = evidence.open_tools.get(tool_id)
-                    if started is not None and stamp is not None and stamp >= started:
-                        del evidence.open_tools[tool_id]
-                        tools_changed = True
+                if (
+                    kind == "tool.execution_complete"
+                    and isinstance(tool_id, str)
+                    and stamp is not None
+                ):
+                    evidence.tools.settle(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
+                    tools_changed = True
                 if alias_only:
                     continue
                 if stamp is None:
                     if kind == "tool.execution_start":
-                        evidence.tools_incomplete = True
+                        evidence.tools.incomplete = True
                     state, observed = None, True
                     continue
                 if kind == "tool.execution_start" and isinstance(tool_id, str) and tool_id:
-                    if (
-                        tool_id in evidence.open_tools
-                        or len(evidence.open_tools) < _MAX_OPEN_TOOLS
-                    ):
-                        evidence.open_tools[tool_id] = max(
-                            stamp,
-                            evidence.open_tools.get(tool_id, stamp),
-                        )
-                    else:
-                        evidence.tools_incomplete = True
+                    evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
                     tools_changed = True
                 if evidence.watermark is not None and stamp < evidence.watermark:
                     continue
@@ -221,9 +207,9 @@ class ProducerTurnEvidence:
                     self._remember(pin, evidence)
                 return
             if state == "idle":
-                if evidence.tools_incomplete:
+                if evidence.tools.incomplete:
                     state = None
-                elif evidence.open_tools:
+                elif evidence.tools.open:
                     state = "running"
             changed = db.execute_write(
                 "UPDATE live_sessions SET "

@@ -274,6 +274,30 @@ def test_late_tool_start_is_not_discarded_by_the_turn_watermark(tmp_db: Database
     assert client.get(ROOT).json()["turn_state"] != "idle"
 
 
+def test_completion_received_first_does_not_reopen_the_tool(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    tool = {"toolCallId": "root", "toolName": "example"}
+    _send(
+        client, SID, producer, _event("tool.execution_complete", "finished-first", 110, data=tool)
+    )
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_start", "start-delayed", 100, data=tool),
+        _event("assistant.idle", "idle", 120),
+    )
+    assert client.get(ROOT).json()["turn_state"] == "idle"
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_start", "actual-new-start", 130, data=tool),
+        _event("assistant.turn_end", "segment-ended", 140),
+    )
+    assert client.get(ROOT).json()["turn_state"] == "running"
+
+
 def test_exact_live_event_renews_only_the_lease(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
     previous = time.time() - 300
