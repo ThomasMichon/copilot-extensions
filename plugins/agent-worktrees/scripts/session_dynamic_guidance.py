@@ -509,7 +509,7 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 def _retain_writer_until_exit(proc: subprocess.Popen[bytes]) -> None:
     # A timeout/failure from the first wait did not transfer custody. Keep the
-    # original Popen owner alive; the outer hook wait is separately bounded.
+    # original Popen owner alive until native exit is known.
     while True:
         try:
             if proc.poll() is not None:
@@ -734,16 +734,12 @@ def materialize_dynamic_session_guidance(
             register = getattr(handler, "register_writer_settlement", None)
             submit_guard = getattr(handler, "standalone_writer_guard", nullcontext)
 
-            def settle_writers() -> bool:
-                # The running futures own their child timeouts and reap. Queued
-                # futures were already cancelled by the pool's shutdown.
-                active = [future for future in futures if not future.done()]
-                _, pending = wait(
-                    active, timeout=max(0.0, mono_deadline + 1.5 - time.monotonic()),
-                )
-                if not pending:
-                    clean_stage()
-                return not pending
+            def settle_writers() -> None:
+                # Wait only for our child owners. An interpreter join would
+                # also wait for unrelated threads, even after all writers exit.
+                while active := [future for future in futures if not future.done()]:
+                    wait(active, timeout=0.25)
+                clean_stage()
 
             def clean_stage() -> None:
                 try:

@@ -94,9 +94,9 @@ class _HookTermination:
         self.unwinding = False
         self.exiting = False
         self.releases = ExitStack()
-        self.writer_settlements: list[Callable[[], bool]] = []
+        self.writer_settlements: list[Callable[[], None]] = []
 
-    def register_writer_settlement(self, settle: Callable[[], bool]) -> None:
+    def register_writer_settlement(self, settle: Callable[[], None]) -> None:
         self.writer_settlements.append(settle)
 
     def __call__(self, _signum: int, frame: FrameType | None) -> None:
@@ -126,6 +126,11 @@ class _HookTermination:
             self.deliver()
 
 
+def _call_standalone_main(termination: _HookTermination, main: Callable[[], int]) -> int:
+    termination.deliver()
+    return main()
+
+
 def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
     """Settle owned leases before interpreter shutdown can join worker threads."""
     if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
@@ -133,25 +138,15 @@ def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
     termination = _HookTermination()
     signal.signal(signal.SIGTERM, termination)
     try:
-        termination.deliver()
-        return main()
+        return _call_standalone_main(termination, main)
     finally:
         termination.exiting = True
         try:
             termination.releases.close()
         finally:
-            settled = True
             for settle in reversed(termination.writer_settlements):
-                try:
-                    settled = settle() and settled
-                except Exception:
-                    settled = False
-            if settled:
-                termination.restore_native_exit()
-            else:
-                # The writer thread still owns retirement. Let Python join it
-                # rather than abandon an unconfirmed child on native exit.
-                atexit.register(termination.restore_native_exit)
+                settle()
+            termination.restore_native_exit()
 
 
 @contextmanager

@@ -64,7 +64,7 @@ def existing_fixture():
         signal.raise_signal(signal.SIGTERM)
     return 0
 
-if mode in {"guidance-child", "guidance-wait-failure"}:
+if mode in {"guidance-child", "guidance-wait-failure", "guidance-late"}:
     import session_dynamic_guidance as dyn
 
     home = Path(suite).parent
@@ -75,10 +75,11 @@ if mode in {"guidance-child", "guidance-wait-failure"}:
     writer = plugins / "fixture-guidance" / "scripts" / "write_session_guidance.py"
     writer.parent.mkdir(parents=True)
     pid_file = home / "writer.pid"
+    duration = {"guidance-child": 30, "guidance-wait-failure": 1.0, "guidance-late": 4.0}[mode]
     writer.write_text(
         "import os, time\\nfrom pathlib import Path\\n"
         + f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\\n"
-        + ("time.sleep(30)\\n" if mode == "guidance-child" else "time.sleep(1.0)\\n")
+        + f"time.sleep({duration})\\n"
     )
     raise_signal = signal.raise_signal
     child_pid = None
@@ -99,11 +100,16 @@ if mode in {"guidance-child", "guidance-wait-failure"}:
             assert child_pid is not None
             assert not Path(f"/proc/{child_pid}").exists()
             assert not list((Path(suite) / "footprint-writers").iterdir())
+            session_dir = home / ".copilot" / "session-state"
+            assert not list(session_dir.glob("*.stg-*"))
             print("reaped guidance writer before signal exit", flush=True)
         return raise_signal(signum)
 
     def guidance_fixture():
         acquire()
+        if mode == "guidance-late":
+            never = threading.Event()
+            threading.Thread(target=never.wait, daemon=False).start()
         dyn.materialize_dynamic_session_guidance(
             {"sessionId": "fixture-guidance", "cwd": str(home)},
             home=home, plugins_root=plugins,
@@ -114,7 +120,7 @@ if mode in {"guidance-child", "guidance-wait-failure"}:
         return 0
 
     dyn.as_completed = interrupt
-    if mode == "guidance-wait-failure":
+    if mode in {"guidance-wait-failure", "guidance-late"}:
         def fail_first_wait(proc):
             try:
                 proc.wait(timeout=0)
@@ -125,6 +131,19 @@ if mode in {"guidance-child", "guidance-wait-failure"}:
         dyn._terminate_process_tree = fail_first_wait
     signal.raise_signal = observe_signal
     raise SystemExit(_writer_identity().run_with_linux_writer_shutdown(guidance_fixture))
+elif mode == "before-dispatch":
+    module = _writer_identity()
+
+    def trace(frame, event, result):
+        if event == "call" and frame.f_code is module._call_standalone_main.__code__:
+            sys.settrace(None)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, frame.f_back)
+        return None
+
+    sys.settrace(trace)
+    raise SystemExit(module.run_with_linux_writer_shutdown(
+        lambda: sys.exit("main must not run with a pending SIGTERM"),
+    ))
 elif mode in {"callback-entry", "normal-return", "active-thread", "after-restore", "wrapper-entry"}:
     script = Path(scripts) / "hook_client.py"
     unrelated = Path(suite) / "footprint-writers" / "unrelated"
@@ -202,7 +221,7 @@ else:
     "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
     "callback-entry", "normal-return", "active-thread", "after-restore", "guidance-child",
     "wrapper-entry",
-    "guidance-wait-failure",
+    "guidance-wait-failure", "guidance-late", "before-dispatch",
 ])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
@@ -210,6 +229,10 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
         [sys.executable, "-I", "-S", "-B", "-c", PROGRAM, str(SCRIPTS), str(suite), mode],
         capture_output=True, text=True, timeout=15, check=False,
     )
+    if mode == "before-dispatch":
+        assert result.returncode == -signal.SIGTERM
+        assert not result.stdout and not result.stderr
+        return
     if mode in {"callback-entry", "normal-return", "active-thread", "after-restore", "wrapper-entry"}:
         assert result.returncode == (0 if mode == "normal-return" else -signal.SIGTERM), (
             result.stdout + result.stderr
@@ -226,9 +249,9 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
     if mode != "custom":
         assert result.returncode == -signal.SIGTERM, result.stdout + result.stderr
         expected = ["lease held"]
-        if mode == "guidance-wait-failure":
+        if mode in {"guidance-wait-failure", "guidance-late"}:
             expected.append("first writer wait unconfirmed")
-        if mode in {"guidance-child", "guidance-wait-failure"}:
+        if mode in {"guidance-child", "guidance-wait-failure", "guidance-late"}:
             expected.append("reaped guidance writer before signal exit")
         assert result.stdout.splitlines() == expected
     else:
