@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 from collections.abc import Callable, Coroutine
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
 PROJECT_REFRESH_UNSUPPORTED_TTL_SECONDS = 300.0
-_HEX_CHARS = frozenset("0123456789abcdef")
 _Row = TypeVar("_Row")
 
 
@@ -93,43 +91,6 @@ def failed_command_error_text(stdout: bytes, stderr_text: str) -> str:
             if bounded not in stderr_text:
                 return f"{stderr_text.rstrip()}\n{bounded}"
     return stderr_text
-
-
-def validate_project_refresh_receipt(
-    data: dict[str, Any],
-    projection: dict[str, Any],
-    *,
-    error_cls: type[Exception],
-) -> float:
-    """Validate ``project_refresh`` receipt and return its bounded ``wait_s``."""
-    receipt = data["project_refresh"]
-    proj_gen = projection.get("generation")
-    proj_rev = projection.get("revision")
-    req_id = receipt.get("request_id") if isinstance(receipt, dict) else None
-    raw_wait = receipt.get("wait_s") if isinstance(receipt, dict) else None
-    if (
-        data.get("ok") is not True
-        or not isinstance(receipt, dict)
-        or not isinstance(req_id, str)
-        or len(req_id) != 32
-        or any(c not in _HEX_CHARS for c in req_id)
-        or not isinstance(proj_gen, str)
-        or not proj_gen
-        or receipt.get("generation") != proj_gen
-        or type(proj_rev) is not int
-        or type(receipt.get("revision")) is not int
-        or not (1 <= receipt["revision"] <= proj_rev)
-        or (
-            raw_wait is not None
-            and (
-                type(raw_wait) not in (int, float)
-                or not math.isfinite(cast(float, raw_wait))
-                or cast(float, raw_wait) < 0
-            )
-        )
-    ):
-        raise error_cls("source-malformed")
-    return 0.0 if raw_wait is None else float(cast(float, raw_wait))
 
 
 async def run_project_refresh_source(

@@ -11,6 +11,7 @@ import pytest
 
 from agent_bridge.agent_registry import AgentConfig
 from agent_bridge.routes import worktree_inventory
+from agent_bridge.routes import worktree_project_refresh as proj_refresh
 from agent_bridge.routes import worktree_refresh as refresh
 from agent_bridge.routes import worktrees as wt
 from agent_bridge.target_resolution_cli import _require_complete
@@ -229,14 +230,19 @@ async def test_failed_command_json_error_classifies_and_caches_unsupported_refre
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stdout_err = json.dumps({"error": "--refresh requires --worktree-id"}).encode("utf-8")
-    extracted = refresh.failed_command_error_text(stdout_err, "")
+    extracted = proj_refresh.failed_command_error_text(stdout_err, "")
     assert extracted == "--refresh requires --worktree-id"
-    assert refresh.is_project_refresh_unsupported(extracted)
+    assert proj_refresh.is_project_refresh_unsupported(
+        extracted, is_option_unsupported=refresh.is_option_unsupported,
+    )
 
     cap_err = json.dumps(
         {"error": "selected resident lacks worktrees-project-refresh-v1; update the engine and retry"}
     ).encode("utf-8")
-    assert refresh.is_project_refresh_unsupported(refresh.failed_command_error_text(cap_err, ""))
+    assert proj_refresh.is_project_refresh_unsupported(
+        proj_refresh.failed_command_error_text(cap_err, ""),
+        is_option_unsupported=refresh.is_option_unsupported,
+    )
 
     cache = wt.WorktreeDiscoveryCache()
     resolver: Any = SimpleNamespace(
@@ -249,7 +255,7 @@ async def test_failed_command_json_error_classifies_and_caches_unsupported_refre
     async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str | None, str]:
         seen_args.append(list(args))
         if "--current" in args and "--refresh" in args:
-            return None, refresh.failed_command_error_text(cap_err, "")
+            return None, proj_refresh.failed_command_error_text(cap_err, "")
         return json.dumps(_envelope(worktree_id="cached", age=1.0, include_receipt=False)), ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
@@ -342,4 +348,6 @@ async def test_exec_ex_preserves_stdout_json_error_with_stderr_warnings() -> Non
     out, err = await wt._exec_ex([sys.executable, "-c", script], timeout=10.0)
     assert out is None
     assert "--refresh requires --worktree-id" in err
-    assert refresh.is_project_refresh_unsupported(err)
+    assert proj_refresh.is_project_refresh_unsupported(
+        err, is_option_unsupported=refresh.is_option_unsupported,
+    )

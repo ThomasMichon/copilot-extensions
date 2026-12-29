@@ -35,11 +35,14 @@ from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
+from .worktree_project_refresh import (
+    current_roster_generation, failed_command_error_text,
+    is_project_refresh_unsupported, is_unacknowledged_current_roster,
+    project_refresh_suppressed, run_project_refresh_source,
+)
 from .worktree_refresh import (
     FRESH_SECONDS, MAX_CRAWL_CONCURRENCY, WORKTREE_TIMEOUT_SENTINEL,
-    DiscoveryReadError, WorktreeRefreshOwner, current_roster_generation,
-    failed_command_error_text, is_option_unsupported, is_unacknowledged_current_roster,
-    project_refresh_suppressed, run_project_refresh_source, worktree_sources,
+    DiscoveryReadError, WorktreeRefreshOwner, is_option_unsupported, worktree_sources,
 )
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
@@ -558,6 +561,8 @@ class WorktreeDiscoveryCache:
             proj_raw, observed = await run_project_refresh_source(
                 _run, lambda text: _observe_worktree_list(text, agent_name, fresh=True, read_started=read_started, retain=True),
                 timeout=_CLASSIFY_CMD_TIMEOUT, on_unsupported=_mark_unsupported, on_supported=_mark_supported,
+                is_unsupported=lambda text: is_project_refresh_unsupported(text, is_option_unsupported=is_option_unsupported),
+                error_cls=DiscoveryReadError,
             )
             _canonicalize_local(proj_raw, observed)
             native_success = getattr(observed, "diagnostic", None) is None

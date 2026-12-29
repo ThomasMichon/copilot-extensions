@@ -13,17 +13,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .worktree_project_refresh import (
-    PROJECT_REFRESH_UNSUPPORTED_TTL_SECONDS as PROJECT_REFRESH_UNSUPPORTED_TTL_SECONDS,
-    current_roster_generation as current_roster_generation,
-    failed_command_error_text as failed_command_error_text,
-    is_project_refresh_unsupported as _is_project_refresh_unsupported_impl,
-    is_unacknowledged_current_roster as is_unacknowledged_current_roster,
-    project_refresh_suppressed as project_refresh_suppressed,
-    run_project_refresh_source as _run_project_refresh_source_impl,
-    validate_project_refresh_receipt as _validate_project_refresh_receipt,
-)
-
 if TYPE_CHECKING:
     from ..agent_registry import AgentResolver
     from ..agent_registry_common import AgentConfig
@@ -96,25 +85,28 @@ def is_classify_unsupported(stderr: str) -> bool:
     return is_option_unsupported(stderr, "--classify")
 
 
-def is_project_refresh_unsupported(stderr: str) -> bool:
-    """An older Worktrees source lacks project-wide ``--current --refresh``."""
-    return _is_project_refresh_unsupported_impl(stderr, is_option_unsupported=is_option_unsupported)
-
-
-async def run_project_refresh_source(
-    run_cmd: Callable[..., Coroutine[Any, Any, tuple[str | None, str]]],
-    observe: Callable[[str], list[_Row]],
-    *,
-    timeout: float,
-    on_unsupported: Callable[[], None],
-    on_supported: Callable[[], None],
-) -> tuple[str, list[_Row]]:
-    """Invoke ``list --json --current --refresh`` and classify capability support."""
-    return await _run_project_refresh_source_impl(
-        run_cmd, observe, timeout=timeout, on_unsupported=on_unsupported,
-        on_supported=on_supported, is_unsupported=is_project_refresh_unsupported,
-        error_cls=DiscoveryReadError,
-    )
+def _validate_project_refresh_receipt(
+    data: dict[str, Any], projection: dict[str, Any],
+) -> float:
+    receipt = data["project_refresh"]
+    proj_gen = projection.get("generation")
+    proj_rev = projection.get("revision")
+    req_id = receipt.get("request_id") if isinstance(receipt, dict) else None
+    raw_wait = receipt.get("wait_s") if isinstance(receipt, dict) else None
+    if (
+        data.get("ok") is not True or not isinstance(receipt, dict)
+        or not isinstance(req_id, str) or len(req_id) != 32
+        or any(c not in "0123456789abcdef" for c in req_id)
+        or not isinstance(proj_gen, str) or not proj_gen or receipt.get("generation") != proj_gen
+        or type(proj_rev) is not int or type(receipt.get("revision")) is not int
+        or not (1 <= receipt["revision"] <= proj_rev)
+        or (
+            raw_wait is not None
+            and (type(raw_wait) not in (int, float) or not math.isfinite(cast(float, raw_wait)) or cast(float, raw_wait) < 0)
+        )
+    ):
+        raise DiscoveryReadError("source-malformed")
+    return 0.0 if raw_wait is None else float(cast(float, raw_wait))
 
 
 def validate_inventory(raw: str, *, fresh: bool = False) -> float | None:
@@ -165,7 +157,7 @@ def inventory_window(
             source_age = max(0.0, age)
             bound = FRESH_SECONDS
             wait_s = (
-                _validate_project_refresh_receipt(data, projection, error_cls=DiscoveryReadError)
+                _validate_project_refresh_receipt(data, projection)
                 if fresh and "project_refresh" in data
                 else 0.0
             )
