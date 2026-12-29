@@ -44,7 +44,13 @@ def test_transient_failure_then_success_for_read_only_metadata() -> None:
     attempts: list[float] = []
     responses = [
         _proc(1, stderr="gh: Service Unavailable (HTTP 503)"),
-        _proc(1, stderr="dial tcp: connection reset by peer"),
+        _proc(
+            1,
+            stderr=(
+                "error connecting to api.github.com\n"
+                "check your internet connection or https://githubstatus.com"
+            ),
+        ),
         _proc(0, stdout=json.dumps({"allow_squash_merge": True})),
     ]
 
@@ -72,22 +78,28 @@ def test_permanent_failures_never_retry_even_with_transient_looking_url() -> Non
     clock = _FakeClock()
     cases = [
         (
+            1,
             "gh: Not Found (HTTP 404) https://api.github.com/repos/octo/deadline-timeout",
             "not_found",
         ),
-        ("gh: Bad credentials (HTTP 401)", "authentication"),
-        ("gh: Resource not accessible by integration (HTTP 403)", "forbidden"),
-        ("gh: Validation Failed (HTTP 422)", "invalid_request"),
+        (1, "gh: Bad credentials (HTTP 401)", "authentication"),
+        (
+            4,
+            "To get started with GitHub CLI, please run:  gh auth login",
+            "authentication",
+        ),
+        (1, "gh: Resource not accessible by integration (HTTP 403)", "forbidden"),
+        (1, "gh: Validation Failed (HTTP 422)", "invalid_request"),
     ]
-    for stderr, expected_kind in cases:
+    for rc, stderr, expected_kind in cases:
         calls = 0
 
         def runner(
-            args: list[str], *, _stderr: str = stderr, **kw: Any,
+            args: list[str], *, _rc: int = rc, _stderr: str = stderr, **kw: Any,
         ) -> subprocess.CompletedProcess[str]:
             nonlocal calls
             calls += 1
-            return _proc(1, stderr=_stderr)
+            return _proc(_rc, stderr=_stderr)
 
         proc, failure = run_classified_cli(
             ["gh", "api", "--hostname", "github.com", "repos/octo/demo"],

@@ -34,10 +34,13 @@ _AUTH_MARKERS = (
     "requires authentication",
     "token expired",
     "invalid token",
+    "gh auth login",
 )
 _NOT_FOUND_MARKERS = ("could not resolve to a repository", "not found")
 _TIMEOUT_MARKERS = ("timed out", "timeout", "deadline exceeded", "context deadline")
 _NETWORK_MARKERS = (
+    "error connecting to ",
+    "check your internet connection",
     "connection reset",
     "connection refused",
     "temporarily unavailable",
@@ -172,6 +175,8 @@ def classify_github_cli_failure(
         return ClassifiedFailure("timeout", True, detail, returncode, attempts)
     if returncode == 127:
         return ClassifiedFailure("cli_unavailable", False, detail, returncode, attempts)
+    if returncode == 4:
+        return ClassifiedFailure("authentication", False, detail, returncode, attempts)
 
     status_match = _HTTP_STATUS_RE.search(raw)
     if status_match is not None:
