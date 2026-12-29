@@ -166,7 +166,7 @@ def test_psmux_launcher_applies_session_options() -> None:
     text = _LAUNCHER_PS.read_text(encoding="utf-8")
     assert "session-options.ps1" in text, "launcher must dot-source the options script"
     assert "Set-AwPsmuxSessionOptions" in text or "Set-AwSessionOptionsSafe" in text
-    assert "WindowTitle" in text, "launcher must stamp top-level console/tab title"
+    assert "Set-AwConsoleWindowTitle" in text, "launcher must stamp top-level console/tab title"
 
 
 def test_session_options_re_enable_status_bar_per_session() -> None:
@@ -177,6 +177,7 @@ def test_session_options_re_enable_status_bar_per_session() -> None:
 
 
 def test_session_options_ps1_enables_status_on_at_runtime(tmp_path: Path) -> None:
+    import os
     import shutil
     import subprocess
     import sys
@@ -187,7 +188,9 @@ def test_session_options_ps1_enables_status_on_at_runtime(tmp_path: Path) -> Non
     if not pwsh:
         return
     log_file = tmp_path / "psmux-status.log"
-    fake_mux = tmp_path / "fake-psmux.cmd"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_mux = fake_bin / "psmux.cmd"
     fake_mux.write_text(
         f'@echo off\r\necho %*>>"{log_file}"\r\nexit /b 0\r\n',
         encoding="utf-8",
@@ -199,9 +202,17 @@ def test_session_options_ps1_enables_status_on_at_runtime(tmp_path: Path) -> Non
         "Set-AwPsmuxSessionOptions 'wt-ident-check'\n",
         encoding="utf-8",
     )
+    # Run with an isolated PATH that does NOT contain any host-installed psmux
+    # so the test passes on clean Windows CI runners and verifies $AwPsmuxBin
+    # works even when bare `psmux` is absent from PATH.
+    isolated_env = {
+        k: v for k, v in os.environ.items() if k.upper() != "PATH"
+    }
+    isolated_env["PATH"] = str(Path(pwsh).parent)
     res = subprocess.run(
         [pwsh, "-NoProfile", "-NoLogo", "-File", str(runner)],
         cwd=tmp_path,
+        env=isolated_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -211,3 +222,49 @@ def test_session_options_ps1_enables_status_on_at_runtime(tmp_path: Path) -> Non
     lines = log_file.read_text(encoding="utf-8").splitlines()
     assert any("set-option -t wt-ident-check status on" in line for line in lines)
     assert any("set-option -t wt-ident-check status-left" in line for line in lines)
+
+
+def test_console_window_title_runtime_precedence_sanitization_and_guards(
+    tmp_path: Path,
+) -> None:
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    pwsh = shutil.which("pwsh.exe") or shutil.which("pwsh")
+    if not pwsh:
+        return
+    runner = tmp_path / "run-title.ps1"
+    runner.write_text(
+        f". '{_SESSION_OPTS_PS}'\n"
+        "$applied = [Collections.Generic.List[string]]::new()\n"
+        "$rec = { param($t) $applied.Add($t) }\n"
+        "$r1 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle 'custom-tab' -Project 'proj' -WorktreeId 'wt-1' -TmuxEnv '' -Setter $rec\n"
+        "$r2 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle '' -Project 'proj' -WorktreeId 'wt-2' -TmuxEnv '' -Setter $rec\n"
+        "$r3 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle '' -Project '' -WorktreeId 'wt-3' -TmuxEnv '' -Setter $rec\n"
+        "$dirty = \"a`nb`tc\" + ('x' * 150)\n"
+        "$r4 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle $dirty -TmuxEnv '' -Setter $rec\n"
+        "$r5 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle 'in-mux' -TmuxEnv '/tmp/tmux,1,0' -Setter $rec\n"
+        "$r6 = Set-AwConsoleWindowTitle -Action 'refresh' -TabTitle 'refreshing' -TmuxEnv '' -Setter $rec\n"
+        "$r7 = Set-AwConsoleWindowTitle -Action 'local' -TabTitle 'boom' -TmuxEnv '' -Setter { param($t) throw 'no console' }\n"
+        "@{ results = @($r1,$r2,$r3,$r4,$r5,$r6,$r7); applied = @($applied) } | ConvertTo-Json -Compress\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(runner)],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout.strip())
+    assert data["results"] == [True, True, True, True, False, False, False]
+    assert data["applied"][:3] == ["custom-tab", "proj:wt-2", "wt-3"]
+    assert data["applied"][3].startswith("a b c")
+    assert len(data["applied"][3]) == 120
+    assert "\n" not in data["applied"][3] and "\t" not in data["applied"][3]
