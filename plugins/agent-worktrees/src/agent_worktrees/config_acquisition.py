@@ -26,6 +26,17 @@ _collector: contextvars.ContextVar[tuple[int, list[SourceObservation]] | None] =
 _T = TypeVar("_T")
 
 
+DEFAULT_UPDATE_PARALLELISM = 3
+MAX_UPDATE_PARALLELISM = 4
+
+
+def parse_update_parallelism(value: object) -> int:
+    """Return bounded worker count (1..4, default 3) from file-backed ``update_parallelism``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_UPDATE_PARALLELISM
+    return max(1, min(MAX_UPDATE_PARALLELISM, value))
+
+
 class StrictOptions(TypedDict, total=False):
     strict: bool
 

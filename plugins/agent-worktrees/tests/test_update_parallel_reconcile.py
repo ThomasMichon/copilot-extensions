@@ -9,7 +9,21 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import update_events, update_runtime, update_runtime_plan
+from agent_worktrees import config as cfg, update_events, update_runtime, update_runtime_plan
+
+
+def _configure_parallelism(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: object,
+) -> Path:
+    """Point global ``config.yaml`` at an isolated file with ``update_parallelism``."""
+    config_file = tmp_path / "global-config.yaml"
+    if value is None:
+        config_file.write_text("{}\n", encoding="utf-8")
+    else:
+        config_file.write_text(f"update_parallelism: {value!r}\n", encoding="utf-8")
+    monkeypatch.setattr(cfg, "active_project", lambda: None)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: config_file)
+    return config_file
 
 
 def test_planned_reconcile_runs_independent_apps_in_parallel_and_preserves_order(
@@ -33,7 +47,7 @@ def test_planned_reconcile_runs_independent_apps_in_parallel_and_preserves_order
         "record",
         lambda phase, component, status, **_kw: recorded_order.append(f"{component}:{status}"),
     )
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    _configure_parallelism(monkeypatch, tmp_path, 3)
 
     plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
@@ -77,7 +91,7 @@ def test_planned_module_update_runs_independent_modules_in_parallel(
         "record",
         lambda phase, component, status, **_kw: recorded_order.append(f"{phase}:{component}:{status}"),
     )
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    _configure_parallelism(monkeypatch, tmp_path, 2)
 
     plan = (
         update_runtime_plan.RuntimeUpdateStep("mod-a", "module_update", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
@@ -94,14 +108,59 @@ def test_planned_module_update_runs_independent_modules_in_parallel(
 def test_planned_reconcile_serializes_duplicate_targets_retirements_and_clamps_parallelism(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    monkeypatch.delenv("AGENT_WORKTREES_UPDATE_PARALLELISM", raising=False)
+    # Default when unset in config.yaml, and env-var overrides are ignored.
+    _configure_parallelism(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "1")
     assert update_runtime._reconcile_max_workers() == 3
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "99")
+
+    # Clamping and invalid/bool rejection from global config.yaml.
+    _configure_parallelism(monkeypatch, tmp_path, 99)
     assert update_runtime._reconcile_max_workers() == 4
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "0")
+    _configure_parallelism(monkeypatch, tmp_path, 0)
     assert update_runtime._reconcile_max_workers() == 1
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "not-an-int")
+    _configure_parallelism(monkeypatch, tmp_path, True)
     assert update_runtime._reconcile_max_workers() == 3
+    _configure_parallelism(monkeypatch, tmp_path, "not-an-int")
+    assert update_runtime._reconcile_max_workers() == 3
+
+    # Project machine-local config.yaml and active project drop-ins override global config.yaml
+    # even when global config.yaml carries a different legacy repo_name.
+    global_cfg = _configure_parallelism(monkeypatch, tmp_path, 4)
+    global_cfg.write_text("repo_name: old\nupdate_parallelism: 4\n", encoding="utf-8")
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    project_cfg = project_dir / "config.yaml"
+    project_cfg.write_text("{}\n", encoding="utf-8")
+    seen_projects: list[str] = []
+    real_load_config_d = cfg._load_config_d
+
+    def _recording_load_config_d(directory: Path, *, project_name: str = "", **kw: Any) -> dict[str, Any]:
+        seen_projects.append(project_name)
+        if project_name == "demo":
+            return {"update_parallelism": 1}
+        return real_load_config_d(directory, project_name=project_name, **kw)
+
+    monkeypatch.setattr(cfg, "active_project", lambda: "demo")
+    monkeypatch.setattr(cfg, "default_config_path", lambda: project_cfg)
+    monkeypatch.setattr(cfg, "_load_config_d", _recording_load_config_d)
+    assert update_runtime._reconcile_max_workers() == 1
+    assert seen_projects == ["demo"]
+    monkeypatch.setattr(cfg, "_load_config_d", real_load_config_d)
+
+    project_cfg.write_text("update_parallelism: 2\n", encoding="utf-8")
+    assert update_runtime._reconcile_max_workers() == 2
+
+    # Config.load_config() exposes the same file-backed update_parallelism field.
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    project_cfg.write_text(
+        f"update_parallelism: 2\nrepos:\n  demo:\n    anchor: {str(anchor)!r}\n",
+        encoding="utf-8",
+    )
+    loaded = cfg.load_config(project_cfg, project="demo", include_knowledge_preferences=False)
+    assert loaded.update_parallelism == 2
+    assert global_cfg.exists()
+    _configure_parallelism(monkeypatch, tmp_path, None)
 
     caller_tid = threading.get_ident()
     tids: list[int] = []
@@ -138,7 +197,7 @@ def test_prepared_source_without_application_stays_serial_outside_worker_pool(
         return "OK"
 
     monkeypatch.setattr(update_runtime, "_execute_runtime_step", _fake_step)
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    _configure_parallelism(monkeypatch, tmp_path, 3)
 
     non_app_source = cast(Any, SimpleNamespace(application=None))
     app_source = cast(Any, SimpleNamespace(application=object()))
@@ -178,7 +237,7 @@ def test_no_plan_module_update_stays_serial_for_multiple_modules(
 
     monkeypatch.setattr(update_runtime_plan, "plan_modules", lambda *_a, **_kw: fake_plan)
     monkeypatch.setattr(update_runtime, "_execute_runtime_step", _record_tid)
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    _configure_parallelism(monkeypatch, tmp_path, 3)
 
     assert update_runtime._update_modules(tmp_path, "linux", None, targets={}) is True
     assert tids == [caller_tid, caller_tid]
@@ -206,7 +265,7 @@ def test_planned_reconcile_and_module_update_record_completed_siblings_before_re
         "record",
         lambda phase, component, status, **_kw: recorded.append((phase, component, status)),
     )
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    _configure_parallelism(monkeypatch, tmp_path, 2)
 
     reconcile_plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-boom", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
@@ -261,7 +320,7 @@ def test_parallel_interruption_cancels_queued_steps_and_signals_active_workers(
         yield from real_as_completed(fs)  # pragma: no cover
 
     monkeypatch.setattr(_update_parallel, "as_completed", _interrupting_as_completed)
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    _configure_parallelism(monkeypatch, tmp_path, 2)
     plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-run-1", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
         update_runtime_plan.RuntimeUpdateStep("agent-run-2", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
@@ -306,7 +365,7 @@ def test_parallel_preserves_multiple_worker_and_shutdown_cleanup_failures(
             raise RuntimeError("worker-a-failed")
         raise _CleanupError("worker-b-cleanup-unconfirmed")
 
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    _configure_parallelism(monkeypatch, tmp_path, 2)
     plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
         update_runtime_plan.RuntimeUpdateStep("agent-b", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
@@ -358,7 +417,7 @@ def test_required_agent_ssh_stays_serial_and_validation_subprocess_cancels_promp
         tids[step.name] = threading.get_ident()
         return "OK"
 
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    _configure_parallelism(monkeypatch, tmp_path, 3)
     plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-ssh", "runtime_reconcile", tmp_path / "ssh", runtime_root=tmp_path / "rt-ssh", required=True),
         update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
@@ -436,7 +495,7 @@ def test_prepared_runtime_source_validate_cancels_promptly_through_runtime_step(
         "agent_worktrees.reconcile_application_footprint.is_application_footprint_managed",
         lambda *_a, **_kw: False,
     )
-    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    _configure_parallelism(monkeypatch, tmp_path, 2)
 
     started_validation = threading.Event()
     real_run_cancellable = _update_parallel.run_cancellable_subprocess
