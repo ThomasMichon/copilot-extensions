@@ -94,6 +94,10 @@ class _HookTermination:
         self.unwinding = False
         self.exiting = False
         self.releases = ExitStack()
+        self.writer_settlements: list[Callable[[], bool]] = []
+
+    def register_writer_settlement(self, settle: Callable[[], bool]) -> None:
+        self.writer_settlements.append(settle)
 
     def __call__(self, _signum: int, _frame: FrameType | None) -> None:
         self.received = True
@@ -132,7 +136,18 @@ def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
         try:
             termination.releases.close()
         finally:
-            termination.restore_native_exit()
+            settled = True
+            for settle in reversed(termination.writer_settlements):
+                try:
+                    settled = settle() and settled
+                except Exception:
+                    settled = False
+            if settled:
+                termination.restore_native_exit()
+            else:
+                # The writer thread still owns retirement. Let Python join it
+                # rather than abandon an unconfirmed child on native exit.
+                atexit.register(termination.restore_native_exit)
 
 
 @contextmanager

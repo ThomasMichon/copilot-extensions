@@ -16,6 +16,7 @@ import os
 import runpy
 import sys
 import threading
+import time
 from pathlib import Path
 
 scripts, suite, mode = sys.argv[1:]
@@ -62,7 +63,58 @@ def existing_fixture():
         signal.raise_signal(signal.SIGTERM)
     return 0
 
-if mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
+if mode == "guidance-child":
+    import session_dynamic_guidance as dyn
+
+    home = Path(suite).parent
+    os.environ["COPILOT_HOME"] = str(home / ".copilot")
+    os.environ.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    dyn._activation_states = lambda *a, **k: {"fixture-guidance": True}
+    plugins = home / "plugins"
+    writer = plugins / "fixture-guidance" / "scripts" / "write_session_guidance.py"
+    writer.parent.mkdir(parents=True)
+    pid_file = home / "writer.pid"
+    writer.write_text(
+        "import os, time\\nfrom pathlib import Path\\n"
+        + f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\\n"
+        + "time.sleep(30)\\n"
+    )
+    raise_signal = signal.raise_signal
+    child_pid = None
+
+    def interrupt(*args, **kwargs):
+        global child_pid
+        until = time.monotonic() + 2.0
+        while time.monotonic() < until:
+            if pid_file.exists() and (raw := pid_file.read_text()):
+                child_pid = int(raw)
+                assert Path(f"/proc/{child_pid}").exists()
+                raise_signal(signal.SIGTERM)
+            time.sleep(0.01)
+        raise AssertionError("real guidance writer did not start")
+
+    def observe_signal(signum):
+        if signal.getsignal(signum) is signal.SIG_DFL:
+            assert child_pid is not None
+            assert not Path(f"/proc/{child_pid}").exists()
+            assert not list((Path(suite) / "footprint-writers").iterdir())
+            print("reaped guidance writer before signal exit", flush=True)
+        return raise_signal(signum)
+
+    def guidance_fixture():
+        acquire()
+        dyn.materialize_dynamic_session_guidance(
+            {"sessionId": "fixture-guidance", "cwd": str(home)},
+            home=home, plugins_root=plugins,
+            specs=(dyn.DynamicPluginSpec("fixture-guidance", False, 0.0, 1.5),),
+            overall_deadline_s=2.0,
+        )
+        return 0
+
+    dyn.as_completed = interrupt
+    signal.raise_signal = observe_signal
+    raise SystemExit(_writer_identity().run_with_linux_writer_shutdown(guidance_fixture))
+elif mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
     script = Path(scripts) / "hook_client.py"
     unrelated = Path(suite) / "footprint-writers" / "unrelated"
     lease_inode = None
@@ -132,7 +184,7 @@ else:
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SIGTERM and owner-only writer lease")
 @pytest.mark.parametrize("mode", [
     "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
-    "callback-entry", "normal-return", "active-thread", "after-restore",
+    "callback-entry", "normal-return", "active-thread", "after-restore", "guidance-child",
 ])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
@@ -155,7 +207,10 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
         return
     if mode != "custom":
         assert result.returncode == -signal.SIGTERM, result.stdout + result.stderr
-        assert result.stdout.splitlines() == ["lease held"]
+        expected = ["lease held"]
+        if mode == "guidance-child":
+            expected.append("reaped guidance writer before signal exit")
+        assert result.stdout.splitlines() == expected
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.splitlines() == ["lease held", "existing handler"]

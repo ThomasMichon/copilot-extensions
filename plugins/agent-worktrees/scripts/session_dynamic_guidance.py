@@ -33,7 +33,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -711,6 +712,30 @@ def materialize_dynamic_session_guidance(
             pool = ThreadPoolExecutor(max_workers=workers)
             futures: dict[Future[str | None], tuple[DynamicPluginSpec, Path | None]] = {}
             settled: set[str] = set()
+            handler = signal.getsignal(signal.SIGTERM)
+            register = getattr(handler, "register_writer_settlement", None)
+            submit_guard = getattr(handler, "standalone_writer_guard", nullcontext)
+
+            def settle_writers() -> bool:
+                # The running futures own their child timeouts and reap. Queued
+                # futures were already cancelled by the pool's shutdown.
+                active = [future for future in futures if not future.done()]
+                _, pending = wait(
+                    active, timeout=max(0.0, mono_deadline + 1.5 - time.monotonic()),
+                )
+                if not pending:
+                    clean_stage()
+                return not pending
+
+            def clean_stage() -> None:
+                try:
+                    if not _is_link_or_reparse(stage_session_dir):
+                        shutil.rmtree(stage_session_dir, ignore_errors=True)
+                except OSError:
+                    pass
+
+            if register is not None:
+                register(settle_writers)
             try:
                 for spec, plugin_dir, writer_script, cache_file in to_execute:
                     if not owner_ok() or time.monotonic() >= mono_deadline:
@@ -718,18 +743,19 @@ def materialize_dynamic_session_guidance(
                     staged_output = (
                         stage_instructions / spec.name / "session-guidance.instructions.md"
                     )
-                    fut = pool.submit(
-                        _run_dynamic_writer,
-                        spec,
-                        plugin_dir,
-                        writer_script,
-                        encoded_stage,
-                        staged_output,
-                        home_dir=home_dir,
-                        mono_deadline=mono_deadline,
-                        wall_deadline=wall_deadline,
-                    )
-                    futures[fut] = (spec, cache_file)
+                    with submit_guard():
+                        fut = pool.submit(
+                            _run_dynamic_writer,
+                            spec,
+                            plugin_dir,
+                            writer_script,
+                            encoded_stage,
+                            staged_output,
+                            home_dir=home_dir,
+                            mono_deadline=mono_deadline,
+                            wall_deadline=wall_deadline,
+                        )
+                        futures[fut] = (spec, cache_file)
 
                 try:
                     wait_budget = max(0.1, mono_deadline - time.monotonic())
@@ -789,11 +815,8 @@ def materialize_dynamic_session_guidance(
                                             pass
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
-                try:
-                    if not _is_link_or_reparse(stage_session_dir):
-                        shutil.rmtree(stage_session_dir, ignore_errors=True)
-                except OSError:
-                    pass
+                if register is None:
+                    clean_stage()
 
     return DynamicGuidanceResult(
         session_id=session_id,
