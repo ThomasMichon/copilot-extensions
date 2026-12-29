@@ -652,20 +652,8 @@ def resolve_pair(
 
     if record is None:
         current_dir = cwd or os.getcwd()
-        project_hint = (
-            config.repo_name
-            if config is not None and isinstance(getattr(config, "repo_name", None), str) and config.repo_name
-            else None
-        )
-        tracking_path = cfg.tracking_dir(project_hint) if project_hint else None
-        worktree_id = tracking.find_worktree_id_by_cwd(
-            current_dir, project=project_hint, directory=tracking_path,
-        )
-        record = (
-            tracking.load_record_by_id(worktree_id, tracking_path=tracking_path)
-            if worktree_id
-            else None
-        )
+        worktree_id = tracking.find_worktree_id_by_cwd(current_dir)
+        record = tracking.load_record_by_id(worktree_id) if worktree_id else None
     if record is None:
         return StatePair(
             paired=False, error="current directory is not a tracked worktree"

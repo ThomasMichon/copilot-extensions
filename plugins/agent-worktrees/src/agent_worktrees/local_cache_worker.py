@@ -216,13 +216,23 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
         gate.release()
     copy_deadline = None
     restart_required = False
+    cached_pair_lookup: tuple[bool, Any] = (False, None)
     while True:
         from . import knowledge_overlay_refresh, promoted_footprint_overlay
 
         overlay_res = promoted_footprint_overlay.sync_checkout_overlay_best_effort(root, ensure_trust=False)
         if overlay_res.get("changed"):
             restart_required = True
-        pair_res = knowledge_overlay_refresh.refresh_for_checkout_best_effort(root, log_stderr=False)
+        if not cached_pair_lookup[0]:
+            cached_pair_lookup = (True, knowledge_overlay_refresh._find_admitted_record_for_checkout(root))
+        found_pair = cached_pair_lookup[1]
+        if found_pair is not None:
+            pair_rec, pair_cfg = found_pair
+            pair_res = knowledge_overlay_refresh.compose_for_record_best_effort(
+                pair_rec, pair_cfg, log_stderr=False,
+            )
+        else:
+            pair_res = {"action": "no-op", "changed": False}
         if pair_res.get("action") == "error" and pair_res.get("error"):
             _log(directory, f"knowledge overlay refresh skipped: {pair_res['error']}")
         elif pair_res.get("changed"):

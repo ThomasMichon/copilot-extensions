@@ -411,3 +411,141 @@ def test_update_integration_refreshes_paired_knowledge_overlays_even_if_promoted
     assert ok is True
     assert calls == ["promoted", "knowledge"]
     assert any(step == "knowledge-overlays" and "1 updated" in detail for _p, step, detail in recorded)
+
+
+def test_stale_knowledge_pair_ref_does_not_rewrite_other_valid_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, knowledge, _h_rec, _k_rec, _h_cfg, k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+    before = (harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+
+    # Create a stale knowledge record whose pair_ref points at harness (which belongs to pair-1),
+    # but carries a mismatched pair_id ("stale-pair") and non-reciprocal worktree_id.
+    stale_k = _init_git_repo(tmp_path / "stale-knowledge-wt")
+    machine_name = cfg.detect_machine()
+    stale_rec = tracking.WorktreeRecord(
+        worktree_id="wt-stale-k",
+        repo="knowledge",
+        branch="worktree/wt-stale-k",
+        worktree_path=str(stale_k),
+        machine=machine_name,
+        platform=cfg.detect_platform(),
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Stale knowledge",
+        completed_at=None,
+        pair_id="stale-pair",
+        pair_role="knowledge",
+        pair_kind="worktree",
+        pair_ref=f"{machine_name}/harness/wt-harness",
+    )
+    tracking.save_record(stale_rec, cfg.tracking_dir("knowledge") / "wt-stale-k.yaml")
+    stale_rec = tracking.load_record(cfg.tracking_dir("knowledge") / "wt-stale-k.yaml")
+
+    result = kor.compose_for_record_best_effort(stale_rec, k_cfg, log_stderr=False)
+    assert result["action"] == "no-op"
+    assert result["changed"] is False
+    assert (harness / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8") == before
+
+
+def test_refresh_for_checkout_avoids_loading_unrelated_projects_or_admitting_unrelated_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, knowledge_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+
+    # Register two unrelated projects and two unrelated worktrees.
+    state_home = tmp_path / "state"
+    extra_dirs: dict[str, Path] = {}
+    machine_name = cfg.detect_machine()
+    platform_name = cfg.detect_platform()
+    for name in ("unrelated-a", "unrelated-b"):
+        pdir = state_home / name
+        (pdir / "worktrees").mkdir(parents=True)
+        extra_dirs[name] = pdir
+        wt_path = tmp_path / f"{name}-wt"
+        wt_path.mkdir()
+        rec = tracking.WorktreeRecord(
+            worktree_id=f"wt-{name}",
+            repo=name,
+            branch=f"worktree/wt-{name}",
+            worktree_path=str(wt_path),
+            machine=machine_name,
+            platform=platform_name,
+            status="active",
+            started_at="2026-01-01T00:00:00",
+            last_resumed_at="2026-01-01T00:00:00",
+            resume_count=0,
+            title=name,
+            completed_at=None,
+        )
+        tracking.save_record(rec, pdir / "worktrees" / f"wt-{name}.yaml")
+
+    all_dirs = {
+        "harness": state_home / "harness",
+        "knowledge": state_home / "knowledge",
+        **extra_dirs,
+    }
+    configs = {"harness": harness_cfg, "knowledge": knowledge_cfg}
+    config_loads: list[str] = []
+    admission_checks: list[str] = []
+
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: all_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: all_dirs[name or "harness"] / "worktrees")
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {k: {"anchor": str(tmp_path / f"{k}-wt")} for k in all_dirs}
+        },
+    )
+
+    def _spy_load_config(path: Path | None = None, *, project: str | None = None, **_k: object) -> cfg.Config:
+        key = project or (Path(path).parent.name if path else "harness")
+        config_loads.append(key)
+        return configs[key]
+
+    def _spy_admitted(rec: tracking.WorktreeRecord, _c: cfg.Config) -> bool:
+        admission_checks.append(rec.worktree_id)
+        return rec.status == "active"
+
+    monkeypatch.setattr(cfg, "load_config", _spy_load_config)
+    monkeypatch.setattr(kor, "is_local_admitted_record", _spy_admitted)
+
+    found = kor._find_admitted_record_for_checkout(harness)
+    assert found is not None
+    assert found[0].worktree_id == "wt-harness"
+    # Deterministic work bounds: never loads unrelated projects or admits unrelated records.
+    assert config_loads == ["harness"]
+    assert admission_checks == ["wt-harness"]
+
+
+def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import state_root
+
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    # Simulate ambient active project = knowledge while caller passes harness_cfg.
+    monkeypatch.setattr(cfg, "active_project", lambda: "knowledge")
+    monkeypatch.setattr(
+        cfg,
+        "tracking_dir",
+        lambda name=None: (tmp_path / "state" / (name or "knowledge") / "worktrees"),
+    )
+
+    resolved = state_root.resolve_pair(harness_cfg, cwd=str(knowledge))
+    assert resolved.error is None
+    assert resolved.paired is True
+    assert resolved.current is not None and resolved.current.role == "knowledge"
+    assert resolved.sibling is not None and resolved.sibling.role == "harness"
+    assert Path(resolved.sibling.path).resolve() == harness.resolve()

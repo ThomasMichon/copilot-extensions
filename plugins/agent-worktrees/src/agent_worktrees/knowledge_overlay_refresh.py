@@ -71,59 +71,86 @@ def _discover_tracked_repo_names() -> list[str]:
 def _resolve_harness_target(
     record: tracking.WorktreeRecord,
     config: cfg.Config,
-) -> tuple[Path | None, cfg.Config | None]:
-    """Return ``(harness_path, harness_config)`` if ``record`` targets an admitted local harness."""
+) -> tuple[Path | None, tracking.WorktreeRecord | None, cfg.Config | None]:
+    """Return ``(harness_path, harness_record, harness_config)`` for an admitted local pair."""
     if record.pair_role == "knowledge":
+        resolution = state_root.resolve_pair(None, record=record)
+        if (
+            resolution.error
+            or not resolution.paired
+            or resolution.sibling is None
+            or resolution.sibling.role != "harness"
+        ):
+            return None, None, None
         sibling = tracking.find_paired_record(record)
         if sibling is None or not sibling.worktree_path or not sibling.repo:
-            return None, None
+            return None, None, None
         try:
             harness_config = cfg.load_config(
                 cfg.project_dir(sibling.repo) / "config.yaml",
                 project=sibling.repo,
             )
         except (OSError, RuntimeError, ValueError):
-            return None, None
+            return None, None, None
         if not is_local_admitted_record(sibling, harness_config):
-            return None, None
-        return Path(sibling.worktree_path).resolve(), harness_config
+            return None, None, None
+        return Path(sibling.worktree_path).resolve(), sibling, harness_config
 
     harness_path = Path(record.worktree_path).resolve()
-    return harness_path, config
+    return harness_path, record, config
 
 
 def _find_admitted_record_for_checkout(
     checkout: Path,
 ) -> tuple[tracking.WorktreeRecord, cfg.Config] | None:
-    """Resolve the deepest locally admitted non-terminal record matching ``checkout``."""
+    """Resolve the deepest locally admitted non-terminal record matching ``checkout``.
+
+    Matches checkout paths first so unrelated projects and worktrees avoid
+    config loading and record-admission checks.
+    """
     try:
         target_key = _normalize_key(checkout)
     except OSError:
         return None
-    best: tuple[int, tracking.WorktreeRecord, cfg.Config] | None = None
+
+    matched: list[tuple[int, str, tracking.WorktreeRecord]] = []
     for repo_name in _discover_tracked_repo_names():
         try:
-            project_config = cfg.load_config(
-                cfg.project_dir(repo_name) / "config.yaml",
-                project=repo_name,
-            )
             records = tracking.list_records(
                 cfg.tracking_dir(repo_name), copy_records=False,
             )
         except Exception:
             continue
         for record in records:
-            if not is_local_admitted_record(record, project_config):
+            if not record.worktree_path:
                 continue
             try:
                 rec_key = _normalize_key(Path(record.worktree_path))
             except OSError:
                 continue
             if target_key == rec_key or target_key.startswith(rec_key + os.sep):
-                rank = len(rec_key)
-                if best is None or rank > best[0]:
-                    best = (rank, record, project_config)
-    return (best[1], best[2]) if best is not None else None
+                matched.append((len(rec_key), repo_name, record))
+
+    if not matched:
+        return None
+
+    matched.sort(key=lambda item: item[0], reverse=True)
+    loaded_configs: dict[str, cfg.Config | None] = {}
+    for _rank, repo_name, record in matched:
+        if repo_name not in loaded_configs:
+            try:
+                loaded_configs[repo_name] = cfg.load_config(
+                    cfg.project_dir(repo_name) / "config.yaml",
+                    project=repo_name,
+                )
+            except Exception:
+                loaded_configs[repo_name] = None
+        project_config = loaded_configs[repo_name]
+        if project_config is None:
+            continue
+        if is_local_admitted_record(record, project_config):
+            return record, project_config
+    return None
 
 
 def compose_for_record_best_effort(
@@ -141,8 +168,8 @@ def compose_for_record_best_effort(
             "changed": False,
             "checkout": str(record.worktree_path or ""),
         }
-    harness_path, harness_config = _resolve_harness_target(record, config)
-    if harness_path is None:
+    harness_path, compose_record, harness_config = _resolve_harness_target(record, config)
+    if harness_path is None or compose_record is None:
         return {
             "action": "no-op",
             "paired": False,
@@ -160,14 +187,6 @@ def compose_for_record_best_effort(
         }
     try:
         _assert_safe_automatic_target(harness_path)
-        compose_record = record if record.pair_role != "knowledge" else tracking.find_paired_record(record)
-        if compose_record is None:
-            return {
-                "action": "no-op",
-                "paired": False,
-                "changed": False,
-                "checkout": str(harness_path),
-            }
         return knowledge_plugins.compose_from_pair(
             cwd=compose_record.worktree_path,
             config=harness_config,
