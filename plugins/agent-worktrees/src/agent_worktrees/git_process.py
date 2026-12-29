@@ -91,11 +91,31 @@ def _is_partial_clone(
 
 
 def _has_checkout_filters(
-    git_exe: str, cwd: str | Path | None, *, env: dict[str, str] | None = None,
+    git_exe: str,
+    cwd: str | Path | None,
+    *,
+    env: dict[str, str] | None = None,
+    git_version: tuple[int, int] | None = None,
+    _visited: set[Path] | None = None,
 ) -> bool:
-    """Detect whether tracked files in ``cwd`` bind a configured clean/process filter."""
+    """Detect whether tracked files or initialized submodules bind clean/process filters."""
     if cwd is None:
         return False
+    base = Path(cwd)
+    try:
+        resolved_base = base.resolve()
+    except OSError:
+        return True
+    visited = _visited if _visited is not None else set()
+    if resolved_base in visited:
+        return False
+    visited.add(resolved_base)
+
+    if (git_version is None or git_version < (2, 45)) and _is_partial_clone(
+        git_exe, base, env=env,
+    ):
+        return True
+
     cmd = [
         git_exe, "--no-optional-locks", "config", "--includes", "-z",
         "--get-regexp", r"^filter\..*\.(clean|process)$",
@@ -103,7 +123,7 @@ def _has_checkout_filters(
     try:
         proc = subprocess.run(
             cmd,
-            cwd=cwd,
+            cwd=base,
             env=env,
             capture_output=True,
             text=True,
@@ -115,42 +135,24 @@ def _has_checkout_filters(
         )
     except (OSError, subprocess.SubprocessError):
         return True
-    if proc.returncode == 1 and not (proc.stdout or ""):
-        return False
-    if proc.returncode != 0:
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and bool(proc.stdout or "")):
         return True
     configured_filters: set[str] = set()
-    for entry in (proc.stdout or "").split("\0"):
-        if not entry:
-            continue
-        key, has_sep, raw_val = entry.partition("\n")
-        if has_sep and raw_val.strip():
-            parts = key.strip().split(".")
-            if len(parts) >= 3 and parts[0].lower() == "filter":
-                configured_filters.add(".".join(parts[1:-1]))
-    if not configured_filters:
-        return False
-    # Only fail closed when at least one tracked file in the checkout actually binds
-    # one of those configured filters (avoids false positives from global Git LFS).
+    if proc.returncode == 0:
+        for entry in (proc.stdout or "").split("\0"):
+            if not entry:
+                continue
+            key, has_sep, raw_val = entry.partition("\n")
+            if has_sep and raw_val.strip():
+                parts = key.strip().split(".")
+                if len(parts) >= 3 and parts[0].lower() == "filter":
+                    configured_filters.add(".".join(parts[1:-1]))
+
     try:
         ls_proc = subprocess.run(
-            [git_exe, "--no-optional-locks", "ls-files", "-z"],
-            cwd=cwd,
+            [git_exe, "--no-optional-locks", "ls-files", "--stage", "-z"],
+            cwd=base,
             env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
-            **no_window_kwargs(),
-        )
-        if ls_proc.returncode != 0:
-            return True
-        if not ls_proc.stdout:
-            return False
-        attr_proc = subprocess.run(
-            [git_exe, "--no-optional-locks", "check-attr", "--stdin", "-z", "filter"],
-            cwd=cwd,
-            env=env,
-            input=ls_proc.stdout,
             capture_output=True,
             timeout=5,
             check=False,
@@ -158,11 +160,52 @@ def _has_checkout_filters(
         )
     except (OSError, subprocess.SubprocessError):
         return True
-    if attr_proc.returncode != 0:
+    if ls_proc.returncode != 0:
         return True
-    tokens = attr_proc.stdout.decode("utf-8", errors="replace").split("\0")
-    for idx in range(0, len(tokens) - 2, 3):
-        if tokens[idx + 1] == "filter" and tokens[idx + 2] in configured_filters:
+
+    regular_paths: list[bytes] = []
+    submodule_paths: list[str] = []
+    for raw_entry in ls_proc.stdout.split(b"\0"):
+        if not raw_entry:
+            continue
+        meta, sep, raw_path = raw_entry.partition(b"\t")
+        if not sep or not raw_path:
+            continue
+        mode = meta.split(b" ", 1)[0]
+        if mode == b"160000":
+            submodule_paths.append(raw_path.decode("utf-8", errors="surrogateescape"))
+        else:
+            regular_paths.append(raw_path)
+
+    if configured_filters and regular_paths:
+        try:
+            attr_proc = subprocess.run(
+                [git_exe, "--no-optional-locks", "check-attr", "--stdin", "-z", "filter"],
+                cwd=base,
+                env=env,
+                input=b"\0".join(regular_paths) + b"\0",
+                capture_output=True,
+                timeout=5,
+                check=False,
+                **no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if attr_proc.returncode != 0:
+            return True
+        tokens = attr_proc.stdout.decode("utf-8", errors="replace").split("\0")
+        for idx in range(0, len(tokens) - 2, 3):
+            if tokens[idx + 1] == "filter" and tokens[idx + 2] in configured_filters:
+                return True
+
+    for sub_rel in submodule_paths:
+        sub_dir = base / sub_rel
+        try:
+            if (sub_dir / ".git").exists() and _has_checkout_filters(
+                git_exe, sub_dir, env=env, git_version=git_version, _visited=visited,
+            ):
+                return True
+        except OSError:
             return True
     return False
 
@@ -248,6 +291,7 @@ def execute(
     soft_timeout: float | None = None,
 ) -> ProcessResult:
     if _READ_ONLY_PROBES.get() and command:
+        env = {**env, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
         version = _git_version(command[0])
         if (version is None or version < (2, 45)) and _is_partial_clone(
             command[0], cwd, env=env,
@@ -255,7 +299,9 @@ def execute(
             raise ReadOnlyGitUnsupportedError(
                 "read-only Git probe cannot prevent partial-clone lazy fetch on Git < 2.45"
             )
-        if "status" in command[1:] and _has_checkout_filters(command[0], cwd, env=env):
+        if "status" in command[1:] and _has_checkout_filters(
+            command[0], cwd, env=env, git_version=version,
+        ):
             raise ReadOnlyGitUnsupportedError(
                 "read-only Git probe cannot run status on checkout with clean/process filters"
             )
@@ -266,7 +312,6 @@ def execute(
             "-c", "gc.auto=0",
             *command[1:],
         ]
-        env = {**env, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
     if (
         timeout is None and soft_timeout is None and kill_tree
         and capture and input_data is None and observation_deadline is None

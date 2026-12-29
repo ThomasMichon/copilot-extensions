@@ -881,3 +881,63 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
     assert flt_rep["summary"]["eligible_count"] == 0
     assert flt_rep["held_or_unknown"][0]["disposition"] == "unknown"
     assert flt_rep["held_or_unknown"][0]["bucket"] == "read-only-git-unsupported"
+
+    # 9. Initialized submodule with clean filter must be blocked and never invoke the filter,
+    #    and preflight subprocesses must receive GIT_NO_LAZY_FETCH=1 + GIT_OPTIONAL_LOCKS=0.
+    sub_src = tmp_path / "nested-sub-src"
+    _init_git_repo(sub_src)
+    (sub_src / ".gitattributes").write_text("*.dat filter=submarker\n", encoding="utf-8")
+    (sub_src / "nested.dat").write_text("nested-v1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", ".gitattributes", "nested.dat"],
+        cwd=sub_src, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "add nested dat"], cwd=sub_src, check=True, capture_output=True,
+    )
+    sup_anchor = tmp_path / "sup-anchor"
+    _init_git_repo(sup_anchor)
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "submod"],
+        cwd=sup_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "add submod"], cwd=sup_anchor, check=True, capture_output=True,
+    )
+    sub_marker = tmp_path / "sub-filter-ran.marker"
+    sub_helper = tmp_path / "sub_clean_filter.py"
+    sub_helper.write_text(
+        f"import pathlib, sys\npathlib.Path({str(sub_marker)!r}).write_text('ran')\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+        encoding="utf-8",
+    )
+    sub_checkout = sup_anchor / "submod"
+    subprocess.run(
+        ["git", "config", "filter.submarker.clean", f'"{sys.executable}" "{sub_helper}"'],
+        cwd=sub_checkout, check=True, capture_output=True,
+    )
+    (sub_checkout / "nested.dat").write_text("nested-modified\n", encoding="utf-8")
+
+    preflight_envs: list[dict[str, str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and any(tok in cmd for tok in ("check-attr", "ls-files")):
+            if isinstance(kw.get("env"), dict):
+                preflight_envs.append(dict(kw["env"]))
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+    with git_process.read_only_git_probes():
+        with pytest.raises(git_process.ReadOnlyGitUnsupportedError):
+            git_process.execute(
+                ["git", "status", "--porcelain"], cwd=sup_anchor, env={}, capture=True,
+                timeout=5, kill_tree=False, input_data=None, observation_deadline=None,
+                run=lambda *a, **k: pytest.fail("must not run status on filter-bound submodule"),
+                bounded_run=lambda *a, **k: pytest.fail("must not run status"),
+                window_options=dict,
+            )
+    assert not sub_marker.exists()
+    assert preflight_envs
+    assert all(e.get("GIT_NO_LAZY_FETCH") == "1" for e in preflight_envs)
+    assert all(e.get("GIT_OPTIONAL_LOCKS") == "0" for e in preflight_envs)
