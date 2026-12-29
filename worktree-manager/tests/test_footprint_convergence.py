@@ -506,6 +506,152 @@ def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Linux boot publication")
+@pytest.mark.parametrize("short", [False, True], ids=["retained-ordinary", "compact"])
+def test_vault_convergence_attests_the_stable_boot_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool,
+) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    source = repo / "plugins/agent-vault/src/agent_vault/boot_enrollment.py"
+    parsed = ast.parse(source.read_text(encoding="utf-8"))
+    helpers = ast.Module(body=[
+        node for node in parsed.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"render_unit", "_literal", "_token"}
+    ], type_ignores=[])
+    scope: dict[str, Any] = {"Path": Path, "BOOT_SCRIPT": "vault-foreground-boot.py"}
+    exec(compile(helpers, str(source), "exec"), scope)
+    root = states.suite_root(tmp_path) / "apps/agent-vault"
+    name = autostart._selected_unit("agent-vault", root)
+    version = "1.0"
+    slot = root / "versions" / (_short_runtime_slot.short_runtime_name(version) if short else version)
+    _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
+    _write(root / "current-version", version + "\n")
+    if short:
+        _write(slot / ".runtime-slot-ownership.json", json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+            "runtime": {"version": version, "root": str(slot)},
+        }))
+    _write(slot / "application.json", json.dumps({
+        "name": "agent-vault", "commands": ["agent-vault"],
+        "root_environment": "AGENT_VAULT_HOME", "default_directory": ".agent-vault",
+    }))
+    reader_path = _short_runtime_slot.__file__
+    assert reader_path is not None
+    reader = Path(reader_path).read_text(encoding="utf-8")
+    _write(slot / ".runtime-bootstrap/_short_runtime_slot.py", reader)
+    bootstrap = tmp_path / "python base/bin/python3.12"
+    bootstrap.parent.mkdir(parents=True)
+    shutil.copyfile(Path(sys.executable).resolve(strict=True), bootstrap)
+    bootstrap.chmod(0o700)
+    text = scope["render_unit"](
+        root, bootstrap, "/example/project", "/example/settings.json", unit=name, native_default=True,
+    )
+    fragment = _write(tmp_path / ".config/systemd/user" / name, text)
+    python = slot / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    shutil.copyfile(bootstrap, python)
+    python.chmod(0o700)
+    metadata = _write(
+        python.parent.parent / "pyvenv.cfg",
+        f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {bootstrap}\n",
+    )
+    metadata.chmod(0o600)
+    renderers = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
+    monkeypatch.setattr(convergence, "_launcher_renderer", lambda name="global_binstubs": renderers[name])
+    monkeypatch.setattr(sys, "platform", "linux")
+    inspect = autostart.inspect
+
+    def systemctl(args: Sequence[str]) -> tuple[int, str]:
+        assert args[0] == "show" and name in args
+        return 0, (
+            f"Id={name}\nLoadState=loaded\nUnitFileState=enabled\nFragmentPath={fragment}\n"
+            "NeedDaemonReload=no\nDropInPaths=\n"
+        )
+
+    monkeypatch.setattr(autostart, "inspect", lambda home, **kw: inspect(home, systemctl=systemctl, **kw))
+
+    def state() -> str:
+        report = convergence.plan(
+            tmp_path, tmp_path / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True,
+        )["posix_autostart"]
+        return str(next(row["state"] for row in report["units"] if row["role"] == "agent-vault"))
+
+    assert state() == "launcher-unverified"
+    entry = root / "vault-foreground-boot.py"
+    _write(entry, "not the selected boot entry\n").chmod(0o600)
+    assert state() == "launcher-unverified"
+    boot_body = renderers["vault_foreground_boot"](reader)
+    _write(entry, renderers["pinned_vault_boot"](root, bootstrap, boot_body)).chmod(0o600)
+    assert state() == "launcher-unverified"
+    marker = _write(slot / ".install-complete.json", json.dumps({
+        "version": "another-version", "completed_at": "fixture", "pid": 1,
+    }))
+    marker.chmod(0o600)
+    helper = _write(slot / ".runtime-bootstrap/versioned_runtime.py", "raise AssertionError('not executed')\n")
+    helper.chmod(0o600)
+    command = _write(slot / "agent-vault.sh", "#!/bin/sh\nexit 1\n")
+    command.chmod(0o700)
+    assert state() == "launcher-unverified"
+    marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
+    assert state() == "launcher-unverified"
+    shutil.copyfile(repo / "libs/versioned-runtime/versioned_runtime.py", helper)
+    companions = [helper.with_name(f"versioned_runtime_{kind}.py") for kind in ("leases", "construction")]
+    python.chmod(0o600)
+    assert state() == "launcher-unverified"
+    python.chmod(0o700)
+    assert state() == "launcher-unverified"
+    for companion in companions:
+        shutil.copyfile(repo / "libs/versioned-runtime" / companion.name, companion)
+        companion.chmod(0o600)
+    assert state() == "verified"
+    for companion in companions:
+        absent = companion.with_suffix(".absent")
+        companion.rename(absent)
+        assert state() == "launcher-unverified"
+        absent.rename(companion)
+    helper.rename(helper.with_suffix(".absent"))
+    assert state() == "launcher-unverified"
+    helper.with_suffix(".absent").rename(helper)
+    command.rename(command.with_suffix(".absent"))
+    assert state() == "launcher-unverified"
+    command.with_suffix(".absent").rename(command)
+    assert state() == "verified"
+    for path in ("run/agent-vault.sock", "run/agent-vault-service.pid", "logs/agent-vault-service.log"):
+        _write(fragment, text.replace(str(root / path), str(tmp_path / ".agent-vault" / path)))
+        assert state() == "target-mismatch"
+    _write(fragment, text)
+    wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
+    wrong.chmod(0o700)
+    _write(fragment, text.replace(str(bootstrap), str(wrong)))
+    assert state() == "launcher-unverified"
+    _write(fragment, text)
+    metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {wrong}\n")
+    assert state() == "launcher-unverified"
+    replacement = tmp_path / "new base/bin/python3.12"
+    replacement.parent.mkdir(parents=True)
+    shutil.copyfile(bootstrap, replacement)
+    replacement.chmod(0o700)
+    metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {bootstrap}\n")
+    incoming = root / "versions/2.0"
+    shutil.copytree(slot, incoming)
+    _write(incoming / marker.name, json.dumps({"version": "2.0", "completed_at": "fixture", "pid": 1}))
+    _write(
+        incoming / metadata.relative_to(slot),
+        f"home = {replacement.parent}\nversion = 3.12.11\nexecutable = {replacement}\n",
+    ).chmod(0o600)
+    for selected in ("2.0", version, "2.0"):
+        (root / "current-version").write_text(selected + "\n")
+        assert state() == "verified"
+    _write(fragment, text.replace(str(bootstrap), str(replacement)))
+    assert state() == "launcher-unverified"
+    _write(fragment, text)
+    bootstrap.write_bytes(b"replacement")
+    assert state() == "launcher-unverified"
+    bootstrap.unlink()
+    bootstrap.symlink_to(bootstrap.name)
+    assert state() == "launcher-unverified"
+
+
 @pytest.mark.parametrize(("role", "filename"), [
     ("agent-dispatch", "service.env"), ("agent-dispatch-supervisor", "supervisor.env"),
 ])

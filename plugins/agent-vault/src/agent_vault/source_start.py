@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 
 from agent_procutil._daemon_instance_identity import runtime_slot_paths
+from agent_procutil._short_runtime_slot import is_short_runtime_name
 
 from . import config, configuration
 
@@ -46,8 +47,13 @@ def require_selected_slot() -> None:
     runtime = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = runtime
     spec.loader.exec_module(runtime)
-    complete = getattr(runtime, "is_complete", None)
-    if not callable(complete) or not complete(root, generation):
+    if is_short_runtime_name(slot.name):
+        complete = getattr(runtime, "_complete_at", None)
+        target = slot
+    else:
+        complete = getattr(runtime, "is_complete", None)
+        target = root
+    if not callable(complete) or not complete(target, generation):
         raise ValueError("application startup requires canonical complete construction")
 
 
