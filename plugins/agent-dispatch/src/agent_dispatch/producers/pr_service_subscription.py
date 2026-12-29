@@ -290,6 +290,7 @@ def subscribe_durable(
     """Persist subscription request intent before sending and checkpoint immediately on return."""
     retire_or_park_predecessor(svc, target, state, state_path, deadline=deadline)
     pending = state.get("pending_subscribe")
+    gap_reset = False
     if (
         isinstance(pending, Mapping)
         and isinstance(pending.get("request_id"), str)
@@ -300,6 +301,7 @@ def subscribe_durable(
         req_id = str(pending["request_id"])
         eff_ttl = int(pending["ttl"])
         eff_after = pending.get("after") if type(pending.get("after")) is int else None
+        gap_reset = bool(pending.get("gap_reset")) or (after is not None and eff_after is None)
     else:
         req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
         eff_ttl = ttl
@@ -311,7 +313,6 @@ def subscribe_durable(
         }
         save_state(state_path, state)
 
-    gap_reset = False
     try:
         sub = svc.subscribe(
             target, request_id=req_id, ttl=eff_ttl, after=eff_after, deadline=deadline,
@@ -319,7 +320,12 @@ def subscribe_durable(
     except PRServiceHttpError as exc:
         if exc.code == "repository_history_gap" and eff_after is not None:
             req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
-            state["pending_subscribe"] = {"request_id": req_id, "ttl": ttl, "after": None}
+            state["pending_subscribe"] = {
+                "request_id": req_id,
+                "ttl": ttl,
+                "after": None,
+                "gap_reset": True,
+            }
             save_state(state_path, state)
             sub = svc.subscribe(
                 target, request_id=req_id, ttl=ttl, after=None, deadline=deadline,

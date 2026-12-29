@@ -1784,6 +1784,43 @@ def test_subscribe_history_gap_updates_persisted_cursor_when_events_page_empty(
             after_state = load_state(state_path)
         assert after_state["cursor"] == 500
         assert "events_cursor" not in after_state
+
+        # Also verify lost reply on the replacement after=None subscribe: the next tick reuses
+        # pending_subscribe (with gap_reset preserved) and still persists replacement cursor 500.
+        emitter_lost = "gap-empty-lost-reply-src"
+        with emitter_mod.locked_receipts_path(emitter_lost, name="pr-service-state.json") as state_path:
+            save_state(
+                state_path,
+                {
+                    "version": 1,
+                    "registration_id": "reg-expired-2",
+                    "cursor": 100,
+                    "expires_at": now - 60,
+                    "last_baseline_at": now,
+                    "steered": {},
+                    "pending_steers": {},
+                    "unsettled_predecessors": [],
+                },
+            )
+        dropped_reset_reply = {"done": False}
+
+        def gap_then_drop_reset_reply(target: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("after") == 100:
+                raise PRServiceHttpError(410, "repository_history_gap")
+            if not dropped_reset_reply["done"]:
+                dropped_reset_reply["done"] = True
+                raise PRServiceUnavailableError("subscribe_reset_reply_lost")
+            return orig_subscribe(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "subscribe", gap_then_drop_reset_reply)
+        with pytest.raises(PRServiceUnavailableError, match="subscribe_reset_reply_lost"):
+            run_tick(dispatch, cfg, emitter_id=emitter_lost, clock=lambda: float(now), pr_client=pr_client)
+        out2 = run_tick(dispatch, cfg, emitter_id=emitter_lost, clock=lambda: float(now), pr_client=pr_client)
+        assert out2["events_received"] == 0
+        with emitter_mod.locked_receipts_path(emitter_lost, name="pr-service-state.json") as state_path:
+            after_lost = load_state(state_path)
+        assert after_lost["cursor"] == 500
+        assert "pending_subscribe" not in after_lost
     finally:
         server.close()
 
