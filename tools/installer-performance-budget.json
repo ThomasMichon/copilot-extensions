@@ -1,0 +1,50 @@
+{
+  "baselines": {
+    "application_resources": {
+      "agent_worktrees": {
+        "bytes": 12503387,
+        "duplicate_py_names": 63,
+        "files": 539,
+        "max_duplicate_copies": 2,
+        "py_files": 406
+      },
+      "worktree_manager": {
+        "bytes": 2702537
+      }
+    },
+    "plugin_scripts": {
+      "max_plugin_scripts_py_files": 406,
+      "total_scripts_bytes": 25933317,
+      "total_scripts_py_files": 1241,
+      "vendored_installer_engine_copies": 12
+    },
+    "preflight": {
+      "subprocess_call_sites": 3
+    }
+  },
+  "schema": "copilot-extensions.installer-performance-budget/v1",
+  "targets": {
+    "application_resources": {
+      "bytes": 1500000,
+      "duplicate_py_names": 0,
+      "files": 120,
+      "max_duplicate_copies": 1,
+      "py_files": 80
+    },
+    "plugin_scripts": {
+      "max_plugin_scripts_py_files": 30,
+      "total_scripts_bytes": 2000000,
+      "total_scripts_py_files": 150,
+      "vendored_installer_engine_copies": 1
+    },
+    "preflight": {
+      "subprocess_call_sites": 0
+    },
+    "timings_s": {
+      "full_suite_update_total_s": 300,
+      "incremental_update_total_s": 60,
+      "max_log_silence_s": 30,
+      "noop_update_total_s": 15
+    }
+  }
+}
