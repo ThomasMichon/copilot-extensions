@@ -124,7 +124,10 @@ class Publication:
             raise ValueError("another registration publication owns this unit")
 
     def _stage(self, data: Mapping[str, Any], target: Path) -> Path:
-        return target.parent / data["stage"]
+        name = data["stage"]
+        if not isinstance(name, str) or _STAGE_TOKEN.fullmatch(name) is None:
+            raise ValueError("invalid registration stage name")
+        return target.parent / name
 
     def _verify_path(
         self, path: Path, identity: list[int], *, link: bool,

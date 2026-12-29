@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,7 +79,7 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
                 script_scope_worker.enter_worker(command[7:])
         return SimpleNamespace(pid=os.getpid(), poll=lambda: 78)
 
-    monkeypatch.setattr(spawn_script_body.subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "Popen", start)
     task = {
         "id": "task-fixture", "payload_inline": json.dumps({"argv": ["fixture-body"]}),
         "_script_scope_startup": {"key": current["key"], "revision": 1, "client": client},

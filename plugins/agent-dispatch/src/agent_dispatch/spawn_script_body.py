@@ -137,7 +137,7 @@ def script_body_verdict(
 
 def complete_proved_script_startups(supervisor: Any) -> int:
     from .client import DispatchError
-    from .queue import SpawnState
+    from .queue_records import SpawnState
 
     completed = 0
     for row in supervisor._pool_reservations(state=SpawnState.SPAWNED):
@@ -360,7 +360,8 @@ def make_script_spawn(
             startup = task.get("_script_scope_startup")
             from .supervisor_lane_status import RESTART_NATIVE_LANE
 
-            if RESTART_NATIVE_LANE.get():
+            native_scope = RESTART_NATIVE_LANE.get()
+            if native_scope:
                 from .install_paths import install_dir
 
                 if not isinstance(startup, dict):
@@ -417,7 +418,7 @@ def make_script_spawn(
             if heartbeat_seconds is not None:
                 env["AGENT_DISPATCH_SCRIPT_HEARTBEAT_SECONDS"] = str(heartbeat_seconds)
 
-            if RESTART_NATIVE_LANE.get():
+            if native_scope and isinstance(startup, dict):
                 return _start_scoped_script(
                     task, startup, worker_id, Path(task_file_path), argv, cwd, env,
                 )
