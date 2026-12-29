@@ -241,6 +241,10 @@ def _remote_create(
     args: argparse.Namespace, owner_ref: str | None, target: dict[str, Any],
     dispatch_attempt: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    if getattr(args, "reconcile_pending", False):
+        raise CreationRequestFailure(
+            "unsupported", "--reconcile-pending is not supported for remote --machine destinations",
+        )
     if getattr(args, "no_owner", False) or getattr(args, "system", False):
         raise ValueError("remote create requires origin ownership; --no-owner and --system are not supported")
     creator, path = _creator(owner_ref)
@@ -331,6 +335,15 @@ def create(
     invocation_cwd: Path, create_local: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
     """Capture origin before selecting a destination or changing ambient project."""
+    reconcile_pending = bool(getattr(args, "reconcile_pending", False))
+    if reconcile_pending:
+        key = getattr(args, "creation_key", None)
+        if not isinstance(key, str) or not key.strip():
+            raise CreationRequestFailure("invalid", "--reconcile-pending requires a non-empty --creation-key")
+        if getattr(args, "creation_request_id", None) is not None:
+            raise CreationRequestFailure(
+                "invalid", "--reconcile-pending cannot be combined with --creation-request-id",
+            )
     kind = creation_kind(args)
     standalone = bool(getattr(args, "no_owner", False) or getattr(args, "system", False))
     project, origin_config, origin_owner = _origin(invocation_cwd, owner_ref, standalone=standalone)
@@ -341,6 +354,10 @@ def create(
     target = _target(origin_config, getattr(args, "machine", None), destination_project)
     current = execution_spaces.current_execution_context(origin_config).execution_machine
     if target["machine"] != current:
+        if reconcile_pending:
+            raise CreationRequestFailure(
+                "unsupported", "--reconcile-pending is not supported for remote --machine destinations",
+            )
         return _remote_create(args, origin_owner, target, dispatch_attempt)
     if getattr(args, "creation_request_id", None) is not None:
         raise ValueError("request-ID recovery requires the original remote --machine destination")
@@ -367,6 +384,7 @@ def create(
             no_pair=getattr(args, "no_pair", False), pending_seed=getattr(args, "seed", None),
             **({"copilot_args": seed_args} if seed_args else {}),
             creation_key=getattr(args, "creation_key", None),
+            reconcile_pending=reconcile_pending,
             build_launch_plan=False, identity_mode="tuple-v1",
         )
     finally:

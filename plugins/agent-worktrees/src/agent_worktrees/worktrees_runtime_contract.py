@@ -31,7 +31,7 @@ _FRESHNESS_FLOOR_SECONDS = 45.0
 _FIELDS = frozenset({
     "contract_version", "project", "worktree_id", "codename",
     "status_filter", "platform_filter", "include_missing",
-    "include_charter", "bootstrap", "passive", "refresh_id",
+    "include_charter", "bootstrap", "passive", "refresh_id", "project_refresh_id",
 })
 
 
@@ -66,9 +66,22 @@ def request_selection(payload: _Document) -> tuple[str, _Document]:
             or any(c not in "0123456789abcdef" for c in refresh_id)
             or selection["worktree_id"] is None
             or payload.get("passive") is True or payload.get("bootstrap") is True
+            or "project_refresh_id" in payload
         ):
             raise ProjectionError(
                 "point refresh requires an exact selection and a valid request ID",
+            )
+    if "project_refresh_id" in payload:
+        proj_refresh_id = payload["project_refresh_id"]
+        if (
+            not isinstance(proj_refresh_id, str) or len(proj_refresh_id) != 32
+            or any(c not in "0123456789abcdef" for c in proj_refresh_id)
+            or selection["worktree_id"] is not None
+            or selection["codename"] is not None
+            or payload.get("passive") is True or payload.get("bootstrap") is True
+        ):
+            raise ProjectionError(
+                "project refresh requires a project-wide non-passive request and a valid request ID",
             )
     return project, selection
 

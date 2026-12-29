@@ -126,6 +126,8 @@ class WorktreesFeed:
                 raise ProjectionError("passive reads cannot subscribe to the feed")
             if "refresh_id" in payload:
                 raise ProjectionError("point refresh cannot subscribe to the feed")
+            if "project_refresh_id" in payload:
+                raise ProjectionError("project refresh cannot subscribe to the feed")
         except ProjectionError as exc:
             yield {"type": "error", **self._owner._failure("invalid-request", str(exc))}
             return

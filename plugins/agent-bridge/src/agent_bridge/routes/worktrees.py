@@ -35,14 +35,14 @@ from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
+from .worktree_project_refresh import (
+    current_roster_generation, failed_command_error_text,
+    is_project_refresh_unsupported, is_unacknowledged_current_roster,
+    project_refresh_suppressed, run_project_refresh_source,
+)
 from .worktree_refresh import (
-    FRESH_SECONDS,
-    MAX_CRAWL_CONCURRENCY,
-    WORKTREE_TIMEOUT_SENTINEL,
-    DiscoveryReadError,
-    WorktreeRefreshOwner,
-    is_option_unsupported,
-    worktree_sources,
+    FRESH_SECONDS, MAX_CRAWL_CONCURRENCY, WORKTREE_TIMEOUT_SENTINEL,
+    DiscoveryReadError, WorktreeRefreshOwner, is_option_unsupported, worktree_sources,
 )
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
@@ -122,6 +122,8 @@ class WorktreeDiscoveryCache:
         self._classify_unsupported: set[str] = set()
         self._fresh_unsupported: set[str] = set()
         self._passive_unsupported: set[str] = set()
+        self._project_refresh_sources: set[str] = set()
+        self._project_refresh_unsupported: dict[str, tuple[str | None, float]] = {}
         # Coalesce concurrent same-id archived probes onto one in-flight
         # task instead of an N-agent stampede per call.
         self._archive_probe_inflight: dict[
@@ -204,11 +206,8 @@ class WorktreeDiscoveryCache:
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
         self._cache = self._refresh.sync_sources(
-            resolver,
-            self._cache,
-            self._classify_unsupported,
-            self._fresh_unsupported,
-            self._passive_unsupported,
+            resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
+            self._passive_unsupported, self._project_refresh_sources, self._project_refresh_unsupported,
         )
 
     def render_snapshot(self) -> dict[str, Any]:
@@ -461,7 +460,8 @@ class WorktreeDiscoveryCache:
             epoch = self._refresh.epoch
         if not project:
             return []
-        if fresh and agent_name in self._fresh_unsupported:
+        inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
+        if fresh and not inventory_only and agent_name in self._fresh_unsupported:
             if (order := _CRAWL_READ_ORDER.get()) is not None:
                 order[agent_name] = self._refresh.next_read_order()
             raise DiscoveryReadError("source-refresh-unsupported")
@@ -492,7 +492,6 @@ class WorktreeDiscoveryCache:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
 
-        inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()
         timed_out = False
         native_success = False
@@ -547,69 +546,78 @@ class WorktreeDiscoveryCache:
                         item.machine = canonical
             return entries
 
-        async def _execute() -> list[_WorktreeEntry]:
+        async def _run_project_refresh(observed_gen: str | None = None) -> list[_WorktreeEntry]:
             nonlocal native_success
+            def _mark_unsupported() -> None:
+                if self._refresh.current(epoch):
+                    self._project_refresh_sources.discard(agent_name); self._project_refresh_unsupported[agent_name] = (observed_gen, time.monotonic())
+            def _mark_supported() -> None:
+                if self._refresh.current(epoch):
+                    self._project_refresh_unsupported.pop(agent_name, None); self._project_refresh_sources.add(agent_name)
+            proj_raw, observed = await run_project_refresh_source(
+                _run, lambda text: _observe_worktree_list(text, agent_name, fresh=True, read_started=read_started, retain=True),
+                timeout=_CLASSIFY_CMD_TIMEOUT, on_unsupported=_mark_unsupported, on_supported=_mark_supported,
+                is_unsupported=lambda text: is_project_refresh_unsupported(text, is_option_unsupported=is_option_unsupported),
+                error_cls=DiscoveryReadError,
+            )
+            _canonicalize_local(proj_raw, observed)
+            native_success = getattr(observed, "diagnostic", None) is None
+            return observed
+
+        async def _observe_list(raw_text: str, *, source_fresh: bool, passive_fb: bool) -> list[_WorktreeEntry]:
+            nonlocal native_success
+            try:
+                observed = _observe_worktree_list(raw_text, agent_name, fresh=source_fresh, read_started=read_started, retain=True)
+            except DiscoveryReadError as err:
+                retry_project = str(err) == "source-refresh-unsupported" or (
+                    str(err) in {"source-stale", "source-degraded", "source-incomplete"} and is_unacknowledged_current_roster(raw_text)
+                )
+                observed_gen = current_roster_generation(raw_text) if retry_project else None
+                if source_fresh and retry_project and not project_refresh_suppressed(self._project_refresh_unsupported, agent_name, observed_gen):
+                    return await _run_project_refresh(observed_gen)
+                raise
+            _canonicalize_local(raw_text, observed)
+            native_success = observed.diagnostic is None and not passive_fb
+            return observed
+
+        async def _execute() -> list[_WorktreeEntry]:
             used_passive_fallback = False
-            legacy_args = ["list", "--json", *(["--passive"] if inventory_only else ["--mux-details"]), *(["--fresh"] if fresh else [])]
+            source_fresh = fresh and not inventory_only
+            if source_fresh and agent_name in self._project_refresh_sources:
+                return await _run_project_refresh()
+            legacy_args = ["list", "--json", "--passive"] if inventory_only else ["list", "--json", "--mux-details", *(["--fresh"] if source_fresh else [])]
             if not classify or inventory_only or agent_name in self._classify_unsupported:
                 first_paint_deadline = time.monotonic() + _CMD_TIMEOUT
                 raw, stderr = await _run(legacy_args)
                 if raw is None:
-                    if fresh and is_option_unsupported(stderr, "--fresh"):
+                    if source_fresh and is_option_unsupported(stderr, "--fresh"):
                         if self._refresh.current(epoch):
                             self._fresh_unsupported.add(agent_name)
                         raise DiscoveryReadError("source-refresh-unsupported")
-                    remaining_budget = None if classify else first_paint_deadline - time.monotonic()
-                    raw = await _fallback_passive(timeout=remaining_budget)
+                    raw = await _fallback_passive(timeout=None if classify else first_paint_deadline - time.monotonic())
                     if raw is None:
                         raise DiscoveryReadError("source-read-failed")
                     used_passive_fallback = True
-                observed = _observe_worktree_list(
-                    raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
-                )
-                _canonicalize_local(raw, observed)
-                native_success = observed.diagnostic is None and not used_passive_fallback
-                return observed
+                return await _observe_list(raw, source_fresh=source_fresh, passive_fb=used_passive_fallback)
 
-            # worktree-finality-and-obligations (Phase 5): --classify is included
-            # so the crawl carries the canonical closure descriptor through to
-            # the cockpit projection. Two safety nets so a slow/old target never
-            # loses discovery entirely:
-            #   1. a longer, classify-specific timeout budget (the extra ~5 git
-            #      calls per worktree can exceed the base _CMD_TIMEOUT) -- a
-            #      timeout here falls back to the legacy (unclassified) call
-            #      rather than dropping the whole crawl to []. Only reachable
-            #      from the periodic loop/backfill, never the blocking first
-            #      paint (see ``classify=False`` above).
-            #   2. an explicit "--classify unrecognized" stderr check -- an
-            #      older agent-worktrees runtime falls back the same way. The
-            #      verdict is cached per agent (``_classify_unsupported``) so a
-            #      long-lived daemon probes a permanently-old runtime once.
-            classify_args = [*legacy_args, "--classify"]
-
-            raw, stderr = await _run(classify_args, timeout=_CLASSIFY_CMD_TIMEOUT)
+            raw, stderr = await _run([*legacy_args, "--classify"], timeout=_CLASSIFY_CMD_TIMEOUT)
             if raw is None:
-                if fresh and is_option_unsupported(stderr, "--fresh"):
+                if source_fresh and is_option_unsupported(stderr, "--fresh"):
                     if self._refresh.current(epoch):
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
                 if stderr and _is_classify_unsupported(stderr):
-                    log.info(
-                        "agent %s: --classify unsupported by remote agent-worktrees; "
-                        "falling back to unclassified list",
-                        agent_name,
-                    )
+                    log.info("agent %s: --classify unsupported by remote agent-worktrees; falling back to unclassified list", agent_name)
                     if self._refresh.current(epoch):
                         self._classify_unsupported.add(agent_name)
+                elif source_fresh and timed_out:
+                    raise DiscoveryReadError("source-read-failed")
                 else:
-                    log.warning(
-                        "agent %s: classified worktree list failed/timed out; "
-                        "falling back to unclassified list", agent_name,
-                    )
+                    log.warning("agent %s: classified worktree list failed/timed out; falling back to unclassified list", agent_name)
                 raw, stderr = await _run(legacy_args)
 
             if raw is None:
-                if fresh and is_option_unsupported(stderr, "--fresh"):
+                if source_fresh and is_option_unsupported(stderr, "--fresh"):
                     if self._refresh.current(epoch):
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
@@ -618,12 +626,7 @@ class WorktreeDiscoveryCache:
                     raise DiscoveryReadError("source-read-failed")
                 used_passive_fallback = True
 
-            observed = _observe_worktree_list(
-                raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
-            )
-            _canonicalize_local(raw, observed)
-            native_success = observed.diagnostic is None and not used_passive_fallback
-            return observed
+            return await _observe_list(raw, source_fresh=source_fresh, passive_fb=used_passive_fallback)
 
         async def _admit_and_execute() -> list[_WorktreeEntry]:
             nonlocal timed_out, cancelled
@@ -792,12 +795,9 @@ async def _exec_ex(
         )
         stderr_text = stderr.decode(errors="replace")
         if proc.returncode != 0:
-            log.error(
-                "Command failed (rc=%d): %s\nstderr: %s",
-                proc.returncode, " ".join(cmd),
-                stderr_text[:500],
-            )
-            return None, stderr_text
+            err_detail = failed_command_error_text(stdout, stderr_text)
+            log.error("Command failed (rc=%d): %s\nstderr: %s", proc.returncode, " ".join(cmd), err_detail[:500])
+            return None, err_detail
         return stdout.decode(), stderr_text
     except (TimeoutError, asyncio.TimeoutError):
         log.error("Command timed out after %.0fs: %s", eff_timeout, " ".join(cmd))

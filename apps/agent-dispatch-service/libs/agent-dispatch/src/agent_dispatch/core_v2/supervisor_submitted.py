@@ -22,6 +22,9 @@ from .supervisor_types import (
     park_dedup_key_for,
     session_dedup_key_for,
 )
+from .worktree_adapter import (
+    WorkspaceCreationTerminalError,
+)
 
 if TYPE_CHECKING:
     from .supervisor import SupervisorV2
@@ -630,19 +633,30 @@ class _SupervisorSubmittedMixin:
             and (claimed.failure_count + 1) >= sup._max_attempts
         )
         launched = launch_attempted or bool(claimed.pending_launch_attempted)
-        if (launched and (deadline_reason is not None or exhausted)) or (
-            not launched and exhausted and not isinstance(exc, BridgeAdapterError)
+        workspace_terminal = isinstance(exc, WorkspaceCreationTerminalError) and not launched
+        if (
+            workspace_terminal
+            or (launched and (deadline_reason is not None or exhausted))
+            or (not launched and exhausted and not isinstance(exc, BridgeAdapterError))
         ):
-            ws_key_cleanup = sup._workspaces is not None and (
-                workspace_attempted
-                or bool(claimed.pending_launch_attempted)
-                or dedup_key != session_dedup_key_for(claimed)
+            ws_key_cleanup = (
+                not workspace_terminal
+                and sup._workspaces is not None
+                and (
+                    workspace_attempted
+                    or bool(claimed.pending_launch_attempted)
+                    or dedup_key != session_dedup_key_for(claimed)
+                )
             )
             reclaimed = sup._store.reclaim_timed_out_unattached_launch(
                 claimed.id,
                 supervisor_id=sup._supervisor_id,
                 expected_attempt=claimed.attempt,
-                reason=deadline_reason or "launch_max_attempts",
+                reason=(
+                    "workspace_creation_terminal"
+                    if workspace_terminal
+                    else (deadline_reason or "launch_max_attempts")
+                ),
                 max_attempts=sup._max_attempts,
                 enqueue_session_cleanup=uncertain_remote,
                 enqueue_workspace_key_cleanup=ws_key_cleanup,
