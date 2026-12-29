@@ -1097,6 +1097,16 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
     assert requests.inspect(config, "logical:mut-auth")["status"] == "pending"  # type: ignore[index]
 
     # 4. Pairing verification runs OUTSIDE SQLite writer transaction so unrelated keys never block!
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent), source="launch_repo",
+            repo="worker", stateless=False, requires_external=False, bound=True,
+        ),
+    )
+    with pytest.raises(OSError):
+        requests.create(config, "logical:slow-pair", pair_facts, interrupt_with_nonce)
     entered_pair, release_pair = Event(), Event()
 
     def _slow_state_root(_cfg: cfg.Config) -> state_root.StateRoot:
@@ -1108,8 +1118,6 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
         )
 
     monkeypatch.setattr(state_root, "resolve_state_root", _slow_state_root)
-    with pytest.raises(OSError):
-        requests.create(config, "logical:slow-pair", pair_facts, interrupt_with_nonce)
     with ThreadPoolExecutor(max_workers=1) as pool:
         fut = pool.submit(requests.reconcile_pending, config, "logical:slow-pair", pair_facts)
         assert entered_pair.wait(5)
@@ -1223,3 +1231,83 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
         finally:
             release_rep.set()
         assert fut_rep.result()["creation"]["replayed"] is True
+
+    # 10. Anchor-kind pairing intent persists across binding drift (removing external binding later
+    #     must NOT allow promoting an incomplete anchor-paired allocation)!
+    anchor_path = records.parent / "anchor-knowledge"
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(anchor_path), source="knowledge_repo",
+            repo="anchor-repo", stateless=True, requires_external=True, bound=True,
+        ),
+    )
+    monkeypatch.setattr(
+        repos_mod, "find_repo", lambda _name: SimpleNamespace(repo_class="reference"),
+    )
+    with pytest.raises(OSError):
+        requests.create(config, "logical:anchor-drift", pair_facts, interrupt_with_nonce)
+    wt_anchor = calls[-1]
+    anchor_rec_path = records / f"{wt_anchor['id']}.yaml"
+
+    # Binding is later removed (self-hosted, requires_external=False)!
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent), source="launch_repo",
+            repo="worker", stateless=False, requires_external=False, bound=True,
+        ),
+    )
+    with pytest.raises(requests.CreationRequestFailure) as drift_exc:
+        requests.reconcile_pending(config, "logical:anchor-drift", pair_facts)
+    assert drift_exc.value.status == "pending"
+
+    # Wrong anchor destination still stays pending!
+    adata = json.loads(anchor_rec_path.read_text())
+    adata.update({
+        "pair_id": "pair-a", "pair_role": "harness", "pair_kind": "anchor",
+        "pair_ref": "test/other-repo/anchor-knowledge",
+    })
+    anchor_rec_path.write_text(json.dumps(adata))
+    with pytest.raises(requests.CreationRequestFailure) as wrong_dest_exc:
+        requests.reconcile_pending(config, "logical:anchor-drift", pair_facts)
+    assert wrong_dest_exc.value.status == "pending"
+
+    # Exact retained anchor destination promotes cleanly even after binding drift!
+    adata["pair_ref"] = "test/anchor-repo/anchor-knowledge"
+    anchor_rec_path.write_text(json.dumps(adata))
+    reconciled_anchor = requests.reconcile_pending(config, "logical:anchor-drift", pair_facts)
+    assert reconciled_anchor["creation"]["reconciled"] is True
+
+    # 11. Late finalization serialized under _RecordLock: finalization marks status='finalizing'
+    #     after validate_record returns and before Phase 3 publishes -> stays pending!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:late-fin-lock", no_pair_facts, interrupt_with_nonce)
+    wt_lf = calls[-1]
+    lf_path = records / f"{wt_lf['id']}.yaml"
+    entered_val, fin_done = Event(), Event()
+
+    def _pause_in_validate(_rec: tracking.WorktreeRecord) -> None:
+        entered_val.set()
+        assert fin_done.wait(5)
+
+    def _finalize_under_record_lock() -> None:
+        assert entered_val.wait(5)
+        with tracking._RecordLock(lf_path, require_sidecar=True):
+            d = json.loads(lf_path.read_text())
+            d["status"] = "finalizing"
+            lf_path.write_text(json.dumps(d))
+        fin_done.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fin_fut = pool.submit(_finalize_under_record_lock)
+        with pytest.raises(requests.CreationRequestFailure) as lf_exc:
+            requests.reconcile_pending(
+                config, "logical:late-fin-lock", no_pair_facts,
+                validate_record=_pause_in_validate,
+            )
+        fin_fut.result()
+    assert lf_exc.value.status == "pending"
+    assert requests.inspect(config, "logical:late-fin-lock")["status"] == "pending"  # type: ignore[index]

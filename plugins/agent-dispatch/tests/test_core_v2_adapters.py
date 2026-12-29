@@ -1169,6 +1169,18 @@ def test_worktrees_workspace_authority_mixed_version_capabilities_and_distinct_f
     assert not isinstance(rc2_exc.value, WorkspaceCreationPendingError)
     assert new_auth.release_workspace_by_dedup_key("dk-rc2", task_id="t-rc2", repo="org/repo") is False
 
+    # 3. release_workspace_by_dedup_key retains uncertain cleanup obligations on not_found and refused
+    #    (only terminal is conclusive against a delayed or retryable creator)!
+    for uncertain_status in ("not_found", "refused"):
+        rec_mode["rc"] = 1
+        rec_mode["status"] = uncertain_status
+        assert new_auth.release_workspace_by_dedup_key(
+            f"dk-{uncertain_status}", task_id=f"t-{uncertain_status}", repo="org/repo"
+        ) is False
+    rec_mode["rc"] = 1
+    rec_mode["status"] = "terminal"
+    assert new_auth.release_workspace_by_dedup_key("dk-term-only", task_id="t-term", repo="org/repo") is True
+
 
 def test_worktrees_workspace_authority_capability_cache_refreshes_on_upgrade_and_rollback(
     tmp_path: Path,

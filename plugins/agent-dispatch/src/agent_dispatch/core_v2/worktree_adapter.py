@@ -643,7 +643,7 @@ class WorktreesWorkspaceAuthority:
         if (
             isinstance(creation, dict)
             and creation.get("version") == 1
-            and c_status in {"terminal", "not_found", "refused"}
+            and c_status == "terminal"
         ):
             return True
         if res.returncode == 2:
