@@ -588,7 +588,7 @@ function Get-LauncherStatusPath {
         [string]$AliasName = $Alias,
         [int]$ListenPort = $Port
     )
-    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_').Trim('_')
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_')
     if (-not $safe) { $safe = 'default' }
     return Join-Path $Directory "launcher-status-$safe-$ListenPort.json"
 }

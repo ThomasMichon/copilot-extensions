@@ -227,7 +227,7 @@ function Get-LauncherStatusPath {
         [Parameter(Mandatory)][string]$AliasName,
         [Parameter(Mandatory)][int]$ListenPort
     )
-    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_').Trim('_')
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_')
     if (-not $safe) { $safe = 'default' }
     return Join-Path $Directory "launcher-status-$safe-$ListenPort.json"
 }
@@ -381,11 +381,41 @@ function Get-ChildLogPaths {
         [Parameter(Mandatory)][int]$LauncherPid,
         [Parameter(Mandatory)][int]$Sequence
     )
-    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_').Trim('_')
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_')
     if (-not $safe) { $safe = 'default' }
     return [pscustomobject]@{
         OutPath = Join-Path $Directory "dtssh-host-$safe-$ListenPort-$LauncherPid-$Sequence.out.log"
         ErrPath = Join-Path $Directory "dtssh-host-$safe-$ListenPort-$LauncherPid-$Sequence.err.log"
+    }
+}
+
+function Clear-StaleChildLogs {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$AliasName,
+        [Parameter(Mandatory)][int]$ListenPort,
+        [string[]]$KeepPaths = @()
+    )
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_')
+    if (-not $safe) { $safe = 'default' }
+    $prefix = "dtssh-host-$safe-$ListenPort-"
+    $keep = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($kp in $KeepPaths) {
+        if ($kp) { $null = $keep.Add($kp) }
+    }
+    $pattern = "^$([regex]::Escape($prefix))(\d+)-\d+\.(?:out|err)\.log$"
+    foreach ($entry in @(Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue)) {
+        if ($entry.Name -notmatch $pattern) { continue }
+        if ($keep.Contains($entry.FullName)) { continue }
+        $ownerPid = [int]$Matches[1]
+        if ($ownerPid -ne $PID) {
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if ($ownerProc -and -not $ownerProc.HasExited -and $ownerProc.ProcessName -match '^pwsh') {
+                continue
+            }
+        }
+        Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -843,11 +873,8 @@ function Start-HostProc {
         try { $proc.Kill(); $null = $proc.WaitForExit(5000) } catch { }
         throw
     }
-    foreach ($oldLog in @($prevOut, $prevErr)) {
-        if ($oldLog -and (Test-Path -LiteralPath $oldLog -PathType Leaf)) {
-            Remove-Item -LiteralPath $oldLog -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Clear-StaleChildLogs -Directory $logDir -AliasName $Alias -ListenPort $Port `
+        -KeepPaths @($launchLogs.OutPath, $launchLogs.ErrPath)
     $script:HostInstances[$proc.Id] = @{ Receipt=$childInstance; Process=$proc }
     $script:OwnedChildLaunched = $true
     $script:OwnedChildLogsConsumed = $false
@@ -1064,7 +1091,7 @@ function Invoke-LauncherHealthTransition {
         $State.AuthReason = $null
         $State.AuthBackoffSec = $State.AuthBackoffInit
         $State.AuthNextRetryAt = [datetime]::MinValue
-    } elseif ($State.AuthBlocked -and -not $HasTunnelId -and $ScheduledHealthCheck -and $SshdOk) {
+    } elseif ($State.AuthBlocked -and -not $State.AuthLatchedRejection -and -not $HasTunnelId -and $ScheduledHealthCheck -and $SshdOk) {
         if ((Get-DevTunnelAuthState -DtsshPath $DtsshPath).State -ceq 'authenticated') {
             $State.AuthBlocked = $false
             $State.AuthLatchedRejection = $false

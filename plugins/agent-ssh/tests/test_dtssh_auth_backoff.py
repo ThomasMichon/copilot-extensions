@@ -246,6 +246,8 @@ def test_launcher_status_is_alias_port_scoped_and_verifies_pid_start_time(
             $script:LauncherStartTicks = Get-CurrentProcessStartTicks
             $p1 = Get-LauncherStatusPath -Directory $InstallDir -AliasName $Alias -ListenPort $Port
             $p2 = Get-LauncherStatusPath -Directory $InstallDir -AliasName 'box-beta' -ListenPort 2223
+            $pPlain = Get-LauncherStatusPath -Directory $InstallDir -AliasName 'box' -ListenPort $Port
+            $pTrailing = Get-LauncherStatusPath -Directory $InstallDir -AliasName 'box_' -ListenPort $Port
             Write-LauncherStatus -Path $p1 -State 'auth_required' -AuthRequired $true `
                 -Reason "Entra ID login required.`nline2" -Remediation 'dtssh login' `
                 -BackoffSec 120 -NextRetryAt ([DateTime]::UtcNow.AddSeconds(120))
@@ -258,13 +260,14 @@ def test_launcher_status_is_alias_port_scoped_and_verifies_pid_start_time(
             $reused = Read-LiveLauncherStatus
 
             [pscustomobject]@{{
-                distinct_paths = ($p1 -ne $p2)
-                live_ok        = $live.IsLive
-                live_state     = $live.Status.state
-                live_auth      = $live.Status.auth_required
-                live_remedy    = $live.Status.remediation
-                live_reason    = $live.Status.reason
-                reused_live    = $reused.IsLive
+                distinct_paths       = ($p1 -ne $p2)
+                trailing_underscore  = ($pPlain -ne $pTrailing)
+                live_ok              = $live.IsLive
+                live_state           = $live.Status.state
+                live_auth            = $live.Status.auth_required
+                live_remedy          = $live.Status.remediation
+                live_reason          = $live.Status.reason
+                reused_live          = $reused.IsLive
             }} | ConvertTo-Json -Compress
             """
         )
@@ -273,6 +276,7 @@ def test_launcher_status_is_alias_port_scoped_and_verifies_pid_start_time(
     assert proc.returncode == 0, proc.stderr + proc.stdout
     data = json.loads(proc.stdout.strip())
     assert data["distinct_paths"] is True
+    assert data["trailing_underscore"] is True
     assert data["live_ok"] is True
     assert data["live_state"] == "auth_required"
     assert data["live_auth"] is True
@@ -294,6 +298,7 @@ def test_production_monitor_transitions_cover_latched_backoff_adopted_host_and_r
             "Test-DevTunnelAuthError",
             "Read-BoundedTail",
             "Get-ChildLogPaths",
+            "Clear-StaleChildLogs",
             "New-LauncherMonitorState",
             "Invoke-LauncherChildExitTransition",
             "Invoke-LauncherAuthWaitStep",
@@ -375,22 +380,43 @@ def test_production_monitor_transitions_cover_latched_backoff_adopted_host_and_r
             $script:fakeAuthState = 'authenticated'
             $waitRecovered = Invoke-LauncherAuthWaitStep -State $unlatched -DtsshPath 'dtssh.exe' -PollCapSec 5 -Now $unlatched.AuthNextRetryAt
 
-            # 6) Health check clears latched rejection on positive relay connections + sshd banner.
+            # 6) Without a tunnel ID, local SSH banner + cached `Logged in` must NOT clear a latched rejection!
+            $noTunnelWhileLatched = Invoke-LauncherHealthTransition -State $stateB -RelayConnections -1 -RelayChecked $false -HasTunnelId $false -ScheduledHealthCheck $true -SshdOk $true -ConsecutiveFailureLimit 2 -DtsshPath 'dtssh.exe'
+            $latchHeldWithoutTunnel = ($noTunnelWhileLatched.Outcome -ceq 'auth_required_preserved' -and $stateB.AuthBlocked -and $stateB.AuthLatchedRejection)
+
+            # 7) Health check clears latched rejection on positive relay connections + sshd banner.
             $healthRecovered = Invoke-LauncherHealthTransition -State $stateB -RelayConnections 1 -RelayChecked $true -HasTunnelId $true -ScheduledHealthCheck $true -SshdOk $true -ConsecutiveFailureLimit 2 -DtsshPath 'dtssh.exe'
 
+            # 8) Clear-StaleChildLogs prunes dead predecessor watchdog logs for this alias/port while keeping active logs and other aliases.
+            $deadLogs = Get-ChildLogPaths -Directory $dir -AliasName 'alias-a' -ListenPort 2222 -LauncherPid 999999 -Sequence 1
+            $curLogs  = Get-ChildLogPaths -Directory $dir -AliasName 'alias-a' -ListenPort 2222 -LauncherPid $PID -Sequence 2
+            [IO.File]::WriteAllText($deadLogs.ErrPath, 'stale predecessor err')
+            [IO.File]::WriteAllText($deadLogs.OutPath, 'stale predecessor out')
+            [IO.File]::WriteAllText($curLogs.ErrPath, 'current err')
+            [IO.File]::WriteAllText($curLogs.OutPath, 'current out')
+            Clear-StaleChildLogs -Directory $dir -AliasName 'alias-a' -ListenPort 2222 -KeepPaths @($curLogs.OutPath, $curLogs.ErrPath)
+            $prunedOk = (
+                -not (Test-Path -LiteralPath $deadLogs.ErrPath) -and
+                -not (Test-Path -LiteralPath $deadLogs.OutPath) -and
+                (Test-Path -LiteralPath $curLogs.ErrPath) -and
+                (Test-Path -LiteralPath $logsB.ErrPath)
+            )
+
             [pscustomobject]@{{
-                distinct_logs          = ($logsA.ErrPath -ne $logsB.ErrPath)
-                alias_a_exit           = $exitA.Kind
-                latched_backoffs       = $backoffs
-                non_auth_keeps_latch   = $nonAuthKeptLatch
-                adopted_blocked_start  = $adoptedBlockedAtStart
-                forced_local_outcome   = $forcedLocal.Outcome
-                zero_conns_cleared     = (-not $adoptedState.AuthBlocked -and $adoptedState.FailCount -eq 1 -and $zeroConns.Outcome -ceq 'unhealthy')
-                adopted_exit_kind      = $adoptedExit.Kind
-                unlatched_wait_out     = $waitStillOut.Action
-                unlatched_backoff_out  = $backoffAfterOut
-                unlatched_recovered    = ($waitRecovered.Action -ceq 'recovered_start' -and -not $unlatched.AuthBlocked)
-                health_cleared_latch   = ($healthRecovered.Outcome -ceq 'healthy' -and -not $stateB.AuthBlocked -and -not $stateB.AuthLatchedRejection -and $stateB.AuthBackoffSec -eq 60)
+                distinct_logs            = ($logsA.ErrPath -ne $logsB.ErrPath)
+                alias_a_exit             = $exitA.Kind
+                latched_backoffs         = $backoffs
+                non_auth_keeps_latch     = $nonAuthKeptLatch
+                adopted_blocked_start    = $adoptedBlockedAtStart
+                forced_local_outcome     = $forcedLocal.Outcome
+                zero_conns_cleared       = (-not $adoptedState.AuthBlocked -and $adoptedState.FailCount -eq 1 -and $zeroConns.Outcome -ceq 'unhealthy')
+                adopted_exit_kind        = $adoptedExit.Kind
+                unlatched_wait_out       = $waitStillOut.Action
+                unlatched_backoff_out    = $backoffAfterOut
+                unlatched_recovered      = ($waitRecovered.Action -ceq 'recovered_start' -and -not $unlatched.AuthBlocked)
+                latch_held_no_tunnel     = $latchHeldWithoutTunnel
+                health_cleared_latch     = ($healthRecovered.Outcome -ceq 'healthy' -and -not $stateB.AuthBlocked -and -not $stateB.AuthLatchedRejection -and $stateB.AuthBackoffSec -eq 60)
+                stale_logs_pruned        = $prunedOk
             }} | ConvertTo-Json -Compress
             """
         )
@@ -409,7 +435,9 @@ def test_production_monitor_transitions_cover_latched_backoff_adopted_host_and_r
     assert data["unlatched_wait_out"] == "backoff"
     assert data["unlatched_backoff_out"] == 120
     assert data["unlatched_recovered"] is True
+    assert data["latch_held_no_tunnel"] is True
     assert data["health_cleared_latch"] is True
+    assert data["stale_logs_pruned"] is True
 
 
 @pytest.mark.skipif(PWSH is None or os.name != "nt", reason="Windows PowerShell 7 required")
