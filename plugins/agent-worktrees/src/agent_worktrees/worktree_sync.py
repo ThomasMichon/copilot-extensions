@@ -303,6 +303,21 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                             }
                             results.append(result)
                             continue
+                        from .execution_spaces import ExecutionSpaceError, require_record_mutation
+
+                        try:
+                            require_record_mutation(rec, config)
+                        except (ExecutionSpaceError, OSError, RuntimeError, ValueError) as auth_exc:
+                            result = {
+                                "worktree_id": rec.worktree_id,
+                                "ok": False,
+                                "updated": False,
+                                "reason": "record-mutation-refused",
+                                "detail": str(auth_exc),
+                                "behind": 0,
+                            }
+                            results.append(result)
+                            continue
                         rec_ctx = sessions.scan_sessions_fast([rec])
                         if sessions._normalize_path(rec.worktree_path) in getattr(rec_ctx, "unavailable_paths", set()):
                             result = {

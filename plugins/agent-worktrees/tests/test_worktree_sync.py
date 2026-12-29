@@ -834,12 +834,13 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     shutil.copytree(repo_dir, wt_dir)
     tracking_dir = tmp_path / "tracking"
     tracking_dir.mkdir()
+    local_machine = cast(Callable[[], str], getattr(cfg, "detect_machine"))()
     rec = tracking.WorktreeRecord(
         worktree_id="wt-unpaired",
         branch="worktree/wt-unpaired",
         worktree_path=str(wt_dir),
         repo="demo",
-        machine="test",
+        machine=local_machine,
         platform=cast(Callable[[], str], getattr(cfg, "detect_platform"))(),
         started_at="2026-01-01T00:00:00",
         last_resumed_at="",
@@ -852,7 +853,7 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     yaml_path.write_text("id: wt-unpaired\n", encoding="utf-8")
 
     fake_repo = SimpleNamespace(remote="origin", anchor=repo_dir, default_branch="main")
-    fake_cfg = SimpleNamespace(default_repo=fake_repo)
+    fake_cfg = SimpleNamespace(default_repo=fake_repo, machine=local_machine)
     monkeypatch.setattr(cfg, "load_config", lambda: fake_cfg)
     monkeypatch.setattr(cfg, "tracking_dir", lambda *_a: tracking_dir)
     monkeypatch.setattr(tracking, "load_record", lambda _p: rec)
@@ -997,12 +998,13 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
 
     tracking_dir = tmp_path / "tracking"
     tracking_dir.mkdir()
+    local_machine = cast(Callable[[], str], getattr(cfg, "detect_machine"))()
     rec = tracking.WorktreeRecord(
         worktree_id="wt-narrow",
         branch="worktree/wt-narrow",
         worktree_path=str(wt_dir),
         repo="demo",
-        machine="test",
+        machine=local_machine,
         platform=cast(Callable[[], str], getattr(cfg, "detect_platform"))(),
         started_at="2026-01-01T00:00:00",
         last_resumed_at="",
@@ -1013,7 +1015,7 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
     )
     (tracking_dir / "wt-narrow.yaml").write_text("id: wt-narrow\n", encoding="utf-8")
     fake_repo = SimpleNamespace(remote="origin", anchor=anchor_dir, default_branch="main")
-    fake_cfg = SimpleNamespace(default_repo=fake_repo)
+    fake_cfg = SimpleNamespace(default_repo=fake_repo, machine=local_machine)
     monkeypatch.setattr(cfg, "load_config", lambda: fake_cfg)
     monkeypatch.setattr(cfg, "tracking_dir", lambda *_a: tracking_dir)
     monkeypatch.setattr(tracking, "load_record", lambda _p: rec)
@@ -1075,7 +1077,9 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
         # Reloaded post-sync config MUST be passed to prepare_for_launch (not stale pre-sync config).
         captured.clear()
         seen_configs: list[Any] = []
-        reloaded_cfg = SimpleNamespace(default_repo=fake_repo, marker="reloaded-after-sync")
+        reloaded_cfg = SimpleNamespace(
+            default_repo=fake_repo, machine=local_machine, marker="reloaded-after-sync"
+        )
         load_calls = {"n": 0}
 
         def _load_config_advancing() -> Any:
@@ -1121,3 +1125,53 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
         assert len(captured) == 1
         assert captured[0]["ok"] is False
         assert captured[0]["reason"] == "launch-admission-busy"
+
+        # A record belonging to another execution platform MUST be refused under the
+        # admission guard BEFORE Git mutation or plugin preparation!
+        monkeypatch.undo()
+        monkeypatch.setattr(cfg, "load_config", lambda: fake_cfg)
+        monkeypatch.setattr(cfg, "tracking_dir", lambda *_a: tracking_dir)
+        foreign_rec = tracking.WorktreeRecord(
+            worktree_id="wt-narrow",
+            branch="worktree/wt-narrow",
+            worktree_path=str(wt_dir),
+            repo="demo",
+            machine="test",
+            platform="wsl" if rec.platform != "wsl" else "windows",
+            started_at="2026-01-01T00:00:00",
+            last_resumed_at="",
+            resume_count=0,
+            title=None,
+            status="active",
+            completed_at=None,
+        )
+        monkeypatch.setattr(tracking, "load_record", lambda _p: foreign_rec)
+        monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", lambda _r: None)
+        monkeypatch.setattr(
+            sessions,
+            "scan_sessions_fast",
+            lambda _recs: SimpleNamespace(unavailable_paths=set()),
+        )
+        monkeypatch.setattr(worktree_ops_cli, "_build_active_paths", lambda *_a, **_kw: set())
+        monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda value: value)
+        foreign_sync_calls: list[bool] = []
+
+        def _fail_if_mutated(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            foreign_sync_calls.append(True)
+            return {"worktree_id": "wt-narrow", "updated": True, "reason": "updated"}
+
+        core_mod = worktree_ops_cli._core()
+        monkeypatch.setattr(worktree_ops_cli, "_sync_one_record", _fail_if_mutated)
+        monkeypatch.setattr(core_mod, "_sync_one_record", _fail_if_mutated)
+        captured.clear()
+        monkeypatch.setattr(aw_output, "_json_output", captured.append)
+        rc_foreign = worktree_sync.cmd_sync(
+            argparse.Namespace(
+                worktree_id="wt-narrow", paired=False, require_verified_sync=True, json=True, stream=False,
+            )
+        )
+        assert rc_foreign == 1
+        assert foreign_sync_calls == []
+        assert len(captured) == 1
+        assert captured[0]["ok"] is False
+        assert captured[0]["reason"] == "record-mutation-refused"
