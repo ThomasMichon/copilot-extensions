@@ -167,12 +167,36 @@ def _collect_stale_dropins(
     if report.snapshot.authority not in {ScanAuthority.COMPLETE, ScanAuthority.ABSENT}:
         return ()
 
+    # Build the set of (plugin, target) pairs where an active on-demand plugin
+    # template exists AND no foreign plugin or non-standalone unattributed entry
+    # also claims that same target (so removing a superseded drop-in can never
+    # hand ownership of the target to a foreign provider).
+    target_claimants: dict[str, list[tuple[str, str | None]]] = {}
+    for entry_key, manifest in report.entries.items():
+        target = getattr(manifest, target_field, None)
+        if isinstance(target, str) and target:
+            target_claimants.setdefault(target, []).append((entry_key, manifest.plugin))
+
     active_plugin_targets: set[tuple[str, str]] = set()
     for entry_key, manifest in report.entries.items():
-        if manifest.plugin and is_plugin_template_entry(entry_key, relative_manifest):
-            target = getattr(manifest, target_field, None)
-            if isinstance(target, str) and target:
-                active_plugin_targets.add((manifest.plugin, target))
+        if not (manifest.plugin and is_plugin_template_entry(entry_key, relative_manifest)):
+            continue
+        target = getattr(manifest, target_field, None)
+        if not (isinstance(target, str) and target):
+            continue
+        plugin_name = manifest.plugin.split("@", 1)[0].strip()
+        standalone_name = f"{plugin_name}.standalone.json"
+        has_foreign = any(
+            other_plugin != manifest.plugin
+            and not (
+                target_field == "namespace"
+                and other_plugin is None
+                and Path(other_key).name == standalone_name
+            )
+            for other_key, other_plugin in target_claimants.get(target, ())
+        )
+        if not has_foreign:
+            active_plugin_targets.add((manifest.plugin, target))
 
     candidates: dict[str, _DropinCandidate] = {}
 

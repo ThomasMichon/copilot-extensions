@@ -735,3 +735,107 @@ def test_doctor_fix_preserves_plugin_templates_under_references_override_and_rep
     assert payload["removed"] == []
     assert payload["failed"] == [{"path": str(stale_cs), "error": "access denied"}]
     assert stale_cs.exists()
+
+
+def test_doctor_fix_preserves_dropin_when_foreign_plugin_also_claims_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    # Foreign plugin sorts BEFORE own plugin template on both registries
+    foreign_prov_root = tmp_path / "a-foreign-marketplace" / "plugins" / "foreign-cs"
+    foreign_prov_src, _, _ = _make_plugin(
+        foreign_prov_root,
+        name="foreign-cs",
+        marketplace="other-market",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "foreign-cs@other-market",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    own_prov_root = tmp_path / "z-main-marketplace" / "plugins" / "agent-codespaces"
+    own_prov_src, _, own_prov_shim = _make_plugin(
+        own_prov_root,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    own_prov_dropin = prov_dir / "agent-codespaces.json"
+    own_prov_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": own_prov_src,
+            "plugin_root": str(own_prov_root.resolve()),
+            "namespace": "codespace",
+            "command": [str(own_prov_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    foreign_cold_root = tmp_path / "a-foreign-marketplace" / "plugins" / "foreign-log"
+    foreign_cold_src, _, _ = _make_plugin(
+        foreign_cold_root,
+        name="foreign-log",
+        marketplace="other-market",
+        rel_manifest="references/cold-store-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "foreign-log@other-market",
+            "capability": "session-fetch",
+        },
+    )
+    own_cold_root = tmp_path / "z-main-marketplace" / "plugins" / "agent-logger"
+    own_cold_src, _, own_cold_shim = _make_plugin(
+        own_cold_root,
+        name="agent-logger",
+        rel_manifest="references/cold-store-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-logger@copilot-extensions",
+            "capability": "session-fetch",
+        },
+    )
+    own_cold_dropin = cold_dir / "agent-logger.json"
+    own_cold_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": own_cold_src,
+            "plugin_root": str(own_cold_root.resolve()),
+            "capability": "session-fetch",
+            "command": [str(own_cold_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    activation = _activation([
+        (foreign_prov_src, foreign_prov_root),
+        (own_prov_src, own_prov_root),
+        (foreign_cold_src, foreign_cold_root),
+        (own_cold_src, own_cold_root),
+    ])
+
+    result = prune_stale_provider_dropins(activation_resolver=lambda **_: activation)
+
+    assert result.providers_removed == ()
+    assert result.cold_store_removed == ()
+    assert own_prov_dropin.exists()
+    assert own_cold_dropin.exists()
