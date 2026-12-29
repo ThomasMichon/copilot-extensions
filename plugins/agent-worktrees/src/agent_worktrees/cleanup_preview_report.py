@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from . import (
     prune,
     sessions,
     sessions_messages,
+    tracking,
     worktree_git_facts,
 )
 from . import config as cfg
@@ -103,7 +105,7 @@ def _probe_disk_space(worktree_root: str) -> dict[str, Any]:
 
 
 def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
-    """Inspect tracking directory readability and count unreadable YAML records."""
+    """Inspect tracking directory readability and count unloadable YAML records."""
     if not tracking_path.exists():
         return "complete", 0, ""
     try:
@@ -115,10 +117,12 @@ def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
         if not entry.name.lower().endswith(".yaml"):
             continue
         try:
-            raw = yaml.safe_load(Path(entry.path).read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
+            rec = tracking.load_record(Path(entry.path))
+            if rec is None or not rec.worktree_id or not rec.branch:
                 unreadable += 1
-        except (OSError, yaml.YAMLError, UnicodeError):
+        except (
+            OSError, ValueError, KeyError, TypeError, RuntimeError, yaml.YAMLError, UnicodeError,
+        ):
             unreadable += 1
     status = "partial" if unreadable > 0 else "complete"
     return status, unreadable, ""
@@ -130,18 +134,26 @@ def _gone_branch_merge_status(
     """Verify whether a missing worktree's branch is merged without conflating probe errors."""
     if not branch:
         return "merged", "gone; no branch recorded"
-    rev = git_ops.git(
-        "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=anchor, check=False,
-    )
-    if rev.returncode != 0:
-        # Distinguish "branch ref truly absent" from an unreadable/broken anchor repo.
-        head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
-        if head_ok.returncode != 0:
-            return "unknown", "anchor git repository unavailable to verify branch merge state"
-        return "merged", "gone; branch ref already removed"
-    anc = git_ops.git(
-        "merge-base", "--is-ancestor", f"refs/heads/{branch}", upstream, cwd=anchor, check=False,
-    )
+    if not anchor or not Path(anchor).is_dir():
+        return "unknown", "anchor git repository unavailable to verify branch merge state"
+    try:
+        rev = git_ops.git(
+            "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=anchor, check=False,
+        )
+        if rev.returncode != 0:
+            # Distinguish "branch ref truly absent" from an unreadable/broken anchor repo.
+            head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
+            if head_ok.returncode != 0:
+                return "unknown", "anchor git repository unavailable to verify branch merge state"
+            return "merged", "gone; branch ref already removed"
+        anc = git_ops.git(
+            "merge-base", "--is-ancestor", f"refs/heads/{branch}", upstream,
+            cwd=anchor, check=False,
+        )
+    except git_process.ReadOnlyGitUnsupportedError as exc:
+        return "unknown", str(exc)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", "anchor git repository unavailable to verify branch merge state"
     if anc.returncode == 0:
         return "merged", "gone; branch merged"
     if anc.returncode == 1:
@@ -214,15 +226,20 @@ def build_cleanup_preview_report(
             path_present = bool(wt_path is not None and wt_path.exists())
             git_dir_present = bool(wt_path is not None and (wt_path / ".git").exists())
 
+            git_unsupported_reason = ""
             if path_present and git_dir_present and rec.worktree_path:
-                raw_info = git_ops.classify_worktree(
-                    rec.worktree_path,
-                    rec.branch,
-                    fetch=False,
-                    remote=repo.remote,
-                    default_branch=repo.default_branch,
-                    active_paths=active_paths,
-                )
+                try:
+                    raw_info = git_ops.classify_worktree(
+                        rec.worktree_path,
+                        rec.branch,
+                        fetch=False,
+                        remote=repo.remote,
+                        default_branch=repo.default_branch,
+                        active_paths=active_paths,
+                    )
+                except git_process.ReadOnlyGitUnsupportedError as exc:
+                    raw_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
+                    git_unsupported_reason = str(exc)
                 if raw_info.state == git_ops.WorktreeState.UNKNOWN:
                     info = raw_info
                 else:
@@ -251,35 +268,44 @@ def build_cleanup_preview_report(
                 "path_present": path_present,
             }
 
-            if info.state == git_ops.WorktreeState.UNKNOWN:
+            if unconfirmed_liveness:
                 held_or_unknown.append({
                     **base_entry,
                     "disposition": "unknown",
-                    "bucket": "unknown-git-state",
-                    "reason": "git classification failed or returned unknown state",
-                    "blockers": ["unknown-git-state"],
+                    "bucket": "unconfirmed-liveness",
+                    "reason": unconfirmed_liveness,
+                    "blockers": ["unconfirmed-liveness"],
+                })
+                continue
+
+            if norm and norm in active_paths:
+                held_or_unknown.append({
+                    **base_entry,
+                    "disposition": "held",
+                    "bucket": "active",
+                    "reason": "active Copilot session in use",
+                    "blockers": ["active"],
+                })
+                continue
+
+            if info.state == git_ops.WorktreeState.UNKNOWN:
+                bucket = (
+                    "read-only-git-unsupported" if git_unsupported_reason else "unknown-git-state"
+                )
+                reason_text = (
+                    git_unsupported_reason
+                    or "git classification failed or returned unknown state"
+                )
+                held_or_unknown.append({
+                    **base_entry,
+                    "disposition": "unknown",
+                    "bucket": bucket,
+                    "reason": reason_text,
+                    "blockers": [bucket],
                 })
                 continue
 
             if info.state == git_ops.WorktreeState.GONE:
-                if unconfirmed_liveness:
-                    held_or_unknown.append({
-                        **base_entry,
-                        "disposition": "unknown",
-                        "bucket": "unconfirmed-liveness",
-                        "reason": unconfirmed_liveness,
-                        "blockers": ["unconfirmed-liveness"],
-                    })
-                    continue
-                if norm and norm in active_paths:
-                    held_or_unknown.append({
-                        **base_entry,
-                        "disposition": "held",
-                        "bucket": "active",
-                        "reason": "active Copilot session in use",
-                        "blockers": ["active"],
-                    })
-                    continue
                 blocker = retirement_blocker(rec)
                 if blocker is not None:
                     held_or_unknown.append({
@@ -348,10 +374,11 @@ def build_cleanup_preview_report(
                 paired_sibling_final=prune.default_paired_sibling_final,
             )
             raw_blockers = _closure_blockers(rec, info, disp, turn_count=turns)
-            blocker_codes = [
-                str(b.get("kind") or b.get("bucket") or b.get("reason") or disp.bucket)
-                for b in raw_blockers
-            ]
+            blocker_codes: list[str] = []
+            for raw_b in raw_blockers:
+                code = str(raw_b.get("code") or disp.bucket)
+                if code not in blocker_codes:
+                    blocker_codes.append(code)
             reason = disp.reason
             if disp.bucket == "active" and unconfirmed_liveness:
                 reason = unconfirmed_liveness
@@ -444,14 +471,18 @@ def run_cleanup_preview_json(args: argparse.Namespace) -> int:
             "--force requires --worktree-id and is refused in read-only cleanup --json preview",
             2,
         )
-    config = cfg.load_config()
-    tracking_path = cfg.tracking_dir()
-    report = build_cleanup_preview_report(
-        config,
-        tracking_path=tracking_path,
-        include_unused=bool(getattr(args, "include_unused", False)),
-        include_conversations=bool(getattr(args, "include_conversations", False)),
-    )
+    try:
+        with sessions_messages.no_persist_sidecar(), git_process.read_only_git_probes():
+            config = cfg.load_config()
+            tracking_path = cfg.tracking_dir()
+            report = build_cleanup_preview_report(
+                config,
+                tracking_path=tracking_path,
+                include_unused=bool(getattr(args, "include_unused", False)),
+                include_conversations=bool(getattr(args, "include_conversations", False)),
+            )
+    except git_process.ReadOnlyGitUnsupportedError as exc:
+        return output._json_error(str(exc), 1)
     output._json_output(report)
     return 0 if report.get("ok") else 1
 

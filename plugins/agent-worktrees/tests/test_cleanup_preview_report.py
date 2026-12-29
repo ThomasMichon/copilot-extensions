@@ -17,6 +17,7 @@ from agent_worktrees import (
     cleanup_gc_cli,
     cleanup_preview_report,
     git_ops,
+    git_process,
     output,
     paired_cleanup_bulk,
     sessions,
@@ -57,6 +58,7 @@ def _save_rec(
     status: Literal["active", "finalized"] = "active",
     prs: list[tracking.PRRecord] | None = None,
     owner_ref: str = "",
+    follow_up: bool = False,
 ) -> None:
     tracking_dir.mkdir(parents=True, exist_ok=True)
     rec = tracking.WorktreeRecord(
@@ -74,6 +76,7 @@ def _save_rec(
         completed_at="",
         prs=prs or [],
         owner_ref=owner_ref,
+        follow_up=follow_up,
     )
     tracking.save_record(rec, tracking_dir / f"{worktree_id}.yaml")
 
@@ -129,12 +132,13 @@ def test_cleanup_preview_separates_eligible_held_unknown_preserved_and_disk_spac
         status="finalized",
     )
 
-    # 3. Held by open PR
+    # 3. Held by open PR AND open follow-up (verify both blocker codes surface!)
     p_pr = _wt("wt-open-pr")
     _save_rec(
         tracking_dir,
         worktree_id="wt-open-pr", branch="worktree/wt-open-pr", worktree_path=str(p_pr),
         prs=[tracking.PRRecord(number=42, url="https://example.test/pr/42", state="open")],
+        follow_up=True,
     )
 
     # 4. Unknown: finalized worktree whose Git classification returned UNKNOWN (never eligible!)
@@ -213,6 +217,8 @@ def test_cleanup_preview_separates_eligible_held_unknown_preserved_and_disk_spac
     hu_by_id = {item["worktree_id"]: item for item in report["held_or_unknown"]}
     assert hu_by_id["wt-open-pr"]["disposition"] == "held"
     assert hu_by_id["wt-open-pr"]["bucket"] == "open-pr"
+    assert "open-pr" in hu_by_id["wt-open-pr"]["blockers"]
+    assert "open-follow-ups" in hu_by_id["wt-open-pr"]["blockers"]
     assert hu_by_id["wt-unknown-git"]["disposition"] == "unknown"
     assert hu_by_id["wt-unknown-git"]["bucket"] == "unknown-git-state"
     assert hu_by_id["wt-unknown-claimant"]["disposition"] == "unknown"
@@ -395,3 +401,101 @@ def test_cli_guardrails_refuse_mutating_unpaired_json_and_preserve_paired_dispat
     assert out["schema"] == cleanup_preview_report.SCHEMA
     assert out["summary"]["total"] == 0
     assert out["disk_space"]["status"] == "available"
+
+
+def test_review_hardening_absent_finalized_liveness_empty_yaml_missing_anchor_and_partial_clone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    # 1. Valid YAML mapping missing required worktree_id/branch must count as unreadable.
+    (tracking_dir / "empty-map.yaml").write_text("{}\n", encoding="utf-8")
+
+    # 2. Absent finalized checkout with active path must stay held, NOT eligible.
+    p_abs_active = tmp_path / "worktrees" / "wt-abs-active"
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-abs-active", branch="worktree/wt-abs-active",
+        worktree_path=str(p_abs_active), status="finalized",
+    )
+
+    # 3. Absent finalized checkout with unconfirmed liveness must stay unknown, NOT eligible.
+    p_abs_unk = tmp_path / "worktrees" / "wt-abs-unk"
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-abs-unk", branch="worktree/wt-abs-unk",
+        worktree_path=str(p_abs_unk), status="finalized",
+    )
+
+    # 4. Gone checkout whose configured anchor directory does not exist must not raise OSError.
+    p_gone_no_anchor = tmp_path / "worktrees" / "wt-gone-no-anchor"
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-gone-no-anchor", branch="worktree/wt-gone-no-anchor",
+        worktree_path=str(p_gone_no_anchor), status="active",
+    )
+
+    missing_anchor = tmp_path / "no-such-anchor"
+    config = cfg.Config(
+        srcroot=str(tmp_path), machine="test-box", platform="linux", repo_name="demo",
+        repos={"demo": cfg.RepoConfig(
+            anchor=str(missing_anchor), worktree_root=str(tmp_path / "worktrees"),
+            default_branch="main", remote="origin",
+        )},
+    )
+    from agent_worktrees import __main__ as main_mod
+
+    norm_active = sessions._normalize_path(str(p_abs_active))
+    norm_unk = sessions._normalize_path(str(p_abs_unk))
+    fake_ctx = sessions.SessionContext(unavailable_paths={norm_unk})
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: fake_ctx)
+    monkeypatch.setattr(main_mod, "_build_active_paths", lambda *a, **k: {norm_active})
+
+    report = cleanup_preview_report.build_cleanup_preview_report(
+        config, tracking_path=tracking_dir,
+    )
+    assert report["scan_status"] == "partial"
+    assert report["unreadable_records"] == 1
+    assert report["summary"]["eligible_count"] == 0
+    hu = {item["worktree_id"]: item for item in report["held_or_unknown"]}
+    assert hu["wt-abs-active"]["disposition"] == "held"
+    assert hu["wt-abs-active"]["bucket"] == "active"
+    assert hu["wt-abs-unk"]["disposition"] == "unknown"
+    assert hu["wt-abs-unk"]["bucket"] == "unconfirmed-liveness"
+    assert hu["wt-gone-no-anchor"]["disposition"] == "unknown"
+    assert hu["wt-gone-no-anchor"]["bucket"] == "unverified-branch"
+
+    # 5. load_config runs inside read_only_git_probes() during run_cleanup_preview_json.
+    ro_during_load: list[bool] = []
+
+    def _spy_load(*a: Any, **k: Any) -> cfg.Config:
+        ro_during_load.append(git_process._READ_ONLY_PROBES.get())
+        return _make_config(tmp_path)
+
+    monkeypatch.setattr(cfg, "load_config", _spy_load)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tmp_path / "empty-dir")
+    ns_preview = argparse.Namespace(
+        clean=False, paired=False, worktree_id=None, force=False, automatic=False,
+        json=True, include_unused=False, include_conversations=False,
+        reconcile_prs=False, max_age_days=7,
+    )
+    with output.capture_json_output():
+        assert cleanup_gc_cli.cmd_cleanup(ns_preview) == 0
+    assert ro_during_load == [True]
+
+    # 6. Partial clone with Git < 2.45 refuses lazy-fetch-capable read-only probe cleanly.
+    partial_repo = tmp_path / "partial-repo"
+    (partial_repo / ".git").mkdir(parents=True)
+    (partial_repo / ".git" / "config").write_text(
+        "[remote \"origin\"]\n\tpromisor = true\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(git_process, "_git_version", lambda exe: (2, 40))
+    with git_process.read_only_git_probes():
+        with pytest.raises(git_process.ReadOnlyGitUnsupportedError):
+            git_process.execute(
+                ["git", "status"], cwd=partial_repo, env={}, capture=True,
+                timeout=5, kill_tree=False, input_data=None, observation_deadline=None,
+                run=lambda *a, **k: pytest.fail("must not spawn Git < 2.45 on partial clone"),
+                bounded_run=lambda *a, **k: pytest.fail("must not spawn"),
+                window_options=dict,
+            )

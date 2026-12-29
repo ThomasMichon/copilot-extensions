@@ -2,15 +2,83 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-import subprocess
-import time
 from typing import TypedDict, cast
 
 _READ_ONLY_PROBES: ContextVar[bool] = ContextVar("git_read_only_probes", default=False)
+_GIT_VERSION_CACHE: dict[str, tuple[int, int] | None] = {}
+_GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
+_PARTIAL_CLONE_RE = re.compile(r"(?im)^\s*(?:promisor\s*=\s*true|partialclone\s*=)")
+
+
+class ReadOnlyGitUnsupportedError(RuntimeError):
+    """Raised when a read-only Git probe cannot prevent partial-clone lazy fetch."""
+
+
+def _resolve_git_config_path(cwd: str | Path | None) -> Path | None:
+    if cwd is None:
+        return None
+    base = Path(cwd)
+    dot_git = base / ".git"
+    try:
+        if dot_git.is_dir():
+            cfg_path = dot_git / "config"
+            return cfg_path if cfg_path.is_file() else None
+        if dot_git.is_file():
+            first = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if first.lower().startswith("gitdir:"):
+                raw_dir = first.split(":", 1)[1].strip()
+                git_dir = Path(raw_dir)
+                if not git_dir.is_absolute():
+                    git_dir = (base / git_dir).resolve()
+                common_file = git_dir / "commondir"
+                if common_file.is_file():
+                    raw_common = common_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common_dir = Path(raw_common)
+                    if not common_dir.is_absolute():
+                        common_dir = (git_dir / common_dir).resolve()
+                    cfg_path = common_dir / "config"
+                    if cfg_path.is_file():
+                        return cfg_path
+                cfg_path = git_dir / "config"
+                return cfg_path if cfg_path.is_file() else None
+    except OSError:
+        return None
+    return None
+
+
+def _is_partial_clone(cwd: str | Path | None) -> bool:
+    cfg_path = _resolve_git_config_path(cwd)
+    if cfg_path is None:
+        return False
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return _PARTIAL_CLONE_RE.search(text) is not None
+
+
+def _git_version(git_exe: str) -> tuple[int, int] | None:
+    if git_exe in _GIT_VERSION_CACHE:
+        return _GIT_VERSION_CACHE[git_exe]
+    try:
+        proc = subprocess.run(
+            [git_exe, "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, check=False,
+        )
+        match = _GIT_VERSION_RE.search(proc.stdout or "")
+        version = (int(match.group(1)), int(match.group(2))) if match else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        version = None
+    _GIT_VERSION_CACHE[git_exe] = version
+    return version
 
 
 @contextmanager
@@ -77,6 +145,12 @@ def execute(
     soft_timeout: float | None = None,
 ) -> ProcessResult:
     if _READ_ONLY_PROBES.get() and command:
+        if _is_partial_clone(cwd):
+            version = _git_version(command[0])
+            if version is None or version < (2, 45):
+                raise ReadOnlyGitUnsupportedError(
+                    "read-only Git probe cannot prevent partial-clone lazy fetch on Git < 2.45"
+                )
         command = [
             command[0],
             "--no-optional-locks",
