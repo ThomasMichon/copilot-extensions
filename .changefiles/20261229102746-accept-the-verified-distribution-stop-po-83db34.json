@@ -1,0 +1,9 @@
+{
+  "comment": "Accept the verified distribution stop policy during Vault boot enrollment",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
