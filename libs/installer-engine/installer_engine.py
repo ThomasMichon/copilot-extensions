@@ -228,7 +228,7 @@ def freeze_inputs(
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
         buffer_limit = 32 * 1024 * 1024
-        spool_dir = _native_retained_path(destination.parent if closed_wheel_source else destination)
+        spool_dir = _native_retained_path(destination.parent)
         with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
             before = ""
