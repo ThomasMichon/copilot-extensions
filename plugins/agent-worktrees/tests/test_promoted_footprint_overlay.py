@@ -1499,4 +1499,76 @@ def test_non_utf8_git_exclude_falls_back_cleanly_and_checkout_lock_respects_time
     assert elapsed < 5.0
 
 
+def test_source_commit_only_metadata_refresh_skips_git_probes_and_batches_ledger_and_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    _make_constant_promoted_footprint(footprint, commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    checkouts = [_init_git_repo(tmp_path / f"wt-{idx}") for idx in range(3)]
+
+    ledger_writes = 0
+    real_write_ledger = pfo._write_ledger_unlocked
+
+    def _count_ledger_writes(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ledger_writes
+        ledger_writes += 1
+        return real_write_ledger(*args, **kwargs)
+
+    trust_batches = 0
+    real_trust_batch = permissions._ensure_trusted_folders
+
+    def _count_trust_batches(*args: Any, **kwargs: Any) -> Any:
+        nonlocal trust_batches
+        trust_batches += 1
+        return real_trust_batch(*args, **kwargs)
+
+    monkeypatch.setattr(pfo, "_write_ledger_unlocked", _count_ledger_writes)
+    monkeypatch.setattr(permissions, "_ensure_trusted_folders", _count_trust_batches)
+
+    # 1. Initial refresh across 3 checkouts batches ledger & folder trust into 1 write each.
+    first = pfo.refresh_managed_overlays(
+        checkouts=checkouts, suite_root=suite_root, env={}, ensure_trust=True,
+    )
+    assert first["errors"] == []
+    assert first["processed"] == 3
+    assert first["changed"] == 3
+    assert ledger_writes == 1
+    assert trust_batches == 1
+
+    # 2. Advancing source_commit while marketplace_dir stays identical (e.g. main-marketplace)
+    #    updates ledger metadata in ONE write and performs ZERO git subprocesses.
+    _make_constant_promoted_footprint(footprint, commit="2" * 40)
+    git_calls = 0
+    real_git = git_ops.git
+
+    def _forbid_git(*args: Any, **kwargs: Any) -> Any:
+        nonlocal git_calls
+        git_calls += 1
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", _forbid_git)
+    ledger_writes = 0
+    second = pfo.refresh_managed_overlays(
+        checkouts=checkouts, suite_root=suite_root, env={}, ensure_trust=True,
+    )
+    assert second["errors"] == []
+    assert second["processed"] == 3
+    assert second["changed"] == 0
+    assert git_calls == 0
+    assert ledger_writes == 1
+    ledger_doc = json.loads(pfo.ledger_path(suite_root).read_text(encoding="utf-8"))
+    assert all(entry["source_commit"] == "2" * 40 for entry in ledger_doc["entries"].values())
+
+
+
 

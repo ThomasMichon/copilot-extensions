@@ -1,0 +1,9 @@
+{
+  "comment": "Eliminate the binstubs overlay git.exe spawn storm by skipping redundant git probes on metadata-only ledger refreshes, batching ledger and folder-trust writes, caching per-repo config/committed-config reads, ordering pair checks before git probes, and emitting periodic progress heartbeats.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

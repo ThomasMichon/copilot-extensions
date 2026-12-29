@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -12,11 +13,101 @@ from plugin_resolve import PromotedMarketplaceOverride
 from plugin_resolve.promoted_override import MAIN_MARKETPLACE_DIR_NAME
 
 from . import config as cfg
-from . import git_ops, installer, repos, tracking
+from . import git_ops, inrepo_config_source, installer, repos, tracking
 
 _TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
 _MANAGED_REPO_CLASSES = frozenset({"worktree", "knowledge"})
 _DEFAULT_UPSTREAM_GITHUB_REPO = "thomasmichon/copilot-extensions"
+_GITIGNORE_PROBE_RELPATHS = (
+    Path(".gitignore"),
+    Path(".github") / ".gitignore",
+    Path(".github") / "copilot" / ".gitignore",
+)
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def resolve_git_common_dir(checkout: Path) -> Path | None:
+    """Resolve a checkout's Git common dir in pure Python without spawning ``git``."""
+    marker = checkout / ".git"
+    if not os.path.lexists(marker):
+        return None
+    try:
+        if marker.is_dir() and not _is_link_or_reparse(marker):
+            common_dir = marker
+        elif marker.is_file() and not _is_link_or_reparse(marker):
+            text = marker.read_text(encoding="utf-8")
+            if not text.startswith("gitdir:"):
+                return None
+            target = Path(text[len("gitdir:"):].strip())
+            git_dir = target if target.is_absolute() else (checkout / target)
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file() and not _is_link_or_reparse(commondir_file):
+                rel_common = commondir_file.read_text(encoding="utf-8").strip()
+                common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
+            else:
+                common_dir = git_dir
+        else:
+            return None
+        resolved = common_dir.resolve()
+        return resolved if resolved.is_dir() else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
+    """Fast pure-Python check whether ``rule`` is present in ``<common_dir>/info/exclude``."""
+    if not os.path.lexists(checkout / ".git"):
+        return True
+    common_dir = resolve_git_common_dir(checkout)
+    if common_dir is None:
+        return False
+    try:
+        exclude_path = common_dir / "info" / "exclude"
+        if not exclude_path.is_file() or _is_link_or_reparse(exclude_path):
+            return False
+        return rule in [line.strip() for line in exclude_path.read_text(encoding="utf-8").splitlines()]
+    except (OSError, UnicodeError):
+        return False
+
+
+def gitignore_has_negation(checkout: Path) -> bool:
+    """Return True if any ``.gitignore`` along ``.github/copilot/`` contains a ``!`` negation rule."""
+    for rel in _GITIGNORE_PROBE_RELPATHS:
+        candidate = checkout / rel
+        if not os.path.lexists(candidate):
+            continue
+        if _is_link_or_reparse(candidate) or not candidate.is_file():
+            return True
+        try:
+            for line in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.lstrip()
+                if stripped.startswith("!"):
+                    return True
+        except OSError:
+            return True
+    return False
+
+
+def load_config_cached(
+    repo_name: str,
+    cache: dict[str, cfg.Config | None],
+) -> cfg.Config | None:
+    """Load one project's ``config.yaml`` at most once per discovery pass."""
+    if repo_name not in cache:
+        try:
+            cache[repo_name] = cfg.load_config(
+                cfg.project_dir(repo_name) / "config.yaml", project=repo_name,
+            )
+        except Exception:
+            cache[repo_name] = None
+    return cache[repo_name]
 
 
 def is_healable_footprint_marketplace_entry(
@@ -154,7 +245,11 @@ def is_local_admitted_record(record: tracking.WorktreeRecord, config: cfg.Config
     return ref is not None and resolve_legacy_wsl_owner_ref(ref, config) is not None
 
 
-def resolve_local_pair_worktree(record: tracking.WorktreeRecord) -> Path | None:
+def resolve_local_pair_worktree(
+    record: tracking.WorktreeRecord,
+    *,
+    config_cache: dict[str, cfg.Config | None] | None = None,
+) -> Path | None:
     """Resolve ``record``'s paired companion worktree path if it is locally admitted."""
     if record.pair_kind != "worktree" or not record.pair_ref:
         return None
@@ -167,15 +262,39 @@ def resolve_local_pair_worktree(record: tracking.WorktreeRecord) -> Path | None:
         if not pair_record_path.is_file():
             return None
         pair_record = tracking.load_record(pair_record_path)
-        pair_config = cfg.load_config(
-            cfg.project_dir(pair_repo) / "config.yaml", project=pair_repo,
+        pair_config = (
+            load_config_cached(pair_repo, config_cache)
+            if config_cache is not None
+            else cfg.load_config(cfg.project_dir(pair_repo) / "config.yaml", project=pair_repo)
         )
-        if not is_local_admitted_record(pair_record, pair_config):
+        if pair_config is None or not is_local_admitted_record(pair_record, pair_config):
             return None
         pair_path = Path(pair_record.worktree_path).expanduser().resolve()
         return pair_path if pair_path.is_dir() else None
     except Exception:
         return None
+
+
+def _pair_worktree_key_if_present(
+    record: tracking.WorktreeRecord,
+    normalize_key: Callable[[Path], str],
+) -> tuple[bool, str | None]:
+    """Return ``(has_pair_ref, normalized_pair_path)`` without loading config or running Git."""
+    if record.pair_kind != "worktree" or not record.pair_ref:
+        return False, None
+    claim = tracking.parse_claim_ref(record.pair_ref)
+    if claim is None or not claim.project:
+        return False, None
+    try:
+        pair_record_path = cfg.tracking_dir(claim.project) / f"{claim.worktree_id}.yaml"
+        if not pair_record_path.is_file():
+            return True, None
+        pair_record = tracking.load_record(pair_record_path)
+        if not pair_record.worktree_path:
+            return True, None
+        return True, normalize_key(Path(pair_record.worktree_path).expanduser().resolve())
+    except Exception:
+        return True, None
 
 
 def collect_managed_checkouts(
@@ -234,69 +353,85 @@ def collect_managed_checkouts(
             return
         project_anchors.setdefault(normalize_key(resolved), resolved)
 
-    for project_name, meta in project_entries.items():
-        _record_repo_name(project_name)
-        anchor = meta.get("anchor") if isinstance(meta, dict) else None
-        if isinstance(anchor, str) and anchor:
-            _record_anchor(anchor)
-        else:
-            try:
-                _entry, root = repos.resolve_registered_repo(project_name)
-                _record_anchor(root)
-            except Exception:
-                pass
-        try:
-            project_config = cfg.load_config(
-                cfg.project_dir(project_name) / "config.yaml", project=project_name,
-            )
-            knowledge_name = getattr(project_config, "knowledge_repo", None)
+    loaded_configs: dict[str, cfg.Config | None] = {}
+    with inrepo_config_source.resolution_budget(120.0, reuse_snapshots=True):
+        for project_name, meta in project_entries.items():
+            _record_repo_name(project_name)
+            anchor = meta.get("anchor") if isinstance(meta, dict) else None
+            if isinstance(anchor, str) and anchor:
+                _record_anchor(anchor)
+            else:
+                try:
+                    _entry, root = repos.resolve_registered_repo(project_name)
+                    _record_anchor(root)
+                except Exception:
+                    pass
+            project_config = load_config_cached(project_name, loaded_configs)
+            knowledge_name = getattr(project_config, "knowledge_repo", None) if project_config else None
             if isinstance(knowledge_name, str) and knowledge_name:
                 _record_repo_name(knowledge_name)
-                _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
-                _record_anchor(k_root)
+                try:
+                    _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
+                    _record_anchor(k_root)
+                except Exception:
+                    pass
+
+        try:
+            registered_repos = repos.list_repos(strict=False)
         except Exception:
-            pass
-
-    try:
-        registered_repos = repos.list_repos(strict=False)
-    except Exception:
-        registered_repos = []
-    for entry in registered_repos:
-        if entry.repo_class not in _MANAGED_REPO_CLASSES:
-            continue
-        _record_repo_name(entry.name)
-        local_root = entry.local_path()
-        if local_root:
-            _record_anchor(local_root)
-
-    if anchors:
-        for anchor_path in project_anchors.values():
-            _add(anchor_path)
-
-    if worktrees:
-        for anchor_key, anchor_path in project_anchors.items():
-            if not anchor_path.is_dir():
+            registered_repos = []
+        for entry in registered_repos:
+            if entry.repo_class not in _MANAGED_REPO_CLASSES:
                 continue
-            for wt_path in list_worktrees(anchor_path):
-                if not anchors and normalize_key(wt_path) == anchor_key:
-                    continue
-                _add(wt_path)
+            _record_repo_name(entry.name)
+            local_root = entry.local_path()
+            if local_root:
+                _record_anchor(local_root)
 
-        for repo_name in tracked_repo_names:
-            try:
-                project_config = cfg.load_config(
-                    cfg.project_dir(repo_name) / "config.yaml", project=repo_name,
-                )
-                records = tracking.list_records(cfg.tracking_dir(repo_name), copy_records=False)
-            except Exception:
-                continue
-            for record in records:
-                if not is_local_admitted_record(record, project_config):
+        if anchors:
+            for anchor_path in project_anchors.values():
+                _add(anchor_path)
+
+        if worktrees:
+            for anchor_key, anchor_path in project_anchors.items():
+                if not anchor_path.is_dir():
                     continue
-                _add(record.worktree_path)
-                pair_path = resolve_local_pair_worktree(record)
-                if pair_path is not None:
-                    _add(pair_path)
+                for wt_path in list_worktrees(anchor_path):
+                    if not anchors and normalize_key(wt_path) == anchor_key:
+                        continue
+                    _add(wt_path)
+
+            for repo_name in tracked_repo_names:
+                try:
+                    records = tracking.list_records(cfg.tracking_dir(repo_name), copy_records=False)
+                except Exception:
+                    continue
+                if not records:
+                    continue
+                project_config: cfg.Config | None = None
+                config_loaded = False
+                for record in records:
+                    if record.status in _TERMINAL_STATUSES or not record.worktree_path:
+                        continue
+                    try:
+                        rec_key = normalize_key(Path(record.worktree_path).expanduser().resolve())
+                    except OSError:
+                        rec_key = ""
+                    if rec_key and rec_key in candidates:
+                        has_pair, pair_key = _pair_worktree_key_if_present(record, normalize_key)
+                        if not has_pair or pair_key is None or pair_key in candidates:
+                            continue
+                    if not config_loaded:
+                        project_config = load_config_cached(repo_name, loaded_configs)
+                        config_loaded = True
+                    if project_config is None:
+                        continue
+                    if not is_local_admitted_record(record, project_config):
+                        continue
+                    _add(record.worktree_path)
+                    pair_path = resolve_local_pair_worktree(record, config_cache=loaded_configs)
+                    if pair_path is not None:
+                        _add(pair_path)
 
     stale_keys: list[str] = []
     if ledger_file.is_file():

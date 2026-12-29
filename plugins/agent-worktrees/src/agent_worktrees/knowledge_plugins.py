@@ -406,11 +406,15 @@ def compose_from_pair(
     config: cfg.Config | None = None,
     record: tracking.WorktreeRecord | None = None,
     timeout: float = 30.0,
+    _resolution: state_root.StatePair | None = None,
 ) -> dict[str, Any]:
     """Compose a valid pair or safely sanitize its stale managed overlay."""
-    resolution, loaded_config, config_error = _resolve_pair_state(
-        cwd=cwd, config=config, record=record,
-    )
+    if _resolution is not None and config is not None:
+        resolution, loaded_config, config_error = _resolution, config, None
+    else:
+        resolution, loaded_config, config_error = _resolve_pair_state(
+            cwd=cwd, config=config, record=record,
+        )
     if config_error:
         # A config read failure does not prove the pair is invalid. Preserve
         # the last known-good overlay and fail the launch preflight closed.

@@ -777,3 +777,83 @@ def test_compose_retirement_and_update_sweep_reject_parent_path_change_during_lo
     assert retire_res["action"] == "error"
     assert retire_res["changed"] is False
     assert not (outside / "settings.local.json").exists()
+
+
+def test_refresh_paired_overlays_checks_pair_state_before_git_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+
+    # Create an unpaired ordinary checkout with an unrelated settings.local.json
+    # under a non-stateless repo. It must be filtered by pair resolution BEFORE
+    # _assert_safe_automatic_target (which spawns git ls-files) runs.
+    ordinary = _init_git_repo(tmp_path / "ordinary-wt")
+    _write_settings(ordinary, {"extraKnownMarketplaces": {}}, local=True)
+    ordinary_dir = tmp_path / "state" / "ordinary"
+    (ordinary_dir / "worktrees").mkdir(parents=True)
+    platform_name = cfg.detect_platform()
+    machine_name = cfg.detect_machine()
+    ordinary_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        repo_name="ordinary",
+        platform=platform_name,
+        machine=machine_name,
+        repos={"ordinary": cfg.RepoConfig(anchor=str(ordinary), worktree_root=str(tmp_path), stateless=False)},
+    )
+    ordinary_rec = tracking.WorktreeRecord(
+        worktree_id="wt-ordinary",
+        repo="ordinary",
+        branch="worktree/wt-ordinary",
+        worktree_path=str(ordinary),
+        machine=machine_name,
+        platform=platform_name,
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Ordinary fixture",
+        completed_at=None,
+    )
+    project_dirs = {
+        "harness": tmp_path / "state" / "harness",
+        "knowledge": tmp_path / "state" / "knowledge",
+        "ordinary": ordinary_dir,
+    }
+    configs = {"harness": harness_cfg, "ordinary": ordinary_cfg}
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: project_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: project_dirs[name or "harness"] / "worktrees")
+    monkeypatch.setattr(
+        cfg,
+        "load_config",
+        lambda path=None, *, project=None, **_k: configs[project or Path(path).parent.name],
+    )
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {
+                "harness": {"anchor": str(harness)},
+                "ordinary": {"anchor": str(ordinary)},
+            }
+        },
+    )
+    tracking.save_record(ordinary_rec, ordinary_dir / "worktrees" / "wt-ordinary.yaml")
+
+    probed: list[Path] = []
+    real_assert = kor._assert_safe_automatic_target
+
+    def _spy_assert(checkout: Path) -> None:
+        probed.append(checkout.resolve())
+        real_assert(checkout)
+
+    monkeypatch.setattr(kor, "_assert_safe_automatic_target", _spy_assert)
+
+    report = kor.refresh_paired_overlays()
+    assert report["errors"] == []
+    assert report["processed"] == 1
+    assert probed == [harness.resolve()]
+    assert ordinary.resolve() not in probed
+
