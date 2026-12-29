@@ -422,7 +422,7 @@ def presence(evs, last_line_bad, complete=True):
                 pending_asks.discard(call_id)
                 ask_call_ids.discard(call_id)
                 # A late answer or post-cancellation completion must not restart a settled/shut-down turn.
-                if not busy and last is not None and last.get("type") in SETTLED + ("session.shutdown",):
+                if not busy and last is not None and last.get("type") in SETTLED + IDLE + ("session.shutdown",):
                     continue
             elif t in INPUT_REQUESTED:
                 pending_inputs.add(request_id or call_id or e.get("id"))

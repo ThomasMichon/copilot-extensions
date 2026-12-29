@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .acp_client import AcpClient
+from .queued_resume import is_session_stopping
 from .session_observation_contract import ObservationError, encode
 from .session_status import SessionStatus
 
@@ -45,7 +46,7 @@ def snapshot(known: Any) -> dict[str, Any]:
         elif (
             getattr(known.session, "status", None) not in {SessionStatus.RUNNING, SessionStatus.IDLE}
             or getattr(known.session, "_stop_requested", False)
-            or getattr(known.session, "_stop_settling", False)
+            or is_session_stopping(known.session)
             or getattr(known.session, "stopping", False)
             or getattr(known.session, "reattach_pending", False)
         ):

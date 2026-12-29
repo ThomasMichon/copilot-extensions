@@ -345,6 +345,17 @@ def test_nested_and_unmatched_permission_events_do_not_settle_root_requests(tmp_
     )
 
 
+@pytest.mark.parametrize("idle_event", ["assistant.idle", "session.idle"])
+def test_late_ask_user_completion_cannot_reopen_explicit_idle(tmp_path: Path, idle_event: str) -> None:
+    observed = _presence(tmp_path, [*_TURN,
+        _ev("tool.execution_start", 3, toolName="ask_user", toolCallId="call"),
+        _ev("assistant.turn_end", 4),
+        _ev(idle_event, 5),
+        _ev("tool.execution_complete", 6, toolCallId="call"),
+    ])
+    assert (observed["state"], observed["last_event"]) == ("idle", idle_event)
+
+
 def test_live_activity_comparison_uses_instants_and_does_not_promote_bad_clocks() -> None:
     earlier = "2026-01-01T00:00:00Z"
     later = "2025-12-31T19:00:00.500000-05:00"

@@ -54,6 +54,14 @@ async def test_actual_managed_permission_remains_visible_only_while_the_owner_is
         )
         assert not task.done()
         setattr(session, stop_marker, False)
+        if engine == "legacy":
+            setattr(session, "_stopping_count", 1)
+            fenced = snapshot(known)
+            assert (fenced["availability"], fenced["reason"], fenced["requests"]) == (
+                "unknown", "session-unavailable", [],
+            )
+            assert not task.done()
+            setattr(session, "_stopping_count", 0)
         assert snapshot(known)["requests"] == pending["requests"]
     finally:
         task.cancel()
