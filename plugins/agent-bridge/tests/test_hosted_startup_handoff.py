@@ -360,7 +360,10 @@ async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native POSIX process custody")
-@pytest.mark.parametrize("decision", ["bridge lost", "durably indexed", "explicit rollback", "child exits with inherited stdout"])
+@pytest.mark.parametrize("decision", [
+    "bridge lost", "durably indexed", "explicit rollback", "child exits with inherited stdout",
+    "bridge lost with stubborn worker",
+])
 def test_real_host_startup_lifetime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str,
 ) -> None:
@@ -388,13 +391,14 @@ def test_real_host_startup_lifetime(
         "while not Path(sys.argv[1]).exists(): time.sleep(.02)\n"
     )
     args = [sys.executable, "-c", child, str(release)]
-    if decision == "child exits with inherited stdout":
+    if decision in {"child exits with inherited stdout", "bridge lost with stubborn worker"}:
         args = [
             sys.executable, "-c",
             "import subprocess,sys,time; from pathlib import Path\n"
             "subprocess.Popen([sys.executable,'-c',"
-            "'import time,sys; from pathlib import Path\\n'"
-            "'Path(sys.argv[1]).touch()\\n'"
+            "'import os,signal,time,sys; from pathlib import Path\\n'"
+            "'signal.signal(signal.SIGTERM,signal.SIG_IGN)\\n'"
+            "'Path(sys.argv[1]).write_text(str(os.getpid()))\\n'"
             "'for i in range(500):\\n'"
             "' if Path(sys.argv[2]).exists(): break\\n'"
             "' time.sleep(.02)\\n',sys.argv[2],sys.argv[3]])\n"
@@ -422,6 +426,12 @@ def test_real_host_startup_lifetime(
                 time.sleep(0.02)
             assert worker_ready.exists()
             release.touch()
+        elif decision == "bridge lost with stubborn worker":
+            deadline = time.monotonic() + 5
+            while not worker_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert worker_ready.exists()
+            handoff.close()
         else:
             handle.proc.terminate()
         code = handle.proc.wait(timeout=3 if decision in {"explicit rollback", "child exits with inherited stdout"} else 10)
@@ -430,6 +440,8 @@ def test_real_host_startup_lifetime(
         if decision in {"explicit rollback", "child exits with inherited stdout"}:
             assert handoff.writer >= 0
         assert hosted_cleanup_pending.exited(handle.child_pid, handle.child_start)
+        if worker_ready.exists():
+            assert hosted_cleanup_pending.exited(int(worker_ready.read_text()), None)
     finally:
         handoff.close()
         worker_release.touch()

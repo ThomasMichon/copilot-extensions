@@ -1446,9 +1446,12 @@ are unchanged.
   publishes the adoptable record under the same lock. Losing the launcher
   before the byte closes the writer and invokes the Host's bounded
   owner-stop path, including its own POSIX process group when it leads one.
+  On Linux, the dedicated Host uses its existing subreaper drain for this
+  pre-commitment ACP path, escalating if descendants ignore termination.
   If the child exits before commitment, the Host still drains its surviving
-  tree without waiting for the writer to close. This works even when neither the index record nor cleanup
-  hold could be written. The final atomic replacement makes the byte-committed
+  tree without waiting for the writer to close. This works even when neither
+  the index record nor cleanup hold could be written. The final atomic
+  replacement makes the byte-committed
   record adoptable. An error after replacement can leave that record visible even
   if the final flush did not confirm; a crash can also leave the earlier
   retirement-only row. After the byte is sent, an interrupted or unconfirmed

@@ -633,9 +633,8 @@ async def run_host(
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None
     effective_env = {**os.environ, **(env or {})}
     receiving_check = before_exec
-    drain_local = (
-        sys.platform.startswith("linux") and local_birth_evidence
-        and terminate_on_sigterm and lifetime_policy == "legacy"
+    drain_local = sys.platform.startswith("linux") and (
+        startup_commit_pipe or (local_birth_evidence and terminate_on_sigterm and lifetime_policy == "legacy")
     )
     def admit_execution() -> None:
         _require_receiving_policy(cwd, policy_context)
