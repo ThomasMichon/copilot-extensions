@@ -1041,3 +1041,41 @@ test("model switch before first usage sample (tokenLimit: 0) still gates delayed
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("delayed A-tagged sample after silent switch to B reconciles live model, clears context.json, and unblocks idle", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const sessionDir = join(root, ".copilot-home", "session-state", "sess-pm-1");
+    mkdirSync(sessionDir, { recursive: true });
+    let rpcModel = { modelId: "model-a", contextTier: "default" };
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => rpcModel,
+    });
+
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    // Silent switch to model-b, followed by a delayed A-tagged usage sample.
+    rpcModel = { modelId: "model-b", contextTier: "default" };
+    await emit("session.usage_info", { currentTokens: 760, tokenLimit: 1000, messagesLength: 5, model: "model-a" });
+
+    assert.equal(state.tokenLimit, 0, "stale A accounting must be cleared when RPC confirms B");
+    assert.equal(state.currentTokens, 0);
+    const sidecar = JSON.parse(readFileSync(join(sessionDir, "context.json"), "utf-8"));
+    assert.equal(sidecar.utilizationPct, null);
+    assert.equal(sidecar.tokenLimit, 0);
+
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+
+    // Fresh model-b usage must commit and deliver cleanly on subsequent idle (not wedged on rejected candidate).
+    await emit("session.usage_info", { currentTokens: 1500, tokenLimit: 2000, messagesLength: 6, model: "model-b" });
+    await emit("session.idle");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /75% \(1,500 \/ 2,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

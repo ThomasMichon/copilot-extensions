@@ -815,14 +815,27 @@ export function createPressureMonitor({
     if (sample.explicitModel || sample.explicitTier) {
       const modelConflicts = Boolean(sample.explicitModel && activeModel && sample.explicitModel !== activeModel);
       const tierConflicts = Boolean(sample.explicitTier && activeContextTier && sample.explicitTier !== activeContextTier);
-      if (modelConflicts && liveModel?.modelId !== sample.explicitModel) return;
-      if (tierConflicts && liveModel?.contextTier !== sample.explicitTier) return;
+      if (modelConflicts && liveModel?.modelId !== sample.explicitModel) {
+        if (liveModelDiffersFrom(liveModel, activeModel, activeContextTier)) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        }
+        return;
+      }
+      if (tierConflicts && liveModel?.contextTier !== sample.explicitTier) {
+        if (liveModelDiffersFrom(liveModel, activeModel, activeContextTier)) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        }
+        return;
+      }
       if (liveModel) {
         const disagreesWithLive = Boolean(
           (sample.explicitModel && liveModel.modelId && sample.explicitModel !== liveModel.modelId) ||
           (sample.explicitTier && liveModel.contextTier && sample.explicitTier !== liveModel.contextTier),
         );
-        if (disagreesWithLive) return;
+        if (disagreesWithLive) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+          return;
+        }
       }
       const nextModel = sample.explicitModel ?? liveModel?.modelId ?? null;
       const nextTier = sample.explicitTier ?? liveModel?.contextTier ?? null;
