@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
-from retained_actor_presentation import legacy_guardian_projection
+from retained_actor_presentation import legacy_guardian_projection, snapshot_guardian_projection
 
 _SPEC = "importlib.util.spec_from_file_location"
 _MODULE = "importlib.util.module_from_spec"
@@ -224,7 +224,10 @@ class _Discovery:
                 _RETAINED_PRIVATE_SCOPE_ACTOR_SHA256,
                 _RETAINED_SHORT_SLOT_ACTOR_SHA256,
             }:
-                projected = legacy_guardian_projection(self.tree, _dump_ast)
+                actor = snapshot_guardian_projection(self.tree, _dump_ast)
+                projected = legacy_guardian_projection(
+                    self.tree if actor is None else actor, _dump_ast,
+                )
                 if projected is None or hashlib.sha256(
                     _dump_ast(projected).encode("utf-8"),
                 ).hexdigest() != _RETAINED_SHORT_SLOT_ACTOR_SHA256:
