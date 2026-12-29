@@ -655,6 +655,11 @@ def reconcile_pending(
     with _key_lock(records, digest) as live_lock:
         if not live_lock.acquired:
             existing = inspect_journal(path, key)
+            if existing is not None:
+                _check_facts_compatible(
+                    existing["facts"], json.loads(encoded_facts),
+                    validate_replay=validate_replay,
+                )
             saved = existing.get("worktree") if isinstance(existing, dict) else None
             raise CreationRequestFailure(
                 "pending",
@@ -665,57 +670,57 @@ def reconcile_pending(
             raise CreationRequestFailure("not_found", "No creation record exists for this key")
         connection = _connection(path)
         try:
-            # Phase 1: short snapshot transaction to inspect the journal row and release SQLite
-            # before running filesystem / git / pairing / mutation-authority checks.
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                row = connection.execute(
-                    "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?",
-                    (digest,),
-                ).fetchone()
-                if row is None:
-                    raise CreationRequestFailure("not_found", "No creation record exists for this key")
-                version, saved_facts, status, saved_worktree = row
-                if version != SCHEMA_VERSION:
-                    raise CreationRequestFailure("unsupported", "Unsupported creation journal version")
-                if status == "refused":
-                    raise CreationRequestFailure("refused", "The original creation was refused before allocation")
-                if status in ("complete", "terminal"):
-                    try:
-                        return _replay(
-                            row, encoded_facts, records, config.repo_name, validate_record, validate_replay,
-                        )
-                    except CreationRequestFailure as exc:
-                        if exc.status == "terminal" and status != "terminal":
+            # Phase 1: short read-only snapshot (no SQLite writer lock held during filesystem,
+            # git, pairing, replay, or mutation-authority checks).
+            row = connection.execute(
+                "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?",
+                (digest,),
+            ).fetchone()
+            if row is None:
+                raise CreationRequestFailure("not_found", "No creation record exists for this key")
+            version, saved_facts, status, saved_worktree = row
+            if version != SCHEMA_VERSION:
+                raise CreationRequestFailure("unsupported", "Unsupported creation journal version")
+            if status == "refused":
+                raise CreationRequestFailure("refused", "The original creation was refused before allocation")
+            if status in ("complete", "terminal"):
+                try:
+                    return _replay(
+                        row, encoded_facts, records, config.repo_name, validate_record, validate_replay,
+                    )
+                except CreationRequestFailure as exc:
+                    if exc.status == "terminal" and status != "terminal":
+                        with connection:
+                            connection.execute("BEGIN IMMEDIATE")
                             connection.execute(
-                                "UPDATE creations SET status='terminal' WHERE key_digest=?",
-                                (digest,),
+                                "UPDATE creations SET status='terminal' "
+                                "WHERE key_digest=? AND status=?",
+                                (digest, status),
                             )
                             connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
-                            connection.commit()
-                        raise
-                if status != "pending":
-                    raise CreationRequestFailure("invalid", "Invalid creation journal state")
-                try:
-                    original_facts, requested_facts = json.loads(saved_facts), json.loads(encoded_facts)
-                except (ValueError, TypeError) as exc:
-                    raise CreationRequestFailure("invalid", "Invalid retained creation facts") from exc
-                if not isinstance(original_facts, dict) or not isinstance(requested_facts, dict):
-                    raise CreationRequestFailure("invalid", "Invalid retained creation facts")
-                changed = _check_facts_compatible(
-                    original_facts, requested_facts, validate_replay=validate_replay,
+                    raise
+            if status != "pending":
+                raise CreationRequestFailure("invalid", "Invalid creation journal state")
+            try:
+                original_facts, requested_facts = json.loads(saved_facts), json.loads(encoded_facts)
+            except (ValueError, TypeError) as exc:
+                raise CreationRequestFailure("invalid", "Invalid retained creation facts") from exc
+            if not isinstance(original_facts, dict) or not isinstance(requested_facts, dict):
+                raise CreationRequestFailure("invalid", "Invalid retained creation facts")
+            changed = _check_facts_compatible(
+                original_facts, requested_facts, validate_replay=validate_replay,
+            )
+            reserved = json.loads(saved_worktree) if saved_worktree is not None else None
+            lease_row = connection.execute(
+                "SELECT lock_protocol FROM creation_leases WHERE key_digest=?",
+                (digest,),
+            ).fetchone()
+            if lease_row is None or lease_row[0] != LOCK_PROTOCOL_VERSION:
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original creation predates creator-lease locking; cannot prove creator inactivity safely",
+                    reserved if isinstance(reserved, dict) else None,
                 )
-                reserved = json.loads(saved_worktree) if saved_worktree is not None else None
-                lease_row = connection.execute(
-                    "SELECT lock_protocol FROM creation_leases WHERE key_digest=?",
-                    (digest,),
-                ).fetchone()
-                if lease_row is None or lease_row[0] != LOCK_PROTOCOL_VERSION:
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original creation predates creator-lease locking; cannot prove creator inactivity safely",
-                        reserved if isinstance(reserved, dict) else None,
-                    )
 
             # Phase 2: verify identity, lifecycle, pairing, seeding, and mutation authority
             # OUTSIDE any SQLite writer transaction while still holding the per-key creator lease.
@@ -767,6 +772,8 @@ def reconcile_pending(
                 "path": record.worktree_path,
             }
             if record.status in ("finalized", "archived"):
+                if validate_record is not None:
+                    validate_record(record)
                 terminal_receipt = {
                     "worktree": canonical_wt,
                     "creation_nonce": record.creation_nonce,
@@ -841,6 +848,15 @@ def reconcile_pending(
                         reserved,
                     ) from exc
                 raise
+            if verified.status in ("finalizing", "finalized", "archived"):
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation entered finalization during reconciliation; inspect before retrying",
+                    reserved,
+                )
+            _verify_pending_record_identity(
+                verified, reserved, reserved_nonce, original_facts, requested_facts,
+            )
             if validate_record is not None:
                 validate_record(verified)
             receipt = {

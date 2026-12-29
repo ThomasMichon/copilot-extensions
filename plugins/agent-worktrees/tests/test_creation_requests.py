@@ -1141,3 +1141,85 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
         requests.reconcile_pending(config, "logical:vanish-reread", no_pair_facts)
     assert vanish_exc.value.status == "pending"
     assert requests.inspect(config, "logical:vanish-reread")["status"] == "pending"  # type: ignore[index]
+    monkeypatch.setattr(requests, "_verify_pending_seed_ready", orig_verify_seed)
+
+    # 6. Terminal transition also enforces validate_record (mutation authority) before marking terminal!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:term-mut-auth", no_pair_facts, interrupt_with_nonce)
+    wt_tm = calls[-1]
+    tm_path = records / f"{wt_tm['id']}.yaml"
+    tm_data = json.loads(tm_path.read_text())
+    tm_data["status"] = "finalized"
+    tm_path.write_text(json.dumps(tm_data))
+    with pytest.raises(RuntimeError, match="mutation authority refused"):
+        requests.reconcile_pending(
+            config, "logical:term-mut-auth", no_pair_facts,
+            validate_record=_reject_mutation,
+            validate_replay=lambda _rec, _rcpt: None,
+        )
+    assert requests.inspect(config, "logical:term-mut-auth")["status"] == "pending"  # type: ignore[index]
+
+    # 7. Interleaving: record flips to finalizing between fresh check and _owner_record() -> pending!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:fin-race", no_pair_facts, interrupt_with_nonce)
+    wt_race = calls[-1]
+    race_path = records / f"{wt_race['id']}.yaml"
+    orig_owner_record = requests._owner_record
+
+    def _flip_to_finalizing_on_owner_read(
+        wt: dict[str, Any], recs: Path, proj: str,
+    ) -> tracking.WorktreeRecord:
+        if wt.get("id") == wt_race["id"]:
+            d = json.loads(race_path.read_text())
+            d["status"] = "finalizing"
+            race_path.write_text(json.dumps(d))
+        return orig_owner_record(wt, recs, proj)
+
+    monkeypatch.setattr(requests, "_owner_record", _flip_to_finalizing_on_owner_read)
+    with pytest.raises(requests.CreationRequestFailure) as race_exc:
+        requests.reconcile_pending(config, "logical:fin-race", no_pair_facts)
+    assert race_exc.value.status == "pending"
+    assert requests.inspect(config, "logical:fin-race")["status"] == "pending"  # type: ignore[index]
+    monkeypatch.setattr(requests, "_owner_record", orig_owner_record)
+
+    # 8. Busy creator lease with mismatched facts -> conflict (NOT pending)!
+    entered_busy, release_busy = Event(), Event()
+
+    def _busy_creator(reserve: Reserve) -> dict[str, Any]:
+        out = allocate(lambda wt: reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"}))
+        entered_busy.set()
+        assert release_busy.wait(5)
+        return out
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut_busy = pool.submit(requests.create, config, "logical:busy-conflict", no_pair_facts, _busy_creator)
+        assert entered_busy.wait(5)
+        try:
+            with pytest.raises(requests.CreationRequestFailure) as busy_conf:
+                requests.reconcile_pending(
+                    config, "logical:busy-conflict", {**no_pair_facts, "anchor": "different"},
+                )
+            assert busy_conf.value.status == "conflict"
+        finally:
+            release_busy.set()
+        assert fut_busy.result()["creation"]["status"] == "complete"
+
+    # 9. Completed-key replay runs outside SQLite writer transaction so unrelated keys never block!
+    entered_rep, release_rep = Event(), Event()
+
+    def _slow_replay_validator(_rec: tracking.WorktreeRecord) -> None:
+        entered_rep.set()
+        assert release_rep.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut_rep = pool.submit(
+            requests.reconcile_pending, config, "logical:busy-conflict", no_pair_facts,
+            validate_record=_slow_replay_validator,
+        )
+        assert entered_rep.wait(5)
+        try:
+            other = requests.create(config, "logical:unrelated-during-replay", no_pair_facts, allocate)
+            assert other["creation"]["status"] == "complete"
+        finally:
+            release_rep.set()
+        assert fut_rep.result()["creation"]["replayed"] is True
