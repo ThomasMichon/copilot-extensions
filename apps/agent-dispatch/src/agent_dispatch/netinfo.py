@@ -32,9 +32,11 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from .install_paths import install_dir
+from .install_paths import _get_env_key, install_dir
 
 # Where a WSL guest caches the last-resolved Windows coordinator base URL. A
 # per-boot NAT IP change invalidates it; a failed cached probe triggers re-probe.
@@ -138,10 +140,16 @@ def wsl_default_gateway() -> str | None:
 # -- Networking mode (Windows) ----------------------------------------------
 
 
-def _default_wslconfig_path() -> Path:
+def _default_wslconfig_path(env: Mapping[str, str] | None = None) -> Path | None:
     """``%USERPROFILE%\\.wslconfig`` (the per-user WSL2 config)."""
-    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
-    return Path(home) / ".wslconfig"
+    home: str | None
+    if env is None:
+        home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    else:
+        drive = _get_env_key(env, "HOMEDRIVE")
+        tail = _get_env_key(env, "HOMEPATH")
+        home = _get_env_key(env, "USERPROFILE") or (drive + tail if drive and tail else None)
+    return Path(home) / ".wslconfig" if home else None
 
 
 def _read_wslconfig_mode(path: str | os.PathLike[str]) -> str | None:
@@ -172,7 +180,9 @@ def _read_wslconfig_mode(path: str | os.PathLike[str]) -> str | None:
     return None
 
 
-def _query_vethernet_wsl() -> tuple[str, str | None]:
+def _query_vethernet_wsl(
+    env: Mapping[str, str] | None = None, *, timeout: float = 20.0,
+) -> tuple[str, str | None]:
     """Probe the Windows ``vEthernet (WSL)`` adapter's IPv4.
 
     Returns ``(status, ip)`` where ``status`` is:
@@ -185,10 +195,13 @@ def _query_vethernet_wsl() -> tuple[str, str | None]:
     """
     if sys.platform != "win32":
         return ("unknown", None)
+    path = None if env is None else _get_env_key(env, "PATH")
+    if env is not None and not path:
+        return ("unknown", None)
     ps = (
-        shutil.which("powershell.exe")
-        or shutil.which("powershell")
-        or shutil.which("pwsh")
+        shutil.which("powershell.exe", path=path)
+        or shutil.which("powershell", path=path)
+        or shutil.which("pwsh", path=path)
     )
     if ps is None:
         return ("unknown", None)
@@ -202,7 +215,7 @@ def _query_vethernet_wsl() -> tuple[str, str | None]:
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv, exe via shutil.which
             [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-            check=False, capture_output=True, text=True, timeout=20,
+            check=False, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ("unknown", None)
@@ -214,7 +227,9 @@ def _query_vethernet_wsl() -> tuple[str, str | None]:
     return ("absent", None)
 
 
-def get_wsl_networking_mode(wslconfig_path: str | os.PathLike[str] | None = None) -> str:
+def get_wsl_networking_mode(
+    wslconfig_path: str | os.PathLike[str] | None = None, *, env: Mapping[str, str] | None = None,
+) -> str:
     """Resolve the WSL2 networking mode on Windows: ``"mirrored"`` or ``"nat"``.
 
     1. ``.wslconfig`` ``[wsl2] networkingMode`` -- an explicit ``mirrored``/``nat``
@@ -225,13 +240,13 @@ def get_wsl_networking_mode(wslconfig_path: str | os.PathLike[str] | None = None
        specific vEthernet IP rather than presume a shared loopback).
     """
     if wslconfig_path is None:
-        wslconfig_path = _default_wslconfig_path()
-    mode = _read_wslconfig_mode(wslconfig_path)
+        wslconfig_path = _default_wslconfig_path(env)
+    mode = _read_wslconfig_mode(wslconfig_path) if wslconfig_path is not None else None
     if mode == "mirrored":
         return "mirrored"
     if mode == "nat":
         return "nat"
-    status, _ = _query_vethernet_wsl()
+    status, _ = _query_vethernet_wsl() if env is None else _query_vethernet_wsl(env)
     if status == "present":
         return "nat"
     if status == "absent":
@@ -239,7 +254,10 @@ def get_wsl_networking_mode(wslconfig_path: str | os.PathLike[str] | None = None
     return "nat"
 
 
-def resolve_bind_host(wslconfig_path: str | os.PathLike[str] | None = None) -> str:
+def resolve_bind_host(
+    wslconfig_path: str | os.PathLike[str] | None = None, *, env: Mapping[str, str] | None = None,
+    probe_timeout: float | None = None,
+) -> str:
     """The host the Windows coordinator binds -- evaluated **at startup**.
 
     - **mirrored** -> ``127.0.0.1`` (shared loopback; WSL reaches it there).
@@ -250,10 +268,24 @@ def resolve_bind_host(wslconfig_path: str | os.PathLike[str] | None = None) -> s
     vEthernet IP it **fails loud** (raises :class:`RuntimeError`) so the launcher
     retries rather than silently binding the LAN.
     """
-    mode = get_wsl_networking_mode(wslconfig_path)
-    if mode == "mirrored":
+    if probe_timeout is None:
+        mode = get_wsl_networking_mode(wslconfig_path) if env is None else get_wsl_networking_mode(wslconfig_path, env=env)
+        if mode == "mirrored":
+            return "127.0.0.1"
+        status, ip = _query_vethernet_wsl() if env is None else _query_vethernet_wsl(env)
+        return _nat_bind_host(status, ip)
+
+    path = wslconfig_path if wslconfig_path is not None else _default_wslconfig_path(env)
+    configured_mode = _read_wslconfig_mode(path) if path is not None else None
+    if configured_mode == "mirrored":
         return "127.0.0.1"
-    status, ip = _query_vethernet_wsl()
+    status, ip = _query_vethernet_wsl(env, timeout=probe_timeout)
+    if configured_mode != "nat" and status == "absent":
+        return "127.0.0.1"
+    return _nat_bind_host(status, ip)
+
+
+def _nat_bind_host(status: str, ip: str | None) -> str:
     if ip:
         return ip
     raise RuntimeError(
@@ -262,6 +294,62 @@ def resolve_bind_host(wslconfig_path: str | os.PathLike[str] | None = None) -> s
         "0.0.0.0/LAN. Retry once WSL networking is up "
         f"(vEthernet query status: {status})."
     )
+
+
+def resolve_coordinator_bind_host(
+    default_host: str, pinned_host: str | None, *, env: Mapping[str, str] | None = None,
+    retry: bool = True,
+) -> str:
+    if pinned_host is not None:
+        return pinned_host
+    if sys.platform == "win32":
+        if not retry:
+            return resolve_bind_host(env=env, probe_timeout=2.0)
+
+        def resolver() -> str:
+            return resolve_bind_host() if env is None else resolve_bind_host(env=env)
+
+        return _resolve_bind_host_resilient(resolver, env=env)
+    return default_host
+
+
+def _resolve_bind_host_resilient(
+    resolver: Callable[[], str],
+    *,
+    retries: int | None = None,
+    delay: float | None = None,
+    sleep: Callable[[float], None] | None = None,
+    log: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Windows bind host, tolerating a logon-before-WSL race (#2889)."""
+    env = os.environ if env is None else env
+    if retries is None:
+        retries = int(_get_env_key(env, "AGENT_DISPATCH_BIND_RETRIES") or "20")
+    if delay is None:
+        delay = float(_get_env_key(env, "AGENT_DISPATCH_BIND_RETRY_DELAY") or "3")
+    if sleep is None:
+        sleep = time.sleep
+    if log is None:
+
+        def log(msg: str) -> None:
+            print(msg, file=sys.stderr, flush=True)
+
+    retries = max(1, retries)
+    last_err: RuntimeError | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return resolver()
+        except RuntimeError as exc:
+            last_err = exc
+            log(
+                "agent-dispatch: bind host not resolvable yet "
+                f"(attempt {attempt}/{retries}): {exc}"
+            )
+            if attempt < retries:
+                sleep(delay)
+    assert last_err is not None
+    raise last_err
 
 
 # -- WSL client URL resolution ----------------------------------------------

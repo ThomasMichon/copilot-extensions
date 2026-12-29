@@ -19,6 +19,7 @@ import socket as _socket
 import sys
 import time
 import urllib.request as _urllib
+from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -32,6 +33,10 @@ from .client import DispatchClient
 from .config import has_live_local_coordinator
 from .control_authority import ControlAuthority
 from .loop_commands import _resolve_cli_module
+from .netinfo import (
+    _resolve_bind_host_resilient as _resolve_bind_host_resilient,
+    resolve_coordinator_bind_host,
+)
 
 
 def _proxy(name: str) -> Callable[..., Any]:
@@ -441,6 +446,7 @@ def _cmd_cutover(
     routing_dir: Path | None = None, install_root: Path | None = None,
     source_replacement: bool = False,
     source_environment: dict[str, str] | None = None,
+    source_bind_host: str | None = None,
     reconcile_existing: bool = False,
     result_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
@@ -448,11 +454,13 @@ def _cmd_cutover(
     from zdd import breadcrumb, routing
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
-    from .install_paths import INSTALL_DIR_ENV, install_dir
+    from .install_paths import INSTALL_DIR_ENV, coordinator_host_pin, install_dir
     from .source_coordinator_options import acquire_cutover_lock, admit_cutover_route
     from .windows_coordinator_owner import CoordinatorTokenContextError
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
+    if source_bind_host is not None and not source_replacement:
+        raise ValueError("only Source startup can supply a captured bind host")
     if source_replacement:
         from .source_start import require_selected_source
 
@@ -569,6 +577,16 @@ def _cmd_cutover(
     effective_env[routing_key] = str(captured_routing_dir)
     os.environ.update(effective_env)
     cfg = _config.load_config()
+    pinned_host = coordinator_host_pin(effective_env)
+    if source_bind_host is not None and pinned_host is not None and source_bind_host != pinned_host:
+        return refusal("captured Source bind host disagrees with the configured host")
+    if not reconcile_existing and not getattr(args, "recover", False):
+        bind_host = (
+            resolve_coordinator_bind_host(cfg.host, pinned_host, env=effective_env, retry=not source_replacement)
+            if source_bind_host is None else source_bind_host
+        )
+        if bind_host != cfg.host:
+            cfg = replace(cfg, host=bind_host)
     token = _client_token_value()
     wildcard_v4 = ".".join(("0", "0", "0", "0"))
     host = cfg.host if cfg.host not in (wildcard_v4, "", "::", "[::]") else "127.0.0.1"
@@ -699,6 +717,8 @@ def _cmd_cutover(
             options: dict[str, Any] = (
                 {} if admitted_table is None else {"expected_table": admitted_table}
             )
+            if source_replacement and sys.platform == "win32" and pinned_host is None:
+                options["allow_legacy_loopback_incumbent"] = True
             if reconcile_existing:
                 from .source_coordinator_options import reconcile_options
 
@@ -793,49 +813,9 @@ def _resolve_serve_host(args: argparse.Namespace, base: _config.Config) -> str:
     """The host the coordinator binds when ``agent-dispatch serve`` runs."""
     if args.host:
         return cast(str, args.host)
-    if "AGENT_DISPATCH_HOST" in os.environ:
-        return base.host
-    if sys.platform == "win32":
-        from .netinfo import resolve_bind_host
+    from .install_paths import coordinator_host_pin
 
-        return _resolve_bind_host_resilient(resolve_bind_host)
-    return base.host
-
-
-def _resolve_bind_host_resilient(
-    resolver: Callable[[], str],
-    *,
-    retries: int | None = None,
-    delay: float | None = None,
-    sleep: Callable[[float], None] | None = None,
-    log: Callable[[str], None] | None = None,
-) -> str:
-    """Resolve the Windows bind host, tolerating a logon-before-WSL race (#2889)."""
-    if retries is None:
-        retries = int(os.environ.get("AGENT_DISPATCH_BIND_RETRIES", "20"))
-    if delay is None:
-        delay = float(os.environ.get("AGENT_DISPATCH_BIND_RETRY_DELAY", "3"))
-    if sleep is None:
-        sleep = time.sleep
-    if log is None:
-
-        def log(msg: str) -> None:
-            print(msg, file=sys.stderr, flush=True)
-
-    retries = max(1, retries)
-    last_err: RuntimeError | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            return resolver()
-        except RuntimeError as exc:
-            last_err = exc
-            log(
-                "agent-dispatch: bind host not resolvable yet "
-                f"(attempt {attempt}/{retries}): {exc}"
-            )
-            if attempt < retries:
-                sleep(delay)
-    raise last_err  # type: ignore[misc]
+    return resolve_coordinator_bind_host(base.host, coordinator_host_pin(os.environ))
 
 
 def _cmd_retire_supervisors(args: argparse.Namespace) -> int:
