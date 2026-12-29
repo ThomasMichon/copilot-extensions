@@ -100,6 +100,8 @@ cache-keys = [
 { file = "src/agent_remote_driver/session_host/startup_admission.py" },
 { file = "src/agent_remote_driver/session_host/strict_json.py" },
 { file = "src/agent_remote_driver/session_host/support.py" },
+{ file = "src/agent_remote_driver/session_host/ws_client.py" },
+{ file = "src/agent_remote_driver/session_host/ws_front.py" },
 { file = "src/agent_remote_driver/session_host/ws_transport.py" },
 { file = "src/agent_remote_driver/session_preferences.py" },
 { file = "src/agent_remote_driver/windows_env.py" },
@@ -312,7 +314,7 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-bridge"
-"version" = "0.25.9-dev2"
+"version" = "0.25.9-dev3"
 "description" = "Persistent inter-agent communication service for Copilot CLI"
 "readme" = "README.md"
 "license" = "MIT"

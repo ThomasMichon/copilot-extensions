@@ -26,13 +26,16 @@ def _publication_directory(path: Path) -> Iterator[int | None]:
 
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        deadline = time.monotonic() + _LOCK_WAIT_S
+        deadline = None
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _LOCK_WAIT_S
+                remaining = deadline - now
                 if remaining <= 0:
                     raise
                 time.sleep(min(_LOCK_RETRY_S, remaining))

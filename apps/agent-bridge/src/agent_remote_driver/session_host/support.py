@@ -49,7 +49,7 @@ def support_info(
         sdk_available = available()
     websocket_available = (
         not legacy
-        and find_spec("agent_remote_driver.session_host.ws_transport") is not None
+        and find_spec("agent_remote_driver.session_host.ws_front") is not None
         and find_spec("websockets") is not None
     )
     # A v2 far side (design 6.1): authenticated connections, the registration
@@ -63,6 +63,7 @@ def support_info(
         "modes": ["headless"] + (["headed"] if headed_available else []),
         "headless_backends": ["native-acp"] + (["sdk"] if sdk_available else []),
         "transports": ["tcp-frame"] + (["acp.v1"] if websocket_available else []),
+        **({"websocket_host_control": [1]} if websocket_available else {}),
         "protocol_version": proto.PROTOCOL_VERSION,
         "host_inspection": {
             "contract": CONTRACT, "versions": [1], "max_bytes": MAX_BYTES,

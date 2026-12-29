@@ -1,6 +1,6 @@
 {
   "captured_from": {
-    "commit": "9e1e9d083d26e0796346ff89e10b0e4abc4f9fa1",
+    "commit": "acead826975189f1434e5904c156f2ed299f5347",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/preference_exec.py",
@@ -18,6 +18,6 @@
   "consent_base64": "AQ==",
   "refused_exit_code": 78,
   "exec_preserves_pid": true,
-  "component_digest": "22ca195351d981fbf4fe222eb9b1c36e9c036f693fe51af7585cdf4ef661a438",
+  "component_digest": "6f0a9f96262510dae8c1d016f2210a2c96d81df33b61739a911bca9ae6764f21",
   "capability_scope": "Linux target-local final context; actual ACP readback remains mandatory"
 }

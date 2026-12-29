@@ -99,10 +99,10 @@ survival after all caller Jobs close.
 The executing entrypoint advertises its support; package versions are not
 capability evidence. This headless entrypoint supports TCP frames and optional
 [`acp.v1`](docs/session-host-websocket.md) WebSocket access to that same broker
-with `--ws-port 0`. Its compact dependency-free receiving archive supports TCP
-only; the ordinary locked application includes the WS distribution.
+with `--ws-port 0`. The default receiving archive stays TCP-only; an explicit
+WebSocket export carries the same locked distribution as the ordinary application.
 Ordinary ACP launches always require the private state record's `nonce` for
-TCP attachment; it is generated when omitted and shared with the WS adapter.
+TCP attachment; it is generated when omitted and shared with the WS listener.
 The Python launch helper returns it on `HostHandle` without including it in
 the handle's diagnostic representation. Only explicit legacy execution retains
 optional authentication.
