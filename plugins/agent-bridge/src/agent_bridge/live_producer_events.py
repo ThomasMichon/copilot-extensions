@@ -141,6 +141,12 @@ class ProducerTurnEvidence:
             elif not self._reserve_room(db):
                 if self._skipped_through is None or pin.registered_at > self._skipped_through:
                     self._skipped_through = pin.registered_at
+                if not replay and derive_turn_state(accepted_events)[0] is not None:
+                    db.execute_write(
+                        f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} "
+                        "AND turn_state IS NOT NULL",
+                        pin.parameters(),
+                    )
                 return
             else:
                 # An older registration may have lost part of its tool history

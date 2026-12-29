@@ -246,7 +246,15 @@ def test_capacity_pressure_does_not_forget_a_live_pins_open_tool(
         assert client.post(
             "/api/v1/live-sessions", json={"session_id": sid, **producer}
         ).is_success
-        _send(client, sid, producer, _event("assistant.turn_start", f"{sid}-start", 101))
+        tmp_db.update_live_turn_state(sid, turn_state="idle", last_activity_at=90)
+        _send(
+            client,
+            sid,
+            producer,
+            _event("tool.execution_start", f"{sid}-start", 101, data={"toolCallId": "child"}),
+        )
+    assert client.get("/api/v1/live-sessions/other-a").json()["turn_state"] == "running"
+    assert client.get("/api/v1/live-sessions/other-b").json()["turn_state"] is None
     _send(client, SID, producer, _event("assistant.idle", "cannot-settle-open-tool", 110))
     assert client.get(ROOT).json()["turn_state"] == "running"
     tmp_db.execute_write("DELETE FROM live_sessions WHERE session_id=?", ("other-a",))
