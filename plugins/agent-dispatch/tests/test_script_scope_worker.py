@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,7 +25,7 @@ from agent_dispatch import (
     supervisor_native_lifecycle,
 )
 from agent_dispatch.client import DispatchClient, DispatchError
-from agent_dispatch.queue_records import SpawnState, Status
+from agent_dispatch.queue_records import SpawnState, Status, TaskError
 from agent_dispatch.supervisor import Supervisor
 from tests._helpers import TEST_REPO
 from tests._helpers import RepoDefaultingQueue as TaskQueue
@@ -73,7 +74,8 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
 ) -> None:
     events: list[str] = []
     current: dict[str, Any] = {
-        "key": "reservation:fixture", "task_id": "task-fixture", "state": SpawnState.SPAWNED,
+        "key": "reservation:fixture", "task_id": "task-fixture",
+        "state": SpawnState.SPAWNED, "startup_complete": False,
     }
     cgroup = ""
     birth = "linux:boot:123:456"
@@ -159,6 +161,145 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         ) == "unknown"
 
 
+def test_scoped_startup_with_carried_handle_completes_at_published_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    prior, _ = queue.reserve_spawn(task.id)
+    queue.record_spawn(prior.key, session_handle="carried-session", worktree="wt-fixture")
+    queue.fail_spawn(prior.key)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit", lambda: "fixture.service",
+    )
+    monkeypatch.setattr(script_scope_runner.RunnerQualification, "command", lambda *a, **k: ["x"])
+    birth = "linux:boot:123:456"
+    monkeypatch.setattr(script_scope_worker, "birth_identity", lambda pid: birth)
+    monkeypatch.setattr(script_scope_worker, "identity_state", lambda *_: "matching")
+    task_data = asdict(task)
+    task_data["payload_inline"] = json.dumps({"argv": ["fixture-body"]})
+
+    def start(_: list[str], *, env: dict[str, str], **kwargs: Any) -> SimpleNamespace:
+        bound = json.loads(env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"])
+        current = queue.latest_reservation(task.id)
+        assert current is not None and current.key != prior.key
+        assert not current.startup_complete and current.startup_revision == 2 == bound["revision"]
+        cgroup = f"/user.slice/{bound['scope']}"
+        monkeypatch.setattr(script_scope_worker, "_cgroup", lambda pid: cgroup)
+        with monkeypatch.context() as child:
+            for name in (
+                "AGENT_DISPATCH_SCRIPT_SCOPE_BINDING", "AGENT_DISPATCH_SCRIPT_TASK_FILE",
+                "AGENT_DISPATCH_SCRIPT_TASK_ID", "AGENT_DISPATCH_SCRIPT_WORKER_ID",
+            ):
+                child.setenv(name, env[name])
+            child.setattr(os, "execvpe", lambda *_: None)
+            script_scope_worker.enter_worker(["--", "fixture-body"])
+        return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    sup = Supervisor(
+        client, spawn_fn=spawn_script_body.make_script_spawn(), repo=TEST_REPO, machine="fixture",
+    )
+    monkeypatch.setattr(sup, "_eligible", lambda now: [task_data])
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        assert sup.poll_once() == [task.id]
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    current = queue.latest_reservation(task.id)
+    assert current is not None and current.startup_revision == 2 and current.startup_complete
+
+
+def test_queue_rejects_scope_bound_to_prepublication_revision_when_replacing_handle(
+    tmp_path: Path,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    prior, _ = queue.reserve_spawn(task.id)
+    queue.record_spawn(prior.key, session_handle="carried-session", worktree="wt-fixture")
+    queue.fail_spawn(prior.key)
+    reservation, _ = queue.reserve_spawn(task.id)
+    assert reservation.session_handle == "carried-session" and reservation.startup_revision == 1
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-fixture", 0, None, scope={
+            "worker": "script-fixture", "task": task.id, "reservation": reservation.key,
+            "revision": 1,
+        },
+    )
+    with pytest.raises(TaskError, match="exact unpublished startup revision"):
+        queue.record_spawn(reservation.key, session_handle=handle, startup_revision=1)
+    assert queue.get_reservation(reservation.key) == reservation
+
+
+@pytest.mark.parametrize("publication", ["committed", "readback-unavailable", "uncommitted"])
+def test_ambiguous_scoped_publication_proves_nonlaunch_without_releasing_another_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker", exclusive_key="fixture:exclusive")
+    prior, _ = queue.reserve_spawn(task.id)
+    queue.record_spawn(prior.key, session_handle="carried-session", worktree="wt-fixture")
+    queue.fail_spawn(prior.key)
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit", lambda: "fixture.service",
+    )
+    monkeypatch.setattr(script_scope_runner.RunnerQualification, "command", lambda *a, **k: ["x"])
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("unconfirmed launch"))
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    publish = client.record_spawn
+    contender = queue.create("another task", exclusive_key="fixture:exclusive")
+
+    def lost_reply(key: str, **kwargs: Any) -> None:
+        if publication != "uncommitted":
+            publish(key, **kwargs)
+        raise DispatchError(503, "scope publication reply lost")
+
+    sup = Supervisor(
+        client, spawn_fn=spawn_script_body.make_script_spawn(), repo=TEST_REPO, machine="fixture",
+    )
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        prepared = sup._prepare_spawn_task(
+            {**asdict(task), "payload_inline": json.dumps({"argv": ["fixture"]})},
+            asdict(reservation),
+        )
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(client, "record_spawn", lost_reply)
+            if publication == "readback-unavailable":
+                def unavailable(_: str) -> None:
+                    raise DispatchError(503, "publication readback unavailable")
+
+                interrupted.setattr(client, "get_reservation", unavailable)
+            ok, result = sup.spawn_fn(prepared)
+        assert not ok and result["retained"]
+        assert not sup.spawn_fn(prepared)[0]
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    assert not queue.reserve_spawn(contender.id)[1]
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and not current.startup_complete
+    if publication == "uncommitted":
+        assert current == reservation
+        assert sup.release_requested_bodies() == 0
+        return
+    assert current.startup_revision == 2
+    if publication == "readback-unavailable":
+        assert current.state == SpawnState.SPAWNED and not current.startup_fenced
+        assert sup.reconcile() == 0
+    else:
+        assert current.state == SpawnState.RELEASING and current.startup_fenced
+    assert sup.release_requested_bodies() == 1
+    final = queue.get_reservation(reservation.key)
+    assert final is not None and final.state == SpawnState.FAILED
+    assert final.startup_fenced and final.conclusion_state == "complete"
+    assert not list((tmp_path / "run" / "script-worker-scopes").iterdir())
+    assert queue.reserve_spawn(contender.id)[1]
+
+
 @pytest.mark.parametrize("proved", [False, True])
 def test_replacement_completes_only_proved_startup_during_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proved: bool,
@@ -213,6 +354,7 @@ def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
     handle = spawn_script_body._encode_script_body_handle(
         "script-1", 0, None, task_file=str(task_file), scope=scope,
     )
+    queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
     queue.record_spawn(
         reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
     )
@@ -272,8 +414,8 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
     handle = spawn_script_body._encode_script_body_handle(
         "script-1", 0, None, task_file=str(task_file), scope=scope,
     )
+    queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
     if release_first:
-        queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
         releasing = queue.request_spawn_release(reservation.key, disposition="settled")
         assert not releasing.startup_complete
     else:
@@ -352,6 +494,7 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
                 "revision": 1,
             },
         )
+        queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
         queue.record_spawn(
             reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
         )
@@ -541,6 +684,7 @@ def test_unclaimed_scoped_worker_preserves_cleanup_across_payload_unlink_failure
             "worker": "script-1", "task": task.id, "reservation": reservation.key, "revision": 1,
         },
     )
+    queue.record_spawn(reservation.key, startup_revision=1, session_handle=handle)
     queue.record_spawn(
         reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
     )

@@ -680,6 +680,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 return {
                     **task, "_script_scope_startup": {
                         "key": reservation["key"], "revision": reservation["startup_revision"],
+                        "carried_handle": reservation.get("session_handle") is not None,
                         "client": self.client,
                     },
                 }

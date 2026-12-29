@@ -804,6 +804,17 @@ class SpawnReservationMixin(SpawnDeferralMixin, SpawnCompletionMixin, SpawnRelea
             ):
                 advance_pool_startup(conn, key, self._now(now))
                 revision += 1
+            if changed_handle and session_handle is not None and session_handle.startswith(
+                "script-body:"
+            ):
+                from .spawn_script_body import _scope_binding
+
+                scope = _scope_binding(session_handle)
+                if scope is not None and (
+                    scope.get("reservation") != key or scope.get("task") != row["task_id"]
+                    or scope.get("revision") != revision or startup_complete is not None
+                ):
+                    raise TaskError("script scope requires the exact unpublished startup revision")
             try:
                 conn.execute(
                     "UPDATE spawn_reservations SET state = ?, updated_at = ?, "

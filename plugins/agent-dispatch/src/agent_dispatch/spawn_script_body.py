@@ -255,53 +255,74 @@ def _tracking() -> _Tracking:
     return tracking
 
 
+def _scope_revision(startup: dict[str, Any]) -> int:
+    # Publishing a new handle over a carried one advances the queue's revision.
+    return int(startup["revision"]) + int(startup.get("carried_handle") is True)
+
+
 def _start_scoped_script(
     task: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
     argv: list[str], cwd: str | None, env: dict[str, str], qualification: RunnerQualification,
 ) -> tuple[bool, dict[str, Any]]:
     from .client import DispatchError
     from .procutil import _process_tree_kwargs
+    from .queue_records import SpawnState
     from .script_scope_worker import _receipt, prepare_worker, record_launch_failure
     from .supervisor_native_lifecycle import native_restart_unit
 
     if native_restart_unit() is None:
         raise ValueError("script worker cannot prove its named supervisor unit")
     instance = task_file.parent.name
+    revision = _scope_revision(startup)
     scope = {
         "scope": f"agent-daemon-{instance}.scope", "task": str(task["id"]), "worker": worker_id,
-        "reservation": startup["key"], "revision": startup["revision"],
+        "reservation": startup["key"], "revision": revision,
     }
     prep = prepare_worker(task_file, scope, argv, env)
     command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())
     launch_options = _process_tree_kwargs()
     handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
-    try:
-        startup["client"].record_spawn(
-            startup["key"], session_handle=handle, startup_revision=startup["revision"],
+    client, key = startup["client"], startup["key"]
+
+    def published(row: dict[str, Any]) -> bool:
+        return (
+            row.get("key") == key and row.get("task_id") == scope["task"]
+            and row.get("session_handle") == handle and row.get("startup_revision") == revision
         )
+
+    def nonlaunch(detail: str, *, check_publication: bool = False) -> tuple[bool, dict[str, Any]]:
+        try:
+            record_launch_failure(task_file, scope)
+            if not check_publication or published(client.get_reservation(key)):
+                client.request_spawn_release(
+                    key, detail=detail, finished_startup_revision=revision,
+                )
+        except (OSError, ValueError, RuntimeError, DispatchError, httpx.TransportError):
+            pass
+        return False, {"retained": True, "error": detail}
+
+    unconfirmed = "scope reservation publication unconfirmed; process was not created"
+    try:
+        row = client.record_spawn(key, session_handle=handle, startup_revision=startup["revision"])
     except (DispatchError, httpx.TransportError):
-        return False, {"retained": True, "error": "scope reservation publication unconfirmed"}
+        return nonlaunch(unconfirmed, check_publication=True)
+    if not published(row):
+        return nonlaunch(unconfirmed, check_publication=True)
+    if row.get("state") != SpawnState.SPAWNED or row.get("startup_complete") is not False:
+        return nonlaunch("scope reservation is not accepting startup", check_publication=True)
     try:
         child = subprocess.Popen(  # noqa: S603 -- exact argv from the selected spawn path
             command, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, **launch_options,
         )
     except (OSError, ValueError):
-        try:
-            record_launch_failure(task_file, scope)
-            startup["client"].request_spawn_release(
-                startup["key"], detail="scoped script process was not created",
-                finished_startup_revision=startup["revision"],
-            )
-        except (OSError, ValueError, RuntimeError, DispatchError, httpx.TransportError):
-            pass
-        return False, {"retained": True, "error": "scoped script process was not created"}
+        return nonlaunch("scoped script process was not created")
     try:
         until = time.monotonic() + 3.0
         while True:
             try:
                 if _receipt(task_file, scope)["pid"] != child.pid:
                     raise ValueError("native scope returned a different worker PID")
-                return True, {"session": handle, "worktree": None}
+                return True, {"session": handle, "worktree": None, "startup_revision": revision}
             except FileNotFoundError:
                 if child.poll() is not None or time.monotonic() >= until:
                     break
@@ -357,7 +378,7 @@ def make_script_spawn(
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 if parent.resolve(strict=True) != parent:
                     return False, {"error": "native script receipt directory is redirected"}
-                attempt = json.dumps([str(task["id"]), startup["key"], startup["revision"]])
+                attempt = json.dumps([str(task["id"]), startup["key"], _scope_revision(startup)])
                 scope_dir = parent / hashlib.sha256(attempt.encode()).hexdigest()[:32]
                 try:
                     scope_dir.mkdir(mode=0o700)
