@@ -1,9 +1,0 @@
-{
-  "comment": "Enforce read-only record-mutation admission and entry-lease checks in dehydrate --plan.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Clear stale events_cursor on PR-service subscription rotation and recover from HTTP 400 invalid_repository_request",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

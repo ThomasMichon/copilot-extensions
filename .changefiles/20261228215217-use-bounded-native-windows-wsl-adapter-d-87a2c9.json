@@ -1,9 +1,0 @@
-{
-  "comment": "Use bounded native Windows WSL adapter discovery and retain probe failure details.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

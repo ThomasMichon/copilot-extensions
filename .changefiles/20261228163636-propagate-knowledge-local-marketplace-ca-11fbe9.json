@@ -1,9 +1,0 @@
-{
-  "comment": "Propagate knowledge-local marketplace catalog validation in packaged knowledge_overlay (#17692)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

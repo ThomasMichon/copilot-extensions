@@ -1,9 +1,0 @@
-{
-  "comment": "Verify the scoped selected Vault Linux boot registration in footprint convergence checks.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

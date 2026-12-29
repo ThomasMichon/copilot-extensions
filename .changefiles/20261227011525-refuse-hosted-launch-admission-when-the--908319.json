@@ -1,9 +1,0 @@
-{
-  "comment": "Refuse hosted launch admission when the retained member has incomplete index evidence.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

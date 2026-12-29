@@ -1,9 +1,0 @@
-{
-  "comment": "Expose bounded stalled namespace and discovery reason in initial Bridge roster warm-up readiness diagnostics",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

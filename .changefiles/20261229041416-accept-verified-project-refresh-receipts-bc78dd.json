@@ -1,9 +1,0 @@
-{
-  "comment": "Accept verified project_refresh receipts via list --json --current --refresh during forced discovery refresh and keep inventory_only sources on the passive lane",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

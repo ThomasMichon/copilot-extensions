@@ -1,9 +1,0 @@
-{
-  "comment": "Verify published artifact bytes after an upload timeout without repeating the upload.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

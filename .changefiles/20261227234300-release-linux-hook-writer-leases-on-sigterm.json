@@ -1,6 +1,0 @@
-{
-  "comment": "Release standalone Linux hook writer leases during catchable SIGTERM shutdown while preserving native termination status and existing handlers.",
-  "changes": [
-    {"plugin": "agent-worktrees", "type": "patch"}
-  ]
-}

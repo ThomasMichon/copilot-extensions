@@ -1,9 +1,0 @@
-{
-  "comment": "Verify the selected Linux native primary supervisor against its own completed cycle",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

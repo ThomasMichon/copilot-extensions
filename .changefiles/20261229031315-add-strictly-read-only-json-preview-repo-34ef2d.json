@@ -1,9 +1,0 @@
-{
-  "comment": "Add strictly read-only JSON preview report to agent-worktrees cleanup",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

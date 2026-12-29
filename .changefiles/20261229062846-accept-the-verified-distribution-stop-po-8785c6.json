@@ -1,9 +1,0 @@
-{
-  "comment": "Accept the verified distribution stop policy during Bridge boot enrollment",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}
