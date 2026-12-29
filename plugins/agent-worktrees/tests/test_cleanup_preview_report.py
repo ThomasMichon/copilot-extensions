@@ -919,13 +919,26 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
     (sub_checkout / "nested.dat").write_text("nested-modified\n", encoding="utf-8")
 
     preflight_envs: list[dict[str, str]] = []
+    preflight_cmds: list[list[str]] = []
     real_run = subprocess.run
 
     def _spy_run(cmd: Any, **kw: Any) -> Any:
         if isinstance(cmd, list) and any(tok in cmd for tok in ("check-attr", "ls-files")):
+            preflight_cmds.append(list(cmd))
             if isinstance(kw.get("env"), dict):
                 preflight_envs.append(dict(kw["env"]))
         return real_run(cmd, **kw)
+
+    fsmon_marker = tmp_path / "fsmon-ran.marker"
+    fsmon_hook = tmp_path / "fsmon_hook.py"
+    fsmon_hook.write_text(
+        f"import pathlib\npathlib.Path({str(fsmon_marker)!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", f'"{sys.executable}" "{fsmon_hook}"'],
+        cwd=sup_anchor, check=True, capture_output=True,
+    )
 
     monkeypatch.setattr(subprocess, "run", _spy_run)
     with git_process.read_only_git_probes():
@@ -938,6 +951,8 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
                 window_options=dict,
             )
     assert not sub_marker.exists()
-    assert preflight_envs
+    assert not fsmon_marker.exists()
+    assert preflight_envs and preflight_cmds
+    assert all("core.fsmonitor=false" in cmd for cmd in preflight_cmds)
     assert all(e.get("GIT_NO_LAZY_FETCH") == "1" for e in preflight_envs)
     assert all(e.get("GIT_OPTIONAL_LOCKS") == "0" for e in preflight_envs)

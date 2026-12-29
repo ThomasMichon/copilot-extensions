@@ -17,6 +17,11 @@ _READ_ONLY_PROBES: ContextVar[bool] = ContextVar("git_read_only_probes", default
 _GIT_VERSION_CACHE: dict[str, tuple[int, int] | None] = {}
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
 _PROMISOR_TRUTHY = frozenset({"true", "yes", "on", "1"})
+_RO_GIT_FLAGS: tuple[str, ...] = (
+    "--no-optional-locks",
+    "-c", "core.fsmonitor=false",
+    "-c", "gc.auto=0",
+)
 
 
 class ReadOnlyGitUnsupportedError(RuntimeError):
@@ -30,7 +35,7 @@ def _run_promisor_config_query(
     env: dict[str, str] | None = None,
     config_file: Path | None = None,
 ) -> bool:
-    cmd = [git_exe, "--no-optional-locks", "config", "--includes", "-z"]
+    cmd = [git_exe, *_RO_GIT_FLAGS, "config", "--includes", "-z"]
     if config_file is not None:
         cmd.extend(["--file", str(config_file)])
     cmd.extend(["--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])
@@ -117,7 +122,7 @@ def _has_checkout_filters(
         return True
 
     cmd = [
-        git_exe, "--no-optional-locks", "config", "--includes", "-z",
+        git_exe, *_RO_GIT_FLAGS, "config", "--includes", "-z",
         "--get-regexp", r"^filter\..*\.(clean|process)$",
     ]
     try:
@@ -150,7 +155,7 @@ def _has_checkout_filters(
 
     try:
         ls_proc = subprocess.run(
-            [git_exe, "--no-optional-locks", "ls-files", "--stage", "-z"],
+            [git_exe, *_RO_GIT_FLAGS, "ls-files", "--stage", "-z"],
             cwd=base,
             env=env,
             capture_output=True,
@@ -180,7 +185,7 @@ def _has_checkout_filters(
     if configured_filters and regular_paths:
         try:
             attr_proc = subprocess.run(
-                [git_exe, "--no-optional-locks", "check-attr", "--stdin", "-z", "filter"],
+                [git_exe, *_RO_GIT_FLAGS, "check-attr", "--stdin", "-z", "filter"],
                 cwd=base,
                 env=env,
                 input=b"\0".join(regular_paths) + b"\0",
@@ -305,13 +310,7 @@ def execute(
             raise ReadOnlyGitUnsupportedError(
                 "read-only Git probe cannot run status on checkout with clean/process filters"
             )
-        command = [
-            command[0],
-            "--no-optional-locks",
-            "-c", "core.fsmonitor=false",
-            "-c", "gc.auto=0",
-            *command[1:],
-        ]
+        command = [command[0], *_RO_GIT_FLAGS, *command[1:]]
     if (
         timeout is None and soft_timeout is None and kill_tree
         and capture and input_data is None and observation_deadline is None
