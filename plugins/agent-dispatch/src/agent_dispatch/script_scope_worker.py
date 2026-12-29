@@ -17,6 +17,8 @@ from agent_procutil._daemon_instance_identity import birth_identity, identity_st
 _LIMIT = 16 * 1024
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _FAILED = "launch-failed.json"
+_LINUX_DOMAIN = re.compile(r"linux:([0-9a-f-]{36}):([1-9][0-9]*)")
+_INITIAL_PID_NS = 0xEFFFFFFC  # Linux procfs PROC_PID_INIT_INO
 
 
 def _cgroup(pid: int) -> str:
@@ -102,10 +104,39 @@ def _failure_domain() -> str:
     return birth_identity(os.getpid()).rsplit(":", 1)[0]
 
 
+def _failure_host() -> str | None:
+    """Bind cross-boot recovery to the originating local system installation."""
+    try:
+        identity = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    if _NONCE.fullmatch(identity) is None or identity == "0" * 32:
+        return None
+    bound_identity = f"agent-dispatch.scope-launch-failure/v1:{identity}"
+    return hashlib.sha256(bound_identity.encode()).hexdigest()
+
+
+def _same_failure_origin(data: dict[str, Any]) -> bool:
+    domain = _failure_domain()
+    saved = data.get("domain")
+    if saved == domain:
+        return data.get("host") is None or data["host"] == _failure_host()
+    current = _LINUX_DOMAIN.fullmatch(domain)
+    previous = _LINUX_DOMAIN.fullmatch(saved) if isinstance(saved, str) else None
+    if current is None or previous is None or current[1] == previous[1]:
+        return False
+    if current[2] != str(_INITIAL_PID_NS) or previous[2] != current[2]:
+        return False
+    host = _failure_host()
+    return host is not None and data.get("host") == host
+
+
 def record_launch_failure(task_file: Path, binding: dict[str, Any]) -> None:
     folder = _directory(task_file)
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".failed-") as stream:
-        stream.write(json.dumps({"binding": binding, "domain": _failure_domain()}).encode())
+        stream.write(json.dumps({
+            "binding": binding, "domain": _failure_domain(), "host": _failure_host(),
+        }).encode())
         stream.flush()
         os.fsync(stream.fileno())
         os.link(stream.name, folder / _FAILED)
@@ -118,7 +149,10 @@ def launch_failed(task_file: Path, binding: dict[str, Any]) -> bool:
         if os.path.lexists(folder / "started.json"):
             return False
         data = _read_receipt(folder / _FAILED)
-        return data == {"binding": binding, "domain": _failure_domain()}
+        return (
+            set(data) in ({"binding", "domain"}, {"binding", "domain", "host"})
+            and data["binding"] == binding and _same_failure_origin(data)
+        )
     except (OSError, ValueError, RuntimeError):
         return False
 

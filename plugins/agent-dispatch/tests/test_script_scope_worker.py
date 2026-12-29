@@ -410,8 +410,9 @@ def test_scoped_receipt_retries_final_parent_fsync_after_rmdir(
     assert script_scope_settlement._retire_receipt(task_file, {}) and parent_calls == 2
 
 
+@pytest.mark.parametrize("restart", ["same-boot", "new-boot", "foreign-host", "foreign-namespace"])
 def test_scoped_process_creation_failure_releases_exact_startup_revision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: str,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
     task = queue.create("controlled script worker")
@@ -421,6 +422,13 @@ def test_scoped_process_creation_failure_releases_exact_startup_revision(
         supervisor_native_lifecycle, "native_restart_unit", lambda: "fixture.service",
     )
     monkeypatch.setattr(script_scope_runner.RunnerQualification, "command", lambda *a, **k: ["x"])
+    boot = "11111111-1111-1111-1111-111111111111"
+    namespace = script_scope_worker._INITIAL_PID_NS
+    host = "origin"
+    monkeypatch.setattr(
+        script_scope_worker, "_failure_domain", lambda: f"linux:{boot}:{namespace}",
+    )
+    monkeypatch.setattr(script_scope_worker, "_failure_host", lambda: host)
 
     def failed(*_: Any, **__: Any) -> Any:
         raise FileNotFoundError("missing task working directory")
@@ -441,7 +449,19 @@ def test_scoped_process_creation_failure_releases_exact_startup_revision(
     assert not ok and result["retained"]
     current = queue.get_reservation(reservation.key)
     assert current is not None and current.state == SpawnState.RELEASING and current.startup_fenced
+    if restart != "same-boot":
+        boot = "22222222-2222-2222-2222-222222222222"
+    if restart == "foreign-host":
+        host = "elsewhere"
+    if restart == "foreign-namespace":
+        namespace += 100
     sup = Supervisor(client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO)
+    if restart.startswith("foreign-"):
+        assert sup.release_requested_bodies() == 0
+        assert list((tmp_path / "run" / "script-worker-scopes").glob("*/launch-failed.json"))
+        current = queue.get_reservation(reservation.key)
+        assert current is not None and current.state == SpawnState.RELEASING
+        return
     assert sup.release_requested_bodies() == 1
     current = queue.get_reservation(reservation.key)
     assert current is not None and current.state == SpawnState.FAILED
