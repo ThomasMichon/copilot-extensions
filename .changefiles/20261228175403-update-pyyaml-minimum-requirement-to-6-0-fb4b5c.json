@@ -1,0 +1,9 @@
+{
+  "comment": "Update pyyaml minimum requirement to >=6.0.5.",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    }
+  ]
+}
