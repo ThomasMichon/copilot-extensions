@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -39,8 +40,19 @@ from .repo_config_matching import api_bases_match
 from .standalone_worktree import (
     _TERMINAL_TRACKING_STATES,
     _repo_from_pr_url,
+    extract_tracked_pr_binding,
     reconcile_discovered_tracked_pr,
 )
+
+
+@dataclass(frozen=True)
+class PublicationHint:
+    """Verified repository/provider/endpoint-bound publication branch hint from local tracking."""
+
+    branch: str
+    repo: str
+    protocol: str
+    api_base: str
 
 TOP_LEVEL_HELP_DESCRIPTION = (
     "Provider-neutral pull-request commands for local worktrees and cross-repo targets.\n"
@@ -79,29 +91,59 @@ def _current_checkout_branch(git_root: Path) -> str:
     return cleaned
 
 
+def _build_publication_hint(tracked_entry: Mapping[str, Any] | None) -> PublicationHint | None:
+    if not isinstance(tracked_entry, Mapping):
+        return None
+    branch = str(tracked_entry.get("branch") or "").strip()
+    repo = str(tracked_entry.get("repo") or "").strip()
+    if not branch or not repo:
+        return None
+    proto, api_base = extract_tracked_pr_binding(dict(tracked_entry))
+    return PublicationHint(branch=branch, repo=repo, protocol=proto, api_base=api_base)
+
+
+def _hint_matches_target(hint: PublicationHint | None, config: ResolvedRepoConfig) -> bool:
+    if hint is None or not hint.branch or not hint.repo:
+        return False
+    if hint.repo.casefold() != config.repo.casefold():
+        return False
+    if hint.protocol and hint.protocol != config.protocol:
+        return False
+    if config.protocol == "github":
+        return api_bases_match("github", hint.api_base, config.api_base)
+    norm_hint = _normalize_api_base(hint.api_base) if hint.api_base else ""
+    norm_cfg = _normalize_api_base(config.api_base) if config.api_base else ""
+    if norm_hint and norm_cfg:
+        return api_bases_match(config.protocol, norm_hint, norm_cfg)
+    if norm_hint and not norm_cfg:
+        return False
+    return True
+
+
 def tracked_entry_is_stale(
     tracked_entry: Mapping[str, Any] | None,
     *,
     cwd: Path,
-) -> tuple[bool, str]:
+) -> tuple[bool, PublicationHint | None]:
     """Return ``(is_missing_or_stale, publication_branch_hint)`` for local tracking."""
     if tracked_entry is None:
-        return True, ""
+        return True, None
     raw_repo = tracked_entry.get("repo")
     raw_num = tracked_entry.get("number")
     tracked_branch = str(tracked_entry.get("branch") or "").strip()
+    hint = _build_publication_hint(tracked_entry)
     if not isinstance(raw_repo, str) or not raw_repo.strip() or type(raw_num) is not int or raw_num < 1:
-        return True, tracked_branch
+        return True, hint
     state = str(tracked_entry.get("state") or "open").strip().lower()
     if state in _TERMINAL_TRACKING_STATES:
-        return True, tracked_branch
+        return True, hint
     git_root = _find_git_root(cwd)
     if git_root is not None:
         local_branch = _current_checkout_branch(git_root)
         if local_branch and not local_branch.lower().startswith("worktree/"):
             if tracked_branch and tracked_branch != local_branch:
-                return True, ""
-    return False, ""
+                return True, None
+    return False, None
 
 
 def _protected_branch_set(config: ResolvedRepoConfig) -> set[str]:
@@ -116,7 +158,7 @@ def _resolve_checkout_branch_and_remote(
     git_root: Path,
     config: ResolvedRepoConfig,
     *,
-    stale_branch_hint: str = "",
+    stale_hint: PublicationHint | None = None,
 ) -> tuple[str, str, str]:
     """Return ``(lookup_branch, remote_url, local_branch)`` or fail closed."""
     raw_branch = _git_output(git_root, "rev-parse", "--abbrev-ref", "HEAD")
@@ -145,11 +187,15 @@ def _resolve_checkout_branch_and_remote(
                 and remote_url
             ):
                 return candidate, remote_url, local_branch
-        hint = stale_branch_hint.strip()
-        if hint and not hint.lower().startswith("worktree/") and hint not in protected:
+        if (
+            stale_hint is not None
+            and _hint_matches_target(stale_hint, config)
+            and not stale_hint.branch.lower().startswith("worktree/")
+            and stale_hint.branch not in protected
+        ):
             origin_url = _read_git_origin_url(git_root)
             if origin_url:
-                return hint, origin_url, local_branch
+                return stale_hint.branch, origin_url, local_branch
         raise ValueError(
             f"no active pull request recorded for this worktree "
             f"(branch {local_branch!r} has no verified publication branch); "
@@ -280,8 +326,8 @@ def _find_ado_open_prs_for_branch(
     encoded_ref = quote(f"refs/heads/{branch}", safe="")
     matches: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for page in range(_ADO_MAX_PAGES):
-        skip = page * _ADO_PAGE_SIZE
+    skip = 0
+    for _ in range(_ADO_MAX_PAGES):
         url = (
             f"{driver._pr_base(config, repo)}?searchCriteria.status=active"
             f"&searchCriteria.sourceRefName={encoded_ref}"
@@ -296,6 +342,8 @@ def _find_ado_open_prs_for_branch(
         batch = data.get("value")
         if not isinstance(batch, list):
             raise ProtocolError("Azure DevOps open PR lookup returned non-list value")
+        if not batch:
+            return matches, True
         for pr in batch:
             if not isinstance(pr, dict):
                 continue
@@ -318,8 +366,7 @@ def _find_ado_open_prs_for_branch(
             })
             if len(matches) >= 2:
                 return matches, True
-        if len(batch) < _ADO_PAGE_SIZE:
-            return matches, True
+        skip += len(batch)
     return matches, False
 
 
@@ -343,6 +390,8 @@ def _find_gitea_open_prs_for_branch(
         )
         if status != 200 or not isinstance(batch, list):
             raise ProtocolError(f"Gitea open PR lookup failed (HTTP {status})", http_status=status)
+        if not batch:
+            return matches, True
         for pr in batch:
             if not isinstance(pr, dict):
                 continue
@@ -371,8 +420,6 @@ def _find_gitea_open_prs_for_branch(
             })
             if len(matches) >= 2:
                 return matches, True
-        if len(batch) < _GITEA_PAGE_SIZE:
-            return matches, True
     return matches, False
 
 
@@ -455,46 +502,70 @@ def _find_open_prs_for_branch(
     return matches, complete
 
 
-def discover_and_reconcile_branch_pr(
+def has_cached_terminal_observation(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    state_root: Path | None,
+) -> bool:
+    """Return True when the freshest local subscription snapshot for ``(repo, number)`` is terminal."""
+    if state_root is None:
+        return False
+    from .dynamic_subscriptions import DynamicSubscriptionStore
+
+    norm_api = _normalize_api_base(config.api_base)
+    store = DynamicSubscriptionStore(state_root=state_root, persist=True)
+    subs = store.list_subscriptions(
+        repo=repo,
+        protocol=config.protocol,
+        api_base=norm_api,
+        include_retired=True,
+    )
+    freshest_ts = -1.0
+    freshest_snap: Mapping[str, Any] | None = None
+    for sub in subs:
+        if sub.get("number") != number:
+            continue
+        snap = sub.get("last_snapshot")
+        if not isinstance(snap, Mapping):
+            continue
+        obs = float(snap.get("observed_at") or 0.0)
+        if obs >= freshest_ts:
+            freshest_ts = obs
+            freshest_snap = snap
+    if freshest_snap is None:
+        return False
+    return bool(freshest_snap.get("merged", False)) or str(freshest_snap.get("pr_state") or "").strip().lower() == "closed"
+
+
+def _discover_unique_open_pr(
     args: argparse.Namespace,
     *,
     cwd: Path,
     project: str | None,
-    explicit_repo: str | None,
-    protocol: str | None,
-    perspective: str | None,
-    api_base: str,
-    verb: str,
-    state_root: Path | None,
-    stale_branch_hint: str = "",
-) -> tuple[str, int, ResolvedRepoConfig, Any]:
-    """Discover a unique open PR for the current Git branch and reconcile local tracking."""
+    config: ResolvedRepoConfig,
+    stale_hint: PublicationHint | None = None,
+    expected_stale_number: int | None = None,
+    return_none_on_absent: bool = False,
+) -> int | None:
     git_root = _find_git_root(cwd)
     if git_root is None:
+        if return_none_on_absent:
+            return None
         raise ValueError(
             "no active pull request recorded for this worktree; "
             "pass --repo and --number explicitly"
         )
-    _driver, config = resolve_driver_and_config(
-        repo=explicit_repo,
-        protocol=protocol,
-        perspective=perspective,
-        api_base=api_base,
-        project=project,
-        verb=verb,
-        cwd=cwd,
-    )
-    master_client: Any = None
-    if state_root is not None and not getattr(args, "local_only", False):
-        from .standalone_subscriptions import refine_config_from_master
-
-        config, master_client = refine_config_from_master(
-            args, config.repo, config, state_root=state_root,
+    try:
+        lookup_branch, remote_url, local_branch = _resolve_checkout_branch_and_remote(
+            git_root, config, stale_hint=stale_hint,
         )
-    lookup_branch, remote_url, local_branch = _resolve_checkout_branch_and_remote(
-        git_root, config, stale_branch_hint=stale_branch_hint,
-    )
-    _verify_checkout_matches_target_repo(remote_url, config)
+        _verify_checkout_matches_target_repo(remote_url, config)
+    except ValueError:
+        if return_none_on_absent:
+            return None
+        raise
 
     driver = get_protocol_driver(config.protocol)
     matches, complete = _find_open_prs_for_branch(
@@ -516,6 +587,8 @@ def discover_and_reconcile_branch_pr(
             "was incomplete (more pages remain); pass --repo and --number explicitly"
         )
     if not matches:
+        if return_none_on_absent:
+            return None
         raise ValueError(
             f"no open pull request found for branch {lookup_branch!r} in {config.repo}; "
             "pass --repo and --number explicitly"
@@ -525,7 +598,7 @@ def discover_and_reconcile_branch_pr(
     matched_number = int(matched["number"])
     matched_url = str(matched.get("url") or "")
     if not getattr(args, "dry_run", False):
-        reconcile_discovered_tracked_pr(
+        outcome = reconcile_discovered_tracked_pr(
             cwd,
             repo=config.repo,
             number=matched_number,
@@ -534,6 +607,210 @@ def discover_and_reconcile_branch_pr(
             protocol=config.protocol,
             api_base=config.api_base,
             local_branch=local_branch,
+            expected_stale_number=expected_stale_number,
             project=project,
         )
+        if outcome == "conflict":
+            raise ValueError(
+                f"worktree pull request tracking changed concurrently while discovering "
+                f"branch {lookup_branch!r} in {config.repo}; re-run or pass --repo and --number explicitly"
+            )
+    return matched_number
+
+
+def try_rediscover_after_terminal(
+    args: argparse.Namespace,
+    *,
+    cwd: Path,
+    project: str | None,
+    stale_number: int,
+    config: ResolvedRepoConfig,
+    tracked_entry: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Retry branch discovery after an authoritative terminal observation on a tracked PR.
+
+    Returns the replacement PR number on a unique match, ``None`` when no open replacement
+    exists (allowing callers to surface the terminal PR cleanly), or raises ``ValueError``
+    on ambiguity, incomplete pagination, or concurrent tracking conflict.
+    """
+    hint = _build_publication_hint(tracked_entry)
+    replacement = _discover_unique_open_pr(
+        args,
+        cwd=cwd,
+        project=project,
+        config=config,
+        stale_hint=hint,
+        expected_stale_number=stale_number,
+        return_none_on_absent=True,
+    )
+    if replacement is None or replacement == stale_number:
+        return None
+    return replacement
+
+
+def discover_and_reconcile_branch_pr(
+    args: argparse.Namespace,
+    *,
+    cwd: Path,
+    project: str | None,
+    explicit_repo: str | None,
+    protocol: str | None,
+    perspective: str | None,
+    api_base: str,
+    verb: str,
+    state_root: Path | None,
+    stale_hint: PublicationHint | None = None,
+) -> tuple[str, int, ResolvedRepoConfig, Any]:
+    """Discover a unique open PR for the current Git branch and reconcile local tracking."""
+    if _find_git_root(cwd) is None:
+        raise ValueError(
+            "no active pull request recorded for this worktree; "
+            "pass --repo and --number explicitly"
+        )
+    _driver, config = resolve_driver_and_config(
+        repo=explicit_repo,
+        protocol=protocol,
+        perspective=perspective,
+        api_base=api_base,
+        project=project,
+        verb=verb,
+        cwd=cwd,
+    )
+    master_client: Any = None
+    if state_root is not None and not getattr(args, "local_only", False):
+        from .standalone_subscriptions import refine_config_from_master
+
+        config, master_client = refine_config_from_master(
+            args, config.repo, config, state_root=state_root,
+        )
+    matched_number = _discover_unique_open_pr(
+        args,
+        cwd=cwd,
+        project=project,
+        config=config,
+        stale_hint=stale_hint,
+    )
+    assert matched_number is not None
     return config.repo, matched_number, config, master_client
+
+
+def resolve_cached_terminal_replacement(
+    args: argparse.Namespace,
+    *,
+    cwd: Path,
+    project: str | None,
+    repo: str,
+    number: int,
+    config: ResolvedRepoConfig,
+    state_root: Path | None,
+    tracked_entry: Mapping[str, Any],
+) -> int:
+    """Return a replacement PR number when local cache already marks ``number`` terminal."""
+    if not has_cached_terminal_observation(repo, number, config=config, state_root=state_root):
+        return number
+    replacement = try_rediscover_after_terminal(
+        args,
+        cwd=cwd,
+        project=project,
+        stale_number=number,
+        config=config,
+        tracked_entry=tracked_entry,
+    )
+    return replacement if replacement is not None else number
+
+
+def rediscover_status_if_terminal(
+    args: argparse.Namespace,
+    *,
+    repo: str,
+    number: int,
+    status: dict[str, Any],
+    config: ResolvedRepoConfig,
+    want_threads: bool,
+    want_resolve: bool,
+    watch_request: Any,
+    state_root: Path,
+    master_config: Any,
+    master_client: Any,
+    status_override: Any,
+) -> dict[str, Any]:
+    """Re-discover and re-fetch status when an implicit tracked PR returned a terminal state."""
+    if want_resolve or getattr(args, "number", None) is not None:
+        return status
+    raw_state = str(status.get("state") or "").upper()
+    if not bool(status.get("merged", False)) and raw_state not in {"MERGED", "CLOSED"}:
+        return status
+    from .standalone_cli import resolve_cwd, resolve_project
+    from .standalone_subscriptions import enroll_for_read
+    from .standalone_worktree import resolve_active_tracked_pr_entry
+
+    cwd = resolve_cwd(args)
+    proj = resolve_project(args)
+    replacement = try_rediscover_after_terminal(
+        args,
+        cwd=cwd,
+        project=proj,
+        stale_number=number,
+        config=config,
+        tracked_entry=resolve_active_tracked_pr_entry(cwd, project=proj),
+    )
+    if replacement is None:
+        return status
+    enroll_for_read(
+        repo,
+        replacement,
+        config=config,
+        watch_request=watch_request,
+        state_root=state_root,
+        master_config=master_config,
+        master_client=master_client,
+    )
+    if status_override is not None:
+        res: dict[str, Any] = status_override(repo, replacement)
+        return res
+    from .pr_state_cache_ops import cached_read_status_with_threads
+
+    return cached_read_status_with_threads(
+        get_protocol_driver(config.protocol),
+        repo,
+        replacement,
+        config=config,
+        want_threads=want_threads,
+        resolve_threads=False,
+        force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        watch_request=watch_request,
+        state_root=state_root,
+    )
+
+
+def rediscover_merge_status_if_terminal(
+    args: argparse.Namespace,
+    *,
+    driver: Any,
+    repo: str,
+    number: int,
+    pr_status: dict[str, Any],
+    config: ResolvedRepoConfig,
+    raw_key: str,
+) -> tuple[int, dict[str, Any]]:
+    """Re-discover and re-fetch merge status when an implicit unkeyed merge hits a terminal PR."""
+    if raw_key or getattr(args, "number", None) is not None:
+        return number, pr_status
+    if str(pr_status.get("state") or "OPEN").upper() == "OPEN":
+        return number, pr_status
+    from .standalone_cli import resolve_cwd, resolve_project
+    from .standalone_worktree import resolve_active_tracked_pr_entry
+
+    cwd = resolve_cwd(args)
+    proj = resolve_project(args)
+    replacement = try_rediscover_after_terminal(
+        args,
+        cwd=cwd,
+        project=proj,
+        stale_number=number,
+        config=config,
+        tracked_entry=resolve_active_tracked_pr_entry(cwd, project=proj),
+    )
+    if replacement is None:
+        return number, pr_status
+    return replacement, driver.get_status(repo, replacement, config=config)

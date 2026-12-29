@@ -132,34 +132,25 @@ def resolve_target_with_master(
     if require_number:
         if resolved_number is not None and (type(resolved_number) is not int or resolved_number < 1):
             raise ValueError("--number must be positive")
+        inferred_entry: dict[str, Any] | None = None
+        can_discover = (
+            allow_branch_discovery
+            and resolved_number is None
+            and not getattr(args, "no_live", False)
+        )
         if (resolved_repo is None or resolved_number is None) and not (
             resolved_repo is None and resolved_number is not None and project
         ):
             tracked_entry = resolve_active_tracked_pr_entry(cwd, project=project)
-            from .standalone_branch_discovery import (
-                discover_and_reconcile_branch_pr,
-                tracked_entry_is_stale,
-            )
-
-            is_missing_or_stale, stale_branch_hint = tracked_entry_is_stale(tracked_entry, cwd=cwd)
-            if (
-                is_missing_or_stale
-                and allow_branch_discovery
-                and resolved_number is None
-                and not getattr(args, "no_live", False)
-            ):
-                return discover_and_reconcile_branch_pr(
-                    args,
-                    cwd=cwd,
-                    project=project,
-                    explicit_repo=resolved_repo,
-                    protocol=protocol,
-                    perspective=perspective,
-                    api_base=api_base,
-                    verb=verb,
-                    state_root=state_root,
-                    stale_branch_hint=stale_branch_hint,
-                )
+            if can_discover:
+                from .standalone_branch_discovery import discover_and_reconcile_branch_pr, tracked_entry_is_stale
+                is_missing_or_stale, stale_hint = tracked_entry_is_stale(tracked_entry, cwd=cwd)
+                if is_missing_or_stale:
+                    return discover_and_reconcile_branch_pr(
+                        args, cwd=cwd, project=project, explicit_repo=resolved_repo,
+                        protocol=protocol, perspective=perspective, api_base=api_base,
+                        verb=verb, state_root=state_root, stale_hint=stale_hint,
+                    )
             active = resolve_active_tracked_pr(cwd, project=project)
             if active is None:
                 raise ValueError(
@@ -177,6 +168,7 @@ def resolve_target_with_master(
             if type(resolved_number) is not int or resolved_number < 1:
                 raise ValueError("--number must be positive")
             if isinstance(tracked_entry, dict):
+                inferred_entry = tracked_entry
                 t_proto, t_api = extract_tracked_pr_binding(tracked_entry)
                 if t_proto:
                     if protocol and protocol.strip().lower() != t_proto:
@@ -206,41 +198,34 @@ def resolve_target_with_master(
     master_client: Any = None
     if state_root is not None and not getattr(args, "local_only", False):
         config, master_client = _refine_config_from_master(args, config.repo, config, state_root=state_root)
+    if require_number and can_discover and inferred_entry is not None and resolved_number is not None:
+        from .standalone_branch_discovery import resolve_cached_terminal_replacement
+        resolved_number = resolve_cached_terminal_replacement(
+            args, cwd=cwd, project=project, repo=config.repo, number=resolved_number,
+            config=config, state_root=state_root, tracked_entry=inferred_entry,
+        )
     return config.repo, resolved_number, config, master_client
 
 
 def resolve_target(
-    args: argparse.Namespace,
-    *,
-    verb: str,
-    require_number: bool = True,
-    state_root: Path | None = None,
-    allow_branch_discovery: bool = False,
+    args: argparse.Namespace, *, verb: str, require_number: bool = True,
+    state_root: Path | None = None, allow_branch_discovery: bool = False,
 ) -> tuple[str, int | None, ResolvedRepoConfig]:
     """Resolve ``(repo, number, config)`` directly from args, local tracking YAML, and repo config."""
     repo, number, config, _ = resolve_target_with_master(
-        args,
-        verb=verb,
-        require_number=require_number,
-        state_root=state_root,
+        args, verb=verb, require_number=require_number, state_root=state_root,
         allow_branch_discovery=allow_branch_discovery,
     )
     return repo, number, config
 
 
 def resolve_pr_target_with_master(
-    args: argparse.Namespace,
-    *,
-    verb: str,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, verb: str, state_root: Path | None = None,
     allow_branch_discovery: bool = False,
 ) -> tuple[str, int, ResolvedRepoConfig, Any]:
     """Resolve a required ``(repo, number, config, master_client)`` tuple."""
     repo, number, config, mc = resolve_target_with_master(
-        args,
-        verb=verb,
-        require_number=True,
-        state_root=state_root,
+        args, verb=verb, require_number=True, state_root=state_root,
         allow_branch_discovery=allow_branch_discovery,
     )
     if number is None or number < 1:
@@ -249,18 +234,12 @@ def resolve_pr_target_with_master(
 
 
 def resolve_pr_target(
-    args: argparse.Namespace,
-    *,
-    verb: str,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, verb: str, state_root: Path | None = None,
     allow_branch_discovery: bool = False,
 ) -> tuple[str, int, ResolvedRepoConfig]:
     """Resolve a required ``(repo, number, config)`` triple."""
     repo, number, config, _ = resolve_pr_target_with_master(
-        args,
-        verb=verb,
-        state_root=state_root,
-        allow_branch_discovery=allow_branch_discovery,
+        args, verb=verb, state_root=state_root, allow_branch_discovery=allow_branch_discovery,
     )
     return repo, number, config
 
@@ -718,6 +697,12 @@ def run_status(
                         config=config, watch_request=watch_request, state_root=root,
                         master_config=m_cfg, master_client=master_client,
                     )
+            from .standalone_branch_discovery import rediscover_status_if_terminal
+            status = rediscover_status_if_terminal(
+                args, repo=repo, number=number, status=status, config=config,
+                want_threads=want_threads, want_resolve=want_resolve, watch_request=watch_request,
+                state_root=root, master_config=m_cfg, master_client=master_client, status_override=status_override,
+            )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1

@@ -927,13 +927,9 @@ def run_merge(
 
         # Policy-aware, current-head eligibility check before mutating.
         try:
-            pr_status = driver.get_status(repo, number, config=config)
-            eligible, ineligible_reason, head_sha = _check_merge_eligibility(
-                pr_status,
-                config=config,
-                immediate_merge=not eff_auto and not eff_label,
-                consent_mode=bool(eff_auto or eff_label or explicit_consent),
-            )
+            from .standalone_branch_discovery import rediscover_merge_status_if_terminal
+            number, pr_status = rediscover_merge_status_if_terminal(args, driver=driver, repo=repo, number=number, pr_status=driver.get_status(repo, number, config=config), config=config, raw_key=raw_key)
+            eligible, ineligible_reason, head_sha = _check_merge_eligibility(pr_status, config=config, immediate_merge=not eff_auto and not eff_label, consent_mode=bool(eff_auto or eff_label or explicit_consent))
             if not eligible:
                 raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")
         except Exception:

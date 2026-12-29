@@ -684,21 +684,22 @@ def reconcile_discovered_tracked_pr(
     protocol: str = "",
     api_base: str = "",
     local_branch: str = "",
+    expected_stale_number: int | None = None,
     project: str | None = None,
     home: Path | None = None,
     worktrees_home: Path | None = None,
-) -> bool:
+) -> str:
     """Atomically reconcile a uniquely discovered open PR into an existing local worktree record.
 
-    Matches entries by ``(provider, canonical_endpoint, repo, number)``, clears terminal
-    metadata on verified reopens, and re-verifies under the record lock that the record still
-    belongs to ``cwd`` and was not concurrently updated to a different fresh active PR.
+    Returns ``"reconciled"`` when the local tracking YAML was updated, ``"no_record"`` when
+    ``cwd`` is not backed by a local worktree tracking record, or ``"conflict"`` when the
+    record moved, is unreadable, or was concurrently updated to a different fresh active PR.
     """
     found = find_local_worktree_record(
         cwd, project=project, home=home, worktrees_home=worktrees_home,
     )
     if found is None:
-        return False
+        return "no_record"
     path, snapshot = found
     root = (cwd or Path.cwd()).resolve()
     target_norm = _norm_path(root)
@@ -715,15 +716,15 @@ def reconcile_discovered_tracked_pr(
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError):
-            return False
+            return "conflict"
         if not isinstance(loaded, dict):
-            return False
+            return "conflict"
         raw_wt_path = loaded.get("worktree_path") or loaded.get("path")
         if not isinstance(raw_wt_path, str) or not raw_wt_path.strip():
-            return False
+            return "conflict"
         wt_norm = _norm_path(Path(raw_wt_path))
         if target_norm != wt_norm and not target_norm.startswith(wt_norm + os.sep):
-            return False
+            return "conflict"
 
         raw_rec_repo = str(loaded.get("repo") or "").strip()
         default_repo = raw_rec_repo if "/" in raw_rec_repo else inherited_repo
@@ -759,8 +760,25 @@ def reconcile_discovered_tracked_pr(
                 or not cur_branch
                 or cur_branch == local_branch
             )
-            if cur_valid and cur_state not in _TERMINAL_TRACKING_STATES and cur_branch_fresh and not _same_identity(cur):
-                return False
+            cur_proven_terminal = (
+                expected_stale_number is not None
+                and cur_num == expected_stale_number
+                and cur_repo.casefold() == repo.casefold()
+                and _entry_matches_binding(
+                    cur,
+                    protocol=protocol,
+                    api_base=norm_api,
+                    inherited_protocol=inherited_protocol,
+                    inherited_api_base=inherited_api_base,
+                )
+            )
+            if cur_proven_terminal:
+                cur = dict(cur)
+                cur["state"] = "closed"
+                cur["provider_confirmed_terminal"] = True
+                prs[active_idx] = cur
+            elif cur_valid and cur_state not in _TERMINAL_TRACKING_STATES and cur_branch_fresh and not _same_identity(cur):
+                return "conflict"
 
         target_idx = next((idx for idx, item in enumerate(prs) if _same_identity(item)), None)
         entry = dict(prs[target_idx]) if target_idx is not None else {}
@@ -817,7 +835,7 @@ def reconcile_discovered_tracked_pr(
             except OSError:
                 pass
             raise
-    return True
+    return "reconciled"
 
 
 def current_git_branch(cwd: Path | None = None) -> str:

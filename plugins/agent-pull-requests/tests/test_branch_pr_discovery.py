@@ -158,8 +158,8 @@ class _DiscoveryFakeDriver:
         self.calls.append(("merge_pull", {"repo": repo, "number": number, "method": method, "auto": auto, "expected_head_sha": expected_head_sha}))
         return {"repo": repo, "number": number, "merged": not auto and not automerge_label, "method": method, "auto": auto}
 
-    def post_comment(self, repo: str, number: int, *, body: str, config: Any, token: Any = None) -> dict[str, Any]:
-        self.calls.append(("post_comment", {"repo": repo, "number": number}))
+    def post_comment(self, repo: str, number: int, body: str, *, config: Any, token: Any = None, **_kw: Any) -> dict[str, Any]:
+        self.calls.append(("post_comment", {"repo": repo, "number": number, "body": body}))
         return {"repo": repo, "number": number, "id": "c1"}
 
     def submit_review(self, repo: str, number: int, *, event: str, body: str = "", config: Any, token: Any = None, **_kw: Any) -> dict[str, Any]:
@@ -589,11 +589,21 @@ def test_real_linked_worktree_refuses_unguessed_worktree_branch_and_uses_verifie
     assert cli.main(["status", "--json"]) == 2
     assert "no verified publication branch" in json.loads(capsys.readouterr().out)["error"]
 
-    # Stale terminal tracking carrying the verified publication branch resolves replacement PR #61.
+    # Stale terminal tracking from a DIFFERENT repository, provider, or endpoint is rejected.
+    for bad_entry in (
+        {"repo": "org/other-repo", "number": 60, "state": "closed", "branch": "pr/demo-change-123456"},
+        {"repo": "org/app", "number": 60, "state": "closed", "provider": "gitea", "url": "https://forge.example.test/org/app/pulls/60", "branch": "pr/demo-change-123456"},
+        {"repo": "org/app", "number": 60, "state": "closed", "provider": "github", "url": "https://ghe.example.test/org/app/pull/60", "branch": "pr/demo-change-123456"},
+    ):
+        _write_worktree_record(home, linked_wt, prs=[bad_entry])
+        assert cli.main(["status", "--json"]) == 2
+        assert "no verified publication branch" in json.loads(capsys.readouterr().out)["error"]
+
+    # Stale terminal tracking carrying the verified matching publication branch resolves replacement PR #61.
     _write_worktree_record(
         home,
         linked_wt,
-        prs=[{"repo": "org/app", "number": 60, "state": "closed", "branch": "pr/demo-change-123456"}],
+        prs=[{"repo": "org/app", "number": 60, "state": "closed", "provider": "github", "url": "https://github.com/org/app/pull/60", "branch": "pr/demo-change-123456"}],
     )
     assert cli.main(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["number"] == 61
@@ -643,46 +653,71 @@ def test_provider_native_source_repo_proof_and_pagination_completeness(
     matches, complete = standalone_branch_discovery._find_open_prs_for_branch(gh, "org/app", "feat/x", config=gh_cfg)
     assert complete is False and matches == []
 
-    # 2. Azure DevOps: forkSource excluded, page-2 second match detected.
+    # 2. Azure DevOps: forkSource excluded, clamped short page continues using skip+=len(batch).
     ado = AzureDevOpsProtocolDriver()
     ado_cfg = ResolvedRepoConfig(repo="Proj/App", protocol="azure-devops", api_base="https://dev.azure.com/org", perspective="author", default_branch="main")
     monkeypatch.setattr(ado, "_token", lambda _cfg, _t=None: tok)
-    ado_page_1 = [
-        {"pullRequestId": 100 + i, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/main", "repository": {"name": "App", "project": {"name": "Proj"}}, "forkSource": {"repository": {"name": "App"}}}
-        for i in range(24)
-    ] + [
-        {"pullRequestId": 201, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/main", "repository": {"name": "App", "project": {"name": "Proj"}}}
+    ado_seen_urls: list[str] = []
+    ado_pages = [
+        (200, {"value": [
+            {"pullRequestId": 100, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/main", "repository": {"name": "App", "project": {"name": "Proj"}}, "forkSource": {"repository": {"name": "App"}}},
+            {"pullRequestId": 201, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/main", "repository": {"name": "App", "project": {"name": "Proj"}}},
+        ]}),
+        (200, {"value": [
+            {"pullRequestId": 202, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/dev", "repository": {"name": "App", "project": {"name": "Proj"}}},
+        ]}),
     ]
-    ado_page_2 = [
-        {"pullRequestId": 202, "status": "active", "sourceRefName": "refs/heads/feat/x", "targetRefName": "refs/heads/dev", "repository": {"name": "App", "project": {"name": "Proj"}}}
-    ]
-    ado_pages = [(200, {"value": ado_page_1}), (200, {"value": ado_page_2})]
-    monkeypatch.setattr(ado, "_request", lambda _m, _u, **_kw: ado_pages.pop(0))
+
+    def _ado_req(_m: str, url: str, **_kw: Any) -> tuple[int, Any]:
+        ado_seen_urls.append(url)
+        return ado_pages.pop(0)
+
+    monkeypatch.setattr(ado, "_request", _ado_req)
     matches, complete = standalone_branch_discovery._find_open_prs_for_branch(ado, "Proj/App", "feat/x", config=ado_cfg)
     assert complete is True and [m["number"] for m in matches] == [201, 202]
+    assert "$skip=2" in ado_seen_urls[1]
 
-    # 3. Gitea: fork head.repo excluded, page-2 second match detected.
+    # 3. Gitea: clamped short page continues until empty page instead of stopping early.
     gt = GiteaProtocolDriver()
     gt_cfg = ResolvedRepoConfig(repo="org/app", protocol="gitea", api_base="https://forge.example.test", perspective="author", default_branch="main")
     monkeypatch.setattr(gt, "_token", lambda _cfg, _t=None: tok)
-    gt_page_1 = [
-        {"number": 300 + i, "state": "open", "merged": False, "html_url": f"https://forge.example.test/org/app/pulls/{300 + i}", "head": {"ref": "feat/x", "repo": {"full_name": "fork/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}}
-        for i in range(49)
-    ] + [
-        {"number": 401, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/401", "head": {"ref": "feat/x", "repo": {"full_name": "org/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}}
+    gt_pages = [
+        (200, [
+            {"number": 300, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/300", "head": {"ref": "feat/x", "repo": {"full_name": "fork/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}},
+            {"number": 401, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/401", "head": {"ref": "feat/x", "repo": {"full_name": "org/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}},
+        ]),
+        (200, [
+            {"number": 402, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/402", "head": {"ref": "feat/x", "repo": {"full_name": "org/app"}}, "base": {"ref": "dev", "repo": {"full_name": "org/app"}}},
+        ]),
     ]
-    gt_page_2 = [
-        {"number": 402, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/402", "head": {"ref": "feat/x", "repo": {"full_name": "org/app"}}, "base": {"ref": "dev", "repo": {"full_name": "org/app"}}}
-    ]
-    gt_pages = [(200, gt_page_1), (200, gt_page_2)]
     monkeypatch.setattr(gt, "_request", lambda _m, _u, **_kw: gt_pages.pop(0))
     matches, complete = standalone_branch_discovery._find_open_prs_for_branch(gt, "org/app", "feat/x", config=gt_cfg)
     assert complete is True and [m["number"] for m in matches] == [401, 402]
 
+    # Gitea short page followed by empty page proves unique completion; non-empty cap reports incomplete.
+    gt_unique_pages = [
+        (200, [
+            {"number": 401, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/401", "head": {"ref": "feat/x", "repo": {"full_name": "org/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}},
+        ]),
+        (200, []),
+    ]
+    monkeypatch.setattr(gt, "_request", lambda _m, _u, **_kw: gt_unique_pages.pop(0))
+    matches, complete = standalone_branch_discovery._find_open_prs_for_branch(gt, "org/app", "feat/x", config=gt_cfg)
+    assert complete is True and [m["number"] for m in matches] == [401]
 
-def test_reconcile_respects_endpoint_identity_and_concurrent_updates(
+    monkeypatch.setattr(
+        gt,
+        "_request",
+        lambda _m, _u, **_kw: (200, [{"number": 999, "state": "open", "merged": False, "html_url": "https://forge.example.test/org/app/pulls/999", "head": {"ref": "other", "repo": {"full_name": "org/app"}}, "base": {"ref": "main", "repo": {"full_name": "org/app"}}}]),
+    )
+    matches, complete = standalone_branch_discovery._find_open_prs_for_branch(gt, "org/app", "feat/x", config=gt_cfg)
+    assert complete is False and matches == []
+
+
+def test_reconcile_respects_endpoint_identity_and_aborts_on_concurrent_updates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     wt = _init_git_repo(tmp_path / "wt", branch="feat/demo", remote_url="https://forge-b.example.test/org/app.git")
     home = _isolate(tmp_path, monkeypatch, {})
@@ -712,7 +747,7 @@ def test_reconcile_respects_endpoint_identity_and_concurrent_updates(
         api_base="https://forge-b.example.test",
         local_branch="feat/demo",
         home=home,
-    ) is True
+    ) == "reconciled"
     saved = yaml.safe_load(rec.read_text(encoding="utf-8"))
     assert len(saved["prs"]) == 2
     assert saved["prs"][0]["url"] == "https://forge-a.example.test/org/app/pulls/7"
@@ -720,7 +755,7 @@ def test_reconcile_respects_endpoint_identity_and_concurrent_updates(
     assert saved["pr"]["url"] == "https://forge-b.example.test/org/app/pulls/7"
     assert saved["pr"]["state"] == "open"
 
-    # 2. Concurrent fresh active PR for the same branch is NOT overwritten under lock.
+    # 2. Concurrent fresh active PR for the same branch returns "conflict" and aborts merge.
     _write_worktree_record(
         home,
         wt,
@@ -745,9 +780,127 @@ def test_reconcile_respects_endpoint_identity_and_concurrent_updates(
         api_base="https://forge-b.example.test",
         local_branch="feat/demo",
         home=home,
-    ) is False
+    ) == "conflict"
     saved2 = yaml.safe_load(rec.read_text(encoding="utf-8"))
     assert saved2["pr"]["number"] == 99
+
+    # End-to-end: concurrent tracking update during lookup aborts merge without calling merge_pull.
+    wt_gh = _init_git_repo(tmp_path / "wt-race", branch="feat/race")
+
+    class _RacingDriver(_DiscoveryFakeDriver):
+        def list_pulls(self, repo: str, *, state: str = "open", limit: int = 30, config: Any, token: Any = None) -> list[dict[str, Any]]:
+            _write_worktree_record(
+                home,
+                wt_gh,
+                prs=[{"repo": "org/app", "number": 99, "state": "open", "branch": "feat/race", "provider": "github"}],
+                wt_id="race-wt",
+            )
+            return super().list_pulls(repo, state=state, limit=limit, config=config, token=token)
+
+    race_drv = _RacingDriver("github", open_pulls=[_open_pr_item(42, branch="feat/race")])
+    home = _isolate(tmp_path, monkeypatch, {"github": race_drv})
+    _write_worktree_record(home, wt_gh, prs=[], wt_id="race-wt")
+    monkeypatch.chdir(wt_gh)
+    assert cli.main(["merge", "--now", "--json"]) == 2
+    assert "changed concurrently" in json.loads(capsys.readouterr().out)["error"]
+    assert not any(name == "merge_pull" for name, _ in race_drv.calls)
+
+
+def test_rediscover_after_authoritative_terminal_tracking_and_zero_extra_query_when_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wt = _init_git_repo(tmp_path / "wt-term", branch="feat/demo")
+    drv = _DiscoveryFakeDriver(
+        "github",
+        open_pulls=[_open_pr_item(11, branch="feat/demo")],
+        status_overrides={10: {"state": "CLOSED", "merged": False}},
+    )
+    home = _isolate(tmp_path, monkeypatch, {"github": drv})
+    rec = _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 10, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    monkeypatch.chdir(wt)
+
+    # 1. `status` sees #10 closed remotely -> rediscovers #11, reconciles tracking, and returns #11.
+    assert cli.main(["status", "--json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["number"] == 11 and st["state"] == "OPEN"
+    saved = yaml.safe_load(rec.read_text(encoding="utf-8"))
+    assert saved["pr"]["number"] == 11 and saved["pr"]["state"] == "open"
+
+    # 2. Healthy open tracked PR #11 makes ZERO extra list_pulls queries.
+    drv.calls.clear()
+    assert cli.main(["status", "--json"]) == 0
+    capsys.readouterr()
+    assert not any(name == "list_pulls" for name, _ in drv.calls)
+
+    # 3. Cached terminal observation in subscription store invalidates stale open YAML for `checks`.
+    _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 10, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    drv.calls.clear()
+    assert cli.main(["checks", "--json"]) == 0
+    checks_out = json.loads(capsys.readouterr().out)
+    assert checks_out[0]["number"] == 11
+
+    # 4. `merge` on remotely-closed #10 rediscovers #11, verifies safeguards, and merges #11.
+    _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 12, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    drv.status_overrides[12] = {"state": "CLOSED", "merged": False}
+    drv.calls.clear()
+    assert cli.main(["merge", "--now", "--json"]) == 0
+    merged = json.loads(capsys.readouterr().out)
+    assert merged["number"] == 11
+    assert any(name == "merge_pull" and p["number"] == 11 for name, p in drv.calls)
+
+    # 5. When #12 is merged/closed and NO replacement open PR exists, `status` still surfaces #12 cleanly.
+    _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 12, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    drv.open_pulls = []
+    assert cli.main(["status", "--json"]) == 0
+    st_closed = json.loads(capsys.readouterr().out)
+    assert st_closed["number"] == 12 and st_closed["state"] == "CLOSED"
+
+
+def test_ineligible_paths_skip_staleness_probe_when_tracking_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wt = _init_git_repo(tmp_path / "wt-skip", branch="feat/demo")
+    drv = _DiscoveryFakeDriver("github")
+    home = _isolate(tmp_path, monkeypatch, {"github": drv})
+    _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 42, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    monkeypatch.chdir(wt)
+    monkeypatch.setattr(
+        standalone_branch_discovery,
+        "tracked_entry_is_stale",
+        lambda *_a, **_kw: pytest.fail("ineligible verb must not run staleness probe"),
+    )
+    assert cli.main(["status", "--no-live", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["comment", "--body", "hi", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["review", "--approve", "--json"]) == 0
+    capsys.readouterr()
+    assert cli.main(["merge", "--now", "--key", "k-1", "--json"]) == 0
+    capsys.readouterr()
 
 
 def test_top_level_help_includes_three_line_quickstart_near_top() -> None:
