@@ -10,7 +10,7 @@ import argparse
 
 
 from .worktree_creation import LaunchSeedStagingFailure
-from .creation_requests import CreationRequestFailure
+from .creation_requests import CreationRequestFailure, validate_create_cli_args
 
 import json
 import os
@@ -20,26 +20,10 @@ import sys
 from pathlib import Path
 
 from . import (
-    activity,
-    claim_history,
-    claims_cli,
-    git_ops,
-    obligations,
-    output,
-    project_state,
-    reap_cli,
-    session_model_state,
-    sessions,
-    tracking,
-    worktree_identity,
+    activity, claim_history, claims_cli, config as cfg, execution_spaces, finalize as fin,
+    git_ops, managed_worktree_guard as remove_guard, obligations, output, project_state,
+    reap_cli, session_model_state, sessions, tracking, worktree_git_facts, worktree_identity,
 )
-from . import config as cfg
-from . import (
-    finalize as fin,
-)
-from . import managed_worktree_guard as remove_guard
-from . import execution_spaces
-from . import worktree_git_facts
 
 if TYPE_CHECKING:
     from . import tracking_claims as claim_api
@@ -223,6 +207,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     session_model_state.add_model_args(p)
     p.add_argument("--reconcile-pending", action="store_true", help="Inspect/reconcile an interrupted --creation-key without creating a replacement")
+    p.add_argument("--capabilities", action="store_true", help="Report create CLI contract capabilities as JSON without allocating")
     p.add_argument("--json", action="store_true", help="JSON output mode (stdout is JSON only)")
 
     p = sub.add_parser(
@@ -385,6 +370,20 @@ def cmd_remove_system(args: argparse.Namespace) -> int:
 def cmd_create(args: argparse.Namespace) -> int:
     """Create a new worktree non-interactively."""
     from .create_destination import creation_kind
+
+    try:
+        if (cap := validate_create_cli_args(args)) is not None:
+            print(json.dumps(cap, sort_keys=True))
+            return 0
+    except CreationRequestFailure as exc:
+        if args.json:
+            output._json_output(exc.payload())
+        else:
+            output.err(str(exc))
+        return 1
+    except ValueError as exc:
+        output.err(str(exc))
+        return 1
 
     is_system = getattr(args, "system", False)
     no_owner = getattr(args, "no_owner", False)

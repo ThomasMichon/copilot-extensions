@@ -472,12 +472,18 @@ refuse rather than allocating again. Concurrent or interrupted creation returns
 an explicit pending/recovery error (exit 3), including the reserved identity
 when known. It never treats a missing response as permission to repeat create.
 Pending effects require reconciliation; no automatic replacement is authorized
-by an absent local receipt. Callers may pass `--reconcile-pending` alongside the
-exact original `--creation-key` and options to inspect and promote an interrupted
-creation once its per-key live-creator lock is clear and its original tracking
-record, checkout directory, and creation nonce are verified durable; live
-creators, missing records, or missing checkouts remain explicitly `pending`
-(exit 3), while retired/finalized records transition to `terminal` (exit 1).
+by an absent local receipt. Callers may discover support via
+`create --capabilities` and pass `--reconcile-pending` alongside a non-empty
+`--creation-key` and the exact original local options (rejected for remote
+`--machine` destinations before effects) to inspect and promote an interrupted
+creation once its per-key creator lease is clear (for lease-participating
+intents) and its original tracking record, checkout directory, retained
+creation nonce, required companion pairing, and requested `--seed` staging are
+verified durable; live creators, legacy unleased rows, missing records/checkouts,
+or incomplete pairing/seeding remain explicitly `pending` (exit 3), mismatched
+identities or replaced records report `conflict` (exit 1), and verified
+retired/finalized records transition to `terminal` (exit 1) while preserving the
+original worktree identity in the journal receipt.
 Profile, readiness, pairing and codename validation (including the under-lock
 recheck) precede reservation of the allocation identity. Source/root preparation
 may already have occurred, but no checkout, tracking record or reciprocal child

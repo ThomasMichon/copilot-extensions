@@ -105,6 +105,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         max_dead_letter_recoveries: int | None = 5,
         closeout_retry_cooldown_seconds: float | None = 120.0,
         max_closeout_redeliveries: int | None = 5,
+        workspace_key_cleanup_retry_base_seconds: float = 15.0,
+        max_workspace_key_cleanups_per_cycle: int = 2,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -151,6 +153,11 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
         self._uncertain_cleanup_misses: dict[str, int] = {}
+        self._ws_key_cleanup_retry_base = max(0.0, float(workspace_key_cleanup_retry_base_seconds))
+        self._ws_key_cleanup_max_per_cycle = max(1, int(max_workspace_key_cleanups_per_cycle))
+        self._ws_key_cleanup_failures: dict[str, int] = {}
+        self._ws_key_cleanup_next_retry: dict[str, float] = {}
+        self._ws_key_cleanup_cursor: str = ""
         self._dead_letter_recovery_cooldown_seconds = (
             float(dead_letter_recovery_cooldown_seconds)
             if dead_letter_recovery_cooldown_seconds is not None

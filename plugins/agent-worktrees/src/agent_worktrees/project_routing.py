@@ -90,6 +90,8 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
         return True
     if command == "list" and "--all-projects" in args_list[1:]:
         return True
+    if command == "create" and "--capabilities" in args_list[1:]:
+        return True
     if args_list[:2] == ["worktree-allocation-receive", "capabilities"]:
         return True
     if command == "deploy-lease":

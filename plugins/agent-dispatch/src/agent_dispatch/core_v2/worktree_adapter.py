@@ -21,6 +21,7 @@ from agent_dispatch.procutil import (
 )
 
 _DEFAULT_TIMEOUT_S = 60.0
+_RECONCILE_TIMEOUT_S = 15.0
 _CREATE_TIMEOUT_S = 180.0
 
 CommandRunner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
@@ -171,6 +172,7 @@ class WorktreesWorkspaceAuthority:
         runner: CommandRunner | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         create_timeout_s: float | None = None,
+        reconcile_timeout_s: float | None = None,
         no_pair: bool = True,
         default_project: str | None = None,
         project_map: dict[str, str] | None = None,
@@ -185,12 +187,18 @@ class WorktreesWorkspaceAuthority:
             if create_timeout_s is not None
             else max(self._timeout_s, _CREATE_TIMEOUT_S)
         )
+        self._reconcile_timeout_s = (
+            max(5.0, float(reconcile_timeout_s))
+            if reconcile_timeout_s is not None
+            else min(self._timeout_s, _RECONCILE_TIMEOUT_S)
+        )
         self._no_pair = bool(no_pair)
         self._default_project = default_project
         self._project_map: dict[str, str] = dict(project_map or {})
         self._path_map: dict[tuple[str, str], str | None] = {}
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
+        self._reconcile_pending_supported: bool | None = None
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:
@@ -288,6 +296,26 @@ class WorktreesWorkspaceAuthority:
             raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
         )
 
+    def _supports_reconcile_pending(self, project: str) -> bool:
+        """Discover whether the executing agent-worktrees runtime advertises --reconcile-pending."""
+        if self._reconcile_pending_supported is not None:
+            return self._reconcile_pending_supported
+        argv = [*self._prefix(), "-p", project, "create", "--capabilities"]
+        res = self._runner(argv, self._reconcile_timeout_s)
+        payload = _extract_last_json_object(res.stdout or "")
+        if (
+            res.returncode == 0
+            and isinstance(payload, dict)
+            and payload.get("schema") == "agent-worktrees.create-capabilities.v1"
+            and payload.get("reconcile_pending") is True
+        ):
+            self._reconcile_pending_supported = True
+            return True
+        if res.returncode == 2 or (res.returncode == 0 and isinstance(payload, dict)):
+            self._reconcile_pending_supported = False
+            return False
+        return False
+
     def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
         """Allocate or reuse a worktree idempotently via ``agent-worktrees --creation-key``."""
         if not repo or not repo.strip():
@@ -306,16 +334,23 @@ class WorktreesWorkspaceAuthority:
                     f"task={task_id!r} (rc={res.returncode}): {detail}",
                     worktree_id=reserved_wt_id,
                 )
-            if c_status == "pending" or res.returncode == 3:
+            if c_status == "pending" or (res.returncode == 3 and c_status is None):
+                if not self._supports_reconcile_pending(project):
+                    raise WorkspaceCreationPendingError(
+                        f"agent-worktrees creation is pending for project={project!r} "
+                        f"task={task_id!r} and executing runtime does not advertise "
+                        f"--reconcile-pending support: {detail}",
+                        worktree_id=reserved_wt_id,
+                    )
                 rec_res = self._runner(
                     self._create_argv(project, dedup_key, reconcile_pending=True),
-                    self._timeout_s,
+                    self._reconcile_timeout_s,
                 )
                 rec_payload = _extract_last_json_object(rec_res.stdout or "")
                 rec_wt_id = _extract_worktree_id(rec_payload) or reserved_wt_id
                 rec_status = _extract_creation_status(rec_payload)
                 rec_detail = (rec_res.stderr or rec_res.stdout or "").strip() or detail
-                if rec_res.returncode == 0 and rec_wt_id:
+                if rec_res.returncode == 0 and rec_wt_id and rec_status == "complete":
                     self._cache_worktree_path(project, rec_wt_id, rec_payload)
                     return rec_wt_id
                 if rec_status == "terminal":
@@ -324,14 +359,19 @@ class WorktreesWorkspaceAuthority:
                         f"task={task_id!r} (rc={rec_res.returncode}): {rec_detail}",
                         worktree_id=rec_wt_id,
                     )
-                raise WorkspaceCreationPendingError(
-                    f"agent-worktrees creation remains pending for project={project!r} "
-                    f"task={task_id!r} (rc={rec_res.returncode}): {rec_detail}",
-                    worktree_id=rec_wt_id,
+                if rec_status == "pending" or (rec_res.returncode == 3 and rec_status is None):
+                    raise WorkspaceCreationPendingError(
+                        f"agent-worktrees creation remains pending for project={project!r} "
+                        f"task={task_id!r} (rc={rec_res.returncode}): {rec_detail}",
+                        worktree_id=rec_wt_id,
+                    )
+                raise WorkspaceAdapterError(
+                    f"agent-worktrees reconcile-pending failed for project={project!r} "
+                    f"task={task_id!r} (status={rec_status or 'unknown'}, rc={rec_res.returncode}): {rec_detail}"
                 )
             raise WorkspaceAdapterError(
                 f"agent-worktrees create failed for project={project!r} task={task_id!r} "
-                f"(rc={res.returncode}): {detail}"
+                f"(status={c_status or 'unknown'}, rc={res.returncode}): {detail}"
             )
         wt_id = _extract_worktree_id(payload)
         if not wt_id:
@@ -552,9 +592,11 @@ class WorktreesWorkspaceAuthority:
             if resolved == "":
                 return True
             return self.release_workspace(resolved, task_id=task_id, repo=repo)
+        if not self._supports_reconcile_pending(project):
+            return False
         res = self._runner(
             self._create_argv(project, dedup_key, reconcile_pending=True),
-            self._timeout_s,
+            self._reconcile_timeout_s,
         )
         payload = _extract_last_json_object(res.stdout or "")
         creation = payload.get("creation") if isinstance(payload, dict) else None
@@ -568,7 +610,11 @@ class WorktreesWorkspaceAuthority:
             and c_status == "complete"
         ):
             return self.release_workspace(wt_id, task_id=task_id, repo=repo)
-        if c_status in {"terminal", "not_found", "refused"}:
+        if (
+            isinstance(creation, dict)
+            and creation.get("version") == 1
+            and c_status in {"terminal", "not_found", "refused"}
+        ):
             return True
         return False
 

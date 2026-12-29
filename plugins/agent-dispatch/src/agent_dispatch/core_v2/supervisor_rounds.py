@@ -150,21 +150,41 @@ class _SupervisorRoundsMixin:
                 except Exception as exc:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
-            for ws_dk, tid, cleanup_repo in sup._store.list_workspace_key_cleanups_with_repo(
+            ws_key_entries = sup._store.list_workspace_key_cleanups_with_repo(
                 repo=sup._repo,
                 target=sup._scope_target,
                 machine=sup._machine,
                 labels=sup._labels,
                 reject_labels=sup._reject_labels,
                 allow_owner=sup._supervisor_id,
-            ):
+            )
+            active_keys = {ws_dk for ws_dk, _tid, _repo in ws_key_entries}
+            for stale_dk in list(sup._ws_key_cleanup_failures):
+                if stale_dk not in active_keys:
+                    sup._ws_key_cleanup_failures.pop(stale_dk, None)
+                    sup._ws_key_cleanup_next_retry.pop(stale_dk, None)
+            due_entries = sorted(
+                (e for e in ws_key_entries if ts >= sup._ws_key_cleanup_next_retry.get(e[0], 0.0)),
+                key=lambda e: e[0],
+            )
+            after_cursor = [e for e in due_entries if e[0] > sup._ws_key_cleanup_cursor]
+            ordered_due = after_cursor + [e for e in due_entries if e[0] <= sup._ws_key_cleanup_cursor]
+            for ws_dk, tid, cleanup_repo in ordered_due[: sup._ws_key_cleanup_max_per_cycle]:
+                sup._ws_key_cleanup_cursor = ws_dk
                 try:
                     if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
+                        sup._ws_key_cleanup_failures.pop(ws_dk, None)
+                        sup._ws_key_cleanup_next_retry.pop(ws_dk, None)
                         sup._store.complete_workspace_key_cleanup(ws_dk)
                         report.cleaned_attachments.append(tid)
+                        continue
                 except Exception as exc:
                     log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
                     report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
+                fails = sup._ws_key_cleanup_failures.get(ws_dk, 0) + 1
+                sup._ws_key_cleanup_failures[ws_dk] = fails
+                delay = min(300.0, sup._ws_key_cleanup_retry_base * (2 ** min(fails - 1, 5)))
+                sup._ws_key_cleanup_next_retry[ws_dk] = ts + delay
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""

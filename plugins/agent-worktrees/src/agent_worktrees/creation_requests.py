@@ -14,7 +14,45 @@ from typing import Any
 from . import app_footprint, config as cfg, creation_allocation, creation_replay, dispatch_cohort, tracking
 
 SCHEMA_VERSION = 1
+LOCK_PROTOCOL_VERSION = 1
 RECEIVING_IDENTITY_INDEX = "creations_receiving_identity"
+_EMPTY_SEED_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def capabilities() -> dict[str, Any]:
+    """Advertise create/reconcile CLI contract capabilities without side effects."""
+    return {
+        "schema": "agent-worktrees.create-capabilities.v1",
+        "version": 1,
+        "creation_journal_version": SCHEMA_VERSION,
+        "creator_lock_protocol": LOCK_PROTOCOL_VERSION,
+        "reconcile_pending": True,
+        "reconcile_pending_scopes": ["local"],
+    }
+
+
+def validate_create_cli_args(args: Any) -> dict[str, Any] | None:
+    """Validate --capabilities / --reconcile-pending preconditions before any routing or effects."""
+    if getattr(args, "capabilities", False):
+        forbidden = (
+            "creation_key", "reconcile_pending", "machine", "repo",
+            "creation_request_id", "bridge", "system", "no_owner",
+            "owner_ref", "seed", "no_pair", "bound_agent", "caller_worktree",
+        )
+        if any(getattr(args, field, None) for field in forbidden):
+            raise ValueError("create --capabilities accepts no target or effects")
+        return capabilities()
+    if getattr(args, "reconcile_pending", False):
+        key = getattr(args, "creation_key", None)
+        if not isinstance(key, str) or not key.strip():
+            raise CreationRequestFailure(
+                "invalid", "--reconcile-pending requires a non-empty --creation-key",
+            )
+        if getattr(args, "creation_request_id", None) is not None:
+            raise CreationRequestFailure(
+                "invalid", "--reconcile-pending cannot be combined with --creation-request-id",
+            )
+    return None
 
 
 class CreationRequestFailure(RuntimeError):
@@ -138,6 +176,10 @@ def _connection(path: Path) -> sqlite3.Connection:
         "json_extract(facts, '$.receiving_allocation.origin'), "
         "json_extract(worktree, '$.creation_nonce'))"
     )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS creation_leases ("
+        "key_digest TEXT PRIMARY KEY, lock_protocol INTEGER NOT NULL)"
+    )
     connection.commit()
     return connection
 
@@ -149,6 +191,135 @@ def _key_lock(records: Path, digest: str) -> tracking._RecordLock:
     return tracking._RecordLock(
         lock_dir / f"{digest}.yaml", blocking=False, require_sidecar=True,
     )
+
+
+def _check_facts_compatible(
+    original_facts: dict[str, Any],
+    requested_facts: dict[str, Any],
+    *,
+    validate_replay: Callable[[tracking.WorktreeRecord, dict[str, Any]], None] | None = None,
+) -> set[str]:
+    changed = {
+        key for key in original_facts.keys() | requested_facts.keys()
+        if key not in original_facts or key not in requested_facts or original_facts[key] != requested_facts[key]
+    }
+    if changed and not (
+        changed == {"worktree_root"} and validate_replay is not None
+        and all(
+            isinstance(value, str) and Path(value).is_absolute() and _canonical_path(value) == value
+            for value in (original_facts.get("worktree_root"), requested_facts.get("worktree_root"))
+        )
+    ):
+        raise CreationRequestFailure("conflict", "Creation key is already bound to different allocation facts")
+    return changed
+
+
+def _verify_pending_pair_ready(
+    config: cfg.Config,
+    record: tracking.WorktreeRecord,
+    original_facts: dict[str, Any],
+    reserved: dict[str, Any],
+) -> None:
+    from . import paired_allocation_location, paired_claims, repos as repos_mod, state_root
+
+    if record.pair_id and not record.pair_ref:
+        raise CreationRequestFailure(
+            "pending",
+            "Original allocation has incomplete paired companion setup; inspect before retrying",
+            reserved,
+        )
+    kind = original_facts.get("kind") or record.kind
+    no_pair = original_facts.get("no_pair")
+    if no_pair is True or kind not in paired_allocation_location.PAIRABLE_KINDS:
+        return
+    sidecar_exists = paired_allocation_location._path(config.repo_name, record.worktree_id).exists()
+    try:
+        resolved_root = state_root.resolve_state_root(config)
+    except Exception as exc:
+        if no_pair is False or sidecar_exists:
+            raise CreationRequestFailure(
+                "pending",
+                f"Cannot prove paired companion setup for pending allocation: {exc}",
+                reserved,
+            ) from exc
+        return
+    pair_required = sidecar_exists or bool(
+        resolved_root.requires_external and resolved_root.bound and resolved_root.path
+    )
+    if not pair_required:
+        return
+    if (
+        not record.pair_id
+        or not record.pair_ref
+        or record.pair_role != "harness"
+        or record.pair_kind not in ("worktree", "anchor")
+    ):
+        raise CreationRequestFailure(
+            "pending",
+            "Original allocation was interrupted before paired companion setup completed; inspect before retrying",
+            reserved,
+        )
+    entry = repos_mod.find_repo(resolved_root.repo) if resolved_root.repo else None
+    worktree_class = sidecar_exists or (
+        entry is not None and repos_mod.normalize_class(entry.repo_class) in ("worktree", "knowledge")
+    )
+    if worktree_class:
+        if record.pair_kind != "worktree":
+            raise CreationRequestFailure(
+                "pending",
+                "Original allocation lacks required worktree companion pairing; inspect before retrying",
+                reserved,
+            )
+        sibling = paired_claims.reciprocal_sibling(record)
+        if sibling is None or sibling.status in ("finalized", "archived"):
+            raise CreationRequestFailure(
+                "pending",
+                "Original allocation lacks durable reciprocal companion record; inspect before retrying",
+                reserved,
+            )
+
+
+def _verify_pending_seed_ready(
+    record_path: Path,
+    original_facts: dict[str, Any],
+    reserved: dict[str, Any],
+) -> None:
+    requested_sha = original_facts.get("seed_sha256")
+    requested_id = original_facts.get("pending_seed_id")
+    seed_requested = (
+        (isinstance(requested_sha, str) and requested_sha != _EMPTY_SEED_SHA256)
+        or (isinstance(requested_id, str) and bool(requested_id))
+    )
+    if not seed_requested:
+        return
+    from . import launch_seed_state
+
+    try:
+        staged = launch_seed_state.peek(record_path, read_only=True)
+    except (OSError, ValueError) as exc:
+        raise CreationRequestFailure(
+            "pending",
+            f"Cannot verify staged launch seed for pending allocation: {exc}",
+            reserved,
+        ) from exc
+    if staged is None or staged.kind != "new":
+        raise CreationRequestFailure(
+            "pending",
+            "Original allocation was interrupted before staging the requested launch seed; inspect before retrying",
+            reserved,
+        )
+    if isinstance(requested_sha, str) and hashlib.sha256(staged.text.encode()).hexdigest() != requested_sha:
+        raise CreationRequestFailure(
+            "pending",
+            "Staged launch seed does not match original creation intent; inspect before retrying",
+            reserved,
+        )
+    if isinstance(requested_id, str) and requested_id and staged.seed_id != requested_id:
+        raise CreationRequestFailure(
+            "pending",
+            "Staged launch seed identity does not match original creation intent; inspect before retrying",
+            reserved,
+        )
 
 
 def _owner_record(
@@ -285,69 +456,103 @@ def create(
     path = records.parent / "workspace-creation.sqlite3"
     digest = hashlib.sha256(key.encode()).hexdigest()
     encoded_facts = json.dumps(facts, sort_keys=True, separators=(",", ":"))
-    connection = _connection(path)
-    try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?",
-                (digest,),
-            ).fetchone()
-            retry_refused = (
-                row is not None and row[0] == SCHEMA_VERSION and row[1] == encoded_facts
-                and row[2] == "refused" and row[3] is None
-            )
-            if row is not None and not retry_refused:
-                try:
-                    return _replay(
-                        row, encoded_facts, records, config.repo_name, validate_record, validate_replay,
+    with _key_lock(records, digest) as live_lock:
+        if not live_lock.acquired:
+            existing = inspect_journal(path, key)
+            if existing is not None:
+                _check_facts_compatible(
+                    existing["facts"], json.loads(encoded_facts), validate_replay=validate_replay,
+                )
+                saved_wt = existing["worktree"]
+                if existing["status"] == "complete":
+                    saved_row = (
+                        SCHEMA_VERSION,
+                        json.dumps(existing["facts"], sort_keys=True, separators=(",", ":")),
+                        existing["status"],
+                        json.dumps(saved_wt, sort_keys=True) if saved_wt is not None else None,
                     )
-                except CreationRequestFailure as exc:
-                    if exc.status == "terminal":
-                        connection.execute(
-                            "UPDATE creations SET status='terminal' WHERE key_digest=?",
-                            (digest,),
-                        )
-                        connection.commit()
-                    raise
-            if retry_refused:
-                connection.execute(
-                    "UPDATE creations SET status='pending' WHERE key_digest=?",
-                    (digest,),
-                )
-            else:
-                connection.execute(
-                    "INSERT INTO creations "
-                    "(key_digest, version, facts, status, worktree) "
-                    "VALUES (?, ?, ?, 'pending', NULL)",
-                    (digest, SCHEMA_VERSION, encoded_facts),
-                )
-
-        def reserve(worktree: dict[str, Any]) -> None:
-            with connection:
-                changed = connection.execute(
-                    "UPDATE creations SET worktree=? WHERE key_digest=? AND status='pending' "
-                    "AND worktree IS NULL",
-                    (json.dumps(worktree, sort_keys=True), digest),
-                ).rowcount
-                if changed != 1:
-                    raise CreationRequestFailure("conflict", "Creation intent already has an allocation identity")
-
-        with _key_lock(records, digest) as live_lock:
-            if not live_lock.acquired:
+                    return _replay(
+                        saved_row, encoded_facts, records, config.repo_name,
+                        validate_record, validate_replay,
+                    )
+                if existing["status"] == "terminal":
+                    raise CreationRequestFailure(
+                        "terminal", "The original allocation is permanently terminal",
+                        saved_wt.get("worktree") if isinstance(saved_wt, dict) else None,
+                    )
                 raise CreationRequestFailure(
                     "pending",
                     "Creation is pending or interrupted; reconcile the original allocation, never create again",
+                    saved_wt if isinstance(saved_wt, dict) else None,
                 )
+            raise CreationRequestFailure(
+                "pending",
+                "Creation is pending or interrupted; reconcile the original allocation, never create again",
+            )
+        connection = _connection(path)
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT version, facts, status, worktree FROM creations WHERE key_digest=?",
+                    (digest,),
+                ).fetchone()
+                retry_refused = (
+                    row is not None and row[0] == SCHEMA_VERSION and row[1] == encoded_facts
+                    and row[2] == "refused" and row[3] is None
+                )
+                if row is not None and not retry_refused:
+                    try:
+                        return _replay(
+                            row, encoded_facts, records, config.repo_name, validate_record, validate_replay,
+                        )
+                    except CreationRequestFailure as exc:
+                        if exc.status == "terminal":
+                            connection.execute(
+                                "UPDATE creations SET status='terminal' WHERE key_digest=?",
+                                (digest,),
+                            )
+                            connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
+                            connection.commit()
+                        raise
+                if retry_refused:
+                    connection.execute(
+                        "UPDATE creations SET status='pending' WHERE key_digest=?",
+                        (digest,),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO creations "
+                        "(key_digest, version, facts, status, worktree) "
+                        "VALUES (?, ?, ?, 'pending', NULL)",
+                        (digest, SCHEMA_VERSION, encoded_facts),
+                    )
+                connection.execute(
+                    "INSERT OR REPLACE INTO creation_leases (key_digest, lock_protocol) VALUES (?, ?)",
+                    (digest, LOCK_PROTOCOL_VERSION),
+                )
+
+            def reserve(worktree: dict[str, Any]) -> None:
+                with connection:
+                    changed = connection.execute(
+                        "UPDATE creations SET worktree=? WHERE key_digest=? AND status='pending' "
+                        "AND worktree IS NULL",
+                        (json.dumps(worktree, sort_keys=True), digest),
+                    ).rowcount
+                    if changed != 1:
+                        raise CreationRequestFailure("conflict", "Creation intent already has an allocation identity")
+
             try:
                 result = allocate(reserve)
             except (RuntimeError, ValueError, OSError):
                 with connection:
-                    connection.execute(
+                    changed = connection.execute(
                         "UPDATE creations SET status='refused' WHERE key_digest=? "
                         "AND status='pending' AND worktree IS NULL",
                         (digest,),
-                    )
+                    ).rowcount
+                    if changed == 1:
+                        connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                 raise
             worktree = result["worktree"]
             record = _owner_record(worktree, records, config.repo_name)
@@ -376,12 +581,13 @@ def create(
                 ).rowcount
                 if changed != 1:
                     raise CreationRequestFailure("conflict", "Creation intent changed before completion")
+                connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
             return {
                 "worktree": worktree,
                 "creation": {"version": SCHEMA_VERSION, "status": "complete", "replayed": False},
             }
-    finally:
-        connection.close()
+        finally:
+            connection.close()
 
 
 def reconcile_pending(
@@ -440,6 +646,7 @@ def reconcile_pending(
                                 "UPDATE creations SET status='terminal' WHERE key_digest=?",
                                 (digest,),
                             )
+                            connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                             connection.commit()
                         raise
                 if status != "pending":
@@ -450,19 +657,20 @@ def reconcile_pending(
                     raise CreationRequestFailure("invalid", "Invalid retained creation facts") from exc
                 if not isinstance(original_facts, dict) or not isinstance(requested_facts, dict):
                     raise CreationRequestFailure("invalid", "Invalid retained creation facts")
-                changed = {
-                    k for k in original_facts.keys() | requested_facts.keys()
-                    if k not in original_facts or k not in requested_facts or original_facts[k] != requested_facts[k]
-                }
-                if saved_facts != encoded_facts and not (
-                    changed == {"worktree_root"} and validate_replay is not None
-                    and all(
-                        isinstance(v, str) and Path(v).is_absolute() and _canonical_path(v) == v
-                        for v in (original_facts.get("worktree_root"), requested_facts.get("worktree_root"))
-                    )
-                ):
-                    raise CreationRequestFailure("conflict", "Creation key is already bound to different allocation facts")
+                changed = _check_facts_compatible(
+                    original_facts, requested_facts, validate_replay=validate_replay,
+                )
                 reserved = json.loads(saved_worktree) if saved_worktree is not None else None
+                lease_row = connection.execute(
+                    "SELECT lock_protocol FROM creation_leases WHERE key_digest=?",
+                    (digest,),
+                ).fetchone()
+                if lease_row is None or lease_row[0] != LOCK_PROTOCOL_VERSION:
+                    raise CreationRequestFailure(
+                        "pending",
+                        "Original creation predates creator-lease locking; cannot prove creator inactivity safely",
+                        reserved if isinstance(reserved, dict) else None,
+                    )
                 if (
                     not isinstance(reserved, dict)
                     or any(
@@ -478,6 +686,18 @@ def reconcile_pending(
                         "Original creation was interrupted before recording an allocation identity; inspect before retrying",
                         reserved if isinstance(reserved, dict) else None,
                     )
+                if changed == {"worktree_root"} and (
+                    not isinstance(original_facts.get("worktree_root"), str)
+                    or original_facts["worktree_root"] != _canonical_path(str(Path(reserved["path"]).parent))
+                ):
+                    raise CreationRequestFailure("conflict", "Original creation root has no retained allocation proof", reserved)
+                reserved_nonce = reserved.get("creation_nonce")
+                if not isinstance(reserved_nonce, str) or not reserved_nonce:
+                    raise CreationRequestFailure(
+                        "pending",
+                        "Original creation lacks a retained creation nonce; cannot verify allocation identity safely",
+                        reserved,
+                    )
                 record_path = records / f"{reserved['id']}.yaml"
                 if record_path.is_symlink() or record_path.resolve().parent != records.resolve():
                     raise CreationRequestFailure("conflict", "The original allocation's ledger is redirected", reserved)
@@ -488,39 +708,71 @@ def reconcile_pending(
                         reserved,
                     )
                 record = tracking.load_record(record_path)
+                if (
+                    record.worktree_id != reserved["id"]
+                    or record.repo != reserved["repo"]
+                    or record.branch != reserved["branch"]
+                    or _canonical_path(record.worktree_path) != _canonical_path(reserved["path"])
+                ):
+                    raise CreationRequestFailure("conflict", "The original allocation's owner identity changed", reserved)
+                if not record.creation_nonce:
+                    raise CreationRequestFailure("pending", "The allocation has no authoritative creation nonce", reserved)
+                if record.creation_nonce != reserved_nonce:
+                    raise CreationRequestFailure("conflict", "The original allocation was replaced", reserved)
+                try:
+                    creation_allocation.require_result_identity(record, reserved)
+                except ValueError as exc:
+                    raise CreationRequestFailure("conflict", str(exc), reserved) from exc
+                dispatch_cohort.require_record(record, requested_facts)
+                if (
+                    requested_facts.get("kind") == "bridge"
+                    and record.caller_worktree != requested_facts.get("caller_worktree")
+                ):
+                    raise CreationRequestFailure("conflict", "The original allocation's caller worktree differs", reserved)
+                canonical_wt = {
+                    "id": record.worktree_id,
+                    "repo": record.repo,
+                    "branch": record.branch,
+                    "path": record.worktree_path,
+                }
                 if record.status in ("finalized", "archived"):
+                    terminal_receipt = {
+                        "worktree": canonical_wt,
+                        "creation_nonce": record.creation_nonce,
+                        "record_identity": creation_allocation.record_evidence(record),
+                        **({"execution_origin": creation_replay.execution_origin(config)}
+                           if validate_replay is not None else {}),
+                    }
                     connection.execute(
-                        "UPDATE creations SET status='terminal' WHERE key_digest=?",
-                        (digest,),
+                        "UPDATE creations SET status='terminal', worktree=? WHERE key_digest=? AND status='pending'",
+                        (json.dumps(terminal_receipt, sort_keys=True), digest),
                     )
+                    connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
                     connection.commit()
                     raise CreationRequestFailure(
-                        "terminal", "The original allocation was removed or retired", reserved,
+                        "terminal", "The original allocation was removed or retired", canonical_wt,
                     )
-                if not Path(record.worktree_path).is_dir():
+                try:
+                    checkout = Path(record.worktree_path).stat()
+                except FileNotFoundError:
+                    checkout = None
+                if checkout is None or not stat.S_ISDIR(checkout.st_mode):
                     raise CreationRequestFailure(
                         "pending",
                         "Original allocation checkout is missing while tracking record is active; inspect before retrying",
                         reserved,
                     )
-                if reserved.get("creation_nonce") and record.creation_nonce != reserved.get("creation_nonce"):
-                    raise CreationRequestFailure("conflict", "The original allocation was replaced", reserved)
-                if original_facts.get("no_pair") is False and record.pair_id and not record.pair_ref:
+                if original_facts.get("receiving_allocation") is not None and not isinstance(
+                    reserved.get("receiving_ready"), dict
+                ):
                     raise CreationRequestFailure(
                         "pending",
-                        "Original allocation has incomplete paired companion setup; inspect before retrying",
+                        "Original receiving allocation has not checkpointed tail readiness; inspect before retrying",
                         reserved,
                     )
+                _verify_pending_pair_ready(config, record, original_facts, reserved)
+                _verify_pending_seed_ready(record_path, original_facts, reserved)
                 verified = _owner_record(reserved, records, config.repo_name)
-                dispatch_cohort.require_record(verified, requested_facts)
-                if validate_record is not None:
-                    validate_record(verified)
-                canonical_wt = {
-                    "id": verified.worktree_id,
-                    "repo": verified.repo,
-                    "branch": verified.branch,
-                    "path": verified.worktree_path,
-                }
                 receipt = {
                     "worktree": canonical_wt,
                     "creation_nonce": verified.creation_nonce,
@@ -528,6 +780,10 @@ def reconcile_pending(
                     **({"execution_origin": creation_replay.execution_origin(config)}
                        if validate_replay is not None else {}),
                 }
+                if validate_replay is not None:
+                    validate_replay(verified, receipt)
+                elif validate_record is not None:
+                    validate_record(verified)
                 updated = connection.execute(
                     "UPDATE creations SET status='complete', worktree=? "
                     "WHERE key_digest=? AND status='pending'",
@@ -535,6 +791,7 @@ def reconcile_pending(
                 ).rowcount
                 if updated != 1:
                     raise CreationRequestFailure("conflict", "Creation intent changed during reconciliation", reserved)
+                connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
             return {
                 "worktree": canonical_wt,
                 "creation": {

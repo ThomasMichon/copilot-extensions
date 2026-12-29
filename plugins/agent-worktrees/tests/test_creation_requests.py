@@ -586,8 +586,13 @@ def test_reconcile_pending_recovers_durable_interrupted_creation_without_realloc
     """Interrupted creation whose checkout & tracking YAML exist reconciles to complete with original identity."""
     config, facts, allocate, calls, _ = allocation
 
+    def reserve_with_nonce(reserve: Reserve) -> Callable[[dict[str, Any]], None]:
+        def _wrap(wt: dict[str, Any]) -> None:
+            reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"})
+        return _wrap
+
     def interrupted_after_record(reserve: Reserve) -> NoReturn:
-        allocate(reserve)
+        allocate(reserve_with_nonce(reserve))
         raise OSError("caller timed out before completion commit")
 
     with pytest.raises(OSError, match="timed out"):
@@ -598,7 +603,7 @@ def test_reconcile_pending_recovers_durable_interrupted_creation_without_realloc
     with pytest.raises(requests.CreationRequestFailure) as pending_exc:
         requests.create(config, "logical:interrupted", facts, allocate)
     assert pending_exc.value.status == "pending"
-    assert pending_exc.value.worktree == calls[0]
+    assert pending_exc.value.worktree is not None and pending_exc.value.worktree["id"] == calls[0]["id"]
 
     # Explicit owner-native reconcile promotes the exact original allocation to complete without reallocating.
     reconciled = requests.reconcile_pending(config, "logical:interrupted", facts)
@@ -620,7 +625,7 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     allocation: Allocation,
 ) -> None:
     """reconcile_pending never takes over a live creator, never infers terminal from absent paths,
-    and transitions authoritatively finalized records to terminal."""
+    and transitions authoritatively finalized records to terminal with nested receipt preservation."""
     config, facts, allocate, calls, records = allocation
     entered, release = Event(), Event()
 
@@ -653,13 +658,14 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     assert no_id_exc.value.status == "pending"
     assert no_id_exc.value.worktree is None
 
-    # Interrupted after reserving identity but before tracking YAML exists -> explicit pending uncertainty.
+    # Interrupted after reserving identity (with nonce) but before tracking YAML exists -> pending uncertainty.
     def crash_before_record(reserve: Reserve) -> NoReturn:
         reserve({
             "id": "no-yaml-1",
             "repo": "worker",
             "path": str(records.parent / "missing-checkout"),
             "branch": "worktree/no-yaml-1",
+            "creation_nonce": "nonce-no-yaml-1",
         })
         raise BaseException("simulated kill before yaml")
 
@@ -670,9 +676,9 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     assert no_yaml_exc.value.status == "pending"
     assert no_yaml_exc.value.worktree is not None and no_yaml_exc.value.worktree["id"] == "no-yaml-1"
 
-    # Interrupted after record written, then authoritatively finalized -> transitions to terminal.
+    # Interrupted after record written (with nonce), then authoritatively finalized -> terminal with nested receipt.
     def interrupt_then_finalize(reserve: Reserve) -> NoReturn:
-        allocate(reserve)
+        allocate(lambda wt: reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"}))
         raise OSError("lost completion")
 
     with pytest.raises(OSError, match="lost completion"):
@@ -687,6 +693,17 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     assert term_exc.value.status == "terminal"
     assert term_exc.value.worktree == term_wt
 
+    # Repeated terminal responses via BOTH create() and reconcile_pending() preserve the worktree ID!
+    repeat_calls: tuple[Callable[[], dict[str, Any]], ...] = (
+        lambda: requests.create(config, "logical:term", facts, allocate),
+        lambda: requests.reconcile_pending(config, "logical:term", facts),
+    )
+    for fn in repeat_calls:
+        with pytest.raises(requests.CreationRequestFailure) as repeat_exc:
+            fn()
+        assert repeat_exc.value.status == "terminal"
+        assert repeat_exc.value.worktree == term_wt
+
     # Changed facts -> conflict; unknown key -> not_found.
     with pytest.raises(requests.CreationRequestFailure) as conflict_exc:
         requests.reconcile_pending(config, "logical:no-yaml", {**facts, "extra": "changed"})
@@ -694,3 +711,294 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     with pytest.raises(requests.CreationRequestFailure) as missing_exc:
         requests.reconcile_pending(config, "logical:never-existed", facts)
     assert missing_exc.value.status == "not_found"
+
+
+@pytest.mark.guard
+def test_create_lock_interleaving_never_leaves_unrecoverable_pending_row(
+    allocation: Allocation,
+) -> None:
+    """Acquiring creator lease before committing pending prevents reconciler-first interleaving
+    from stranding a ('pending', NULL) row."""
+    import hashlib
+
+    config, facts, allocate, calls, records = allocation
+    key = "logical:interleave"
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    entered, release = Event(), Event()
+
+    def hold_lease() -> None:
+        with requests._key_lock(records, digest) as held:
+            assert held.acquired
+            entered.set()
+            assert release.wait(5)
+
+    # Hold the creator lease on another thread (simulating a reconciler taking _key_lock first).
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(hold_lease)
+        assert entered.wait(5)
+        try:
+            with pytest.raises(requests.CreationRequestFailure) as caught:
+                requests.create(config, key, facts, allocate)
+            assert caught.value.status == "pending"
+        finally:
+            release.set()
+        fut.result()
+    assert calls == []
+    # No orphaned ('pending', NULL) row was committed while the lease was unavailable!
+    assert requests.inspect(config, key) is None
+
+    # Once the lease is free, create allocates normally on the same key.
+    created = requests.create(config, key, facts, allocate)
+    assert created["creation"]["status"] == "complete"
+    assert len(calls) == 1
+
+
+@pytest.mark.guard
+def test_reconcile_pending_refuses_legacy_unleased_missing_nonce_and_replaced_records(
+    allocation: Allocation,
+) -> None:
+    """Old-creator/new-reconciler direction, missing-nonce reservations, and replaced (even finalized)
+    records must never be falsely promoted or marked terminal."""
+    import hashlib
+
+    config, facts, allocate, calls, records = allocation
+    encoded_facts = json.dumps(facts, sort_keys=True, separators=(",", ":"))
+    journal = records.parent / "workspace-creation.sqlite3"
+
+    # 1. Old creator (no creation_leases row) -> free lock does NOT prove inactivity -> stays pending!
+    old_wt = {
+        "id": "legacy-wt-1", "repo": "worker",
+        "path": str(records.parent / "legacy-checkout-1"),
+        "branch": "worktree/legacy-wt-1", "creation_nonce": "nonce-legacy-1",
+    }
+    Path(old_wt["path"]).mkdir()
+    (records / "legacy-wt-1.yaml").write_text(json.dumps({
+        "worktree_id": "legacy-wt-1", "repo": "worker", "worktree_path": old_wt["path"],
+        "branch": old_wt["branch"], "status": "active", "creation_nonce": "nonce-legacy-1",
+    }))
+    conn = requests._connection(journal)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO creations (key_digest, version, facts, status, worktree) VALUES (?, 1, ?, 'pending', ?)",
+                (hashlib.sha256(b"logical:old-creator").hexdigest(), encoded_facts, json.dumps(old_wt)),
+            )
+    finally:
+        conn.close()
+    with pytest.raises(requests.CreationRequestFailure) as legacy_exc:
+        requests.reconcile_pending(config, "logical:old-creator", facts)
+    assert legacy_exc.value.status == "pending"
+
+    # 2. Missing creation_nonce in pending reservation -> stays pending (never adopts record)!
+    def interrupt_no_nonce(reserve: Reserve) -> NoReturn:
+        allocate(reserve)  # allocation fixture omits creation_nonce from reserved dict
+        raise OSError("lost before complete")
+
+    with pytest.raises(OSError):
+        requests.create(config, "logical:no-nonce", facts, interrupt_no_nonce)
+    with pytest.raises(requests.CreationRequestFailure) as no_nonce_exc:
+        requests.reconcile_pending(config, "logical:no-nonce", facts)
+    assert no_nonce_exc.value.status == "pending"
+
+    # 3. Replaced record (even if finalized!) -> conflict, NEVER terminal!
+    def interrupt_with_nonce(reserve: Reserve) -> NoReturn:
+        allocate(lambda wt: reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"}))
+        raise OSError("lost before complete")
+
+    with pytest.raises(OSError):
+        requests.create(config, "logical:replaced-finalized", facts, interrupt_with_nonce)
+    rep_wt = calls[-1]
+    rep_path = records / f"{rep_wt['id']}.yaml"
+    rep_data = json.loads(rep_path.read_text())
+    rep_data["creation_nonce"] = "different-replacement-nonce"
+    rep_data["status"] = "finalized"
+    rep_path.write_text(json.dumps(rep_data))
+    with pytest.raises(requests.CreationRequestFailure) as rep_exc:
+        requests.reconcile_pending(config, "logical:replaced-finalized", facts)
+    assert rep_exc.value.status == "conflict"
+
+    # 4. Identity mismatch (changed branch/path) on a finalized record -> conflict, NEVER terminal!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:mismatched-finalized", facts, interrupt_with_nonce)
+    mis_wt = calls[-1]
+    mis_path = records / f"{mis_wt['id']}.yaml"
+    mis_data = json.loads(mis_path.read_text())
+    mis_data["branch"] = "worktree/other-branch"
+    mis_data["status"] = "finalized"
+    mis_path.write_text(json.dumps(mis_data))
+    with pytest.raises(requests.CreationRequestFailure) as mis_exc:
+        requests.reconcile_pending(config, "logical:mismatched-finalized", facts)
+    assert mis_exc.value.status == "conflict"
+
+
+@pytest.mark.guard
+def test_reconcile_pending_requires_pair_and_seed_completion_before_promotion(
+    allocation: Allocation, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interrupted creation before companion pairing or --seed staging stays pending until proven."""
+    import hashlib
+    from agent_worktrees import launch_seed_state, state_root
+
+    config, base_facts, allocate, calls, records = allocation
+
+    # 1. Required pairing interrupted after create_new_record() before _complete_created_pair() -> pending!
+    pair_facts = {**base_facts, "kind": "session", "no_pair": False}
+
+    def interrupt_before_pair(reserve: Reserve) -> NoReturn:
+        allocate(lambda wt: reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"}))
+        raise OSError("interrupted before pairing")
+
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent / "knowledge-anchor"),
+            source="knowledge_repo",
+            repo="knowledge",
+            stateless=True,
+            requires_external=True,
+            bound=True,
+        ),
+    )
+    with pytest.raises(OSError):
+        requests.create(config, "logical:pair-gap", pair_facts, interrupt_before_pair)
+    with pytest.raises(requests.CreationRequestFailure) as pair_exc:
+        requests.reconcile_pending(config, "logical:pair-gap", pair_facts)
+    assert pair_exc.value.status == "pending"
+    assert "paired companion" in str(pair_exc.value)
+
+    # Restore non-external state root for seed test.
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent), source="launch_repo", repo="worker",
+            stateless=False, requires_external=False, bound=True,
+        ),
+    )
+
+    # 2. Requested --seed interrupted after create_new_record() before launch_seed_state.stage() -> pending!
+    seed_text = "start review task"
+    seed_facts = {
+        **base_facts,
+        "kind": "session",
+        "no_pair": True,
+        "seed_sha256": hashlib.sha256(seed_text.encode()).hexdigest(),
+        "pending_seed_id": "seed-123",
+    }
+    with pytest.raises(OSError):
+        requests.create(config, "logical:seed-gap", seed_facts, interrupt_before_pair)
+    seed_wt = calls[-1]
+    seed_record_path = records / f"{seed_wt['id']}.yaml"
+    with pytest.raises(requests.CreationRequestFailure) as seed_exc:
+        requests.reconcile_pending(config, "logical:seed-gap", seed_facts)
+    assert seed_exc.value.status == "pending"
+    assert "launch seed" in str(seed_exc.value)
+
+    # Once matching seed is durably staged, reconcile_pending promotes cleanly!
+    launch_seed_state._write(
+        seed_record_path,
+        launch_seed_state.LaunchSeed(seed_id="seed-123", kind="new", text=seed_text, revision=1),
+    )
+    reconciled = requests.reconcile_pending(config, "logical:seed-gap", seed_facts)
+    assert reconciled["worktree"] == seed_wt
+    assert reconciled["creation"]["reconciled"] is True
+
+
+@pytest.mark.guard
+def test_cli_reconcile_pending_requires_key_forwards_local_repo_rejects_remote_and_advertises_capabilities(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    """Verify CLI guardrails: no-key refusal with zero effects, local --repo forwarding,
+    remote --machine rejection before effects, and --capabilities advertisement."""
+    import agent_worktrees.__main__ as main
+    from agent_worktrees import create_destination, execution_spaces, worktree_ops_cli
+
+    called: list[Any] = []
+
+    def _record_core(*a: Any, **kw: Any) -> dict[str, Any]:
+        called.append((a, kw))
+        return {}
+
+    monkeypatch.setattr(main, "_create_worktree_core", _record_core)
+
+    # 1. create --no-owner --reconcile-pending (missing --creation-key) refuses BEFORE routing/effects!
+    args_no_key = main.build_parser().parse_args(["create", "--no-owner", "--reconcile-pending", "--json"])
+    assert worktree_ops_cli.cmd_create(args_no_key) == 1
+    out = json.loads(capfd.readouterr().out)
+    assert out["creation"]["status"] == "invalid"
+    assert called == []
+
+    # Direct _create_worktree_core(..., reconcile_pending=True) without creation_key also refuses before effects!
+    config = cfg.Config(srcroot=str(tmp_path), machine="test", platform=detect_platform(), repo_name="worker")
+    with pytest.raises(requests.CreationRequestFailure) as core_exc:
+        worktree_creation._create_worktree_core(config, reconcile_pending=True)
+    assert core_exc.value.status == "invalid"
+
+    # 2. create --capabilities advertises reconcile_pending support without side effects.
+    args_cap = main.build_parser().parse_args(["create", "--capabilities"])
+    assert worktree_ops_cli.cmd_create(args_cap) == 0
+    cap_out = json.loads(capfd.readouterr().out)
+    assert cap_out["schema"] == "agent-worktrees.create-capabilities.v1"
+    assert cap_out["reconcile_pending"] is True
+    assert called == []
+
+    # 3. Local --repo forwards reconcile_pending=True through create_destination.create()!
+    local_received: dict[str, Any] = {}
+    monkeypatch.setattr(
+        create_destination, "_origin",
+        lambda _cwd, _owner, **_kw: ("worker", config, None),
+    )
+    monkeypatch.setattr(
+        create_destination, "_target",
+        lambda _cfg, _mach, proj: {"machine": "local-box", "project": proj},
+    )
+    monkeypatch.setattr(
+        execution_spaces, "current_execution_context",
+        lambda _cfg: SimpleNamespace(execution_machine="local-box"),
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **kw: config)
+    monkeypatch.setattr(cfg, "set_active_project", lambda _p: None)
+    args_local_repo = main.build_parser().parse_args([
+        "create", "--repo", "worker", "--no-owner",
+        "--creation-key", "logical:local-repo", "--reconcile-pending", "--json",
+    ])
+
+    def _capture_local(_cfg: Any, **kw: Any) -> dict[str, Any]:
+        local_received.update(kw)
+        return {"worktree": {"id": "wt-1"}}
+
+    create_destination.create(
+        args_local_repo, owner_ref=None, dispatch_attempt=None, invocation_cwd=tmp_path,
+        create_local=_capture_local,
+    )
+    assert local_received["reconcile_pending"] is True
+    assert local_received["creation_key"] == "logical:local-repo"
+
+    # 4. Remote --machine with --reconcile-pending rejects with unsupported BEFORE any remote/origin effects!
+    remote_effects: list[str] = []
+
+    def _record_remote(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        remote_effects.append("remote_create")
+        return {}
+
+    def _record_local(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        remote_effects.append("local_create")
+        return {}
+
+    monkeypatch.setattr(
+        create_destination, "_target",
+        lambda _cfg, _mach, proj: {"machine": "remote-box", "project": proj},
+    )
+    monkeypatch.setattr(create_destination, "_remote_create", _record_remote)
+    args_remote = main.build_parser().parse_args([
+        "create", "--machine", "remote-box", "--repo", "worker",
+        "--creation-key", "logical:remote-rec", "--reconcile-pending", "--json",
+    ])
+    with pytest.raises(requests.CreationRequestFailure) as remote_exc:
+        create_destination.create(
+            args_remote, owner_ref=None, dispatch_attempt=None, invocation_cwd=tmp_path,
+            create_local=_record_local,
+        )
+    assert remote_exc.value.status == "unsupported"
+    assert remote_effects == []
