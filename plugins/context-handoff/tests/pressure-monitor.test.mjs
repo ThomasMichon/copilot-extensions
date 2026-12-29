@@ -813,3 +813,92 @@ test("first tools_updated establishing an unseeded model invalidates prior unkno
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("post-switch gate requires freshness for every changed provenance field (partial tags and old-tier assistant.usage)", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    // Same-model tier switch: default -> long_context.
+    await emit("session.model_change", {
+      previousModel: "model-a",
+      newModel: "model-a",
+      previousContextTier: "default",
+      contextTier: "long_context",
+    });
+
+    // Delayed usage tagged ONLY with the unchanged model must stay gated.
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5, model: "model-a" });
+    // Delayed assistant.usage with unchanged model and explicitly old tier must NOT clear the gate.
+    await emit("assistant.usage", { model: "model-a", contextTier: "default", inputTokens: 750 });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "model-only tag and old-tier assistant.usage must not bypass tier-switch gate");
+    assert.equal(state.tokenLimit, 0);
+
+    // Matching tier tag satisfies the tier-switch gate.
+    await emit("session.usage_info", { currentTokens: 300, tokenLimit: 1000, messagesLength: 6, contextTier: "long_context" });
+    assert.equal(state.currentTokens, 300);
+
+    // Now switch model with unchanged tier: model-a long_context -> model-b long_context.
+    await emit("session.model_change", {
+      previousModel: "model-a",
+      newModel: "model-b",
+      contextTier: "long_context",
+    });
+    // Delayed usage tagged ONLY with the unchanged tier must stay gated.
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 7, contextTier: "long_context" });
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "tier-only tag must not bypass model-switch gate");
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("session.idle does not emit stale hard nudge while a newer low-usage candidate awaits model.getCurrent()", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    let holdSecondModelRpc = false;
+    let secondRpcEntered;
+    let releaseSecondRpc;
+    const enteredPromise = new Promise((resolve) => { secondRpcEntered = resolve; });
+    const releasePromise = new Promise((resolve) => { releaseSecondRpc = resolve; });
+
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => {
+        if (holdSecondModelRpc) {
+          holdSecondModelRpc = false;
+          secondRpcEntered();
+          await releasePromise;
+        }
+        return { modelId: "model-a", contextTier: "default" };
+      },
+    });
+
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    // Commit a 75% sample that queues pendingNudge = "hard".
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    // Start a newer 35% candidate and hold its model.getCurrent() RPC open.
+    holdSecondModelRpc = true;
+    const newerLow = emit("session.usage_info", { currentTokens: 350, tokenLimit: 1000, messagesLength: 6 });
+    await enteredPromise;
+
+    // Fire session.idle while newerLow is still uncommitted: must NOT emit stale 75% nudge!
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "idle must not emit stale hard nudge while newer candidate awaits RPC");
+
+    releaseSecondRpc();
+    await newerLow;
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "after newer 35% candidate commits, stale hard nudge is dropped");
+    assert.equal(state.currentTokens, 350);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

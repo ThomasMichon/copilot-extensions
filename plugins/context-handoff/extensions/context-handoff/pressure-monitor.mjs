@@ -311,8 +311,19 @@ export function createPressureMonitor({
     );
   }
 
-  function invalidateUsageForModelSwitch(nextModel, nextTier) {
-    const modelChanged = Boolean(nextModel && nextModel !== activeModel);
+  function matchesPostSwitchFreshness(eventModel, eventTier) {
+    if (!awaitingPostSwitchAccounting) return true;
+    if (eventModel && activeModel && eventModel !== activeModel) return false;
+    if (eventTier && activeContextTier && eventTier !== activeContextTier) return false;
+    const { changedModel, changedTier } = awaitingPostSwitchAccounting;
+    if (changedModel && (!eventModel || (activeModel && eventModel !== activeModel))) return false;
+    if (changedTier && (!eventTier || (activeContextTier && eventTier !== activeContextTier))) return false;
+    return Boolean(eventModel || eventTier);
+  }
+
+  function invalidateUsageForModelSwitch(nextModel, nextTier, { modelChanged = null, tierChanged = null } = {}) {
+    const resolvedModelChanged = modelChanged ?? Boolean(nextModel && nextModel !== activeModel);
+    const resolvedTierChanged = tierChanged ?? Boolean(nextTier && nextTier !== activeContextTier);
     const previousLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
     const currentLimit = state.tokenLimit > 0
       ? state.tokenLimit
@@ -320,10 +331,12 @@ export function createPressureMonitor({
         ? latestCandidateSample.event.data.tokenLimit
         : null);
     if (currentLimit !== null) previousLimits.add(currentLimit);
+    const nextChangedModel = Boolean(awaitingPostSwitchAccounting?.changedModel || resolvedModelChanged);
+    const nextChangedTier = Boolean(awaitingPostSwitchAccounting?.changedTier || resolvedTierChanged);
     if (nextModel) activeModel = nextModel;
     if (nextTier) {
       activeContextTier = nextTier;
-    } else if (modelChanged) {
+    } else if (resolvedModelChanged) {
       activeContextTier = null;
     }
 
@@ -335,7 +348,11 @@ export function createPressureMonitor({
     usageRetryTimer = null;
     pendingNudge = null;
     awaitingPostSwitchAccounting = previousLimits.size > 0
-      ? { previousTokenLimits: previousLimits }
+      ? {
+        previousTokenLimits: previousLimits,
+        changedModel: nextChangedModel || !nextChangedTier,
+        changedTier: nextChangedTier,
+      }
       : null;
 
     if (!state.handoffGenerated && !state.forceTriggered) {
@@ -388,7 +405,7 @@ export function createPressureMonitor({
       );
 
     if (modelChanged || tierChanged) {
-      invalidateUsageForModelSwitch(nextModel, nextTier);
+      invalidateUsageForModelSwitch(nextModel, nextTier, { modelChanged, tierChanged });
       return true;
     }
 
@@ -746,10 +763,7 @@ export function createPressureMonitor({
     const hasModelRpc = typeof getSession()?.rpc?.model?.getCurrent === "function";
 
     if (!retrySample && awaitingPostSwitchAccounting) {
-      const explicitMatchesActive = Boolean(
-        (eventModel && (!activeModel || eventModel === activeModel)) ||
-        (eventTier && (!activeContextTier || eventTier === activeContextTier)),
-      );
+      const explicitMatchesActive = matchesPostSwitchFreshness(eventModel, eventTier);
       const limitChangedFromPreSwitch =
         Number.isFinite(d.tokenLimit) &&
         d.tokenLimit > 0 &&
@@ -1066,6 +1080,12 @@ export function createPressureMonitor({
         }
       }
       if (!pendingNudge) return;
+      if (
+        latestCandidateSample &&
+        (!latestAcceptedSample || latestCandidateSample.id > latestAcceptedSample.id)
+      ) {
+        return;
+      }
       revalidatePendingNudge();
       if (!pendingNudge) return;
       if (currentOverride().paused) {
@@ -1075,13 +1095,16 @@ export function createPressureMonitor({
       const revision = state.windowRevision;
       const settings = liveSettingsRevision;
       const sampleAtStart = latestAcceptedSample;
+      const candidateAtStart = latestCandidateSample;
       const observation = await observeNativeContext(true);
       await handoffConfigPromise;
       const liveModel = await readCurrentModelSnapshot();
       if (
         revision !== state.windowRevision ||
         settings !== liveSettingsRevision ||
-        latestAcceptedSample?.id !== sampleAtStart?.id
+        latestAcceptedSample?.id !== sampleAtStart?.id ||
+        latestCandidateSample?.id !== candidateAtStart?.id ||
+        (latestCandidateSample && (!latestAcceptedSample || latestCandidateSample.id > latestAcceptedSample.id))
       ) {
         return;
       }
@@ -1131,8 +1154,9 @@ export function createPressureMonitor({
       const usage = fusionPhaseUsage(d);
       if (awaitingPostSwitchAccounting) {
         if (usage) return;
-        const callModel = d && typeof d === "object" ? cleanString(d.model) : null;
-        if (activeModel && callModel === activeModel) {
+        const callModel = extractEventModel(d);
+        const callTier = extractEventContextTier(d);
+        if (matchesPostSwitchFreshness(callModel, callTier)) {
           awaitingPostSwitchAccounting = null;
         }
         return;
