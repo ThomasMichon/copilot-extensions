@@ -130,8 +130,9 @@ class SyncProcessOutput:
     or process results; pipes and other potentially blocking sinks are refused.
     Archival or explicit ``presentation_best_effort`` mode never holds capture
     behind presentation; incomplete delivery sets ``presentation_incomplete``.
-    ``diagnostic_prefix`` retains at most 4096 bytes per channel in memory
-    before forwarding, even when presentation fails. The caller owns redaction.
+    ``diagnostic_prefix`` retains the first 4096 bytes per channel and the
+    last 4096 bytes of stderr before forwarding, even when presentation fails.
+    The caller owns redaction.
     """
 
     def __init__(
@@ -200,6 +201,8 @@ class SyncProcessOutput:
         self._diagnostic_prefix = (
             {"stdout": bytearray(), "stderr": bytearray()} if diagnostic_prefix else {}
         )
+        self._diagnostic_stderr_tail = bytearray()
+        self._diagnostic_stderr_truncated = False
         self._last_output = time.monotonic()
         self._has_output = False
         self._lock = threading.Lock()
@@ -297,6 +300,13 @@ class SyncProcessOutput:
                         prefix = self._diagnostic_prefix.get(name)
                         if prefix is not None and len(prefix) < 4096:
                             prefix.extend(chunk[:4096 - len(prefix)])
+                        if prefix is not None and name == "stderr":
+                            tail = self._diagnostic_stderr_tail
+                            overflow = len(tail) + len(chunk) - 4096
+                            if overflow > 0:
+                                self._diagnostic_stderr_truncated = True
+                                del tail[:overflow]
+                            tail.extend(chunk[-4096:])
                         if self._best_effort and (self._capture or self.on_output is not None):
                             self._output[name].extend(chunk)
                     if self._best_effort:
@@ -320,6 +330,14 @@ class SyncProcessOutput:
                 name: bytes(prefix[:prefix.rfind(b"\n") + 1])
                 for name, prefix in self._diagnostic_prefix.items()
             }
+
+    def diagnostic_stderr_tail(self) -> bytes:
+        """Return the bounded tail with its leading fragment for caller redaction."""
+        with self._lock:
+            if not self._diagnostic_stderr_truncated:
+                return b""
+            tail = self._diagnostic_stderr_tail
+            return bytes(tail[:tail.rfind(b"\n") + 1])
 
     def _archive(self, name: str, chunk: bytes) -> None:
         descriptor = self._archive_fds.get(name)

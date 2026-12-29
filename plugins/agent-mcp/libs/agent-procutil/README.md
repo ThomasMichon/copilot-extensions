@@ -1858,6 +1858,8 @@ custody covers the complete import closure rather than just one entry script.
 The archive contains only canonical `.py` files, not bytecode or native code;
 `tools/sync-versioned-runtime.py --only-installer-instances` publishes it beside
 the source-only installer adapters with non-group-writable permissions.
+The asynchronous foreground API ships in the installed wheel, not this
+bootstrap archive.
 
 The PowerShell facade accepts `-RuntimeRoot` and `-Terminate` (default `$false`).
 Bash accepts `reconcile_daemon_instances <limit> <seconds> <registry-root>
