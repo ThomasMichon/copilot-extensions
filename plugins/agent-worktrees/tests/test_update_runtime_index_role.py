@@ -392,3 +392,43 @@ def test_preflight_inprocess_enforces_positive_deadlines_during_reader_hashing_a
         environment={},
         deadline_s=0.30,
     ) is False
+
+    # 4. Blocking FIFO opened by an activation reader fails closed immediately (no hang).
+    import os
+    import stat
+
+    fifo_path = tmp_path / "blocked.fifo"
+    reader_script = tmp_path / "read_fifo.py"
+    reader_script.write_text(
+        f"from pathlib import Path\nprint(Path({str(fifo_path)!r}).read_text(encoding='utf-8'))\n",
+        encoding="utf-8",
+    )
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        rc_fifo, out_fifo = _preflight_inprocess.run_preflight_script(
+            reader_script, [], cwd=tmp_path, environment={}, timeout_s=0.2,
+        )
+        assert rc_fifo == 1 and out_fifo == ""
+        assert (time.monotonic() - t0) < 0.15
+    else:
+        fifo_path.write_text("placeholder", encoding="utf-8")
+        orig_stat = os.stat
+        fake_fifo = os.stat_result((stat.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        def _fake_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if os.path.normcase(os.path.abspath(os.fsdecode(path))) == os.path.normcase(
+                os.path.abspath(str(fifo_path))
+            ):
+                return fake_fifo
+            return orig_stat(path, *args, **kwargs)
+
+        orig_os_stat = os.stat
+        setattr(os, "stat", _fake_stat)
+        try:
+            rc_fifo, out_fifo = _preflight_inprocess.run_preflight_script(
+                reader_script, [], cwd=tmp_path, environment={}, timeout_s=0.2,
+            )
+        finally:
+            setattr(os, "stat", orig_os_stat)
+        assert rc_fifo == 1 and out_fifo == ""

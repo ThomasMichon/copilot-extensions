@@ -7,6 +7,7 @@ directory isolation.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import importlib
 import inspect
@@ -167,11 +168,36 @@ def isolated_preflight_context(
                 sys.modules[mod_name] = module
 
 
+_DEVNULL_NORM = os.path.normcase(os.path.abspath(os.devnull))
+
+
+def _reject_blocking_special_file(file: Any, deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise TimeoutError("preflight deadline expired")
+    if not isinstance(file, (str, bytes, os.PathLike)):
+        return
+    try:
+        raw = os.fsdecode(file)
+    except (TypeError, ValueError):
+        return
+    if os.path.normcase(os.path.abspath(raw)) == _DEVNULL_NORM:
+        return
+    try:
+        st = os.stat(raw)
+    except OSError:
+        return
+    mode = st.st_mode
+    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        raise ValueError(f"preflight refuses blocking special file: {raw}")
+
+
 @contextlib.contextmanager
 def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
-    """Clamp nested subprocess timeouts and sleeps inside a preflight script to ``deadline``."""
+    """Clamp nested subprocess timeouts, sleeps, and special-file opens to ``deadline``."""
     orig_run = getattr(_subprocess_mod, "run")
     orig_sleep = time.sleep
+    orig_builtin_open = builtins.open
+    orig_io_open = io.open
 
     def _clamped_run(*args: Any, **kwargs: Any) -> Any:
         remaining = deadline - time.monotonic()
@@ -193,13 +219,21 @@ def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
             raise TimeoutError("preflight script deadline expired")
         orig_sleep(seconds)
 
+    def _guarded_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        _reject_blocking_special_file(file, deadline)
+        return orig_io_open(file, *args, **kwargs)
+
     setattr(_subprocess_mod, "run", _clamped_run)
     setattr(time, "sleep", _clamped_sleep)
+    setattr(builtins, "open", _guarded_open)
+    setattr(io, "open", _guarded_open)
     try:
         yield
     finally:
         setattr(_subprocess_mod, "run", orig_run)
         setattr(time, "sleep", orig_sleep)
+        setattr(builtins, "open", orig_builtin_open)
+        setattr(io, "open", orig_io_open)
 
 
 def run_preflight_script(
@@ -279,7 +313,10 @@ def runtime_footprint_current(
     try:
         deployment = json.loads(_read_ordinary_text(root / "deploy-manifest.json"))
         _check_deadline()
-        with isolated_preflight_context((scripts_dir,), environment=environment):
+        with (
+            isolated_preflight_context((scripts_dir,), environment=environment),
+            _bounded_blocking_operations(deadline),
+        ):
             runtime = importlib.import_module("versioned_runtime")
             readiness = importlib.import_module("versioned_runtime_readiness")
             _check_deadline()
