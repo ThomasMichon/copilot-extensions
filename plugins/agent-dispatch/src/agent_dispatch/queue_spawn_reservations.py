@@ -38,7 +38,7 @@ from typing import Any
 from .queue_allocation_revisions import revision_disposed
 from .queue_records import ExclusiveKeyBusyError, SpawnReservation, SpawnState, Status, TaskError
 from .queue_spawn_deferral import SpawnDeferralMixin
-from .queue_spawn_completion import SpawnCompletionMixin, require_script_scope_revision
+from .queue_spawn_completion import SpawnCompletionMixin
 from .queue_spawn_release import SpawnReleaseMixin
 from .queue_spawn_workspace import SpawnWorkspaceMixin
 from .queue_pool_placement import PoolAssignment, PoolPlacement, pool_assignment
@@ -798,7 +798,11 @@ class SpawnReservationMixin(SpawnDeferralMixin, SpawnCompletionMixin, SpawnRelea
                 advance_pool_startup(conn, key, self._now(now))
                 revision += 1
             if changed_handle:
-                require_script_scope_revision(session_handle, row, revision, startup_complete)
+                from .spawn_script_body import require_script_scope_revision
+
+                require_script_scope_revision(
+                    session_handle, key, row["task_id"], revision, startup_complete,
+                )
             try:
                 conn.execute(
                     "UPDATE spawn_reservations SET state = ?, updated_at = ?, "

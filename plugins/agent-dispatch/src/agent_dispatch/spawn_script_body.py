@@ -125,6 +125,19 @@ def _scope_binding(handle: str | None) -> dict[str, Any] | None:
     return scope if isinstance(scope, dict) else None
 
 
+def require_script_scope_revision(
+    handle: str | None, key: str, task_id: str, revision: int, complete: bool | None,
+) -> None:
+    scope = _scope_binding(handle)
+    if scope is not None and (
+        scope.get("reservation") != key or scope.get("task") != task_id
+        or scope.get("revision") != revision or complete is not None
+    ):
+        from .queue_records import TaskError
+
+        raise TaskError("script scope requires the exact unpublished startup revision")
+
+
 def script_body_verdict(
     handle: str | None, pid: int, start_token: str | None, fallback: ScriptBodyVerdictFn,
 ) -> str:

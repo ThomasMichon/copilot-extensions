@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,11 +139,13 @@ def test_unpublished_sweep_reuses_inventory_and_backs_off_until_refresh(
     clock = [100.0]
     path = tmp_path / "fixture"
     scans, probes = [], []
-    monkeypatch.setattr(script_scope_settlement.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(
-        script_scope_settlement, "_failure_inventory",
-        lambda roots: scans.append(clock[0]) or [path],
-    )
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def inventory(roots: tuple[Path, ...]) -> list[Path]:
+        scans.append(clock[0])
+        return [path]
+
+    monkeypatch.setattr(script_scope_settlement, "_failure_inventory", inventory)
     monkeypatch.setattr(
         script_scope_settlement, "_sweep_unpublished_failure",
         lambda _, path: probes.append((clock[0], path)),
