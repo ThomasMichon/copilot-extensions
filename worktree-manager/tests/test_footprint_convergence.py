@@ -367,6 +367,23 @@ def test_convergence_requires_the_published_bridge_launcher(
     )[launcher.name]
     _write(launcher, "not the selected publication\n").chmod(0o700)
     assert state() == "launcher-unverified"
+    other = states.suite_root(home) / "apps/fixture-tool"
+    _write(other / "current-version", "1.0\n")
+    _write(other / "versions/1.0/application.json", json.dumps({
+        "name": "fixture-tool", "commands": ["agent-bridge"],
+        "root_environment": "FIXTURE_TOOL_HOME", "default_directory": ".fixture-tool",
+    }))
+    other_launcher = trusted["global_binstubs"](
+        "agent-bridge", "FIXTURE_TOOL_HOME", ".fixture-tool", root=other,
+    )[launcher.name]
+    _write(launcher, other_launcher).chmod(0o700)
+    report = convergence.plan(home, home / ".copilot", None, enumerate_processes=list, inspect_posix_autostart=True)
+    other_row = next(row for row in report["applications"] if row["application"] == "fixture-tool")
+    assert any(
+        door["path"] == str(launcher) and door["state"] == "matches-application-frontdoor"
+        and door["target"] == str(other) for door in other_row["global_frontdoors"]
+    )
+    assert state() == "launcher-unverified"
     _write(launcher, published).chmod(0o600)
     assert state() == "launcher-unverified"
     launcher.chmod(0o700)

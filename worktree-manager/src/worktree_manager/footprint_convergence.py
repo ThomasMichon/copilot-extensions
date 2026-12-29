@@ -548,7 +548,7 @@ def plan(
             autostart = {"state": "unavailable", "reason": "requires-linux-new-footprint"}
         else:
             qualified = frozenset(
-                Path(door["path"])
+                (Path(door["path"]), Path(app["root"]))
                 for app in applications
                 for door in app["global_frontdoors"]
                 if door["state"] == "matches-application-frontdoor" and door.get("target") == app["root"]

@@ -177,7 +177,7 @@ def _manager_rows(out: str) -> dict[str, dict[str, str]]:
 
 def _target_status(
     role: str, name: str, root: Path, fragment: Path, fields: dict[str, str], read_unit: UnitReader,
-    *, qualified_frontdoors: frozenset[Path] = frozenset(),
+    *, qualified_frontdoors: frozenset[tuple[Path, Path]] = frozenset(),
 ) -> str:
     if not fields:
         return "unobserved"
@@ -206,7 +206,7 @@ def _target_status(
         launcher = _published_launcher(role, root)
         argv = shlex.split(_service_fields(text)["ExecStart"][0])
         if launcher is not None and argv[0] == str(launcher).replace("%", "%%"):
-            if launcher not in qualified_frontdoors:
+            if (launcher, root) not in qualified_frontdoors:
                 return "launcher-unverified"
             info = launcher.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != getuid() or info.st_mode & 0o022 or not os.access(launcher, os.X_OK):
@@ -218,7 +218,7 @@ def _target_status(
 
 def inspect(
     home: Path, *, systemctl: Systemctl = run_systemctl, read_unit: UnitReader,
-    qualified_frontdoors: frozenset[Path] = frozenset(),
+    qualified_frontdoors: frozenset[tuple[Path, Path]] = frozenset(),
 ) -> dict[str, Any]:
     """Verify default primary registrations, not named profiles or service readiness."""
     roots = suite_root(home) / "apps"
