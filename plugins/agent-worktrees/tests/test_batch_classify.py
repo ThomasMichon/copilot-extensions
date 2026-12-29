@@ -335,3 +335,85 @@ def test_observation_boundary_exception_cancels_queued_work() -> None:
 
     # Queued records beyond the 2 active workers must have been cancelled, not all 8 run.
     assert len(started) < len(records)
+
+
+def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_worktrees import push_timeout
+
+    def _make_err(label: str) -> push_timeout.ObservationCleanupError:
+        err = push_timeout.ObservationCleanupError(label)
+        err.job = None
+        err.process = None
+        err.cleanup_resources = ()
+        err.operation_error = None
+        err.cleanup_error = RuntimeError(label)
+        err.attachment_error = None
+        err.creation_root = None
+        err.creation_refused = False
+        err.observation_deadline = 0.0
+        err.observation_path = label
+        err._job_empty_confirmed = False
+        err._settled = False
+        return err
+
+    # 1. Interrupted while waiting in as_completed() still cancels queued work and retains cleanup errors.
+    err_wait = _make_err("wait-interrupt")
+    retained_wait: list[push_timeout.ObservationCleanupError] = []
+
+    def interrupted_as_completed(_fs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    def failing_worker(_rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        time.sleep(0.02)
+        raise err_wait
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(batch_classify, "as_completed", interrupted_as_completed)
+        with pytest.raises(push_timeout.ObservationCleanupError) as exc_info:
+            with batch_classify.cleanup_error_scope(retained_wait.append):
+                batch_classify.classify_records_bounded(
+                    [_record("wt-0"), _record("wt-1")],
+                    None,
+                    repo=_repo(),
+                    active_paths=set(),
+                    classify_one=failing_worker,
+                    max_workers=2,
+                )
+    assert exc_info.value is err_wait
+    assert err_wait in retained_wait
+
+    # 2. Failure during executor.submit() still drains earlier submitted work and retains its cleanup error.
+    err_submit = _make_err("submit-failure")
+    retained_submit: list[push_timeout.ObservationCleanupError] = []
+    orig_submit = ThreadPoolExecutor.submit
+    submit_count = 0
+
+    def flaky_submit(self: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal submit_count
+        submit_count += 1
+        if submit_count == 2:
+            raise RuntimeError("thread-start-failed")
+        return orig_submit(self, fn, *args, **kwargs)
+
+    def submit_worker(_rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        time.sleep(0.02)
+        raise err_submit
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ThreadPoolExecutor, "submit", flaky_submit)
+        with pytest.raises(push_timeout.ObservationCleanupError) as exc_info2:
+            with batch_classify.cleanup_error_scope(retained_submit.append):
+                batch_classify.classify_records_bounded(
+                    [_record("wt-0"), _record("wt-1"), _record("wt-2")],
+                    None,
+                    repo=_repo(),
+                    active_paths=set(),
+                    classify_one=submit_worker,
+                    max_workers=2,
+                )
+    assert exc_info2.value is err_submit
+    assert retained_submit == [err_submit]

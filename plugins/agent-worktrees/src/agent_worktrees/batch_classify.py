@@ -111,10 +111,12 @@ def classify_records_bounded(
     first_error: BaseException | None = None
     cleanup_errors: list[push_timeout.ObservationCleanupError] = []
 
-    with ThreadPoolExecutor(
+    executor = ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="aw-classify",
-    ) as executor:
-        pending: dict[Future[git_ops.WorktreeStateInfo], tracking.WorktreeRecord] = {}
+    )
+    pending: dict[Future[git_ops.WorktreeStateInfo], tracking.WorktreeRecord] = {}
+    drained: set[Future[git_ops.WorktreeStateInfo]] = set()
+    try:
         for rec in records:
             if deadline is not None and deadline.expired():
                 results[rec.worktree_id] = git_ops.WorktreeStateInfo(
@@ -126,6 +128,7 @@ def classify_records_bounded(
             pending[future] = rec
 
         for done in as_completed(pending):
+            drained.add(done)
             rec = pending[done]
             try:
                 results[rec.worktree_id] = done.result()
@@ -145,6 +148,22 @@ def classify_records_bounded(
                     except BaseException as cb_exc:
                         first_error = cb_exc
                         _cancel_others(pending, done)
+    except BaseException as outer_exc:
+        if first_error is None:
+            first_error = outer_exc
+        for fut in pending:
+            fut.cancel()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        for fut in pending:
+            if fut in drained or fut.cancelled():
+                continue
+            try:
+                fut.result()
+            except push_timeout.ObservationCleanupError as cleanup_exc:
+                cleanup_errors.append(cleanup_exc)
+            except BaseException:
+                pass
 
     if cleanup_errors:
         handler_error: BaseException | None = None
