@@ -164,7 +164,9 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
     assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 78
 
 
-@pytest.mark.parametrize("after_wait", ["permit", "generation", "operator", "unit", "expiry"])
+@pytest.mark.parametrize(
+    "after_wait", ["permit", "generation", "operator", "unit", "expiry", "staged-release"],
+)
 def test_finite_maintenance_wait_and_exact_readmission(
     selected: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, after_wait: str,
 ) -> None:
@@ -195,6 +197,14 @@ def test_finite_maintenance_wait_and_exact_readmission(
         assert not starts
         waits.append(delay)
         clock += delay
+        if after_wait == "staged-release":
+            if clock == 31:
+                notice_path.unlink()
+                assert marker.is_file()
+            elif clock == 61:
+                marker.unlink()
+                notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+            return
         if clock >= 61 and after_wait != "expiry" and marker.exists():
             marker.unlink()
             notice_path.write_text(json.dumps({**notice, "status": "complete"}))
@@ -224,11 +234,11 @@ def test_finite_maintenance_wait_and_exact_readmission(
         lambda: None if after_wait == "unit" else native._scoped_names(root, "alpha")[1],
     )
     assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (
-        0 if after_wait == "permit" else 78
+        0 if after_wait in {"permit", "staged-release"} else 78
     )
     assert waits[:6] == [1, 2, 4, 8, 16, 30]
     assert waits[6:] == ([29] if after_wait == "expiry" else [])
-    assert starts == ([True] if after_wait == "permit" else [])
+    assert starts == ([True] if after_wait in {"permit", "staged-release"} else [])
 
 
 @pytest.mark.parametrize("outcome", ["released", "foreign", "wait-budget"])

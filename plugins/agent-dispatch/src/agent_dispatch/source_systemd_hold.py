@@ -27,6 +27,7 @@ class _Hold:
     maintenance: tuple[str, str] | None = None
     fence: tuple[int, str, str] | None = None
     until: float | None = None
+    marker_id: tuple[int, int] | None = None
 
 
 def _owned(path: Path) -> os.stat_result:
@@ -109,7 +110,7 @@ def _fence(path: Path, now: float) -> tuple[tuple[int, str, str], float] | None:
     raise ValueError("migration fence lacks a matching live owner")
 
 
-def _observe(root: Path, now: float) -> tuple[_Hold, tuple[str, str] | None]:
+def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str, str] | None]:
     from . import _installation_context as contract
 
     suite = root.parent.parent
@@ -121,6 +122,7 @@ def _observe(root: Path, now: float) -> tuple[_Hold, tuple[str, str] | None]:
         raise ValueError("unqualified application maintenance")
     maintenance = completion = None
     maintenance_pid = None
+    marker_id = (marker[1].st_dev, marker[1].st_ino) if marker is not None else None
     deadlines: list[float] = []
     if notice is not None:
         data = _object(notice[0])
@@ -165,14 +167,20 @@ def _observe(root: Path, now: float) -> tuple[_Hold, tuple[str, str] | None]:
             maintenance_pid = result["pid"]
             deadlines.append(datetime.fromisoformat(result["expectedUntil"]).timestamp())
     elif marker is not None:
-        raise ValueError("maintenance has no owner proof")
+        if (marker[0] or previous.maintenance is None or previous.marker_id != marker_id
+                or previous.until is None or now >= previous.until):
+            raise ValueError("maintenance has no owner proof")
+        # Release removes the sidecar before this exact marker. Wait only
+        # for the completion notice tied to the previously proved owner.
+        maintenance = previous.maintenance
+        deadlines.append(previous.until)
     fence = _fence(suite / "footprint-migration" / "fence", now)
     if fence is not None:
         if maintenance_pid is not None and fence[0][0] != maintenance_pid:
             raise ValueError("maintenance and migration fence owners disagree")
         deadlines.append(fence[1])
     until = min(deadlines) if deadlines else None
-    return _Hold(maintenance, fence[0] if fence else None, until), completion
+    return _Hold(maintenance, fence[0] if fence else None, until, marker_id), completion
 
 
 def await_release(
@@ -189,7 +197,7 @@ def await_release(
     while True:
         validate()
         now = wall()
-        current, completion = _observe(root, now)
+        current, completion = _observe(root, now, proof)
         if (
             (proof.maintenance and current.maintenance
              and proof.maintenance != current.maintenance)
@@ -207,7 +215,7 @@ def await_release(
             raise ValueError("finite boot hold did not clear within its wait budget")
         proof = _Hold(
             current.maintenance or (proof.maintenance if waiting_notice else None),
-            current.fence or proof.fence, until,
+            current.fence or proof.fence, until, current.marker_id or proof.marker_id,
         )
         sleep(delay)
         interval = min(interval * 2, _MAX_BACKOFF)

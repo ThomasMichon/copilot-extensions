@@ -31,12 +31,16 @@ class Systemd:
         self.calls: list[list[str]] = []
         self.dropins: dict[str, str] = {}
         self.failure: str | None = None
+        self.fail_next_reload = False
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str]:
         self.calls.append(list(argv))
         if argv[0] == "is-active":
             return 3, "inactive\n" * (len(argv) - 1)
         if argv[0] == "daemon-reload":
+            if self.fail_next_reload and self.selected("alpha").is_file():
+                self.fail_next_reload = False
+                return 1, "injected selected publication reload failure"
             return 0, ""
         assert argv[0] == "show", argv
         name = argv[-1]
@@ -202,6 +206,20 @@ def test_unconfirmed_native_publication_restores_legacy_on_unswitch(setup: _Setu
     assert (sd.wants / legacy.name).resolve(strict=True) == legacy
     assert not os.path.lexists(sd.wants / selected.name)
     assert {argv[0] for argv in sd.calls} == {"is-active", "daemon-reload", "show"}
+
+
+def test_failed_reload_rolls_back_exact_publication_before_restoring_legacy(setup: _Setup) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    record = publication.journal_path(home, selected.name)
+    sd.fail_next_reload = True
+    assert execute(migration.apply)["outcome"] == "failed"
+    assert migration.read_selector(home) == "legacy"
+    assert (sd.wants / legacy.name).resolve(strict=True) == legacy
+    assert not os.path.lexists(sd.wants / selected.name)
+    assert not selected.exists() and not record.exists()
+    assert execute(migration.apply)["outcome"] == "applied"
 
 
 def test_enable_link_failure_does_not_strand_the_owned_unit(

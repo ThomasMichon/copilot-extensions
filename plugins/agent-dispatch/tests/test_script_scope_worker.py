@@ -21,8 +21,12 @@ from agent_dispatch import (
     supervisor_lane_status,
     supervisor_native_lifecycle,
 )
-from agent_dispatch.queue_records import SpawnState
+from agent_dispatch.client import DispatchError
+from agent_dispatch.queue_records import SpawnState, Status
+from agent_dispatch.supervisor import Supervisor
+from tests._helpers import TEST_REPO
 from tests._helpers import RepoDefaultingQueue as TaskQueue
+from tests.test_supervisor import QueueBackedClient
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup receipts")
 
@@ -140,3 +144,51 @@ def test_replacement_completes_only_proved_startup_during_release(
     assert current is not None
     assert current.state == SpawnState.RELEASING and current.release_requested
     assert current.startup_complete is proved and current.session_handle == handle
+
+
+def test_scoped_script_keeps_gone_receipt_until_settlement_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    directory = tmp_path / "script-worker-scopes" / ("a" * 32)
+    directory.mkdir(mode=0o700, parents=True)
+    task_file = directory / "task.json"
+    task_file.write_text("{}", encoding="utf-8")
+    receipt = directory / "started.json"
+    scope = {"worker": "script-1"}
+    receipt.write_text(json.dumps({"binding": scope}), encoding="utf-8")
+    receipt.chmod(0o600)
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-1", 0, None, task_file=str(task_file), scope=scope,
+    )
+    queue.record_spawn(
+        reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
+    )
+    queue.claim_one("script-1", repo=TEST_REPO, task_id=task.id)
+    queue.start(task.id, "script-1")
+    monkeypatch.setattr(
+        script_scope_worker, "verdict", lambda *_: "gone" if receipt.exists() else "unknown",
+    )
+    client = QueueBackedClient(queue)
+    settle = client.settle_spawn
+    attempts = 0
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        assert receipt.is_file()
+        if attempts == 1:
+            raise DispatchError(503, "settlement not observed")
+        return settle(*args, **kwargs)
+
+    monkeypatch.setattr(client, "settle_spawn", interrupted)
+    sup = Supervisor(client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO)
+    assert sup.recover_gone() == 0 and receipt.is_file()
+    current = queue.get(task.id)
+    assert current is not None and current.status == Status.ABANDONED
+    assert sup.reconcile() == 1
+    retained = queue.latest_reservation(task.id)
+    assert retained is not None and retained.state == SpawnState.SETTLED
+    assert attempts == 2 and not directory.exists()

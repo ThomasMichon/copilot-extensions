@@ -238,7 +238,7 @@ def _publish(
         publication.prepare()
     try:
         publication.publish(lambda: _check_effective(backend, fragment, link, body))
-    except (OSError, ValueError):
+    except (OSError, ValueError, backends.RegistrationError):
         publication.rollback(lambda: backend._call("daemon-reload"))
         raise
     return "enabled"

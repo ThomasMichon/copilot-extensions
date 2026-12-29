@@ -2530,9 +2530,6 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                     continue
                 local_sid = _parse_local_body_handle(res.get("session_handle"))
                 script_handle = _parse_script_body_handle(res.get("session_handle"))
-                if script_handle is not None:
-                    _worker_id, _pid, _start_token, task_file = script_handle
-                    _cleanup_script_task_file(task_file)
                 if (
                     not exclusive
                     and local_sid is not None
@@ -2707,6 +2704,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         settled += 1
                     except DispatchError:
                         continue
+                if script_handle is not None:
+                    _cleanup_script_task_file(script_handle[3])
                 if policy_applies and conclusion_claim_token is None:
                     try:
                         claim = self._conclusion_client.claim_spawn_conclusion_retry(res["key"])
@@ -3168,7 +3167,6 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         except DispatchError:
                             log.exception("failed to release unclaimed script startup %s", res["key"])
                         continue
-                    _cleanup_script_task_file(task_file)
                     detail = (
                         "script body exited without explicit complete/abandon "
                         f"(worker {worker_id}, pid {pid})"
@@ -3184,10 +3182,12 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         )
                     except DispatchError:
                         log.exception("failed to abandon gone script task %s", task["id"])
+                        continue
                     try:
                         self.client.settle_spawn(
                             res["key"], detail=detail, release_requested=True
                         )
+                        _cleanup_script_task_file(task_file)
                         recovered += 1
                         log.info(
                             "abandoned gone script body for task %s (%s)",
