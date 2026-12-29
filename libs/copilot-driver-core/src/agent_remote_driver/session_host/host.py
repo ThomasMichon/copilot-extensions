@@ -312,7 +312,6 @@ class SessionHost:
             await self._safe_send(front, proto.MsgType.LIVENESS,
                                   proto.pack_liveness(False, self._child_exit or 0))
 
-    # -- frontend serving --------------------------------------------------
     def _accept_front(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self._closing or not self._accepting:
             writer.close()
@@ -534,7 +533,7 @@ class SessionHost:
         await self._serve_front(front)
 
     async def _serve_front(self, front: Front) -> None:
-        writes = proto.ChildWritePump(self._on_write) if front.queued_writes and self._replay_window is not None else None
+        writes = proto.ChildWritePump(self._on_write) if self._replay_window is not None else None
         try:
             await self._safe_send(
                 front, proto.MsgType.HELLO,
@@ -565,10 +564,12 @@ class SessionHost:
                 elif mtype == proto.MsgType.STATUS:
                     self._last_reapable = proto.unpack_flag(payload)
                 elif mtype == proto.MsgType.DETACH:
-                    self._last_reapable = proto.unpack_flag(payload)
-                    self._graceful_detach = True
-                    break
-                elif mtype == proto.MsgType.TERMINATE:
+                    mtype = await writes.settle_detach(front, self._on_ack) if writes and not front.discard_writes_on_detach else mtype
+                    if mtype != proto.MsgType.TERMINATE:
+                        self._graceful_detach = mtype == proto.MsgType.DETACH
+                        self._last_reapable = self._graceful_detach and proto.unpack_flag(payload)
+                        break
+                if mtype == proto.MsgType.TERMINATE:
                     if self._shutdown is not None:
                         # A v2 front stays for copilot's final frames.
                         self._shutdown.start()

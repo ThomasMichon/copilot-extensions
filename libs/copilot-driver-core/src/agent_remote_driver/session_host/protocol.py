@@ -206,7 +206,7 @@ class AcpFrontProtocol(asyncio.StreamReaderProtocol):
 
 
 class Front:
-    queued_writes = False
+    discard_writes_on_detach = False
     def __init__(self, channel: MessageChannel, next_seq: int = 0) -> None:
         self.channel = channel
         self.next_seq = next_seq
@@ -325,6 +325,39 @@ class ChildWritePump:
             payload = await self._queue.get()
             await self._write(payload)
             self._bytes -= len(payload)
+            self._queue.task_done()
+
+    async def settle_detach(self, front: Front, ack: Callable[[int], None]) -> MsgType | None:
+        """Return DETACH only after prior writes drain; admit ACK and stop meanwhile."""
+        drained = asyncio.create_task(self._queue.join())
+        incoming: asyncio.Task[Message | None] | None = None
+        deadline = asyncio.get_running_loop().time() + 2.0
+        try:
+            while not drained.done():
+                incoming = asyncio.create_task(front.channel.receive())
+                done, _ = await asyncio.wait(
+                    (drained, incoming), timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    return None
+                if incoming not in done:
+                    break
+                message = incoming.result()
+                if message is None:
+                    await asyncio.wait((drained,), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+                    break
+                kind, payload = message
+                if kind == MsgType.TERMINATE:
+                    return kind
+                if kind == MsgType.ACK:
+                    ack(unpack_u64(payload))
+            return MsgType.DETACH if drained.done() else None
+        finally:
+            tasks = (drained, incoming) if incoming is not None else (drained,)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self) -> None:
         if self._task is not None:

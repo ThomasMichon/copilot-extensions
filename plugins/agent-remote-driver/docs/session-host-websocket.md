@@ -55,8 +55,11 @@ DETACH requests a bounded disconnect and returns `input-unconfirmed`.
 Queued input might have reached the child pipe or been cancelled when the
 controller disconnected. No close code or terminal message confirms that
 input, and it is never replayed automatically.
-The same Host's TCP controller retains its ordered write-and-drain behavior:
-enabling WS does not apply the WS input queue to TCP. The opt-in replay
+The same Host's TCP controller drains preceding writes in order before
+settling a graceful detach. ACK and explicit stop remain readable while
+stdin is blocked, even during that bounded detach wait. If the preceding
+writes don't settle, the Host does not mark the disconnect graceful.
+The opt-in replay
 controller checks for exact child exit independently of stdout EOF; an open
 stdout pipe can consume the bounded drain interval but cannot report a clean
 terminal result. This check adds no process or connection. Clients may select
