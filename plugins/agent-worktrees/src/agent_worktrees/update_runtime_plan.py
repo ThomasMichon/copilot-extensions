@@ -110,7 +110,8 @@ def _index_repository(
     ))
     if len(candidates) < 2:
         return candidates[0] if candidates else None
-    from agent_procutil import no_window_kwargs
+    from . import _preflight_inprocess
+
     resolver = payload / "scripts" / "resolve-activation-role.py"
     if not resolver.is_file():
         raise ValueError("Index repository-role resolver is unavailable")
@@ -118,14 +119,14 @@ def _index_repository(
     host = None
     machine = environment.get("AGENT_INDEX_MACHINE") or socket.gethostname().split(".")[0]
     for candidate in candidates:
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", str(resolver), "--repo", str(candidate),
-             "--machine", machine],
-            cwd=payload, env=dict(environment), capture_output=True, text=True,
-            timeout=INDEX_ROLE_RESOLVER_TIMEOUT_S, **no_window_kwargs(),
+        returncode, stdout = _preflight_inprocess.run_preflight_script(
+            resolver,
+            ["--repo", str(candidate), "--machine", machine],
+            cwd=payload,
+            environment=environment,
         )
-        role = result.stdout.strip()
-        if result.returncode or role not in {"host", "client", "unconfigured"}:
+        role = stdout.strip()
+        if returncode or role not in {"host", "client", "unconfigured"}:
             raise ValueError("Index repository-role resolution failed")
         if role == "host" and host is None:
             host = candidate
@@ -135,27 +136,30 @@ def _index_repository(
 
 
 def _vault_inactive(payload: Path, project: Path, environment: Mapping[str, str]) -> bool:
-    from agent_procutil import no_window_kwargs
+    from . import _preflight_inprocess
     from .installation_probe import strict_json_object
 
     if not project.is_dir():
         raise ValueError("Vault activation project is unavailable")
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "utf8", str(payload / "scripts" / "runtime-activation.py"),
-         "--cwd", str(project), "--invocation-cwd", str(payload)],
-        cwd=payload, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, encoding="utf-8", timeout=60, **no_window_kwargs(),
+    reader = payload / "scripts" / "runtime-activation.py"
+    if not reader.is_file():
+        raise ValueError("Vault activation evidence is unavailable")
+    returncode, stdout = _preflight_inprocess.run_preflight_script(
+        reader,
+        ["--cwd", str(project), "--invocation-cwd", str(payload)],
+        cwd=payload,
+        environment=environment,
     )
     try:
-        evidence = json.loads(result.stdout, object_pairs_hook=strict_json_object)
+        evidence = json.loads(stdout, object_pairs_hook=strict_json_object)
     except ValueError as error:
         raise ValueError("Vault activation evidence is unavailable") from error
     if (isinstance(evidence, dict) and evidence.get("schema") == "copilot-extensions.module-readiness"
             and type(evidence.get("version")) is int and evidence["version"] == 1
             and evidence.get("module") == "agent-vault/runtime"):
-        if (result.returncode, evidence.get("state")) == (2, "configuration-empty"):
+        if (returncode, evidence.get("state")) == (2, "configuration-empty"):
             return True
-        if (result.returncode, evidence.get("state")) == (0, "configured"):
+        if (returncode, evidence.get("state")) == (0, "configured"):
             return False
     raise ValueError("Vault activation could not be verified")
 
@@ -434,87 +438,23 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
 
 def _runtime_footprint_current(step: RuntimeUpdateStep) -> bool:
     """A manifest alone cannot certify an absent or incomplete selected runtime."""
-    from agent_procutil import no_window_kwargs
-
     if step.runtime_root is None:
         return False
     if step.source is not None and step.source.application is not None:
         return _deployed_version(step) == step.target_version
+    from . import _preflight_inprocess
+
     promoted_commit = "" if step.source is not None else _active_promoted_commit(step.name, step.payload)
-    probe = """
-import json, re, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import versioned_runtime as runtime
-from versioned_runtime_readiness import deployment_runtime_version
-payload, root = Path(sys.argv[2]), Path(sys.argv[3])
-package, plugin, prepared, promoted_commit = sys.argv[4:]
-deployment = json.loads((root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
-if prepared == "1":
-    expected = deployment.get("runtime_version")
-elif plugin == "agent-containers":
-    import runtime_profile
-    target = runtime_profile._select_target(root, payload, None, None, None)
-    if (target.package_version != package
-            or deployment.get("runtime_profile") != target.profile
-            or deployment.get("runtime_version") != target.runtime_version
-            or deployment.get("runtime_source") !=
-               runtime_profile.source.manifest_fields(target.identity).get("runtime_source")):
-        sys.exit(1)
-    expected = target.runtime_version
-elif promoted_commit:
-    rs = deployment.get("runtime_source")
-    rv = deployment.get("runtime_version")
-    if (
-        isinstance(rs, dict)
-        and rs.get("plugin") == plugin
-        and rs.get("package_version") == package
-        and rs.get("source_commit") == promoted_commit
-        and isinstance(rv, str)
-    ):
-        import versioned_runtime_source as vrs
-        digest = vrs.assembly_hash(payload)
-        expected_base = vrs.runtime_version(package, promoted_commit, digest)
-        rv_ok = (
-            rs.get("assembly_hash") == digest
-            and rs.get("runtime_version") == expected_base
-            and (
-                rv == expected_base
-                or re.fullmatch(re.escape(expected_base) + r"\\.repair\\.[0-9a-f]{32}", rv) is not None
-            )
-        )
-        if rv_ok:
-            expected = rv
-        else:
-            sys.exit(1)
-    elif (payload / "scripts" / "versioned_runtime_source.py").is_file():
-        sys.exit(1)
-    else:
-        expected = deployment_runtime_version(payload, package, plugin, deployment)
-else:
-    expected = deployment_runtime_version(payload, package, plugin, deployment)
-marker = root / "current-version"
-if marker.exists() or marker.is_symlink():
-    ready = (marker.read_text(encoding="utf-8-sig").strip() == expected
-             and runtime.is_complete(root, expected)
-             and runtime.slot_python(root, expected) is not None)
-else:
-    ready = (prepared == "0" and expected == package
-             and any(not runtime._is_link(root / name) and (root / name / sub).is_file()
-                     for name in (".venv", "venv") for sub in runtime.SLOT_PYTHON_SUBPATHS))
-sys.exit(0 if ready else 1)
-"""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", probe, str(step.payload / "scripts"),
-             str(step.artifact), str(step.runtime_root), step.target_version or "",
-             step.name, "1" if step.source is not None else "0", promoted_commit],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            env=dict(step.environment), timeout=15, check=False, **no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+    return _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=step.payload / "scripts",
+        payload=step.artifact,
+        root=step.runtime_root,
+        package=step.target_version or "",
+        plugin=step.name,
+        prepared=step.source is not None,
+        promoted_commit=promoted_commit,
+        environment=step.environment,
+    )
 
 
 def _promoted_scope(repo_dir: Path | None, *, inherit_repo: bool = False) -> Any:

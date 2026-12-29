@@ -307,25 +307,28 @@ def _call_contains_flag(node: ast.Call, flag: str) -> bool:
 
 
 def _audit_preflight(repo: Path) -> dict[str, int]:
-    plan_file = (
-        repo / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_runtime_plan.py"
+    pkg_dir = repo / "plugins" / "agent-worktrees" / "src" / "agent_worktrees"
+    plan_files = (
+        pkg_dir / "update_runtime_plan.py",
+        pkg_dir / "_preflight_inprocess.py",
     )
-    if not plan_file.is_file():
-        return {"subprocess_call_sites": 0, "no_bytecode_flag_sites": 0}
-    tree = ast.parse(plan_file.read_text(encoding="utf-8"))
     sites = 0
     no_bytecode_sites = 0
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in _SUBPROCESS_ATTRS
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "subprocess"
-        ):
-            sites += 1
-            if _call_contains_flag(node, "-B"):
-                no_bytecode_sites += 1
+    for plan_file in plan_files:
+        if not plan_file.is_file():
+            continue
+        tree = ast.parse(plan_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _SUBPROCESS_ATTRS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+            ):
+                sites += 1
+                if _call_contains_flag(node, "-B"):
+                    no_bytecode_sites += 1
     return {
         "subprocess_call_sites": sites,
         "no_bytecode_flag_sites": no_bytecode_sites,

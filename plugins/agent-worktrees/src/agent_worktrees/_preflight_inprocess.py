@@ -1,0 +1,198 @@
+"""Isolated in-process execution for runtime_preflight activation & footprint probes.
+
+Replaces cold ``python -I -B`` subprocess spawns during ``runtime_preflight``
+while preserving per-payload module, ``sys.path``, ``os.environ``, and working
+directory isolation.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import io
+import json
+import os
+import re
+import runpy
+import sys
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+
+_ISOLATED_PREFIXES = (
+    "versioned_runtime",
+    "runtime_profile",
+    "resolve_effective_config",
+    "config_schema",
+    "agent_vault",
+    "agent_index",
+    "configuration_context",
+    "configuration_layers",
+)
+
+
+def _matches_isolated_prefix(name: str) -> bool:
+    return any(
+        name == prefix or name.startswith(prefix + ".") or name.startswith(prefix + "_")
+        for prefix in _ISOLATED_PREFIXES
+    )
+
+
+@contextlib.contextmanager
+def isolated_preflight_context(
+    script_dirs: Sequence[Path],
+    *,
+    environment: Mapping[str, str],
+    cwd: Path | None = None,
+) -> Iterator[None]:
+    """Run payload preflight code in-process with isolated sys.path/modules/env/cwd."""
+    saved_path = list(sys.path)
+    saved_modules = dict(sys.modules)
+    saved_env = dict(os.environ)
+    saved_cwd = os.getcwd() if cwd is not None else None
+    try:
+        for mod_name in list(sys.modules):
+            if _matches_isolated_prefix(mod_name):
+                sys.modules.pop(mod_name, None)
+        sys.path[:0] = [str(directory) for directory in script_dirs]
+        importlib.invalidate_caches()
+        os.environ.clear()
+        os.environ.update(environment)
+        if cwd is not None:
+            os.chdir(cwd)
+        yield
+    finally:
+        if saved_cwd is not None:
+            try:
+                os.chdir(saved_cwd)
+            except OSError:
+                pass
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_path
+        for mod_name in list(sys.modules):
+            if mod_name not in saved_modules:
+                sys.modules.pop(mod_name, None)
+        for mod_name, module in saved_modules.items():
+            if sys.modules.get(mod_name) is not module:
+                sys.modules[mod_name] = module
+
+
+def run_preflight_script(
+    script: Path,
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+) -> tuple[int, str]:
+    """Execute a payload preflight helper script in-process without spawning Python."""
+    if not script.is_file():
+        return 1, ""
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    saved_argv = list(sys.argv)
+    returncode = 0
+    try:
+        with (
+            isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
+            contextlib.redirect_stdout(stdout_buf),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            sys.argv = [str(script), *argv]
+            try:
+                runpy.run_path(str(script), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    returncode = 1
+            except Exception:
+                returncode = 1
+    finally:
+        sys.argv = saved_argv
+    return returncode, stdout_buf.getvalue()
+
+
+def runtime_footprint_current(
+    *,
+    scripts_dir: Path,
+    payload: Path,
+    root: Path,
+    package: str,
+    plugin: str,
+    prepared: bool,
+    promoted_commit: str,
+    environment: Mapping[str, str],
+) -> bool:
+    """Verify deployed runtime slot completeness in-process against deploy-manifest.json."""
+    try:
+        with isolated_preflight_context((scripts_dir,), environment=environment):
+            runtime = importlib.import_module("versioned_runtime")
+            readiness = importlib.import_module("versioned_runtime_readiness")
+            deployment = json.loads((root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
+            if prepared:
+                expected = deployment.get("runtime_version")
+            elif plugin == "agent-containers":
+                runtime_profile = importlib.import_module("runtime_profile")
+                target = runtime_profile._select_target(root, payload, None, None, None)
+                if (
+                    target.package_version != package
+                    or deployment.get("runtime_profile") != target.profile
+                    or deployment.get("runtime_version") != target.runtime_version
+                    or deployment.get("runtime_source")
+                    != runtime_profile.source.manifest_fields(target.identity).get("runtime_source")
+                ):
+                    return False
+                expected = target.runtime_version
+            elif promoted_commit:
+                rs = deployment.get("runtime_source")
+                rv = deployment.get("runtime_version")
+                if (
+                    isinstance(rs, dict)
+                    and rs.get("plugin") == plugin
+                    and rs.get("package_version") == package
+                    and rs.get("source_commit") == promoted_commit
+                    and isinstance(rv, str)
+                ):
+                    vrs = importlib.import_module("versioned_runtime_source")
+                    digest = vrs.assembly_hash(payload)
+                    expected_base = vrs.runtime_version(package, promoted_commit, digest)
+                    rv_ok = (
+                        rs.get("assembly_hash") == digest
+                        and rs.get("runtime_version") == expected_base
+                        and (
+                            rv == expected_base
+                            or re.fullmatch(
+                                re.escape(expected_base) + r"\.repair\.[0-9a-f]{32}", rv,
+                            )
+                            is not None
+                        )
+                    )
+                    if not rv_ok:
+                        return False
+                    expected = rv
+                elif (payload / "scripts" / "versioned_runtime_source.py").is_file():
+                    return False
+                else:
+                    expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
+            else:
+                expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
+            marker = root / "current-version"
+            if marker.exists() or marker.is_symlink():
+                return bool(
+                    marker.read_text(encoding="utf-8-sig").strip() == expected
+                    and runtime.is_complete(root, expected)
+                    and runtime.slot_python(root, expected) is not None
+                )
+            return bool(
+                not prepared
+                and expected == package
+                and any(
+                    not runtime._is_link(root / name) and (root / name / sub).is_file()
+                    for name in (".venv", "venv")
+                    for sub in runtime.SLOT_PYTHON_SUBPATHS
+                )
+            )
+    except (OSError, ValueError, KeyError, TypeError, ImportError, AttributeError, RuntimeError):
+        return False

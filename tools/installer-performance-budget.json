@@ -24,10 +24,6 @@
       "total_scripts_bytes": 27340100,
       "total_scripts_py_files": 1291,
       "vendored_installer_engine_copies": 13
-    },
-    "preflight": {
-      "no_bytecode_flag_sites": 3,
-      "subprocess_call_sites": 3
     }
   },
   "schema": "copilot-extensions.installer-performance-budget/v1",
