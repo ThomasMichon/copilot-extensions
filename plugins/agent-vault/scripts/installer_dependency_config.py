@@ -158,10 +158,16 @@ class _ProjectDocument(TypedDict):
     project: _ProjectMetadata
     tool: dict[str, dict[str, dict[str, object]]]
 
-_arguments_path = Path(__file__).with_name("installer_dependency_arguments.py")
-_arguments = types.ModuleType(__name__ + "_arguments")
-_arguments.__file__ = str(_arguments_path)
-exec(compile(_arguments_path.read_bytes(), str(_arguments_path), "exec"), _arguments.__dict__)
+def _companion(member: str, suffix: str, retained: types.ModuleType | None) -> types.ModuleType:
+    if retained is None:
+        path = Path(__file__).with_name(member)
+        retained = types.ModuleType(__name__ + suffix)
+        retained.__file__ = str(path)
+        exec(compile(path.read_bytes(), str(path), "exec"), retained.__dict__)
+    return retained
+
+
+_arguments = _companion("installer_dependency_arguments.py", "_arguments", globals().get("_retained_arguments"))
 argument_pairs = cast(_ArgumentPairs, _arguments.argument_pairs)
 balanced = cast(_RawBalanced, _arguments.balanced)
 uv_command = cast(_UVCommand, _arguments.uv_command)
@@ -217,13 +223,9 @@ def require_system_config_provider(
     return uv
 
 
-_content_path = Path(__file__).with_name("installer_retained_content.py")
-_content = types.ModuleType(__name__ + "_content")
-_content.__file__ = str(_content_path)
-exec(compile(_content_path.read_bytes(), str(_content_path), "exec"), _content.__dict__)
+_content = _companion("installer_retained_content.py", "_content", globals().get("_retained_content"))
 bounded_content_map = cast(_ContentMap, _content.bounded_content_map)
-retained_source_hashes = cast(_SourceHashes, _content.retained_source_hashes)
-verify_retained_sources = retained_source_hashes
+verify_retained_sources = retained_source_hashes = cast(_SourceHashes, _content.retained_source_hashes)
 
 
 

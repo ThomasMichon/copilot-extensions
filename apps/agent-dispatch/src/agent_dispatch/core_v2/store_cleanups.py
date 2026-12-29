@@ -81,10 +81,16 @@ class _StoreCleanupsMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
+            labels,
+            reject_labels=reject_labels,
+            allow_owner=allow_owner,
+            table_alias="t",
+            require_task_row=True,
         )
         with store._lock:
             rows = store._conn.execute(
@@ -121,10 +127,16 @@ class _StoreCleanupsMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
+            labels,
+            reject_labels=reject_labels,
+            allow_owner=allow_owner,
+            table_alias="t",
+            require_task_row=True,
         )
         with store._lock:
             rows = store._conn.execute(
@@ -210,10 +222,16 @@ class _StoreCleanupsMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[tuple[str, str, str | None]]:
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
+            labels,
+            reject_labels=reject_labels,
+            allow_owner=allow_owner,
+            table_alias="t",
+            require_task_row=True,
         )
         with store._lock:
             rows = store._conn.execute(

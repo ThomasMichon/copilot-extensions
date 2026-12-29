@@ -70,6 +70,15 @@ def _path_key(path: Path) -> Path:
 
 def installed_catalog() -> dict[str, Any]:
     """Return exact isolated argv only after checking the imported installed closure."""
+    return _installed_catalog()
+
+
+def _construction_catalog() -> tuple[dict[str, Any], dict[str, bytes]]:
+    resources: dict[str, bytes] = {}
+    return _installed_catalog(resources), resources
+
+
+def _installed_catalog(resources: dict[str, bytes] | None = None) -> dict[str, Any]:
     try:
         distribution = metadata.distribution("agent-chat-service")
         if distribution.version != __version__.replace("-dev", ".dev"):
@@ -108,6 +117,8 @@ def installed_catalog() -> dict[str, Any]:
             if entry.size != len(data) or entry.hash.value != encoded:
                 _refuse()
             digests[name] = digest.hex()
+            if resources is not None:
+                resources[name] = data
         interpreter = Path(sys.executable)
         if not interpreter.is_absolute() or not interpreter.is_file():
             _refuse()

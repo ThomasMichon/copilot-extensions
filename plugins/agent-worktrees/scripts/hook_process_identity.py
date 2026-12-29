@@ -6,15 +6,20 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
+import signal
 import socket
 import sys
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import FrameType
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any
 
 
@@ -80,6 +85,100 @@ def writer_lease_domain() -> str | None:
         return hashlib.sha256("\0".join((sys.platform, socket.gethostname(), *seed)).encode()).hexdigest()
     except (OSError, AttributeError, UnicodeError):
         return None
+
+
+class _HookTermination:
+    def __init__(self) -> None:
+        self.depth = 0
+        self.received = False
+        self.unwinding = False
+        self.exiting = False
+        self.releases = ExitStack()
+        self.writer_settlements: list[Callable[[], None]] = []
+
+    def register_writer_settlement(self, settle: Callable[[], None]) -> None:
+        self.writer_settlements.append(settle)
+
+    def __call__(self, _signum: int, frame: FrameType | None) -> None:
+        self.received = True
+        # A signal at the wrapper's return/finally boundary must not abort
+        # cleanup before the first instruction can set the exit flag.
+        if frame is None or frame.f_code is not run_with_linux_writer_shutdown.__code__:
+            self.deliver()
+
+    def deliver(self) -> None:
+        if self.received and self.depth == 0 and not self.unwinding and not self.exiting:
+            self.unwinding = True
+            raise SystemExit(128 + signal.SIGTERM)
+
+    def restore_native_exit(self) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if self.received:
+            signal.raise_signal(signal.SIGTERM)
+
+    @contextmanager
+    def standalone_writer_guard(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            self.deliver()
+
+
+def _call_standalone_main(termination: _HookTermination, main: Callable[[], int]) -> int:
+    termination.deliver()
+    return main()
+
+
+def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
+    """Settle owned leases before interpreter shutdown can join worker threads."""
+    if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return main()
+    termination = _HookTermination()
+    signal.signal(signal.SIGTERM, termination)
+    try:
+        return _call_standalone_main(termination, main)
+    finally:
+        termination.exiting = True
+        for settle in reversed(termination.writer_settlements):
+            settle()
+        try:
+            termination.releases.close()
+        finally:
+            termination.restore_native_exit()
+
+
+@contextmanager
+def writer_termination_guard() -> Iterator[Callable[[Callable[[], None]], None]]:
+    """Defer the CLI's SIGTERM until a newly published lease has exit custody."""
+    handler = _standalone_writer_handler()
+    if handler is None:
+        yield register_writer_release
+    else:
+        with handler.standalone_writer_guard():
+            yield register_writer_release
+
+
+def _standalone_writer_handler() -> Any:
+    if sys.platform != "linux" or threading.current_thread() is not threading.main_thread():
+        return None
+    handler = signal.getsignal(signal.SIGTERM)
+    # This file can be loaded under different names by standalone fallback paths.
+    return handler if callable(getattr(handler, "standalone_writer_guard", None)) else None
+
+
+def register_writer_release(release: Callable[[], None]) -> None:
+    """Keep normal interpreter exit from interrupting the existing owned release."""
+    handler = _standalone_writer_handler()
+    if handler is None:
+        atexit.register(release)
+        return
+
+    def settle() -> None:
+        release()
+
+    handler.releases.callback(settle)
 
 
 def _start_time_darwin(pid: int) -> str | None:

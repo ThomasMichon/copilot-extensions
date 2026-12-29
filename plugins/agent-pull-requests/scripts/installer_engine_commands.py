@@ -1,16 +1,9 @@
-"""Exact legacy global-command ownership, without executing installer sources.
-
-The caller supplies trusted payload sources and already-read ordinary command
-files. Templates come only from current native writers and the explicit
-byte-exact Logger predecessor below. This does not recognize Index, other
-historical guesses, project shortcuts, or
-namespaced Containers bindings. Delegating cmd wrappers require their owned
-PowerShell peer; MCP/Machines standalone cmd programs have no such dependency.
-"""
+"""Exact legacy command ownership; see docs/install-contract.md."""
 
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import re
 import shlex
 import stat
@@ -35,61 +28,16 @@ _AUXILIARY = (
 )
 
 
-# Exact native writer predecessors from bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2.
-_LOGGER_PRE_QUEUE_PS1 = r"""$env:PYTHONUTF8 = '1'
-$_root = Join-Path $env:USERPROFILE '.agent-logger'
-$_resolver = Join-Path $_root 'bin\resolve-runtime.ps1'
-if (-not (Test-Path -LiteralPath $_resolver) -or
-    -not (Select-String -LiteralPath $_resolver -SimpleMatch '# Trace contract: normal/read-only/ready-v1' -Quiet)) {
-    [Console]::Error.WriteLine('[agent-logger] read-only runtime resolver is unavailable. Re-enable/update the plugin, then retry.')
-    exit 126
+# Full normalized predecessor bodies from bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2
+# are retained in tools/fixtures/logger-pre-queue, not duplicated in each installer.
+_LOGGER_PRE_QUEUE = {
+    "agent-logger.ps1": "d86261013082702036c623e9cd83c2ec4e088d733fd900abfd893ab8641d7bbf",
+    "session-sync.ps1": "83929b12a048f2296a10160d11f2232fc50b0e9ca4c64cbdca9a0d99a9c3ab30",
+    "collate-session.ps1": "3c548b445ffd4bdfcef3bb0f7aa87b9fec429085a49c498c38763803064d0b46",
+    "read-session-digest.ps1": "5358a6040524ce99357df46b50e4715e6db87daa0ee93f6af7234178ea0c0aad",
+    "prepare-session-log.ps1": "d52a7877ac7496f912eca9f9a940c67312fff23c3f3642bb5eb5ea8ecc8ffd7e",
+    "ramp-up-session.ps1": "8dcbf3310edf26c18fab259e42db491a4955105ff29a609c337859b7eaffa52a",
 }
-function _Resolve-Py([string]$TraceMode = 'ready') {
-    $AgentRtPy = $null
-    $env:AGENT_RT_ROOT = $_root
-    . $_resolver -TraceMode $TraceMode
-    return $AgentRtPy
-}
-$_py = _Resolve-Py
-if ($_py) { & $_py -m agent_logger @args; exit $LASTEXITCODE }
-if ($env:AGENT_LOGGER_NO_SELFPROVISION) { [Console]::Error.WriteLine('[agent-logger] runtime not provisioned (AGENT_LOGGER_NO_SELFPROVISION set).'); exit 1 }
-$_snap = ''
-try { $_snap = ([IO.File]::ReadAllText((Join-Path $_root 'payload-dir'))).Trim() } catch {}
-$_inst = if ($_snap) { Join-Path $_snap 'scripts\install.ps1' } else { '' }
-if (-not ($_inst -and (Test-Path -LiteralPath $_inst))) { [Console]::Error.WriteLine('[agent-logger] cannot self-provision: snapshot installer not found. Re-enable the plugin, then retry.'); exit 127 }
-$_probe = Join-Path $_snap 'scripts\installation-context\plugin-publication-probe.ps1'
-if (-not (Test-Path -LiteralPath $_probe -PathType Leaf)) {
-    [Console]::Error.WriteLine('[agent-logger] Runtime publication refused: snapshot admission helper is unavailable. Re-enable/update the plugin, then retry.')
-    exit 126
-}
-$global:LASTEXITCODE = 0
-& $_probe -PayloadRoot $_snap -PluginId agent-logger -LegacyRoot $_root
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$_py = _Resolve-Py normal
-if ($_py) { & $_py -m agent_logger @args; exit $LASTEXITCODE }
-[Console]::Error.WriteLine('[agent-logger] runtime not provisioned -- provisioning on first use (acquires uv + builds a venv; ~30-120s). Do not kill; extend your timeout.')
-[Console]::Error.WriteLine('::agent-provisioning:: plugin=agent-logger eta_seconds=120 reason=first-use')
-$_pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
-$_exe = if ($_pwsh) { $_pwsh.Source } else { 'powershell.exe' }
-& $_exe -NoProfile -ExecutionPolicy Bypass -File $_inst provision 2>&1 | ForEach-Object { [Console]::Error.WriteLine($_) }
-$_py = _Resolve-Py
-if ($_py) { & $_py -m agent_logger @args; exit $LASTEXITCODE }
-[Console]::Error.WriteLine('[agent-logger] provisioning did not yield a runtime. See the log above; retry, or run the snapshot installer manually.')
-exit 1"""
-_LOGGER_AUX_PRE_QUEUE_PS1 = r"""$ErrorActionPreference = 'Stop'
-$_command = '__COMMAND__'
-$_root = Join-Path $env:USERPROFILE '.agent-logger'
-$_payload = ''
-try { $_payload = ([IO.File]::ReadAllText((Join-Path $_root 'payload-dir'))).Trim() } catch {}
-$_shim = if ($_payload) { Join-Path $_payload "bin\$($_command).ps1" } else { '' }
-if (-not ($_shim -and (Test-Path -LiteralPath $_shim))) {
-    [Console]::Error.WriteLine("[$_command] owning payload shim not found: $_shim")
-    [Console]::Error.WriteLine("[$_command] re-enable/update agent-logger, then retry.")
-    exit 127
-}
-$env:COPILOT_PLUGIN_ROOT = $_payload
-& $_shim @args
-exit $LASTEXITCODE"""
 
 
 def _read(path: Path) -> str:
@@ -423,8 +371,8 @@ def _simple(payload: Path, root: Path, product: str, module: str) -> dict[str, t
         product + ".ps1": (_render_ps(ps, "ps1Content", values),),
         product + ".cmd": (_render_ps(ps, "cmdContent", values),),
     }
-    # Exact predecessors before footprint-follow (#16686) and ready-runtime Vault home propagation.
-    for name, current, previous in (
+    # Predecessors before footprint-follow and ready-runtime Vault home propagation.
+    _append_predecessors(result, (
         (
             product,
             '        if [ -n "$AGENT_RT_PY" ] && [ "$_name" = agent-vault ]; then\n'
@@ -450,8 +398,7 @@ def _simple(payload: Path, root: Path, product: str, module: str) -> dict[str, t
             f"if ('{product}' -ceq 'agent-vault') {{ $env:AGENT_VAULT_HOME = $_root }}\n",
             "",
         ),
-    ):
-        result[name] += tuple(body.replace(current, previous, 1) for body in result[name] if body.count(current) == 1)
+    ))
     if product == "agent-ssh":
         writer = _function(ps_install, "Write-Binstubs", True)
         result[product] += tuple(_ps_array(writer, {
@@ -563,57 +510,45 @@ def _templates(payload: Path, root: Path, product: str, *,
             result[name] = (_sh(auxiliary_sh, "STUBEOF"),)
             result[name + ".ps1"] = (_render_ps(auxiliary_ps, "ps1Content", {"__COMMAND__": name}),)
             result[name + ".cmd"] = (_render_ps(auxiliary_ps, "cmdContent", {"__COMMAND__": name}),)
-            result[name + ".ps1"] += (
-                _LOGGER_AUX_PRE_QUEUE_PS1.replace("__COMMAND__", name),
-            )
-        result[product + ".ps1"] += (_LOGGER_PRE_QUEUE_PS1,)
     _add_pre_footprint_follow_variants(product, result)
     return result
 
 
+def _append_predecessors(
+    result: dict[str, tuple[str, ...]], replacements: tuple[tuple[str, str, str], ...],
+) -> None:
+    for name, current, previous in replacements:
+        if name in result:
+            result[name] += tuple(
+                body.replace(current, previous, 1) for body in result[name] if body.count(current) == 1
+            )
+
+
+def _root_predecessors(product: str) -> tuple[tuple[str, str, str], ...]:
+    bridge = product == "agent-bridge"
+    prefix, keys = (
+        ("AGENT_BRIDGE_", ("INSTALL_DIR", "CONFIG_DIR")) if bridge
+        else ("AGENT_CONTAINERS_", ("HOME", "STATE_DIR"))
+    )
+    pad = " " * 16
+    shell = "".join(f'{pad}export {prefix}{key}="$_root"\n' for key in keys)
+    power = "".join(f"{pad}$env:{prefix}{key} = $_root\n" for key in keys)
+    if bridge:
+        shell += f'{pad}export {prefix}CONNECT_LOG="$_root/logs/connect.log"\n'
+        power += f"{pad}$env:{prefix}CONNECT_LOG = Join-Path $_root 'logs\\connect.log'\n"
+    return (
+        (product, pad + '_app_root="${AGENT_RT_ROOT:-$_root}"\n' + shell.replace("$_root", "$_app_root"), shell),
+        (product + ".ps1", pad + "$_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }\n"
+         + power.replace("$_root", "$_appRoot"), power),
+    )
+
+
 def _add_pre_footprint_follow_variants(product: str, result: dict[str, tuple[str, ...]]) -> None:
     """Retain exact pre-#16686 binstub predecessors for in-place legacy upgrades."""
-    replacements: dict[str, tuple[tuple[str, str, str], ...]] = {
-        "agent-bridge": (
-            (
-                "agent-bridge",
-                '                _app_root="${AGENT_RT_ROOT:-$_root}"\n'
-                '                export AGENT_BRIDGE_INSTALL_DIR="$_app_root"\n'
-                '                export AGENT_BRIDGE_CONFIG_DIR="$_app_root"\n'
-                '                export AGENT_BRIDGE_CONNECT_LOG="$_app_root/logs/connect.log"\n',
-                '                export AGENT_BRIDGE_INSTALL_DIR="$_root"\n'
-                '                export AGENT_BRIDGE_CONFIG_DIR="$_root"\n'
-                '                export AGENT_BRIDGE_CONNECT_LOG="$_root/logs/connect.log"\n',
-            ),
-            (
-                "agent-bridge.ps1",
-                "                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }\n"
-                "                $env:AGENT_BRIDGE_INSTALL_DIR = $_appRoot\n"
-                "                $env:AGENT_BRIDGE_CONFIG_DIR = $_appRoot\n"
-                "                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_appRoot 'logs\\connect.log'\n",
-                "                $env:AGENT_BRIDGE_INSTALL_DIR = $_root\n"
-                "                $env:AGENT_BRIDGE_CONFIG_DIR = $_root\n"
-                "                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_root 'logs\\connect.log'\n",
-            ),
-        ),
-        "agent-containers": (
-            (
-                "agent-containers",
-                '                _app_root="${AGENT_RT_ROOT:-$_root}"\n'
-                '                export AGENT_CONTAINERS_HOME="$_app_root"\n'
-                '                export AGENT_CONTAINERS_STATE_DIR="$_app_root"\n',
-                '                export AGENT_CONTAINERS_HOME="$_root"\n'
-                '                export AGENT_CONTAINERS_STATE_DIR="$_root"\n',
-            ),
-            (
-                "agent-containers.ps1",
-                "                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }\n"
-                "                $env:AGENT_CONTAINERS_HOME = $_appRoot\n"
-                "                $env:AGENT_CONTAINERS_STATE_DIR = $_appRoot\n",
-                "                $env:AGENT_CONTAINERS_HOME = $_root\n"
-                "                $env:AGENT_CONTAINERS_STATE_DIR = $_root\n",
-            ),
-        ),
+    if product in {"agent-bridge", "agent-containers"}:
+        _append_predecessors(result, _root_predecessors(product))
+        return
+    replacements = {
         "agent-codespaces": (
             (
                 "agent-codespaces.ps1",
@@ -650,11 +585,7 @@ def _add_pre_footprint_follow_variants(product: str, result: dict[str, tuple[str
             ),
         ),
     }
-    for name, current, previous in replacements.get(product, ()):
-        if name in result:
-            result[name] += tuple(
-                body.replace(current, previous, 1) for body in result[name] if body.count(current) == 1
-            )
+    _append_predecessors(result, replacements.get(product, ()))
     if product == "agent-codespaces" and "agent-codespaces" in result:
         new_fn = (
             "_resolve_python() {\n"
@@ -701,17 +632,7 @@ def owned_local_names(
     payload: Path, root: Path, module: str, contents: dict[str, str],
     *, publisher_root: Path | None = None, home: Path | None = None,
 ) -> tuple[str, ...]:
-    """Return only exact supported legacy command names owned by this installation.
-
-    Empty candidate maps require only module/path validation, with no source I/O.
-    Missing/malformed trusted sources raise when candidate commands exist.
-    A custom-root uninstall never owns fixed-default-root wrappers. Writers
-    that actually bind custom roots (Simple, Codespaces, Containers) are rendered
-    against that precise root. Publisher-bearing forms also bind this payload
-    or the installed deployment's recorded artifact path. That path supplies
-    literal template data only, never executable code or project-command ownership.
-    The caller remains responsible for physical-file and installation custody.
-    """
+    """Match owned ordinary command bodies; the caller still owns file custody."""
     product = module.replace("_", "-")
     if product not in _PRODUCTS or product.replace("-", "_") != module:
         raise ValueError(f"Unsupported command ownership module: {module!r}")
@@ -743,6 +664,11 @@ def owned_local_names(
         name for name, text in contents.items()
         if _text(text) in tuple(_text(body) for body in templates.get(name, ()))
     }
+    if product == "agent-logger":
+        selected.update(
+            name for name, digest in _LOGGER_PRE_QUEUE.items()
+            if name in contents and sha256(_text(contents[name]).encode("utf-8", "surrogatepass")).hexdigest() == digest
+        )
     selected = {
         name for name in selected
         if not name.endswith(".cmd") or name[:-4] + ".ps1" in selected

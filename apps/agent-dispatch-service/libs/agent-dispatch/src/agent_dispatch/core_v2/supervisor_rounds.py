@@ -83,7 +83,12 @@ class _SupervisorRoundsMixin:
         sup = cast("SupervisorV2", self)
         stop_key_params = inspect.signature(sup._bridge.stop_session_by_dedup_key).parameters
         for pending_dk, tid, known_sid in sup._store.list_session_cleanups(
-            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+            reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
         ):
             try:
                 if known_sid is not None:
@@ -131,7 +136,12 @@ class _SupervisorRoundsMixin:
 
         if sup._workspaces is not None:
             for wt_id, tid, cleanup_repo in sup._store.list_workspace_cleanups_with_repo(
-                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+                repo=sup._repo,
+                target=sup._scope_target,
+                machine=sup._machine,
+                labels=sup._labels,
+                reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ):
                 try:
                     if sup._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
@@ -141,7 +151,12 @@ class _SupervisorRoundsMixin:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
             for ws_dk, tid, cleanup_repo in sup._store.list_workspace_key_cleanups_with_repo(
-                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+                repo=sup._repo,
+                target=sup._scope_target,
+                machine=sup._machine,
+                labels=sup._labels,
+                reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ):
                 try:
                     if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):

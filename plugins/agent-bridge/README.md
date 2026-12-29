@@ -160,6 +160,12 @@ requirements while adopters retain instance and credential-source bindings.
 
 Supports **Windows** and **Linux/WSL** (macOS planned).
 
+On Linux, `agent-bridge service enroll-boot --dry-run` previews the scoped
+systemd user unit for a selected standalone application. Omit `--dry-run` to
+enable it for `default.target` without starting, stopping, or restarting the
+running Bridge. The legacy boot unit must already be disabled or absent. The
+new unit follows the published application launcher and retains `KillMode=process`.
+
 The POSIX systemd unit starts the installation-local `bin/start-agent-bridge`
 binstub, not a version-pinned console script. It uses the canonical
 current/last-known-good/completed-slot resolver, then asks prepared UV to select

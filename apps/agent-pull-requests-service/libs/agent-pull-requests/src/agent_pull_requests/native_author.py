@@ -256,6 +256,14 @@ def capability(args: Any, prefix: list[str], operation: str | None = None) -> di
     except (ValueError, TypeError):
         body = None
     if (
+        operation is None and response.returncode == 1 and isinstance(body, dict)
+        and body.get("schema") == "agent-worktrees.pr-author-capabilities"
+        and type(body.get("version")) is int and body["version"] == 1
+        and body.get("repo") == args.repo
+        and isinstance(body.get("error"), str) and body["error"].strip()
+    ):
+        raise ValueError(body["error"])
+    if (
         response.returncode or not isinstance(body, dict)
         or body.get("schema") != "agent-worktrees.pr-author-capabilities"
         or type(body.get("version")) is not int or body["version"] != 1

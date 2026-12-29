@@ -125,6 +125,8 @@ def has_retained_v2_work(
     *,
     repo: str | None = None,
     labels: Sequence[str] | None = None,
+    reject_labels: Sequence[str] | None = None,
+    owner: str | None = None,
     machine: str | None = None,
 ) -> bool:
     """Return ``True`` when ``db_path`` has any retained V2 task, attachment, or cleanup in scope."""
@@ -140,7 +142,10 @@ def has_retained_v2_work(
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
         if "core_v2_managed" not in task_cols:
             return False
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        eff_owner = owner if (owner and has_table(conn, "task_events")) else None
+        eligible_label_sql, eligible_label_params = build_label_filter_sql(
+            labels, reject_labels=reject_labels, allow_owner=None, table_alias="tasks"
+        )
         has_tm = "target_machine" in task_cols
         tm_col = ", target_machine" if has_tm else ""
         rows = conn.execute(
@@ -148,17 +153,66 @@ def has_retained_v2_work(
             "WHERE core_v2_managed = 1 "
             "AND status IN ('queued', 'claimed', 'started', 'suspended', 'submitted') "
             "AND (? IS NULL OR repo = ?) "
-            f"{label_sql}",
-            (repo, repo, *label_params),
+            f"{eligible_label_sql}",
+            (repo, repo, *eligible_label_params),
         ).fetchall()
         for row in rows:
             if not has_tm or row_machine_matches(row["target_machine"], machine):
                 return True
+        if eff_owner and reject_labels:
+            owner_label_sql, owner_label_params = build_label_filter_sql(
+                labels, reject_labels=reject_labels, allow_owner=eff_owner, table_alias="tasks"
+            )
+            pending_sql = (
+                " OR (status = 'queued' AND (pending_dedup_key IS NOT NULL OR pending_worktree_id IS NOT NULL))"
+                if ("pending_dedup_key" in task_cols and "pending_worktree_id" in task_cols)
+                else ""
+            )
+            owner_rows = conn.execute(
+                f"SELECT id{tm_col} FROM tasks "  # noqa: S608
+                "WHERE core_v2_managed = 1 "
+                f"AND (status IN ('claimed', 'started', 'suspended', 'submitted'){pending_sql}) "
+                "AND (? IS NULL OR repo = ?) "
+                f"{owner_label_sql}",
+                (repo, repo, *owner_label_params),
+            ).fetchall()
+            for row in owner_rows:
+                if not has_tm or row_machine_matches(row["target_machine"], machine):
+                    return True
+        if has_table(conn, "task_attachments"):
+            att_label_sql, att_label_params = build_label_filter_sql(
+                labels,
+                reject_labels=reject_labels,
+                allow_owner=eff_owner,
+                table_alias="t",
+                require_task_row=True,
+            )
+            att_rows = conn.execute(
+                f"SELECT t.target_machine AS target_machine FROM task_attachments a "  # noqa: S608
+                "JOIN tasks t ON t.id = a.task_id "
+                "WHERE a.detached_at IS NULL AND t.core_v2_managed = 1 "
+                "AND (? IS NULL OR t.repo = ?) "
+                f"{att_label_sql}",
+                (repo, repo, *att_label_params),
+            ).fetchall()
+            for arow in att_rows:
+                if not has_tm or row_machine_matches(arow["target_machine"], machine):
+                    return True
+        cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
+            labels,
+            reject_labels=reject_labels,
+            allow_owner=eff_owner,
+            table_alias="t",
+            require_task_row=bool(labels),
+        )
         for tbl in ("v2_session_cleanups", "v2_workspace_cleanups", "v2_workspace_key_cleanups"):
             if has_table(conn, tbl):
                 c_row = conn.execute(
-                    f"SELECT 1 FROM {tbl} WHERE (? IS NULL OR repo IS NULL OR repo = ?) LIMIT 1",  # noqa: S608
-                    (repo, repo),
+                    f"SELECT 1 FROM {tbl} c "  # noqa: S608
+                    "LEFT JOIN tasks t ON t.id = c.task_id "
+                    "WHERE (? IS NULL OR COALESCE(t.repo, c.repo) IS NULL OR COALESCE(t.repo, c.repo) = ?) "
+                    f"{cleanup_label_sql} LIMIT 1",
+                    (repo, repo, *cleanup_label_params),
                 ).fetchone()
                 if c_row is not None:
                     return True

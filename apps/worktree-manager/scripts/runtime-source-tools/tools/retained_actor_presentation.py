@@ -1,4 +1,4 @@
-"""Verify the retained guardian's presentation extension as AST data.
+"""Verify retained guardian extensions as AST data.
 
 Each edit must match once in its expected scope. The caller checks the
 remainder against the already admitted actor; no edited AST is executed.
@@ -107,6 +107,45 @@ def _keywords(code: str) -> list[ast.AST]:
     call = ast.parse(f"f({code})", mode="eval").body
     assert isinstance(call, ast.Call)
     return list(call.keywords)
+
+
+def snapshot_guardian_projection(
+    tree: ast.Module, key: Callable[[ast.AST], str],
+) -> ast.Module | None:
+    """Reduce only the verified input selection to the already pinned actor."""
+    projection = _Projection(tree, key)
+    try:
+        spawn = """
+try:
+    process = subprocess.Popen(
+        [sys.executable, "-I", *entry, "--owner-fd", str(owner_read), "--", *argv],
+        pass_fds=(owner_read,) if construction_fd is None else (owner_read, construction_fd),
+        start_new_session=True, **options,
+    )
+except OSError as error:
+    raise ChildLaunchError(f"Installer child could not start: {error}") from error
+"""
+        projection.statements(
+            "run_owned", """
+held = globals().get("_retained_guardian_sources")
+entry = ("-c", held["_installer_process.py"]) if held is not None else (str(Path(__file__).resolve()),)
+""" + spawn, spawn.replace("*entry", "str(Path(__file__).resolve())"),
+        )
+        projection.statements("_guardian_packet", """
+held = globals().get("_retained_guardian_sources")
+sources = {name: held[name] for name in members if not name.startswith("_construction_procutil/")} if held is not None else {}
+for name in (name for name in members if name not in sources):
+    with paths[name].open("rb") as incoming:
+        sources[name] = incoming.read(_GUARDIAN_SOURCE_LIMIT + 1)
+""", """
+sources = {}
+for name, path in paths.items():
+    with path.open("rb") as incoming:
+        sources[name] = incoming.read(_GUARDIAN_SOURCE_LIMIT + 1)
+""")
+    except _UnrecognizedPresentation:
+        return None
+    return projection.tree
 
 
 def _caller(projection: _Projection) -> None:

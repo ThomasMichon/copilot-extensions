@@ -867,7 +867,7 @@ def run_merge(
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
-        repo, number, config, mc = resolve_pr_target_with_master(args, verb="merge", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="merge", state_root=root, allow_branch_discovery=not raw_key)
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
         explicit_now = bool(getattr(args, "now", False))
@@ -893,6 +893,7 @@ def run_merge(
             "delete_branch": delete_branch,
         })
         ledger = IdempotencyLedger() if raw_key else None
+        from .standalone_branch_discovery import rediscover_merge_status_if_terminal
         if is_dry:
             if ledger is not None:
                 replayed = ledger.lookup(scope, raw_key, fp)
@@ -902,7 +903,7 @@ def run_merge(
             return execute_merge_dry_run(
                 args, driver=driver, repo=repo, number=number, config=config,
                 eff_auto=eff_auto, eff_label=eff_label, explicit_consent=explicit_consent,
-                check_eligibility=_check_merge_eligibility,
+                check_eligibility=_check_merge_eligibility, rediscover_terminal=rediscover_merge_status_if_terminal,
             )
         enforce_driver_mutation(driver, config, "merge_pull")
 
@@ -927,13 +928,8 @@ def run_merge(
 
         # Policy-aware, current-head eligibility check before mutating.
         try:
-            pr_status = driver.get_status(repo, number, config=config)
-            eligible, ineligible_reason, head_sha = _check_merge_eligibility(
-                pr_status,
-                config=config,
-                immediate_merge=not eff_auto and not eff_label,
-                consent_mode=bool(eff_auto or eff_label or explicit_consent),
-            )
+            number, pr_status = rediscover_merge_status_if_terminal(args, driver=driver, repo=repo, number=number, pr_status=driver.get_status(repo, number, config=config), config=config, raw_key=raw_key)
+            eligible, ineligible_reason, head_sha = _check_merge_eligibility(pr_status, config=config, immediate_merge=not eff_auto and not eff_label, consent_mode=bool(eff_auto or eff_label or explicit_consent))
             if not eligible:
                 raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")
         except Exception:

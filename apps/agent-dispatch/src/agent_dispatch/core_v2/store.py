@@ -535,11 +535,11 @@ class TaskStoreV2(
         repo: str | None = None,
         status: TaskStatusV2 | None = None,
         target: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None,
         limit: int = 100,
     ) -> list[TaskRecordV2]:
         status_val = status.value if status is not None else None
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, table_alias="tasks")
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {_TASK_SELECT_COLS} "  # noqa: S608
@@ -561,7 +561,7 @@ class TaskStoreV2(
         target: str | None = None,
         default_target: str | None = None,
         machine: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
         only_v2_managed: bool = False,
@@ -592,7 +592,7 @@ class TaskStoreV2(
             if exclude_pending_cleanups
             else ""
         )
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=worker, owner_requires_attachment=not pending_only, table_alias="tasks")
         snap_fn = getattr(task_filter, "snapshot", None)
         effective_filter = snap_fn() if callable(snap_fn) else task_filter
         with self._lock:
@@ -888,14 +888,14 @@ class TaskStoreV2(
         repo: str | None = None,
         target: str | None = None,
         machine: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None, allow_owner: str | None = None,
         exclude_attached: bool = False,
         only_v2_managed: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
         ts = time.time() if now is None else float(now)
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:

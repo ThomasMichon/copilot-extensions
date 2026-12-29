@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import inspect
-import json
 import hashlib
 import logging
 import os
@@ -19,7 +18,7 @@ from .supervisor_registration import supervisor_lease_scope
 from .supervisor_sources import _wait_step
 from .supervisor_status_io import (
     clear_profiled_withdrawing_phase, queue_profiled_withdrawing_phase,
-    read_status, settle_profiled_withdrawing_phase,
+    publish_prepared_status, read_status, settle_profiled_withdrawing_phase,
     unconfirmed_readiness_detail as unconfirmed_readiness_detail,
 )
 
@@ -174,8 +173,8 @@ class CandidateAdmission:
             t_pub - t0, t_gov - t0, t_decl - t_gov, t_probe - t_decl, t_pub - t_probe,
         )
 
-    def _publish(self, daemon: Any) -> None:
-        from agent_procutil._daemon_instance_identity import birth_identity, path_identity
+    def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native: Mapping[str, str] | None = None) -> None:
+        from agent_procutil._daemon_instance_identity import birth_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
         from .supervise_registration_cli import parse_supervisor_arguments
@@ -189,30 +188,22 @@ class CandidateAdmission:
                 raise RuntimeError("supervisor preparation directory is redirected")
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (receipt.instance_id + ".json")
-        arguments = parse_supervisor_arguments(daemon._self_update_argv)
+        arguments = args if args is not None else parse_supervisor_arguments(daemon._self_update_argv)
         self.record = {
             "runtime_version": self.version, "scope": supervisor_lease_scope(daemon.machine, daemon.env),
             "generation": {"pid": os.getpid(), "start_token": process_start_token(os.getpid())},
             "progress": {"phase": "prepared"}, "cycle_id": 0, "updated_at": time.time(),
             "owner": {"pid": os.getpid(), "authority_target": supervisor_authority_target(arguments)},
             "instance_id": receipt.instance_id, "registry_root": str(receipt.registry_root),
-            "birth": birth_identity(os.getpid()),
-            "settings": effective_settings(arguments),
+            "birth": birth_identity(os.getpid()), "settings": effective_settings(arguments),
+            **(native or {}),
         }
-        binding = getattr(daemon, "_master_profile", None)
+        binding = binding if binding is not None else getattr(daemon, "_master_profile", None)
         if binding is not None:
             self.record["profile_binding"] = binding.preparation()
         if not self.record["generation"]["start_token"] or not self.record["birth"]:
             raise RuntimeError("supervisor preparation native birth is unavailable")
-        pending = path.with_suffix(".pending")
-        with pending.open("x", encoding="utf-8") as stream:
-            json.dump(self.record, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            raise RuntimeError("supervisor preparation already has a publisher")
-        os.rename(pending, path)
-        self.artifact = path, path_identity(path)
+        self.artifact = path, publish_prepared_status(path, self.record)
         self.guard.add_artifact(path)
 
     def check_selection(self) -> None:

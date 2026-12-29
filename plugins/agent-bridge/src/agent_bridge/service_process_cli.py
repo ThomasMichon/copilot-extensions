@@ -866,6 +866,14 @@ def _cmd_service(
             core._service_start()
     elif action == "stop":
         core._service_stop()
+    elif action == "enroll-boot":
+        from .boot_enrollment import enroll
+
+        try:
+            print(enroll(dry_run=args.dry_run), end="")
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Bridge boot enrollment refused: {error}", file=sys.stderr)
+            sys.exit(1)
     elif action == "restart":
         # `restart` is not a distinct behavior: it is the same always-ZDD
         # cutover `deploy` performs (spawn passive -> health-gate -> flip ->
@@ -891,7 +899,7 @@ def _cmd_service(
             print("  Port: none (no live dynamic endpoint in active.json)")
         core._print_reconcile_status()
     else:
-        print("Usage: agent-bridge service {start|stop|restart|status}", file=sys.stderr)
+        print("Usage: agent-bridge service {start|stop|restart|status|enroll-boot}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -911,6 +919,7 @@ def register_service_control_commands(
         ),
         ("stop", "Stop the agent-bridge daemon"),
         ("status", "Show daemon status, port, and PID"),
+        ("enroll-boot", "Enroll the selected Linux application for boot without starting it"),
     ):
         action_p = service_sub.add_parser(_act, help=_help)
         if _act == "start":
@@ -932,4 +941,6 @@ def register_service_control_commands(
             from . import venue_cli
 
             venue_cli.add_deploy_cutover_flags(action_p, include_recover=False)
+        if _act == "enroll-boot":
+            action_p.add_argument("--dry-run", action="store_true", help="Preview the verified unit")
     service_p.set_defaults(func=_cmd_service)

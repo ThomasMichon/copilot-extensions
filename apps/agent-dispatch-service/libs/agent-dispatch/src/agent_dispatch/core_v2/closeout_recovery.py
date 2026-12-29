@@ -277,6 +277,8 @@ def _list_stalled_suspended_closeout_candidates(
     target: str | None,
     machine: str | None,
     labels: Sequence[str] | None,
+    reject_labels: Sequence[str] | None = None,
+    allow_owner: str | None = None,
     only_v2_managed: bool,
     cooldown_seconds: float,
     max_redeliveries: int | None,
@@ -308,7 +310,9 @@ def _list_stalled_suspended_closeout_candidates(
     if not unacked:
         return [], raw_next_cursor
 
-    label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+    label_sql, label_params = build_label_filter_sql(
+        labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
+    )
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     legacy_sql = no_active_legacy_reservation_sql(conn, "tasks")
     cleanup_sql = _pending_cleanup_exclusion_sql(conn, "tasks")
@@ -381,6 +385,7 @@ def rearm_stalled_suspended_closeouts(
     target: str | None = None,
     machine: str | None = None,
     labels: Sequence[str] | None = None,
+    reject_labels: Sequence[str] | None = None,
     only_v2_managed: bool = False,
     cooldown_seconds: float | None = 120.0,
     max_redeliveries: int | None = 5,
@@ -401,6 +406,8 @@ def rearm_stalled_suspended_closeouts(
             target=target,
             machine=machine,
             labels=labels,
+            reject_labels=reject_labels,
+            allow_owner=supervisor_id,
             only_v2_managed=only_v2_managed,
             cooldown_seconds=float(cooldown_seconds),
             max_redeliveries=max_redeliveries,
@@ -416,6 +423,8 @@ def rearm_stalled_suspended_closeouts(
                 target=target,
                 machine=machine,
                 labels=labels,
+                reject_labels=reject_labels,
+                allow_owner=supervisor_id,
                 only_v2_managed=only_v2_managed,
                 cooldown_seconds=float(cooldown_seconds),
                 max_redeliveries=max_redeliveries,
@@ -533,6 +542,7 @@ def run_closeout_recovery_pass(supervisor: Any, *, ts: float, report: Any) -> No
             target=supervisor._scope_target,
             machine=supervisor._machine,
             labels=supervisor._labels,
+            reject_labels=supervisor._reject_labels,
             only_v2_managed=supervisor._only_v2_managed,
             cooldown_seconds=cooldown,
             max_redeliveries=supervisor._max_closeout_redeliveries,

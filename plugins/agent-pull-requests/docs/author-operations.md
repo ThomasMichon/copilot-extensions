@@ -25,6 +25,19 @@ The frontend checks that actual response before the dependent operation.
 Missing or older peers refuse: no raw forge fallback, automatic update,
 credential workaround or silent switch to GitHub.
 
+The read-only native `author-capabilities --repo ... --json` probe also
+works outside an adopted checkout when the slug identifies one registered
+target. It loads only that repository's effective policy, including related
+control-plane overrides, and does not acquire a claimant or load sibling
+repository policies. A registered target without a local path can use an
+explicit machine-local or related PR binding. This is not a fallback for an
+unavailable configured checkout. An explicit project without a checkout must
+prove its own binding; it cannot borrow another repository's policy. Missing
+or ambiguous bindings report their reason. For incomplete or malformed policy
+inputs, the probe reports `policy_evidence: "incomplete"` and advertises no
+operations instead of enabling them from a lower-priority layer. Author
+mutations still require their existing claimant and operation checks.
+
 ## One-shot status when a federated read times out
 
 `master_timeout` means the managed read could not confirm the PR's state;
@@ -66,7 +79,8 @@ strips inherited `GIT_*` repository selector environment variables (`GIT_DIR`,
 `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`), and spawns the selected
 Worktrees runtime inside `cwd=<claimant-dir>` so Worktrees resolves claimant
 custody and project policy strictly from that directory. Passing a non-worktree
-directory still refuses inside Worktrees with no CWD fallback.
+directory still refuses mutation inside Worktrees with no CWD fallback. A
+read-only capability report does not attest claimant custody.
 
 ## GitHub and Gitea title and description updates
 

@@ -1412,14 +1412,63 @@ are unchanged.
   start that fails before its index record exists has only the cleanup hold as
   durable intent: if the hold cannot be written (write failure or busy
   ledger), its Host is not signalled and the launch stays pending. The
-  bridge then keeps that launch's custody for the session in memory, and the
-  next launch of the session first retries its reap and is refused until
-  every member is confirmed gone, so an empty ledger never admits a second
-  launch beside it. A bridge exit in that double-failure window drops the
-  in-memory custody, and that is a residual limitation. The Host runs with
-  the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
-  sweep finds a Host that has no index record. That Host and its child keep
-  running until they are stopped manually.
+  bridge keeps that launch's custody for the session in memory. Before a new
+  admission, if the retained local hosted launch has no usable exact index
+  row, the bridge refuses while any recorded member lacks positive exit
+  evidence. It records the original members in the cleanup ledger as an
+  `incomplete-index` receipt; no stop or replacement is attempted to resolve
+  that uncertainty. A known original group remains held even without a birth
+  pin; direct-process exits cannot substitute for confirmed group absence.
+  Admission observes but never reaps a retained holder. After asynchronous
+  evidence reads or writes, it releases only the exact observed holder
+  with positive exit proof. The retirement owner publishes a typed result
+  on the owning event loop to the exact captured `LocalRetirement`, before
+  its waiters resume. The result names the original launch, owner generation
+  and pinned Host, child and (on POSIX) group. Confirmed physical exit
+  without durable index and ledger settlement keeps the holder pending.
+  A changed holder, a replacement index record and empty rows without an
+  exact completion cannot authorize admission.
+  The empty-slot requirement survives a refusal and its retries; a successful
+  exact empty-slot Host registration or committed session end consumes it.
+  With a strictly absent index, explicit end can verify the retained
+  original pins and settle its ledger without attempting another stop.
+  A stopped index writer is incomplete evidence, not an admission failure
+  that authorizes another launch or cleanup.
+  A fresh frontend checks the receipt before launch, and
+  a failed write still refuses admission without discarding custody. A bridge
+  exit before the receipt can be persisted drops the in-memory custody.
+  For a new hosted startup the pipe below still bounds the Host's pre-handoff
+  lifetime. Older launches without the pipe retain the existing limitation:
+  no sweep finds a Host with no index record.
+- **Startup handoff.** The original launcher owns a private, one-way pipe to
+  the new local Host. The index writer requires both creation pins, durably
+  publishes a retirement-only record, writes the commitment byte, then
+  publishes the adoptable record under the same lock. Losing the launcher
+  before the byte closes the writer and invokes the Host's bounded
+  owner-stop path, including its own POSIX process group when it leads one.
+  On Linux, the dedicated Host uses its subreaper drain for this
+  pre-commitment ACP path, even if descendants ignore SIGTERM.
+  It refuses to execute the child if it cannot enumerate children,
+  open a pidfd, or verify pidfd signaling. On Windows, the private startup
+  requires a kill-on-close Job Object that disallows breakaway. On macOS
+  and other platforms without either owner, private startup is refused
+  before executing the child. These checks do not change non-pipe launches.
+  If the child exits before commitment, the Host still drains its surviving
+  tree without waiting for the writer to close. This works even when neither
+  the index record nor cleanup hold could be written. The final atomic
+  replacement makes the byte-committed record adoptable. An error after
+  replacement can leave that record visible even
+  if the final flush did not confirm; a crash can also leave the earlier
+  retirement-only row. After the byte is sent, an interrupted or unconfirmed
+  registration detaches without competing with recovery: the index holds
+  either an adoptable launch or a retirement obligation. The child never
+  inherits the pipe. Startup recovery and the periodic sweep use the same
+  retirement owner for a failed first handoff without an ACP ID. It claims the
+  exact observed record on the index writer under the lifecycle lock, then
+  retires only that launch. It neither adopts the failed session nor claims a replacement. A published
+  handoff with usable session metadata keeps ordinary `acp` survival. This
+  is not a process census, a frontend stop signal, or proof that teardown
+  has finished; existing retirement and native identity rules still apply.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.

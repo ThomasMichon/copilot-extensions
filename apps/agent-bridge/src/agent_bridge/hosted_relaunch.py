@@ -43,11 +43,12 @@ from .committed_cleanup import run_owned
 from .hosted_transport_prepare import (
     _UNSETTLED,
     HostedLaunch,
-    _settle_unsettled,
     hostable_locally,
     prepare_hosted_launch,
+    settle_local_launch_for_admission,
     spawner_stderr_tail,
 )
+from .local_retirement_evidence import LocalRetirementIdentity, LocalRetirementMembers, LocalRetirementResult
 from .session_host import host_record_v2
 from .session_host_launch_fence import LaunchFencePendingError
 
@@ -119,7 +120,24 @@ class LocalRetirement:
 
     def __init__(self, record: Any) -> None:
         self.record = record
+        self.members = LocalRetirementMembers.from_record(record)
+        self.identity = LocalRetirementIdentity.from_record(record)
+        self.retirement: LocalRetirementResult | None = None
         self.reaped: dict[str, Any] | None = None
+
+    def accept_retirement(self, result: LocalRetirementResult) -> None:
+        if self.reaped is not None or (
+            result.identity != self.identity or result.identity != LocalRetirementIdentity.from_record(self.record)
+        ):
+            return
+        self.retirement = result
+        if result.settled:
+            self.reaped = {"retired": True}
+
+    def settled_for_admission(self) -> bool:
+        result = self.retirement
+        return bool(result is not None and result.settled
+                    and result.identity == LocalRetirementIdentity.from_record(self.record))
 
     async def reap(self, manager: SessionManager, session_id: str, reason: str) -> None:
         if self.reaped is not None:
@@ -145,8 +163,12 @@ class LocalRetirement:
             self.reaped = {"retired": False, "journaled": True}
             return
         try:
-            await manager._reap_launch(self.record, reason)
+            result = await manager._reap_launch(self.record, reason)
         except LaunchFencePendingError as exc:
+            if exc.local_retirement is not None:
+                self.accept_retirement(exc.local_retirement)
+            if self.identity is not None:
+                raise
             if exc.superseded:
                 log.info("The registered launch of session %s is no longer indexed "
                          "(%s); leaving it to its owner", session_id, exc.reason)
@@ -155,7 +177,10 @@ class LocalRetirement:
             # Still owed, even once signalled: a retry re-admits the marked
             # record and retires it only after the processes are seen gone.
             raise
-        self.reaped = {"retired": True}
+        if isinstance(result, LocalRetirementResult):
+            self.accept_retirement(result)
+        elif self.identity is None:
+            self.reaped = {"retired": True}
 
 
 class RelaunchRound:
@@ -189,8 +214,8 @@ class RelaunchRound:
         launch another writer indexed since is left alone. One whose
         retirement does not finish -- including a stop signalled under a
         committed ``retiring`` marker but not yet seen to exit -- stays
-        unsettled for the session, so its next launch settles it first and is
-        refused while it cannot.
+        unsettled for the session, so its next admission refuses until the
+        existing retirement owner settles it.
         """
         started, self.started = self.started, None
         if started is None:
@@ -250,7 +275,7 @@ async def relaunch_hosted(
 
     target = prepared.target
     sid = session.session_id
-    await _settle_unsettled(manager, sid)
+    await settle_local_launch_for_admission(manager, sid)
     await hosted_cleanup_pending.require_settled_async(sid)
     await manager._retire_before_owned_spawn(
         session, target, reason="replaced by a hosted relaunch",

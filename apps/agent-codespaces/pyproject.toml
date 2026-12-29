@@ -220,14 +220,14 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-codespaces"
-"version" = "0.8.99-dev1"
+"version" = "0.8.100-dev1"
 "description" = "GitHub Codespaces lifecycle management, SSH transport, and credential relay"
 "readme" = "README.md"
 "license" = "MIT"
 "requires-python" = ">=3.11"
 "authors" = [{ "name" = "Thomas Michon" }]
 "dependencies" = ["agent-repository-policy", "pyyaml>=6.0.3", "keyring>=25.6.0", "agent-procutil", "agent-procutil>=0.1.0.dev7", "pyyaml>=6.0", "agent-zdd", "agent-zdd; sys_platform == 'win32'"]
-"scripts" = { "agent-codespaces" = "agent_codespaces.__main__:main" }
+"scripts" = { "agent-codespaces" = "agent_codespaces.fast_entry:console_entry" }
 "optional-dependencies" = { "dev" = ["pytest>=9.1.1", "pytest-asyncio>=1.4.0", "setuptools>=83.0.0", "pydantic>=2.0"] }
 
 [tool.uv.sources]

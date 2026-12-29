@@ -9,6 +9,7 @@ from .configuration_entry import select_configuration_read
 from .identity_read_entry import select_identity_read
 from .inventory_read_entry import select_inventory_read as select_inventory_read
 from .list_arguments import ARGUMENTS, INVENTORY_FLAGS
+from .repos_account_entry import select_repos_account_read
 from .repos_gh_entry import select_repos_gh
 
 
@@ -224,6 +225,7 @@ def run_module_if_selected() -> None:
     selected = (
         select_job_or_space(sys.argv[1:])
         or select_repos_gh(sys.argv[1:])
+        or select_repos_account_read(sys.argv[1:])
         or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:])
@@ -261,6 +263,7 @@ def console_entry() -> None:
     selected = (
         select_job_or_space(sys.argv[1:])
         or select_repos_gh(sys.argv[1:])
+        or select_repos_account_read(sys.argv[1:])
         or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
         or select_current_feed(sys.argv[1:])

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 def spawn_host(
     argv: Sequence[str | os.PathLike[str]], *, cwd: str | os.PathLike[str] | None,
     environment: Mapping[str, str] | None, state_dir: Path, phase: dict[str, bool],
+    startup_reader: int | None = None,
 ) -> tuple[subprocess.Popen[bytes] | WindowsDaemonProcess, BinaryIO]:
     """Return an admitted Host and its borrowed, bounded startup-output stream."""
     read_fd, write_fd = os.pipe()
@@ -35,7 +36,10 @@ def spawn_host(
                     instance=DaemonInstanceSpec(
                         "agent-bridge-session-host", state_dir, Path(__file__).resolve(),
                     ),
-                    stdio_fds=(null.fileno(), output.fileno(), output.fileno()),
+                    stdio_fds=(
+                        null.fileno() if startup_reader is None else startup_reader,
+                        output.fileno(), output.fileno(),
+                    ),
                 )
             except BaseException as error:
                 if (
