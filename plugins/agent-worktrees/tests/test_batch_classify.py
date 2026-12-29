@@ -153,14 +153,12 @@ def test_parallel_classification_honors_expired_deadline_and_propagates_errors()
         )
 
 
-def test_producer_helper_respects_monkeypatched_classify_records_live(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_producer_helper_handles_first_patched_call_and_subsequent_restoration() -> None:
+    from agent_worktrees import __main__ as core
+
     records = [_record("wt-1"), _record("wt-2")]
     patched_calls: list[list[str]] = []
-
-    def original_live(*_args: Any, **_kwargs: Any) -> dict[str, git_ops.WorktreeStateInfo]:
-        raise AssertionError("should have used parallel path when unpatched")
+    parallel_calls: list[str] = []
 
     def patched_live(
         recs: list[tracking.WorktreeRecord], *_args: Any, **_kwargs: Any,
@@ -168,15 +166,114 @@ def test_producer_helper_respects_monkeypatched_classify_records_live(
         patched_calls.append([r.worktree_id for r in recs])
         return {r.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED) for r in recs}
 
-    monkeypatch.setattr(batch_classify, "_ORIGINAL_CLASSIFY_LIVE", original_live)
-    fake_core = SimpleNamespace(
+    def fake_one(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        parallel_calls.append(rec.worktree_id)
+        return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.WIP)
+
+    # First call sees a monkeypatched _classify_records_live -> must call the patch.
+    patched_core = SimpleNamespace(
         _classify_records_live=patched_live,
         _build_active_paths=lambda *_: set(),
-        _classify_one_record=lambda *_, **__: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.WIP),
+        _classify_one_record=fake_one,
     )
-
-    out = batch_classify.classify_records_for_producer(
-        fake_core, records, None, repo=_repo(),
+    out_patched = batch_classify.classify_records_for_producer(
+        patched_core, records, None, repo=_repo(),
     )
     assert patched_calls == [["wt-1", "wt-2"]]
-    assert out["wt-1"].state == git_ops.WorktreeState.COMPLETED
+    assert out_patched["wt-1"].state == git_ops.WorktreeState.COMPLETED
+
+    # Subsequent call with restored real _classify_records_live -> must use parallel path.
+    restored_core = SimpleNamespace(
+        _classify_records_live=core._classify_records_live,
+        _build_active_paths=lambda *_: set(),
+        _classify_one_record=fake_one,
+    )
+    out_restored = batch_classify.classify_records_for_producer(
+        restored_core, records, None, repo=_repo(),
+    )
+    assert sorted(parallel_calls) == ["wt-1", "wt-2"]
+    assert out_restored["wt-1"].state == git_ops.WorktreeState.WIP
+
+
+def test_simultaneous_cleanup_errors_and_ordinary_error_retain_all_cleanup_ownership() -> None:
+    from agent_worktrees import push_timeout
+
+    def _make_cleanup_error(label: str) -> push_timeout.ObservationCleanupError:
+        err = push_timeout.ObservationCleanupError(label)
+        err.job = None
+        err.process = None
+        err.cleanup_resources = ()
+        err.operation_error = None
+        err.cleanup_error = RuntimeError(label)
+        err.attachment_error = None
+        err.creation_root = None
+        err.creation_refused = False
+        err.observation_deadline = 0.0
+        err.observation_path = label
+        err._job_empty_confirmed = False
+        err._settled = False
+        return err
+
+    err_a = _make_cleanup_error("cleanup-a")
+    err_b = _make_cleanup_error("cleanup-b")
+    barrier = threading.Barrier(3, timeout=5.0)
+    retained: list[push_timeout.ObservationCleanupError] = []
+
+    def classify_fail(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        barrier.wait()
+        if rec.worktree_id == "wt-0":
+            raise RuntimeError("ordinary-first")
+        if rec.worktree_id == "wt-1":
+            time.sleep(0.02)
+            raise err_a
+        time.sleep(0.02)
+        raise err_b
+
+    records = [_record("wt-0"), _record("wt-1"), _record("wt-2")]
+    with pytest.raises(push_timeout.ObservationCleanupError) as exc_info:
+        with batch_classify.cleanup_error_scope(retained.append):
+            batch_classify.classify_records_bounded(
+                records,
+                None,
+                repo=_repo(),
+                active_paths=set(),
+                classify_one=classify_fail,
+                max_workers=3,
+            )
+
+    assert exc_info.value in (err_a, err_b)
+    assert set(retained) == {err_a, err_b}
+
+
+def test_observation_boundary_exception_cancels_queued_work() -> None:
+    class _Deferred(Exception):
+        pass
+
+    records = [_record(f"wt-{i}") for i in range(8)]
+    started: list[str] = []
+    release = threading.Event()
+
+    def slow_one(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        started.append(rec.worktree_id)
+        if rec.worktree_id == "wt-0":
+            return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.WIP)
+        release.wait(timeout=1.0)
+        return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.WIP)
+
+    def failing_boundary() -> None:
+        release.set()
+        raise _Deferred("governance-deferred")
+
+    with pytest.raises(_Deferred, match="governance-deferred"):
+        with progress_scope(failing_boundary):
+            batch_classify.classify_records_bounded(
+                records,
+                None,
+                repo=_repo(),
+                active_paths=set(),
+                classify_one=slow_one,
+                max_workers=2,
+            )
+
+    # Queued records beyond the 2 active workers must have been cancelled, not all 8 run.
+    assert len(started) < len(records)

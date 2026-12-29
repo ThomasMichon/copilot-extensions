@@ -14,7 +14,7 @@ from typing import Any, Protocol, TypeVar
 from . import config as cfg
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
 from . import loop_governance, worktrees_incremental, worktrees_incremental_liveness
-from .batch_classify import classify_records_for_producer
+from .batch_classify import classify_records_for_producer, cleanup_error_scope
 from .monitor_projection_cache import SegmentOwner
 from .observation_progress import progress_scope
 from .status_monitor_content import ContentOwner, refresh_content_segments
@@ -117,15 +117,16 @@ def publish_active_project(
             content_paths.clear()
 
         def publish() -> int:
-            return _publish_active_project(
-                runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
-                on_progress=on_progress, content_paths=content_paths,
-                publication_guard=commit,
-                expected_epoch=epoch,
-                dep_epochs_snapshot=dep_epochs,
-                allow_incremental=allow_incremental,
-                sweep_mode=sweep_mode,
-            )
+            with cleanup_error_scope(None if cleanup_owner is None else (lambda exc: cleanup_owner.retain_unclaimed_cleanup(project, None, exc))):
+                return _publish_active_project(
+                    runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
+                    on_progress=on_progress, content_paths=content_paths,
+                    publication_guard=commit,
+                    expected_epoch=epoch,
+                    dep_epochs_snapshot=dep_epochs,
+                    allow_incremental=allow_incremental,
+                    sweep_mode=sweep_mode,
+                )
 
         if cleanup_owner is not None and git_ops._windows_observation():
             from .status_segment_cache import run_project_roster_observation

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any, Protocol, TypeVar
 
-from . import config as cfg, git_ops, sessions, tracking
+from . import config as cfg, git_ops, push_timeout, sessions, tracking
 from .observation_progress import observation_boundary, progress_scope
 
 DEFAULT_MAX_WORKERS = 4
@@ -16,6 +17,21 @@ MAX_ALLOWED_WORKERS = 8
 WORKERS_ENV = "AGENT_WORKTREES_CLASSIFY_WORKERS"
 
 _T = TypeVar("_T")
+
+_CleanupHandler = Callable[[push_timeout.ObservationCleanupError], None]
+_CLEANUP_HANDLER: contextvars.ContextVar[_CleanupHandler | None] = contextvars.ContextVar(
+    "worktrees_batch_classify_cleanup_handler", default=None,
+)
+
+
+@contextlib.contextmanager
+def cleanup_error_scope(handler: _CleanupHandler | None) -> Iterator[None]:
+    """Bind a per-sweep handler that retains every ``ObservationCleanupError``."""
+    token = _CLEANUP_HANDLER.set(handler)
+    try:
+        yield
+    finally:
+        _CLEANUP_HANDLER.reset(token)
 
 
 class _Deadline(Protocol):
@@ -34,6 +50,15 @@ def configured_max_workers(default: int = DEFAULT_MAX_WORKERS) -> int:
     return max(1, min(MAX_ALLOWED_WORKERS, parsed))
 
 
+def _cancel_others(
+    pending: dict[Future[git_ops.WorktreeStateInfo], tracking.WorktreeRecord],
+    done: Future[git_ops.WorktreeStateInfo],
+) -> None:
+    for other in pending:
+        if other is not done:
+            other.cancel()
+
+
 def classify_records_bounded(
     records: Sequence[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None,
@@ -43,6 +68,7 @@ def classify_records_bounded(
     classify_one: Callable[..., git_ops.WorktreeStateInfo],
     deadline: _Deadline | None = None,
     max_workers: int | None = None,
+    on_cleanup_error: _CleanupHandler | None = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """Classify worktree records with bounded thread concurrency while keeping
     ``PresentationProgress`` callbacks strictly on the calling thread and
@@ -50,6 +76,7 @@ def classify_records_bounded(
     """
     if not records:
         return {}
+    cleanup_handler = on_cleanup_error if on_cleanup_error is not None else _CLEANUP_HANDLER.get()
     workers = (
         max(1, min(MAX_ALLOWED_WORKERS, max_workers))
         if max_workers is not None
@@ -81,6 +108,7 @@ def classify_records_bounded(
     results: dict[str, git_ops.WorktreeStateInfo] = {}
     worker_count = min(workers, len(records))
     first_error: BaseException | None = None
+    cleanup_errors: list[push_timeout.ObservationCleanupError] = []
 
     with ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="aw-classify",
@@ -100,16 +128,27 @@ def classify_records_bounded(
             rec = pending[done]
             try:
                 results[rec.worktree_id] = done.result()
+            except push_timeout.ObservationCleanupError as cleanup_exc:
+                cleanup_errors.append(cleanup_exc)
+                if cleanup_handler is not None:
+                    cleanup_handler(cleanup_exc)
+                if first_error is None:
+                    first_error = cleanup_exc
+                _cancel_others(pending, done)
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
-                    for other in pending:
-                        if other is not done:
-                            other.cancel()
+                _cancel_others(pending, done)
             else:
-                if first_error is None:
-                    observation_boundary()
+                if first_error is None and not cleanup_errors:
+                    try:
+                        observation_boundary()
+                    except BaseException as cb_exc:
+                        first_error = cb_exc
+                        _cancel_others(pending, done)
 
+    if cleanup_errors:
+        raise cleanup_errors[0]
     if first_error is not None:
         raise first_error
 
@@ -121,7 +160,12 @@ def classify_records_bounded(
     }
 
 
-_ORIGINAL_CLASSIFY_LIVE: object | None = None
+def _is_unpatched_classify_records_live(fn: object) -> bool:
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", None) == "agent_worktrees.__main__"
+        and getattr(fn, "__qualname__", None) == "_classify_records_live"
+    )
 
 
 def classify_records_for_producer(
@@ -132,12 +176,9 @@ def classify_records_for_producer(
     repo: cfg.RepoConfig,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """Use bounded parallel classification unless ``core._classify_records_live`` was patched."""
-    global _ORIGINAL_CLASSIFY_LIVE
     if not records:
         return {}
-    if _ORIGINAL_CLASSIFY_LIVE is None:
-        _ORIGINAL_CLASSIFY_LIVE = core._classify_records_live
-    if core._classify_records_live is not _ORIGINAL_CLASSIFY_LIVE:
+    if not _is_unpatched_classify_records_live(core._classify_records_live):
         return core._classify_records_live(records, session_ctx, repo=repo)  # type: ignore[no-any-return]
     active_paths: set[str] = core._build_active_paths(records, session_ctx)
     return classify_records_bounded(
