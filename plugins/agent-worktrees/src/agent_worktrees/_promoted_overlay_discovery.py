@@ -408,7 +408,7 @@ def collect_managed_checkouts(
                     continue
                 if not records:
                     continue
-                project_config: cfg.Config | None = None
+                repo_config: cfg.Config | None = None
                 config_loaded = False
                 for record in records:
                     if record.status in _TERMINAL_STATUSES or not record.worktree_path:
@@ -422,11 +422,11 @@ def collect_managed_checkouts(
                         if not has_pair or pair_key is None or pair_key in candidates:
                             continue
                     if not config_loaded:
-                        project_config = load_config_cached(repo_name, loaded_configs)
+                        repo_config = load_config_cached(repo_name, loaded_configs)
                         config_loaded = True
-                    if project_config is None:
+                    if repo_config is None:
                         continue
-                    if not is_local_admitted_record(record, project_config):
+                    if not is_local_admitted_record(record, repo_config):
                         continue
                     _add(record.worktree_path)
                     pair_path = resolve_local_pair_worktree(record, config_cache=loaded_configs)

@@ -409,6 +409,7 @@ def compose_from_pair(
     _resolution: state_root.StatePair | None = None,
 ) -> dict[str, Any]:
     """Compose a valid pair or safely sanitize its stale managed overlay."""
+    loaded_config: cfg.Config | None
     if _resolution is not None and config is not None:
         resolution, loaded_config, config_error = _resolution, config, None
     else:
