@@ -27,10 +27,12 @@ configuration match; it verifies the new coordinator at the resolved address.
 Adapter discovery uses Windows IP Helper, not a PowerShell command. If the
 lookup fails or times out, startup reports that failure rather than selecting
 an unrelated interface.
-Automatic detection requires a Hyper-V virtual Ethernet adapter description
-for the standard `vEthernet (WSL)` and `vEthernet (WSL (Hyper-V firewall))`
-aliases, including their numeric suffix forms.
-For another custom WSL alias, verify its IPv4 address independently and set
+Automatic detection verifies that the adapter's interface GUID belongs to
+one of [WSL's default NAT switches](https://github.com/microsoft/WSL/blob/0629695b0169b6148a5c7213688db8305aadbc83/src/windows/common/WslCoreNetworkingSupport.h#L159-L160).
+The check uses the read-only Hyper-V switch and port registry without elevation.
+A matching adapter name and Hyper-V description alone are not sufficient.
+For a custom alias, a non-default WSL NAT switch, or unavailable switch
+metadata, verify the adapter's IPv4 address independently and set
 `AGENT_DISPATCH_HOST` explicitly.
 
 Optional command telemetry uses the exact local `consumer-telemetry.json`

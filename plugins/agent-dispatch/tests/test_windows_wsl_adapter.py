@@ -9,10 +9,52 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
 from agent_dispatch import netinfo, windows_wsl_adapter as native
+
+_WSL_SWITCH = "790e58b4-7939-4434-9358-89ae7ddbe87e"
+_LAN_SWITCH = "42de393e-a76d-4c98-9f19-bec2e780d1ce"
+_PORT = "1a0bd47f-f722-47b6-aa5c-d4b48de0277f"
+_INTERFACE = "078a8be9-9b99-43d2-8e90-260f8a6e5835"
+_ADAPTER_NAME = f"{{{_INTERFACE}}}".encode("ascii")
+
+
+class _RegistryKey(str):
+    def __enter__(self) -> _RegistryKey:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        pass
+
+
+def _mock_switch_registry(
+    monkeypatch: pytest.MonkeyPatch, *, switch: str, owner: str, denied: bool = False,
+) -> None:
+    root = r"hklm\SYSTEM\CurrentControlSet\Services\vmsmp\Parameters"
+    switch_path = rf"{root}\SwitchList\{switch}"
+    nic_path = rf"{root}\NicList\{_PORT}"
+    values = {"SwitchName": owner.upper(), "DeviceGuid": "\\Device\\{" + _INTERFACE.upper() + "}"}
+
+    def open_key(parent: str, subkey: str) -> _RegistryKey:
+        path = rf"{parent}\{subkey}"
+        if path == nic_path and denied:
+            raise PermissionError("test registry access denied")
+        if path not in (root, switch_path, nic_path):
+            raise FileNotFoundError(path)
+        return _RegistryKey(path)
+
+    monkeypatch.setattr(native, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setitem(
+        sys.modules, "winreg", SimpleNamespace(
+            HKEY_LOCAL_MACHINE="hklm", REG_SZ=1, OpenKey=open_key,
+            QueryInfoKey=lambda key: (int(key == switch_path), 0, 0),
+            EnumKey=lambda *_args: _PORT,
+            QueryValueEx=lambda _key, name: (values[name], 1),
+        ),
+    )
 
 
 def _unicast(ip: str, *, state: int = 4) -> tuple[native._Unicast, native._SockaddrIn]:
@@ -25,17 +67,21 @@ def _unicast(ip: str, *, state: int = 4) -> tuple[native._Unicast, native._Socka
     return unicast, sockaddr
 
 
-@pytest.mark.parametrize("alias", ["vEthernet (WSL (Hyper-V firewall))", "vEthernet (WSL) 2"])
+@pytest.mark.parametrize(("alias", "switch"), [
+    ("vEthernet (WSL (Hyper-V firewall))", _WSL_SWITCH),
+    ("vEthernet (WSL) 2", "b95d0c5e-57d4-412b-b571-18a81a16e005"),
+])
 def test_native_adapter_list_ignores_lan_and_nonpreferred_wsl_addresses(
-    monkeypatch: pytest.MonkeyPatch, alias: str,
+    monkeypatch: pytest.MonkeyPatch, alias: str, switch: str,
 ) -> None:
+    _mock_switch_registry(monkeypatch, switch=switch, owner=switch)
     lan, lan_addr = _unicast("192.0.2.4")
     tentative, tentative_addr = _unicast("192.0.2.9", state=1)
     preferred, preferred_addr = _unicast("192.0.2.17")
     keep_alive = (lan_addr, tentative_addr, preferred_addr)
     tentative.Next = ctypes.pointer(preferred)
     wsl = native._Adapter(
-        FriendlyName=alias, Description="Hyper-V Virtual Ethernet Adapter #2",
+        AdapterName=_ADAPTER_NAME, FriendlyName=alias, Description="Hyper-V Virtual Ethernet Adapter #2",
         FirstUnicastAddress=ctypes.pointer(tentative),
     )
     sizes: list[int] = []
@@ -64,9 +110,10 @@ def test_bind_fails_closed_when_matching_adapter_has_no_usable_ipv4(
 ) -> None:
     wildcard, address = _unicast("0.0.0.0")  # noqa: S104 -- invalid observed address, never bound
     adapter = native._Adapter(
-        FriendlyName="vEthernet (WSL)", Description="Hyper-V Virtual Ethernet Adapter",
+        AdapterName=_ADAPTER_NAME, FriendlyName="vEthernet (WSL)", Description="Hyper-V Virtual Ethernet Adapter",
         FirstUnicastAddress=ctypes.pointer(wildcard),
     )
+    monkeypatch.setattr(native, "_wsl_nat_interfaces", lambda: {UUID(_INTERFACE)})
     result = native._find_wsl_ipv4(ctypes.pointer(adapter))
     assert result == (True, None)
     monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
@@ -100,6 +147,27 @@ def test_unrecognized_wsl_alias_is_not_treated_as_absent(alias: str, description
     with pytest.raises(native.WslAdapterError) as error:
         native._find_wsl_ipv4(ctypes.pointer(adapter))
     assert alias in str(error.value)
+    assert "AGENT_DISPATCH_HOST" in str(error.value)
+    del sockaddr
+
+
+@pytest.mark.parametrize(("adapter_name", "switch", "owner", "denied", "reason"), [
+    (_ADAPTER_NAME, _LAN_SWITCH, _LAN_SWITCH, False, "cannot verify WSL NAT switch ownership"),
+    (_ADAPTER_NAME, _WSL_SWITCH, _LAN_SWITCH, False, "cannot verify WSL NAT switch ownership"),
+    (b"{1eecf1fa-1b01-4061-be49-338fd0b548fe}", _WSL_SWITCH, _WSL_SWITCH, False, "cannot verify WSL NAT switch ownership"),
+    (_ADAPTER_NAME, _WSL_SWITCH, _WSL_SWITCH, True, "test registry access denied"),
+])
+def test_native_adapter_rejects_unverified_switch_ownership(
+    monkeypatch: pytest.MonkeyPatch, adapter_name: bytes, switch: str, owner: str, denied: bool, reason: str,
+) -> None:
+    _mock_switch_registry(monkeypatch, switch=switch, owner=owner, denied=denied)
+    lan, sockaddr = _unicast("192.0.2.4")
+    adapter = native._Adapter(
+        AdapterName=adapter_name, FriendlyName="vEthernet (WSL (Hyper-V firewall))",
+        Description="Hyper-V Virtual Ethernet Adapter", FirstUnicastAddress=ctypes.pointer(lan),
+    )
+    with pytest.raises(native.WslAdapterError, match=reason) as error:
+        native._find_wsl_ipv4(ctypes.pointer(adapter))
     assert "AGENT_DISPATCH_HOST" in str(error.value)
     del sockaddr
 

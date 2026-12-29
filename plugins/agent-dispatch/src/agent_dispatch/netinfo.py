@@ -266,7 +266,7 @@ def _nat_bind_host(status: str, ip: str | None) -> str:
         "agent-dispatch: NAT WSL networking detected but the 'vEthernet (WSL)' "
         "adapter has no resolvable IPv4 address yet -- refusing to bind "
         "0.0.0.0/LAN. Retry once WSL networking is up "
-        f"(vEthernet query status: {status})."
+        f"(vEthernet query status: {status}), or set AGENT_DISPATCH_HOST to the verified WSL adapter IPv4 address."
     )
 
 

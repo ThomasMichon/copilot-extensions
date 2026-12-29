@@ -11,9 +11,17 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Protocol, cast
+from uuid import UUID
 
 _WSL_ALIASES = frozenset({"vethernet (wsl)", "vethernet (wsl (hyper-v firewall))"})
 _HYPER_V_DESCRIPTION = re.compile(r"hyper-v virtual ethernet adapter(?: #[1-9][0-9]*)?")
+# Default NAT network IDs (plain and firewall), defined by Microsoft WSL in WslCoreNetworkingSupport.h.
+_WSL_NAT_SWITCH_IDS = (
+    UUID("b95d0c5e-57d4-412b-b571-18a81a16e005"),
+    UUID("790e58b4-7939-4434-9358-89ae7ddbe87e"),
+)
+_VMSMP_PARAMETERS = r"SYSTEM\CurrentControlSet\Services\vmsmp\Parameters"
+_HOST_HINT = "set AGENT_DISPATCH_HOST to the verified WSL adapter IPv4 address"
 _ADDRESS_FLAGS = 0x0100 | 0x0002 | 0x0004 | 0x0008  # All interfaces, unicast only; no DNS servers.
 _INITIAL_BUFFER_SIZE = 15 * 1024
 _MAX_BUFFER_SIZE = 1024 * 1024
@@ -112,9 +120,53 @@ def _read_adapters() -> tuple[bool, str | None]:
     raise WslAdapterError("GetAdaptersAddresses adapter table kept growing")
 
 
+def _guid(text: object) -> UUID | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        return UUID(text)
+    except ValueError:
+        return None
+
+
+def _wsl_nat_interfaces() -> set[UUID]:
+    if sys.platform != "win32":
+        raise WslAdapterError(f"Hyper-V switch metadata is only available on Windows; {_HOST_HINT}")
+    import winreg
+
+    interfaces: set[UUID] = set()
+    device_prefix = "\\device\\"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _VMSMP_PARAMETERS) as root:
+        for switch_id in _WSL_NAT_SWITCH_IDS:
+            try:
+                switch = winreg.OpenKey(root, rf"SwitchList\{switch_id}")
+            except FileNotFoundError:
+                continue
+            with switch:
+                for index in range(winreg.QueryInfoKey(switch)[0]):
+                    port = winreg.EnumKey(switch, index)
+                    if _guid(port) is None:
+                        continue
+                    try:
+                        with winreg.OpenKey(root, rf"NicList\{port}") as nic:
+                            owner, owner_type = winreg.QueryValueEx(nic, "SwitchName")
+                            device, device_type = winreg.QueryValueEx(nic, "DeviceGuid")
+                    except FileNotFoundError:
+                        continue
+                    if owner_type != winreg.REG_SZ or _guid(owner) != switch_id:
+                        continue
+                    if device_type == winreg.REG_SZ and isinstance(device, str) and device.casefold().startswith(device_prefix):
+                        interface = _guid(device[len(device_prefix):])
+                        if interface is not None:
+                            interfaces.add(interface)
+    return interfaces
+
+
 def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | None]:
     seen = False
     unrecognized: str | None = None
+    unverified: str | None = None
+    wsl_interfaces: set[UUID] | None = None
     while adapters:
         adapter = adapters.contents
         adapters = adapter.Next
@@ -128,6 +180,16 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
         if not (known_alias and hyper_v):
             if unrecognized is None and alias.startswith("vethernet (wsl"):
                 unrecognized = name
+            continue
+        if wsl_interfaces is None:
+            try:
+                wsl_interfaces = _wsl_nat_interfaces()
+            except OSError as error:
+                raise WslAdapterError(f"unable to read Hyper-V switch ownership metadata: {error}; {_HOST_HINT}") from error
+        interface = _guid((adapter.AdapterName or b"").decode("ascii", errors="replace"))
+        if interface not in wsl_interfaces:
+            if unverified is None:
+                unverified = name
             continue
         seen = True
         addresses = adapter.FirstUnicastAddress
@@ -145,11 +207,11 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
             ip = ipaddress.IPv4Address(bytes(sockaddr.IPv4))
             if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
                 return True, str(ip)
-    if not seen and unrecognized is not None:
-        raise WslAdapterError(
-            f"unrecognized WSL virtual Ethernet adapter alias {unrecognized[:120]!r}; "
-            "set AGENT_DISPATCH_HOST to the verified WSL adapter IPv4 address"
-        )
+    if not seen:
+        if unverified is not None:
+            raise WslAdapterError(f"cannot verify WSL NAT switch ownership for adapter {unverified[:120]!r}; {_HOST_HINT}")
+        if unrecognized is not None:
+            raise WslAdapterError(f"unrecognized WSL virtual Ethernet adapter alias {unrecognized[:120]!r}; {_HOST_HINT}")
     return seen, None
 
 
