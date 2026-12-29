@@ -577,6 +577,11 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     _write(companion, "not the selected companion\n").chmod(0o600)
     assert state() == "launcher-unverified"
     _write(companion, publication[companion.name]).chmod(0o600)
+    assert state() == "launcher-unverified"
+    entry = _write(slot / "agent-vault.sh", "#!/bin/sh\nexit 0\n")
+    entry.chmod(0o600)
+    assert state() == "launcher-unverified"
+    entry.chmod(0o700)
     assert state() == "verified"
 
 
