@@ -20,6 +20,8 @@ from pathlib import Path, PureWindowsPath
 from sys import modules as _modules
 from typing import Any, Callable
 
+from configuration_context.footprint import application_root
+
 from .linux_scheduler_preflight import read_linux_scheduler_presence
 from .scheduler_retirement import (
     CommandOutcome, RetirementBusy, SchedulerRunner, TaskConfigWriter,
@@ -434,9 +436,13 @@ def _linux_exec_start(
 
 
 def render_linux_service_unit(
-    tier: str, *, machine: str | None = None, home: Path | None = None
+    tier: str, *, machine: str | None = None, home: Path | None = None, legacy: bool = False,
 ) -> str:
     base = home if home is not None else Path.home()
+    application = None if legacy else application_root("agent-machines", origin=__file__)
+    directory = task_working_directory(home)
+    if application is not None:
+        directory = str(application).replace("%", "%%")
     local_bin = base / ".local" / "bin"
     path_value = f"PATH={local_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     return (
@@ -445,7 +451,7 @@ def render_linux_service_unit(
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"WorkingDirectory={task_working_directory(home)}\n"
+        f"WorkingDirectory={directory}\n"
         # systemd --user's own manager environment carries a minimal PATH
         # (confirmed live: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
         # :/sbin:/bin, no `~/.local/bin`) -- every facility binstub this

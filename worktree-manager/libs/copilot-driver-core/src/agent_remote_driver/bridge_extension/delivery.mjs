@@ -57,6 +57,17 @@ export const PROMPT_REPLY_GUIDANCE = "To reply, use the exact argv[0] from " +
 // docs/delegation-contract.md flags as "experimental until single-stream
 // admission is proven".
 export const DELIVERY_SOURCE = "agent-bridge";
+const DISPLAY_BODY_LIMIT = 4000;
+const DISPLAY_SENDER_LIMIT = 120;
+
+function displayText(value, limit) {
+  const text = String(value ?? "");
+  let preview = text.slice(0, limit);
+  if (text.length > limit && /[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0, -1);
+  return preview.replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, "") +
+    (text.length > limit ? "\n[Message preview truncated]" : "");
+}
 
 export function renderDeliveredPrompt(msg) {
   const kind = msg.kind && msg.kind !== "prompt" ? String(msg.kind) : null;
@@ -78,14 +89,19 @@ export function renderDeliveredPrompt(msg) {
 // delivered message. Centralized so every delivery path (today: the inbox
 // poller) is guaranteed to carry an explicit, non-"user" source.
 export function buildDeliveredSendOptions(msg) {
+  const sender = displayText(msg.sender || "peer", DISPLAY_SENDER_LIMIT)
+    .split("\n", 1)[0].replace(/\t/g, " ").trim() || "peer";
+  const body = displayText(msg.body, DISPLAY_BODY_LIMIT);
   return {
     prompt: renderDeliveredPrompt(msg),
-    displayPrompt: `Message from ${msg.sender || "peer"} (via agent-bridge)`,
+    displayPrompt: `Message from ${sender} (via agent-bridge)${body ? `\n\n${body}` : ""}`,
     source: DELIVERY_SOURCE,
   };
 }
 
-const MSG_ID_ATTR = /<agent-message\b[^>]*\bmsg-id="(\d+)"/;
+const LEGACY_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>(?:\r?\n){1,2}/;
+const LEADING_MESSAGE_HEADER = /^\s*<agent-message(?=\s|>)([^>]*)>/;
+const MESSAGE_ATTR = /(?:^|\s)([\w-]+)="([^"]*)"(?=\s|$)/g;
 
 // The bridge message id a `user.message` event carries, when it is one of our
 // deliveries (the rendered envelope names it), else null.
@@ -93,8 +109,13 @@ export function consumedMessageId(event) {
   if (event?.type !== "user.message" || isSubAgentEvent(event)) return null;
   const data = event.data || {};
   if (data.source !== undefined && data.source !== DELIVERY_SOURCE) return null;
-  const match = MSG_ID_ATTR.exec(String(data.transformedContent ?? data.content ?? ""));
-  return match ? Number(match[1]) : null;
+  const content = data.transformedContent ?? data.content;
+  if (typeof content !== "string") return null;
+  const header = LEADING_MESSAGE_HEADER.exec(content.replace(LEGACY_DATETIME_PREFIX, ""));
+  if (!header) return null;
+  const ids = [...header[1].matchAll(MESSAGE_ATTR)].filter((match) => match[1] === "msg-id");
+  const id = ids.length === 1 && /^\d+$/.test(ids[0][2]) ? Number(ids[0][2]) : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 // Messages handed to session.send() that the CLI has not yet recorded as a
