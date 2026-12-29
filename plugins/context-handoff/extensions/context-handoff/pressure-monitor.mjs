@@ -194,11 +194,11 @@ export function createPressureMonitor({
     return sessionOverride;
   }
 
-  function currentEffectiveThresholds() {
+  function currentEffectiveThresholds(tokenLimit = knownTokenLimit()) {
     const effective = effectiveThresholds(
       handoffConfig.thresholds,
       currentOverride(),
-      knownTokenLimit(),
+      tokenLimit,
     );
     if (effective.warning) {
       warnOnce(`override-warning:${effective.warning}`, `[Context Handoff] ${effective.warning}`);
@@ -261,8 +261,9 @@ export function createPressureMonitor({
   }
 
   function evaluatePressure(currentTokens, tokenLimit, { warn = false } = {}) {
+    const candidateLimit = Number.isFinite(tokenLimit) && tokenLimit > 0 ? tokenLimit : null;
     try {
-      return contextPressure(currentTokens, tokenLimit, currentEffectiveThresholds());
+      return contextPressure(currentTokens, tokenLimit, currentEffectiveThresholds(candidateLimit));
     } catch (error) {
       if (warn) {
         const message = error instanceof Error ? error.message : String(error);
@@ -312,11 +313,13 @@ export function createPressureMonitor({
 
   function invalidateUsageForModelSwitch(nextModel, nextTier) {
     const modelChanged = Boolean(nextModel && nextModel !== activeModel);
-    const previousTokenLimit = state.tokenLimit > 0
+    const previousLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
+    const currentLimit = state.tokenLimit > 0
       ? state.tokenLimit
       : (latestCandidateSample?.event?.data?.tokenLimit > 0
         ? latestCandidateSample.event.data.tokenLimit
         : null);
+    if (currentLimit !== null) previousLimits.add(currentLimit);
     if (nextModel) activeModel = nextModel;
     if (nextTier) {
       activeContextTier = nextTier;
@@ -331,8 +334,8 @@ export function createPressureMonitor({
     clearTimeout(usageRetryTimer);
     usageRetryTimer = null;
     pendingNudge = null;
-    awaitingPostSwitchAccounting = previousTokenLimit !== null
-      ? { previousTokenLimit }
+    awaitingPostSwitchAccounting = previousLimits.size > 0
+      ? { previousTokenLimits: previousLimits }
       : null;
 
     if (!state.handoffGenerated && !state.forceTriggered) {
@@ -750,7 +753,7 @@ export function createPressureMonitor({
       const limitChangedFromPreSwitch =
         Number.isFinite(d.tokenLimit) &&
         d.tokenLimit > 0 &&
-        d.tokenLimit !== awaitingPostSwitchAccounting.previousTokenLimit;
+        !awaitingPostSwitchAccounting.previousTokenLimits.has(d.tokenLimit);
       if (!explicitMatchesActive && !limitChangedFromPreSwitch) {
         return;
       }
@@ -783,6 +786,7 @@ export function createPressureMonitor({
     const fenceStillCurrent = (settings = null) => {
       if (revision !== state.windowRevision) return false;
       if (settings !== null && settings !== liveSettingsRevision) return false;
+      if (latestCandidateSample && sample.id < latestCandidateSample.id) return false;
       if (retrySample) {
         return latestCandidateSample?.id === retrySample.id && retrySample.id >= committedSampleId;
       }
@@ -798,6 +802,10 @@ export function createPressureMonitor({
 
     // Reconcile sample provenance against live RPC model state before committing.
     if (sample.explicitModel || sample.explicitTier) {
+      const modelConflicts = Boolean(sample.explicitModel && activeModel && sample.explicitModel !== activeModel);
+      const tierConflicts = Boolean(sample.explicitTier && activeContextTier && sample.explicitTier !== activeContextTier);
+      if (modelConflicts && liveModel?.modelId !== sample.explicitModel) return;
+      if (tierConflicts && liveModel?.contextTier !== sample.explicitTier) return;
       if (liveModel) {
         const disagreesWithLive = Boolean(
           (sample.explicitModel && liveModel.modelId && sample.explicitModel !== liveModel.modelId) ||
@@ -1120,21 +1128,15 @@ export function createPressureMonitor({
     session.on("assistant.usage", async (event) => {
       if (isSubagentEvent(event)) return;
       const d = event.data;
-      if (awaitingPostSwitchAccounting && d && typeof d === "object") {
-        const callModel = cleanString(d.model);
-        const callLimit = Number.isFinite(d.maxPromptTokens) && d.maxPromptTokens > 0
-          ? d.maxPromptTokens
-          : null;
-        const isFusionCall = Boolean(d.fusion && typeof d.fusion === "object" && d.fusion.fusionId);
-        if (
-          isFusionCall ||
-          (callModel && (!activeModel || callModel === activeModel)) ||
-          (callLimit !== null && callLimit !== awaitingPostSwitchAccounting.previousTokenLimit)
-        ) {
+      const usage = fusionPhaseUsage(d);
+      if (awaitingPostSwitchAccounting) {
+        if (usage) return;
+        const callModel = d && typeof d === "object" ? cleanString(d.model) : null;
+        if (activeModel && callModel === activeModel) {
           awaitingPostSwitchAccounting = null;
         }
+        return;
       }
-      const usage = fusionPhaseUsage(d);
       if (!usage) return;
       const revision = state.windowRevision;
       state.fusionPhaseUsage = usage;
@@ -1274,7 +1276,7 @@ export function createPressureMonitor({
       const transitioned = applyModelTransition({
         nextModel: extractEventModel(event.data),
         nextTier: extractEventContextTier(event.data),
-        explicitSwitch: false,
+        explicitSwitch: true,
       });
       if (transitioned) return;
       state.windowRevision++;

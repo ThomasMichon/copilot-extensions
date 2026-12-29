@@ -607,3 +607,209 @@ test("generate_handoff_prompt aborts without latching handoffGenerated if window
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("older force-tier sample aborts when a newer low-usage candidate is still in flight", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    let callNum = 0;
+    let enteredFirst;
+    let releaseFirst;
+    let enteredSecond;
+    let releaseSecond;
+    const firstEntered = new Promise((resolve) => { enteredFirst = resolve; });
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    const secondEntered = new Promise((resolve) => { enteredSecond = resolve; });
+    const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+    let forceTriggered = false;
+
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      onTriggerHandoff: () => { forceTriggered = true; },
+      getCurrentMetadata: async () => {
+        callNum++;
+        if (callNum === 1) {
+          enteredFirst();
+          await firstGate;
+        } else if (callNum === 2) {
+          enteredSecond();
+          await secondGate;
+        }
+        return { tools: [] };
+      },
+    });
+
+    const olderForce = emit("session.usage_info", { currentTokens: 850, tokenLimit: 1000, messagesLength: 8 });
+    await firstEntered;
+    // Start newer low-usage candidate, keeping it IN FLIGHT (uncommitted) while olderForce resumes first!
+    const newerLow = emit("session.usage_info", { currentTokens: 3000, tokenLimit: 10000, messagesLength: 9 });
+    // Let newerLow pass refreshConfig() and register as latestCandidateSample while still awaiting observeNativeContext().
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    releaseFirst();
+    await olderForce;
+
+    assert.equal(forceTriggered, false, "older force sample must abort while newer candidate is in flight");
+    assert.equal(state.forceTriggered, false);
+    assert.equal(state.blockMutatingTools, false);
+
+    // Release newerLow if it entered getCurrentMetadata (or cache hit), then await completion.
+    releaseSecond();
+    await Promise.race([secondEntered, newerLow]);
+    await newerLow;
+    await emit("session.idle");
+
+    assert.equal(state.currentTokens, 3000);
+    assert.equal(state.tokenLimit, 10000);
+    assert.equal(sends.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mixed session override thresholds are evaluated against the candidate tokenLimit", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\nthresholds:\n  soft_percent: 55\n  hard_percent: 70\n  force_percent: 79\n");
+  try {
+    const sessionDir = join(root, ".copilot-home", "session-state", "sess-pm-1");
+    mkdirSync(sessionDir, { recursive: true });
+    let forceTriggers = 0;
+    const { monitor, emit, state } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      onTriggerHandoff: () => { forceTriggers++; },
+    });
+
+    // Establish a 1,000,000-token window and set an operator session override: force_tokens=850,000 (85% of 1M).
+    await emit("session.usage_info", { currentTokens: 100_000, tokenLimit: 1_000_000, messagesLength: 2 });
+    const applied = await monitor.applyPressureOverride(
+      { action: "set", thresholds: { forceTokens: 850_000 } },
+      "operator",
+    );
+    assert.equal(applied.ok, true);
+
+    // Switch to a 200,000-token window where 160,000 is 80% (>= default 79% force):
+    // Under stale state.tokenLimit (1,000,000), forceTokens=850,000 would look valid and miss force;
+    // against candidate tokenLimit (200,000), 850,000 is valid (> 70% = 140,000) so force does NOT fire prematurely,
+    // whereas with soft_tokens=150,000 (> 70% of 200,000 = 140,000), the override is invalid at 200k and falls back to 79%!
+    const appliedMixed = await monitor.applyPressureOverride(
+      { action: "set", thresholds: { softTokens: 150_000, forceTokens: 850_000 } },
+      "operator",
+    );
+    assert.equal(appliedMixed.ok, true);
+
+    await emit("session.usage_info", { currentTokens: 160_000, tokenLimit: 200_000, messagesLength: 3 });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(forceTriggers, 1, "invalid mixed override at candidate 200k limit must fall back to 79% force");
+    assert.equal(state.forceTriggered, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("consecutive switches A -> B -> C preserve A's pre-switch limit against delayed untagged usage", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 10 });
+
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+    await emit("session.model_change", { previousModel: "model-b", newModel: "model-c" });
+
+    // Delayed untagged sample from A (272k) arriving after B -> C must still be rejected.
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 10 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("conflicting tagged sample is rejected when live model RPC fails or returns unavailable", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    let failRpc = false;
+    let rpcModel = { modelId: "model-a", contextTier: "default" };
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => {
+        if (failRpc) throw new Error("rpc unavailable");
+        return rpcModel;
+      },
+    });
+
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 10 });
+    rpcModel = { modelId: "model-b", contextTier: "long_context" };
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b", contextTier: "long_context" });
+    await emit("assistant.turn_start", {});
+
+    // Even after a post-switch turn, delayed A-tagged usage must not flip tracking back to A when RPC fails.
+    failRpc = true;
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 10, model: "model-a" });
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("delayed Fusion phase usage after equal-window switch neither clears gate nor emits stale nudge", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: true });
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 150_000, tokenLimit: 200_000, messagesLength: 10 });
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+
+    // Delayed Fusion phase usage from model-a must not clear awaitingPostSwitchAccounting or nudge.
+    await emit("assistant.usage", {
+      inputTokens: 900,
+      maxPromptTokens: 1000,
+      model: "phase-model",
+      fusion: { fusionId: "f-old", phaseKind: "draft" },
+    });
+    assert.equal(sends.length, 0);
+    assert.equal(state.fusionPhaseUsage, null);
+
+    // Delayed untagged model-a usage_info must STILL be rejected because the gate was not cleared!
+    await emit("session.usage_info", { currentTokens: 150_000, tokenLimit: 200_000, messagesLength: 10 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+
+    // Once a post-switch turn begins, Fusion phase usage is evaluated normally.
+    await emit("assistant.turn_start", {});
+    await emit("assistant.usage", {
+      inputTokens: 900,
+      maxPromptTokens: 1000,
+      model: "phase-model",
+      fusion: { fusionId: "f-new", phaseKind: "draft" },
+    });
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /new_context/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("first tools_updated establishing an unseeded model invalidates prior unknown-provenance usage", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+    // Lifecycle seeding missed and no model RPC: untagged usage arrives with activeModel === null.
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+    // First tools_updated reveals model-b; must invalidate unknown-provenance usage and NOT replay it.
+    await emit("session.tools_updated", { model: "model-b" });
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    await emit("session.idle");
+
+    assert.equal(sends.length, 0, "unseeded tools_updated must not replay unknown-provenance usage");
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
