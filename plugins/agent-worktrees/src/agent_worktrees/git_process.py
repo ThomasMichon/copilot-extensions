@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TypedDict, cast
 
+from agent_procutil import no_window_kwargs
+
 _READ_ONLY_PROBES: ContextVar[bool] = ContextVar("git_read_only_probes", default=False)
 _GIT_VERSION_CACHE: dict[str, tuple[int, int] | None] = {}
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
@@ -48,6 +50,8 @@ def _resolve_git_config_path(cwd: str | Path | None) -> Path | None:
                         return cfg_path
                 cfg_path = git_dir / "config"
                 return cfg_path if cfg_path.is_file() else None
+        if (base / "HEAD").is_file() and (base / "config").is_file():
+            return base / "config"
     except OSError:
         return None
     return None
@@ -71,7 +75,7 @@ def _git_version(git_exe: str) -> tuple[int, int] | None:
         proc = subprocess.run(
             [git_exe, "--version"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=5, check=False,
+            timeout=5, check=False, **no_window_kwargs(),
         )
         match = _GIT_VERSION_RE.search(proc.stdout or "")
         version = (int(match.group(1)), int(match.group(2))) if match else None

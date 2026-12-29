@@ -180,6 +180,7 @@ def test_cleanup_preview_separates_eligible_held_unknown_preserved_and_disk_spac
     monkeypatch.setattr(
         sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext(),
     )
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
     monkeypatch.setattr(
         cleanup_preview_report, "_build_active_paths", lambda *a, **k: set(),
     )
@@ -337,6 +338,7 @@ def test_unreadable_records_and_gone_unverified_branch_reported_honestly(
     monkeypatch.setattr(
         sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext(),
     )
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
     monkeypatch.setattr(
         cleanup_preview_report, "_build_active_paths", lambda *a, **k: set(),
     )
@@ -499,3 +501,108 @@ def test_review_hardening_absent_finalized_liveness_empty_yaml_missing_anchor_an
                 bounded_run=lambda *a, **k: pytest.fail("must not spawn"),
                 window_options=dict,
             )
+
+
+def test_review_round2_mux_failure_opaque_hosted_bare_promisor_squash_gone_and_windowless(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import os
+
+    from agent_procutil import no_window_kwargs
+
+    from agent_worktrees import cleanup_liveness
+
+    # 1. Bare Git anchor with promisor config must refuse read-only probe on Git < 2.45.
+    bare_anchor = tmp_path / "bare.git"
+    bare_anchor.mkdir()
+    (bare_anchor / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (bare_anchor / "config").write_text(
+        "[core]\n\tbare = true\n[remote \"origin\"]\n\tpromisor = true\n",
+        encoding="utf-8",
+    )
+    assert git_process._resolve_git_config_path(bare_anchor) == bare_anchor / "config"
+    assert git_process._is_partial_clone(bare_anchor) is True
+
+    # 2. _git_version must pass no_window_kwargs() to subprocess.run.
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _fake_subproc_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_kwargs.append(kw)
+        return subprocess.CompletedProcess(argv, 0, "git version 2.47.0\n", "")
+
+    git_process._GIT_VERSION_CACHE.pop("fake-git-windowless", None)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+    assert git_process._git_version("fake-git-windowless") == (2, 47)
+    for k, v in no_window_kwargs().items():
+        assert seen_kwargs[0].get(k) == v
+    git_process._GIT_VERSION_CACHE.pop("fake-git-windowless", None)
+
+    # 3. Inaccessible tracking ancestor returns scan_status='unavailable' instead of raising.
+    def _deny_scandir(path: Any) -> Any:
+        raise PermissionError(13, "Access denied")
+
+    monkeypatch.setattr(os, "scandir", _deny_scandir)
+    status, unread, err = cleanup_preview_report._scan_inventory_health(tmp_path / "denied")
+    assert status == "unavailable" and unread == 0 and "PermissionError" in err
+    monkeypatch.undo()
+
+    # 4. Failed mux listing -> unknown (mux-unknown); opaque hosted binding -> unknown.
+    tracking_dir = tmp_path / "tracking"
+    wt_root = tmp_path / "worktrees"
+    wt_root.mkdir()
+    p_mux = wt_root / "wt-mux-unk"
+    p_opaque = wt_root / "wt-opaque"
+    _save_rec(
+        tracking_dir, worktree_id="wt-mux-unk", branch="worktree/wt-mux-unk",
+        worktree_path=str(p_mux), status="finalized",
+    )
+    _save_rec(
+        tracking_dir, worktree_id="wt-opaque", branch="worktree/wt-opaque",
+        worktree_path=str(p_opaque), status="finalized",
+    )
+    norm_opaque = sessions._normalize_path(str(p_opaque))
+    snap = cleanup_liveness.BatchLivenessSnapshot(
+        active_paths={norm_opaque},
+        positive_active=set(),
+        mux_sessions=None,
+        bridge_live=set(),
+    )
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
+    def _fake_capture(
+        recs: Any, ctx: Any, builder: Any,
+    ) -> tuple[set[str], cleanup_liveness.BatchLivenessState]:
+        return set(snap.active_paths), cleanup_liveness.BatchLivenessState(snap)
+
+    monkeypatch.setattr(cleanup_liveness, "capture_batch_active_paths", _fake_capture)
+    rep = cleanup_preview_report.build_cleanup_preview_report(
+        _make_config(tmp_path, worktree_root=wt_root), tracking_path=tracking_dir,
+    )
+    assert rep["summary"]["eligible_count"] == 0
+    hu = {item["worktree_id"]: item for item in rep["held_or_unknown"]}
+    assert hu["wt-opaque"]["disposition"] == "unknown"
+    assert hu["wt-opaque"]["bucket"] == "unconfirmed-liveness"
+    assert hu["wt-mux-unk"]["disposition"] == "unknown"
+    assert hu["wt-mux-unk"]["bucket"] == "mux-unknown"
+
+    # 5. Missing checkout whose branch was squash-merged into upstream is recognized as merged.
+    anchor = tmp_path / "squash-anchor"
+    _init_git_repo(anchor)
+    subprocess.run(
+        ["git", "checkout", "-b", "worktree/wt-squash"],
+        cwd=anchor, check=True, capture_output=True,
+    )
+    (anchor / "feature.txt").write_text("squash content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.txt"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "main"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "merge", "--squash", "worktree/wt-squash"],
+        cwd=anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "squash feat"], cwd=anchor, check=True, capture_output=True,
+    )
+    merge_state, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-squash", "main", anchor=str(anchor),
+    )
+    assert merge_state == "merged"

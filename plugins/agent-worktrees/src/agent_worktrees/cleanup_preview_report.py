@@ -106,10 +106,10 @@ def _probe_disk_space(worktree_root: str) -> dict[str, Any]:
 
 def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
     """Inspect tracking directory readability and count unloadable YAML records."""
-    if not tracking_path.exists():
-        return "complete", 0, ""
     try:
         entries = list(os.scandir(tracking_path))
+    except FileNotFoundError:
+        return "complete", 0, ""
     except OSError as exc:
         return "unavailable", 0, f"{type(exc).__name__}: {exc.strerror or exc}"
     unreadable = 0
@@ -131,34 +131,31 @@ def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
 def _gone_branch_merge_status(
     branch: str, upstream: str, *, anchor: str,
 ) -> tuple[str, str]:
-    """Verify whether a missing worktree's branch is merged without conflating probe errors."""
+    """Verify whether a missing worktree's branch is merged using native content checks."""
     if not branch:
         return "merged", "gone; no branch recorded"
-    if not anchor or not Path(anchor).is_dir():
-        return "unknown", "anchor git repository unavailable to verify branch merge state"
     try:
+        if not anchor or not Path(anchor).is_dir():
+            return "unknown", "anchor git repository unavailable to verify branch merge state"
+        head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
+        if head_ok.returncode != 0:
+            return "unknown", "anchor git repository unavailable to verify branch merge state"
         rev = git_ops.git(
             "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=anchor, check=False,
         )
         if rev.returncode != 0:
-            # Distinguish "branch ref truly absent" from an unreadable/broken anchor repo.
-            head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
-            if head_ok.returncode != 0:
-                return "unknown", "anchor git repository unavailable to verify branch merge state"
             return "merged", "gone; branch ref already removed"
-        anc = git_ops.git(
-            "merge-base", "--is-ancestor", f"refs/heads/{branch}", upstream,
-            cwd=anchor, check=False,
-        )
+        up_ok = git_ops.git("rev-parse", "--verify", "--quiet", upstream, cwd=anchor, check=False)
+        if up_ok.returncode != 0:
+            return "unknown", f"upstream ref '{upstream}' unavailable to verify branch merge state"
+        merged = git_ops.is_branch_merged(branch, upstream, cwd=anchor)
     except git_process.ReadOnlyGitUnsupportedError as exc:
         return "unknown", str(exc)
     except (OSError, subprocess.SubprocessError):
         return "unknown", "anchor git repository unavailable to verify branch merge state"
-    if anc.returncode == 0:
+    if merged:
         return "merged", "gone; branch merged"
-    if anc.returncode == 1:
-        return "unmerged", "branch has unmerged commits (worktree dir missing)"
-    return "unknown", "unable to verify whether missing worktree branch is merged"
+    return "unmerged", "branch has unmerged commits (worktree dir missing)"
 
 
 def build_cleanup_preview_report(
@@ -278,7 +275,36 @@ def build_cleanup_preview_report(
                 })
                 continue
 
-            if norm and norm in active_paths:
+            snapshot = batch_liveness.snapshot if batch_liveness is not None else None
+            if snapshot is not None:
+                if norm and norm in snapshot.positive_active:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": "active",
+                        "reason": "active Copilot session in use",
+                        "blockers": ["active"],
+                    })
+                    continue
+                if norm and norm in snapshot.active_paths:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "unknown",
+                        "bucket": "unconfirmed-liveness",
+                        "reason": "hosted session binding is opaque or in unknown state",
+                        "blockers": ["unconfirmed-liveness"],
+                    })
+                    continue
+                if snapshot.mux_sessions is None:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "unknown",
+                        "bucket": "mux-unknown",
+                        "reason": "mux session listing is unavailable; liveness unconfirmed",
+                        "blockers": ["mux-unknown"],
+                    })
+                    continue
+            elif norm and norm in active_paths:
                 held_or_unknown.append({
                     **base_entry,
                     "disposition": "held",
