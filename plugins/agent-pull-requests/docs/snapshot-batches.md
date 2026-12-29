@@ -210,6 +210,16 @@ clock), the atomic transition:
   default) before re-probing, so the recovery cycle itself remains withheld until
   that backoff elapses.
 
+Repeated interrupted or ambiguous sends can consume all 64 active receipts.
+Proven-unsent results do not consume a receipt. New native query admissions
+reserve the remaining receipt headroom for existing pending scopes in the same
+replay transaction. This does not gate independent scalar reads. At capacity,
+an idle ledger can still admit one query; if its outcome is unknown, the exact
+pending fence remains available to the stopped-owner recovery API below. Other
+scopes cannot create more pending fences while the full ledger holds that query.
+This refusal launches no native query, changes no receipt or cooldown, and has
+no promised retry time. It does not automatically archive or settle anything.
+
 ## Explicit owner recovery API
 
 The opt-in Python API `snapshot_batch_recovery` implements
