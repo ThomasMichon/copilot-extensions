@@ -281,7 +281,8 @@ def test_legacy_reenable_during_publication_rolls_back_only_selected_registratio
     def reenable() -> None:
         assert not old_link.is_symlink()
         old_link.symlink_to(f"../{legacy.name}")
-        descriptor.append(os.open(old_link, os.O_PATH | os.O_NOFOLLOW))
+        flags = getattr(os, "O_PATH", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor.append(os.open(old_link, flags))
 
     def interrupt_after_link(source: Path, destination: Path) -> None:
         original_move(source, destination)
