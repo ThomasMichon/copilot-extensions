@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from threading import Event
 from typing import Any, TypedDict
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,7 +15,7 @@ from fastapi.testclient import TestClient
 from agent_bridge import live_producer_events
 from agent_bridge.db import Database
 from agent_bridge.live_backfill import HistoryBackfill
-from agent_bridge.live_exact_end_state import active_live_subagents
+from agent_bridge.live_exact_end_state import active_live_subagents, register_live_session_fenced
 from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.routes import live_sessions
 
@@ -304,6 +307,70 @@ def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Data
     _send(client, successor, producer, _event("assistant.idle", "real-idle", 200))
     row = client.get(target).json()
     assert (row["turn_state"], row["last_activity_at"]) == ("idle", 200)
+
+
+def test_event_admission_cannot_discard_successor_evidence_between_commit_and_fold(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    payload = {"session_id": successor, **producer}
+    assert client.post("/api/v1/live-sessions", json=payload).is_success
+    _send(
+        client, successor, producer,
+        _event("tool.execution_start", "already-open", 300, data={"toolCallId": "root"}),
+    )
+    committed, release = Event(), Event()
+
+    def pause_after_commit(*args: Any, **kwargs: Any) -> str:
+        status = register_live_session_fenced(*args, **kwargs)
+        committed.set()
+        assert release.wait(5)
+        return status
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_after_commit)
+
+    async def race() -> None:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={
+                **payload, **_CLI_REGISTRATION,
+            }))
+            try:
+                assert await asyncio.to_thread(committed.wait, 3)
+                event = asyncio.create_task(api.post(f"{target}/events", json={
+                    "producer": producer, "events": [_event("assistant.idle", "racing-idle", 250)],
+                }))
+                await asyncio.wait([event], timeout=0.1)
+            finally:
+                release.set()
+            assert (await fold).is_success and (await event).is_success
+            row = (await api.get(target)).json()
+            assert (row["turn_state"], row["last_activity_at"]) == ("running", 300)
+
+    asyncio.run(race())
+
+
+def test_fold_does_not_confirm_idle_after_skipping_predecessor_tool_history(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(live_producer_events, "_MAX_WATERMARKS", 1)
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    _send(client, successor, producer, _event("assistant.idle", "tracked-idle", 200))
+    assert client.get(target).json()["turn_state"] == "idle"
+    _send(
+        client, SID, producer,
+        _event("tool.execution_start", "lost-tool", 100, data={"toolCallId": "root"}),
+    )
+    assert _rename(client, tmp_db, producer) == successor
+    assert client.get(target).json()["turn_state"] is None
+    _send(client, successor, producer, _event("assistant.idle", "still-incomplete", 250))
+    assert client.get(target).json()["turn_state"] is None
 
 
 def test_a_legacy_open_tool_prevents_the_first_qualified_idle(tmp_db: Database) -> None:

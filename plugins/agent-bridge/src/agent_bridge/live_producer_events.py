@@ -145,26 +145,45 @@ class ProducerTurnEvidence:
             if row is None or not pin.matches(row):
                 return
             histories = []
+            incomplete = False
             for prior in (fold.successor, fold.predecessor):
                 entry = self._watermarks.get(prior.session_id)
                 if entry is not None and (entry[0] == prior or entry[0] == pin):
                     histories.append(entry[1])
                     del self._watermarks[prior.session_id]
+                elif self._might_have_skipped(prior):
+                    incomplete = True
             if not histories:
+                if incomplete:
+                    self._record_skip(pin)
+                    self._clear_idle(db, pin, row)
                 return
-            evidence = replace(histories[0])
+            evidence = replace(histories[0], tools=histories[0].tools.copy())
             if len(histories) == 2:
                 other = histories[1]
                 stamps = (evidence.watermark, other.watermark)
                 evidence.watermark = max((stamp for stamp in stamps if stamp is not None), default=None)
                 evidence.tools = evidence.tools.merge(other.tools, cap=_MAX_OPEN_TOOLS)
+            evidence.tools.incomplete |= incomplete
             evidence.projection = next(
                 (p for history in histories if (p := history.projection) is not None
                  and (p.state, p.activity) == (row["turn_state"], row["last_activity_at"])),
                 None,
             )
-            self._reproject(db, pin, evidence)
+            if evidence.projection is None and (evidence.tools.incomplete or evidence.tools.open):
+                self._clear_idle(db, pin, row)
+            else:
+                self._reproject(db, pin, evidence)
             self._remember(pin, evidence)
+
+    @staticmethod
+    def _clear_idle(db: Database, pin: ProducerPin, row: dict[str, Any]) -> None:
+        if row["turn_state"] == "idle":
+            db.execute_write(
+                f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} "
+                "AND turn_state='idle' AND last_activity_at IS ?",
+                (*pin.parameters(), row["last_activity_at"]),
+            )
 
     @staticmethod
     def _reproject(db: Database, pin: ProducerPin, evidence: _TurnEvidence) -> None:
@@ -196,6 +215,9 @@ class ProducerTurnEvidence:
     def _record_skip(self, pin: ProducerPin) -> None:
         if self._skipped_through is None or pin.registered_at > self._skipped_through:
             self._skipped_through = pin.registered_at
+
+    def _might_have_skipped(self, pin: ProducerPin) -> bool:
+        return self._skipped_through is not None and pin.registered_at <= self._skipped_through
 
     def apply(
         self,
@@ -231,12 +253,7 @@ class ProducerTurnEvidence:
                 # An older registration may have lost part of its tool history
                 # while the census was full. Its SDK clock has not advanced here.
                 evidence = _TurnEvidence(
-                    tools=ProducerTools(
-                        incomplete=(
-                            self._skipped_through is not None
-                            and pin.registered_at <= self._skipped_through
-                        )
-                    )
+                    tools=ProducerTools(incomplete=self._might_have_skipped(pin))
                 )
             state = None
             activity, completed = None, None

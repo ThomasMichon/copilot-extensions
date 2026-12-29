@@ -64,7 +64,11 @@ async def poll_questions(
     from .. import live_backfill as _backfill
     from ..status_producers import question_snapshot
     question_snapshot(db, session_id, body)
-    _backfill.on_registration(request, row)
+    async with _backfill.backfill(request.app.state).admission:
+        current = _exact(request, session_id)
+        if not matches_process(current, body):
+            raise HTTPException(409, "native extension incarnation changed")
+        _backfill.on_registration(request, current)
     import asyncio
     from ..live_exact_end_state import claim_live_controls_fenced
 

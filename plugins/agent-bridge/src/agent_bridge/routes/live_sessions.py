@@ -169,6 +169,16 @@ async def register_live_session(
     Idempotent: a re-POST for the same ``session_id`` upserts the row and
     refreshes ``updated_at``, which is how the extension heartbeats liveness.
     """
+    # The guarded operation must finish rebinding even if the request disconnects.
+    return await asyncio.shield(_register_and_rebind(body, request))
+
+
+async def _register_and_rebind(body: RegisterLiveSessionRequest, request: Request) -> LiveSessionInfo:
+    async with _backfill.backfill(request.app.state).admission:
+        return await _register_inside_admission(body, request)
+
+
+async def _register_inside_admission(body: RegisterLiveSessionRequest, request: Request) -> LiveSessionInfo:
     from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
     from ..live_producer_events import ProducerFold
@@ -513,6 +523,13 @@ async def ingest_live_events(
     below streams to viewers (e.g. Neuron Forge). 404 if ``session_id`` is not a
     registered live session -- representation follows registration.
     """
+    async with _backfill.backfill(request.app.state).admission:
+        return _ingest_inside_admission(session_id, body, request, replay)
+
+
+def _ingest_inside_admission(
+    session_id: str, body: IngestLiveEventsRequest, request: Request, replay: bool,
+) -> IngestLiveEventsResult:
     db = _db(request)
     ingress_session_id = session_id
     registration = db.get_live_session(session_id)

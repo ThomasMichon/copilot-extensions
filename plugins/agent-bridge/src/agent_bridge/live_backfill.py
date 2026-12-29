@@ -20,6 +20,7 @@ events are released and a late replay is ignored -- it would land out of order.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -70,6 +71,7 @@ class HistoryBackfill:
 
     def __init__(self, started_at: float = GENERATION_STARTED_AT) -> None:
         self.started_at = started_at
+        self.admission = asyncio.Lock()
         self._pending: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
         self._gen: dict[str, int] = {}
