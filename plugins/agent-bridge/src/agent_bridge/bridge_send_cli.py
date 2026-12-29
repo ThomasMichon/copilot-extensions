@@ -6,6 +6,16 @@ import argparse
 import http.client
 import json
 from typing import Any, NoReturn
+import uuid
+
+
+def _is_bare_uuid(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
 
 
 def _specialized(args: argparse.Namespace) -> bool:
@@ -102,11 +112,10 @@ def resolve_send_target(
 ) -> tuple[dict[str, Any], str | None]:
     """Resolve the exact bridge row and effective remote host (None for local)."""
     from .bridge_listing_cli import _scope
-    from .bridge_uuid_resolution import is_bare_uuid
     from .client import BridgeClientError, BridgeConnectionError
 
     host = getattr(args, "host", None)
-    if is_bare_uuid(args.target):
+    if _is_bare_uuid(args.target):
         verify_custody = getattr(core, "_verify_caller_custody", None)
         if callable(verify_custody):
             verify_custody()

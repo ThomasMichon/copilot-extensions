@@ -62,7 +62,9 @@ async def list_bridges(
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
     from .remote_errors import RemoteBridgeError
 
-    scope = dict(project=project, machine=machine, namespace=namespace, status=status, live=live)
+    scope: dict[str, Any] = dict(
+        project=project, machine=machine, namespace=namespace, status=status, live=live,
+    )
     if active:
         scope["active"] = True
     if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:

@@ -451,13 +451,15 @@ def _select_send_admission_identity(
                         namespace=routing.get("namespace"),
                         all_projects=bool(routing.get("all_projects", False)),
                     )
-                    bridge_info = resolved.get("bridge") if isinstance(resolved, Mapping) else None
+                    resolved_bridge: Any = (
+                        resolved.get("bridge") if isinstance(resolved, Mapping) else None
+                    )
                     if (
-                        isinstance(bridge_info, Mapping)
-                        and isinstance(bridge_info.get("session_id"), str)
-                        and bridge_info["session_id"]
+                        isinstance(resolved_bridge, Mapping)
+                        and isinstance(resolved_bridge.get("session_id"), str)
+                        and resolved_bridge["session_id"]
                         and any(
-                            bridge_info.get(field)
+                            resolved_bridge.get(field)
                             for field in (
                                 "registered_session_id",
                                 "managed_session_id",
@@ -465,7 +467,7 @@ def _select_send_admission_identity(
                             )
                         )
                     ):
-                        return {"kind": "bridge", "bridge_row": dict(bridge_info)}
+                        return {"kind": "bridge", "bridge_row": dict(resolved_bridge)}
             else:
                 resolve_live = getattr(client, "resolve_live_session", None)
                 if callable(resolve_live):

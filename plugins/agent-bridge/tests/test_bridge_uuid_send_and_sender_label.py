@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import shutil
 import socket
 import subprocess
 from types import SimpleNamespace
@@ -460,7 +461,7 @@ def test_sender_label_timeout_and_sanitization_and_real_inbox_send(
     monkeypatch.delenv("USERNAME", raising=False)
     monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
     monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
-    monkeypatch.setattr(cli.shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-worktrees")
     monkeypatch.setattr(
         provider_process,
         "run_captured",
@@ -685,7 +686,7 @@ def test_keyed_retry_pins_sender_and_host_and_surfaces_typed_uuid_refusal(
     from agent_bridge import provider_process
 
     monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
-    monkeypatch.setattr(cli.shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-worktrees")
     monkeypatch.setattr(
         provider_process,
         "run_captured",
