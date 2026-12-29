@@ -388,6 +388,93 @@ def test_required_agent_ssh_stays_serial_and_validation_subprocess_cancels_promp
     assert time.monotonic() - started < 5.0
 
 
+def test_prepared_runtime_source_validate_cancels_promptly_through_runtime_step(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import json
+    import time
+    from types import SimpleNamespace
+    from typing import cast
+    from agent_worktrees import _update_parallel, reconcile, update_runtime_source
+
+    owner = tmp_path / "owner"
+    (owner / "scripts").mkdir(parents=True)
+    # Slow validator script declaring SOURCE_PIN_ENV so PreparedRuntimeSource.validate()
+    # spawns it via run_cancellable_subprocess() inside the real runtime-step pipeline.
+    validator = owner / "scripts" / "versioned_runtime_source.py"
+    validator.write_text(
+        f'SOURCE_PIN_ENV = {update_runtime_source.PIN_ENV!r}\n'
+        'import time\n'
+        'time.sleep(30)\n',
+        encoding="utf-8",
+    )
+    payload = tmp_path / "payload"
+    (payload / "scripts").mkdir(parents=True)
+    (payload / "scripts" / "versioned_runtime_source.py").write_text(
+        f'SOURCE_PIN_ENV = {update_runtime_source.PIN_ENV!r}\n',
+        encoding="utf-8",
+    )
+    identity = json.dumps({
+        "runtime_source": {"package_version": "1.0.0", "plugin": "agent-val"},
+        "runtime_version": "1.0.0",
+    }, sort_keys=True)
+    app_stub = SimpleNamespace(
+        payload=payload.resolve(),
+        identity=identity,
+        helper=lambda name, owner=None: (owner or payload) / "scripts" / name,
+        deployed_version=lambda *_a, **_kw: None,
+        validate=lambda *_a, **_kw: None,
+        verify_global_commands=lambda *_a, **_kw: None,
+    )
+    prepared = update_runtime_source.PreparedRuntimeSource(
+        payload=payload,
+        identity=identity,
+        application=cast(Any, app_stub),
+    )
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        "agent_worktrees.reconcile_application_footprint.is_application_footprint_managed",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+
+    started_validation = threading.Event()
+    real_run_cancellable = _update_parallel.run_cancellable_subprocess
+
+    def _observed_run_cancellable(*args: Any, **kwargs: Any) -> Any:
+        started_validation.set()
+        return real_run_cancellable(*args, **kwargs)
+
+    monkeypatch.setattr(_update_parallel, "run_cancellable_subprocess", _observed_run_cancellable)
+
+    def _interrupt_during_validation(_fs: Any) -> Any:
+        assert started_validation.wait(timeout=5.0)
+        raise KeyboardInterrupt("Ctrl-C during source validation")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_update_parallel, "as_completed", _interrupt_during_validation)
+
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep(
+            "agent-val-a", "runtime_reconcile", owner,
+            runtime_root=tmp_path / "rt-a", project_root=tmp_path,
+            argv=("echo", "noop"), source=prepared, environment={},
+        ),
+        update_runtime_plan.RuntimeUpdateStep(
+            "agent-val-b", "runtime_reconcile", owner,
+            runtime_root=tmp_path / "rt-b", project_root=tmp_path,
+            argv=("echo", "noop"), source=prepared, environment={},
+        ),
+    )
+    t0 = time.monotonic()
+    outcomes, error = _update_parallel.execute_planned_steps(
+        plan, update_runtime._execute_runtime_step, parallel=True,
+    )
+    assert time.monotonic() - t0 < 8.0
+    assert isinstance(error, KeyboardInterrupt)
+    assert outcomes == {}
+
+
 def test_update_events_record_and_diagnostics_are_thread_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

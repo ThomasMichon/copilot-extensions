@@ -79,8 +79,12 @@ def run_cancellable_subprocess(
         )
     if cancel_event.is_set():
         raise _ParallelUpdateCancelled("parallel runtime update cancelled")
-    proc = subprocess.Popen(
+    from agent_procutil import spawn_sync_in_kill_on_close_job
+
+    proc, job = spawn_sync_in_kill_on_close_job(
         list(argv),
+        require_job=False,
+        allow_breakaway=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -91,20 +95,29 @@ def run_cancellable_subprocess(
         **kwargs,
     )
     deadline = time.monotonic() + timeout
+
+    def _terminate_tree() -> None:
+        if job is not None:
+            try:
+                job.terminate_and_wait(5.0)
+            except Exception:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
     try:
         while True:
             if cancel_event.is_set():
-                proc.kill()
-                try:
-                    proc.communicate(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
+                _terminate_tree()
                 raise _ParallelUpdateCancelled("parallel runtime update cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
-                out, err = proc.communicate()
-                raise subprocess.TimeoutExpired(list(argv), timeout, output=out, stderr=err)
+                _terminate_tree()
+                raise subprocess.TimeoutExpired(list(argv), timeout)
             try:
                 out, err = proc.communicate(timeout=min(0.1, remaining))
                 return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
@@ -112,12 +125,14 @@ def run_cancellable_subprocess(
                 continue
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.communicate(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _terminate_tree()
         raise
+    finally:
+        if job is not None:
+            try:
+                job.close()
+            except Exception:
+                pass
 
 
 def reconcile_max_workers() -> int:
