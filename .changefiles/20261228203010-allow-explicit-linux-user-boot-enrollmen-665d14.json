@@ -1,0 +1,9 @@
+{
+  "comment": "Allow explicit Linux user boot enrollment for the selected Bridge application without restarting the live daemon.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
