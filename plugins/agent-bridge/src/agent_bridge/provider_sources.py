@@ -338,6 +338,34 @@ def _classify_attribution(
     return EntryDecision.active(manifest)
 
 
+def _is_own_standalone_fallback(
+    fallback: ProviderManifest,
+    plugin_manifest: ProviderManifest,
+    registry_root: Path,
+) -> bool:
+    """True when ``fallback`` is the plain standalone drop-in for ``plugin_manifest``."""
+    if (
+        fallback.schema_version != 0
+        or fallback.plugin is not None
+        or plugin_manifest.schema_version != 1
+        or not plugin_manifest.plugin
+        or fallback.namespace != plugin_manifest.namespace
+        or fallback.restricted != plugin_manifest.restricted
+        or len(fallback.command) != 1
+    ):
+        return False
+    plugin_name = plugin_manifest.plugin.split("@", 1)[0].strip()
+    if not plugin_name:
+        return False
+    fallback_path = Path(fallback.source_path)
+    if normalized_path(fallback_path.parent) != normalized_path(registry_root):
+        return False
+    if fallback_path.name.casefold() != f"{plugin_name}.standalone.json".casefold():
+        return False
+    expected_cmd = (f"{plugin_name}.cmd" if os.name == "nt" else plugin_name).casefold()
+    return Path(fallback.command[0]).name.casefold() == expected_cmd
+
+
 def _classify_manifest(
     path: Path,
     activation_report: Callable[[], ActivationReport],
@@ -588,6 +616,7 @@ def scan_provider_registry(
                     )
 
     manifests: dict[str, ProviderManifest] = {}
+    superseded_standalones: set[str] = set()
     for entry, manifest in sorted(entries.items()):
         prior = manifests.get(manifest.namespace)
         if prior is None:
@@ -602,6 +631,13 @@ def scan_provider_registry(
             if entry in plugin_entry_keys and prior.source_path not in plugin_entry_keys:
                 manifests[manifest.namespace] = manifest
             continue
+        if _is_own_standalone_fallback(prior, manifest, root):
+            manifests[manifest.namespace] = manifest
+            superseded_standalones.add(prior.source_path)
+            continue
+        if _is_own_standalone_fallback(manifest, prior, root):
+            superseded_standalones.add(manifest.source_path)
+            continue
         findings.append(
             Finding(
                 registry=REGISTRY_NAME,
@@ -614,6 +650,15 @@ def scan_provider_registry(
                 detail=f"namespace already claimed by {prior.source_path}",
             )
         )
+    if superseded_standalones:
+        findings = [
+            finding
+            for finding in findings
+            if not (
+                finding.entry in superseded_standalones
+                and finding.reason == "legacy-unattributed"
+            )
+        ]
     report = ProviderRegistryReport(
         snapshot=snapshot,
         entries=entries,

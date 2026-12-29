@@ -1,0 +1,9 @@
+{
+  "comment": "Prefer active attributed plugin provider manifest over its own .standalone.json fallback without emitting duplicate/legacy-unattributed findings (#17727)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
