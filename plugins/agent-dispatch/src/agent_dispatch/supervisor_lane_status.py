@@ -104,8 +104,8 @@ def require_selected_runtime(root: Path) -> None:
         raise RuntimeError("classic readiness requires its physical selected runtime")
 
 
-class LaneSuperseded(KeyboardInterrupt):
-    """Leave the classic loop at a cycle boundary, without touching workers."""
+class LaneSuperseded(BaseException):
+    """Unwind a classic lane without treating the stop as an interrupt or cycle failure."""
 
 
 class LaneStatus:

@@ -6,8 +6,10 @@ import argparse
 import hashlib
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -27,6 +29,40 @@ from agent_dispatch import (
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd registration")
+
+
+@pytest.mark.parametrize("backend", ["classic", "core-v2"])
+@pytest.mark.parametrize("superseded", [False, True])
+def test_real_lane_loops_propagate_supersession_but_handle_interrupts(
+    backend: str, superseded: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import diagnostic_logs, supervisor, supervisor_retire_signal
+    from agent_dispatch.core_v2.lane_runner import _ClassicStatusAdapter
+
+    def impossible_cycle() -> None:
+        pytest.fail("the cycle must not start after its callback stopped the lane")
+
+    def stop_lane() -> None:
+        if superseded:
+            raise lane.LaneSuperseded()
+        raise KeyboardInterrupt()
+
+    if backend == "classic":
+        monkeypatch.setattr(supervisor, "admit_daemon_instance", lambda *a, **k: nullcontext())
+        monkeypatch.setattr(supervisor_retire_signal, "consume_retire_request", lambda _: False)
+        monkeypatch.setattr(diagnostic_logs, "maintain_file_logging", lambda: None)
+        instance = cast(supervisor.Supervisor, SimpleNamespace(
+            event_wake=None, placement_audit=None, _recheck_governance=lambda _: None,
+            poll_once=impossible_cycle,
+        ))
+        serve = supervisor.Supervisor.serve.__get__(instance)
+    else:
+        serve = _ClassicStatusAdapter(SimpleNamespace(run_cycle=impossible_cycle)).serve
+    if superseded:
+        with pytest.raises(lane.LaneSuperseded):
+            serve(on_cycle_start=stop_lane)
+    else:
+        serve(on_cycle_start=stop_lane)
 
 
 @pytest.fixture
