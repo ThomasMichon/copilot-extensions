@@ -32,7 +32,10 @@ async function load(selected, version = 50, {
   exact = false, nativeId = "native-a", driver = false, headed = false, headedRefused = false,
   snapshot, send, muted = false, eventFailure, compatible = selected === "1" || driver || headed,
   historyReplay = false,
+  fencedEvents = true,
   historyResponse = { replay_accepted: true, ingested: 1 },
+  historyProbeFailure = false,
+  historyText, historySkippedBytes = 0, historyShortRead = false,
   autoPoll = true, initialSessionId = "native-a", inboxMessages,
   tokenInitiallyMissing = false,
   retainedReceipts, legacyAck, legacyPoll, legacyControls = [], modeSet, composeDriver = false,
@@ -57,6 +60,8 @@ async function load(selected, version = 50, {
   let eventPosts = 0;
   let bridgeReady = !tokenInitiallyMissing;
   let compatibleReady = compatible;
+  let healthProbeMode = null;
+  let replayProbeRetry;
   let now = Date.now();
   const endpointState = {
     base: "http://127.0.0.1:9280", token: bridgeReady ? "synthetic-secret" : null,
@@ -86,8 +91,19 @@ async function load(selected, version = 50, {
     })) } },
   };
   const binding = { installation: "synthetic-installation", epoch: 1 };
-  const call = async (method, route, body) => {
-    calls.push({ method, route, body });
+  const call = async (method, route, body, options) => {
+    if (options?.expectedBase !== undefined && endpointState.base !== options.expectedBase) {
+      throw new Error("synthetic endpoint moved");
+    }
+    calls.push({ method, route, body, base: endpointState.base });
+    if (route === "/health" && (healthProbeMode === "fail" || healthProbeMode === "fail-once")) {
+      if (healthProbeMode === "fail-once") healthProbeMode = null;
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    if (route === "/health" && healthProbeMode === "move") {
+      endpointState.base = "http://127.0.0.1:9281";
+      healthProbeMode = null;
+    }
     if (method === "POST" && route === "/api/v1/live-sessions") {
       registeredSessions.add(body.session_id);
     }
@@ -98,9 +114,11 @@ async function load(selected, version = 50, {
     }
     let result = {};
     if (route === "/health") result = {
-      protocol_version: version, capabilities: compatibleReady
-        ? { compatible_native_inbox: 1, native_consumption_inbox: 1,
-          ...(liveConnector ? { portable_inbox: 1, readonly_plugin_controls: 1 } : {}) } : {},
+      protocol_version: version, capabilities: {
+        ...(compatibleReady ? { compatible_native_inbox: 1, native_consumption_inbox: 1,
+          ...(liveConnector ? { portable_inbox: 1, readonly_plugin_controls: 1 } : {}) } : {}),
+        ...(fencedEvents === false ? {} : { live_event_producer: fencedEvents === true ? 1 : fencedEvents }),
+      },
     };
     else if (route.endsWith("/events?replay=true")) result = { session_id: nativeId, ...historyResponse };
     else if (route.includes("/recovery?")) result = {
@@ -200,6 +218,10 @@ async function load(selected, version = 50, {
     setInterval: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; },
     clearInterval: () => {},
     setTimeout: (fn, ms) => {
+      if (historyProbeFailure && ms > 0) {
+        replayProbeRetry = () => { now += ms; fn(); };
+        return { unref() {} };
+      }
       if (ms !== 0) return setTimeout(fn, ms);
       const task = { fn, cancelled: false, unref() {} };
       deferred.push(task);
@@ -220,13 +242,27 @@ async function load(selected, version = 50, {
     },
     "node:fs/promises": { open: async () => {
       if (!historyReplay) throw new Error("real transcript reads forbidden");
-      const transcript = JSON.stringify({
+      const transcript = historyText ?? (JSON.stringify({
         id: "history-one", type: "assistant.message", data: { content: "represented history" },
-      }) + "\n";
+        timestamp: "2026-01-01T00:00:00.125Z",
+      }) + "\n");
       return {
-        stat: async () => ({ size: Buffer.byteLength(transcript) }),
-        read: async (buffer) => { buffer.write(transcript); },
-        close: async () => {},
+        stat: async () => ({ size: Buffer.byteLength(transcript) + historySkippedBytes }),
+        read: async (buffer, offset, length, start) => {
+          assert.equal(offset, 0);
+          assert.equal(length, buffer.length);
+          assert.equal(start, historySkippedBytes
+            ? Buffer.byteLength(transcript) + historySkippedBytes - delivery.REPLAY_MAX_BYTES : 0);
+          if (historySkippedBytes) buffer.fill(32);
+          const written = buffer.write(transcript);
+          return { bytesRead: historySkippedBytes ? length : written - Number(historyShortRead) };
+        },
+        close: async () => {
+          if (historyProbeFailure) {
+            healthProbeMode = "fail-once";
+            now += 60_001;
+          }
+        },
       };
     } },
     "node:path": path,
@@ -375,6 +411,9 @@ async function load(selected, version = 50, {
     closed: () => closed, runDeferred, registeredSessions,
     publishBridge: () => { bridgeReady = true; },
     publishRetained: () => { compatibleReady = true; now += 60_000; },
+    setHealthProbe: (mode) => { healthProbeMode = mode; now += 60_001; },
+    advanceClock: (ms) => { now += ms; },
+    runReplayProbeRetry: () => replayProbeRetry?.(),
     rename: (sid) => { session.sessionId = sid; nativeId = sid; },
   };
 }
@@ -688,15 +727,172 @@ test("actual retained activation reconstructs represented transcript without sen
   assert.ok(replay, f.logs.join("\n"));
   assert.equal(replay.body.events.length, 1);
   assert.equal(replay.body.events[0].id, "history-one");
+  assert.equal(replay.body.events[0].timestamp, 1767225600.125);
+  assert.equal(replay.body.replay_complete, true);
+  const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
+  assert.equal(registration.qualified_events, true);
+  assert.equal(replay.body.producer.pid, registration.pid);
+  assert.equal(replay.body.producer.process_started_at, registration.process_started_at);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
   assert.equal(f.calls.some((call) => call.route.endsWith("/begin")), false);
 });
+
+for (const [reason, options, count] of [
+  ["byte window", { historySkippedBytes: delivery.REPLAY_MAX_BYTES }, 1],
+  ["event window", {
+    historyText: Array.from({ length: delivery.REPLAY_MAX_EVENTS + 1 }, (_, i) =>
+      JSON.stringify({ id: `turn-${i}`, type: "assistant.turn_start" })).join("\n"),
+  }, delivery.REPLAY_MAX_EVENTS],
+  ["torn JSON line", { historyText: '{"type":"assistant.turn_end","id":"kept"}\n{"type":' }, 1],
+  ["short read", { historyShortRead: true }, 1],
+]) {
+  test(`actual retained replay declares incomplete ${reason}`, async () => {
+    const f = await load("1", 50, { historyReplay: true, ...options });
+    const replay = f.calls.find((call) => call.route.endsWith("/events?replay=true"));
+    assert.ok(replay, f.logs.join("\n"));
+    assert.equal(replay.body.replay_complete, false);
+    assert.equal(replay.body.events.length, count);
+  });
+}
+
+test("the real flusher sends the registration's producer and only SDK event times", async () => {
+  const f = await load(undefined, 50);
+  const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
+  f.handlers[0]({
+    id: "timestamped", type: "assistant.turn_start", timestamp: "2026-01-01T01:00:00.125+01:00",
+    sessionId: f.nativeSession.sessionId,
+  });
+  f.handlers[0]({
+    id: "no-timezone", type: "assistant.turn_end", timestamp: "2026-01-01T01:00:00",
+    sessionId: f.nativeSession.sessionId,
+  });
+  f.timers.find((timer) => timer.ms === 1_000).fn();
+  await settle();
+  const events = f.calls.find((call) => call.route.endsWith("/events")).body;
+  assert.equal(events.producer.pid, registration.pid);
+  assert.equal(events.producer.process_started_at, registration.process_started_at);
+  assert.equal(events.events[0].timestamp, 1767225600.125);
+  assert.equal("timestamp" in events.events[1], false);
+});
+
+for (const capability of [false, 2, "1"]) {
+  test(`flush and replay use the legacy wire without the exact producer capability: ${typeof capability} ${capability}`, async () => {
+    const f = await load("1", 50, { historyReplay: true, fencedEvents: capability });
+    const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions");
+    assert.equal("qualified_events" in registration.body, false);
+    assert.equal(registration.body.pid, 102);
+    assert.equal(registration.body.process_started_at, 1);
+    const replay = f.calls.find((call) => call.route.endsWith("/events?replay=true"));
+    assert.deepEqual(Object.keys(replay.body), ["events"]);
+    assert.equal(replay.body.events[0].id, "history-one");
+    f.handlers[0]({
+      id: "legacy-live", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+      timestamp: "2026-01-01T00:00:00.125Z",
+    });
+    f.timers.find((timer) => timer.ms === 1_000).fn();
+    await settle();
+    const flush = f.calls.find((call) => call.route.endsWith("/events"));
+    assert.deepEqual(Object.keys(flush.body), ["events"]);
+    assert.equal(flush.body.events[0].id, "legacy-live");
+  });
+}
+
+for (const mode of ["fail", "move"]) {
+  test(`ordinary SDK events survive a health probe that ${mode}s before any POST`, async () => {
+    const f = await load(undefined, 50);
+    const flush = f.timers.find((timer) => timer.ms === 1_000);
+    f.setHealthProbe(mode);
+    f.handlers[0]({
+      id: "queued-before-health", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+      timestamp: "2026-01-01T00:00:00.125Z",
+    });
+    flush.fn();
+    await settle();
+    assert.equal(f.calls.filter((call) => call.route.endsWith("/events")).length, 0);
+    f.setHealthProbe(null);
+    flush.fn();
+    await settle();
+    const posts = f.calls.filter((call) => call.route.endsWith("/events"));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.events[0].id, "queued-before-health");
+    assert.equal(posts[0].body.producer.pid, 102);
+    if (mode === "move") {
+      assert.equal(posts[0].base, "http://127.0.0.1:9281");
+      assert.ok(f.calls.slice(0, f.calls.indexOf(posts[0])).some((call) =>
+        call.route === "/api/v1/live-sessions" && call.base === posts[0].base && call.body.qualified_events));
+    }
+  });
+}
+
+test("failed health results back off sequential flush attempts without discarding queued work", async () => {
+  const f = await load(undefined, 50);
+  const flush = f.timers.find((timer) => timer.ms === 1_000);
+  f.setHealthProbe("fail");
+  f.handlers[0]({
+    id: "queued-backoff", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+    timestamp: "2026-01-01T00:00:00.125Z",
+  });
+  const before = f.calls.filter((call) => call.route === "/health").length;
+  flush.fn();
+  await settle();
+  f.advanceClock(1_000);
+  flush.fn();
+  await settle();
+  assert.equal(f.calls.filter((call) => call.route === "/health").length, before + 1);
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events")).length, 0);
+  f.setHealthProbe(null);
+  flush.fn();
+  await settle();
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events"))[0].body.events[0].id, "queued-backoff");
+});
+
+for (const loss of ["failed POST", "queue overflow"]) {
+  test(`the qualified flusher reports a sticky tool history gap after ${loss}`, async () => {
+    const f = await load(undefined, 50, { eventFailure: loss === "failed POST" ? "throw" : undefined });
+    const flush = f.timers.find((timer) => timer.ms === 1_000);
+    const emit = (id, type, data) => f.handlers[0]({
+      id, type, data, sessionId: f.nativeSession.sessionId, timestamp: "2026-01-01T00:00:00Z",
+    });
+    emit("dropped-root-tool", "tool.execution_start", { toolCallId: "fixture" });
+    if (loss === "failed POST") {
+      flush.fn();
+      await settle();
+      flush.fn(); // Report the gap even if no ordinary events are waiting.
+      await settle();
+      const gap = f.calls.filter((call) => call.route.endsWith("/events")).at(-1).body;
+      assert.equal(gap.events.length, 0);
+      assert.equal(gap.history_gap, true);
+    } else {
+      for (let i = 0; i < 1_000; i++) emit(`message-${i}`, "assistant.message", { content: "fixture" });
+      flush.fn();
+      await settle();
+    }
+    emit("later-idle", "assistant.idle", {});
+    flush.fn();
+    await settle();
+    const posts = f.calls.filter((call) => call.route.endsWith("/events"));
+    assert.equal(posts.at(-1).body.history_gap, true);
+    assert.equal(posts.flatMap(({ body }) => body.events).filter(({ id }) => id === "dropped-root-tool").length,
+      loss === "failed POST" ? 1 : 0);
+  });
+}
 
 test("accepted empty or deduplicated replay still completes with zero ingested events", async () => {
   const f = await load("1", 50, {
     historyReplay: true, historyResponse: { replay_accepted: true, ingested: 0 },
   });
   assert.equal(f.sends.length, 0);
+  assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
+});
+
+test("a failed replay health probe recovers before the original control is settled", async () => {
+  const f = await load("1", 50, { historyReplay: true, historyProbeFailure: true });
+  assert.equal(f.calls.filter((call) => call.route.endsWith("/events?replay=true")).length, 0);
+  f.runReplayProbeRetry();
+  await settle();
+  const posts = f.calls.filter((call) => call.route.endsWith("/events?replay=true"));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.producer.pid, 102);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
 });
 

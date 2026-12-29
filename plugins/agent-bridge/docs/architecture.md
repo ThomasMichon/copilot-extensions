@@ -516,10 +516,38 @@ queues a `control:replay-history` control on its next registration or ingest
 posting the tail of the session's own `events.jsonl` to
 `POST .../events?replay=true`. The bridge lands the replay first, keeping each
 event's own timestamp, then the held events, and the store's event-id dedup
-drops the overlap. A replay never re-derives the session's turn state or
-progress. If none arrives within 60 s, the held events are released, and a late
+drops the overlap. Accepted replay can initialize an unset turn state and
+advance a historical completion timestamp, but it cannot replace current
+turn state or progress. If none arrives within 60 s, the held events are released, and a late
 replay is ignored because it would land out of order. An extension that
 predates the control rejects it.
+
+**Event producer identity.** On a daemon advertising `live_event_producer: 1`
+in `/health`, extensions qualify their registration and send its process
+identity with live and replayed batches. An older daemon's valid handshake
+selects the legacy wire (registration PID/start unchanged, event bodies
+contain only `events`). Legacy delivery still represents events but does not
+establish producer-fenced turn evidence. An unavailable handshake defers
+event delivery without downgrading. An address change requires fresh
+selection and registration, not a retry of an attempted POST on another daemon.
+Failed reads use a short per-address cooldown. Replay may repeat a failed
+health read on the original address before sending;
+once a replay POST has been attempted, the extension does not resend it.
+If a live POST fails or the bounded queue drops a root tool event, the
+extension reports a sticky history gap for that producer. This can invalidate
+idle without advancing the SDK clock; it does not resend the lost SDK event.
+Only root events with explicit
+SDK timestamps provide positive turn evidence for that exact registration.
+Untimed signals cannot establish a current state or prove a tool finished.
+If the bounded tool census becomes incomplete, the bridge does not claim
+idle. Capacity pressure retains evidence for known current producers; it
+cannot turn skipped observations into proof of an empty tool census. The
+bridge rechecks registration before admitting held batches and
+fences the turn write itself. A confirmed same-process rename keeps the SDK
+ordering and tool evidence; delayed alias batches can still settle sub-agent
+lifecycle without updating the new registration's turn state. Older
+extensions without producer identity retain their existing compatibility
+behavior.
 
 **Session identity: `session_id` vs `durable_session_id`.** Every session
 response also carries `acp_session_id` (the durable Copilot session id) and
