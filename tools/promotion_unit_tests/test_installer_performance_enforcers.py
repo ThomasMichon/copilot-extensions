@@ -1380,3 +1380,21 @@ def test_enforcer4_interleaved_parallel_reconcile_attributes_diagnostics_per_app
     assert ledger_ambiguous["failed_apps"] == ["agent-dispatch"]
     assert ledger_ambiguous["missing_diagnostics"] is True
 
+    # Producer-shaped [elapsed ...] progress lines with "done"/"failed" (e.g. from
+    # HumanOperation translating legacy [OK]/[FAIL] installer lines) must NOT pop
+    # agent-bridge out of active_app_attempts prematurely; otherwise raw diagnostics
+    # emitted while both apps are still running would be misattributed to agent-dispatch.
+    elapsed_progress_interleaved = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "[08:00:05.000Z] update/engine/runtime_reconcile/agent-bridge done staged wheel [elapsed 4.9s]",
+        "installer diagnostics captured",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 9.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch failed timed out [duration 11.8s]",
+    ])
+    ledger_elapsed = timings.parse_log_text(elapsed_progress_interleaved)
+    assert ledger_elapsed["changed_apps"] == ["agent-bridge"]
+    assert ledger_elapsed["failed_apps"] == ["agent-dispatch"]
+    assert ledger_elapsed["missing_diagnostics"] is True
+

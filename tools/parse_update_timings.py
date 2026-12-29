@@ -40,6 +40,7 @@ _TS_ISO_RE = re.compile(
     r"^\[(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\]\s*(?P<body>.*)$"
 )
 _DURATION_RE = re.compile(r"\[duration\s+(?P<sec>\d+(?:\.\d+)?)s\]")
+_ELAPSED_RE = re.compile(r"\[elapsed\s+\d+(?:\.\d+)?s\]")
 _PHASE_DONE_RE = re.compile(
     r"^update/(?:engine/|manager/)?(?P<phase>[a-zA-Z0-9_.-]+)\s+(?P<state>done|failed|current|skipped)\b"
 )
@@ -228,7 +229,7 @@ def parse_log_text(
             dur_match = _DURATION_RE.search(body)
             duration_s = float(dur_match.group("sec")) if dur_match else None
 
-            app_match = _APP_DONE_RE.match(body)
+            app_match = None if _ELAPSED_RE.search(body) else _APP_DONE_RE.match(body)
             if app_match:
                 app_name = app_match.group("app")
                 app_state = app_match.group("state")

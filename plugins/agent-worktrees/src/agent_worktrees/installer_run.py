@@ -560,14 +560,16 @@ def _run_installer(
         return InstallerRelayError(error, native_exit)
 
     cancel_event = None
+    cancel_error: type[BaseException] = KeyboardInterrupt
     try:
-        from ._update_parallel import current_cancel_event
+        from ._update_parallel import _ParallelUpdateCancelled, current_cancel_event
 
         cancel_event = current_cancel_event()
+        cancel_error = _ParallelUpdateCancelled
     except ImportError:
         cancel_event = None
     if cancel_event is not None and cancel_event.is_set():
-        raise KeyboardInterrupt("parallel runtime update cancelled")
+        raise cancel_error("parallel runtime update cancelled")
     if native_write_deadline is not None and time.monotonic() >= native_write_deadline:
         raise InstallerLaunchError("payload absolute budget expired before launch")
     try:
@@ -606,7 +608,7 @@ def _run_installer(
 
             def _check_cancelled() -> None:
                 if active_cancel.is_set():
-                    raise KeyboardInterrupt("parallel runtime update cancelled")
+                    raise cancel_error("parallel runtime update cancelled")
 
             activity["on_wait"] = _check_cancelled
         try:

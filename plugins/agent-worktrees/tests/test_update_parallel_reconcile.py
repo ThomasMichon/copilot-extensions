@@ -249,7 +249,7 @@ def test_parallel_interruption_cancels_queued_steps_and_signals_active_workers(
         # Simulate installer_run polling cancel_event via on_wait until interrupted.
         assert cancel.wait(timeout=5.0), "cancel event was not signalled on interruption"
         worker_cancelled.set()
-        raise KeyboardInterrupt("cancelled")
+        raise _update_parallel._ParallelUpdateCancelled("cancelled")
 
     # Interrupt the caller while waiting on as_completed() with max_workers=1-style
     # saturation (2 workers for 3 steps -> 1 step stays queued in the pool).
@@ -287,6 +287,105 @@ def test_parallel_interruption_cancels_queued_steps_and_signals_active_workers(
             )
     finally:
         _update_parallel._CANCEL_EVENT.reset(tok)
+
+
+def test_parallel_preserves_multiple_worker_and_shutdown_cleanup_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees import _update_parallel
+
+    class _CleanupError(RuntimeError):
+        pass
+
+    # 1. Multiple sibling exceptions must all be preserved (never silently drop the second).
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _both_fail(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        barrier.wait()
+        if step.name == "agent-a":
+            raise RuntimeError("worker-a-failed")
+        raise _CleanupError("worker-b-cleanup-unconfirmed")
+
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("agent-b", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+    )
+    outcomes, error = _update_parallel.execute_planned_steps(plan, _both_fail, parallel=True)
+    assert outcomes == {}
+    assert isinstance(error, _update_parallel.ParallelUpdateError)
+    types = {type(exc) for exc in error.exceptions}
+    assert types == {RuntimeError, _CleanupError}
+
+    # 2. A cleanup failure raised during cancellation shutdown must be preserved alongside Ctrl-C.
+    worker_started = threading.Event()
+
+    def _fail_on_cancel(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        cancel = _update_parallel.current_cancel_event()
+        assert cancel is not None
+        worker_started.set()
+        assert cancel.wait(timeout=5.0)
+        if step.name == "agent-b":
+            raise _CleanupError("job-cleanup-unconfirmed-on-cancel")
+        raise _update_parallel._ParallelUpdateCancelled("cancelled")
+
+    def _interrupting_as_completed(_fs: Any) -> Any:
+        assert worker_started.wait(timeout=5.0)
+        raise KeyboardInterrupt("Ctrl-C")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_update_parallel, "as_completed", _interrupting_as_completed)
+    outcomes2, error2 = _update_parallel.execute_planned_steps(plan, _fail_on_cancel, parallel=True)
+    assert outcomes2 == {}
+    assert isinstance(error2, _update_parallel.ParallelUpdateAbort)
+    assert any(isinstance(exc, KeyboardInterrupt) for exc in error2.exceptions)
+    assert any(isinstance(exc, _CleanupError) for exc in error2.exceptions)
+
+
+def test_required_agent_ssh_stays_serial_and_validation_subprocess_cancels_promptly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import sys
+    import time
+    from agent_worktrees import _update_parallel
+
+    # 1. Required agent-ssh stays on the caller thread so post-install SSH maintenance
+    #    never blocks parallel shutdown on Ctrl-C.
+    caller_tid = threading.get_ident()
+    tids: dict[str, int] = {}
+
+    def _record(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        tids[step.name] = threading.get_ident()
+        return "OK"
+
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep("agent-ssh", "runtime_reconcile", tmp_path / "ssh", runtime_root=tmp_path / "rt-ssh", required=True),
+        update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("agent-b", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+    )
+    outcomes, error = _update_parallel.execute_planned_steps(plan, _record, parallel=True)
+    assert error is None
+    assert len(outcomes) == 3
+    assert tids["agent-ssh"] == caller_tid
+
+    # 2. run_cancellable_subprocess aborts a long-running child promptly when _CANCEL_EVENT fires.
+    ev = threading.Event()
+    timer = threading.Timer(0.15, ev.set)
+    tok = _update_parallel._CANCEL_EVENT.set(ev)
+    started = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(_update_parallel._ParallelUpdateCancelled):
+            _update_parallel.run_cancellable_subprocess(
+                [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                timeout=30.0,
+                env={},
+            )
+    finally:
+        timer.cancel()
+        _update_parallel._CANCEL_EVENT.reset(tok)
+    assert time.monotonic() - started < 5.0
 
 
 def test_update_events_record_and_diagnostics_are_thread_safe(

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed as as_completed
 import contextvars
 import os
+import subprocess
 import threading
 import time
+from typing import Any
 
 from . import update_runtime_plan
 
@@ -20,9 +22,102 @@ _CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.Cont
 )
 
 
+class _ParallelUpdateCancelled(KeyboardInterrupt):
+    """Internal worker-side cancellation raised in response to ``_CANCEL_EVENT``."""
+
+
+class ParallelUpdateError(RuntimeError):
+    """Preserves all worker exceptions when multiple parallel steps fail."""
+
+    def __init__(self, exceptions: Sequence[BaseException]) -> None:
+        self.exceptions: tuple[BaseException, ...] = tuple(exceptions)
+        details = "; ".join(f"{type(e).__name__}: {e}" for e in self.exceptions)
+        super().__init__(f"parallel runtime update failed ({len(self.exceptions)} errors): {details}")
+
+
+class ParallelUpdateAbort(BaseException):
+    """Preserves worker/cleanup exceptions alongside a caller interruption."""
+
+    def __init__(self, exceptions: Sequence[BaseException]) -> None:
+        self.exceptions: tuple[BaseException, ...] = tuple(exceptions)
+        details = "; ".join(f"{type(e).__name__}: {e}" for e in self.exceptions)
+        super().__init__(f"parallel runtime update aborted ({len(self.exceptions)} errors): {details}")
+
+
+def _combine_errors(errors: Sequence[BaseException]) -> BaseException | None:
+    if not errors:
+        return None
+    if len(errors) == 1:
+        return errors[0]
+    if any(not isinstance(err, Exception) for err in errors):
+        return ParallelUpdateAbort(errors)
+    return ParallelUpdateError(errors)
+
+
 def current_cancel_event() -> threading.Event | None:
     """Return the active parallel-update cancellation event for this context, if any."""
     return _CANCEL_EVENT.get()
+
+
+def run_cancellable_subprocess(
+    argv: Sequence[str], *, timeout: float, env: Mapping[str, str], **kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
+    """Run a captured subprocess, aborting promptly when ``_CANCEL_EVENT`` is set."""
+    cancel_event = current_cancel_event()
+    if cancel_event is None:
+        return subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=dict(env),
+            check=False,
+            **kwargs,
+        )
+    if cancel_event.is_set():
+        raise _ParallelUpdateCancelled("parallel runtime update cancelled")
+    proc = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=dict(env),
+        **kwargs,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event.is_set():
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise _ParallelUpdateCancelled("parallel runtime update cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                out, err = proc.communicate()
+                raise subprocess.TimeoutExpired(list(argv), timeout, output=out, stderr=err)
+            try:
+                out, err = proc.communicate(timeout=min(0.1, remaining))
+                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
 
 
 def reconcile_max_workers() -> int:
@@ -38,16 +133,21 @@ def reconcile_max_workers() -> int:
 
 
 def can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
-    """True only when ``step`` is runnable and free of process-global probe mutations.
+    """True only when ``step`` is runnable and free of process-global or non-cancellable stages.
 
     Prepared-source steps without an application (``step.source is not None and
     step.source.application is None``) run ``_runtime_footprint_current()``
-    in-process, which temporarily swaps process-wide environment/import state,
-    so they must stay on the serial caller thread.
+    in-process, which temporarily swaps process-wide environment/import state.
+    Required ``agent-ssh`` steps run post-install SSH driver dependency
+    maintenance (up to 3,600 s) via ``run_caller_owned()``, which relies on
+    main-thread signal delivery for Ctrl-C interruption. Both stay serial on
+    the caller thread.
     """
     if step.status or step.phase == "runtime_retirement":
         return False
     if step.source is not None and step.source.application is None:
+        return False
+    if step.name == "agent-ssh" and step.required:
         return False
     return True
 
@@ -83,7 +183,7 @@ def execute_planned_steps(
 
     def _run_one(step: update_runtime_plan.RuntimeUpdateStep) -> tuple[str, float]:
         if cancel_event.is_set():
-            raise KeyboardInterrupt("parallel runtime update cancelled")
+            raise _ParallelUpdateCancelled("parallel runtime update cancelled")
         started = time.monotonic()
         return execute_step(step), max(0.0, time.monotonic() - started)
 
@@ -137,25 +237,28 @@ def execute_planned_steps(
         thread_name_prefix="update-reconcile",
     )
     futures: dict[Future[tuple[str, float]], int] = {}
-    first_exc: BaseException | None = None
+    errors: list[BaseException] = []
+    seen_futures: set[Future[tuple[str, float]]] = set()
     token = _CANCEL_EVENT.set(cancel_event)
     try:
         for idx in parallel_indices:
             ctx = contextvars.copy_context()
             futures[pool.submit(ctx.run, _run_one, plan[idx])] = idx
         for future in as_completed(futures):
+            seen_futures.add(future)
             idx = futures[future]
             try:
                 outcomes[idx] = future.result()
+            except _ParallelUpdateCancelled:
+                pass
             except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
+                errors.append(exc)
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     cancel_event.set()
                     for pending in futures:
                         pending.cancel()
     except BaseException as exc:
-        first_exc = exc
+        errors.append(exc)
         cancel_event.set()
         for pending in futures:
             pending.cancel()
@@ -164,15 +267,19 @@ def execute_planned_steps(
         if cancel_event.is_set():
             pool.shutdown(wait=True, cancel_futures=True)
             for future, idx in futures.items():
-                if idx not in outcomes and future.done() and not future.cancelled():
+                if future in seen_futures or future.cancelled():
+                    continue
+                if future.done():
                     try:
                         outcomes[idx] = future.result()
-                    except BaseException:
+                    except _ParallelUpdateCancelled:
                         pass
+                    except BaseException as shutdown_exc:
+                        errors.append(shutdown_exc)
         else:
             pool.shutdown(wait=True)
 
-    return outcomes, first_exc
+    return outcomes, _combine_errors(errors)
 
 
 def run_planned_reconcile(
