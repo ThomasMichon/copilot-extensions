@@ -320,6 +320,8 @@ def _observe_mux_state(
             mux_map[record.worktree_id] = sessions.MuxInfo(
                 exists=True, clients=entry["attached_clients"],
             )
+            if bypass_display_scope:
+                unobserved_mux_ids.add(record.worktree_id)
     return mux_map, mux_observed, unobserved_mux_ids
 
 

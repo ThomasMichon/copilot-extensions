@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -547,3 +547,58 @@ def test_emit_current_mux_details_project_refresh_skips_bridge_subprocess_on_hea
     emitted = json.loads(capfd.readouterr().out)
     assert emitted["project_refresh"]["revision"] == 8
     assert observe_calls == 1
+
+
+def test_project_refresh_refuses_acknowledgement_when_custom_managed_mux_cache_is_overlaid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_worktrees import sessions
+
+    rt, _wake = _runtime(tmp_path)
+    try:
+        req_id = "6" * 32
+        payload: dict[str, Any] = {
+            "contract_version": 1,
+            "project": "demo",
+            "include_missing": False,
+            "project_refresh_id": req_id,
+        }
+        assert rt.handle(payload)["error"]["code"] == "unready"
+
+        record = SimpleNamespace(worktree_id="wt-custom")
+        monkeypatch.setattr(
+            sessions, "mux_status_for_display",
+            lambda _ids: {"wt-custom": sessions.MuxInfo(exists=False, clients=0)},
+        )
+
+        class _FakeManagedMuxCache:
+            def get(self, _proj: str, _wid: str) -> dict[str, Any]:
+                return {
+                    "live": True,
+                    "mux_session": "manager-custom-name",
+                    "attached_clients": 2,
+                    "received_at": time.time(),
+                    "mapping_revision": 1,
+                }
+
+        # Ordinary read (bypass_display_scope=False) retains cached custom-named overlay.
+        mux_map_ord, ok_ord, unobs_ord = producer._observe_mux_state(
+            cast(Any, [record]), "demo", rt, _FakeManagedMuxCache(), set(), bypass_display_scope=False,
+        )
+        assert ok_ord is True
+        assert unobs_ord == set()
+        assert mux_map_ord["wt-custom"].exists is True
+        assert mux_map_ord["wt-custom"].clients == 2
+
+        # Project refresh (bypass_display_scope=True) keeps ordinary overlay data
+        # but flags wt-custom unobserved so no receipt is minted from stale cache.
+        mux_map_pr, ok_pr, unobs_pr = producer._observe_mux_state(
+            cast(Any, [record]), "demo", rt, _FakeManagedMuxCache(), set(), bypass_display_scope=True,
+        )
+        assert ok_pr is True
+        assert unobs_pr == {"wt-custom"}
+        assert mux_map_pr["wt-custom"].exists is True
+    finally:
+        rt.shutdown()
