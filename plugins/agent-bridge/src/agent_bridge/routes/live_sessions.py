@@ -548,17 +548,22 @@ async def ingest_live_events(
     def current() -> bool:
         return pin is not None and pin.matches(db.get_live_session_exact(session_id))
 
-    def observe(accepted_events: list[dict[str, Any]]) -> None:
+    def observe(accepted_events: list[dict[str, Any]], prior_open_tool: bool) -> None:
         if pin is not None:
-            store.producer_turn_evidence.apply(db, pin, accepted_events, replay=replay)
+            store.producer_turn_evidence.apply(
+                db, pin, accepted_events, replay=replay, alias_only=ingress_session_id != session_id,
+                prior_open_tool=prior_open_tool,
+            )
 
     ingested, accepted = _backfill.ingest(
         request, registration, raw, replay=replay,
         current=current if pin is not None else None,
-        observed=observe if pin is not None and ingress_session_id == session_id else None,
+        observed=observe if pin is not None else None,
     )
     if pin is not None and not current():
         raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+    if pin is not None and not replay and raw and ingress_session_id == session_id:
+        pin.renew_lease(db, time.time())
     record_consumption(db, ingress_session_id, raw)
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress

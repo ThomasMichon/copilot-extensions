@@ -53,6 +53,12 @@ class ProducerPin:
     def parameters(self) -> tuple[str, int, float, float]:
         return self.session_id, self.pid, self.process_started_at, self.registered_at
 
+    def renew_lease(self, db: Database, now: float) -> None:
+        db.execute_write(
+            f"UPDATE live_sessions SET updated_at=MAX(updated_at, ?) WHERE {_PIN_WHERE}",
+            (now, *self.parameters()),
+        )
+
 
 @dataclass
 class _TurnEvidence:
@@ -127,16 +133,20 @@ class ProducerTurnEvidence:
         accepted_events: list[dict[str, Any]],
         *,
         replay: bool,
+        alias_only: bool = False,
+        prior_open_tool: bool = False,
     ) -> None:
         if not accepted_events:
             return
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
+            if alias_only and (previous is None or previous[0] != pin):
+                return
             if previous is not None:
                 evidence = (
                     replace(previous[1], open_tools=previous[1].open_tools.copy())
                     if previous[0] == pin
-                    else _TurnEvidence()
+                    else _TurnEvidence(tools_incomplete=prior_open_tool)
                 )
             elif not self._reserve_room(db):
                 if self._skipped_through is None or pin.registered_at > self._skipped_through:
@@ -153,8 +163,11 @@ class ProducerTurnEvidence:
                 # while the census was full. Its SDK clock has not advanced here.
                 evidence = _TurnEvidence(
                     tools_incomplete=(
-                        self._skipped_through is not None
-                        and pin.registered_at <= self._skipped_through
+                        prior_open_tool
+                        or (
+                            self._skipped_through is not None
+                            and pin.registered_at <= self._skipped_through
+                        )
                     )
                 )
             state = None
@@ -179,20 +192,28 @@ class ProducerTurnEvidence:
                     if started is not None and stamp is not None and stamp >= started:
                         del evidence.open_tools[tool_id]
                         tools_changed = True
+                if alias_only:
+                    continue
                 if stamp is None:
+                    if kind == "tool.execution_start":
+                        evidence.tools_incomplete = True
                     state, observed = None, True
                     continue
-                if evidence.watermark is not None and stamp < evidence.watermark:
-                    continue
-                state, evidence.watermark, activity, observed = signal, stamp, stamp, True
                 if kind == "tool.execution_start" and isinstance(tool_id, str) and tool_id:
                     if (
                         tool_id in evidence.open_tools
                         or len(evidence.open_tools) < _MAX_OPEN_TOOLS
                     ):
-                        evidence.open_tools[tool_id] = stamp
+                        evidence.open_tools[tool_id] = max(
+                            stamp,
+                            evidence.open_tools.get(tool_id, stamp),
+                        )
                     else:
                         evidence.tools_incomplete = True
+                    tools_changed = True
+                if evidence.watermark is not None and stamp < evidence.watermark:
+                    continue
+                state, evidence.watermark, activity, observed = signal, stamp, stamp, True
                 if kind == "assistant.turn_end":
                     completed = stamp
             if not observed:

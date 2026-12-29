@@ -161,10 +161,16 @@ def test_only_proven_tools_keep_a_qualified_turn_running(tmp_db: Database) -> No
     assert (
         send(
             _event("tool.execution_complete", "finished", 120, data=tool),
-            _event("tool.execution_start", "untimed", data={"toolCallId": "not-proven"}),
             _event("assistant.idle", "idle", 130),
         )
         == "idle"
+    )
+    assert (
+        send(
+            _event("tool.execution_start", "untimed", data={"toolCallId": "not-proven"}),
+            _event("assistant.idle", "idle-after-unproven", 140),
+        )
+        is None
     )
 
 
@@ -226,6 +232,77 @@ def test_same_process_rename_keeps_sdk_watermark_and_open_tool_evidence(tmp_db: 
     assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
     _send(client, renamed, producer, _event("assistant.turn_end", "next-end", 210))
     assert client.get(f"/api/v1/live-sessions/{renamed}").json()["turn_state"] == "running"
+
+
+def test_a_legacy_open_tool_prevents_the_first_qualified_idle(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    assert client.post(
+        f"{ROOT}/events",
+        json={
+            "events": [
+                _event(
+                    "tool.execution_start",
+                    "legacy-start",
+                    data={
+                        "toolCallId": "legacy-tool",
+                        "toolName": "example",
+                    },
+                )
+            ],
+        },
+    ).is_success
+    _send(client, SID, producer, _event("assistant.turn_end", "pinned-end", 200))
+    assert client.get(ROOT).json()["turn_state"] != "idle"
+
+
+def test_late_tool_start_is_not_discarded_by_the_turn_watermark(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    _send(client, SID, producer, _event("assistant.message", "current", 125))
+    _send(
+        client,
+        SID,
+        producer,
+        _event(
+            "tool.execution_start",
+            "late-start",
+            100,
+            data={"toolCallId": "delayed", "toolName": "example"},
+        ),
+    )
+    assert client.get(ROOT).json()["last_activity_at"] == 125
+    _send(client, SID, producer, _event("assistant.turn_end", "pinned-end", 130))
+    assert client.get(ROOT).json()["turn_state"] != "idle"
+
+
+def test_exact_live_event_renews_only_the_lease(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    previous = time.time() - 300
+    tmp_db.execute_write(
+        "UPDATE live_sessions SET updated_at=? WHERE session_id=?", (previous, SID)
+    )
+    _send(client, SID, producer, _event("assistant.turn_start", "live", 100))
+    row = client.get(ROOT).json()
+    assert row["updated_at"] > previous
+    assert row["last_activity_at"] == 100
+
+
+def test_exact_alias_completion_settles_tool_without_advancing_turn(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    tool = {"toolCallId": "root", "toolName": "example"}
+    _send(client, SID, producer, _event("tool.execution_start", "start", 100, data=tool))
+    renamed = _rename(client, tmp_db, producer)
+    dest = f"/api/v1/live-sessions/{renamed}"
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_complete", "alias-completion", 150, data=tool),
+        _event("assistant.turn_end", "alias-end", 900),
+    )
+    assert client.get(dest).json()["last_activity_at"] == 100
+    _send(client, renamed, producer, _event("assistant.idle", "new-idle", 200))
+    row = client.get(dest).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("idle", 200)
 
 
 def test_capacity_pressure_does_not_forget_a_live_pins_open_tool(

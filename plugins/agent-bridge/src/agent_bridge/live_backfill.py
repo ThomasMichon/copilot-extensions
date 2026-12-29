@@ -33,7 +33,7 @@ REPLAY_WAIT_SECONDS = 60.0
 #: This daemon generation's start: a session registered before it lost its log.
 GENERATION_STARTED_AT = time.time()
 
-_ObserveBatch = Callable[[list[dict[str, Any]]], None]
+_ObserveBatch = Callable[[list[dict[str, Any]], bool], None]
 
 
 @dataclass
@@ -47,11 +47,13 @@ class _Batch:
             return 0
         if self.observed is None:
             return cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
+        log = store.get(sid)
+        prior_open_tool = log is not None and log.active_tool_call(include_nested=False) is not None
         accepted: list[dict[str, Any]] = []
         count = cast(int, store.ingest(
             sid, self.raw, worktree_id=worktree_id, accepted_events=accepted,
         ))
-        self.observed(accepted)
+        self.observed(accepted, prior_open_tool)
         return count
 
 
