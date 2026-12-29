@@ -196,9 +196,12 @@ def finalize_visible_before_registration_handoff(
                 raise ValueError("footprint or legacy hold changed before registration handoff")
 
         publication = Publication(home, fragment, link, body, entry, validate)
-        publication.publish(
-            lambda: _check_effective(backend, fragment, link, body), visible_only=True,
-        )
+        if publication.rolling_back():
+            publication.rollback(lambda: backend._call("daemon-reload"))
+        else:
+            publication.publish(
+                lambda: _check_effective(backend, fragment, link, body), visible_only=True,
+            )
 
 
 def _publish(

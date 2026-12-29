@@ -358,6 +358,35 @@ def test_link_publication_survives_actual_rollback_and_reapply(
         os.close(descriptor)
 
 
+def test_rollback_handoff_resumes_interrupted_visible_rollback(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    target = sd.selected("alpha")
+    link = sd.wants / target.name
+    record = publication.journal_path(home, target.name)
+    unlink = Path.unlink
+    sd.fail_next_reload = True
+
+    def interrupt_first_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == link and record.exists():
+            assert '"phase": "rolling-back"' in record.read_text()
+            raise _Interrupted()
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as injected, pytest.raises(_Interrupted):
+        injected.setattr(Path, "unlink", interrupt_first_unlink)
+        execute(migration.apply)
+    assert migration.read_selector(home) == "new"
+    assert link.resolve(strict=True) == target and record.is_file()
+    assert execute(migration.rollback)["outcome"] == "rolled-back"
+    assert not link.is_symlink() and not target.exists() and not record.exists()
+    assert (sd.wants / legacy.name).resolve(strict=True) == legacy
+    assert execute(migration.apply)["outcome"] == "applied"
+    assert link.resolve(strict=True) == target and not record.exists()
+
+
 def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(
     setup: _Setup,
 ) -> None:

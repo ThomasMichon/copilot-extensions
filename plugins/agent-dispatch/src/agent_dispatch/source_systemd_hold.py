@@ -167,14 +167,37 @@ def _observe(root: Path, now: float, previous: _Hold) -> tuple[_Hold, tuple[str,
                 current_time=datetime.fromtimestamp(now, timezone.utc),
                 host=socket.gethostname(), pid_is_live=live,
             )
+            latest_notice = _read(suite / "maintenance.json")
+            latest_marker = _read(suite / "maintenance")
+            notice_matches = latest_notice is not None and (
+                os.path.samestat(notice[1], latest_notice[1]) and notice[0] == latest_notice[0]
+            )
+            marker_matches = marker is not None and latest_marker is not None and (
+                os.path.samestat(marker[1], latest_marker[1]) and marker[0] == latest_marker[0]
+            )
+            if (
+                marker is not None and not marker[0] and data.get("status") == "active"
+                and previous.maintenance == (owner, started) and previous.marker_id == marker_id
+                and previous.until is not None and now < previous.until
+                and (not notice_matches or not marker_matches)
+                and (latest_marker is None or marker_matches)
+                and (
+                    latest_notice is None or (
+                        latest_marker is None and (replacement := _object(latest_notice[0]))
+                        and replacement.get("status") == "complete"
+                        and (replacement.get("ownerSessionId"), replacement.get("startedAt"))
+                        == previous.maintenance
+                    )
+                )
+            ):
+                raise _ReleaseInProgress("maintenance changed during inspection")
             if (
                 marker is None or marker[0] or data.get("status") != "active"
                 or result.get("state") != "active" or result.get("scope") != "user"
                 or result.get("owner") != f"worktree-manager footprint migrate:{owner}"
                 or result.get("enteredAt") != started
                 or result.get("authorization", {}).get("state") != "ready"
-                or not os.path.samestat(notice[1], _owned(suite / "maintenance.json"))
-                or not os.path.samestat(marker[1], _owned(suite / "maintenance"))
+                or not notice_matches or not marker_matches
             ):
                 raise ValueError("unqualified conduct maintenance")
             maintenance = (owner, started)
