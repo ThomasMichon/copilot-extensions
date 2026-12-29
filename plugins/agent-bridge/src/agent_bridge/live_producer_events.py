@@ -15,9 +15,8 @@ from .producer_tool_evidence import ProducerTools
 if TYPE_CHECKING:
     from .db import Database
 
-_PIN_WHERE = (
-    "session_id=? AND pid=? AND process_started_at=? AND registered_at=? AND status='live'"
-)
+_PIN_IDENTITY = "session_id=? AND pid=? AND process_started_at=? AND registered_at=?"
+_PIN_WHERE = f"{_PIN_IDENTITY} AND status='live'"
 _MERGE_COMPLETED = (
     "last_turn_completed_at=CASE WHEN last_turn_completed_at IS NULL "
     "OR last_turn_completed_at < ? THEN ? ELSE last_turn_completed_at END"
@@ -139,13 +138,21 @@ class ProducerTurnEvidence:
             sid = next(iter(self._watermarks))
             previous = self._watermarks[sid][0]
             row = db.get_live_session(sid)
-            if folding(sid) or (
-                row is not None
-                and (row["pid"], row["process_started_at"], row["registered_at"])
-                == previous.parameters()[1:]
-            ):
+            matching = row is not None and (
+                row["pid"], row["process_started_at"], row["registered_at"]
+            ) == previous.parameters()[1:]
+            if folding(sid) or (matching and row is not None and row["status"] in {"live", "wedged"}):
                 self._watermarks.move_to_end(sid)
                 continue
+            if matching and row is not None and row["status"] == "expired":
+                revived = db.execute_write(
+                    f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_IDENTITY} AND status='expired'",
+                    (row["session_id"], *previous.parameters()[1:]),
+                ).rowcount != 1
+                if revived:
+                    self._watermarks.move_to_end(sid)
+                    continue
+                self._record_skip(previous)
             del self._watermarks[sid]
             return True
         return False

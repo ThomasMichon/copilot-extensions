@@ -508,6 +508,51 @@ def test_unrelated_ingest_continues_during_registration_preparation(
     asyncio.run(race())
 
 
+def test_id_only_heartbeat_cannot_discard_the_successors_held_tool_during_fold(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    payload = {"session_id": successor, **producer}
+    assert client.post("/api/v1/live-sessions", json=payload).is_success
+    _send(client, successor, producer, _event(
+        "tool.execution_start", "held-during-fold", 100, data={"toolCallId": "root"},
+    ))
+    assert store.get(successor) is None
+    committed, release = Event(), Event()
+
+    def pause_fold(*args: Any, **kwargs: Any) -> str:
+        status = register_live_session_fenced(*args, **kwargs)
+        if kwargs.get("worktree_id"):
+            committed.set()
+            assert release.wait(5)
+        return status
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_fold)
+
+    async def race() -> None:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={**payload, **_CLI_REGISTRATION}))
+            try:
+                assert await asyncio.to_thread(committed.wait, 3)
+                heartbeat = asyncio.create_task(api.post("/api/v1/live-sessions", json=payload))
+                await asyncio.wait([heartbeat], timeout=0.15)
+            finally:
+                release.set()
+            assert (await fold).is_success and (await heartbeat).is_success
+            replay = await api.post(f"{target}/events?replay=true", json={
+                "producer": producer, "replay_complete": True,
+                "events": [_event("assistant.idle", "replay-idle", 200)],
+            })
+            assert replay.is_success and replay.json()["replay_accepted"] is True
+            assert (await api.get(target)).json()["turn_state"] == "running"
+
+    asyncio.run(race())
+
+
 def test_fold_does_not_confirm_idle_after_skipping_predecessor_tool_history(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -778,6 +823,28 @@ def test_capacity_pressure_does_not_forget_a_live_pins_open_tool(
     tmp_db.execute_write("DELETE FROM live_sessions WHERE session_id=?", ("other-a",))
     _send(client, "other-b", producer, _event("assistant.idle", "incomplete-census", 120))
     assert client.get("/api/v1/live-sessions/other-b").json()["turn_state"] is None
+
+
+@pytest.mark.parametrize("terminal", ["expired", "taken-over", "wedged"])
+def test_a_terminal_producer_slot_is_reusable_but_a_wedged_producer_is_retained(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, terminal: str,
+) -> None:
+    monkeypatch.setattr(live_producer_events, "_MAX_WATERMARKS", 1)
+    client, _store, producer = _setup(tmp_db)
+    _send(client, SID, producer, _event(
+        "tool.execution_start", "pending-before-retirement", 100, data={"toolCallId": "root"},
+    ))
+    tmp_db.execute_write("UPDATE live_sessions SET status=? WHERE session_id=?", (terminal, SID))
+    other = "new-producer"
+    target = f"/api/v1/live-sessions/{other}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": other, **producer}).is_success
+    _send(client, other, producer, _event("assistant.idle", "new-idle", 200))
+    assert client.get(target).json()["turn_state"] == (None if terminal == "wedged" else "idle")
+    if terminal == "expired":
+        assert client.post("/api/v1/live-sessions", json={"session_id": SID, **producer}).is_success
+        assert client.get(ROOT).json()["turn_state"] is None
+        _send(client, SID, producer, _event("assistant.idle", "returned-idle", 210))
+        assert client.get(ROOT).json()["turn_state"] is None
 
 
 def test_same_process_alias_can_finish_transferred_subagent(tmp_db: Database) -> None:

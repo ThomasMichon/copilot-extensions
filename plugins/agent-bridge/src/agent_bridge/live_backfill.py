@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
@@ -93,11 +94,19 @@ class HistoryBackfill:
         self._held_order = 0
         self._lock = Lock()
 
-    def registration(self, key: str) -> asyncio.Lock:
+    def _registration_lock(self, key: str) -> asyncio.Lock:
         lock = self._registrations.get(key)
         if lock is None:
             lock = self._registrations[key] = asyncio.Lock()
         return lock
+
+    @asynccontextmanager
+    async def registration(self, sid: str, worktree_id: str | None) -> AsyncIterator[None]:
+        async with AsyncExitStack() as guards:
+            if worktree_id:
+                await guards.enter_async_context(self._registration_lock(f"worktree:{worktree_id}"))
+            await guards.enter_async_context(self._registration_lock(f"session:{sid}"))
+            yield
 
     def preparing_fold(self, fold: ProducerFold, ready: asyncio.Event) -> None:
         # The durable fold is still uncommitted. Publish only the affected IDs.

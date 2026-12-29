@@ -175,7 +175,7 @@ async def register_live_session(
 
 async def _register_and_rebind(body: QualifiedLiveSessionRegistration, request: Request) -> LiveSessionInfo:
     bf = _backfill.backfill(request.app.state)
-    async with bf.registration(body.worktree_id or body.session_id):
+    async with bf.registration(body.session_id, body.worktree_id):
         ready = asyncio.Event()
         try:
             return await _register_with_fold_receipt(body, request, bf, ready)
@@ -230,7 +230,7 @@ async def _register_with_fold_receipt(
                 "worktree_id": body.worktree_id,
             },
         )
-    row = db.get_live_session(body.session_id)
+    row = db.get_live_session(body.session_id) if producer_folds else await bf.registration_row(db, body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
     if store is not None:
