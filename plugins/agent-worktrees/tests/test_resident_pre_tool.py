@@ -32,7 +32,8 @@ PLUGIN = Path(__file__).resolve().parents[1]
 def test_resident_pre_tool_contract(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if case in {"root-relative-stop", "slash-root-relative-stop"} and os.name != "nt":
         pytest.skip("Windows root-relative override semantics")
-    if case == "real-invalid-context-unconfirmed":
+    platform_unconfirmed = case == "real-invalid-context-unconfirmed"
+    if platform_unconfirmed:
         def unconfirmed() -> str:
             raise ValueError("execution platform is unconfirmed")
 
@@ -82,6 +83,10 @@ def test_resident_pre_tool_contract(case: str, tmp_path: Path, monkeypatch: pyte
             )
         (home / ".agent-worktrees" / "config.yaml").write_text(
             "default_branch: main\nstateless: true\n", encoding="utf-8"
+        )
+    if platform_unconfirmed:
+        assert not os.path.lexists(home / ".agent-worktrees" / "repos.yaml"), (
+            "an unconfirmed platform must not register the fixture repository"
         )
     module = PLUGIN / "extensions" / "agent-worktrees" / "resident-pre-tool.mjs"
     driver = tmp_path / "driver.mjs"
