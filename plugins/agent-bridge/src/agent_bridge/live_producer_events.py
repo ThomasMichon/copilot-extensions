@@ -52,9 +52,8 @@ class ProducerTurnEvidence:
         self,
         db: Database,
         pin: ProducerPin,
-        raw: list[dict[str, Any]],
+        accepted_events: list[dict[str, Any]],
         *,
-        already_seen: frozenset[str],
         replay: bool,
     ) -> None:
         with self._lock:
@@ -66,13 +65,7 @@ class ProducerTurnEvidence:
             state = None
             activity, completed = None, None
             observed, tools_changed = False, False
-            seen = set(already_seen)
-            for event in raw:
-                eid = event.get("id")
-                if eid:
-                    if eid in seen:
-                        continue
-                    seen.add(eid)
+            for event in accepted_events:
                 signal, _ = derive_turn_state([event])
                 if signal is None:
                     continue

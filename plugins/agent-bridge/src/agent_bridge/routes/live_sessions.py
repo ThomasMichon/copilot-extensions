@@ -544,13 +544,14 @@ async def ingest_live_events(
     def current() -> bool:
         return pin is not None and pin.matches(db.get_live_session_exact(session_id))
 
-    def observe() -> None:
-        if pin is not None and ingress_session_id == session_id:
-            store.producer_turn_evidence.apply(db, pin, raw, already_seen=already_seen, replay=replay)
+    def observe(accepted_events: list[dict[str, Any]]) -> None:
+        if pin is not None:
+            store.producer_turn_evidence.apply(db, pin, accepted_events, replay=replay)
 
     ingested, accepted = _backfill.ingest(
         request, registration, raw, replay=replay,
-        current=current if pin is not None else None, observed=observe if pin is not None else None,
+        current=current if pin is not None else None,
+        observed=observe if pin is not None and ingress_session_id == session_id else None,
     )
     if pin is not None and not current():
         raise HTTPException(status_code=409, detail="event producer no longer owns this registration")

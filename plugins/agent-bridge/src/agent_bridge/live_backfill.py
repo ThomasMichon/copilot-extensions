@@ -33,19 +33,25 @@ REPLAY_WAIT_SECONDS = 60.0
 #: This daemon generation's start: a session registered before it lost its log.
 GENERATION_STARTED_AT = time.time()
 
+_ObserveBatch = Callable[[list[dict[str, Any]]], None]
+
 
 @dataclass
 class _Batch:
     raw: list[dict[str, Any]]
     current: Callable[[], bool] | None = None
-    observed: Callable[[], None] | None = None
+    observed: _ObserveBatch | None = None
 
     def land(self, store: Any, sid: str, worktree_id: str | None) -> int:
         if self.current is not None and not self.current():
             return 0
-        count = cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
-        if self.observed is not None:
-            self.observed()
+        if self.observed is None:
+            return cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
+        accepted: list[dict[str, Any]] = []
+        count = cast(int, store.ingest(
+            sid, self.raw, worktree_id=worktree_id, accepted_events=accepted,
+        ))
+        self.observed(accepted)
         return count
 
 
@@ -130,7 +136,7 @@ class HistoryBackfill:
 
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None, current: Callable[[], bool] | None = None,
-               observed: Callable[[], None] | None = None) -> int:
+               observed: _ObserveBatch | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
         batch = _Batch(raw, current, observed)
         with self._lock:
@@ -149,7 +155,7 @@ class HistoryBackfill:
     def replay_with_acceptance(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                                worktree_id: str | None,
                                current: Callable[[], bool] | None = None,
-                               observed: Callable[[], None] | None = None) -> tuple[int, bool]:
+                               observed: _ObserveBatch | None = None) -> tuple[int, bool]:
         """Land a replayed history, then the live events held for it. A replay
         nothing awaits (late, or unsolicited) is ignored: it would land out of
         order after newer events. Acceptance is independent of the event count."""
@@ -225,7 +231,7 @@ def latest_id(store: Any, session_id: str) -> int:
 
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
            replay: bool, current: Callable[[], bool] | None = None,
-           observed: Callable[[], None] | None = None) -> tuple[int, bool | None]:
+           observed: _ObserveBatch | None = None) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store
     db = request.app.state.db

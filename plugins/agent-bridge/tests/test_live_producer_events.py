@@ -195,6 +195,24 @@ def test_backfill_folds_replay_before_held_live_uncertainty(tmp_db: Database) ->
     )
 
 
+def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    start = _event("assistant.turn_start", "overlapping-start", 200)
+    assert client.post(
+        f"{ROOT}/events", json={"producer": producer, "events": [start]}
+    ).json()["ingested"] == 0
+    replay = client.post(
+        f"{ROOT}/events?replay=true",
+        json={
+            "producer": producer,
+            "events": [start, _event("assistant.turn_end", "ended-at-same-stamp", 200)],
+        },
+    )
+    assert replay.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_turn_completed_at"]) == ("idle", 200)
+
+
 def test_replacement_does_not_inherit_a_predecessors_held_events(tmp_db: Database) -> None:
     client, store, original = _setup(tmp_db, backfill=True)
     assert (

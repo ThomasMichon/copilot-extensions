@@ -738,12 +738,14 @@ class LiveEventStore:
         sdk_events: list[dict[str, Any]],
         *,
         worktree_id: str | None = None,
+        accepted_events: list[dict[str, Any]] | None = None,
     ) -> int:
         """Translate + append a batch of raw SDK events; return the count appended.
 
         Each item is a raw SDK event ``{"type": str, "data": dict, "id": str}``.
         Events that translate to nothing (unknown/dropped types) are silently
-        skipped.
+        skipped in the log. If requested, report raw events admitted by dedup
+        independently of whether they produced a display event.
 
         Defense-in-depth dedup: the extension already dedups the CLI runtime's
         per-subscription redelivery (one logical event arrives at its handler
@@ -768,6 +770,8 @@ class LiveEventStore:
                 and not self._mark_seen(session_id, event_id)
             ):
                 continue
+            if accepted_events is not None:
+                accepted_events.append(item)
             data = item.get("data")
             data = data if isinstance(data, dict) else {}
             # Carry an envelope ``agentId`` into the translator so a sub-agent's
