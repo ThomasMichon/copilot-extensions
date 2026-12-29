@@ -355,7 +355,7 @@ def run_threads(
     want_json = json_flag or raw_fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config, mc = standalone_cli.resolve_pr_target_with_master(args, verb="threads", state_root=root)
+        repo, number, config, mc = standalone_cli.resolve_pr_target_with_master(args, verb="threads", state_root=root, allow_branch_discovery=True)
         m_cfg = getattr(args, "master_config", None)
         enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         from .pr_state_cache_ops import cached_get_threads

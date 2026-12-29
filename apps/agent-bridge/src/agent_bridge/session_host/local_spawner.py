@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from agent_remote_driver.session_host.startup_admission import StartupHandoff
+
     from ..local_launch_owner import LocalLaunchOwner
     from ..retained_session_recovery import RetainedRecovery
     from .spawner import SpawnedHost
@@ -32,6 +34,7 @@ class LocalSpawner:
         acquisition_launch: LocalLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
         journaled_launch: bool = False,
+        startup_handoff: StartupHandoff | None = None,
     ) -> SpawnedHost:
         """Launch the Host in a worker thread a cancellation cannot stop.
 
@@ -52,6 +55,7 @@ class LocalSpawner:
         launch = self.launch_call(
             child_argv, cwd=cwd, env=env, session_id=session_id,
             acquisition_launch=acquisition_launch, recovery_operation=recovery_operation,
+            **({"startup_handoff": startup_handoff} if startup_handoff is not None else {}),
         )
         if journaled_launch or acquisition_launch is not None or recovery_operation is not None:
             return await asyncio.to_thread(launch)
@@ -66,6 +70,7 @@ class LocalSpawner:
         env: dict[str, str] | None = None, session_id: str = "",
         acquisition_launch: LocalLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
+        startup_handoff: StartupHandoff | None = None,
     ) -> Callable[[], SpawnedHost]:
         """The blocking launch :meth:`spawn` runs in a worker thread."""
         from .. import __version__
@@ -82,6 +87,7 @@ class LocalSpawner:
                 active_reap_seconds=self._active_reap_seconds,
                 **({"acquisition_launch": acquisition_launch} if acquisition_launch is not None else {}),
                 **({"retained_recovery": recovery_operation} if recovery_operation is not None else {}),
+                **({"startup_handoff": startup_handoff} if startup_handoff is not None else {}),
             )
             spawned = PinnedSpawnedHost(
                 local_port=handle.port, host_pid=handle.host_pid, child_pid=handle.child_pid,

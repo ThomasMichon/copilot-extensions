@@ -29,7 +29,9 @@ compare-and-set methods with plain arguments, and a :class:`LedgerJob` one
 ledger step. Nothing that could capture loop-owned state -- a closure, a bound
 method, a partial -- may be passed, so the writer thread never touches a
 session, a client or a manager map; the caller settles the outcome on the
-loop. A cancelled caller withdraws a job that has not started (a
+loop. Local Host startup registration may write its one-byte acknowledgement
+to the caller's retained private pipe under the index lock, between durable
+index writes. A cancelled caller withdraws a job that has not started (a
 ``concurrent.futures`` cancellation succeeds only then, so the job never
 runs) and returns at once with a cancelled future. A job that has started is
 waited for (:func:`held_wait`), so a caller holding a session's launch lock
@@ -87,11 +89,16 @@ __all__ = [
 log = logging.getLogger("agent-bridge")
 _T = TypeVar("_T")
 
+
+class IndexWriterStoppedError(RuntimeError):
+    """A job was not run because its index writer shut down."""
+
+
 _INDEX_OPS = frozenset({
-    "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register",
+    "admit", "advance_launch", "fenced_launch", "recover_dead_claim", "register", "register_hosted_startup",
     "reserve_launch", "set_resume_flag", "v2_launches",
 })
-_LEDGER_OPS = frozenset({"settle", "sweep"})
+_LEDGER_OPS = frozenset({"incomplete-index", "check-incomplete-index", "settle", "sweep"})
 STRICT_ENV = "AGENT_BRIDGE_STRICT_INDEX_IO"
 
 
@@ -224,10 +231,12 @@ class LedgerJob:
 
     op: str
     session_id: str
+    args: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         if self.op not in _LEDGER_OPS:
             raise ValueError(f"unknown ledger writer operation {self.op!r}")
+        _refuse_code(self.args)
 
     def run(self) -> Any:
         from .. import hosted_cleanup_pending
@@ -235,6 +244,10 @@ class LedgerJob:
         if self.op == "sweep":
             hosted_cleanup_pending.sweep_step(self.session_id)
             return None
+        if self.op == "incomplete-index":
+            return hosted_cleanup_pending.record_incomplete_index(self.session_id, *self.args)
+        if self.op == "check-incomplete-index":
+            return hosted_cleanup_pending.incomplete_index_settled(self.session_id)
         return hosted_cleanup_pending.settle_step(self.session_id)
 
 
@@ -351,7 +364,7 @@ async def run_index_job(job: IndexJob | LedgerJob, what: str) -> Any:
             log.warning("%s failed after cancellation: %s", what, work.exception())
         raise asyncio.CancelledError
     if work.cancelled():
-        raise RuntimeError(f"{what} was not run: the index writer shut down")
+        raise IndexWriterStoppedError(f"{what} was not run: the index writer shut down")
     return work.result()
 
 

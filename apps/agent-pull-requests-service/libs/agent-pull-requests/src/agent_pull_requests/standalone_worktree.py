@@ -501,7 +501,7 @@ def canonical_provider_authority(protocol: str, api_base: str) -> str:
         if segs:
             return f"{parsed.scheme.lower()}://{host}{port}/{segs[0].lower()}"
         return f"{parsed.scheme.lower()}://{host}{port}"
-    return norm.lower()
+    return norm
 
 
 def extract_tracked_pr_binding(entry: dict[str, Any]) -> tuple[str, str]:
@@ -559,7 +559,13 @@ def _entry_matches_binding(
     eff_proto = entry_proto or normalize_protocol(inherited_protocol) or ""
     if want_proto and eff_proto and eff_proto != want_proto:
         return False
-    eff_api = entry_api or inherited_api_base
+    raw_url = str(entry.get("url") or "").strip()
+    explicit_public_github = (
+        not entry_api
+        and "://" in raw_url
+        and (urlsplit(raw_url).hostname or "").lower() == "github.com"
+    )
+    eff_api = "https://github.com" if explicit_public_github else (entry_api or inherited_api_base)
     want_auth = canonical_provider_authority(want_proto, api_base)
     entry_auth = canonical_provider_authority(eff_proto or want_proto, eff_api)
     if want_auth and entry_auth and want_auth != entry_auth:
@@ -672,6 +678,171 @@ def mark_local_tracked_pr_closed(
                 pass
             raise
     return True
+
+
+def reconcile_discovered_tracked_pr(
+    cwd: Path | None = None,
+    *,
+    repo: str,
+    number: int,
+    branch: str,
+    url: str = "",
+    protocol: str = "",
+    api_base: str = "",
+    local_branch: str = "",
+    expected_stale_number: int | None = None,
+    project: str | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> str:
+    """Atomically reconcile a uniquely discovered open PR into an existing local worktree record.
+
+    Returns ``"reconciled"`` when the local tracking YAML was updated, ``"no_record"`` when
+    ``cwd`` is not backed by a local worktree tracking record, or ``"conflict"`` when the
+    record moved, is unreadable, or was concurrently updated to a different fresh active PR.
+    """
+    found = find_local_worktree_record(
+        cwd, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    if found is None:
+        return "no_record"
+    path, snapshot = found
+    root = (cwd or Path.cwd()).resolve()
+    target_norm = _norm_path(root)
+    inherited_repo = _default_repo_for_record(
+        snapshot, cwd=root, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    remote_url = _read_git_origin_url(root)
+    _, inh_proto, inh_api = parse_remote_slug_and_protocol(remote_url) if remote_url else (None, None, "")
+    inherited_protocol = inh_proto or ""
+    inherited_api_base = inh_api or ""
+    norm_api = _normalize_api_base(api_base) if api_base else ""
+
+    with _interprocess_lock(path.with_suffix(".lock")):
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return "conflict"
+        if not isinstance(loaded, dict):
+            return "conflict"
+        raw_wt_path = loaded.get("worktree_path") or loaded.get("path")
+        if not isinstance(raw_wt_path, str) or not raw_wt_path.strip():
+            return "conflict"
+        wt_norm = _norm_path(Path(raw_wt_path))
+        if target_norm != wt_norm and not target_norm.startswith(wt_norm + os.sep):
+            return "conflict"
+
+        raw_rec_repo = str(loaded.get("repo") or "").strip()
+        default_repo = raw_rec_repo if "/" in raw_rec_repo else inherited_repo
+        prs = [dict(item) for item in loaded.get("prs", []) if isinstance(item, dict)]
+        if not prs and isinstance(loaded.get("pr"), dict) and loaded["pr"]:
+            prs = [dict(loaded["pr"])]
+
+        def _same_identity(item: dict[str, Any]) -> bool:
+            if item.get("number") != number:
+                return False
+            item_repo = str(item.get("repo") or default_repo)
+            if not item_repo or item_repo.casefold() != repo.casefold():
+                return False
+            return _entry_matches_binding(
+                item,
+                protocol=protocol,
+                api_base=norm_api,
+                inherited_protocol=inherited_protocol,
+                inherited_api_base=inherited_api_base,
+            )
+
+        active_idx = _select_active_pr_index(prs)
+        if active_idx is not None:
+            cur = prs[active_idx]
+            cur_state = str(cur.get("state") or "open").strip().lower()
+            cur_repo = str(cur.get("repo") or default_repo).strip()
+            cur_num = cur.get("number")
+            cur_branch = str(cur.get("branch") or "").strip()
+            cur_valid = bool(cur_repo and type(cur_num) is int and cur_num >= 1)
+            cur_branch_fresh = (
+                not local_branch
+                or local_branch.lower().startswith("worktree/")
+                or not cur_branch
+                or cur_branch == local_branch
+            )
+            cur_proven_terminal = (
+                expected_stale_number is not None
+                and cur_num == expected_stale_number
+                and cur_repo.casefold() == repo.casefold()
+                and _entry_matches_binding(
+                    cur,
+                    protocol=protocol,
+                    api_base=norm_api,
+                    inherited_protocol=inherited_protocol,
+                    inherited_api_base=inherited_api_base,
+                )
+            )
+            if cur_proven_terminal:
+                cur = dict(cur)
+                cur["state"] = "closed"
+                cur["provider_confirmed_terminal"] = True
+                prs[active_idx] = cur
+            elif cur_valid and cur_state not in _TERMINAL_TRACKING_STATES and cur_branch_fresh and not _same_identity(cur):
+                return "conflict"
+
+        target_idx = next((idx for idx, item in enumerate(prs) if _same_identity(item)), None)
+        entry = dict(prs[target_idx]) if target_idx is not None else {}
+        entry["repo"] = repo
+        entry["number"] = number
+        if url:
+            entry["url"] = url
+        if protocol:
+            entry["provider"] = protocol
+        if norm_api:
+            entry["head_observed_api_base"] = norm_api
+        entry["branch"] = branch
+        entry["state"] = "open"
+        entry.pop("closed_at", None)
+        entry.pop("provider_confirmed_terminal", None)
+
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        latest_dt: datetime | None = None
+        for idx_ex, existing in enumerate(prs):
+            if target_idx is not None and idx_ex == target_idx:
+                continue
+            raw_ts = existing.get("opened_at")
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    parsed_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                    parsed_dt = parsed_dt.astimezone(timezone.utc).replace(microsecond=0)
+                    if latest_dt is None or parsed_dt > latest_dt:
+                        latest_dt = parsed_dt
+                except ValueError:
+                    pass
+        if latest_dt is not None and now_dt <= latest_dt:
+            now_dt = latest_dt + timedelta(seconds=1)
+        entry["opened_at"] = now_dt.isoformat().replace("+00:00", "Z")
+
+        if target_idx is not None:
+            prs[target_idx] = entry
+        else:
+            prs.append(entry)
+        loaded["prs"] = prs
+        loaded["pr"] = dict(entry)
+
+        encoded = yaml.safe_dump(loaded, sort_keys=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return "reconciled"
 
 
 def current_git_branch(cwd: Path | None = None) -> str:

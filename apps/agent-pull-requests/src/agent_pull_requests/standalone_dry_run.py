@@ -247,6 +247,7 @@ def execute_merge_dry_run(
     eff_label: str,
     explicit_consent: bool,
     check_eligibility: Callable[..., tuple[bool, str, str]],
+    rediscover_terminal: Callable[..., tuple[int, dict[str, Any]]] | None = None,
 ) -> int:
     """Verify credentials, PR state, checks, and mergeability for ``merge --dry-run`` without mutating."""
     if config.protocol == "gitea" and eff_auto and not eff_label:
@@ -266,6 +267,20 @@ def execute_merge_dry_run(
         driver.get_status(repo, number, config=config, token=resolved_tok)
         if resolved_tok is not None
         else driver.get_status(repo, number, config=config)
+    )
+    if rediscover_terminal is None:
+        from .standalone_branch_discovery import rediscover_merge_status_if_terminal
+
+        rediscover_terminal = rediscover_merge_status_if_terminal
+    number, pr_status = rediscover_terminal(
+        args,
+        driver=driver,
+        repo=repo,
+        number=number,
+        pr_status=pr_status,
+        config=config,
+        raw_key=str(getattr(args, "key", "") or "").strip(),
+        token=resolved_tok,
     )
     immediate_merge = not eff_auto and not eff_label
     consent_mode = bool(eff_auto or eff_label or explicit_consent)

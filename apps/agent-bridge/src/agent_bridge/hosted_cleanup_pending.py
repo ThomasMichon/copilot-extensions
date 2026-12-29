@@ -60,9 +60,9 @@ _LEASE_POLL_S = 0.02
 class HostedCleanupPendingError(RemoteSpawnCleanupPendingError):
     """A previous launch's processes have not been confirmed to exit."""
 
-    def __init__(self) -> None:
+    def __init__(self, detail: str | None = None) -> None:
         super().__init__(
-            "A previous launch of this session has not finished exiting; retry once it has"
+            detail or "A previous launch of this session has not finished exiting; retry once it has"
         )
 
 
@@ -97,13 +97,17 @@ def _read(path: Path) -> dict[str, Any] | None:
     if not isinstance(entry, dict):
         raise ValueError("malformed hosted cleanup ledger entry")
     processes, groups = entry.get("processes"), entry.get("groups", [])
+    incomplete_index = entry.get("evidence") == "incomplete-index"
     if not isinstance(processes, list) or not all(
         isinstance(item, dict) and type(item.get("pid")) is int
         and (item.get("start") is None or isinstance(item.get("start"), str))
         for item in processes
     ) or not isinstance(groups, list) or not all(
         isinstance(item, dict) and type(item.get("pgid")) is int
-        and isinstance(item.get("leader_start"), str)
+        and (
+            isinstance(item.get("leader_start"), str)
+            or (incomplete_index and "leader_start" in item and item["leader_start"] is None)
+        )
         for item in groups
     ):
         raise ValueError("malformed hosted cleanup ledger entry")
@@ -153,9 +157,22 @@ def _write(path: Path, entry: dict[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump(entry, handle)
-    os.replace(temporary, path)
+    durable = entry.get("evidence") == "incomplete-index"
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(entry, handle)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    if durable and os.name == "posix":
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def exited(pid: int, start: str | None) -> bool:
@@ -181,7 +198,7 @@ def exited(pid: int, start: str | None) -> bool:
     return current is not None and current != start
 
 
-def group_gone(pgid: int, leader_start: str) -> bool:
+def group_gone(pgid: int, leader_start: str | None) -> bool:
     """Whether the process group the Host led as ``pgid`` is confirmed empty.
 
     The kernel keeps a group's id from being reused while any member lives,
@@ -202,7 +219,9 @@ def group_gone(pgid: int, leader_start: str) -> bool:
         pass
     except OSError:
         return False
-    current = process_start_time(pgid)
+    # Without a pin only positive group absence, not identity comparison,
+    # can settle the held group.
+    current = process_start_time(pgid) if leader_start else None
     return current is not None and current != leader_start
 
 
@@ -215,8 +234,9 @@ def members_gone(entry: Mapping[str, Any]) -> bool:
 
 def hold(
     session_id: str, nonce: str, processes: Iterable[tuple[int, str | None]],
-    groups: Iterable[tuple[int, str]] = (), *, elevated: bool = False,
-) -> None:
+    groups: Iterable[tuple[int, str | None]] = (), *, elevated: bool = False,
+    incomplete_index: bool = False,
+) -> bool:
     """Record one launch's members before anything is signalled.
 
     ``processes`` pairs each pid with its creation-pinned start token
@@ -225,6 +245,8 @@ def hold(
     ``OSError`` -- :class:`HostedLedgerBusyError` included -- when the hold
     cannot be written, or when an existing entry for the launch is
     unreadable; the caller must then retire nothing it cannot confirm gone.
+    For incomplete index evidence, observe (do not stop) the recorded
+    members first. Return false only if all already have positive exit proof.
     """
     path = _path(session_id, nonce)
     with _exclusive():
@@ -244,7 +266,20 @@ def hold(
             if pgid and {"pgid": pgid, "leader_start": leader_start} not in entry["groups"]:
                 entry["groups"].append({"pgid": pgid, "leader_start": leader_start})
         entry["elevated"] = bool(entry.get("elevated")) or elevated
+        if incomplete_index:
+            if members_gone(entry):
+                return False
+            entry["evidence"] = "incomplete-index"
         _write(path, entry)
+        return True
+
+
+def record_incomplete_index(
+    session_id: str, nonce: str, host: tuple[int, str | None], child: tuple[int, str | None],
+    group: tuple[int, str | None] | None,
+) -> bool:
+    """Record only the original retained launch; never obtain authority to stop it."""
+    return hold(session_id, nonce, (host, child), (group,) if group else (), incomplete_index=True)
 
 
 def release(session_id: str, nonce: str) -> bool:
@@ -280,7 +315,9 @@ def _entries() -> list[Path]:
     return [directory / name for name in names]
 
 
-def _settle_once(session_id: str, *, others: bool = False) -> tuple[bool, bool]:
+def _settle_once(
+    session_id: str, *, others: bool = False, incomplete_only: bool = False,
+) -> tuple[bool, bool]:
     """Remove each settled entry of ``session_id`` (or, with ``others``, of
     every other session); return ``(all settled, any elevated)``.
 
@@ -301,6 +338,8 @@ def _settle_once(session_id: str, *, others: bool = False) -> tuple[bool, bool]:
                     raise
                 continue
             if entry is None:
+                continue
+            if incomplete_only and entry.get("evidence") != "incomplete-index":
                 continue
             if members_gone(entry):
                 path.unlink(missing_ok=True)
@@ -357,6 +396,12 @@ def require_settled(session_id: str) -> None:
 def settle_step(session_id: str) -> tuple[bool, bool]:
     """One settle pass of the session's entries, for the index writer."""
     return _settle_once(session_id)
+
+
+def incomplete_index_settled(session_id: str) -> bool:
+    """Check only the fail-closed admission receipts, without a project sweep."""
+    settled_all, _ = _settle_once(session_id, incomplete_only=True)
+    return settled_all
 
 
 def sweep_step(session_id: str) -> None:

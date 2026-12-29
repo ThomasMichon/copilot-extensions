@@ -841,22 +841,21 @@ class _SessionLifecycleMixin:
                     f"session {session_id} and remote ownership"
                 )
 
-        # Read the launch strictly from the durable index before teardown; re-adopted
-        # or unreadable state raises pending so no handle or far-side Host is stopped.
+        # Refuse unknown or replacement launches before touching their handles.
         rec = await self._admit_lifecycle_launch(session_id)
+        from .local_retirement_evidence import empty_slot_guard, settle_empty_slot_guard
+
+        retirement_guard = empty_slot_guard(session_id)
+        if rec is not None and retirement_guard is not None:
+            raise RemoteHostRecoveryPendingError("A replacement launch owns the session; retained session and ownership")
         fence.commit()
         cancel_queued_resume(self, session_id)
         await self._quiesce_session(session, preserve_workspace=preserve_workspace)
-        # Ending always retires its credential-relay supervisors (left running, they re-wake
-        # a stopped CodeSpace). Under the launch lock they are this launch's.
+        # End alone retires this launch's credential relays.
         _fwd, relays = capture_launch_handles(self, session_id)
         await self._stop_launch_handles(session_id, None, relays)
 
-        # Session-Host mode: an explicit end is a *sanctioned terminate*, so it
-        # must REAP the child -- unlike stop, whose host-mode shutdown only
-        # detaches to keep the child reattachable. Without this the host + child
-        # survive with a dangling index record and are never collected (#1786;
-        # goal 1: termination is intentional, not inadvertent).
+        # Unlike stop's detach, end must confirm retirement.
         container = (
             session.target.container
             if isinstance(session.target.container, dict)
@@ -984,6 +983,7 @@ class _SessionLifecycleMixin:
             commit_ended()
         else:
             self._fence_launch(session_id, None, apply=commit_ended)
+        settle_empty_slot_guard(session_id, retirement_guard)
         with contextlib.suppress(Exception):
             self._clear_pending_queue(session, reason="ended")
         # codespace-venue-pool Phase 2b: same release, container-keyed. A

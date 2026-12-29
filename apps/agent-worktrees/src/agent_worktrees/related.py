@@ -654,20 +654,40 @@ def _control_plane_project(anchor: str | Path) -> str | None:
     bare form (``control_plane: <name>``). Returns ``None`` when the file is
     absent/malformed or declares no control plane. Fail-safe (never raises).
     """
-    path = Path(anchor) / INREPO_DIRNAME / "machines.yaml"
-    if not path.is_file():
-        path = Path(anchor) / "machines.yaml"  # legacy repo-root fallback
+    from .config_acquisition import current_observations, failed
+    from .source_probes import probe_source
+
+    observations = current_observations()
+    stage = "control-plane-discovery"
     try:
-        if not path.is_file():
+        candidates = (Path(anchor) / INREPO_DIRNAME / "machines.yaml", Path(anchor) / "machines.yaml")
+        path = next((candidate for candidate in candidates if (
+            candidate.is_file() if observations is None
+            else probe_source(candidate, "file", observations, stage)
+        )), None)
+        if path is None:
             return None
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+        if observations is None:
+            data = yaml.safe_load(text)
+        else:
+            from .repos_configuration_sources import parse_mapping
+
+            data = parse_mapping(text)
+    except Exception as exc:
+        failed(observations, str(anchor), stage, "unreadable-source", type(exc).__name__)
         return None
     if not isinstance(data, dict):
+        if data is not None:
+            failed(observations, str(anchor), stage, "invalid-shape", "machine registry is not a mapping")
         return None
     cp = data.get("control_plane")
     val = cp.get("project") if isinstance(cp, dict) else cp
-    return val.strip() if isinstance(val, str) and val.strip() else None
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    if cp is not None:
+        failed(observations, str(anchor), stage, "invalid-shape", "control-plane project is invalid")
+    return None
 
 
 def find_control_plane_anchor() -> str | None:
@@ -686,9 +706,13 @@ def find_control_plane_anchor() -> str | None:
     guidance would otherwise dead-end ("not a related repo").
     """
     from . import repos
+    from .config_acquisition import current_observations, failed
+
     try:
         entries = repos.list_repos()
-    except Exception:
+    except Exception as exc:
+        failed(current_observations(), "repository-registry", "control-plane-discovery",
+               "registry-unavailable", type(exc).__name__)
         return None
     by_name = {e.name: e for e in entries}
     for e in entries:
@@ -879,7 +903,7 @@ def _anchor_key(anchor: str | Path) -> str:
     return related_acquisition.anchor_key(anchor)
 
 
-def read_related_grafted(anchors: list[str | Path]) -> RelatedConfig:
+def read_related_grafted(anchors: list[str | Path], *, strict: bool = False) -> RelatedConfig:
     """Union ``related.yaml`` across ordered config-source anchors.
 
     This is the E1e **knowledge overlay** (config-graft): a stateless harness
@@ -901,8 +925,7 @@ def read_related_grafted(anchors: list[str | Path]) -> RelatedConfig:
     A single-anchor list reproduces the pre-graft single-repo behavior exactly, so
     callers can always route reads through this function.
     """
-    grafted = cast(Callable[[list[str | Path]], RelatedConfig], related_acquisition.grafted)
-    return grafted(anchors)
+    return related_acquisition.grafted(anchors, strict=strict)
 
 
 def list_related_grafted(

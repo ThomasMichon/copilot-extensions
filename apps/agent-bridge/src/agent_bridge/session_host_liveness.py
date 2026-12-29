@@ -428,6 +428,7 @@ class _HostLivenessMixin:
         self = cast("SessionManager", self)
         from .hosted_transport_launch import hosted_reap_authorized
         from .session_host.host_index import launch_identity
+        from .session_host.startup_index import claim_failed_startup, failed_startup_candidate
         from .session_manager import log
 
         sid = rec.session_id
@@ -439,7 +440,12 @@ class _HostLivenessMixin:
                 or self._db.retained_recovery_held(sid)
             ):
                 return
-            if require_exit and not await asyncio.to_thread(hosted_reap_authorized, current):
+            if failed_startup_candidate(self, rec):
+                claimed = await claim_failed_startup(self, rec)
+                if claimed is None:
+                    return
+                rec = claimed
+            elif require_exit and not await asyncio.to_thread(hosted_reap_authorized, current):
                 log.warning("Hosted Session Host for %s is not confirmed gone (%s); "
                             "its launch is kept", sid, reason)
                 return

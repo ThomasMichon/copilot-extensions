@@ -335,25 +335,73 @@ def parse_json_int_tuple(raw: Any) -> tuple[int, ...]:
 def build_label_filter_sql(
     labels: Sequence[str] | None,
     *,
+    reject_labels: Sequence[str] | None = None,
+    allow_owner: str | None = None,
+    owner_requires_attachment: bool = False,
     table_alias: str = "tasks",
     require_task_row: bool = False,
     match_any: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build parameterized SQL clauses matching tasks containing all (or any) labels."""
+    """Build parameterized SQL clauses matching tasks containing all (or any) labels and none of ``reject_labels``.
+
+    When ``allow_owner`` is supplied alongside ``reject_labels``, tasks currently owned by
+    ``allow_owner`` (or owner-cleared tasks whose latest ``claimed``/``started`` event belongs to
+    ``allow_owner``) remain visible so retained attachments, uncertain pre-STARTED launches,
+    suspended sessions, and deferred cleanups stay managed across restarts without admitting fresh
+    rejected work. Setting ``owner_requires_attachment=True`` further restricts that exception to
+    tasks that still hold an active attachment (for capacity-gated wake-after-park claims).
+    """
     norm = normalize_labels(labels)
-    if not norm:
+    norm_reject = normalize_labels(reject_labels)
+    if not norm and not norm_reject:
         return "", []
-    label_clauses: list[str] = []
-    for label in norm:
-        label_clauses.append(
+    clauses: list[str] = []
+    params: list[Any] = []
+    if norm:
+        label_clauses = [
             f"EXISTS (SELECT 1 FROM json_each("
             f"CASE WHEN json_valid({table_alias}.labels) THEN {table_alias}.labels ELSE '[]' END"
             f") WHERE json_each.value = ?)"
+            for _ in norm
+        ]
+        joiner = " OR " if match_any else " AND "
+        combined = (
+            f"({joiner.join(label_clauses)})"
+            if match_any and len(label_clauses) > 1
+            else joiner.join(label_clauses)
         )
-    joiner = " OR " if match_any else " AND "
-    combined = f"({joiner.join(label_clauses)})" if match_any and len(label_clauses) > 1 else joiner.join(label_clauses)
-    prefix = f" AND {table_alias}.id IS NOT NULL AND " if require_task_row else " AND "
-    return prefix + combined, list(norm)
+        clauses.append(combined)
+        params.extend(norm)
+    if norm_reject:
+        placeholders = ", ".join("?" for _ in norm_reject)
+        reject_check = (
+            f"({table_alias}.labels IS NULL OR TRIM({table_alias}.labels) = '' "
+            f"OR (json_valid({table_alias}.labels) AND NOT EXISTS ("
+            f"SELECT 1 FROM json_each({table_alias}.labels) WHERE json_each.value IN ({placeholders}))))"
+        )
+        if allow_owner:
+            owner_clause = (
+                f"({table_alias}.owner = ? "
+                f"OR (({table_alias}.owner IS NULL OR {table_alias}.owner = '') "
+                f"AND (SELECT te.worker FROM task_events te "
+                f"WHERE te.task_id = {table_alias}.id "
+                f"AND te.to_status IN ('claimed', 'started') "
+                f"AND te.worker IS NOT NULL "
+                f"ORDER BY te.id DESC LIMIT 1) = ?))"
+            )
+            if owner_requires_attachment:
+                owner_clause = (
+                    f"({owner_clause} "
+                    f"AND EXISTS (SELECT 1 FROM task_attachments a "
+                    f"WHERE a.task_id = {table_alias}.id AND a.detached_at IS NULL))"
+                )
+            clauses.append(f"({owner_clause} OR {reject_check})")
+            params.extend((allow_owner, allow_owner))
+        else:
+            clauses.append(reject_check)
+        params.extend(norm_reject)
+    prefix = f" AND {table_alias}.id IS NOT NULL AND " if (require_task_row and norm) else " AND "
+    return prefix + " AND ".join(clauses), params
 
 
 def parse_json_dict(raw: Any) -> dict[str, Any]:

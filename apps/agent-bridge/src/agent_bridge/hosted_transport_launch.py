@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from agent_remote_driver.session_host.child_io import (
     CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, env_key, stderr_tail as _read_stderr_tail,
 )
+from agent_remote_driver.session_host.startup_admission import StartupHandoff
 
 from . import hosted_cleanup_pending
 from .session_host.local_spawner import LocalSpawner
@@ -279,6 +280,7 @@ class HostedRetirement:
     failed: list[int] = field(default_factory=list)
     refused: list[int] = field(default_factory=list)
     held_durably: bool = False
+    ledger_settled: bool = False
 
     @property
     def gone(self) -> bool:
@@ -392,8 +394,7 @@ def retire_launch(
         held_durably=held_durably,
     )
     if retired.gone:
-        if held_durably:
-            hosted_cleanup_pending.release(session_id, nonce)
+        retired = replace(retired, ledger_settled=hosted_cleanup_pending.release(session_id, nonce))
     else:
         log.warning(
             "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
@@ -478,6 +479,18 @@ def same_launch(record: Any, nonce: str, host_pid: int, host_start: str | None) 
         getattr(record, "boundary", "local") == "local"
         and str(getattr(record, "nonce", "") or "") == nonce
         and record.host_pid == host_pid and extra.get("host_process_start") == host_start
+    )
+
+
+def exact_hosted_index_record(record: Any, spawned: SpawnedHost) -> bool:
+    host_start, child_start, _ = pinned_identities(spawned)
+    return bool(
+        record is not None and host_start and child_start
+        and same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+        and record.child_pid == spawned.child_pid
+        and (record.extra or {}).get("child_process_start") == child_start
+        and (not getattr(spawned, "host_group_leader", False)
+             or (record.extra or {}).get("host_group_leader") is True)
     )
 
 
@@ -583,6 +596,8 @@ class HostedLaunchCustody(LocalSpawner):
         super().__init__(**kwargs)
         # The Host index whose live records name the stderr logs pruning keeps.
         self.index_path = index_path
+        self._startup_handoff: StartupHandoff | None = None
+        self.startup_recovery_owns = False
         self.spawned: SpawnedHost | None = None
         # Only a completed reap is final; an unfinished one is retried.
         self.reaped: dict[str, Any] | None = None
@@ -603,28 +618,59 @@ class HostedLaunchCustody(LocalSpawner):
         """The newest lines the transport child wrote to stderr."""
         return _read_stderr_tail(self.stderr_log, lines)
 
-    async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
-        env = settle_unset(dict(kwargs.get("env") or {}))
-        if self.capture_stderr:
-            # Creating and pruning the log directory is filesystem work; keep
-            # it off the event loop like the Host launch itself.
+    async def prepare_stderr(self, session_id: str) -> None:
+        if self.capture_stderr and self.stderr_log is None:
             self.stderr_log = await asyncio.to_thread(
-                _new_stderr_log, str(kwargs.get("session_id") or "session"), self.index_path,
+                _new_stderr_log, session_id, self.index_path,
             )
+
+    async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
+        if self._startup_handoff is not None:
+            raise RuntimeError("Previous local Host startup handoff is unsettled")
+        env = settle_unset(dict(kwargs.get("env") or {}))
+        await self.prepare_stderr(str(kwargs.get("session_id") or "session"))
+        if self.stderr_log is not None:
             env[CHILD_STDERR_LOG_ENV] = self.stderr_log
         if kwargs.get("cwd"):
             # Every path handed to the Host is absolute: it resolves them
             # from its own working directory, not this frontend's.
             kwargs["cwd"] = os.path.abspath(kwargs["cwd"])
         kwargs["env"] = env
+        handoff = StartupHandoff()
+        self._startup_handoff = handoff
         try:
             # Held through any cancellation, a direct one of this task too.
-            spawned = await super().spawn(child_argv, **kwargs)
+            spawned = await super().spawn(child_argv, startup_handoff=handoff, **kwargs)
         except LaunchInterrupted as interrupted:
             self.spawned = interrupted.spawned
+            if self.spawned is None:
+                self._close_startup_handoff()
+            raise
+        except BaseException:
+            self._close_startup_handoff()
             raise
         self.spawned = spawned
         return spawned
+
+    def registration_writer(self, record: Any) -> int | None:
+        handoff, spawned = self._startup_handoff, self.spawned
+        if handoff is None:
+            return None
+        if spawned is None or not exact_hosted_index_record(record, spawned):
+            raise RuntimeError("Startup registration requires the original creation-pinned Host and child")
+        return handoff.writer
+
+    def registered(self) -> None:
+        self._close_startup_handoff()
+
+    def defer_startup_recovery(self) -> None:
+        self.startup_recovery_owns = True
+        self.registered()
+
+    def _close_startup_handoff(self) -> None:
+        if self._startup_handoff is not None:
+            handoff, self._startup_handoff = self._startup_handoff, None
+            handoff.close()
 
     def launch_identity(self, spawned: Any) -> dict[str, Any]:
         """The identities pinned when ``spawned`` was created, if ours."""
@@ -666,6 +712,10 @@ class HostedLaunchCustody(LocalSpawner):
         spawned = self.spawned
         if spawned is None:
             return None
+        if self.startup_recovery_owns:
+            if await self._close_connection():
+                raise asyncio.CancelledError
+            return None
         if self.reaped is not None:
             return self.reaped
         log.info(
@@ -676,7 +726,7 @@ class HostedLaunchCustody(LocalSpawner):
         index = getattr(manager, "_host_index", None)
 
         def matches(record: Any) -> bool:
-            return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+            return exact_hosted_index_record(record, spawned)
 
         def retire() -> tuple[HostedRetirement, bool, bool | None]:
             # The marker, the hold, the one signal and the index settlement
@@ -684,6 +734,11 @@ class HostedLaunchCustody(LocalSpawner):
             # half-finished sequence.
             retired = self._retired
             marked: bool = True
+            if retired is not None and retired.gone and not retired.ledger_settled:
+                retired = replace(
+                    retired, ledger_settled=hosted_cleanup_pending.release(session_id, spawned.nonce),
+                )
+                self._retired = retired
             if retired is None or not retired.gone:
                 earlier = _stop_outcome(retired)
                 durable = True
@@ -698,7 +753,7 @@ class HostedLaunchCustody(LocalSpawner):
                     earlier_stop=earlier, signal=marked, record_durable=durable,
                 )
                 self._retired = retired
-            settled = retire_index_record(index, session_id, matches) if retired.gone else None
+            settled = retire_index_record(index, session_id, matches) if retired.gone and retired.ledger_settled else False
             return retired, marked, settled
 
         # A bare executor future, never a Task (see ``_reap_launch``): a
@@ -725,6 +780,7 @@ class HostedLaunchCustody(LocalSpawner):
             }
             if retired.gone and settled is not False:
                 self.reaped, self._pending_reap = result, None
+                self._close_startup_handoff()
             else:
                 self._pending_reap = result
         # Only after the intent is recorded are the connector's streams and

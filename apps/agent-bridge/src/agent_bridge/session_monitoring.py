@@ -293,12 +293,17 @@ class _SessionMonitoringMixin:
         if self._host_index is None:
             return 0
         from .session_host.version_mux import HostDisposition, plan_host
+        from .session_host.startup_index import failed_startup_candidate
 
         self._prune_dead_hosts()
         await self._finish_interrupted_retirements()
         now = time.time()
         reaped = 0
         for rec in self._live_host_records():
+            if failed_startup_candidate(self, rec):
+                if await self._reap_unless_busy(rec, "failed hosted startup has no ACP identity"):
+                    reaped += 1
+                continue
             plan = plan_host(
                 protocol_version=rec.protocol_version,
                 child_alive=self._rec_child_alive(rec),

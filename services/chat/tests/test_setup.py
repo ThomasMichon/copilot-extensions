@@ -29,12 +29,15 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNames
     publication = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, publication)
     cast(importlib.machinery.SourceFileLoader, spec.loader).exec_module(publication)
-    monkeypatch.setattr(setup, "_publication", lambda: publication)
     runtime = SimpleNamespace(
         is_complete=lambda root, version, **kwargs: (root / "versions" / version).is_dir(),
         slot_python=lambda root, version: root / "versions" / version / "python",
     )
-    monkeypatch.setattr(setup, "_engine", lambda: SimpleNamespace(runtime=runtime))
+    @contextmanager
+    def construction(**_: Any) -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(runtime=runtime, publication=publication)
+
+    monkeypatch.setattr(setup, "_construction", construction)
     calls = []
 
     @contextmanager
@@ -48,13 +51,15 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNames
 
     monkeypatch.setattr(setup, "client_candidate", candidate)
     config = tmp_path / "client.json"
-    config.write_text(json.dumps({
-        "schema": "agent-chat.client", "version": 1,
-        "actor": {"codename": "example-agent", "machine": "example-machine"},
-        "state_dir": str(tmp_path / "state"),
-        "endpoint": "https://example.invalid",
-        "token_command": [sys.executable, "-c", "raise AssertionError('must not acquire')"],
-    }))
+    fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({
+            "schema": "agent-chat.client", "version": 1,
+            "actor": {"codename": "example-agent", "machine": "example-machine"},
+            "state_dir": str(tmp_path / "state"),
+            "endpoint": "https://example.invalid",
+            "token_command": [sys.executable, "-c", "raise AssertionError('must not acquire')"],
+        }, stream)
     root = tmp_path / "runtime"
     arguments = dict(config=config, version="1.0.0", project=tmp_path / "source",
                      uv=tmp_path / "uv", python=Path(sys.executable))

@@ -91,6 +91,22 @@ def is_child_subreaper() -> bool:
     return flag.value != 0
 
 
+def pinned_child_drain_available() -> bool:
+    """Probe the private startup Host's drain without delivering a signal."""
+    pid = os.getpid()
+    if list_children() is None or _stat_parent(pid) is None:
+        return False
+    try:
+        descriptor = open_pidfd(pid)
+        try:
+            send_pidfd_signal(descriptor, 0)
+        finally:
+            os.close(descriptor)
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
 def _parent_pid(stat: bytes) -> int:
     # The command name is parenthesised and may contain spaces and ')'.
     return int(stat[stat.rindex(b")") + 2:].split()[1])
