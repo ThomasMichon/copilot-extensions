@@ -334,6 +334,7 @@ class WorktreesWorkspaceAuthority:
             project,
             "sync",
             "--paired",
+            "--require-verified-sync",
             "--worktree-id",
             worktree_id,
             "--json",
@@ -341,11 +342,23 @@ class WorktreesWorkspaceAuthority:
         res = self._runner(paired_argv, self._timeout_s)
         payload = _extract_last_json_object(res.stdout or "")
         if not isinstance(payload, dict):
+            detail = (res.stderr or res.stdout or "").strip()[:300]
+            if res.returncode == 2 and (
+                "--require-verified-sync" in detail or "unrecognized arguments" in detail
+            ):
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "sync-provider-unsupported",
+                    "detail": detail or "agent-worktrees does not support --require-verified-sync",
+                    "paired": False,
+                    "raw": None,
+                }
             return {
                 "ok": False,
                 "updated": False,
                 "reason": "sync-invalid-output",
-                "detail": (res.stderr or res.stdout or "").strip()[:300],
+                "detail": detail,
                 "paired": True,
                 "raw": None,
             }

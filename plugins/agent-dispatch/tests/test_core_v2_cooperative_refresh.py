@@ -575,7 +575,8 @@ def test_supervisor_restart_across_park_sync_resume_is_idempotent(tmp_path: Path
     assert workspaces.sync_calls == []
     assert store.get_refresh_request(task_id).phase == "awaiting_park"  # type: ignore[union-attr]
 
-    # Bridge finishes stopping; a fresh SupervisorV2 instance finishes sync + resume once.
+    # Bridge finishes stopping; a fresh SupervisorV2 instance confirms reap, syncs, and resumes once.
+    bridge.park_leave_stopping = False
     bridge.states[f"sid-{task_id}"] = "stopped"
     rep = make_sup().run_cycle(now=1008.0)
     assert rep.refreshed_tasks == [task_id]
@@ -1331,4 +1332,127 @@ def test_overlapping_supervisor_revalidates_before_parking_fresh_resumed_child(
     assert store.mark_refresh_parked(tid, request_id=req2.request_id, now=1020.0) is None
     assert store.release_refresh_claim(tid, request_id=req2.request_id, claim_token=park_tok, now=1021.0)
     store.close()
+
+
+def test_stopped_but_unreaped_session_requires_park_reap_before_sync(tmp_path: Path) -> None:
+    store, sup, bridge, ws, task_id = _setup_started_task(tmp_path)
+    sid = f"sid-{task_id}"
+    req = store.request_cooperative_refresh(task_id, request_id="req-detached", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req.request_id, now=1011.0)
+
+    # Simulate Bridge's non-reaping detach(): status reports "stopped" while the old child
+    # process is still alive (busy on first park attempt). Refresh MUST NOT skip parking!
+    bridge.states[sid] = "stopped"
+    bridge.park_raise_busy = True
+    sup.run_cycle(now=1012.0)
+    assert ws.sync_calls == []
+    assert store.get_refresh_request(task_id).phase == "awaiting_park"  # type: ignore[union-attr]
+
+    # Once the reaping park_session succeeds, sync proceeds and the task resumes cleanly.
+    bridge.park_raise_busy = False
+    rep = sup.run_cycle(now=1030.0)
+    assert any(call[0] == sid for call in bridge.park_calls)
+    assert ws.sync_calls == [(f"wt-{task_id}", "owner/repo")]
+    assert rep.refreshed_tasks == [task_id]
+    assert rep.resumed_tasks == [task_id]
+    store.close()
+
+
+def test_stale_cycle_cannot_cancel_newer_replacement_refresh_request(tmp_path: Path) -> None:
+    store, sup, bridge, _ws, task_id = _setup_started_task(tmp_path)
+    stale_attempt1_task = store.get_task(task_id)
+    att = store.active_attachment(task_id)
+    assert stale_attempt1_task is not None and att is not None and stale_attempt1_task.attempt == 1
+
+    # Complete an initial refresh so the task advances cleanly to attempt 2, then open a new
+    # refresh request bound to attempt 2.
+    req1 = store.request_cooperative_refresh(task_id, request_id="req-old", now=1010.0)
+    store.acknowledge_refresh_update(task_id, "w", refresh_id=req1.request_id, now=1011.0)
+    sup.run_cycle(now=1012.0)
+    live_task = store.get_task(task_id)
+    assert live_task is not None and live_task.attempt == 2 and live_task.status is TaskStatusV2.STARTED
+
+    req2 = store.request_cooperative_refresh(task_id, request_id="req-new", now=1020.0)
+    # Stale attempt-1 snapshot enters _reconcile_refresh_started(): MUST NOT cancel req-new!
+    sup._reconcile_refresh_started(stale_attempt1_task, att.id, ts=1021.0)
+    assert store.get_refresh_request(task_id).phase == "nudge_pending"  # type: ignore[union-attr]
+
+    # Delayed bridge_session_gone cancellation conditioned on req-old / attempt 1 MUST NOT
+    # cancel the replacement req-new bound to attempt 2!
+    cancelled = store.cancel_refresh_request(
+        task_id,
+        reason="bridge_session_gone",
+        expected_request_id=req1.request_id,
+        expected_attachment_id=att.id,
+        expected_bridge_session_id=att.bridge_session_id,
+        expected_attempt=1,
+        now=1022.0,
+    )
+    assert cancelled is False
+    cur_req = store.get_refresh_request(task_id)
+    assert cur_req is not None and cur_req.request_id == req2.request_id
+    assert cur_req.phase == "nudge_pending"
+    store.close()
+
+
+def test_mixed_version_worktree_provider_refused_before_mutating_git_head(tmp_path: Path) -> None:
+    import argparse
+
+    remote_dir = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_dir)], check=True, capture_output=True)
+    seed_dir = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(remote_dir), str(seed_dir)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=seed_dir, check=True)
+    (seed_dir / "f.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_dir, check=True)
+
+    wt_dir = tmp_path / "wt"
+    subprocess.run(["git", "clone", str(remote_dir), str(wt_dir)], check=True, capture_output=True)
+    initial_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Push a newer commit upstream so a mutating legacy provider would fast-forward HEAD.
+    (seed_dir / "f.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.txt"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=seed_dir, check=True)
+
+    # Simulate an older agent-worktrees binary whose `sync` parser lacks `--require-verified-sync`.
+    def _legacy_provider_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
+        parser = argparse.ArgumentParser(prog="agent-worktrees", allow_abbrev=False)
+        parser.add_argument("-p", "--project")
+        sub = parser.add_subparsers(dest="cmd")
+        sp = sub.add_parser("sync", allow_abbrev=False)
+        sp.add_argument("--paired", action="store_true")
+        sp.add_argument("--worktree-id")
+        sp.add_argument("--json", action="store_true")
+        try:
+            parser.parse_args(list(argv)[1:])
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 2
+            return subprocess.CompletedProcess(
+                list(argv), code, "", "agent-worktrees sync: error: unrecognized arguments: --require-verified-sync\n"
+            )
+        # If parsing ever succeeded on the legacy provider, it would fast-forward Git!
+        subprocess.run(["git", "pull", "--ff-only"], cwd=wt_dir, check=True, capture_output=True)
+        return subprocess.CompletedProcess(list(argv), 0, json.dumps({"worktree_id": "wt-legacy", "updated": True, "reason": "updated"}), "")
+
+    adapter = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_legacy_provider_runner,
+        default_project="demo",
+        project_map={"owner/repo": "demo"},
+    )
+    res = adapter.sync_workspace("wt-legacy", repo="owner/repo")
+    assert res["ok"] is False
+    assert res["reason"] == "sync-provider-unsupported"
+    after_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert after_head == initial_head
+
 

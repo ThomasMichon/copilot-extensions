@@ -38,7 +38,13 @@ class _SupervisorRefreshMixin:
         if req.attachment_id != att_id or (
             req.phase != "resuming" and req.attempt != task.attempt
         ) or (req.phase == "resuming" and task.attempt < req.attempt):
-            sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
+            sup._store.cancel_refresh_request(
+                task.id,
+                reason="attachment_or_attempt_changed",
+                expected_request_id=req.request_id,
+                only_if_binding_mismatched=True,
+                now=ts,
+            )
             return
         pending_ids = {entry.id for entry in sup._store.peek_unconsumed_inbox(task.id)}
         if req.phase == "nudge_pending":
@@ -88,7 +94,13 @@ class _SupervisorRefreshMixin:
         ):
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
-            sup._store.cancel_refresh_request(task.id, reason="attachment_or_attempt_changed", now=ts)
+            sup._store.cancel_refresh_request(
+                task.id,
+                reason="attachment_or_attempt_changed",
+                expected_request_id=req.request_id,
+                only_if_binding_mismatched=True,
+                now=ts,
+            )
             return True
 
         next_retry = sup._suspended_next_probe.get(att_id, 0.0)
@@ -115,7 +127,15 @@ class _SupervisorRefreshMixin:
         if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
-            sup._store.cancel_refresh_request(task.id, reason="bridge_session_gone", now=ts)
+            sup._store.cancel_refresh_request(
+                task.id,
+                reason="bridge_session_gone",
+                expected_request_id=req.request_id,
+                expected_attachment_id=att_id,
+                expected_bridge_session_id=bridge_session_id,
+                expected_attempt=task.attempt,
+                now=ts,
+            )
             sup._store.reconcile_lost_suspended_attachment(
                 task.id,
                 expected_attachment_id=att_id,
@@ -131,24 +151,14 @@ class _SupervisorRefreshMixin:
 
         park_claim_token: str | None = None
         if req.phase == "awaiting_park":
-            if state == "stopped":
-                sup._park_failures.pop(att_id, None)
-                sup._suspended_next_probe.pop(att_id, None)
-                updated = sup._store.mark_refresh_parked(
-                    task.id,
-                    request_id=req.request_id,
-                    expected_attachment_id=att_id,
-                    expected_bridge_session_id=bridge_session_id,
-                    expected_attempt=task.attempt,
-                    now=ts,
-                )
-                if updated is None or updated.phase != "syncing_worktree":
-                    return True
-                req = updated
-                report.parked_sessions.append(task.id)
-            elif state in _LIVE_SESSION_STATES:
+            # Always invoke reaping park_session (reap_host=true) even when status
+            # already reports ``stopped``: Bridge's non-reaping detach() leaves
+            # state == "stopped" while retaining the live child Host process.
+            if state == "stopped" or state in _LIVE_SESSION_STATES:
                 queue_state = sup._has_pending_receiver_work(bridge_session_id, status)
-                if queue_state is not False or not status.is_quiescent_for_suspend:
+                if queue_state is not False or (
+                    state != "stopped" and not status.is_quiescent_for_suspend
+                ):
                     _schedule_backoff()
                     return True
                 park_fn = getattr(sup._bridge, "park_session", None)

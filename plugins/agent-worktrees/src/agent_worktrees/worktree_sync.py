@@ -273,11 +273,18 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                     "reason": "fetch-failed", "fetch_error": fetch_error,
                     "detail": fetch_error, "behind": 0,
                 }
+            elif getattr(args, "require_verified_sync", False) and not fetch_verified:
+                result = {
+                    "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                    "reason": "remote-unavailable",
+                    "detail": f"{rec.repo}: configured remote is unavailable",
+                    "behind": 0,
+                }
             else:
                 if progress is not None:
                     progress.stage("Inspecting and synchronizing worktree")
                 drift_blocked = False
-                if getattr(args, "paired", False):
+                if getattr(args, "paired", False) or getattr(args, "require_verified_sync", False):
                     from . import worktree_git_facts
 
                     raw_info = git_ops.classify_worktree(

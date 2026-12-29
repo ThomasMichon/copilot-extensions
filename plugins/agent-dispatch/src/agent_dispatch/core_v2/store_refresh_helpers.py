@@ -192,6 +192,62 @@ def active_attachment_matches(
     )
 
 
+def cancel_refresh_request_locked(
+    store: TaskStoreV2,
+    task_id: str,
+    *,
+    reason: str,
+    expected_request_id: str | None = None,
+    expected_attachment_id: int | None = None,
+    expected_bridge_session_id: str | None = None,
+    expected_attempt: int | None = None,
+    only_if_binding_mismatched: bool = False,
+    only_if_task_concluded: bool = False,
+    ts: float,
+) -> bool:
+    """Cancel an active refresh request inside an active write transaction if expectations hold."""
+    row = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    req = _row_to_refresh(row)
+    if (
+        req.phase not in ACTIVE_REFRESH_PHASES
+        or (expected_request_id is not None and req.request_id != expected_request_id)
+        or (expected_attachment_id is not None and req.attachment_id != expected_attachment_id)
+        or (
+            expected_bridge_session_id is not None
+            and req.bridge_session_id != expected_bridge_session_id
+        )
+        or (expected_attempt is not None and req.attempt != expected_attempt)
+    ):
+        return False
+    task = store._select_task(task_id)
+    if only_if_task_concluded and (
+        task is not None and task.status.value not in {"completed", "failed", "abandoned", "submitted"}
+    ):
+        return False
+    if only_if_binding_mismatched and task is not None:
+        attempt_ok = (
+            task.attempt >= req.attempt
+            if req.phase == "resuming"
+            else task.attempt == req.attempt
+        )
+        if attempt_ok and active_attachment_matches(store._conn, task_id, req):
+            return False
+    cur = store._conn.execute(
+        "UPDATE v2_task_refresh_requests SET phase = 'cancelled', "
+        "hold_detail = ?, sync_claim_owner = NULL, sync_claim_token = NULL, "
+        "sync_claim_expires_at = NULL, updated_at = ? "
+        "WHERE task_id = ? AND request_id = ? AND phase IN "
+        "('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming')",
+        (reason, ts, task_id, req.request_id),
+    )
+    return cur.rowcount > 0
+
+
 def format_cooperative_refresh_nudge(
     task_id: str,
     *,

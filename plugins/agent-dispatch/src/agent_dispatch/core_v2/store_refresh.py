@@ -23,6 +23,7 @@ from .store_refresh_helpers import (
     DEFAULT_REFRESH_GRACE_SECONDS as DEFAULT_REFRESH_GRACE_SECONDS,
     _row_to_refresh,
     active_attachment_matches,
+    cancel_refresh_request_locked,
     format_cooperative_refresh_nudge as format_cooperative_refresh_nudge,
     has_update_refresh_barrier as has_update_refresh_barrier,
     require_supervisor_refresh_support,
@@ -964,22 +965,34 @@ class _StoreRefreshMixin:
         task_id: str,
         *,
         reason: str,
+        expected_request_id: str | None = None,
+        expected_attachment_id: int | None = None,
+        expected_bridge_session_id: str | None = None,
+        expected_attempt: int | None = None,
+        only_if_binding_mismatched: bool = False,
+        only_if_task_concluded: bool = False,
         now: float | None = None,
-    ) -> None:
-        """Cancel any active refresh request when a task concludes or loses its attachment."""
+    ) -> bool:
+        """Cancel an active refresh request after atomically verifying binding expectations."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
-                store._conn.execute(
-                    "UPDATE v2_task_refresh_requests SET phase = 'cancelled', "
-                    "hold_detail = ?, updated_at = ? "
-                    "WHERE task_id = ? AND phase IN "
-                    "('nudge_pending', 'nudge_sent', 'awaiting_park', 'syncing_worktree', 'resuming')",
-                    (reason, ts, task_id),
+                cancelled = cancel_refresh_request_locked(
+                    store,
+                    task_id,
+                    reason=reason,
+                    expected_request_id=expected_request_id,
+                    expected_attachment_id=expected_attachment_id,
+                    expected_bridge_session_id=expected_bridge_session_id,
+                    expected_attempt=expected_attempt,
+                    only_if_binding_mismatched=only_if_binding_mismatched,
+                    only_if_task_concluded=only_if_task_concluded,
+                    ts=ts,
                 )
                 store._conn.execute("COMMIT")
+                return cancelled
             except BaseException:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")

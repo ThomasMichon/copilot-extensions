@@ -254,7 +254,10 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
 
             if task.status in CONCLUDED_STATUSES:
                 self._store.cancel_refresh_request(
-                    task.id, reason=f"task_{task.status.value}", now=ts
+                    task.id,
+                    reason=f"task_{task.status.value}",
+                    only_if_task_concluded=True,
+                    now=ts,
                 )
                 awaiting_verification = (
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification

@@ -44,20 +44,20 @@ conflict resolution) without holding an idle LLM session open
 Long-running workers may need a fresh Copilot CLI version or rolled-forward
 worktree guidance mid-task without losing task state or inventing a new task
 lifecycle status. Refresh reuses **`suspended`** as the pause-for-update state
-with **`update`** as the monitor wait condition (`MonitorKind.UPDATE`), keeping
-refresh progress in a durable request record bound to the exact task attempt
-and active attachment:
+with an **`update`** wait condition, keeping refresh progress in a durable
+request bound to the exact task attempt and active attachment while preserving
+exclusive-key ownership across the pause:
 
 1. **Pass 1 (Cooperative):** `agent-dispatch` delivers an idempotent nudge
-   asking the live worker to checkpoint cleanly, explicitly acknowledge via a
-   capability-gated `suspend --for-update` transition, and go idle. Once
-   quiescent, the supervisor parks the Bridge session (confirming child
-   retirement), delegates workspace sync and plugin/instruction preparation to
-   `agent-worktrees` (holding cleanly on dirty, ahead/diverged, detached, or
-   busy workspaces rather than discarding Git work), and atomically clears the
-   `update` monitor, enqueues one resume message, and re-queues the task so
-   standard capacity-gated resume launches a fresh process on the retained
-   conversation.
+   asking the live worker to checkpoint cleanly, explicitly acknowledge a
+   capability-gated pause-for-update transition, and go idle. Once quiescent,
+   the supervisor retires the Bridge child process (confirming retirement before
+   any workspace mutation), delegates workspace sync and plugin/instruction
+   preparation to `agent-worktrees` (holding cleanly on dirty, ahead/diverged,
+   detached, or busy workspaces rather than discarding Git work), and
+   atomically clears the update wait condition, enqueues one resume message,
+   and re-queues the task so standard capacity-gated resume launches a fresh
+   process on the retained conversation.
 2. **Pass 2 (Forced fallback):** When Pass 1 cannot complete (for example,
    guidance corruption prevents the worker from executing the cooperative
    nudge), an explicitly authorized forced pass persists stop intent first,
