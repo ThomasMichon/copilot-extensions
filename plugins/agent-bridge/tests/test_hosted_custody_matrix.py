@@ -270,10 +270,13 @@ class _Index:
         return matched
 
 
-def _record(nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START) -> Any:
+def _record(
+    nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START,
+    child_start: str | None = _CHILD_START,
+) -> Any:
     return HostRecord(
         session_id="sid-r", port=0, nonce=nonce, host_pid=host_pid, child_pid=_CHILD,
-        extra={"hosted_transport": "ssh", "host_process_start": start},
+        extra={"hosted_transport": "ssh", "host_process_start": start, "child_process_start": child_start},
     )
 
 
@@ -293,9 +296,11 @@ def _custody() -> HostedLaunchCustody:
         (_record(), True, True),
         (_record(nonce="launch-2"), True, False),
         (_record(start="other-born"), True, False),
+        (_record(child_start="other-child"), True, False),
+        (_record(child_start=None), True, False),
         (_record(), False, None),
     ],
-    ids=["same launch", "replacement reusing the Host pid", "Host pid reused",
+    ids=["same launch", "replacement reusing the Host pid", "Host pid reused", "child pid reused", "child pin absent",
          "launch not confirmed gone"],
 )
 async def test_the_index_record_retires_only_for_the_confirmed_same_launch(

@@ -19,14 +19,14 @@ from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as cli
 from agent_bridge import managed_exact_end as exact
-from agent_bridge import hosted_transport_prepare, local_retirement_evidence
+from agent_bridge import hosted_cleanup_pending, hosted_transport_prepare, local_retirement_evidence
 from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.routes import health as health_routes
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
-from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_manager import RemoteHostRecoveryPendingError, Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
@@ -176,6 +176,53 @@ def test_exact_end_checks_guarded_index_before_quiescing(
     assert tmp_db.count_pending_prompts(session.session_id) == 1
     assert manager._sessions[session.session_id] is session
     assert local_retirement_evidence.empty_slot_guard(session.session_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_end_checks_restart_durable_receipt_before_empty_index_teardown(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, managed: bool,
+) -> None:
+    from agent_bridge.runtime_custody import RuntimeCustodyError
+
+    manager, session, client, _ = _make_local_session(tmp_path, tmp_db)
+    sid = session.session_id
+    root = tmp_path / "hosts"
+    HostIndex.provision_root(root)
+    manager._host_index = HostIndex(root / "index.json")
+    monkeypatch.setattr(hosted_cleanup_pending, "_directory", lambda: tmp_path / "ledger")
+    monkeypatch.setattr(hosted_transport_prepare, "_UNSETTLED", {})
+    monkeypatch.setattr(local_retirement_evidence, "_empty_slot_guards", {})
+    gone = False
+    monkeypatch.setattr(hosted_cleanup_pending, "exited", lambda *_: gone)
+    monkeypatch.setattr(hosted_cleanup_pending, "group_gone", lambda *_: gone)
+    assert await asyncio.to_thread(
+        hosted_cleanup_pending.record_incomplete_index, sid, "retained-launch",
+        (123, None), (124, None), (123, None),
+    )
+    pending = tmp_db.enqueue_prompt(sid, "preserve accepted prompt", time.time())
+    assert pending is not None
+    assert session.acp_session_id is not None
+
+    async def end() -> None:
+        if managed:
+            assert session.acp_session_id is not None
+            await exact.end_exact(manager, sid, session.acp_session_id, if_idle=False)
+        else:
+            await manager.end_session(sid)
+
+    with pytest.raises(RuntimeCustodyError if managed else RemoteHostRecoveryPendingError):
+        await end()
+    assert manager._sessions[sid] is session
+    assert tmp_db.count_pending_prompts(sid) == 1
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == sid
+    client.shutdown.assert_not_awaited()
+
+    gone = True
+    await end()
+    assert tmp_db.get_session(sid) is None
+    assert tmp_db.get_worktree_ownership("wt-example") is None
 
 
 def test_exact_end_releases_assignment_preserves_history_and_unrelated_owners(
