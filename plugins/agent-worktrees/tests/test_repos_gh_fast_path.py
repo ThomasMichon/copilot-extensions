@@ -24,6 +24,9 @@ from agent_worktrees import repos_gh_entry as entry
     ["--unknown", "repos", "gh", "owner/repo", "--", "issue", "list"],
     ["--project", "", "repos", "gh", "owner/repo", "--", "issue", "list"],
     ["--project", "a", "--project", "b", "repos", "gh", "owner/repo", "--", "issue", "list"],
+    ["repos", "gh", "--project", "sample", "owner/repo", "--", "issue", "view", "1"],
+    ["repos", "gh", "-p", "sample", "owner/repo", "--", "issue", "view", "1"],
+    ["repos", "gh", "--project=sample", "owner/repo", "--", "issue", "view", "1"],
     ["get", "machine"],
 ])
 def test_unselected_forms_decline_without_imports_or_cwd(
@@ -45,6 +48,7 @@ def test_unselected_forms_decline_without_imports_or_cwd(
     ["repos", "gh", "--require-account", "owner/repo", "--", "issue", "list"],
     ["-p", "sample", "repos", "gh", "owner/repo", "--", "pr", "checks", "1"],
     ["--project=sample", "repos", "gh", "--", "issue", "list"],
+    ["repos", "gh", "owner/repo", "--", "pr", "create", "-p", "project-board"],
 ])
 def test_supported_forms_select_without_eager_effects(
     monkeypatch: pytest.MonkeyPatch, argv: list[str],

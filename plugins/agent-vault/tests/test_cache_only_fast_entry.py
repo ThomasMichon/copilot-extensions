@@ -97,3 +97,45 @@ def test_main_cache_only_get_rejects_mismatched_pinned_cache_scope(tmp_path: Pat
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "context_invalid" in proc.stderr
 
+
+def test_main_cache_only_get_preserves_missing_repository_context_exit_3(
+    tmp_path: Path,
+) -> None:
+    """Unpinned cache-only get handles RepositoryContextRequired with exit 3 and message."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    libs = Path(__file__).resolve().parents[3] / "libs"
+    py_path = [str(src)]
+    for lib in sorted(libs.iterdir()):
+        candidate = lib / "src" if (lib / "src").is_dir() else lib
+        if candidate.is_dir():
+            py_path.append(str(candidate))
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(py_path),
+    }
+    env.pop("AGENT_VAULT_PINNED_CONTEXT", None)
+    code = (
+        "import sys; "
+        "from configuration_context import RepositoryContextRequired; "
+        "import agent_vault.credential_reads as cr; "
+        "cr.cmd_get = lambda args: (_ for _ in ()).throw(RepositoryContextRequired()); "
+        "sys.argv = ['agent-vault', 'get', 'Identity/PR-attribution', "
+        "'password', '--cache-only']; "
+        "from agent_vault.__main__ import main; "
+        "rc = main(); "
+        "assert rc == 3, f'expected exit 3, got {rc}'; "
+        "assert 'agent_vault.cli' not in sys.modules"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stderr.strip() != ""
+    assert "Traceback" not in proc.stderr
+
+

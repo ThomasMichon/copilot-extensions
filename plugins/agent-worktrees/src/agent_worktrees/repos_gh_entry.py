@@ -261,6 +261,13 @@ def select_repos_gh(argv: list[str]) -> Callable[[], int] | None:
     # Preserve `repos_cli.py`'s existing help handling when `-h`/`--help` appears.
     if "--help" in rest or "-h" in rest:
         return None
+    # Decline trailing `--project`/`-p` flags before `--` so the legacy dispatcher
+    # extracts them identically to `invocation_project._extract_project_flag`.
+    for tok in rest:
+        if tok == "--":
+            break
+        if tok in ("--project", "-p") or tok.startswith("--project="):
+            return None
     return lambda: _run_repos_gh(rest, explicit_project)
 
 

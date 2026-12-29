@@ -18,19 +18,27 @@ def _try_cache_only_get(arguments: list[str]) -> int | None:
         return None
     entry = positionals[0]
     field = positionals[1] if len(positionals) == 2 else "password"
+    from configuration_context import RepositoryContextRequired
+
     from .credential_reads import cmd_get
 
-    return cmd_get(
-        SimpleNamespace(
-            entry=entry,
-            field=field,
-            cache_only=True,
-            refresh=False,
-            max_cache_age=None,
-            strict_cache=False,
-            require_running=False,
+    try:
+        return cmd_get(
+            SimpleNamespace(
+                entry=entry,
+                field=field,
+                cache_only=True,
+                refresh=False,
+                max_cache_age=None,
+                strict_cache=False,
+                require_running=False,
+            )
         )
-    )
+    except RepositoryContextRequired:
+        from .multi_repo import missing_context_message
+
+        print(missing_context_message(), file=sys.stderr)
+        return 3
 
 
 def cli_main(argv: list[str] | None = None) -> int | None:
