@@ -143,13 +143,15 @@ The [local setup reference](../../../docs/identity-vault.md) covers pinned
 installation-scoped source selection and separately confirmed first-owner
 initialization. Normal additional-machine setup always reuses the common entry.
 
-The manual environment interface remains available for existing adopters:
-Set `AGENT_WORKTREES_IDENTITY_VAULT_ARGV` to a JSON argv array naming the
-absolute payload-local agent-vault command from its session catalog.
-`AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` selects the common entry (default:
-`Identity/PR-attribution`). Store one base64-encoded 32-byte owner key in that
-entry in the synced vault database; all machines use the same entry and key.
-Do not create an identity key independently on each machine.
+The legacy `AGENT_WORKTREES_IDENTITY_VAULT_ARGV` and
+`AGENT_WORKTREES_IDENTITY_VAULT_ENTRY` environment overrides are retired and
+ignored in favor of file-based `identity-vault.json` created by
+`agent-worktrees identity-vault setup` (see
+[Migrating from retired overrides](../../../docs/identity-vault.md#migrating-from-retired-agent_worktrees_identity_vault_-overrides)).
+Store one base64-encoded 32-byte owner key in the configured common entry
+(default `Identity/PR-attribution`) in the synced vault database; all machines
+use the same entry and key. Do not create an identity key independently on each
+machine.
 
 Enable the vault's protected local cache and explicitly unlock/populate it
 once on each machine with the vault's `cache-populate` flow. Publication and

@@ -126,7 +126,11 @@ def gh_env_for_repo(target: str) -> tuple[dict[str, str], str | None, bool]:
     """Build a side-effect-free ``gh`` environment via ``GH_TOKEN`` injection."""
     import os
 
-    env = dict(os.environ)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")
+    }
     selection = account_selection(target)
     login = selection.login
     injected = False
