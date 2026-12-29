@@ -191,6 +191,8 @@ class _SessionHostRecoveryMixin:
             )
         self._prune_dead_hosts()
         await self._finish_interrupted_retirements()
+        from .session_host.startup_index import abandoned_first_hosted_start
+
         reattached = 0
         now = time.time()
         for rec in self._live_host_records():
@@ -214,6 +216,13 @@ class _SessionHostRecoveryMixin:
                 session is not None
                 and session.status in {SessionStatus.ENDED, SessionStatus.FAILED}
             ):
+                if (
+                    claim_hosts
+                    and abandoned_first_hosted_start(rec, session.status.value, session.acp_session_id)
+                ):
+                    await self._reap_unless_busy(
+                        rec, "failed hosted startup has no ACP identity",
+                    )
                 log.info(
                     "Skipping startup reattach for terminal session %s (%s)",
                     rec.session_id, session.status.value,

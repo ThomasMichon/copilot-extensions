@@ -498,7 +498,7 @@ async def require_hosted_spawn_slot(
             raise
         raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
     if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not guard or (
-        previous is not None and (guard is not None or is_retiring(previous))
+        previous is not None and (guard is not None or is_retiring(previous) or previous.extra.get("hosted_transport"))
     ):
         raise hosted_cleanup_pending.HostedCleanupPendingError()
 
@@ -585,6 +585,9 @@ class _HostedTransportMixin:
                 with contextlib.suppress(Exception):
                     await custody.reap(manager, session.session_id, "hosted launch failed")
             finally:
-                if custody.spawned is not None and custody.reaped is None:
+                if (
+                    custody.spawned is not None and custody.reaped is None
+                    and not custody.startup_recovery_owns
+                ):
                     _UNSETTLED[session.session_id] = custody
             raise
