@@ -365,26 +365,18 @@ class _SessionHostLaunchFenceMixin:
         replacement: Any = None,
         allow_absent: bool = False,
         apply: Apply | None = None,
-        confirmed_stop: bool = False,
+        confirmed_stop: bool = False, exact_local: bool = False,
     ) -> None:
         """:meth:`_fence_launch` for an async operation holding the session's launch lock.
 
-        Only the index transaction -- its cross-process lock wait, fresh read,
-        compare-and-set and flush -- runs on the index writer thread, as a
-        data-only :class:`~.session_host.index_writer.IndexJob`, so a
-        contended index never stalls the event loop. The rest stays on the
-        loop: the venue reservation before the commit, and ``apply`` with the
-        refusal or settlement bookkeeping right after it, with no await
-        between. ``apply`` thus runs just after the index lock is released
-        rather than under it; the caller's launch lock still excludes every
-        other operation on the session's launch (module rule 1). A
-        cancellation withdraws a transaction that has not started, which then
-        settles as a ``lock`` refusal (nothing committed); one arriving after
-        it started is held until it finishes. Either way the outcome is
-        settled exactly as without a cancellation (``apply`` runs if it
-        committed), and only then is the cancellation re-raised.
+        The data-only index transaction runs on the writer. Venue reservation
+        and post-commit bookkeeping stay on the loop, under the launch lock.
+        Cancellation withdraws a queued transaction or waits for a started
+        one, then re-raises after applying the committed result.
         """
         self = cast("SessionManager", self)
+        if exact_local and self._host_index is None:
+            raise LaunchFencePendingError(session_id, "read")
         fence = self._open_fence(
             session_id, expected, retire=retire, replacement=replacement, apply=apply,
         )
@@ -396,7 +388,7 @@ class _SessionHostLaunchFenceMixin:
             fence.index, "fenced_launch", (session_id, expected), {
                 "retire": retire, "replacement": replacement, "allow_absent": allow_absent,
                 "apply": None, "owner": getattr(self, "_generation_id", "") or None,
-                "confirmed_stop": confirmed_stop,
+                "confirmed_stop": confirmed_stop, **({"exact_local": True} if exact_local else {}),
             },
         ))
         failure = LaunchFencePendingError(session_id, "lock") if work.cancelled() else work.exception()

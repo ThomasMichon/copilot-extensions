@@ -678,3 +678,47 @@ async def test_admission_persists_pinned_local_retirement_group_for_restart(
     restarted = manager_at(tmp_path)
     with pytest.raises(ledger.HostedCleanupPendingError):
         await restarted._admit_relaunch(SimpleNamespace(session_id=SID))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["gone", "survives", "replacement", "writer"])
+async def test_explicit_end_settles_matching_incomplete_holder_only_after_observed_exit(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    index = manager._host_index
+    assert index is not None
+    incomplete = replace(record, extra={k: v for k, v in record.extra.items() if k != "host_process_start"})
+    await asyncio.to_thread(index.register, incomplete)
+    holder = LocalRetirement(incomplete)
+    assert holder.identity is None
+    monkeypatch.setitem(_UNSETTLED, SID, holder)
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: outcome != "survives")
+    stop = AsyncMock(side_effect=AssertionError("observation cannot authorize a stop"))
+    monkeypatch.setattr(manager, "_reap_launch", stop)
+    replacement = replace(record, nonce="replacement")
+    fence = manager._fence_launch_off_loop
+
+    async def inject(*args: Any, **kwargs: Any) -> None:
+        if outcome == "replacement":
+            await asyncio.to_thread(index.register, replacement)
+        if outcome == "writer":
+            raise LaunchFencePendingError(SID, "flush")
+        await fence(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_fence_launch_off_loop", inject)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    if outcome == "gone":
+        await settle_local_launch_for_session_end(manager, SID, exact=False)
+        assert holder.reaped == {"retired": True} and SID not in _UNSETTLED
+        assert index.get(SID) is None and local_retirement_evidence.empty_slot_guard(SID) is not None
+    else:
+        with pytest.raises(RemoteHostRecoveryPendingError):
+            await settle_local_launch_for_session_end(manager, SID, exact=False)
+        assert holder.reaped is None and _UNSETTLED[SID] is holder
+        assert index.get(SID) == (replacement if outcome == "replacement" else incomplete)
+    stop.assert_not_awaited()

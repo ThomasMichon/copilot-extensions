@@ -6,10 +6,10 @@ import asyncio
 import logging
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .session_host.host_record import HostRecord, launch_identity
+from .session_host.host_record import HostRecord, _same_local_retirement, launch_identity
 from .session_host.index_writer import LedgerJob, held_wait, run_index_job
 
 log = logging.getLogger(__name__)
@@ -54,9 +54,9 @@ class LocalRetirementMembers:
         group = host_pin if record.host_pid > 0 and extra.get("host_group_leader") is True else None
         return cls(record.nonce, host_pin, child_pin, group)
 
-    async def retain(self, sid: str) -> None:
+    async def retain(self, sid: str) -> bool:
         job = LedgerJob("incomplete-index", sid, (self.nonce, self.host, self.child, self.group))
-        await run_index_job(job, f"Retained local retirement evidence for {sid}")
+        return (await run_index_job(job, f"Retained local retirement evidence for {sid}")) is not False
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,37 @@ async def observe_absent_retirement(manager: Any, sid: str, identity: LocalRetir
     if await manager._admitted_record_off_loop(sid) is not None:
         return LocalRetirementResult(identity, settled=False)
     return result
+
+
+async def settle_observed_local_retirement(manager: Any, sid: str, holder: Any) -> None:
+    from . import hosted_cleanup_pending as ledger
+    from .hosted_transport_prepare import _UNSETTLED
+
+    record, members = holder.record, holder.members
+    if not isinstance(record, HostRecord) or members is None or members != LocalRetirementMembers.from_record(record):
+        return
+    expected = replace(record, extra=dict(record.extra))
+    current = await manager._admitted_record_off_loop(sid) if manager._host_index is not None else None
+    if (
+        not _same_local_retirement(current, expected) or launch_identity(current) != launch_identity(expected)
+        or _UNSETTLED.get(sid) is not holder or await members.retain(sid)
+    ):
+        return
+    work, interrupted = await held_wait(lambda: ledger.release(sid, members.nonce))
+    if interrupted:
+        raise asyncio.CancelledError
+    if not work.result() or _UNSETTLED.get(sid) is not holder:
+        return
+
+    def finish() -> None:
+        if (_UNSETTLED.get(sid) is holder and _same_local_retirement(holder.record, expected)
+                and launch_identity(holder.record) == launch_identity(expected)):
+            keep_empty_slot_guard(sid)
+            holder.reaped = {"retired": True}
+
+    await manager._fence_launch_off_loop(
+        sid, expected, retire=True, confirmed_stop=True, exact_local=True, apply=finish,
+    )
 
 
 async def reap_and_publish(

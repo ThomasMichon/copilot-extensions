@@ -298,7 +298,9 @@ async def _settle_unsettled(
 ) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
     from .hosted_relaunch import LocalRetirement
-    from .local_retirement_evidence import keep_empty_slot_guard, observe_absent_retirement
+    from .local_retirement_evidence import (
+        keep_empty_slot_guard, observe_absent_retirement, settle_observed_local_retirement,
+    )
     from .session_host_launch_fence import LaunchFencePendingError
 
     custody = _UNSETTLED.get(session_id)
@@ -310,7 +312,11 @@ async def _settle_unsettled(
         if custody.reaped is None:
             with contextlib.suppress(Exception):
                 try:
-                    await custody.reap(manager, session_id, "settling an earlier failed launch")
+                    if (isinstance(custody, LocalRetirement) and custody.identity is None
+                            and custody.members is not None and custody.members.group is not None):
+                        await settle_observed_local_retirement(manager, session_id, custody)
+                    else:
+                        await custody.reap(manager, session_id, "settling an earlier failed launch")
                 except LaunchFencePendingError as exc:
                     if (not isinstance(custody, LocalRetirement) or custody.identity is None
                             or exc.reason != "superseded" or exc.standing is not None
