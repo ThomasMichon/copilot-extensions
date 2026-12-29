@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createExtensionTools } from "../extensions/context-handoff/extension-tools.mjs";
 import { createPressureMonitor } from "../extensions/context-handoff/pressure-monitor.mjs";
 import { createWarningDeduplicator } from "../extensions/context-handoff/warning-dedup.mjs";
 
@@ -16,7 +17,15 @@ function makeRepo(configText) {
   return { root, cfgPath };
 }
 
-function makeHarness({ cwd, nativeTools = false, triggerResult = null, sendImpl = null }) {
+function makeHarness({
+  cwd,
+  nativeTools = false,
+  triggerResult = null,
+  sendImpl = null,
+  getCurrentMetadata = null,
+  getCurrentModel = null,
+  onTriggerHandoff = null,
+}) {
   const handlers = new Map();
   const logs = [];
   const sends = [];
@@ -48,24 +57,27 @@ function makeHarness({ cwd, nativeTools = false, triggerResult = null, sendImpl 
     authorizationEvidence: null,
     pendingHandoff: null,
   };
+  const defaultMetadata = async () => ({
+    tools: nativeTools
+      ? [
+        { name: "get_context_remaining" },
+        { name: "session_artifacts" },
+        { name: "session_history" },
+        { name: "new_context" },
+      ]
+      : [],
+  });
+  const rpc = {
+    tools: {
+      getCurrentMetadata: getCurrentMetadata || defaultMetadata,
+    },
+  };
+  if (getCurrentModel) {
+    rpc.model = { getCurrent: getCurrentModel };
+  }
   const session = {
     sessionId: state.sessionId,
-    rpc: {
-      tools: {
-        async getCurrentMetadata() {
-          return {
-            tools: nativeTools
-              ? [
-                { name: "get_context_remaining" },
-                { name: "session_artifacts" },
-                { name: "session_history" },
-                { name: "new_context" },
-              ]
-              : [],
-          };
-        },
-      },
-    },
+    rpc,
     on(event, fn) {
       if (!handlers.has(event)) handlers.set(event, []);
       handlers.get(event).push(fn);
@@ -79,20 +91,23 @@ function makeHarness({ cwd, nativeTools = false, triggerResult = null, sendImpl 
       sends.push(payload);
     },
   };
-  const emit = async (event, data = {}) => {
+  const emit = async (event, data = {}, extra = {}) => {
     for (const fn of handlers.get(event) || []) {
-      await fn({ type: event, data });
+      await fn({ type: event, data, ...extra });
     }
   };
   const warnings = createWarningDeduplicator((message, options) => session.log(message, options));
   const core = {
     copilotHome: () => join(cwd, ".copilot-home"),
-    triggerHandoff: async () => triggerResult || {
-      ok: true,
-      stored: { storage: "file", id: "handoff-pm-1", metadata: { worktree: "wt-1" } },
-      seed: "Task: Continue | Resume: /consume-handoff to take over | Recovery: context-handoff file:handoff-pm-1",
-      manualInstructions: "Manual fallback recipe for handoff-pm-1.",
-      pickup: { pickedUp: false, spawnInFlight: true, via: [] },
+    triggerHandoff: async (args) => {
+      if (onTriggerHandoff) onTriggerHandoff(args);
+      return triggerResult || {
+        ok: true,
+        stored: { storage: "file", id: "handoff-pm-1", metadata: { worktree: "wt-1" } },
+        seed: "Task: Continue | Resume: /consume-handoff to take over | Recovery: context-handoff file:handoff-pm-1",
+        manualInstructions: "Manual fallback recipe for handoff-pm-1.",
+        pickup: { pickedUp: false, spawnInFlight: true, via: [] },
+      };
     },
     attemptWorktreeSync: async () => ({ attempted: false, synced: false, reason: "skipped" }),
     waitForWorktreeSyncToSettle: async () => ({ waited: false, settled: true }),
@@ -242,6 +257,352 @@ test("repeated failed Fusion phase nudge sends emit the phase warning at most on
       entry.message.includes("Multi-model phase prompt window"),
     );
     assert.equal(phaseWarnings.length, 1, "phase warning must be deduplicated across repeated failed sends");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("model switch to larger window drops stale 80% hard nudge and resumes cleanly on new limit", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    const sessionDir = join(root, ".copilot-home", "session-state", "sess-pm-1");
+    mkdirSync(sessionDir, { recursive: true });
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: true });
+
+    await emit("session.start", { selectedModel: "small-model" });
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 20 });
+    await emit("session.model_change", { previousModel: "small-model", newModel: "large-model" });
+    // Even if tools_updated arrives after model_change, stale 216k/272k usage must not replay.
+    await emit("session.tools_updated", { model: "large-model" });
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    await emit("session.idle");
+
+    assert.equal(sends.length, 0, "stale 80% notice from previous model must not be emitted");
+    assert.equal(state.tokenLimit, 0);
+    assert.equal(state.currentTokens, 0);
+    const sidecar = JSON.parse(readFileSync(join(sessionDir, "context.json"), "utf-8"));
+    assert.equal(sidecar.utilizationPct, null);
+    assert.equal(sidecar.tokenLimit, 0);
+
+    // Delayed untagged pre-switch sample (same 272k limit before a new turn) is ignored.
+    await emit("session.usage_info", { currentTokens: 216_574, tokenLimit: 272_000, messagesLength: 20 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "delayed untagged pre-switch sample must not repopulate window");
+    assert.equal(state.tokenLimit, 0);
+
+    // Fresh larger-window usage (35%) is accepted quietly without nudging.
+    await emit("session.usage_info", { currentTokens: 329_632, tokenLimit: 952_000, messagesLength: 21 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "35% on larger model must not nudge");
+    assert.equal(state.tokenLimit, 952_000);
+    assert.equal(state.currentTokens, 329_632);
+
+    // When the larger model actually crosses 70%, the hard nudge fires for the new window.
+    await emit("session.usage_info", { currentTokens: 700_000, tokenLimit: 952_000, messagesLength: 40 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /74% \(700,000 \/ 952,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("equal-window model switch rejects delayed pre-switch sample then accepts post-switch turn", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 150_000, tokenLimit: 200_000, messagesLength: 10 });
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+
+    // Delayed untagged sample with the same 200k limit before any turn on model-b is ignored.
+    await emit("session.usage_info", { currentTokens: 150_000, tokenLimit: 200_000, messagesLength: 10 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+
+    // Once model-b starts a new turn, untagged 200k usage is accepted and nudges normally.
+    await emit("assistant.turn_start", {});
+    await emit("session.usage_info", { currentTokens: 152_000, tokenLimit: 200_000, messagesLength: 11 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /76% \(152,000 \/ 200,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("context-tier switch invalidates pressure while subagent and effort-only model_change preserve it", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, sends } = makeHarness({ cwd: root, nativeTools: false });
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    // Subagent model changes (envelope agentId or data.source === "agent") must be ignored.
+    await emit("session.model_change", { previousModel: "model-a", newModel: "child-model" }, { agentId: "sub-1" });
+    await emit("session.model_change", { previousModel: "model-a", newModel: "child-model", source: "agent" });
+    // Reasoning-effort-only change on the same model and tier must preserve valid pressure.
+    await emit("session.model_change", {
+      previousModel: "model-a",
+      newModel: "model-a",
+      contextTier: "default",
+      reasoningEffort: "high",
+    });
+    await emit("session.idle");
+    assert.equal(sends.length, 1, "subagent and effort-only model_change must keep valid root pressure");
+
+    // Switching the same model to long_context invalidates stale default-tier pressure.
+    await emit("session.usage_info", { currentTokens: 760, tokenLimit: 1000, messagesLength: 6 });
+    await emit("session.model_change", {
+      previousModel: "model-a",
+      newModel: "model-a",
+      previousContextTier: "default",
+      contextTier: "long_context",
+    });
+    await emit("session.idle");
+    assert.equal(sends.length, 1, "contextTier switch must invalidate queued default-tier nudge");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("idempotent tools_updated(B) -> B usage -> delayed model_change(A, B) preserves B usage", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    // tools_updated reports model-b first; must invalidate model-a and not replay stale usage.
+    await emit("session.tools_updated", { model: "model-b" });
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assert.equal(state.tokenLimit, 0);
+
+    // Fresh usage for model-b arrives and crosses hard threshold.
+    await emit("session.usage_info", { currentTokens: 1500, tokenLimit: 2000, messagesLength: 6 });
+    // Delayed model_change(A -> B) arrives after B is already active; must be a no-op.
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+    await emit("session.idle");
+
+    assert.equal(sends.length, 1, "delayed model_change for already-active model-b must not discard B usage");
+    assert.match(sends[0].prompt, /75% \(1,500 \/ 2,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async out-of-order usage_info cannot overwrite or nudge after a newer sample commits", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    let calls = 0;
+    let releaseFirst;
+    const firstEntered = new Promise((resolve) => {
+      // resolved inside getCurrentMetadata
+      releaseFirst = { notify: resolve, gate: null };
+    });
+    const firstGate = new Promise((resolve) => {
+      releaseFirst.gate = resolve;
+    });
+    let forceTriggered = false;
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      onTriggerHandoff: () => { forceTriggered = true; },
+      getCurrentMetadata: async () => {
+        calls++;
+        if (calls === 1) {
+          releaseFirst.notify();
+          await firstGate;
+        }
+        return { tools: [] };
+      },
+    });
+
+    const staleSlow = emit("session.usage_info", { currentTokens: 820, tokenLimit: 1000, messagesLength: 8 });
+    await firstEntered;
+    // Newer 35% sample arrives on a larger limit and completes before the slow 82% sample resumes.
+    await emit("session.usage_info", { currentTokens: 3500, tokenLimit: 10000, messagesLength: 9 });
+    releaseFirst.gate();
+    await staleSlow;
+    await emit("session.idle");
+
+    assert.equal(forceTriggered, false, "slow stale sample must not trigger force handoff");
+    assert.equal(state.blockMutatingTools, false);
+    assert.equal(state.currentTokens, 3500);
+    assert.equal(state.tokenLimit, 10000);
+    assert.equal(sends.length, 0, "slow stale sample must not emit a nudge");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("live model RPC detects silent model switches at idle, force confirmation, and tagged usage", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    let liveModel = { modelId: "model-a", contextTier: "default" };
+    let triggerCount = 0;
+    let forceMetadataCalls = 0;
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => liveModel,
+      onTriggerHandoff: () => { triggerCount++; },
+      getCurrentMetadata: async () => {
+        forceMetadataCalls++;
+        // On the force-tier fresh recheck (call #4 below), switch liveModel silently before confirmation.
+        if (forceMetadataCalls === 4) {
+          liveModel = { modelId: "model-c", contextTier: "long_context" };
+        }
+        return { tools: [] };
+      },
+    });
+
+    // 1) Silent switch detected at session.idle drops stale nudge.
+    await emit("session.usage_info", { currentTokens: 720, tokenLimit: 1000, messagesLength: 5 });
+    liveModel = { modelId: "model-b", contextTier: "default" };
+    await emit("session.idle");
+    assert.equal(sends.length, 0, "silent model switch detected via RPC at idle must drop stale nudge");
+    assert.equal(state.tokenLimit, 0);
+
+    // 2) Tagged usage for model-b confirmed by RPC establishes model-b cleanly; stale tagged model-a is rejected.
+    await emit("session.usage_info", { currentTokens: 900, tokenLimit: 1000, messagesLength: 6, model: "model-a" });
+    assert.equal(state.tokenLimit, 0, "stale sample tagged with previous model must be ignored");
+    await emit("session.usage_info", { currentTokens: 400, tokenLimit: 2000, messagesLength: 6, model: "model-b" });
+    assert.equal(state.tokenLimit, 2000);
+
+    // 3) Silent switch during force-tier confirmation cancels force handoff and tool blocking.
+    await emit("session.usage_info", { currentTokens: 1700, tokenLimit: 2000, messagesLength: 9, model: "model-b" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(triggerCount, 0, "force handoff must abort when live model switched during confirmation");
+    assert.equal(state.forceTriggered, false);
+    assert.equal(state.blockMutatingTools, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("model switch during idle config-reload does not clear the new model's queued nudge", async () => {
+  const { root, cfgPath } = makeRepo("mode: manual-only\nnative_pressure: nudge\nthresholds:\n  soft_percent: 65\n  hard_percent: 75\n  force_percent: 79\n");
+  try {
+    let intercept = false;
+    let enteredReload;
+    let releaseReload;
+    const reloadEntered = new Promise((resolve) => { enteredReload = resolve; });
+    const reloadGate = new Promise((resolve) => { releaseReload = resolve; });
+    const { emit, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentMetadata: async () => {
+        if (intercept) {
+          intercept = false;
+          enteredReload();
+          await reloadGate;
+        }
+        return { tools: [] };
+      },
+    });
+
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 600, tokenLimit: 1000, messagesLength: 5 });
+
+    // Edit config so idle triggers a reload re-evaluation of model-a's usage.
+    writeFileSync(cfgPath, "mode: manual-only\nnative_pressure: nudge\nthresholds:\n  soft_percent: 55\n  hard_percent: 70\n  force_percent: 79\n", "utf-8");
+    const future = new Date(Date.now() + 5000);
+    utimesSync(cfgPath, future, future);
+    intercept = true;
+
+    const oldIdle = emit("session.idle");
+    await reloadEntered;
+    // While A's idle reload is in flight, switch to B and queue B's hard nudge.
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+    await emit("session.usage_info", { currentTokens: 1500, tokenLimit: 2000, messagesLength: 6 });
+    releaseReload();
+    await oldIdle;
+
+    // B's queued nudge must still be intact for B's idle!
+    await emit("session.idle");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /75% \(1,500 \/ 2,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("hard-to-soft downgrade does not resend soft after delivery and mixed thresholds fall back on limit change", async () => {
+  const { root } = makeRepo(
+    "mode: manual-only\nnative_pressure: nudge\nthresholds:\n  soft_tokens: 200000\n  hard_percent: 70\n  force_percent: 79\n",
+  );
+  try {
+    const { emit, sends } = makeHarness({ cwd: root, nativeTools: false });
+    // At 1,000,000 limit, soft=200k (20%), hard=700k (70%) is valid.
+    await emit("session.usage_info", { currentTokens: 250_000, tokenLimit: 1_000_000, messagesLength: 4 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1, "soft fires once");
+
+    // Cross hard (71%), then drop back to 65% before idle: must NOT resend already-delivered soft.
+    await emit("session.usage_info", { currentTokens: 710_000, tokenLimit: 1_000_000, messagesLength: 8 });
+    await emit("session.usage_info", { currentTokens: 650_000, tokenLimit: 1_000_000, messagesLength: 7 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1, "hard-to-soft downgrade must not resend already-delivered soft");
+
+    // Now shrink tokenLimit to 272,000 where soft_tokens (200k) > hard_percent (190,400):
+    // evaluatePressure falls back to defaults (55%/70%/79%), so 30% drops any queued nudge cleanly.
+    await emit("session.usage_info", { currentTokens: 750_000, tokenLimit: 1_000_000, messagesLength: 9 });
+    await emit("session.usage_info", { currentTokens: 80_000, tokenLimit: 272_000, messagesLength: 9 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1, "mixed-threshold fallback on limit change must still drop stale pending nudge");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("generate_handoff_prompt aborts without latching handoffGenerated if windowRevision changes during facts()", async () => {
+  const { root } = makeRepo("mode: auto\n");
+  try {
+    const state = {
+      sessionId: "sess-gen-1",
+      cwd: root,
+      turnCount: 3,
+      firstUserPrompt: "Do work",
+      filesModified: new Map(),
+      toolInvocations: [],
+      currentTokens: 750,
+      tokenLimit: 1000,
+      lastUtilization: 0.75,
+      handoffGenerated: false,
+      windowRevision: 1,
+      authorizationEvidence: null,
+    };
+    const ctx = {
+      state,
+      core: {
+        collectAdvisoryGitFacts: () => ({ branch: "dev", repo: "test", status: "" }),
+      },
+      warnOnce: () => {},
+      ensureState: () => {},
+      pressure: {
+        awaitConfig: async () => ({ mode: "auto" }),
+        observeNativeContext: async () => ({ native: false, reason: "tools-unavailable", availability: "unavailable", warnings: [] }),
+      },
+      getIntentObservation: () => ({
+        latest: null,
+        facts: async () => {
+          // Simulate a model switch occurring while facts() is awaited.
+          state.windowRevision++;
+          state.currentTokens = 0;
+          state.tokenLimit = 0;
+          return { status: "none", records: [] };
+        },
+      }),
+    };
+    const { tools } = createExtensionTools(ctx);
+    const generate = tools.find((tool) => tool.name === "generate_handoff_prompt");
+    const result = await generate.handler({}, {});
+
+    assert.equal(result.resultType, "error");
+    assert.match(result.textResultForLlm, /no handoff state was latched/);
+    assert.equal(state.handoffGenerated, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
