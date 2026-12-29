@@ -1,0 +1,9 @@
+{
+  "comment": "Keep the standalone Linux hook shutdown entry within the module-size cap without changing its behavior.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
