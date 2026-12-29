@@ -335,9 +335,9 @@ def _caller_output(directory: Path, prefix: Mapping[str, bytes], *, failed: bool
         redact = _redactor()
         lines: list[str] = []
         records = Lines(lambda text: lines.append(_safe(redact, text)))
-        tail = channel == "stderr_tail"
-        if tail:
-            records.line("Authorization:")  # The omitted prefix may end in a credential header.
+        if tail := channel == "stderr_tail":
+            first, _, data = data.partition(b"\n")
+            records.credential = match[0] if (match := Lines._PREFIX.search(first.decode("utf-8", "replace"))) else ""
         records.feed(data.decode("utf-8", errors="replace"))
         records.finish()
         name = "caller-stderr-tail.log" if tail else "caller-stderr.log"

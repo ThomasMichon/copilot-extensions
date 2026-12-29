@@ -137,6 +137,29 @@ def test_module_failure_trims_redacted_stderr_tail_from_the_start(
     assert set(tail.decode("utf-8").splitlines()) == {line.decode("utf-8").strip(), "failed"}
 
 
+def test_module_failure_redacts_intact_split_header_at_start_of_tail(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    opaque = b"-".join((b"fixture", b"opaque", b"value"))
+    records = b"\n".join((b"Author" + b"ization:", opaque, b"callback failed", b""))
+    data = b"p" * (4095 - len(records)) + b"\n" + records
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write(b'progress\\n' * 1000 + {data!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert result.rc == 1
+    assert result.diagnostics is not None
+    caller = result.diagnostics["caller_output"]
+    directory = Path(result.diagnostics["directory"])
+    tail = (directory / caller["stderr_tail_log"]).read_bytes()
+    assert opaque not in tail
+    assert tail.endswith(b"callback failed\n")
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
 @pytest.mark.parametrize("require_tree_exit", [False, True])
 def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
