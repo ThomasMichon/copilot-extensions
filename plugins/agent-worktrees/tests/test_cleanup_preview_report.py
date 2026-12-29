@@ -671,3 +671,38 @@ def test_review_round2_mux_failure_opaque_hosted_bare_promisor_squash_gone_and_w
     )
     assert seen_allow_remote == [False]
     assert rep_rem["held_or_unknown"][0]["disposition"] == "unknown"
+
+
+def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import os
+
+    # 1. Non-ASCII filename (quoted by Git without -z) on unmerged branch stays unmerged.
+    anchor = tmp_path / "unicode-anchor"
+    _init_git_repo(anchor)
+    subprocess.run(
+        ["git", "checkout", "-b", "worktree/wt-cafe"],
+        cwd=anchor, check=True, capture_output=True,
+    )
+    (anchor / "caf\u00e9.txt").write_text("unmerged espresso\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "cafe"], cwd=anchor, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "main"], cwd=anchor, check=True, capture_output=True)
+    st_cafe, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-cafe", "main", anchor=str(anchor),
+    )
+    assert st_cafe == "unmerged"
+
+    # 2. Valueless `promisor` key in git config is treated as True (partial clone).
+    valueless_repo = tmp_path / "valueless-partial"
+    _init_git_repo(valueless_repo)
+    with (valueless_repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write("[remote \"origin\"]\n\tpromisor\n")
+    assert git_process._is_partial_clone("git", valueless_repo) is True
+
+    # 3. Conflicting ambient GIT_DIR pointing to a full repo must not hide cwd's promisor config
+    # when execute() passes a scrubbed env without GIT_DIR.
+    monkeypatch.setenv("GIT_DIR", str(anchor / ".git"))
+    scrubbed_env = {k: v for k, v in os.environ.items() if k != "GIT_DIR"}
+    assert git_process._is_partial_clone("git", valueless_repo, env=scrubbed_env) is True

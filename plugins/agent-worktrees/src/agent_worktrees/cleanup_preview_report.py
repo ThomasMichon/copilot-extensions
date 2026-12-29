@@ -172,16 +172,20 @@ def _gone_branch_merge_status(
         if mb.returncode != 0 or not mb_sha:
             return "unknown", "unable to resolve merge base for missing worktree branch"
 
-        changed = git_ops.git("diff", "--name-only", mb_sha, branch_ref, cwd=anchor, check=False)
+        changed = git_ops.git(
+            "diff", "-z", "--name-only", mb_sha, branch_ref, cwd=anchor, check=False,
+        )
         if changed.returncode != 0:
             return "unknown", "unable to inspect changed files for missing worktree branch"
-        touched = [line for line in changed.stdout.splitlines() if line]
+        touched = [entry for entry in changed.stdout.split("\0") if entry]
         if not touched:
             return "merged", "gone; branch has no content diff"
 
         # Content equivalence (squash-merge): exit 0 = identical, 1 = differs, >1 = error.
+        literal_paths = [f":(literal){path}" for path in touched]
         eq = git_ops.git(
-            "diff", "--quiet", upstream, branch_ref, "--", *touched, cwd=anchor, check=False,
+            "diff", "--quiet", upstream, branch_ref, "--", *literal_paths,
+            cwd=anchor, check=False,
         )
         if eq.returncode == 0:
             return "merged", "gone; branch content merged"

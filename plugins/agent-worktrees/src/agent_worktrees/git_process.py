@@ -24,9 +24,13 @@ class ReadOnlyGitUnsupportedError(RuntimeError):
 
 
 def _run_promisor_config_query(
-    git_exe: str, cwd: str | Path, *, config_file: Path | None = None,
+    git_exe: str,
+    cwd: str | Path,
+    *,
+    env: dict[str, str] | None = None,
+    config_file: Path | None = None,
 ) -> bool:
-    cmd = [git_exe, "--no-optional-locks", "config", "--includes"]
+    cmd = [git_exe, "--no-optional-locks", "config", "--includes", "-z"]
     if config_file is not None:
         cmd.extend(["--file", str(config_file)])
     cmd.extend(["--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])
@@ -34,6 +38,7 @@ def _run_promisor_config_query(
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -44,35 +49,42 @@ def _run_promisor_config_query(
         )
     except (OSError, subprocess.SubprocessError):
         return True
-    if proc.returncode == 1 and not (proc.stdout or "").strip():
+    if proc.returncode == 1 and not (proc.stdout or ""):
         return False
     if proc.returncode != 0:
         return True
-    for line in (proc.stdout or "").splitlines():
-        key, _, raw_val = line.strip().partition(" ")
+    for entry in (proc.stdout or "").split("\0"):
+        if not entry:
+            continue
+        key, has_sep, raw_val = entry.partition("\n")
+        low_key = key.strip().lower()
         val = raw_val.strip().lower()
-        if key.lower() == "extensions.partialclone" and val:
+        if low_key == "extensions.partialclone" and val:
             return True
-        if key.lower().endswith(".promisor") and val in _PROMISOR_TRUTHY:
-            return True
+        if low_key.endswith(".promisor"):
+            # In Git -z config output, a valueless boolean key omits '\n' and means true.
+            if not has_sep or val in _PROMISOR_TRUTHY:
+                return True
     return False
 
 
-def _is_partial_clone(git_exe: str, cwd: str | Path | None) -> bool:
+def _is_partial_clone(
+    git_exe: str, cwd: str | Path | None, *, env: dict[str, str] | None = None,
+) -> bool:
     """Resolve effective promisor/partial-clone config (including [include]/[includeIf]).
 
-    Uses pure config-only ``git config --includes`` queries (never accesses the
-    Git object store). Fails closed (returns True) on unexpected config-read
-    errors so older Git cannot silently lazy-fetch.
+    Uses pure config-only ``git config --includes -z`` queries with the caller's
+    selected ``env`` (never accesses the Git object store). Fails closed on
+    unexpected config-read errors so older Git cannot silently lazy-fetch.
     """
     if cwd is None:
         return False
-    if _run_promisor_config_query(git_exe, cwd):
+    if _run_promisor_config_query(git_exe, cwd, env=env):
         return True
     base = Path(cwd)
     for candidate in (base / ".git" / "config", base / "config"):
         if candidate.is_file() and _run_promisor_config_query(
-            git_exe, cwd, config_file=candidate,
+            git_exe, cwd, env=env, config_file=candidate,
         ):
             return True
     return False
@@ -160,7 +172,9 @@ def execute(
 ) -> ProcessResult:
     if _READ_ONLY_PROBES.get() and command:
         version = _git_version(command[0])
-        if (version is None or version < (2, 45)) and _is_partial_clone(command[0], cwd):
+        if (version is None or version < (2, 45)) and _is_partial_clone(
+            command[0], cwd, env=env,
+        ):
             raise ReadOnlyGitUnsupportedError(
                 "read-only Git probe cannot prevent partial-clone lazy fetch on Git < 2.45"
             )
