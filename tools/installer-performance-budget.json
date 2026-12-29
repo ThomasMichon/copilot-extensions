@@ -2,12 +2,18 @@
   "baselines": {
     "application_resources": {
       "agent_worktrees": {
-        "bytes": 6158340,
-        "files": 216,
-        "py_files": 124
+        "bytes": 11032061,
+        "duplicate_py_names": 63,
+        "files": 433,
+        "max_duplicate_copies": 3,
+        "py_files": 331
       },
       "worktree_manager": {
-        "bytes": 2816529
+        "bytes": 14033213,
+        "duplicate_py_names": 211,
+        "files": 636,
+        "max_duplicate_copies": 5,
+        "py_files": 579
       }
     },
     "plugin_scripts": {

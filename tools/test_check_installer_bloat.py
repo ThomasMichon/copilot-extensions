@@ -258,6 +258,54 @@ def test_matches_any_glob_enforces_segment_boundaries() -> None:
     assert bloat._matches_any_glob("scripts/_runtime_admission/toolkit.json", patterns) is False
 
 
+def test_packaged_assets_projection_counts_release_files_and_duplicates(
+    tmp_path: Path, monkeypatch: object,
+) -> None:
+    import pytest
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {\n'
+        '    "agent_worktrees": ("scripts/*", "scripts/project-manager-release/**/*"),\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    canonical = tmp_path / "libs" / "installer-engine" / "installer_engine.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(b"x" * 500)
+
+    plugin = tmp_path / "plugins" / "agent-worktrees"
+    (plugin / "scripts").mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text('[project]\nname = "agent-worktrees"\n', encoding="utf-8")
+    (plugin / "scripts" / "installer_engine.py").write_bytes(b"x" * 500)
+    (plugin / "packaged-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.packaged-assets",
+            "version": 2,
+            "groups": [{
+                "canonicalDir": "libs/installer-engine",
+                "payloadDir": "scripts/project-manager-release/libs/installer-engine",
+                "files": ["installer_engine.py"],
+            }],
+        }),
+        encoding="utf-8",
+    )
+    mp.setattr(bloat, "_materialized_file_projection", lambda _repo: {})
+    audit = bloat.audit_repo(tmp_path)
+    aw = audit["application_resources"]["agent_worktrees"]
+    assert aw["files"] == 2
+    assert aw["py_files"] == 2
+    assert aw["bytes"] == 1000
+    assert aw["duplicate_py_names"] == 1
+    assert aw["max_duplicate_copies"] == 2
+    # Checked-in plugin_scripts stays scoped to on-disk/installer-engine scripts only.
+    assert audit["plugin_scripts"]["total_scripts_py_files"] == 1
+
+
+
 
 
 

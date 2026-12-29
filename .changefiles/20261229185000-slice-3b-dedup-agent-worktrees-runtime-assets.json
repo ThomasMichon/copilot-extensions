@@ -1,5 +1,5 @@
 {
-  "comment": "Exclude cold-bootstrap scripts/_runtime_admission/ from embedded agent_worktrees APPLICATION_RESOURCES wheels (cutting 6.45 MB, 328 files, and all 63 duplicate .py names to 0) and ratchet installer-performance-budget.json baselines accordingly.",
+  "comment": "Exclude cold-bootstrap scripts/_runtime_admission/ from embedded agent_worktrees APPLICATION_RESOURCES wheels (-6.45 MB / -328 files), project packaged-assets.json declarations in check_installer_bloat.py so wheel budgets reflect the complete packaged resource set, and ratchet installer-performance-budget.json baselines accordingly.",
   "changes": [
     {
       "plugin": "agent-containers",

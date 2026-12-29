@@ -176,6 +176,40 @@ def _materialized_file_projection(repo: Path) -> dict[Path, Path]:
     return projection
 
 
+def _packaged_assets_projection(repo: Path) -> dict[Path, Path]:
+    """Read-only map of packaged-assets.json destinations -> canonical source paths."""
+    projection: dict[Path, Path] = {}
+    for rel_dir in APP_PROJECT_DIRS.values():
+        project_dir = (repo / rel_dir).resolve()
+        manifest = project_dir / "packaged-assets.json"
+        if not manifest.is_file():
+            continue
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        groups = data.get("groups") if isinstance(data, dict) else None
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            canon_dir = group.get("canonicalDir")
+            payload_dir = group.get("payloadDir")
+            files = group.get("files")
+            if not (
+                isinstance(canon_dir, str)
+                and isinstance(payload_dir, str)
+                and isinstance(files, list)
+            ):
+                continue
+            for name in files:
+                if not isinstance(name, str):
+                    continue
+                src = (repo / canon_dir / name).resolve()
+                dest = (project_dir / payload_dir / name).resolve()
+                if src.is_file():
+                    projection[dest] = src
+    return projection
+
+
 def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
     for pattern in patterns:
         parts = pattern.split("/**/")
@@ -192,7 +226,8 @@ def _audit_application_resources(
     repo: Path, materialized: Mapping[Path, Path] | None = None,
 ) -> dict[str, dict[str, int]]:
     patterns_by_pkg, meta_by_pkg, fallbacks_by_pkg = _load_standalone_resource_declarations(repo)
-    proj = materialized if materialized is not None else _materialized_file_projection(repo)
+    base_proj = materialized if materialized is not None else _materialized_file_projection(repo)
+    proj = {**base_proj, **_packaged_assets_projection(repo)}
     audited: dict[str, dict[str, int]] = {}
     for pkg, rel_dir in sorted(APP_PROJECT_DIRS.items()):
         project_dir = (repo / rel_dir).resolve()
