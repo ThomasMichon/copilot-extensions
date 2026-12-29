@@ -925,6 +925,10 @@ def check() -> int:
         )
         violations.extend(f"installer-engine: {problem}" for problem in installer_engine_drift)
 
+    import check_installer_bloat
+
+    violations.extend(check_installer_bloat.check_repo(REPO))
+
     if violations:
         print("Install-contract violations:", file=sys.stderr)
         for v in violations:
