@@ -1,11 +1,11 @@
 {
   "captured_from": {
-    "commit": "9e1e9d083d26e0796346ff89e10b0e4abc4f9fa1",
+    "commit": "acead826975189f1434e5904c156f2ed299f5347",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/session_host/protocol.py",
-    "source_git_blob": "d4d083cabebb0aa2fb2ad6bfd3cceaf577af0825",
-    "source_sha256": "73f52953cdcaef626a8958d14d72f9760fabd846ef6d62dffc8ac3a2b728983b"
+    "source_git_blob": "47084adea15517a60b3b12ff26668dad88e49e47",
+    "source_sha256": "f6c3dde1e1ea2e4f231f1d50e3e9b9b2933413f343769285616d0222b1137ab5"
   },
   "framing": "u32be body length, one-byte type, opaque payload",
   "hello_preferences": {
