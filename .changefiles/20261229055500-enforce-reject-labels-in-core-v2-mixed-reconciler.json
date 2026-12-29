@@ -1,0 +1,9 @@
+{
+  "comment": "Propagate --reject-label through core_v2 mixed reconciliation, SupervisorV2, and TaskStoreV2 queries so general-task-worker cannot claim rejected recipe:reviewer tasks",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

@@ -335,25 +335,43 @@ def parse_json_int_tuple(raw: Any) -> tuple[int, ...]:
 def build_label_filter_sql(
     labels: Sequence[str] | None,
     *,
+    reject_labels: Sequence[str] | None = None,
     table_alias: str = "tasks",
     require_task_row: bool = False,
     match_any: bool = False,
 ) -> tuple[str, list[Any]]:
-    """Build parameterized SQL clauses matching tasks containing all (or any) labels."""
+    """Build parameterized SQL clauses matching tasks containing all (or any) labels and none of ``reject_labels``."""
     norm = normalize_labels(labels)
-    if not norm:
+    norm_reject = normalize_labels(reject_labels)
+    if not norm and not norm_reject:
         return "", []
-    label_clauses: list[str] = []
-    for label in norm:
-        label_clauses.append(
+    clauses: list[str] = []
+    params: list[Any] = []
+    if norm:
+        label_clauses = [
             f"EXISTS (SELECT 1 FROM json_each("
             f"CASE WHEN json_valid({table_alias}.labels) THEN {table_alias}.labels ELSE '[]' END"
             f") WHERE json_each.value = ?)"
+            for _ in norm
+        ]
+        joiner = " OR " if match_any else " AND "
+        combined = (
+            f"({joiner.join(label_clauses)})"
+            if match_any and len(label_clauses) > 1
+            else joiner.join(label_clauses)
         )
-    joiner = " OR " if match_any else " AND "
-    combined = f"({joiner.join(label_clauses)})" if match_any and len(label_clauses) > 1 else joiner.join(label_clauses)
-    prefix = f" AND {table_alias}.id IS NOT NULL AND " if require_task_row else " AND "
-    return prefix + combined, list(norm)
+        clauses.append(combined)
+        params.extend(norm)
+    if norm_reject:
+        placeholders = ", ".join("?" for _ in norm_reject)
+        clauses.append(
+            f"({table_alias}.labels IS NULL OR TRIM({table_alias}.labels) = '' "
+            f"OR (json_valid({table_alias}.labels) AND NOT EXISTS ("
+            f"SELECT 1 FROM json_each({table_alias}.labels) WHERE json_each.value IN ({placeholders}))))"
+        )
+        params.extend(norm_reject)
+    prefix = f" AND {table_alias}.id IS NOT NULL AND " if (require_task_row and norm) else " AND "
+    return prefix + " AND ".join(clauses), params
 
 
 def parse_json_dict(raw: Any) -> dict[str, Any]:

@@ -210,6 +210,7 @@ class _SupervisorSubmittedMixin:
                 target=sup._scope_target,
                 machine=sup._machine,
                 labels=sup._labels,
+                reject_labels=sup._reject_labels,
             ),
             key=lambda t: (0 if t.pending_launch_attempted else 1, t.updated_at, t.id),
         )
@@ -449,7 +450,11 @@ class _SupervisorSubmittedMixin:
         """Reconcile unattached obsolete submissions and timed-out/exhausted pending launches."""
         sup = cast("SupervisorV2", self)
         for obs_sub in sup._store.list_unattached_obsolete_submitted(
-            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+            reject_labels=sup._reject_labels,
         ):
             sup._store.reconcile_lost_submitted_closeout(
                 obs_sub.id, supervisor_id=sup._supervisor_id, now=ts
@@ -459,6 +464,7 @@ class _SupervisorSubmittedMixin:
             target=sup._scope_target,
             machine=sup._machine,
             labels=sup._labels,
+            reject_labels=sup._reject_labels,
             supervisor_id=sup._supervisor_id,
             now=ts,
         ):

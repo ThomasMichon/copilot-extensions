@@ -194,15 +194,20 @@ class _StoreAttachmentsMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
         match_any_label: bool = False,
     ) -> int:
         """Exact SQL count of held tasks, unresolved queued launches, and pending session teardowns."""
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="tasks", match_any=match_any_label
+            labels, reject_labels=reject_labels, table_alias="tasks", match_any=match_any_label
         )
         cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True, match_any=match_any_label
+            labels,
+            reject_labels=reject_labels,
+            table_alias="t",
+            require_task_row=True,
+            match_any=match_any_label,
         )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
@@ -869,11 +874,12 @@ class _StoreAttachmentsMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
         only_v2_managed: bool = True,
     ) -> list[AttachmentV2]:
         store = cast("TaskStoreV2", self)
         label_sql, label_params = build_label_filter_sql(
-            labels, table_alias="t", require_task_row=True
+            labels, reject_labels=reject_labels, table_alias="t", require_task_row=True
         )
         with store._lock:
             v2_sql = (

@@ -571,6 +571,10 @@ def mixed_v2_reconciler(
         yield (lambda: None), base_capacity_gate
         return
     raw_labels = [label for label in (getattr(args, "label", None) or []) if label]
+    raw_reject_labels = [
+        label for label in (getattr(args, "reject_label", None) or []) if label
+    ]
+    reject_set = set(raw_reject_labels)
     canonical_repo = canonicalize_remote(repo) if repo else None
     raw_db = env.get("AGENT_DISPATCH_DB")
     eff_db = (
@@ -587,11 +591,19 @@ def mixed_v2_reconciler(
             else (getattr(args, "machine", None) or resolve_machine())
         )
     )
-    candidate_scopes: list[list[str] | None] = [[lbl] for lbl in raw_labels] if raw_labels else [None]
+    candidate_scopes: list[list[str] | None] = (
+        [[lbl] for lbl in raw_labels if lbl not in reject_set] if raw_labels else [None]
+    )
     active_scopes = [
         scope
         for scope in candidate_scopes
-        if has_retained_v2_work(eff_db, repo=canonical_repo, labels=scope, machine=eff_machine)
+        if has_retained_v2_work(
+            eff_db,
+            repo=canonical_repo,
+            labels=scope,
+            reject_labels=raw_reject_labels or None,
+            machine=eff_machine,
+        )
     ]
     if not active_scopes:
         yield (lambda: None), base_capacity_gate
@@ -654,6 +666,7 @@ def mixed_v2_reconciler(
                 target=None,
                 machine=eff_machine,
                 labels=raw_labels or None,
+                reject_labels=raw_reject_labels or None,
                 match_any_label=len(raw_labels) > 1,
             )
         )
@@ -667,6 +680,7 @@ def mixed_v2_reconciler(
             target=target_agent,
             machine=eff_machine,
             labels=scope,
+            reject_labels=raw_reject_labels or None,
             max_concurrent=max_concurrent,
             paused=_make_killswitch_predicate(
                 supervisor_id,

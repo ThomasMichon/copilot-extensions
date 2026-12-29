@@ -1407,3 +1407,113 @@ def test_legacy_reconcile_liveness_excludes_core_v2_managed_workers(tmp_path: Pa
     leg_after = queue.get(t_leg.id)
     assert leg_after is not None and leg_after.status != "started"
     store.close()
+
+
+def test_mixed_v2_reconciler_honors_reject_labels_and_never_claims_recipe_reviewer(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Reproduces general-task-worker (--reject-label recipe:reviewer) stealing V2 reviewer tasks."""
+    import argparse
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.admission import has_retained_v2_work
+
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+
+    # 1. Seed ONLY a V2-managed recipe:reviewer task + a workspace cleanup owned by it.
+    reviewer_task = store.create_task(
+        repo=repo,
+        prompt="Review example/repo#42",
+        labels=["review-lane", "recipe:reviewer"],
+        now=100.0,
+    ).task
+    store.enqueue_workspace_cleanup("wt-reviewer-1", task_id=reviewer_task.id, repo=repo, now=101.0)
+
+    assert has_retained_v2_work(
+        db_path, repo=repo, labels=None, reject_labels=["recipe:reviewer"], machine="host-1"
+    ) is False
+    assert has_retained_v2_work(
+        db_path, repo=repo, labels=["review-lane"], machine="host-1"
+    ) is True
+
+    # 2. Add an eligible general V2 task (no rejected labels) and a task with malformed labels JSON.
+    general_task = store.create_task(
+        repo=repo,
+        prompt="General manual task",
+        labels=["manual-work"],
+        now=102.0,
+    ).task
+    malformed_task = store.create_task(
+        repo=repo,
+        prompt="Corrupt labels row",
+        labels=[],
+        now=103.0,
+    ).task
+    with store._lock:
+        store._conn.execute("UPDATE tasks SET labels = '{not-json' WHERE id = ?", (malformed_task.id,))
+        store._conn.commit()
+
+    assert has_retained_v2_work(
+        db_path, repo=repo, labels=None, reject_labels=["recipe:reviewer"], machine="host-1"
+    ) is True
+
+    bridge = _SharedDbFakeBridge()
+    workspaces = _FakeWorkspaces()
+    real_create = lane_runner.create_supervisor_v2
+
+    def _patched_create(**kwargs: Any) -> Any:
+        kwargs["bridge"] = bridge
+        kwargs["workspaces"] = workspaces
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _patched_create)
+
+    args = argparse.Namespace(
+        url=None,
+        shared=False,
+        local=True,
+        label=None,
+        reject_label=["host-health", "host-maintenance", "recipe:reviewer"],
+        idle_nudge_exempt_label=None,
+        wake_filter_command=None,
+        idle_nudge_interval=None,
+        supervisor_id="declared:worker-pools:general-task-worker",
+        headless_agent="task-worker",
+        max_concurrent=2,
+        max_attempts=3,
+        no_heartbeat=False,
+        no_pair=False,
+        charter=None,
+        model=None,
+        reasoning_effort=None,
+        machine="host-1",
+    )
+
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db_path, override_file=tmp_path / "ov.json", machine="host-1"
+    ) as (reconcile_fn, _gate):
+        rep = reconcile_fn()
+        assert rep is not None
+        assert rep.dispatched == [general_task.id]
+        assert rep.cleaned_attachments == []
+
+    # Reviewer task MUST remain completely untouched (queued, attempt=0, owner=None) and its
+    # workspace cleanup MUST NOT have been drained by general-task-worker!
+    rev_after = store.get_task(reviewer_task.id)
+    assert rev_after is not None
+    assert rev_after.status is TaskStatusV2.QUEUED
+    assert rev_after.attempt == 0
+    assert rev_after.owner is None
+    assert store.list_workspace_cleanups(repo=repo) == [("wt-reviewer-1", reviewer_task.id)]
+    # Malformed labels row MUST fail closed under reject_labels!
+    mal_after = store.get_task(malformed_task.id)
+    assert mal_after is not None and mal_after.status is TaskStatusV2.QUEUED
+    # Reviewer task does NOT count against general-task-worker's active slots.
+    assert store.count_active_slots(
+        repo=repo, machine="host-1", reject_labels=["recipe:reviewer"]
+    ) == 1
+    store.close()
+

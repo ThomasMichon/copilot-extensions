@@ -125,6 +125,7 @@ def has_retained_v2_work(
     *,
     repo: str | None = None,
     labels: Sequence[str] | None = None,
+    reject_labels: Sequence[str] | None = None,
     machine: str | None = None,
 ) -> bool:
     """Return ``True`` when ``db_path`` has any retained V2 task, attachment, or cleanup in scope."""
@@ -140,7 +141,9 @@ def has_retained_v2_work(
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
         if "core_v2_managed" not in task_cols:
             return False
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(
+            labels, reject_labels=reject_labels, table_alias="tasks"
+        )
         has_tm = "target_machine" in task_cols
         tm_col = ", target_machine" if has_tm else ""
         rows = conn.execute(
@@ -154,11 +157,20 @@ def has_retained_v2_work(
         for row in rows:
             if not has_tm or row_machine_matches(row["target_machine"], machine):
                 return True
+        cleanup_label_sql, cleanup_label_params = build_label_filter_sql(
+            labels,
+            reject_labels=reject_labels,
+            table_alias="t",
+            require_task_row=bool(labels),
+        )
         for tbl in ("v2_session_cleanups", "v2_workspace_cleanups", "v2_workspace_key_cleanups"):
             if has_table(conn, tbl):
                 c_row = conn.execute(
-                    f"SELECT 1 FROM {tbl} WHERE (? IS NULL OR repo IS NULL OR repo = ?) LIMIT 1",  # noqa: S608
-                    (repo, repo),
+                    f"SELECT 1 FROM {tbl} c "  # noqa: S608
+                    "LEFT JOIN tasks t ON t.id = c.task_id "
+                    "WHERE (? IS NULL OR COALESCE(t.repo, c.repo) IS NULL OR COALESCE(t.repo, c.repo) = ?) "
+                    f"{cleanup_label_sql} LIMIT 1",
+                    (repo, repo, *cleanup_label_params),
                 ).fetchone()
                 if c_row is not None:
                     return True
