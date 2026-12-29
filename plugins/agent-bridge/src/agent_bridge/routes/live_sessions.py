@@ -170,7 +170,6 @@ async def register_live_session(
     Idempotent: a re-POST for the same ``session_id`` upserts the row and
     refreshes ``updated_at``, which is how the extension heartbeats liveness.
     """
-    # The guarded operation must finish rebinding even if the request disconnects.
     return await asyncio.shield(_register_and_rebind(body, request))
 
 
@@ -197,6 +196,7 @@ async def _register_with_fold_receipt(
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     producer_folds: list[ProducerFold] = []
+    store = getattr(request.app.state, "live_event_store", None)
     try:
         status = await asyncio.to_thread(
             register_live_session_fenced, db, body.session_id,
@@ -207,7 +207,8 @@ async def _register_with_fold_receipt(
             process_started_at=body.process_started_at,
             clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
             head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
-            producer_folds=producer_folds, preparing_fold=lambda fold: bf.preparing_fold(fold, ready),
+            producer_folds=producer_folds,
+            preparing_fold=(lambda fold: bf.preparing_fold(fold, ready)) if store is not None else None,
         )
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
@@ -232,7 +233,6 @@ async def _register_with_fold_receipt(
     row = db.get_live_session(body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
-    store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
         evidence = store.producer_turn_evidence
         for fold in producer_folds:
@@ -576,8 +576,8 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
-                db, selected, accepted_events, replay=replay, folding=bf.folding,
-                alias_only=ingress_session_id != session_id, held_live=held_live,
+                db, selected, accepted_events, replay=replay, folding=bf.folding, held_live=held_live,
+                alias_only=ingress_session_id != session_id, replay_complete=body.replay_complete is True,
             )
 
     ingested, accepted = _backfill.ingest(

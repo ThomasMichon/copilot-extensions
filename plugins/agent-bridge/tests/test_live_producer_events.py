@@ -278,7 +278,10 @@ def test_a_metadata_fold_releases_exact_held_batches_from_both_ids(tmp_db: Datab
     assert _rename(client, tmp_db, producer) == successor
     replay = client.post(
         f"{target}/events?replay=true",
-        json={"producer": producer, "events": [_event("assistant.turn_end", "replay-end", 160)]},
+        json={
+            "producer": producer, "replay_complete": True,
+            "events": [_event("assistant.turn_end", "replay-end", 160)],
+        },
     )
     assert replay.is_success and replay.json()["replay_accepted"] is True
     _send(client, successor, producer, _event("tool.execution_complete", "settle-a", 120, data=tool_a))
@@ -356,7 +359,9 @@ def test_fold_resolves_carried_idle_only_after_held_activity_settles(
         if completion != "replay":
             stamp = 300 if completion == "replay-newer" else None
             replay.append(_event("assistant.turn_start", "unconfirmed-next-turn", stamp))
-        response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": replay})
+        response = client.post(f"{target}/events?replay=true", json={
+            "producer": producer, "replay_complete": True, "events": replay,
+        })
         assert response.is_success and response.json()["replay_accepted"] is True
     else:
         app.state.history_backfill.release_expired(store, float("inf"))
@@ -381,6 +386,21 @@ def test_a_same_process_legacy_rename_carries_idle_without_qualifying_sdk_time(
     _send(client, successor, producer, _event("assistant.turn_start", "first-exact", 200))
     row = client.get(target).json()
     assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
+
+
+def test_a_same_process_fold_without_an_evidence_owner_preserves_durable_idle(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    assert client.post(f"{ROOT}/events", json={
+        "events": [_event("assistant.idle", "legacy-idle", 100)],
+    }).is_success
+    successor = "renamed-producer"
+    assert tmp_db.register_live_session(
+        successor, **producer, machine=_CLI_REGISTRATION["machine"], cwd=_CLI_REGISTRATION["cwd"],
+        worktree_id=_CLI_REGISTRATION["worktree_id"], repo=None, branch=None, role=None, now=time.time(),
+    ) == "live"
+    folded = tmp_db.get_live_session(SID)
+    assert folded is not None
+    assert (folded["session_id"], folded["turn_state"]) == (successor, "idle")
 
 
 def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Database) -> None:
@@ -602,6 +622,7 @@ def test_a_confirmed_rename_preserves_original_held_tools_after_replay(tmp_db: D
         f"{target}/events?replay=true",
         json={
             "producer": producer,
+            "replay_complete": True,
             "events": [_event("assistant.message", "replayed", 90)],
         },
     )
@@ -828,6 +849,7 @@ def test_backfill_folds_replay_before_held_live_uncertainty(tmp_db: Database) ->
         f"{ROOT}/events?replay=true",
         json={
             "producer": producer,
+            "replay_complete": True,
             "events": [
                 _event("assistant.message", "old", 180, data={"content": "replayed"}),
                 _event("assistant.turn_end", "ended", 200),
@@ -860,6 +882,7 @@ def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database)
         f"{ROOT}/events?replay=true",
         json={
             "producer": producer,
+            "replay_complete": True,
             "events": [start, _event("assistant.turn_end", "ended-at-same-stamp", 200)],
         },
     )
@@ -878,7 +901,7 @@ def test_held_live_activity_invalidates_old_idle_and_survives_exact_replay_overl
     assert held.is_success and held.json()["ingested"] == 0 and store.get(SID) is None
     assert client.get(ROOT).json()["turn_state"] != "idle"
     replay = client.post(
-        f"{ROOT}/events?replay=true", json={"producer": producer, "events": [start]},
+        f"{ROOT}/events?replay=true", json={"producer": producer, "replay_complete": True, "events": [start]},
     )
     assert replay.is_success and replay.json()["replay_accepted"] is True
     row = client.get(ROOT).json()
@@ -886,6 +909,32 @@ def test_held_live_activity_invalidates_old_idle_and_survives_exact_replay_overl
     log = store.get(SID)
     assert log is not None
     assert [e.data["text"] for e in log.snapshot_history()[1] if "text" in e.data] == ["exact-live-overlap"]
+
+
+@pytest.mark.parametrize("complete", [False, None])
+@pytest.mark.parametrize("previously_idle", [True, False])
+@pytest.mark.parametrize("with_end", [True, False])
+def test_incomplete_replay_cannot_assert_idle_with_an_unseen_open_tool(
+    tmp_db: Database, complete: bool | None, previously_idle: bool, with_end: bool,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    if previously_idle:
+        tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    _send(client, SID, producer, _event("assistant.idle", "held-idle", 200))
+    request: dict[str, Any] = {
+        "producer": producer,
+        "events": [_event("assistant.turn_end", "replay-end", 150)] if with_end else [],
+    }
+    if complete is not None:
+        request["replay_complete"] = complete
+    response = client.post(f"{ROOT}/events?replay=true", json=request)
+    assert response.is_success and response.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"], row["last_turn_completed_at"]) == (
+        None, 200, 150 if with_end else None,
+    )
+    _send(client, SID, producer, _event("assistant.idle", "later-idle", 210))
+    assert client.get(ROOT).json()["turn_state"] is None
 
 
 @pytest.mark.parametrize(
@@ -910,7 +959,8 @@ def test_an_older_held_tool_event_corrects_the_replay_projection(
         replay_events.clear()
     replay_events.append(_event("assistant.turn_end", "replay-end", 130))
     replay = client.post(
-        f"{ROOT}/events?replay=true", json={"producer": producer, "events": replay_events},
+        f"{ROOT}/events?replay=true",
+        json={"producer": producer, "replay_complete": True, "events": replay_events},
     )
     assert replay.is_success and replay.json()["replay_accepted"] is True
     row = client.get(ROOT).json()
@@ -930,7 +980,10 @@ def test_replay_does_not_replace_an_existing_live_projection(
     )
     replay = client.post(
         f"{ROOT}/events?replay=true",
-        json={"producer": producer, "events": [_event("assistant.turn_end", "prior-end", 130)]},
+        json={
+            "producer": producer, "replay_complete": True,
+            "events": [_event("assistant.turn_end", "prior-end", 130)],
+        },
     )
     assert replay.is_success and replay.json()["replay_accepted"] is True
     row = client.get(ROOT).json()
@@ -947,6 +1000,7 @@ def test_untimed_replay_tail_preserves_completion_without_establishing_idle(
         f"{ROOT}/events?replay=true",
         json={
             "producer": producer,
+            "replay_complete": True,
             "events": [
                 _event("assistant.turn_end", "previous-turn", 100),
                 _event("assistant.turn_start", "untimed-tail"),

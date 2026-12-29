@@ -33,6 +33,7 @@ async function load(selected, version = 50, {
   snapshot, send, muted = false, eventFailure, compatible = selected === "1" || driver || headed,
   historyReplay = false,
   historyResponse = { replay_accepted: true, ingested: 1 },
+  historyText, historySkippedBytes = 0, historyShortRead = false,
   autoPoll = true, initialSessionId = "native-a", inboxMessages,
   tokenInitiallyMissing = false,
   retainedReceipts, legacyAck, legacyPoll, legacyControls = [], modeSet, composeDriver = false,
@@ -220,13 +221,21 @@ async function load(selected, version = 50, {
     },
     "node:fs/promises": { open: async () => {
       if (!historyReplay) throw new Error("real transcript reads forbidden");
-      const transcript = JSON.stringify({
+      const transcript = historyText ?? (JSON.stringify({
         id: "history-one", type: "assistant.message", data: { content: "represented history" },
         timestamp: "2026-01-01T00:00:00.125Z",
-      }) + "\n";
+      }) + "\n");
       return {
-        stat: async () => ({ size: Buffer.byteLength(transcript) }),
-        read: async (buffer) => { buffer.write(transcript); },
+        stat: async () => ({ size: Buffer.byteLength(transcript) + historySkippedBytes }),
+        read: async (buffer, offset, length, start) => {
+          assert.equal(offset, 0);
+          assert.equal(length, buffer.length);
+          assert.equal(start, historySkippedBytes
+            ? Buffer.byteLength(transcript) + historySkippedBytes - delivery.REPLAY_MAX_BYTES : 0);
+          if (historySkippedBytes) buffer.fill(32);
+          const written = buffer.write(transcript);
+          return { bytesRead: historySkippedBytes ? length : written - Number(historyShortRead) };
+        },
         close: async () => {},
       };
     } },
@@ -690,12 +699,31 @@ test("actual retained activation reconstructs represented transcript without sen
   assert.equal(replay.body.events.length, 1);
   assert.equal(replay.body.events[0].id, "history-one");
   assert.equal(replay.body.events[0].timestamp, 1767225600.125);
+  assert.equal(replay.body.replay_complete, true);
   const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
   assert.equal(replay.body.producer.pid, registration.pid);
   assert.equal(replay.body.producer.process_started_at, registration.process_started_at);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
   assert.equal(f.calls.some((call) => call.route.endsWith("/begin")), false);
 });
+
+for (const [reason, options, count] of [
+  ["byte window", { historySkippedBytes: delivery.REPLAY_MAX_BYTES }, 1],
+  ["event window", {
+    historyText: Array.from({ length: delivery.REPLAY_MAX_EVENTS + 1 }, (_, i) =>
+      JSON.stringify({ id: `turn-${i}`, type: "assistant.turn_start" })).join("\n"),
+  }, delivery.REPLAY_MAX_EVENTS],
+  ["torn JSON line", { historyText: '{"type":"assistant.turn_end","id":"kept"}\n{"type":' }, 1],
+  ["short read", { historyShortRead: true }, 1],
+]) {
+  test(`actual retained replay declares incomplete ${reason}`, async () => {
+    const f = await load("1", 50, { historyReplay: true, ...options });
+    const replay = f.calls.find((call) => call.route.endsWith("/events?replay=true"));
+    assert.ok(replay, f.logs.join("\n"));
+    assert.equal(replay.body.replay_complete, false);
+    assert.equal(replay.body.events.length, count);
+  });
+}
 
 test("the real flusher sends the registration's producer and only SDK event times", async () => {
   const f = await load(undefined, 50);

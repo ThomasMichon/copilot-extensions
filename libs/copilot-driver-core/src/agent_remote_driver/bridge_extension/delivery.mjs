@@ -398,15 +398,21 @@ export function representedEvent(event) {
 }
 
 export function transcriptTail(text, types, maxEvents = REPLAY_MAX_EVENTS) {
+  return representedTranscript(text, types, maxEvents).events;
+}
+
+export function representedTranscript(text, types, maxEvents = REPLAY_MAX_EVENTS) {
   const out = [];
+  let complete = true;
   for (const line of String(text || "").split("\n")) {
     if (!line.trim()) continue;
     let ev;
-    try { ev = JSON.parse(line); } catch { continue; } // a torn first or last line
-    if (!ev || typeof ev.type !== "string" || !types.has(ev.type)) continue;
+    try { ev = JSON.parse(line); } catch { complete = false; continue; }
+    if (!ev || typeof ev.type !== "string") { complete = false; continue; }
+    if (!types.has(ev.type)) continue;
     out.push(representedEvent(ev));
   }
-  return out.slice(-maxEvents);
+  return { events: out.slice(-maxEvents), complete: complete && out.length <= maxEvents };
 }
 
 // Follow the conversation this extension serves. Its id comes from SESSION_ID

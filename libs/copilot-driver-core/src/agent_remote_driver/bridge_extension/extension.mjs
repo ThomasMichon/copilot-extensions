@@ -27,7 +27,7 @@ import { homedir } from "node:os";
 import {
   InFlightMessages, MainTurn, PendingInputNotice, REPLAY_MAX_BYTES, adoptSessionId, consumedMessageId,
   drainControls, drainInbox, isSubAgentEvent, representedEvent, serializedRegister,
-  transcriptTail,
+  representedTranscript,
 } from "./delivery.mjs";
 import { firstLoadThisSession } from "./announce.mjs";
 import { makeBridgeEndpoint, resolveBridgeConfigDir } from "./bridge-endpoint.mjs";
@@ -599,25 +599,27 @@ export async function activateBridgeExtension({
     const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
     const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
     const path = join(copilotHome, "session-state", sid, "events.jsonl");
-    let text;
+    let text, fullRead;
     const fh = await open(path, "r");
     try {
       const { size } = await fh.stat();
       const start = Math.max(0, size - REPLAY_MAX_BYTES);
       const buf = Buffer.alloc(size - start);
-      await fh.read(buf, 0, buf.length, start);
-      text = buf.toString("utf-8");
+      const { bytesRead } = await fh.read(buf, 0, buf.length, start);
+      text = buf.toString("utf-8", 0, bytesRead);
+      fullRead = start === 0 && bytesRead === buf.length;
     } finally {
       await fh.close();
     }
-    const events = transcriptTail(text, REPRESENT_TYPES);
+    const { events, complete } = representedTranscript(text, REPRESENT_TYPES);
+    const body = { events, producer, replay_complete: fullRead && complete };
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
     let ok;
     if (RETAINED_INBOX) {
-      const result = await retainedBridgeRequest("POST", route, { events, producer });
+      const result = await retainedBridgeRequest("POST", route, body);
       ok = result?.session_id === sid && result?.replay_accepted === true;
     } else {
-      ok = await bridgeFetch("POST", route, { events, producer });
+      ok = await bridgeFetch("POST", route, body);
     }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;

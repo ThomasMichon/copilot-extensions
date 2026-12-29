@@ -569,6 +569,7 @@ def register_live_session_atomic(
                     if worktree_id is not None:
                         folded = _fold_in_predecessor(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
+                            withhold_idle=preparing_fold is not None,
                         )
                         membership_changed = membership_changed or folded is not None
                     if claim_wt is not None:
@@ -620,7 +621,7 @@ class _FoldedPredecessor(NamedTuple):
 
 def _fold_in_predecessor(
     conn: Any, worktree_id: str, session_id: str, *, now: float,
-    existing_conversation: bool = False,
+    existing_conversation: bool = False, withhold_idle: bool = False,
 ) -> _FoldedPredecessor | None:
     """Move a CLI-mode session's handle and claim to ``session_id`` when the
     same process re-registers under a new conversation id (a resume). Runs
@@ -695,7 +696,7 @@ def _fold_in_predecessor(
     turn_state, last_activity_at = _newer_turn(predecessor, successor)
     before = ProducerPin.from_registration(dict(successor))
     prior = ProducerPin.from_registration(dict(predecessor), require_live=False)
-    proof = ProducerFold(prior, before, withheld_idle=turn_state == "idle") if (
+    proof = ProducerFold(prior, before, withheld_idle=withhold_idle and turn_state == "idle") if (
         prior is not None and before is not None
         and prior.pid == before.pid and prior.process_started_at == before.process_started_at
     ) else None

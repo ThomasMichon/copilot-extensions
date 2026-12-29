@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field, StrictInt, field_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
 
 
 class SdkEventIn(BaseModel):
@@ -32,6 +32,7 @@ class IngestLiveEventsRequest(BaseModel):
 
     events: list[SdkEventIn] = Field(default_factory=list)
     producer: SdkEventProducer | None = None
+    replay_complete: StrictBool | None = None
 
 
 class IngestLiveEventsResult(BaseModel):

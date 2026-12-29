@@ -263,13 +263,20 @@ class ProducerTurnEvidence:
         folding: Callable[[str], bool],
         alias_only: bool = False,
         held_live: dict[str, dict[str, Any]] | None = None,
+        replay_complete: bool = False,
     ) -> None:
-        if not accepted_events:
+        lost_history = replay and not replay_complete
+        if not accepted_events and not lost_history:
             return
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
             if alias_only and (previous is None or previous[0] != pin):
                 return
+            if lost_history:
+                row = db.get_live_session_exact(pin.session_id)
+                if row is None or not pin.matches(row):
+                    return
+                self._clear_idle(db, pin, row)
             if previous is not None:
                 evidence = (
                     replace(previous[1], tools=previous[1].tools.copy())
@@ -291,6 +298,10 @@ class ProducerTurnEvidence:
                 evidence = _TurnEvidence(
                     tools=ProducerTools(incomplete=self._might_have_skipped(pin))
                 )
+            if lost_history:
+                evidence.tools.incomplete = True
+                if evidence.projection is not None and evidence.projection.state == "idle":
+                    evidence.projection = replace(evidence.projection, state=None)
             state = None
             activity, completed = None, None
             observed, tools_changed = False, False
@@ -339,7 +350,7 @@ class ProducerTurnEvidence:
                 if kind == "assistant.turn_end":
                     completed = stamp
             if not observed:
-                if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
+                if (tools_changed or lost_history) and pin.matches(db.get_live_session_exact(pin.session_id)):
                     if not alias_only and not replay and not evidence.awaiting_drain:
                         self._reproject(db, pin, evidence)
                     self._remember(pin, evidence)

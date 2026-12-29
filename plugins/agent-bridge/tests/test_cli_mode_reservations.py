@@ -1047,7 +1047,7 @@ def test_a_concurrent_deregister_cannot_split_a_rollover(
 
     def race(
         conn: sqlite3.Connection, worktree_id: str, session_id: str, *,
-        now: float, existing_conversation: bool = False,
+        now: float, existing_conversation: bool = False, withhold_idle: bool = False,
     ) -> db_live_session_aliases._FoldedPredecessor | None:
         assert (worktree_id, session_id) == ("wt-R", "resumed")
         assert conn.in_transaction
@@ -1061,7 +1061,8 @@ def test_a_concurrent_deregister_cannot_split_a_rollover(
         finally:
             other.close()
         competed.append(session_id)
-        return fold(conn, worktree_id, session_id, now=now, existing_conversation=existing_conversation)
+        return fold(conn, worktree_id, session_id, now=now, existing_conversation=existing_conversation,
+                    withhold_idle=withhold_idle)
 
     with monkeypatch.context() as scoped:
         scoped.setattr(db_live_session_aliases, "_fold_in_predecessor", race)
