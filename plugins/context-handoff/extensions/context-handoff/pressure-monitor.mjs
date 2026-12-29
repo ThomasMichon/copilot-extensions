@@ -51,10 +51,59 @@ import {
 
 const FORCE_TIER_SYNC_ARM_TIMEOUT_MS = 15000;
 const FORCE_TIER_SYNC_START_GRACE_MS = 2000;
+const MODEL_RPC_TIMEOUT_MS = 1000;
 const INVALID_CONFIG_PREFIX = /^Invalid context-handoff config; using defaults \([^)]*\): /;
 const MANUAL_ONLY_PRESSURE_GUIDANCE =
   "Save durable state or write a checkpoint if helpful, then keep working in the same session. " +
   "Mode manual-only does not start a successor; host auto-compaction at ~80% remains the fallback.";
+
+function cleanString(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function isSubagentEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  if (cleanString(event.agentId) !== null) return true;
+  const d = event.data;
+  if (!d || typeof d !== "object") return false;
+  return Boolean(
+    cleanString(d.agentId) ||
+    cleanString(d.subagentId) ||
+    cleanString(d.parentToolCallId),
+  );
+}
+
+function extractEventModel(data) {
+  if (!data || typeof data !== "object") return null;
+  return cleanString(data.newModel) ??
+    cleanString(data.selectedModel) ??
+    cleanString(data.modelId) ??
+    cleanString(data.model);
+}
+
+function extractEventContextTier(data) {
+  if (!data || typeof data !== "object") return null;
+  return cleanString(data.newContextTier) ?? cleanString(data.contextTier);
+}
+
+function extractPreviousModel(data) {
+  if (!data || typeof data !== "object") return null;
+  return cleanString(data.previousModel);
+}
+
+function extractPreviousContextTier(data) {
+  if (!data || typeof data !== "object") return null;
+  return cleanString(data.previousContextTier);
+}
+
+function liveModelDiffersFrom(liveModel, expectedModel, expectedTier) {
+  if (!liveModel) return false;
+  const modelMismatch = Boolean(liveModel.modelId && expectedModel && liveModel.modelId !== expectedModel);
+  const tierMismatch = Boolean(liveModel.contextTier && expectedTier && liveModel.contextTier !== expectedTier);
+  return modelMismatch || tierMismatch;
+}
 
 export function createPressureMonitor({
   state,
@@ -83,7 +132,15 @@ export function createPressureMonitor({
   let nativeObserver = null;
   let nativeDeferralNoticeShown = false;
   let pendingNudge = null;
-  let latestUsageEvent = null;
+  let softDelivered = false;
+  let hardDelivered = false;
+  let latestCandidateSample = null;
+  let latestAcceptedSample = null;
+  let nextSampleId = 0;
+  let committedSampleId = 0;
+  let activeModel = null;
+  let activeContextTier = null;
+  let awaitingPostSwitchAccounting = null;
   let usageRetryTimer = null;
   let fusionNudgeAttempt = null;
 
@@ -137,11 +194,11 @@ export function createPressureMonitor({
     return sessionOverride;
   }
 
-  function currentEffectiveThresholds() {
+  function currentEffectiveThresholds(tokenLimit = knownTokenLimit()) {
     const effective = effectiveThresholds(
       handoffConfig.thresholds,
       currentOverride(),
-      knownTokenLimit(),
+      tokenLimit,
     );
     if (effective.warning) {
       warnOnce(`override-warning:${effective.warning}`, `[Context Handoff] ${effective.warning}`);
@@ -203,6 +260,156 @@ export function createPressureMonitor({
     return observation;
   }
 
+  function evaluatePressure(currentTokens, tokenLimit, { warn = false } = {}) {
+    const candidateLimit = Number.isFinite(tokenLimit) && tokenLimit > 0 ? tokenLimit : null;
+    try {
+      return contextPressure(currentTokens, tokenLimit, currentEffectiveThresholds(candidateLimit));
+    } catch (error) {
+      if (warn) {
+        const message = error instanceof Error ? error.message : String(error);
+        warnOnce(
+          "invalid-thresholds",
+          "[Context Handoff] Invalid configured or session-override thresholds for this " +
+          `token window; using defaults for automatic pressure handling instead: ${message}`,
+        );
+      }
+      return contextPressure(currentTokens, tokenLimit);
+    }
+  }
+
+  async function readCurrentModelSnapshot() {
+    const session = getSession();
+    const getCurrent = session?.rpc?.model?.getCurrent;
+    if (typeof getCurrent !== "function") return null;
+    let timer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => getCurrent.call(session.rpc.model)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("model-observation-timeout")), MODEL_RPC_TIMEOUT_MS);
+        }),
+      ]);
+      if (!result || typeof result !== "object") return null;
+      const modelId = cleanString(result.modelId) ?? cleanString(result.model);
+      const contextTier = cleanString(result.contextTier);
+      if (!modelId && !contextTier) return null;
+      return { modelId, contextTier };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function hasRecordedUsage() {
+    return Boolean(
+      latestCandidateSample ||
+      latestAcceptedSample ||
+      pendingNudge ||
+      state.tokenLimit > 0 ||
+      state.currentTokens > 0,
+    );
+  }
+
+  function matchesPostSwitchFreshness(eventModel, eventTier) {
+    if (!awaitingPostSwitchAccounting) return true;
+    if (eventModel && activeModel && eventModel !== activeModel) return false;
+    if (eventTier && activeContextTier && eventTier !== activeContextTier) return false;
+    const { changedModel, changedTier } = awaitingPostSwitchAccounting;
+    if (changedModel && (!eventModel || (activeModel && eventModel !== activeModel))) return false;
+    if (changedTier && (!eventTier || (activeContextTier && eventTier !== activeContextTier))) return false;
+    return Boolean(eventModel || eventTier);
+  }
+
+  function invalidateUsageForModelSwitch(nextModel, nextTier, { modelChanged = null, tierChanged = null } = {}) {
+    const resolvedModelChanged = modelChanged ?? Boolean(nextModel && nextModel !== activeModel);
+    const resolvedTierChanged = tierChanged ?? Boolean(nextTier && nextTier !== activeContextTier);
+    const previousLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
+    if (state.tokenLimit > 0) previousLimits.add(state.tokenLimit);
+    if (latestCandidateSample?.event?.data?.tokenLimit > 0) {
+      previousLimits.add(latestCandidateSample.event.data.tokenLimit);
+    }
+    const nextChangedModel = Boolean(awaitingPostSwitchAccounting?.changedModel || resolvedModelChanged);
+    const nextChangedTier = Boolean(awaitingPostSwitchAccounting?.changedTier || resolvedTierChanged);
+    if (nextModel) activeModel = nextModel;
+    if (nextTier) {
+      activeContextTier = nextTier;
+    } else if (resolvedModelChanged) {
+      activeContextTier = null;
+    }
+
+    state.windowRevision++;
+    committedSampleId = ++nextSampleId;
+    latestCandidateSample = null;
+    latestAcceptedSample = null;
+    clearTimeout(usageRetryTimer);
+    usageRetryTimer = null;
+    pendingNudge = null;
+    awaitingPostSwitchAccounting = {
+      previousTokenLimits: previousLimits,
+      changedModel: nextChangedModel || !nextChangedTier,
+      changedTier: nextChangedTier,
+    };
+
+    if (!state.handoffGenerated && !state.forceTriggered) {
+      state.softReminderSent = false;
+      state.hardReminderSent = false;
+      state.softLogShown = false;
+      state.hardLogShown = false;
+      softDelivered = false;
+      hardDelivered = false;
+    }
+
+    state.currentTokens = 0;
+    state.tokenLimit = 0;
+    state.conversationTokens = 0;
+    state.systemTokens = 0;
+    state.toolDefinitionsTokens = 0;
+    state.messagesLength = 0;
+    state.lastUtilization = 0;
+    state.nativeContext = null;
+    state.fusionPhaseUsage = null;
+    state.fusionNudgeSent = false;
+    fusionNudgeAttempt = null;
+    clearWarnings();
+    nativeObserver?.invalidate();
+    persistState();
+  }
+
+  function applyModelTransition({
+    nextModel = null,
+    nextTier = null,
+    previousModel = null,
+    previousTier = null,
+    explicitSwitch = false,
+  }) {
+    const modelChanged = activeModel !== null
+      ? Boolean(nextModel && nextModel !== activeModel)
+      : Boolean(
+        nextModel && (
+          (previousModel && nextModel !== previousModel) ||
+          (!previousModel && explicitSwitch && hasRecordedUsage())
+        ),
+      );
+    const tierChanged = activeContextTier !== null
+      ? Boolean(nextTier && nextTier !== activeContextTier)
+      : Boolean(
+        nextTier && (
+          (previousTier && nextTier !== previousTier) ||
+          (!previousTier && explicitSwitch && hasRecordedUsage() && (!activeModel || nextTier !== "default"))
+        ),
+      );
+
+    if (modelChanged || tierChanged) {
+      invalidateUsageForModelSwitch(nextModel, nextTier, { modelChanged, tierChanged });
+      return true;
+    }
+
+    if (nextModel && !activeModel) activeModel = nextModel;
+    if (nextTier && !activeContextTier) activeContextTier = nextTier;
+    return false;
+  }
+
   function rearmReminder(level, { logs = false } = {}) {
     if (level === "hard") {
       state.hardReminderSent = false;
@@ -214,7 +421,12 @@ export function createPressureMonitor({
 
   function dropPendingNudge() {
     if (!pendingNudge) return;
-    rearmReminder(pendingNudge);
+    if (pendingNudge === "hard") {
+      state.hardReminderSent = false;
+      if (!softDelivered) state.softReminderSent = false;
+    } else if (!softDelivered) {
+      state.softReminderSent = false;
+    }
     pendingNudge = null;
   }
 
@@ -224,38 +436,40 @@ export function createPressureMonitor({
       dropPendingNudge();
       return;
     }
-    let pressure;
-    try {
-      pressure = contextPressure(state.currentTokens, state.tokenLimit, currentEffectiveThresholds());
-    } catch {
-      return;
-    }
+    const pressure = evaluatePressure(state.currentTokens, state.tokenLimit);
     if (pendingNudge === "hard" && !pressure.hard) {
       state.hardReminderSent = false;
       state.hardLogShown = false;
-      pendingNudge = "soft";
+      if (pressure.soft && !softDelivered) {
+        pendingNudge = "soft";
+      } else {
+        if (!pressure.soft) {
+          rearmReminder("soft", { logs: true });
+          softDelivered = false;
+        }
+        pendingNudge = null;
+      }
+      return;
     }
     if (pendingNudge === "soft" && !pressure.soft) {
       rearmReminder("soft", { logs: true });
+      softDelivered = false;
       pendingNudge = null;
     }
   }
 
   function rearmTiersAboveUsage() {
     if (state.handoffGenerated) return;
-    let pressure;
-    try {
-      pressure = contextPressure(state.currentTokens, state.tokenLimit, currentEffectiveThresholds());
-    } catch {
-      return;
-    }
+    const pressure = evaluatePressure(state.currentTokens, state.tokenLimit);
     if (!pressure.soft) {
       state.softReminderSent = false;
       state.softLogShown = false;
+      softDelivered = false;
     }
     if (!pressure.hard) {
       state.hardReminderSent = false;
       state.hardLogShown = false;
+      hardDelivered = false;
     }
   }
 
@@ -271,11 +485,12 @@ export function createPressureMonitor({
   }
 
   function retryLatestUsage() {
-    if (usageRetryTimer || !latestUsageEvent) return;
+    if (usageRetryTimer || !latestCandidateSample) return;
     usageRetryTimer = setTimeout(() => {
       usageRetryTimer = null;
-      if (!latestUsageEvent) return;
-      handleUsage(latestUsageEvent).catch((error) =>
+      const sample = latestCandidateSample;
+      if (!sample) return;
+      handleUsage(sample.event, { retrySample: sample }).catch((error) =>
         warnOnce("usage-reeval-failed", `[Context Handoff] Usage re-evaluation failed: ${error.message}`));
     }, 50);
   }
@@ -516,10 +731,11 @@ export function createPressureMonitor({
     }
   }
 
-  async function handleUsage(event) {
-    if (event.agentId) return;
-    const revision = state.windowRevision;
-    const d = event.data;
+  function commitSampleState(sample, d, { tokenLimitChanged }) {
+    committedSampleId = sample.id;
+    latestCandidateSample = sample;
+    latestAcceptedSample = sample;
+    awaitingPostSwitchAccounting = null;
     state.currentTokens = d.currentTokens;
     state.tokenLimit = d.tokenLimit;
     state.conversationTokens = d.conversationTokens ?? 0;
@@ -527,38 +743,182 @@ export function createPressureMonitor({
     state.toolDefinitionsTokens = d.toolDefinitionsTokens ?? 0;
     state.messagesLength = d.messagesLength;
     state.lastUtilization = d.tokenLimit > 0 ? d.currentTokens / d.tokenLimit : 0;
-    const usage = formatContextUsage(d.currentTokens, d.tokenLimit);
-    await refreshConfig();
-    if (!automaticPressureHandlingEnabled(handoffConfig.mode)) {
-      persistState();
+    if (tokenLimitChanged) {
+      rearmTiersAboveUsage();
+    }
+    revalidatePendingNudge();
+  }
+
+  async function handleUsage(event, { retrySample = null } = {}) {
+    if (isSubagentEvent(event)) return;
+    const d = event.data;
+    if (!d || typeof d !== "object") return;
+
+    const eventModel = extractEventModel(d);
+    const eventTier = extractEventContextTier(d);
+    const hasModelRpc = typeof getSession()?.rpc?.model?.getCurrent === "function";
+
+    if (!retrySample && awaitingPostSwitchAccounting) {
+      const explicitMatchesActive = matchesPostSwitchFreshness(eventModel, eventTier);
+      const limitChangedFromPreSwitch =
+        awaitingPostSwitchAccounting.previousTokenLimits.size > 0 &&
+        Number.isFinite(d.tokenLimit) &&
+        d.tokenLimit > 0 &&
+        !awaitingPostSwitchAccounting.previousTokenLimits.has(d.tokenLimit);
+      if (!explicitMatchesActive && !limitChangedFromPreSwitch) {
+        return;
+      }
+    }
+
+    const explicitConflictsWithActive = Boolean(
+      (eventModel && activeModel && eventModel !== activeModel) ||
+      (eventTier && activeContextTier && eventTier !== activeContextTier),
+    );
+    if (explicitConflictsWithActive && !hasModelRpc) {
       return;
     }
-    if (currentOverride().paused) {
+
+    const initialModel = activeModel;
+    const initialTier = activeContextTier;
+    const sample = retrySample ?? {
+      id: ++nextSampleId,
+      event,
+      model: eventModel ?? activeModel,
+      contextTier: eventTier ?? activeContextTier,
+      explicitModel: eventModel,
+      explicitTier: eventTier,
+    };
+
+    if (!retrySample && !explicitConflictsWithActive) {
+      latestCandidateSample = sample;
+    }
+
+    let revision = state.windowRevision;
+    const fenceStillCurrent = (settings = null) => {
+      if (revision !== state.windowRevision) return false;
+      if (settings !== null && settings !== liveSettingsRevision) return false;
+      if (latestCandidateSample && sample.id < latestCandidateSample.id) return false;
+      if (retrySample) {
+        return latestCandidateSample?.id === retrySample.id && retrySample.id >= committedSampleId;
+      }
+      return sample.id >= committedSampleId;
+    };
+
+    await refreshConfig();
+    if (!fenceStillCurrent()) return;
+
+    const settings = liveSettingsRevision;
+    const liveModel = await readCurrentModelSnapshot();
+    if (!fenceStillCurrent(settings)) return;
+
+    // Reconcile sample provenance against live RPC model state before committing.
+    if (sample.explicitModel || sample.explicitTier) {
+      const modelConflicts = Boolean(sample.explicitModel && activeModel && sample.explicitModel !== activeModel);
+      const tierConflicts = Boolean(sample.explicitTier && activeContextTier && sample.explicitTier !== activeContextTier);
+      if (modelConflicts && liveModel?.modelId !== sample.explicitModel) {
+        if (liveModelDiffersFrom(liveModel, activeModel, activeContextTier)) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        }
+        return;
+      }
+      if (tierConflicts && liveModel?.contextTier !== sample.explicitTier) {
+        if (liveModelDiffersFrom(liveModel, activeModel, activeContextTier)) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        }
+        return;
+      }
+      if (liveModel) {
+        const disagreesWithLive = Boolean(
+          (sample.explicitModel && liveModel.modelId && sample.explicitModel !== liveModel.modelId) ||
+          (sample.explicitTier && liveModel.contextTier && sample.explicitTier !== liveModel.contextTier),
+        );
+        if (disagreesWithLive) {
+          invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+          return;
+        }
+      }
+      const nextModel = sample.explicitModel ?? liveModel?.modelId ?? null;
+      const nextTier = sample.explicitTier ?? liveModel?.contextTier ?? null;
+      const preTransitionLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
+      if (state.tokenLimit > 0) preTransitionLimits.add(state.tokenLimit);
+      const transitioned = applyModelTransition({
+        nextModel,
+        nextTier,
+        explicitSwitch: false,
+      });
+      if (transitioned) {
+        const freshnessMatched = matchesPostSwitchFreshness(sample.explicitModel, sample.explicitTier);
+        const limitChanged =
+          preTransitionLimits.size > 0 &&
+          Number.isFinite(d.tokenLimit) &&
+          d.tokenLimit > 0 &&
+          !preTransitionLimits.has(d.tokenLimit);
+        if (!freshnessMatched && !limitChanged) {
+          return;
+        }
+        revision = state.windowRevision;
+        sample.id = ++nextSampleId;
+        latestCandidateSample = sample;
+      }
+      sample.model = activeModel;
+      sample.contextTier = activeContextTier;
+    } else if (retrySample) {
+      if (liveModelDiffersFrom(liveModel, retrySample.model ?? activeModel, retrySample.contextTier ?? activeContextTier)) {
+        invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        return;
+      }
+      if (liveModel) {
+        if (!activeModel && liveModel.modelId) activeModel = liveModel.modelId;
+        if (!activeContextTier && liveModel.contextTier) activeContextTier = liveModel.contextTier;
+        sample.model = activeModel;
+        sample.contextTier = activeContextTier;
+      }
+    } else if (liveModelDiffersFrom(liveModel, initialModel, initialTier)) {
+      const prevLimit = state.tokenLimit > 0 ? state.tokenLimit : null;
+      const limitChanged = prevLimit !== null && Number.isFinite(d.tokenLimit) && d.tokenLimit > 0 && d.tokenLimit !== prevLimit;
+      invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+      if (!limitChanged) {
+        return;
+      }
+      revision = state.windowRevision;
+      sample.id = ++nextSampleId;
+      sample.model = activeModel;
+      sample.contextTier = activeContextTier;
+      latestCandidateSample = sample;
+    } else if (liveModel) {
+      if (!activeModel && liveModel.modelId) activeModel = liveModel.modelId;
+      if (!activeContextTier && liveModel.contextTier) activeContextTier = liveModel.contextTier;
+      sample.model = activeModel;
+      sample.contextTier = activeContextTier;
+    }
+
+    const prevTokenLimit = state.tokenLimit;
+    const tokenLimitChanged = prevTokenLimit > 0 && d.tokenLimit > 0 && d.tokenLimit !== prevTokenLimit;
+
+    if (!automaticPressureHandlingEnabled(handoffConfig.mode)) {
+      commitSampleState(sample, d, { tokenLimitChanged });
       dropPendingNudge();
       persistState();
       return;
     }
-    const settings = liveSettingsRevision;
+    if (currentOverride().paused) {
+      commitSampleState(sample, d, { tokenLimitChanged });
+      dropPendingNudge();
+      persistState();
+      return;
+    }
+
     const observation = await observeNativeContext();
-    if (revision !== state.windowRevision || settings !== liveSettingsRevision) return;
+    if (!fenceStillCurrent(settings)) return;
     if (nativePressureDeferred(observation, handoffConfig.nativePressure)) {
+      commitSampleState(sample, d, { tokenLimitChanged });
       deferNativePressure();
       persistState();
       return;
     }
 
-    let pressure;
-    try {
-      pressure = contextPressure(d.currentTokens, d.tokenLimit, currentEffectiveThresholds());
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      warnOnce(
-        "invalid-thresholds",
-        "[Context Handoff] Invalid configured or session-override thresholds for this " +
-        `token window; using defaults for automatic pressure handling instead: ${message}`,
-      );
-      pressure = contextPressure(d.currentTokens, d.tokenLimit);
-    }
+    const usage = formatContextUsage(d.currentTokens, d.tokenLimit);
+    const pressure = evaluatePressure(d.currentTokens, d.tokenLimit, { warn: true });
 
     if (
       automaticHandoffEnabled(handoffConfig.mode) &&
@@ -568,8 +928,21 @@ export function createPressureMonitor({
       !state.handoffGenerated
     ) {
       const currentObservation = await observeNativeContext(true);
-      if (revision !== state.windowRevision || settings !== liveSettingsRevision) return;
+      if (!fenceStillCurrent(settings)) return;
+      const forceLiveModel = await readCurrentModelSnapshot();
+      if (!fenceStillCurrent(settings)) return;
+      if (liveModelDiffersFrom(forceLiveModel, sample.model ?? activeModel, sample.contextTier ?? activeContextTier)) {
+        invalidateUsageForModelSwitch(forceLiveModel.modelId, forceLiveModel.contextTier);
+        return;
+      }
       if (state.forceTriggered || state.handoffGenerated) return;
+      if (!automaticHandoffEnabled(handoffConfig.mode) || currentOverride().paused) {
+        commitSampleState(sample, d, { tokenLimitChanged });
+        dropPendingNudge();
+        persistState();
+        return;
+      }
+      commitSampleState(sample, d, { tokenLimitChanged });
       if (currentObservation.native) {
         if (nativePressureDeferred(currentObservation, handoffConfig.nativePressure)) {
           deferNativePressure();
@@ -598,7 +971,11 @@ export function createPressureMonitor({
       );
       autoForceHandoff(state.sessionId, state.cwd || process.cwd()).catch((error) =>
         log(`[Context Handoff] Force-tier handler threw: ${error.message}`, { level: "error" }));
+      persistState();
+      return;
     }
+
+    commitSampleState(sample, d, { tokenLimitChanged });
 
     if (pressure.hard && !state.hardReminderSent && !state.handoffGenerated) {
       state.hardReminderSent = true;
@@ -663,21 +1040,74 @@ export function createPressureMonitor({
       }
     });
 
+    // Non-blocking initial model seed when the host exposes model.getCurrent().
+    const initialRevision = state.windowRevision;
+    void readCurrentModelSnapshot().then((snapshot) => {
+      if (!snapshot || initialRevision !== state.windowRevision) return;
+      if (!activeModel && snapshot.modelId) activeModel = snapshot.modelId;
+      if (!activeContextTier && snapshot.contextTier) activeContextTier = snapshot.contextTier;
+    });
+
+    const reconcileLifecycleModel = (event) => {
+      if (isSubagentEvent(event)) return;
+      const d = event.data;
+      if (!d || typeof d !== "object") return;
+      applyModelTransition({
+        nextModel: extractEventModel(d),
+        nextTier: extractEventContextTier(d),
+        explicitSwitch: false,
+      });
+    };
+    session.on("session.start", reconcileLifecycleModel);
+    session.on("session.resume", reconcileLifecycleModel);
+
+    session.on("session.model_change", (event) => {
+      if (isSubagentEvent(event)) return;
+      const d = event.data;
+      if (!d || typeof d !== "object") return;
+      if (cleanString(d.source) === "agent") return;
+      applyModelTransition({
+        nextModel: extractEventModel(d),
+        nextTier: extractEventContextTier(d),
+        previousModel: extractPreviousModel(d),
+        previousTier: extractPreviousContextTier(d),
+        explicitSwitch: true,
+      });
+    });
+
+    const clearPostSwitchGate = (event) => {
+      if (isSubagentEvent(event)) return;
+      awaitingPostSwitchAccounting = null;
+    };
+    session.on("user.message", clearPostSwitchGate);
+    session.on("assistant.turn_start", clearPostSwitchGate);
+    session.on("model.call_start", clearPostSwitchGate);
+
     session.on("session.idle", async (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
       const settingsBeforeRefresh = liveSettingsRevision;
       await refreshConfig();
-      if (settingsBeforeRefresh !== liveSettingsRevision && latestUsageEvent) {
+      if (settingsBeforeRefresh !== liveSettingsRevision && latestCandidateSample) {
         clearTimeout(usageRetryTimer);
         usageRetryTimer = null;
         const reloadRevision = state.windowRevision;
-        await handleUsage(latestUsageEvent);
-        if (reloadRevision !== state.windowRevision || state.forceTriggered) {
+        const reloadSample = latestCandidateSample;
+        await handleUsage(reloadSample.event, { retrySample: reloadSample });
+        if (reloadRevision !== state.windowRevision) {
+          return;
+        }
+        if (state.forceTriggered) {
           pendingNudge = null;
           return;
         }
       }
       if (!pendingNudge) return;
+      if (
+        latestCandidateSample &&
+        (!latestAcceptedSample || latestCandidateSample.id > latestAcceptedSample.id)
+      ) {
+        return;
+      }
       revalidatePendingNudge();
       if (!pendingNudge) return;
       if (currentOverride().paused) {
@@ -686,9 +1116,24 @@ export function createPressureMonitor({
       }
       const revision = state.windowRevision;
       const settings = liveSettingsRevision;
+      const sampleAtStart = latestAcceptedSample;
+      const candidateAtStart = latestCandidateSample;
       const observation = await observeNativeContext(true);
-      if (revision !== state.windowRevision || settings !== liveSettingsRevision) return;
       await handoffConfigPromise;
+      const liveModel = await readCurrentModelSnapshot();
+      if (
+        revision !== state.windowRevision ||
+        settings !== liveSettingsRevision ||
+        latestAcceptedSample?.id !== sampleAtStart?.id ||
+        latestCandidateSample?.id !== candidateAtStart?.id ||
+        (latestCandidateSample && (!latestAcceptedSample || latestCandidateSample.id > latestAcceptedSample.id))
+      ) {
+        return;
+      }
+      if (liveModelDiffersFrom(liveModel, sampleAtStart?.model ?? activeModel, sampleAtStart?.contextTier ?? activeContextTier)) {
+        invalidateUsageForModelSwitch(liveModel.modelId, liveModel.contextTier);
+        return;
+      }
       if (nativePressureDeferred(observation, handoffConfig.nativePressure)) {
         deferNativePressure();
         return;
@@ -697,6 +1142,12 @@ export function createPressureMonitor({
       if (!pendingNudge || state.handoffGenerated || currentOverride().paused) return;
       const level = pendingNudge;
       pendingNudge = null;
+      if (level === "hard") {
+        hardDelivered = true;
+        softDelivered = true;
+      } else {
+        softDelivered = true;
+      }
       const usage = formatContextUsage(state.currentTokens, state.tokenLimit);
       const msg = observation.native
         ? nativePressurePrompt(usage, level, observation)
@@ -715,14 +1166,23 @@ export function createPressureMonitor({
     });
 
     session.on("session.usage_info", async (event) => {
-      if (event.agentId) return;
-      latestUsageEvent = event;
+      if (isSubagentEvent(event)) return;
       await handleUsage(event);
     });
 
     session.on("assistant.usage", async (event) => {
-      if (event.agentId) return;
-      const usage = fusionPhaseUsage(event.data);
+      if (isSubagentEvent(event)) return;
+      const d = event.data;
+      const usage = fusionPhaseUsage(d);
+      if (awaitingPostSwitchAccounting) {
+        if (usage) return;
+        const callModel = extractEventModel(d);
+        const callTier = extractEventContextTier(d);
+        if (matchesPostSwitchFreshness(callModel, callTier)) {
+          awaitingPostSwitchAccounting = null;
+        }
+        return;
+      }
       if (!usage) return;
       const revision = state.windowRevision;
       state.fusionPhaseUsage = usage;
@@ -782,7 +1242,7 @@ export function createPressureMonitor({
     });
 
     session.on("session.compaction_start", (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
       log(
         `[Context Handoff] Compaction starting. ` +
         `Conversation tokens: ${event.data.conversationTokens?.toLocaleString() ?? "?"}, ` +
@@ -792,17 +1252,22 @@ export function createPressureMonitor({
     });
 
     session.on("session.compaction_complete", (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
       const d = event.data;
       if (!d.success) return;
       state.softReminderSent = false;
       state.hardReminderSent = false;
       state.softLogShown = false;
       state.hardLogShown = false;
+      softDelivered = false;
+      hardDelivered = false;
       state.blockMutatingTools = false;
       pendingNudge = null;
       state.windowRevision++;
-      latestUsageEvent = null;
+      committedSampleId = ++nextSampleId;
+      latestCandidateSample = null;
+      latestAcceptedSample = null;
+      awaitingPostSwitchAccounting = null;
       clearTimeout(usageRetryTimer);
       usageRetryTimer = null;
       clearWarnings();
@@ -819,9 +1284,12 @@ export function createPressureMonitor({
     });
 
     session.on("session.context_cleared", (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
       state.windowRevision++;
-      latestUsageEvent = null;
+      committedSampleId = ++nextSampleId;
+      latestCandidateSample = null;
+      latestAcceptedSample = null;
+      awaitingPostSwitchAccounting = null;
       clearTimeout(usageRetryTimer);
       usageRetryTimer = null;
       clearWarnings();
@@ -830,6 +1298,8 @@ export function createPressureMonitor({
       state.hardReminderSent = false;
       state.softLogShown = false;
       state.hardLogShown = false;
+      softDelivered = false;
+      hardDelivered = false;
       state.handoffGenerated = false;
       state.forceTriggered = false;
       state.blockMutatingTools = false;
@@ -848,7 +1318,13 @@ export function createPressureMonitor({
     });
 
     session.on("session.tools_updated", (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
+      const transitioned = applyModelTransition({
+        nextModel: extractEventModel(event.data),
+        nextTier: extractEventContextTier(event.data),
+        explicitSwitch: true,
+      });
+      if (transitioned) return;
       state.windowRevision++;
       clearWarnings();
       nativeObserver.invalidate();
@@ -856,7 +1332,7 @@ export function createPressureMonitor({
     });
 
     session.on("session.context_changed", (event) => {
-      if (event.agentId) return;
+      if (isSubagentEvent(event)) return;
       if (event.data?.cwd) state.cwd = event.data.cwd;
       state.windowRevision++;
       clearWarnings();
