@@ -276,11 +276,11 @@ def resolve_bind_host(
         return _nat_bind_host(status, ip)
 
     path = wslconfig_path if wslconfig_path is not None else _default_wslconfig_path(env)
-    mode = _read_wslconfig_mode(path) if path is not None else None
-    if mode == "mirrored":
+    configured_mode = _read_wslconfig_mode(path) if path is not None else None
+    if configured_mode == "mirrored":
         return "127.0.0.1"
     status, ip = _query_vethernet_wsl(env, timeout=probe_timeout)
-    if mode != "nat" and status == "absent":
+    if configured_mode != "nat" and status == "absent":
         return "127.0.0.1"
     return _nat_bind_host(status, ip)
 
