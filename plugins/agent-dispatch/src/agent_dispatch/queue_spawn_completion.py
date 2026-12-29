@@ -9,6 +9,21 @@ from .queue_records import SpawnReservation, SpawnState, Status, TaskError
 from .queue_spawn_cooling import SpawnCoolingMixin, require_no_cooling
 
 
+def require_script_scope_revision(
+    handle: str | None, row: sqlite3.Row, revision: int, complete: bool | None,
+) -> None:
+    if handle is None or not handle.startswith("script-body:"):
+        return
+    from .spawn_script_body import _scope_binding
+
+    scope = _scope_binding(handle)
+    if scope is not None and (
+        scope.get("reservation") != row["key"] or scope.get("task") != row["task_id"]
+        or scope.get("revision") != revision or complete is not None
+    ):
+        raise TaskError("script scope requires the exact unpublished startup revision")
+
+
 class SpawnCompletionMixin(SpawnCoolingMixin):
     def fence_spawn_startup(
         self, key: str, *, startup_revision: int, now: float | None = None,

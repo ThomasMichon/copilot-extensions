@@ -99,8 +99,11 @@ registration hold ledger can move a visible link, the migration verifies and
 commits that publication so a later restore need not reuse its old inode. At boot, a
 named unit waits with bounded backoff only for a proven finite hold and
 revalidates its profile, runtime and native unit before accepting work.
-Script-backed workers run in their own proven systemd user scopes; an
-unconfirmed launch retains its reservation rather than being replayed.
+Script-backed workers require a unified cgroup v2 mount and run in their own
+systemd user scopes. An unconfirmed launch retains its reservation rather than
+being replayed. A legacy Dispatch reader cannot settle these scoped handles, so
+rollback keeps the application selected until its supervisor finishes retiring
+the scoped attempts. Re-run the rollback plan after they have settled.
 
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not

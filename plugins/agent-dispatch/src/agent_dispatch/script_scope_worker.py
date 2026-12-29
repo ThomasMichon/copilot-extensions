@@ -29,6 +29,16 @@ def _cgroup(pid: int) -> str:
     return paths[0]
 
 
+def require_unified_cgroup() -> None:
+    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        raise ValueError("script worker requires a unified cgroup v2 mount")
+    _cgroup(os.getpid())
+
+
+def _cgroup_namespace() -> int:
+    return Path("/proc/self/ns/cgroup").stat().st_ino
+
+
 def _directory(task_file: Path) -> Path:
     if sys.platform != "linux":
         raise ValueError("native script receipt requires Linux")
@@ -81,6 +91,13 @@ def verdict(task_file: Path, binding: dict[str, Any]) -> str:
             return "gone"
         entry = _receipt(task_file, binding)
         pid, birth, cgroup = (entry[key] for key in ("pid", "birth", "cgroup"))
+        origin = {
+            "domain": birth.rsplit(":", 1)[0], "host": entry.get("host"),
+        }
+        if origin["host"] is None or not _same_receipt_origin(origin):
+            return "unknown"
+        if origin["domain"] == _failure_domain() and entry.get("cgroup_ns") != _cgroup_namespace():
+            return "unknown"
         state = identity_state(pid, birth)
         if state == "matching":
             exact = _cgroup(pid) == cgroup and identity_state(pid, birth) == state
@@ -116,7 +133,7 @@ def _failure_host() -> str | None:
     return hashlib.sha256(bound_identity.encode()).hexdigest()
 
 
-def _same_failure_origin(data: dict[str, Any]) -> bool:
+def _same_receipt_origin(data: dict[str, Any]) -> bool:
     domain = _failure_domain()
     saved = data.get("domain")
     if saved == domain:
@@ -148,7 +165,7 @@ def failure_receipt_matches(path: Path, binding: dict[str, Any]) -> bool:
         data = _read_receipt(path)
         return (
             set(data) in ({"binding", "domain"}, {"binding", "domain", "host"})
-            and data["binding"] == binding and _same_failure_origin(data)
+            and data["binding"] == binding and _same_receipt_origin(data)
         )
     except (OSError, ValueError, RuntimeError):
         return False
@@ -192,11 +209,13 @@ def enter_worker(args: list[str]) -> None:
     folder = _directory(task_file)
     pid = os.getpid()
     cgroup = _cgroup(pid)
+    host = _failure_host()
     scope = f"agent-daemon-{folder.name}.scope"
     task_raw = task_file.read_bytes()
     if (
-        not args or args[0] != "--" or len(args) < 2 or not isinstance(binding, dict)
-        or PurePosixPath(cgroup).name != scope or binding.get("scope") != scope
+        host is None or not args or args[0] != "--" or len(args) < 2
+        or not isinstance(binding, dict) or PurePosixPath(cgroup).name != scope
+        or binding.get("scope") != scope
         or binding.get("task") != os.environ.get("AGENT_DISPATCH_SCRIPT_TASK_ID")
         or binding.get("worker") != os.environ.get("AGENT_DISPATCH_SCRIPT_WORKER_ID")
         or hashlib.sha256(task_raw).hexdigest() != binding.get("task_sha256")
@@ -204,6 +223,7 @@ def enter_worker(args: list[str]) -> None:
         raise ValueError("script worker was not placed in its reservation-owned scope")
     body = json.dumps({
         "binding": binding, "pid": pid, "birth": birth_identity(pid), "cgroup": cgroup,
+        "host": host, "cgroup_ns": _cgroup_namespace(),
     })
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".started-") as stream:
         stream.write(body.encode())

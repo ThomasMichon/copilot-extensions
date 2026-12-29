@@ -68,6 +68,96 @@ def test_lane_runner_requalifies_after_environment_and_executable_change(
     assert calls == ["", "C", "C"]
 
 
+def test_scoped_launcher_rejects_nonunified_cgroup_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    is_file = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file",
+        lambda path: path != Path("/sys/fs/cgroup/cgroup.controllers") and is_file(path),
+    )
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("unqualified launch"))
+    client = SimpleNamespace(record_spawn=lambda *a, **k: pytest.fail("unqualified publication"))
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        ok, result = spawn_script_body.make_script_spawn()({
+            "id": "fixture", "payload_inline": json.dumps({"argv": ["fixture-body"]}),
+            "_script_scope_startup": {"key": "fixture", "revision": 1, "client": client},
+        })
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    assert not ok and "unified cgroup v2" in result["error"]
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("view", ["foreign-host", "foreign-pid", "foreign-cgroup", "reboot"])
+def test_started_receipt_requires_local_origin_before_probing_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: str,
+) -> None:
+    folder = tmp_path / ("c" * 32)
+    folder.mkdir(mode=0o700)
+    path = folder / "task.json"
+    receipt = folder / "started.json"
+    origin_boot = "11111111-1111-1111-1111-111111111111"
+    reboot = "22222222-2222-2222-2222-222222222222"
+    pid_ns = script_scope_worker._INITIAL_PID_NS
+    unit = f"agent-daemon-{folder.name}.scope"
+    scope = {"scope": unit}
+    receipt.write_text(json.dumps({
+        "binding": scope, "pid": 42, "birth": f"linux:{origin_boot}:{pid_ns}:17",
+        "cgroup": f"/disposable-fixture.slice/{unit}", "host": "origin", "cgroup_ns": 10,
+    }), encoding="utf-8")
+    receipt.chmod(0o600)
+    monkeypatch.setattr(
+        script_scope_worker, "_failure_domain", lambda: (
+            f"linux:{reboot if view == 'reboot' else origin_boot}:"
+            f"{pid_ns + int(view == 'foreign-pid')}"
+        ),
+    )
+    monkeypatch.setattr(
+        script_scope_worker, "_failure_host",
+        lambda: "foreign" if view == "foreign-host" else "origin",
+    )
+    monkeypatch.setattr(
+        script_scope_worker, "_cgroup_namespace", lambda: 11 if view == "foreign-cgroup" else 10,
+    )
+
+    def process(pid: int, birth: str) -> str:
+        assert view == "reboot", "never interpret absence from a foreign namespace"
+        return "reused"
+
+    monkeypatch.setattr(script_scope_worker, "identity_state", process)
+    assert script_scope_worker.verdict(path, scope) == ("gone" if view == "reboot" else "unknown")
+
+
+def test_unpublished_sweep_reuses_inventory_and_backs_off_until_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    clock = [100.0]
+    path = tmp_path / "fixture"
+    scans, probes = [], []
+    monkeypatch.setattr(script_scope_settlement.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        script_scope_settlement, "_failure_inventory",
+        lambda roots: scans.append(clock[0]) or [path],
+    )
+    monkeypatch.setattr(
+        script_scope_settlement, "_sweep_unpublished_failure",
+        lambda _, path: probes.append((clock[0], path)),
+    )
+    owner = cast(Supervisor, SimpleNamespace(
+        _scope_failure_inventory=None, _scope_failure_scan_after=None,
+        _scope_failure_probe_after=0,
+    ))
+    for now in (100.0, 100.5, 102.0, 103.0, 115.0):
+        clock[0] = now
+        script_scope_settlement.sweep_unpublished(owner)
+    assert scans == [100.0, 115.0]
+    assert probes == [(100.0, path), (102.0, path), (115.0, path)]
+
+
 @pytest.mark.parametrize("admitted", [True, False])
 def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,

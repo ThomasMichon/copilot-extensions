@@ -364,6 +364,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         self._resume_retry_after: dict[str, float] = {}
         self._conclusion_scan_after: tuple[float, str] | None = None
         self._scope_failure_scan_after: Path | None = None
+        self._scope_failure_inventory: tuple[tuple[Path, ...], float, list[Path]] | None = None
+        self._scope_failure_probe_after = 0.0
         #: Nudge sender used by :meth:`nudge_stalled`. Injectable for tests.
         self.nudge_fn = nudge_fn or _default_nudge
         #: Idle-confirm sender used by :meth:`nudge_idle_headless_tasks`.

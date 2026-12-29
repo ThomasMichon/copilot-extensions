@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+import time
 from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,8 @@ _PENDING = "pending"
 _CONTRACT = {"kind": "scoped-script-receipt", "version": 1}
 _DETAIL = json.dumps(_CONTRACT, separators=(",", ":"), sort_keys=True)
 _RETIRING_PREFIX = ".retiring-"
+_INVENTORY_SECONDS = 15.0
+_PROBE_SECONDS = 2.0
 
 
 def _pending(row: dict[str, Any]) -> bool:
@@ -234,13 +237,11 @@ def _sweep_unpublished_failure(owner: Supervisor, path: Path) -> None:
         return
 
 
-def sweep_unpublished(owner: Supervisor) -> None:
-    if sys.platform != "linux":
-        return
+def _failure_inventory(roots: tuple[Path, ...]) -> list[Path]:
     from .script_scope_worker import _FAILED
 
     paths: set[Path] = set()
-    for root in _scope_roots():
+    for root in roots:
         try:
             paths.update(path.with_name("task.json") for path in root.glob(f"*/{_FAILED}"))
             paths.update(
@@ -249,10 +250,24 @@ def sweep_unpublished(owner: Supervisor) -> None:
             )
         except OSError:
             continue
-    if not paths:
+    return sorted(paths)
+
+
+def sweep_unpublished(owner: Supervisor) -> None:
+    if sys.platform != "linux":
+        return
+    roots, now = _scope_roots(), time.monotonic()
+    cached = owner._scope_failure_inventory
+    if cached is None or cached[0] != roots or now >= cached[1]:
+        cached = roots, now + _INVENTORY_SECONDS, _failure_inventory(roots)
+        owner._scope_failure_inventory = cached
+    ordered = cached[2]
+    if not ordered:
         owner._scope_failure_scan_after = None
         return
-    ordered = sorted(paths)
+    if now < owner._scope_failure_probe_after:
+        return
+    owner._scope_failure_probe_after = now + _PROBE_SECONDS
     after = owner._scope_failure_scan_after
     start = bisect_right(ordered, after) % len(ordered) if after is not None else 0
     batch = (ordered[start:] + ordered[:start])[:8]

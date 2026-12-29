@@ -40,6 +40,44 @@ def _door_name(app: str) -> str:
     return f"{app}.ps1" if os.name == "nt" else app
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux scoped script receipts")
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_rollback_keeps_application_reader_until_scoped_attempt_is_retired(
+    home: Path, monkeypatch: pytest.MonkeyPatch, after_plan: bool,
+) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    steps = world.steps(FakeFootprints(home, DISPATCH))
+    applied = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    scope = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "run"
+    receipt_dir = scope / "script-worker-scopes" / ("a" * 32)
+    payload = receipt_dir / "task.json"
+    rollback = world.steps(FakeFootprints(home, DISPATCH))
+    if after_plan:
+        preflight = rollback.preflight
+
+        def late_receipt(context: migration.Context) -> list[dict[str, Any]]:
+            refusals = preflight(context)
+            assert not refusals
+            write(payload, "{}")
+            return refusals
+
+        monkeypatch.setattr(rollback, "preflight", late_receipt)
+    else:
+        write(payload, "{}")
+    held = run(migration.rollback, home, rollback, enumerator=world.enumerate)
+    assert held["outcome"] != "rolled-back"
+    assert "Dispatch script scopes still need the application reader" in str(held)
+    assert migration.read_selector(home) == "new" and payload.exists()
+    payload.unlink()
+    receipt_dir.rmdir()
+    rollback = world.steps(FakeFootprints(home, DISPATCH))
+    result = run(migration.rollback, home, rollback, enumerator=world.enumerate)
+    assert result["outcome"] == "rolled-back", result
+    assert migration.read_selector(home) == "legacy"
+
+
 def test_e10_side_launcher_targets_side_door_logs_exit_code_and_fails_on_survivor(
     home: Path,
 ) -> None:

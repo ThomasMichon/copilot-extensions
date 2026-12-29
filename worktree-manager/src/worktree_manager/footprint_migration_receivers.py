@@ -220,6 +220,11 @@ class ReceiverSteps:
                     ),
                 )
         else:
+            try:
+                preflight_mod.require_legacy_dispatch_reader_boundary(home)
+            except (OSError, RuntimeError) as error:
+                refusals.append({"step": "switch", "reason": "dispatch-script-scope-reader",
+                                 "detail": str(error)})
             applied = states.latest_applied(home)
             if applied is not None:
                 folder = self._snapshot_dir(home, str(applied["migrationId"]))
@@ -726,6 +731,8 @@ class ReceiverSteps:
             result["waitingFor"] = [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders]
             pids = ", ".join(str(process.pid) for process in found.holders)
             raise StepFailed([f"incoming writers still running after their stop: {pids}"], result)
+        if outgoing == registrations_mod.LEGACY:
+            preflight_mod.require_legacy_dispatch_reader_boundary(home)
         folder = self._snapshot_dir(home, context.migration_id)
         record = services.read_snapshot(folder)
         if record is None:

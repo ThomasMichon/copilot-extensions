@@ -376,10 +376,13 @@ def make_script_spawn(
             native_scope = RESTART_NATIVE_LANE.get()
             if native_scope:
                 from .install_paths import install_dir
-                from .script_scope_worker import sync_scope_dir
+                from .script_scope_worker import _failure_host, require_unified_cgroup, sync_scope_dir
 
                 if not isinstance(startup, dict):
                     return False, {"error": "named supervisor has no script reservation binding"}
+                require_unified_cgroup()
+                if _failure_host() is None:
+                    return False, {"error": "cannot qualify the local script worker receipt origin"}
                 parent = install_dir() / "run" / "script-worker-scopes"
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 if parent.resolve(strict=True) != parent:
