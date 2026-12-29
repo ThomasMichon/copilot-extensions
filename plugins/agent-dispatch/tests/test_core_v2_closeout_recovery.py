@@ -539,3 +539,87 @@ def test_multipage_other_machine_and_acknowledged_history_advances_cursor_to_eli
     r3 = sup.run_cycle(now=510.0)
     assert r3.rearmed_closeouts == [elig_id]
     store.close()
+
+
+def test_suspended_stalled_closeout_rearms_owned_task_after_reject_label_restart_and_skips_unrelated(
+    tmp_path: Path,
+) -> None:
+    """After restart adds ``reject_labels``, suspended closeout recovery must still re-arm the
+    supervisor's own previously owned task while skipping another supervisor's rejected task."""
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    bridge = _CloseoutFakeBridge()
+
+    sup_own = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        auto_suspend_on_idle=True,
+        closeout_retry_cooldown_seconds=120.0,
+        max_closeout_redeliveries=3,
+        cli_authority_flag="--local",
+    )
+    sup_other = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-other",
+        repo="org/repo",
+        target="reviewer",
+        auto_suspend_on_idle=True,
+        closeout_retry_cooldown_seconds=120.0,
+        max_closeout_redeliveries=3,
+        cli_authority_flag="--local",
+    )
+
+    t_own = store.create_task(
+        repo="org/repo", dedup_key="pr:own", prompt="own", labels=["recipe:reviewer"], now=100.0
+    ).task
+    sup_own.run_cycle(now=100.0)
+    att_own = store.active_attachment(t_own.id)
+    assert att_own is not None
+    bridge.sessions[att_own.bridge_session_id] = "idle"
+    store.suspend_task(t_own.id, "sup-1", reason="idle_turn", now=150.0)
+    sup_own.run_cycle(now=155.0)
+
+    t_other = store.create_task(
+        repo="org/repo", dedup_key="pr:other", prompt="other", labels=["recipe:reviewer"], now=160.0
+    ).task
+    sup_other.run_cycle(now=160.0)
+    att_other = store.active_attachment(t_other.id)
+    assert att_other is not None
+    bridge.sessions[att_other.bridge_session_id] = "idle"
+    store.suspend_task(t_other.id, "sup-other", reason="idle_turn", now=170.0)
+    sup_other.run_cycle(now=175.0)
+
+    for tid, owner_name in ((t_own.id, "sup-1"), (t_other.id, "sup-other")):
+        _seed_closeout(store, tid, created_at=180.0)
+        with store._lock:
+            store._conn.execute(
+                "INSERT INTO task_inbox (task_id, kind, sender, body, created_at, consumed_at, consumed_by) "
+                "VALUES (?, 'closeout', 'registration:review-source', 'consumed closeout', 180.0, 185.0, ?)",
+                (tid, owner_name),
+            )
+            store._conn.commit()
+
+    # Restart sup-1 with reject_labels=["recipe:reviewer"]: must re-arm & resume t_own, never t_other!
+    sup_restarted = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="reviewer",
+        reject_labels=["recipe:reviewer"],
+        auto_suspend_on_idle=True,
+        closeout_retry_cooldown_seconds=120.0,
+        max_closeout_redeliveries=3,
+        cli_authority_flag="--local",
+    )
+    rep = sup_restarted.run_cycle(now=400.0)
+    assert rep.rearmed_closeouts == [t_own.id]
+    assert rep.resumed_tasks == [t_own.id]
+    own_after = store.get_task(t_own.id)
+    other_after = store.get_task(t_other.id)
+    assert own_after is not None and own_after.status is TaskStatusV2.STARTED
+    assert other_after is not None and other_after.status is TaskStatusV2.SUSPENDED
+    store.close()

@@ -273,7 +273,7 @@ and [worker configuration reference](worker-instances.md), not generic coercion.
 | `body.no_pair` | Boolean false; rejected with fleet |
 | `fleet.pool`, `.origin`, `.headless` | String list empty / string-null / boolean false |
 | `fleet.placement_provider` | Mapping `{name, hosts}` / null; `hosts` must be a non-empty, duplicate-free subset of `fleet.pool`; the provider argv and timeout come only from the supervisor host's trusted config (see [placement ordering](spawn-supervisor.md#optional-placement-ordering-fleetplacement_provider)) |
-| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities`. A supervised lane never claims a task carrying a label in `filters.reject.task-type` (passed to `supervise` as `--reject-label`) |
+| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities`. A supervised lane excludes tasks carrying any label in `filters.reject.task-type` (passed to `supervise` as `--reject-label`) from fresh claims, while still recovering, reconciling, resuming retained active attachments, and draining cleanups for work that the same supervisor already owned before a restart added the reject label |
 | `evaluator` | String/null; null; native evaluator reference and kind-owned schema |
 | `runtime_generation`, `transition_group` | String/null; only attributed plugin-companion declarations may set these |
 | `kind`, `spec` | Native kind (`supervised-lane` default) and mapping (empty); kind-specific schema and authority checks |

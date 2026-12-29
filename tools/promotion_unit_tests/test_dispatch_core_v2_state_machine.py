@@ -730,3 +730,57 @@ def test_core_v2_cooperative_refresh_invariants(tmp_path: Path) -> None:
     assert store.get_refresh_request(task.id).phase == "completed"
     assert "Steer while parked" in bridge.send_calls[-1][1]
     store.close()
+
+
+def test_supervisor_v2_reject_labels_excludes_rejected_tasks_and_cleanups(
+    tmp_path: Path,
+) -> None:
+    """Promotion-gated invariant: SupervisorV2 with reject_labels never claims, counts, or cleans rejected tasks."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    Status = store_mod.TaskStatusV2
+
+    class _SimpleWorkspaces:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, dedup_key)
+            return f"wt-{task_id}"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    store = store_mod.TaskStoreV2(tmp_path / "reject.db")
+    bridge = _FakeBridge()
+    workspaces = _SimpleWorkspaces()
+    repo = "forge.example/org/app"
+
+    t_rev = store.create_task(
+        repo=repo, prompt="Review PR", labels=["review-lane", "recipe:reviewer"], now=10.0
+    ).task
+    t_gen = store.create_task(
+        repo=repo, prompt="Manual work", labels=["manual-work"], now=11.0
+    ).task
+    store.enqueue_workspace_cleanup("wt-rev-owned", task_id=t_rev.id, repo=repo, now=12.0)
+
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="general-task-worker",
+        repo=repo,
+        reject_labels=("host-health", "host-maintenance", "recipe:reviewer"),
+        max_concurrent=2,
+    )
+    rep = sup.run_cycle(now=15.0)
+    assert rep.dispatched == [t_gen.id]
+    assert rep.cleaned_attachments == []
+    rev_cur = store.get_task(t_rev.id)
+    assert rev_cur is not None and rev_cur.status is Status.QUEUED
+    assert rev_cur.attempt == 0
+    assert store.list_workspace_cleanups(repo=repo) == [("wt-rev-owned", t_rev.id)]
+    store.close()
+

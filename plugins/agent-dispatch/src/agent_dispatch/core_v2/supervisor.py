@@ -78,6 +78,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
         max_concurrent: int = 4,
         lease_seconds: float = 900.0,
         paused: bool | Callable[[], bool] = False,
@@ -116,6 +117,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._machine = machine
         norm_labels = normalize_labels(labels)
         self._labels: tuple[str, ...] | None = norm_labels or None
+        norm_reject = normalize_labels(reject_labels)
+        self._reject_labels: tuple[str, ...] | None = norm_reject or None
         self._max_concurrent = max_concurrent
         self._lease_seconds = lease_seconds
         self._paused = paused
@@ -189,6 +192,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
             target=self._scope_target,
             machine=self._machine,
             labels=self._labels,
+            reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         )
 
     def _release_workspace_scoped(
@@ -234,7 +239,12 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments(
-            repo=self._repo, target=self._scope_target, machine=self._machine, labels=self._labels
+            repo=self._repo,
+            target=self._scope_target,
+            machine=self._machine,
+            labels=self._labels,
+            reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -715,6 +725,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                 target=self._scope_target,
                 machine=self._machine,
                 labels=self._labels,
+                reject_labels=self._reject_labels,
                 only_v2_managed=self._only_v2_managed,
                 now=ts,
             )
@@ -728,6 +739,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                 target=self._scope_target,
                 machine=self._machine,
                 labels=self._labels,
+                reject_labels=self._reject_labels,
+                allow_owner=self._supervisor_id,
                 exclude_attached=True,
                 only_v2_managed=True,
                 now=ts,
@@ -759,6 +772,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                     default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
+                    reject_labels=self._reject_labels,
                     lease_seconds=self._lease_seconds,
                     pending_only=True,
                     only_v2_managed=self._only_v2_managed,
@@ -785,6 +799,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                     default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
+                    reject_labels=self._reject_labels,
                     lease_seconds=self._lease_seconds,
                     only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,

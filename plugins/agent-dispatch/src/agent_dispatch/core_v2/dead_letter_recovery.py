@@ -208,10 +208,13 @@ def _list_superseded_dead_letter_candidates(
     target: str | None,
     machine: str | None,
     labels: Sequence[str] | None,
+    reject_labels: Sequence[str] | None = None,
     only_v2_managed: bool,
 ) -> list[sqlite3.Row]:
     """Preselect eligible superseded dead_letter rows with keyset pagination past skipped rows."""
-    label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+    label_sql, label_params = build_label_filter_sql(
+        labels, reject_labels=reject_labels, table_alias="tasks"
+    )
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     retained_sql = _retained_exclusion_sql(conn, "tasks")
     page_size = _MAX_SUPERSESSIONS_PER_CYCLE * 2
@@ -274,13 +277,16 @@ def _list_recoverable_dead_letter_candidates(
     target: str | None,
     machine: str | None,
     labels: Sequence[str] | None,
+    reject_labels: Sequence[str] | None = None,
     only_v2_managed: bool,
     cooldown_seconds: float,
     max_recoveries: int | None,
     now: float,
 ) -> list[str]:
     """Preselect eligible recoverable dead_letter IDs with SQL exclusions and keyset pagination."""
-    label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+    label_sql, label_params = build_label_filter_sql(
+        labels, reject_labels=reject_labels, table_alias="tasks"
+    )
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     retained_sql = _retained_exclusion_sql(conn, "tasks")
     cleanup_sql = _pending_cleanup_exclusion_sql(conn, "tasks")
@@ -380,6 +386,7 @@ def reconcile_superseded_dead_letters(
     target: str | None = None,
     machine: str | None = None,
     labels: Sequence[str] | None = None,
+    reject_labels: Sequence[str] | None = None,
     only_v2_managed: bool = False,
     now: float | None = None,
 ) -> list[str]:
@@ -393,6 +400,7 @@ def reconcile_superseded_dead_letters(
             target=target,
             machine=machine,
             labels=labels,
+            reject_labels=reject_labels,
             only_v2_managed=only_v2_managed,
         )
         for row in candidates:
@@ -462,6 +470,7 @@ def recover_dead_letter_tasks(
     target: str | None = None,
     machine: str | None = None,
     labels: Sequence[str] | None = None,
+    reject_labels: Sequence[str] | None = None,
     only_v2_managed: bool = False,
     cooldown_seconds: float | None = 300.0,
     max_recoveries: int | None = 5,
@@ -479,6 +488,7 @@ def recover_dead_letter_tasks(
             target=target,
             machine=machine,
             labels=labels,
+            reject_labels=reject_labels,
             only_v2_managed=only_v2_managed,
             cooldown_seconds=float(cooldown_seconds),
             max_recoveries=max_recoveries,
@@ -604,6 +614,7 @@ def run_dead_letter_recovery_pass(
             target=supervisor._scope_target,
             machine=supervisor._machine,
             labels=supervisor._labels,
+            reject_labels=supervisor._reject_labels,
             only_v2_managed=supervisor._only_v2_managed,
             cooldown_seconds=cooldown,
             max_recoveries=supervisor._max_dead_letter_recoveries,
