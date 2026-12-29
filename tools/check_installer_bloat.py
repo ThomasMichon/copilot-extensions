@@ -45,6 +45,16 @@ _SUBPROCESS_ATTRS = frozenset({
 _RESOURCE_SUFFIXES = frozenset({
     ".py", ".ps1", ".sh", ".cmd", ".conf", ".pyz", ".json", ".yaml", ".awk", ".cs", ".mjs",
 })
+_TEXT_NORMALIZED_SUFFIXES = frozenset({
+    ".py", ".ps1", ".sh", ".cmd", ".conf", ".json", ".yaml", ".awk", ".cs", ".mjs", ".txt", ".md",
+})
+
+
+def _normalized_byte_size(path: Path) -> int:
+    """Return LF-normalized byte size for text files so Windows CRLF checkouts match Linux CI."""
+    if path.suffix.lower() in _TEXT_NORMALIZED_SUFFIXES:
+        return len(path.read_bytes().replace(b"\r\n", b"\n"))
+    return path.stat().st_size
 
 APP_PROJECT_DIRS: dict[str, str] = {
     "worktree_manager": "worktree-manager",
@@ -59,7 +69,9 @@ SCRIPT_METRICS = (
     "max_plugin_scripts_py_files",
     "vendored_installer_engine_copies",
 )
-PREFLIGHT_METRICS = ("subprocess_call_sites",)
+PREFLIGHT_METRICS = ("subprocess_call_sites", "no_bytecode_flag_sites")
+IO_METRICS = ("closed_wheel_freeze_hash_passes", "closed_wheel_include_generated")
+DEADLINE_METRICS = ("wheel_deadline_clamps_child_timeout",)
 
 DEFAULT_TARGETS: dict[str, dict[str, int]] = {
     "application_resources": {
@@ -77,6 +89,14 @@ DEFAULT_TARGETS: dict[str, dict[str, int]] = {
     },
     "preflight": {
         "subprocess_call_sites": 0,
+        "no_bytecode_flag_sites": 0,
+    },
+    "io": {
+        "closed_wheel_freeze_hash_passes": 1,
+        "closed_wheel_include_generated": 0,
+    },
+    "deadline": {
+        "wheel_deadline_clamps_child_timeout": 0,
     },
     "timings_s": {
         "max_log_silence_s": 30,
@@ -227,7 +247,7 @@ def _audit_application_resources(
         audited[pkg] = {
             "files": len(matched),
             "py_files": len(py_files),
-            "bytes": sum(path.stat().st_size for path in matched),
+            "bytes": sum(_normalized_byte_size(path) for path in matched),
             "duplicate_py_names": dup_names,
             "max_duplicate_copies": max_copies,
         }
@@ -266,7 +286,7 @@ def _audit_plugin_scripts(
         py_files = [selected[k] for k in sorted(selected)]
         count = len(py_files)
         total_files += count
-        total_bytes += sum(path.stat().st_size for path in py_files)
+        total_bytes += sum(_normalized_byte_size(path) for path in py_files)
         if count > max_plugin_files:
             max_plugin_files = count
         engine_copies += sum(1 for path in py_files if path.name == "installer_engine.py")
@@ -278,14 +298,23 @@ def _audit_plugin_scripts(
     }
 
 
+def _call_contains_flag(node: ast.Call, flag: str) -> bool:
+    for arg in (*node.args, *(kw.value for kw in node.keywords)):
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Constant) and sub.value == flag:
+                return True
+    return False
+
+
 def _audit_preflight(repo: Path) -> dict[str, int]:
     plan_file = (
         repo / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_runtime_plan.py"
     )
     if not plan_file.is_file():
-        return {"subprocess_call_sites": 0}
+        return {"subprocess_call_sites": 0, "no_bytecode_flag_sites": 0}
     tree = ast.parse(plan_file.read_text(encoding="utf-8"))
     sites = 0
+    no_bytecode_sites = 0
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
@@ -295,7 +324,12 @@ def _audit_preflight(repo: Path) -> dict[str, int]:
             and node.func.value.id == "subprocess"
         ):
             sites += 1
-    return {"subprocess_call_sites": sites}
+            if _call_contains_flag(node, "-B"):
+                no_bytecode_sites += 1
+    return {
+        "subprocess_call_sites": sites,
+        "no_bytecode_flag_sites": no_bytecode_sites,
+    }
 
 
 def audit_repo(repo: Path = REPO) -> dict[str, Any]:
@@ -507,6 +541,15 @@ def build_refreshed_config(
         baselines_out["plugin_scripts"] = new_scripts
     if new_preflight:
         baselines_out["preflight"] = new_preflight
+    for preserved_section, keys in (("io", IO_METRICS), ("deadline", DEADLINE_METRICS)):
+        existing_sec = _int_section(old_baselines, preserved_section)
+        kept = {
+            k: existing_sec[k]
+            for k in keys
+            if k in existing_sec and existing_sec[k] > targets[preserved_section][k]
+        }
+        if kept:
+            baselines_out[preserved_section] = kept
 
     return {
         "schema": SCHEMA,
@@ -552,7 +595,8 @@ def _format_audit(audit: Mapping[str, Any]) -> str:
     )
     pf = _int_section(audit, "preflight")
     lines.append(
-        f"  preflight                    subprocess_call_sites={pf['subprocess_call_sites']}"
+        f"  preflight                    subprocess_call_sites={pf['subprocess_call_sites']} "
+        f"no_bytecode_flag_sites={pf.get('no_bytecode_flag_sites', 0)}"
     )
     return "\n".join(lines)
 

@@ -1436,6 +1436,19 @@ unexpected directory entries. They require the existing standalone/native lane,
 not the unit packet; Windows skips are not native Linux proof. No classification
 exemption or unit budget is widened to run these integration controls.
 
+For isolated short application slots (#15675), run
+`tools/test_local_install_source.py::test_explicit_short_application_stage_keeps_incumbent_and_logical_identity`
+and `tools/test_runtime_application_binstub_paths.py` with the contained test
+runner. The first stages a real offline candidate and proves the installer and
+runtime activation still refuse it without publishing. The second uses the
+canonical selector writer and failed-start rollback with synthetic slots and
+executes the generated launchers. It checks logical selection, preserved
+last-known-good, stale-attempt refusal, and rollback to the incumbent.
+The ordinary full-name installation and launcher cases remain controls.
+For Windows acceptance the isolated runner must execute the CMD and PowerShell
+variants; a POSIX result or a skipped shell does not establish that evidence.
+This packet does not admit production activation or qualify retirement.
+
 The manual `windows-coverage-rotation.yml` selector `post_tool_fallback=true`
 runs only Worktrees' post-tool shell, status/bind reminder, late-guidance and
 guard-publication consumers plus ordinary pre/post-hook idle-retention and

@@ -230,6 +230,14 @@ def settle_unsettled_predecessors(
                     # Persisted cursor fell behind retention; retry from server retained head.
                     remaining.append(_predecessor_entry(pred_id, ev_id, None, acked_ev_id))
                 continue
+            if (
+                exc.status == 400
+                and exc.code == "invalid_repository_request"
+                and page_cursor is not None
+            ):
+                # Persisted cursor fell outside [acknowledged, delivered]; retry from server acknowledged cursor.
+                remaining.append(_predecessor_entry(pred_id, ev_id, None, acked_ev_id))
+                continue
             remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
             continue
         except PRServiceUnavailableError:
@@ -282,6 +290,7 @@ def subscribe_durable(
     """Persist subscription request intent before sending and checkpoint immediately on return."""
     retire_or_park_predecessor(svc, target, state, state_path, deadline=deadline)
     pending = state.get("pending_subscribe")
+    gap_reset = False
     if (
         isinstance(pending, Mapping)
         and isinstance(pending.get("request_id"), str)
@@ -292,6 +301,7 @@ def subscribe_durable(
         req_id = str(pending["request_id"])
         eff_ttl = int(pending["ttl"])
         eff_after = pending.get("after") if type(pending.get("after")) is int else None
+        gap_reset = bool(pending.get("gap_reset")) or (after is not None and eff_after is None)
     else:
         req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
         eff_ttl = ttl
@@ -303,7 +313,6 @@ def subscribe_durable(
         }
         save_state(state_path, state)
 
-    gap_reset = False
     try:
         sub = svc.subscribe(
             target, request_id=req_id, ttl=eff_ttl, after=eff_after, deadline=deadline,
@@ -311,7 +320,12 @@ def subscribe_durable(
     except PRServiceHttpError as exc:
         if exc.code == "repository_history_gap" and eff_after is not None:
             req_id = f"dispatch:{emitter_id}:{uuid.uuid4().hex[:12]}"
-            state["pending_subscribe"] = {"request_id": req_id, "ttl": ttl, "after": None}
+            state["pending_subscribe"] = {
+                "request_id": req_id,
+                "ttl": ttl,
+                "after": None,
+                "gap_reset": True,
+            }
             save_state(state_path, state)
             sub = svc.subscribe(
                 target, request_id=req_id, ttl=ttl, after=None, deadline=deadline,
@@ -321,7 +335,11 @@ def subscribe_durable(
             raise
 
     reg_id, exp_int, sub_cursor = extract_subscription(sub, now=now, ttl=eff_ttl)
+    prev_reg = state.get("registration_id")
     state.pop("pending_subscribe", None)
+    if prev_reg != reg_id:
+        state.pop("events_cursor", None)
+        state.pop("unacked_event_id", None)
     state["registration_id"] = reg_id
     state["request_id"] = req_id
     state["expires_at"] = exp_int

@@ -703,6 +703,17 @@ def cmd_source_start(args: Any) -> int:
     return command(args)
 
 
+def cmd_boot_enrollment(args: Any) -> int:
+    from . import boot_enrollment
+
+    try:
+        print(boot_enrollment.enroll(dry_run=args.dry_run, expect_sha256=args.expect_sha256), end="")
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Vault boot enrollment refused: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_stop(args: Any) -> int:
     resp = send_command({"action": "stop"})
     if resp and resp.get("ok"):
@@ -1262,6 +1273,11 @@ def _main(argv: list[str] | None = None) -> int | None:
     p = sub.add_parser("__source-start", help=argparse.SUPPRESS, allow_abbrev=False)
     p.add_argument("--no-service", action="store_true")
     p.set_defaults(func=cmd_source_start)
+
+    p = sub.add_parser("enroll-boot", help="Enroll the selected Linux application without restarting")
+    p.add_argument("--dry-run", action="store_true", help="Preview the unit and legacy fingerprint")
+    p.add_argument("--expect-sha256", help="Confirm this exact disabled historical unit")
+    p.set_defaults(func=cmd_boot_enrollment)
 
     p = sub.add_parser("stop", help="Stop the vault service")
     p.set_defaults(func=cmd_stop)
