@@ -36,6 +36,16 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
 
 
+def _same_local_retirement(current: HostRecord | None, expected: HostRecord | None) -> bool:
+    if current is None or expected is None or current.boundary != "local" or expected.boundary != "local":
+        return False
+    fields = ("host_process_start", "child_process_start", "host_group_leader", "hosted_transport")
+    return (
+        (current.owner_generation, current.owner_pid) == (expected.owner_generation, expected.owner_pid)
+        and all(current.extra.get(key) == expected.extra.get(key) for key in fields)
+    )
+
+
 # Bridge-side facts about a launch that a record rebuilt from its far side
 # cannot know. A same-launch recovery keeps them; only an explicit value in
 # the replacement changes one: how the launch was started, a stop the

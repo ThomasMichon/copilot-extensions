@@ -1,0 +1,79 @@
+"""Publish a local retirement outcome to its original in-memory custodian."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from .session_host.host_record import HostRecord, launch_identity
+from .session_host.index_writer import held_wait
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LocalRetirementIdentity:
+    launch: tuple[object, ...]
+    owner_generation: str
+    owner_pid: int
+    host: tuple[int, str]
+    child: tuple[int, str]
+    group: tuple[int, str] | None
+
+    @classmethod
+    def from_record(cls, record: Any) -> LocalRetirementIdentity | None:
+        identity = launch_identity(record)
+        if not isinstance(record, HostRecord) or identity is None or record.boundary != "local":
+            return None
+        extra = getattr(record, "extra", None) or {}
+        host, child = extra.get("host_process_start"), extra.get("child_process_start")
+        generation, owner = getattr(record, "owner_generation", ""), getattr(record, "owner_pid", 0)
+        if not (
+            record.nonce and generation and owner > 0 and record.host_pid > 0 and record.child_pid > 0
+            and isinstance(host, str) and host and isinstance(child, str) and child
+        ):
+            return None
+        if sys.platform != "win32" and extra.get("host_group_leader") is not True:
+            return None
+        group = (record.host_pid, host) if sys.platform != "win32" else None
+        return cls(identity, generation, owner, (record.host_pid, host), (record.child_pid, child), group)
+
+
+@dataclass(frozen=True)
+class LocalRetirementResult:
+    """Positive pinned process/tree exit; durable settlement is independent."""
+
+    identity: LocalRetirementIdentity
+    settled: bool
+
+
+async def reap_and_publish(
+    record: Any, reap: Callable[[], LocalRetirementResult | None],
+) -> LocalRetirementResult | None:
+    from .hosted_relaunch import LocalRetirement
+    from .hosted_transport_prepare import _UNSETTLED
+
+    sid = record.session_id
+    holder = _UNSETTLED.get(sid)
+    if not isinstance(holder, LocalRetirement):
+        holder = None
+    identity = holder.identity if holder is not None else None
+    work, interrupted = await held_wait(reap)
+    error = None if work.cancelled() else work.exception()
+    result = getattr(error, "local_retirement", None) if error else None
+    if error is None and not work.cancelled():
+        result = work.result()
+    if (
+        isinstance(result, LocalRetirementResult) and result.identity == identity
+        and holder is not None and _UNSETTLED.get(sid) is holder
+    ):
+        holder.accept_retirement(result)
+    if interrupted:
+        if error is not None:
+            log.warning("Session Host reap for %s failed after cancellation: %s", sid, error)
+        raise asyncio.CancelledError
+    return work.result()

@@ -279,6 +279,7 @@ class HostedRetirement:
     failed: list[int] = field(default_factory=list)
     refused: list[int] = field(default_factory=list)
     held_durably: bool = False
+    ledger_settled: bool = False
 
     @property
     def gone(self) -> bool:
@@ -393,7 +394,7 @@ def retire_launch(
     )
     if retired.gone:
         if held_durably:
-            hosted_cleanup_pending.release(session_id, nonce)
+            retired = replace(retired, ledger_settled=hosted_cleanup_pending.release(session_id, nonce))
     else:
         log.warning(
             "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
@@ -488,6 +489,8 @@ def exact_hosted_index_record(record: Any, spawned: SpawnedHost) -> bool:
         and same_launch(record, spawned.nonce, spawned.host_pid, host_start)
         and record.child_pid == spawned.child_pid
         and (record.extra or {}).get("child_process_start") == child_start
+        and (not getattr(spawned, "host_group_leader", False)
+             or (record.extra or {}).get("host_group_leader") is True)
     )
 
 
@@ -686,7 +689,7 @@ class HostedLaunchCustody(LocalSpawner):
         index = getattr(manager, "_host_index", None)
 
         def matches(record: Any) -> bool:
-            return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+            return exact_hosted_index_record(record, spawned)
 
         def retire() -> tuple[HostedRetirement, bool, bool | None]:
             # The marker, the hold, the one signal and the index settlement
@@ -694,6 +697,11 @@ class HostedLaunchCustody(LocalSpawner):
             # half-finished sequence.
             retired = self._retired
             marked: bool = True
+            if retired is not None and retired.gone and not retired.ledger_settled:
+                retired = replace(
+                    retired, ledger_settled=hosted_cleanup_pending.release(session_id, spawned.nonce),
+                )
+                self._retired = retired
             if retired is None or not retired.gone:
                 earlier = _stop_outcome(retired)
                 durable = True
@@ -708,7 +716,7 @@ class HostedLaunchCustody(LocalSpawner):
                     earlier_stop=earlier, signal=marked, record_durable=durable,
                 )
                 self._retired = retired
-            settled = retire_index_record(index, session_id, matches) if retired.gone else None
+            settled = retire_index_record(index, session_id, matches) if retired.gone and retired.ledger_settled else False
             return retired, marked, settled
 
         # A bare executor future, never a Task (see ``_reap_launch``): a

@@ -1421,11 +1421,13 @@ are unchanged.
   pin; direct-process exits cannot substitute for confirmed group absence.
   Admission observes but never reaps a retained holder. After asynchronous
   evidence reads or writes, it releases only the exact observed holder
-  with positive exit proof. Otherwise the existing retirement owner must
-  settle it before admission can proceed. Background retirement can
-  remove the index and ledger rows without settling a retained
-  `LocalRetirement` holder. Admission still refuses and names the holder;
-  explicit retirement by the existing session owner remains necessary.
+  with positive exit proof. The retirement owner publishes a typed result
+  on the owning event loop to the exact captured `LocalRetirement`, before
+  its waiters resume. The result names the original launch, owner generation
+  and pinned Host, child and (on POSIX) group. Confirmed physical exit
+  without durable index and ledger settlement keeps the holder pending.
+  A changed holder, a replacement index record and empty rows without an
+  exact completion cannot authorize admission.
   A stopped index writer is incomplete evidence, not an admission failure
   that authorizes another launch or cleanup.
   A fresh frontend checks the receipt before launch, and

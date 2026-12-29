@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -19,6 +21,7 @@ from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launc
 from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import SessionManager
 
 SID = "fixture-session"
@@ -27,6 +30,20 @@ NONCE = "fixture-launch"
 
 def manager_at(tmp_path: Path) -> SessionManager:
     return SessionManager(Database(tmp_path / "bridge.db"), session_host_state_dir=str(tmp_path / "hosts"))
+
+
+def indexed_host(manager: SessionManager, *, group: bool | None = True) -> HostRecord:
+    record = HostRecord(
+        SID, 1234, 123, 124, nonce=NONCE, owner_generation=manager._generation_id,
+        owner_pid=os.getpid(), extra={
+            "hosted_transport": True, "host_process_start": "original-host",
+            "child_process_start": "original-child", **({} if group is None else {"host_group_leader": group}),
+        },
+    )
+    index = manager._host_index
+    assert index is not None
+    index.register(record)
+    return record
 
 
 @pytest.fixture
@@ -276,3 +293,141 @@ async def test_known_group_and_holder_are_required_until_admission(
         await settle_local_launch_for_admission(manager, SID)
         assert SID not in _UNSETTLED
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_flag", [None, False])
+async def test_restart_cannot_retire_a_surviving_group_hidden_by_the_index(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    group_flag: bool | None,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager, group=group_flag)
+    assert isinstance(retained.spawned, PinnedSpawnedHost)
+    retained.spawned = replace(retained.spawned, host_group_leader=True)
+    group_gone = False
+    monkeypatch.setattr(ledger, "exited", lambda *_args: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_args: group_gone)
+    monkeypatch.setattr("agent_bridge.hosted_transport_launch._reap_original_host", lambda *_: None)
+
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    receipt = ledger._read(ledger._path(SID, NONCE))
+    assert receipt is not None and receipt["groups"] == [{"pgid": 123, "leader_start": "original-host"}]
+
+    monkeypatch.delitem(_UNSETTLED, SID)
+    restarted = manager_at(tmp_path)
+    with pytest.raises(LaunchFencePendingError, match=r"\(flush\)"):
+        await restarted._reap_launch(record, "synthetic retirement after restart")
+    assert restarted._host_index is not None
+    assert restarted._host_index.get(SID) is not None
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(restarted, SID)
+
+    group_gone = True
+    await restarted._reap_launch(record, "synthetic retirement after group exit")
+    assert restarted._host_index.get(SID) is None
+    await settle_local_launch_for_admission(restarted, SID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", [
+    "none", "holder", "generation", "ledger", "index", "indexed-replacement", "after-settlement",
+])
+async def test_background_retirement_publishes_only_to_original_holder_after_verified_exit(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, during: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    original = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, original)
+    entered, finish = Event(), Event()
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: True)
+    monkeypatch.setattr("agent_bridge.hosted_transport_launch._reap_original_host", lambda *_: None)
+    release = ledger.release
+    fence = manager._fence_launch
+
+    def pause_release(*args: str) -> bool:
+        entered.set()
+        assert finish.wait(5)
+        return False if during == "ledger" else release(*args)
+
+    def fence_then_fail(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("retire") and during == "index":
+            raise LaunchFencePendingError(SID, "flush")
+        fence(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "release", pause_release)
+    monkeypatch.setattr(manager, "_fence_launch", fence_then_fail)
+    assert manager._schedule_hosted_reap(record, "synthetic background retirement", require_exit=False)
+    task, _ = manager._hosted_reap_tasks[SID]
+    replacement = LocalRetirement(replace(record, nonce="replacement"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        with pytest.raises(ledger.HostedCleanupPendingError):
+            await settle_local_launch_for_admission(manager, SID)
+        assert original.retirement is None
+        if during == "holder":
+            monkeypatch.setitem(_UNSETTLED, SID, replacement)
+        elif during == "generation":
+            original.record = replace(record, owner_generation="replacement-owner")
+        elif during == "indexed-replacement":
+            assert manager._host_index is not None
+            await asyncio.to_thread(manager._host_index.register, replacement.record)
+    finally:
+        finish.set()
+        await task
+
+    if during in {"none", "after-settlement"}:
+        assert original.retirement is not None and original.retirement.settled
+        assert original.retirement.identity.owner_generation == record.owner_generation
+        assert original.retirement.identity.host == (123, "original-host")
+        assert original.retirement.identity.child == (124, "original-child")
+        if during == "none":
+            await settle_local_launch_for_admission(manager, SID)
+            assert SID not in _UNSETTLED
+        else:
+            assert manager._host_index is not None
+            await asyncio.to_thread(manager._host_index.register, replacement.record)
+            with pytest.raises(ledger.HostedCleanupPendingError):
+                await settle_local_launch_for_admission(manager, SID)
+            assert _UNSETTLED[SID] is original
+            current = manager._host_index.get(SID)
+            assert current is not None and current.nonce == "replacement"
+    else:
+        if during in {"ledger", "index", "indexed-replacement"}:
+            assert original.retirement is not None and not original.retirement.settled
+        else:
+            assert original.retirement is None
+        assert original.reaped is None and replacement.retirement is None
+        with pytest.raises(ledger.HostedCleanupPendingError):
+            await settle_local_launch_for_admission(manager, SID)
+        assert _UNSETTLED[SID] is (replacement if during == "holder" else original)
+        if during == "indexed-replacement":
+            assert manager._host_index is not None
+            current = manager._host_index.get(SID)
+            assert current is not None and current.nonce == "replacement"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
+@pytest.mark.asyncio
+async def test_exact_retirement_refuses_changed_group_evidence_before_stopping(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    original = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, original)
+    assert manager._host_index is not None
+    unproved = replace(record, extra={**record.extra, "host_group_leader": False})
+    await asyncio.to_thread(manager._host_index.register, unproved)
+
+    def forbid(*_: object, **__: object) -> None:
+        pytest.fail("the changed launch may not start physical retirement")
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence.retire_hosted_record", forbid)
+    with pytest.raises(LaunchFencePendingError, match=r"\(superseded\)"):
+        await manager._reap_launch(record, "stale group evidence")
+    assert original.retirement is None and _UNSETTLED[SID] is original
+    assert manager._host_index.get(SID) == unproved

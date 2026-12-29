@@ -109,6 +109,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from .committed_cleanup import CommitWatch
 from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
+from .local_retirement_evidence import LocalRetirementIdentity, LocalRetirementResult, reap_and_publish
 from .session_host.host_index import is_retiring
 from .session_host.index_writer import IndexJob, held_wait, index_job_outcome, run_index_job
 from .session_host_recovery_outcomes import capture_launch_handles, reserve_retiring_target
@@ -185,6 +186,7 @@ class LaunchFencePendingError(RemoteHostRecoveryPendingError):
 
     def __init__(
         self, session_id: str, reason: str, *, signalled: bool = False, standing: Any = None,
+        local_retirement: LocalRetirementResult | None = None,
     ) -> None:
         retained = (
             "signalled processes remain a cleanup obligation" if signalled
@@ -197,6 +199,7 @@ class LaunchFencePendingError(RemoteHostRecoveryPendingError):
         self.reason = reason
         self.signalled = signalled
         self.standing = standing
+        self.local_retirement = local_retirement
 
     @property
     def superseded(self) -> bool:
@@ -312,6 +315,7 @@ class _SessionHostLaunchFenceMixin:
         allow_absent: bool = False,
         apply: Apply | None = None,
         confirmed_stop: bool = False,
+        exact_local: bool = False,
     ) -> None:
         """Commit one launch-bound mutation only while ``expected`` is indexed.
 
@@ -335,6 +339,8 @@ class _SessionHostLaunchFenceMixin:
             session_id, expected, retire=retire, replacement=replacement, apply=apply,
         )
         if fence is None:
+            if exact_local:
+                raise LaunchFencePendingError(session_id, "read")
             return
         from .session_host.host_index import HostIndexFenceError
 
@@ -344,6 +350,7 @@ class _SessionHostLaunchFenceMixin:
                 allow_absent=allow_absent, apply=fence.apply,
                 owner=getattr(self, "_generation_id", "") or None,
                 confirmed_stop=confirmed_stop,
+                **({"exact_local": True} if exact_local else {}),
             )
         except HostIndexFenceError as exc:
             raise self._fence_refused(session_id, fence, exc) from None
@@ -613,31 +620,14 @@ class _SessionHostLaunchFenceMixin:
                         "retaining the session", sid, exc.reason)
             raise
 
-    def _reap_host_record(self, rec: Any, reason: str) -> None:
+    def _reap_host_record(self, rec: Any, reason: str) -> LocalRetirementResult | None:
         """Reap a Session Host and its child and retire the durable record.
 
-        A **local** launch follows the durable-intent order: commit a
-        ``retiring`` marker -- or re-admit an already-marked record against
-        the fresh index -- (a failure here changes nothing), stop the launch
-        (:func:`_stop_local_launch`) and retire the record once every process
-        is confirmed gone. A pinned kill waits at most 0.5 s for exit, a
-        hosted transport's Host stop at most its exit grace. A hosted
-        transport's stop also admits its cleanup ledger (lock, lease and disk
-        flush), so it is refused on an event loop thread before any effect
-        (``lock``): run it through :meth:`_reap_launch` or a background pass's
-        :meth:`_schedule_hosted_reap`. An async launch-bound caller uses
-        :meth:`_reap_launch` to keep the wait off the event loop. A failure after
-        signalling raises with ``signalled`` set and leaves the marked record
-        as the cleanup obligation. A **remote** launch's pids live on the far
-        side: its record is marked ``retiring`` the same way, with the
-        captured forward and relays detached under the fence; those are then
-        killed, and the far-side Host is stopped in the background. The record
-        is retired -- releasing the launch's targets -- only once that stop is
-        confirmed (a launch with no endpoint has nothing to stop and is
-        retired at once). Raises
-        :class:`LaunchFencePendingError` when the launch is not admitted, so a
-        caller (holding the session's launch lock) settles its session only
-        after a successful return.
+        For a local launch: commit or re-admit the retiring marker, confirm
+        process/tree exit, settle its cleanup ledger and retire the exact index
+        record. A post-exit failure retains the obligation and carries exit
+        evidence separately. A remote launch detaches its captured handles
+        under the fence and leaves a far-side stop to its background owner.
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
@@ -658,14 +648,14 @@ class _SessionHostLaunchFenceMixin:
             if not (getattr(rec, "endpoint", None) or {}):
                 self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
                 self._kill_launch_handles_sync(*handles)
-                return
+                return None
             self._fence_launch(
                 sid, rec, replacement=None if marked is rec else marked,
                 allow_absent=True, apply=settle,
             )
             self._kill_launch_handles_sync(*handles)
             self._schedule_remote_reap(marked, reason)
-            return
+            return None
         if is_hosted_transport(rec) and _on_event_loop():
             log.warning("Hosted Session Host reap for %s requested on the event loop; "
                         "not admitted (run it off-loop)", sid)
@@ -674,22 +664,28 @@ class _SessionHostLaunchFenceMixin:
         # retiring, perhaps read from a stale snapshot -- against the freshly
         # read index before any signal. An absent launch was retired already
         # and is not rewritten; only its still-pinned processes are reaped.
-        if marked is not rec:
-            self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
-        else:
-            self._fence_launch(sid, rec, allow_absent=True)
-        if not _stop_local_launch(rec):
+        identity = LocalRetirementIdentity.from_record(rec)
+        exact = identity is not None
+        self._fence_launch(sid, rec, replacement=None if marked is rec else marked,
+                           allow_absent=not exact, exact_local=exact)
+        retirement = retire_hosted_record(rec, grace=0.0 if is_retiring(rec) else None) if is_hosted_transport(rec) else None
+        if not (retirement.gone if retirement is not None else _stop_local_launch(rec)):
             log.warning("Session Host processes for %s did not exit; keeping the "
                         "retiring record as a cleanup obligation", sid)
             raise LaunchFencePendingError(sid, "exit", signalled=True)
+        evidence = LocalRetirementResult(identity, settled=False) if identity is not None else None
+        if retirement is not None and not retirement.ledger_settled:
+            raise LaunchFencePendingError(sid, "flush", signalled=True, local_retirement=evidence)
         try:
             self._fence_launch(
-                sid, rec, retire=True, allow_absent=True, apply=settle, confirmed_stop=True,
+                sid, rec, retire=True, allow_absent=not exact, apply=settle,
+                confirmed_stop=True, exact_local=exact,
             )
         except LaunchFencePendingError as exc:
-            raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
+            raise LaunchFencePendingError(sid, exc.reason, signalled=True, local_retirement=evidence) from None
+        return replace(evidence, settled=True) if evidence is not None else None
 
-    async def _reap_launch(self, rec: Any, reason: str) -> None:
+    async def _reap_launch(self, rec: Any, reason: str) -> LocalRetirementResult | None:
         """:meth:`_reap_host_record` for an async operation holding the launch lock.
 
         A local reap's signal and exit wait run in a worker thread, so the
@@ -704,11 +700,8 @@ class _SessionHostLaunchFenceMixin:
         """
         if getattr(rec, "boundary", "local") != "local":
             self._reap_host_record(rec, reason)
-            return
-        await run_off_loop(
-            functools.partial(self._reap_host_record, rec, reason),
-            f"Session Host reap for {rec.session_id}",
-        )
+            return None
+        return await reap_and_publish(rec, functools.partial(self._reap_host_record, rec, reason))
 
     def _admitted_record(self, session_id: str) -> Any:
         """The session's indexed launch from a strict fresh read (``None``: none).

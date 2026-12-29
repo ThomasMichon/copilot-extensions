@@ -366,6 +366,15 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     if not clear:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
     verify_holder()
+    if isinstance(custody, LocalRetirement) and custody.settled_for_admission():
+        try:
+            current = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError) as exc:
+            raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+        verify_holder()
+        if current is None and custody.settled_for_admission():
+            del _UNSETTLED[session_id]
+            return
     if custody is not None:
         if not observed_exit:
             if isinstance(custody, LocalRetirement):

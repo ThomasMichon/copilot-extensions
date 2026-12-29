@@ -46,6 +46,7 @@ from .host_record import (
     _launch_posture_kept,
     _private_root,
     _published,
+    _same_local_retirement,
     is_retiring,
     launch_identity,
 )
@@ -420,6 +421,7 @@ class HostIndex(_IndexCache):
         apply: Callable[[], object] | None = None,
         owner: str | None = None,
         confirmed_stop: bool = False,
+        exact_local: bool = False,
     ) -> None:
         """The single commit-time compare-and-set for one launch-bound operation.
 
@@ -474,7 +476,7 @@ class HostIndex(_IndexCache):
             self._fenced_apply(
                 session_id, expected, retire=retire, replacement=replacement,
                 allow_absent=allow_absent, apply=apply, owner=owner,
-                confirmed_stop=confirmed_stop,
+                confirmed_stop=confirmed_stop, exact_local=exact_local,
             )
 
     def _fenced_apply(
@@ -488,6 +490,7 @@ class HostIndex(_IndexCache):
         apply: Callable[[], object] | None,
         owner: str | None,
         confirmed_stop: bool,
+        exact_local: bool,
     ) -> None:
         provisioning = expected is None and replacement is not None and not retire
         try:
@@ -501,7 +504,7 @@ class HostIndex(_IndexCache):
         try:
             self._fence_commit(
                 txn, session_id, expected, retire=retire, replacement=replacement,
-                allow_absent=allow_absent, owner=owner, confirmed_stop=confirmed_stop,
+                allow_absent=allow_absent, owner=owner, confirmed_stop=confirmed_stop, exact_local=exact_local,
             )
         finally:
             self._publish(txn.latest, txn.undecodable)
@@ -519,10 +522,13 @@ class HostIndex(_IndexCache):
         allow_absent: bool,
         owner: str | None,
         confirmed_stop: bool,
+        exact_local: bool,
     ) -> None:
         if self._unreadable(session_id, txn.undecodable):
             raise HostIndexFenceError("read")
         current = txn.read.get(session_id)
+        if exact_local and not _same_local_retirement(current, expected):
+            raise HostIndexFenceError("superseded", current)
         same = launch_identity(current) == launch_identity(expected)
         if not same and not (allow_absent and current is None):
             raise HostIndexFenceError("superseded", current)
