@@ -8,14 +8,7 @@ active-state transitions. The conclusion-retry claim/revalidate family
 (``record_spawn_conclusion``, ``claim_spawn_conclusion_retry``,
 ``validate_spawn_conclusion_claim``) later split further into its own
 sibling mixin, :mod:`agent_dispatch.queue_spawn_conclusion` (module size);
-``_validate_conclusion_claim``/``_newer_worktree_reservation`` stayed here
-since ``_update_reservation`` (below, used by several transitions that
-remain in this module) also needs them. The three simple
-read-only lookups (``get_reservation``, ``latest_reservation``,
-``list_reservations``) stayed behind in ``queue.py`` itself, both because
-``list_reservations`` calls ``self._canonical_repo`` (a ``TaskQueue``
-helper genuinely defined there) and to keep this module comfortably under
-the 1,000-line cap.
+``_update_reservation`` owns shared transition and cleanup fences.
 
 ``SpawnReservation``/``TaskError``/``SpawnState``/``Status`` live in the
 dependency-free :mod:`agent_dispatch.queue_records`, imported here as
@@ -804,6 +797,12 @@ class SpawnReservationMixin(SpawnDeferralMixin, SpawnCompletionMixin, SpawnRelea
             ):
                 advance_pool_startup(conn, key, self._now(now))
                 revision += 1
+            if changed_handle or revision != row["startup_revision"]:
+                from .spawn_script_body import require_script_scope_revision
+                effective = row["session_handle"] if session_handle is None else session_handle
+                require_script_scope_revision(
+                    effective, key, row["task_id"], revision, startup_complete,
+                )
             try:
                 conn.execute(
                     "UPDATE spawn_reservations SET state = ?, updated_at = ?, "

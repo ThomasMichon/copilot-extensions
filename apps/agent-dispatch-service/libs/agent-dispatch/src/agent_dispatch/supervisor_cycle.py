@@ -255,9 +255,10 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         try:
             if ok:
                 with task_trace.stage("record_spawn"):
+                    revision = handle.get("startup_revision", reservation.get("startup_revision"))
                     self.client.record_spawn(
                         key, session_handle=handle.get("session"), worktree=handle.get("worktree"),
-                        startup_complete=True, startup_revision=reservation.get("startup_revision"),
+                        startup_complete=True, startup_revision=revision,
                         **({"session_info": handle["session_info"]} if "session_info" in handle else {}),
                     )
                 if self.publish_activity:

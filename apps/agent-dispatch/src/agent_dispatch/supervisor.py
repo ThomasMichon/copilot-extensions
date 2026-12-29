@@ -111,6 +111,7 @@ from .spawn_script_body import (  # noqa: F401 -- compatibility re-exports
     _parse_script_body_handle,
     _tracking,
     make_script_spawn,
+    script_body_verdict,
 )
 from .supervisor_conclusion import (  # noqa: F401 -- re-exported for existing call sites/tests
     _CONCLUSION_COMPLETE,
@@ -361,6 +362,10 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         #: reservation key -> body incarnation whose grace window is tracked.
         self._dormant_body: dict[str, tuple[Any, Any, Any]] = {}
         self._resume_retry_after: dict[str, float] = {}
+        self._conclusion_scan_after: tuple[float, str] | None = None
+        self._scope_failure_scan_after: Path | None = None
+        self._scope_failure_inventory: tuple[tuple[Path, ...], float, list[Path]] | None = None
+        self._scope_failure_probe_after = 0.0
         #: Nudge sender used by :meth:`nudge_stalled`. Injectable for tests.
         self.nudge_fn = nudge_fn or _default_nudge
         #: Idle-confirm sender used by :meth:`nudge_idle_headless_tasks`.
@@ -671,6 +676,17 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             return prepare_task(self.client, task, reservation, instance=self.pool_instance if callable(ordinary) and ordinary(task) else None,
                                 supervisor_id=self.supervisor_id)
         if not self._spawn_requires_reusable_worktree(task):
+            from .supervisor_lane_status import RESTART_NATIVE_LANE
+
+            if (RESTART_NATIVE_LANE.get()
+                    and self._spawn_attribute(task, "allocation_interface", "") == "script"):
+                return {
+                    **task, "_script_scope_startup": {
+                        "key": reservation["key"], "revision": reservation["startup_revision"],
+                        "carried_handle": reservation.get("session_handle"),
+                        "client": self.client,
+                    },
+                }
             return task
         from .workspace_binding import prepare_workspace
         return prepare_workspace(self, task, reservation)
@@ -717,7 +733,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 _worker_id, pid, start_token, _task_file = script_handle
                 try:
-                    return self.script_body_verdict_fn(pid, start_token) != _tracking().GONE
+                    return self._script_scope_verdict(reservation, pid, start_token) != _tracking().GONE
                 except Exception:
                     return True
             worktree = _worktree_from_reservation(
@@ -761,7 +777,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         if script_handle is not None:
             _worker_id, pid, start_token, _task_file = script_handle
             try:
-                return self.script_body_verdict_fn(pid, start_token) != _tracking().GONE
+                return self._script_scope_verdict(reservation, pid, start_token) != _tracking().GONE
             except Exception:
                 return True
         # A suspended CLI normally releases its process slot. A pending
@@ -911,6 +927,13 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             return False
         return True
 
+    def _script_scope_verdict(
+        self, reservation: dict[str, Any], pid: int, start_token: str | None,
+    ) -> str:
+        return script_body_verdict(
+            reservation.get("session_handle"), pid, start_token, self.script_body_verdict_fn,
+        )
+
     def reconcile_reserving(self, *, now: float | None = None) -> int:
         """Recover pre-launch reservations after a supervisor interruption.
 
@@ -1012,7 +1035,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 worker_id, pid, start_token, _task_file = script_handle
                 try:
-                    verdict = self.script_body_verdict_fn(pid, start_token)
+                    verdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     verdict = _tracking().UNKNOWN
                 if verdict == _tracking().UNKNOWN:
@@ -1359,8 +1382,11 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
 
     def release_requested_bodies(self, *, now: float | None = None) -> int:
         """Retire proven-absent bodies and preserve cleanup obligations."""
+        from .script_scope_settlement import is_scoped, release_scoped, sweep_unpublished
+
         now = time.time() if now is None else now
         released = 0
+        sweep_unpublished(self)
         try:
             rearm_claim_held_cleanup(self)
         except (DispatchError, httpx.TransportError):
@@ -1388,6 +1414,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             except DispatchError:
                 continue
             if not self._matches_pool(task):
+                continue
+            if is_scoped(res):
+                released += release_scoped(self, res)
                 continue
             from .supervisor_pool_retry import reconcile_retry_completion
             completed_retry = reconcile_retry_completion(self, res, task)
@@ -2270,18 +2299,42 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         double-launch. Verification-gated submissions remain recoverable until
         accepted or abandoned. Returns the number settled.
         """
+        from .script_scope_settlement import (
+            complete_proved_script_startup,
+            is_scoped,
+            retry_scoped_cleanup,
+            settle_proved_scoped,
+        )
+
         settled = 0
         reservations = self._pool_reservations(
             state=(f"{SpawnState.RESERVING},{SpawnState.SPAWNED},{SpawnState.COLD}")
         )
-        reservations.extend(
-            self._pool_reservations(
-                state=SpawnState.SETTLED,
-                conclusion_state=_CONCLUSION_PENDING,
-            )[:_CONCLUSION_PER_CYCLE]
+        pending = self._pool_reservations(
+            state=SpawnState.SETTLED, conclusion_state=_CONCLUSION_PENDING,
         )
+        if pending:
+            from bisect import bisect_right
+
+            def order(row: dict[str, Any]) -> tuple[float, str]:
+                return -float(row["reserved_at"]), str(row["key"])
+
+            pending.sort(key=order)
+            cursor = self._conclusion_scan_after
+            start = (bisect_right(pending, cursor, key=order) if cursor is not None else 0)
+            start %= len(pending)
+            batch = (pending[start:] + pending[:start])[:_CONCLUSION_PER_CYCLE]
+            self._conclusion_scan_after = order(batch[-1])
+            reservations.extend(batch)
+        else:
+            self._conclusion_scan_after = None
         now = time.time()
         for res in reservations:
+            scoped = is_scoped(res)
+            if scoped and res.get("state") == SpawnState.SPAWNED:
+                res = complete_proved_script_startup(self, res)
+                if res.get("state") == SpawnState.RELEASING:
+                    continue
             if (
                 res.get("release_requested")
                 and isinstance(self._conclusion_retry_payload(res).get("worktree_cleanup"), dict)
@@ -2295,6 +2348,16 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if task.get("status") in terminal:
                 if res.get("state") == SpawnState.RESERVING:
                     self._retain_terminal_startup(res, task)
+                    continue
+                if scoped:
+                    if res.get("state") == SpawnState.SETTLED:
+                        retry_scoped_cleanup(self, res)
+                    elif self._script_scope_verdict(res, 0, None) == _tracking().GONE and (
+                        self._fence_terminal_startup(res, task)
+                    ):
+                        settled += int(settle_proved_scoped(
+                            self, res, detail=self._completion_detail(task),
+                        ))
                     continue
                 conclusion_claim_token: str | None = None
                 if (
@@ -2512,9 +2575,6 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                     continue
                 local_sid = _parse_local_body_handle(res.get("session_handle"))
                 script_handle = _parse_script_body_handle(res.get("session_handle"))
-                if script_handle is not None:
-                    _worker_id, _pid, _start_token, task_file = script_handle
-                    _cleanup_script_task_file(task_file)
                 if (
                     not exclusive
                     and local_sid is not None
@@ -2689,6 +2749,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         settled += 1
                     except DispatchError:
                         continue
+                if script_handle is not None:
+                    _cleanup_script_task_file(script_handle[3])
                 if policy_applies and conclusion_claim_token is None:
                     try:
                         claim = self._conclusion_client.claim_spawn_conclusion_retry(res["key"])
@@ -2872,7 +2934,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 _worker_id, pid, start_token, _task_file = script_handle
                 if self.publish_activity:
                     try:
-                        verdict = self.script_body_verdict_fn(pid, start_token)
+                        verdict = self._script_scope_verdict(res, pid, start_token)
                     except Exception:
                         verdict = _tracking().UNKNOWN
                     try:
@@ -2886,7 +2948,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 if task.get("status") not in _LEASED or not owner:
                     continue
                 try:
-                    sverdict = self.script_body_verdict_fn(pid, start_token)
+                    sverdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     sverdict = _tracking().UNKNOWN
                 if sverdict == _tracking().LIVE and self.heartbeat:
@@ -2978,6 +3040,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         Returns the count recovered.
         """
         from . import tracking
+        from .script_scope_settlement import is_scoped, settle_proved_scoped
 
         recovered = 0
         for res in self._pool_reservations(state=SpawnState.SPAWNED):
@@ -3127,7 +3190,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 worker_id, pid, start_token, task_file = script_handle
                 try:
-                    sverdict = self.script_body_verdict_fn(pid, start_token)
+                    sverdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     sverdict = tracking.UNKNOWN
                 if sverdict == tracking.GONE:
@@ -3139,10 +3202,16 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                             or action_inhibited("worker-admission", logger=log)
                         ):
                             continue
+                        detail = "script body exited before acquiring the task"
+                        if is_scoped(res):
+                            recovered += int(settle_proved_scoped(
+                                self, res, detail=detail, release_requested=True, unclaimed=True,
+                            ))
+                            continue
                         try:
                             self.client.fail_spawn(
                                 res["key"],
-                                detail="script body exited before acquiring the task",
+                                detail=detail,
                                 release_requested=True,
                             )
                             _cleanup_script_task_file(task_file)
@@ -3150,7 +3219,6 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         except DispatchError:
                             log.exception("failed to release unclaimed script startup %s", res["key"])
                         continue
-                    _cleanup_script_task_file(task_file)
                     detail = (
                         "script body exited without explicit complete/abandon "
                         f"(worker {worker_id}, pid {pid})"
@@ -3166,10 +3234,17 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                         )
                     except DispatchError:
                         log.exception("failed to abandon gone script task %s", task["id"])
+                        continue
+                    if is_scoped(res):
+                        recovered += int(settle_proved_scoped(
+                            self, res, detail=detail, release_requested=True,
+                        ))
+                        continue
                     try:
                         self.client.settle_spawn(
                             res["key"], detail=detail, release_requested=True
                         )
+                        _cleanup_script_task_file(task_file)
                         recovered += 1
                         log.info(
                             "abandoned gone script body for task %s (%s)",

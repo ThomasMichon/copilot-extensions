@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,26 @@ _PROBE_TIMEOUT_S = 10.0
 DiskUsageFn = Callable[[Path], Any]
 WhichFn = Callable[[str], str | None]
 ProbeRunner = Callable[[Sequence[str], Mapping[str, str], Path | None, float], tuple[int, str]]
+
+
+def require_legacy_dispatch_reader_boundary(home: Path) -> None:
+    """Keep the app selected until every scoped attempt is durably retired."""
+    if sys.platform != "linux":
+        return
+    root = states.suite_root(home) / "apps" / "agent-dispatch" / "run" / "script-worker-scopes"
+    if root.resolve() != root:
+        raise RuntimeError("cannot prove the Dispatch script-scope rollback boundary")
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or root.resolve(strict=True) != root:
+        raise RuntimeError("cannot prove the Dispatch script-scope rollback boundary")
+    if next(root.iterdir(), None) is not None:
+        raise RuntimeError(
+            "Dispatch script scopes still need the application reader; "
+            "keep the application selected until its supervisor retires them before rollback"
+        )
 
 
 def _run_probe(
