@@ -626,8 +626,12 @@ def prepare_gh_invocation(
     eff_cwd = (cwd or Path.cwd()).resolve()
     run_fn = subprocess.run if runner is None else runner
     cleanup: list[Path] = []
+    import contextlib
+    from . import identity_marker
 
+    stack = contextlib.ExitStack()
     try:
+        stack.enter_context(identity_marker.scoped_identity_key_cache())
         if sub_args[0] == "api":
             prepared_api = _prepare_gh_api_args(
                 gh_executable,
@@ -901,3 +905,5 @@ def prepare_gh_invocation(
         for p in cleanup:
             p.unlink(missing_ok=True)
         raise
+    finally:
+        stack.close()
