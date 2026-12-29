@@ -100,7 +100,7 @@ def test_native_adapter_list_ignores_lan_and_nonpreferred_wsl_addresses(
         return 0
 
     monkeypatch.setattr(native, "_native_get_addresses", lambda: get_addresses)
-    assert native._read_adapters() == (True, "192.0.2.17")
+    assert native._read_adapters().result == (True, "192.0.2.17")
     assert sizes == [15 * 1024, 24 * 1024]
     del keep_alive
 
@@ -209,11 +209,11 @@ def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pyte
     release = threading.Event()
     attempts: list[None] = []
 
-    def stalled() -> tuple[bool, str]:
+    def stalled() -> native._AdapterSnapshot:
         attempts.append(None)
         entered.set()
         release.wait(5)
-        return True, "192.0.2.17"
+        return native._AdapterSnapshot(time.monotonic(), (True, "192.0.2.17"))
 
     monkeypatch.setattr(native, "_read_adapters", stalled)
     try:
@@ -253,13 +253,13 @@ def test_standalone_probe_waits_for_handoff_without_reusing_its_result(
     waiting = threading.Event()
     calls: list[str] = []
 
-    def observe() -> tuple[bool, str]:
+    def observe() -> native._AdapterSnapshot:
         if not calls:
             calls.append("192.0.2.17")
             release.wait(5)
         else:
             calls.append("192.0.2.18")
-        return True, calls[-1]
+        return native._AdapterSnapshot(time.monotonic(), (True, calls[-1]))
 
     monkeypatch.setattr(native, "_read_adapters", observe)
     poller = native.WslAdapterPoller(max_age=5)
@@ -298,13 +298,13 @@ def test_late_observation_is_used_only_by_its_original_selection(
     release = threading.Event()
     attempts: list[str] = []
 
-    def observe() -> tuple[bool, str]:
+    def observe() -> native._AdapterSnapshot:
         if not attempts:
             attempts.append("192.0.2.17")
             release.wait(5)
-            return True, "192.0.2.17"
+            return native._AdapterSnapshot(time.monotonic(), (True, "192.0.2.17"))
         attempts.append("192.0.2.18")
-        return True, "192.0.2.18"
+        return native._AdapterSnapshot(time.monotonic(), (True, "192.0.2.18"))
 
     monkeypatch.setattr(native, "_read_adapters", observe)
     poller = native.WslAdapterPoller(max_age=5)
@@ -323,6 +323,71 @@ def test_late_observation_is_used_only_by_its_original_selection(
     assert attempts == (["192.0.2.17", "192.0.2.18"] if retarget else ["192.0.2.17"])
 
 
+@pytest.mark.parametrize("wait_for_worker", [False, True])
+def test_handoff_discards_table_that_ages_during_switch_lookup(
+    monkeypatch: pytest.MonkeyPatch, wait_for_worker: bool,
+) -> None:
+    monkeypatch.setattr(native, "_pending", None)
+    now = [100.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    captures: list[float] = []
+    addresses = [_unicast("192.0.2.17"), _unicast("192.0.2.18")]
+    create_observation = native._Observation
+
+    def observe_wait(owner: object | None) -> native._Observation:
+        observation = create_observation(owner)
+        wait = observation.done.wait
+
+        def wait_after_join(timeout: float | None = None) -> bool:
+            waiting.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(observation.done, "wait", wait_after_join)
+        return observation
+
+    def read_table(
+        _family: int, _flags: int, _reserved: None, adapters: ctypes._Pointer[native._Adapter],
+        _size: ctypes._Pointer[ctypes.c_uint32],
+    ) -> int:
+        unicast, _ = addresses[len(captures)]
+        captures.append(now[0])
+        adapters[0] = native._Adapter(
+            AdapterName=_ADAPTER_NAME, FriendlyName="vEthernet (WSL)",
+            Description="Hyper-V Virtual Ethernet Adapter", FirstUnicastAddress=ctypes.pointer(unicast),
+        )
+        return 0
+
+    def read_switches() -> set[UUID]:
+        if len(captures) == 1:
+            entered.set()
+            assert release.wait(5)
+        return {UUID(_INTERFACE)}
+
+    monkeypatch.setattr(native, "_native_get_addresses", lambda: read_table)
+    monkeypatch.setattr(native, "_wsl_nat_interfaces", read_switches)
+    monkeypatch.setattr(native, "_Observation", observe_wait)
+    poller = native.WslAdapterPoller(max_age=5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = pool.submit(native.query_wsl_adapter, 3.0 if wait_for_worker else 0.02, poller=poller)
+        try:
+            assert entered.wait(1)
+            assert waiting.wait(1)
+            if not wait_for_worker:
+                with pytest.raises(native.WslAdapterPending):
+                    initial.result(timeout=1)
+            now[0] = 106.0
+        finally:
+            pending = native._pending
+            release.set()
+            assert pending is not None and pending.done.wait(1)
+        if wait_for_worker:
+            with pytest.raises(native.WslAdapterPending, match="table expired"):
+                initial.result(timeout=1)
+    assert native.query_wsl_adapter(2.0, poller=poller) == (True, "192.0.2.18")
+    assert captures == [100.0, 106.0]
+
+
 @pytest.mark.parametrize("retarget", [False, True])
 def test_handoff_environment_reuses_a_late_observation_only_for_its_target(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retarget: bool,
@@ -337,13 +402,13 @@ def test_handoff_environment_reuses_a_late_observation_only_for_its_target(
     release = threading.Event()
     attempts: list[str] = []
 
-    def observe() -> tuple[bool, str]:
+    def observe() -> native._AdapterSnapshot:
         if not attempts:
             attempts.append("192.0.2.17")
             release.wait(5)
         else:
             attempts.append("192.0.2.18")
-        return True, attempts[-1]
+        return native._AdapterSnapshot(time.monotonic(), (True, attempts[-1]))
 
     def fast_wait(timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
         budget = 0.02 if not release.is_set() else timeout

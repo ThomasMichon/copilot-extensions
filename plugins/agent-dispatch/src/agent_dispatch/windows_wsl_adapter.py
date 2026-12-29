@@ -103,7 +103,16 @@ def _native_get_addresses() -> _AdapterQuery:
     return cast(_AdapterQuery, get_addresses)
 
 
-def _read_adapters() -> tuple[bool, str | None]:
+@dataclass(frozen=True)
+class _AdapterSnapshot:
+    captured_at: float
+    result: tuple[bool, str | None]
+
+    def expired(self, max_age: float) -> bool:
+        return time.monotonic() - self.captured_at > max_age
+
+
+def _read_adapters() -> _AdapterSnapshot:
     get_addresses = _native_get_addresses()
     size = ctypes.c_uint32(_INITIAL_BUFFER_SIZE)
     for _ in range(3):
@@ -112,7 +121,8 @@ def _read_adapters() -> tuple[bool, str | None]:
         adapters = ctypes.cast(buffer, ctypes.POINTER(_Adapter))
         code = get_addresses(socket.AF_INET, _ADDRESS_FLAGS, None, adapters, ctypes.pointer(size))
         if code == 0:
-            return _find_wsl_ipv4(adapters)
+            captured_at = time.monotonic()
+            return _AdapterSnapshot(captured_at, _find_wsl_ipv4(adapters))
         if code != _ERROR_BUFFER_OVERFLOW:
             raise WslAdapterError(f"GetAdaptersAddresses failed (Win32 error {code})")
         if not allocated < size.value <= _MAX_BUFFER_SIZE:
@@ -219,9 +229,8 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
 class _Observation:
     owner: object | None
     done: threading.Event = field(default_factory=threading.Event)
-    result: tuple[bool, str | None] | None = None
+    snapshot: _AdapterSnapshot | None = None
     error: Exception | None = None
-    completed_at: float = 0.0
 
 
 @dataclass
@@ -247,11 +256,10 @@ _pending: _Observation | None = None
 
 def _observe(pending: _Observation) -> None:
     try:
-        pending.result = _read_adapters()
+        pending.snapshot = _read_adapters()
     except Exception as error:
         pending.error = error
     finally:
-        pending.completed_at = time.monotonic()
         pending.done.set()
 
 
@@ -264,7 +272,11 @@ def query_wsl_adapter(timeout: float, *, poller: WslAdapterPoller | None = None)
         with _lock:
             owner = poller._owner if poller is not None else None
             retained = poller._pending if poller is not None else None
-            if poller is not None and retained is not None and retained.done.is_set() and time.monotonic() - retained.completed_at > poller.max_age:
+            if (
+                poller is not None and retained is not None and retained.done.is_set()
+                and retained.snapshot is not None and retained.snapshot.expired(poller.max_age)
+            ):
+                poller._pending = None
                 retained = None
             if retained is not None:
                 pending = retained
@@ -297,6 +309,9 @@ def query_wsl_adapter(timeout: float, *, poller: WslAdapterPoller | None = None)
                 poller._pending = None
     if pending.error is not None:
         raise WslAdapterError(str(pending.error)) from pending.error
-    if pending.result is None:
+    snapshot = pending.snapshot
+    if snapshot is None:
         raise WslAdapterError("GetAdaptersAddresses returned no observation")
-    return pending.result
+    if poller is not None and snapshot.expired(poller.max_age):
+        raise WslAdapterPending("Windows WSL adapter table expired before handoff could use it")
+    return snapshot.result

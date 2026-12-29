@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -362,10 +363,10 @@ def test_stalled_handoff_warns_without_arming_cooldown_and_recovers(
         _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=900,
     )
 
-    def blocked() -> tuple[bool, str]:
+    def blocked() -> native._AdapterSnapshot:
         probes.append("native")
         release.wait(5)
-        return True, "192.0.2.17"
+        return native._AdapterSnapshot(time.monotonic(), (True, "192.0.2.17"))
 
     def query(timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
         return native.query_wsl_adapter(timeout if release.is_set() else 0.02, poller=poller)
