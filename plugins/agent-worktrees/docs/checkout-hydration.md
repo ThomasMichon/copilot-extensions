@@ -1,13 +1,15 @@
 # Reversible checkout dehydration
 
 > **Status.** Manual commands, hydrate-before-entry, opt-in automatic
-> post-exit dehydration, per-worktree holds, machine-local mode control and
-> read-only `list --json` hydration projection are implemented. Automatic
-> dehydration is **off** unless the machine-local project config enables it
-> (see [Automatic dehydration and entry hydration](#automatic-dehydration-and-entry-hydration)).
-> Manager UI rendering (`(D)` suffixes, actions and configuration controls) is
-> the remaining Phase 5 consumer slice. `agent-worktrees dehydrate --capabilities`
-> reports `"trigger": ["manual", "automatic-post-exit"]`, `"automatic": true`,
+> post-exit dehydration, per-worktree holds, machine-local mode control,
+> read-only `list --json` hydration projection, and Worktree Manager UI
+> controls (`(D)` state suffixes, interrupted/hold display, capability
+> discovery, manual Dehydrate/Rehydrate/Reconcile/Hold actions, and policy
+> switching) are implemented. Automatic dehydration is **off** unless the
+> machine-local project config enables it (see
+> [Automatic dehydration and entry hydration](#automatic-dehydration-and-entry-hydration)).
+> `agent-worktrees dehydrate --capabilities` reports
+> `"trigger": ["manual", "automatic-post-exit"]`, `"automatic": true`,
 > `"automatic_policy"` (key and default), `"entry_hydration": true`,
 > `"holds": true`, `"policy_control": true` and `"list_projection": true`.
 
