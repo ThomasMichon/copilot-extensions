@@ -1,0 +1,581 @@
+"""In-process CI enforcers for installer performance budgets (Enforcers 1-5).
+
+Exercises all five performance-defense contracts without spawning processes or
+mutating repository state so the required ``unit-tests`` PR lane catches bloat,
+hash-amplification, preflight cold-spawn, log-silence, and diagnostics regressions:
+
+1. Static bloat & shrink-only budget ratchet (``check_installer_bloat``).
+2. Closed-wheel file-I/O & hash-amplification budget (``freeze_inputs``).
+3. Preflight subprocess-hop & ``-B`` flag accounting + zero-spawn current-app skip.
+4. ``update-phase-timings/v1`` log parser, 5-minute wall-time & 30 s silence gate.
+5. Child diagnostics forwarding & wheel-deadline starvation ratchet (``_child``).
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+import importlib.util
+from importlib.abc import Loader
+from importlib.machinery import ModuleSpec
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import check_installer_bloat as bloat
+import parse_update_timings as timings
+
+
+def _budget_ceiling(section: str, metric: str) -> int:
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    targets = cfg.get("targets", {}).get(section, {})
+    baselines = cfg.get("baselines", {}).get(section, {})
+    value = baselines.get(metric, targets[metric])
+    assert isinstance(value, int)
+    return value
+
+
+def _load_installer_engine(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "versioned-runtime"))
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "installer-engine"))
+    path = REPO / "libs" / "installer-engine" / "installer_engine.py"
+    spec = cast(
+        ModuleSpec,
+        importlib.util.spec_from_file_location("enforcer_installer_engine", path),
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    cast(Loader, spec.loader).exec_module(module)
+    return module
+
+
+# ── Enforcer 1: Static bloat & shrink-only budget ratchet ───────────────────
+
+
+def test_enforcer1_budget_config_is_well_formed_and_shrink_only() -> None:
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert cfg["schema"] == bloat.SCHEMA
+    targets = cfg["targets"]
+    assert targets["timings_s"]["full_suite_update_total_s"] <= 300
+    assert targets["timings_s"]["incremental_update_total_s"] <= 60
+    assert targets["timings_s"]["noop_update_total_s"] <= 15
+    assert targets["timings_s"]["max_log_silence_s"] <= 30
+    assert targets["preflight"]["subprocess_call_sites"] == 0
+    assert targets["preflight"]["no_bytecode_flag_sites"] == 0
+    assert targets["io"]["closed_wheel_freeze_hash_passes"] == 1
+    assert targets["deadline"]["wheel_deadline_clamps_child_timeout"] == 0
+
+
+def test_enforcer1_no_bytecode_flag_audit_and_ratchet(tmp_path: Path) -> None:
+    plan = (
+        tmp_path / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_runtime_plan.py"
+    )
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(
+        "import subprocess\n"
+        "subprocess.run(['python', '-I', '-B', 'probe.py'])\n"
+        "subprocess.run(['python', 'normal.py'])\n",
+        encoding="utf-8",
+    )
+    audit = bloat.audit_repo(tmp_path)
+    assert audit["preflight"]["subprocess_call_sites"] == 2
+    assert audit["preflight"]["no_bytecode_flag_sites"] == 1
+    cfg = bloat.build_refreshed_config(audit, initialize=True)
+    assert bloat.check_budget(audit, cfg) == []
+
+    # Adding a second -B cold spawn must immediately breach the shrink-only baseline.
+    plan.write_text(
+        "import subprocess\n"
+        "subprocess.run(['python', '-I', '-B', 'probe1.py'])\n"
+        "subprocess.run(['python', '-I', '-B', 'probe2.py'])\n",
+        encoding="utf-8",
+    )
+    grown = bloat.audit_repo(tmp_path)
+    errors = bloat.check_budget(grown, cfg)
+    assert any("preflight.no_bytecode_flag_sites=2 exceeds baseline 1" in e for e in errors)
+
+
+# ── Enforcer 2: Closed-wheel file-I/O & hash-amplification guard ────────────
+
+
+def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _load_installer_engine(monkeypatch)
+    plugin = tmp_path / "source" / "demo-plugin"
+    (plugin / "src" / "demo_plugin").mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "demo-plugin"\nversion = "1.0.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    (plugin / "src" / "demo_plugin" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (plugin / "src" / "demo_plugin" / "core.py").write_text("def run(): return 1\n", encoding="utf-8")
+    # Seed a generated bytecode artifact to measure include_generated behavior.
+    cache_dir = plugin / "src" / "demo_plugin" / "__pycache__"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "core.cpython-312.pyc").write_bytes(b"pyc-fixture")
+
+    original_fingerprint = engine.runtime.fingerprint_source
+    hash_passes = 0
+    hashed_paths_per_pass: list[tuple[Path, ...]] = []
+
+    def counting_fingerprint(files: tuple[Path, ...], *args: Any, **kwargs: Any) -> str:
+        nonlocal hash_passes
+        hash_passes += 1
+        hashed_paths_per_pass.append(tuple(files))
+        return cast(str, original_fingerprint(files, *args, **kwargs))
+
+    class _InlineExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _InlineExecutor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+            fut: Future[Any] = Future()
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
+
+    def _serial_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        return results
+
+    fingerprint_mod = engine.runtime._runtime_component("versioned_runtime_fingerprint")
+    monkeypatch.setattr(fingerprint_mod, "ThreadPoolExecutor", _InlineExecutor)
+    monkeypatch.setattr(engine, "_bounded_content_map", _serial_map)
+    monkeypatch.setattr(engine.runtime, "fingerprint_source", counting_fingerprint)
+    dest = tmp_path / "frozen"
+    frozen = engine.freeze_inputs(plugin, dest, closed_wheel_source=True)
+    assert frozen.closed_wheel_source is True
+
+    max_passes = _budget_ceiling("io", "closed_wheel_freeze_hash_passes")
+    assert hash_passes <= max_passes, (
+        f"closed_wheel freeze_inputs performed {hash_passes} full hash passes "
+        f"(budget ceiling: {max_passes}, target: 1)"
+    )
+
+    generated_hashed = sum(
+        1 for p in hashed_paths_per_pass[0] if "__pycache__" in p.parts or p.suffix == ".pyc"
+    )
+    include_generated_ceiling = _budget_ceiling("io", "closed_wheel_include_generated")
+    if include_generated_ceiling == 0:
+        assert generated_hashed == 0, (
+            f"closed_wheel freeze_inputs hashed {generated_hashed} generated __pycache__/.pyc files"
+        )
+    else:
+        assert generated_hashed <= 1
+
+
+# ── Enforcer 3: Preflight subprocess-hop & -B cold-spawn accounting gate ────
+
+
+def _load_update_runtime_plan(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Load ``update_runtime_plan.py`` under a synthetic package (no heavy plugin deps)."""
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "agent-procutil" / "src"))
+    pkg_name = "_enforcer_agent_worktrees"
+    pkg = ModuleType(pkg_name)
+    pkg.__path__ = [str(REPO / "plugins" / "agent-worktrees" / "src" / "agent_worktrees")]
+    monkeypatch.setitem(sys.modules, pkg_name, pkg)
+
+    reconcile_mod = ModuleType(f"{pkg_name}.reconcile")
+    excluded_mod = ModuleType(f"{pkg_name}.excluded_runtime_units")
+    setattr(excluded_mod, "ExcludedUnitAssessment", object)
+    setattr(excluded_mod, "plan_excluded_runtime_step", lambda *a, **kw: None)
+    gate_mod = ModuleType(f"{pkg_name}.update_gate")
+
+    class _MachineDetectionError(RuntimeError):
+        pass
+
+    setattr(gate_mod, "MachineDetectionError", _MachineDetectionError)
+    app_mod = ModuleType(f"{pkg_name}.update_runtime_application")
+    setattr(app_mod, "plan_step", lambda *a, **kw: None)
+
+    for sub_name, sub_mod in (
+        ("reconcile", reconcile_mod),
+        ("excluded_runtime_units", excluded_mod),
+        ("update_gate", gate_mod),
+        ("update_runtime_application", app_mod),
+    ):
+        monkeypatch.setitem(sys.modules, f"{pkg_name}.{sub_name}", sub_mod)
+        setattr(pkg, sub_name, sub_mod)
+
+    path = REPO / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_runtime_plan.py"
+    spec = cast(
+        ModuleSpec,
+        importlib.util.spec_from_file_location(f"{pkg_name}.update_runtime_plan", path),
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    cast(Loader, spec.loader).exec_module(module)
+    return module
+
+
+def test_enforcer3_prepared_current_app_uses_zero_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _load_update_runtime_plan(monkeypatch)
+
+    def _forbid_spawn(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"unexpected subprocess spawn during current-app check: {args!r}")
+
+    monkeypatch.setattr(plan.subprocess, "run", _forbid_spawn)
+    monkeypatch.setattr(plan, "_deployed_version", lambda _step: "1.2.3")
+
+    fake_source = SimpleNamespace(application=object(), payload=tmp_path)
+    step = plan.RuntimeUpdateStep(
+        name="agent-bridge",
+        phase="runtime_reconcile",
+        payload=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        target_version="1.2.3",
+        source=cast(Any, fake_source),
+    )
+    assert plan._runtime_footprint_current(step) is True
+
+
+def test_enforcer3_live_preflight_spawns_and_no_bytecode_within_budget() -> None:
+    preflight = bloat._audit_preflight(REPO)
+    spawns = preflight["subprocess_call_sites"]
+    no_b = preflight["no_bytecode_flag_sites"]
+    assert spawns <= _budget_ceiling("preflight", "subprocess_call_sites")
+    assert no_b <= _budget_ceiling("preflight", "no_bytecode_flag_sites")
+
+
+# ── Enforcer 4: update-phase-timings/v1 parser & wall-time/silence gate ─────
+
+
+def test_enforcer4_healthy_full_suite_log_passes_5min_and_liveness_gates(tmp_path: Path) -> None:
+    log_text = "\n".join([
+        "[08:00:00.000Z] update/manager starting [elapsed 0.0s]",
+        "[08:00:12.500Z] update/engine/runtime_preflight starting [elapsed 0.0s]",
+        "[08:00:16.000Z] update/engine/runtime_preflight done [duration 3.5s]",
+        "[08:00:35.000Z] update/engine/engine_runtime/agent-worktrees done OK [duration 19.0s]",
+        "[08:00:55.000Z] update/engine/module_update/agent-bridge done OK [duration 20.0s]",
+        "[08:01:15.000Z] update/engine/runtime_reconcile/agent-dispatch done OK [duration 20.0s]",
+        "[08:01:35.000Z] update/engine/runtime_reconcile/agent-index done OK [duration 20.0s]",
+        "[08:01:55.000Z] update/engine/runtime_reconcile/agent-logger done OK [duration 20.0s]",
+        "[08:02:10.000Z] update/engine/runtime_reconcile done [duration 114.0s]",
+        "[08:02:15.000Z] update/engine/binstubs done [duration 5.0s]",
+        "[08:02:15.100Z] update/manager done exit 0 [duration 120.0s]",
+        "[08:02:15.200Z] update/manager done exit 0 [duration 135.2s]",
+    ])
+    ledger = timings.parse_log_text(log_text)
+    assert ledger["schema"] == bloat.TIMINGS_SCHEMA
+    assert ledger["update_kind"] == "full_suite"
+    assert ledger["total_s"] == pytest.approx(135.2, abs=0.01)
+    assert ledger["phases"]["manager"] == pytest.approx(135.2, abs=0.01)
+    assert "agent-bridge" in ledger["changed_apps"]
+    assert ledger["max_log_silence_s"] == pytest.approx(20.0, abs=0.01)
+    assert ledger["missing_diagnostics"] is False
+    assert len(ledger["changed_apps"]) == 5
+
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert bloat.check_timings_ledger(ledger, cfg) == []
+
+    log_path = tmp_path / "healthy.log"
+    out_path = tmp_path / "timings.json"
+    log_path.write_text(log_text, encoding="utf-8")
+    rc = timings.main([
+        str(log_path),
+        "--output", str(out_path),
+        "--baseline", str(REPO / "tools" / "installer-performance-budget.json"),
+        "--enforce",
+    ])
+    assert rc == 0
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["total_s"] == pytest.approx(135.2, abs=0.01)
+
+
+def test_enforcer4_long_silence_midnight_rollover_and_missing_diagnostics_fail_gate(
+    tmp_path: Path,
+) -> None:
+    # Reproduces the 0a19701a failure shape: 75-minute silent footprint gap,
+    # UTC midnight rollover, and timeout with missing_diagnostics.
+    log_text = "\n".join([
+        "[23:00:00.000Z] update/manager starting [elapsed 0.0s]",
+        "[00:15:13.000Z] update/manager updated 0.21.0 -> 0.21.1 [elapsed 4513.0s]",
+        "[00:20:28.500Z] update/engine/runtime_preflight done [duration 315.5s]",
+        "[00:33:10.000Z] update/engine/engine_runtime/agent-worktrees failed timed out (129.109s) [duration 761.5s]",
+    ])
+    result_path = tmp_path / "0a19701a.result.json"
+    result_path.write_text(
+        json.dumps({"duration_s": 6472.9, "missing_diagnostics": True}),
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "0a19701a.log"
+    log_path.write_text(log_text, encoding="utf-8")
+
+    ledger = timings.parse_log_file(log_path, result_path=result_path)
+    assert ledger["update_kind"] == "full_suite"
+    assert ledger["total_s"] == pytest.approx(6472.9, abs=0.01)
+    assert ledger["max_log_silence_s"] == pytest.approx(4513.0, abs=0.01)
+    assert ledger["missing_diagnostics"] is True
+    assert ledger["failed_apps"] == ["agent-worktrees"]
+    assert ledger["max_log_silence_window"]["from"] == "23:00:00.000Z"
+
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    errors = bloat.check_timings_ledger(ledger, cfg)
+    assert any("total_s=6472.90s exceeds full_suite ceiling 300s" in e for e in errors)
+    assert any("max_log_silence_s=4513.00s exceeds ceiling 30s" in e for e in errors)
+    assert any("missing_diagnostics to be exactly false" in e for e in errors)
+    assert timings.main([
+        str(log_path), "--result", str(result_path), "--enforce",
+    ]) == 1
+
+
+def test_enforcer4_incremental_and_noop_classification_and_ceilings() -> None:
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    inc_log = "\n".join([
+        "[09:00:00.000Z] update/engine starting [elapsed 0.0s]",
+        "[09:00:18.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 18.0s]",
+        "[09:00:22.000Z] update/engine/runtime_reconcile/agent-vault skipped SKIPPED (current) [duration 4.0s]",
+        "[09:00:40.000Z] update/engine/runtime_reconcile/agent-mcp done OK [duration 18.0s]",
+    ])
+    inc = timings.parse_log_text(inc_log)
+    assert inc["update_kind"] == "incremental"
+    assert inc["changed_apps"] == ["agent-bridge", "agent-mcp"]
+    assert inc["skipped_apps"] == ["agent-vault"]
+    assert bloat.check_timings_ledger(inc, cfg) == []
+
+    noop_log = "\n".join([
+        "[09:10:00.000Z] update/manager starting [elapsed 0.0s]",
+        "[09:10:02.000Z] update/manager/manager_self_update already current (0.21.2-dev1) [elapsed 0.0s]",
+        "[09:10:02.001Z] update/manager/manager_self_update current [duration 0.0s]",
+        "[09:10:05.000Z] update/engine/module_update agent-bridge (SKIPPED (current)) [elapsed 1.0s]",
+        "[09:10:08.000Z] update/engine/runtime_reconcile done [duration 3.0s]",
+        "[09:10:09.000Z] update/engine done exit 0 [duration 7.0s]",
+    ])
+    noop = timings.parse_log_text(noop_log)
+    assert noop["update_kind"] == "noop"
+    assert noop["skipped_apps"] == ["agent-bridge"]
+    assert bloat.check_timings_ledger(noop, cfg) == []
+
+    # Producer-shaped no-op where update_runtime suppresses per-app skipped lines
+    # must still classify as noop (15 s ceiling), not full_suite (300 s ceiling).
+    silent_noop = "\n".join([
+        "[09:20:00.000Z] update/manager/manager_self_update current [duration 0.0s]",
+        "[09:20:20.000Z] update/engine/runtime_reconcile done [duration 20.0s]",
+    ])
+    silent_ledger = timings.parse_log_text(silent_noop)
+    assert silent_ledger["update_kind"] == "noop"
+    assert any("exceeds noop ceiling 15s" in e for e in bloat.check_timings_ledger(silent_ledger, cfg))
+
+
+def test_enforcer4_rejects_empty_and_ambiguous_logs_and_clears_retried_failures(
+    tmp_path: Path,
+) -> None:
+    # Empty or non-timestamped logs must be rejected rather than passing at 0 s.
+    for bad_text in ("", "no timestamps here\njust plain output\n"):
+        with pytest.raises(ValueError, match="no timestamped records"):
+            timings.parse_log_text(bad_text)
+        bad_path = tmp_path / "empty.log"
+        bad_path.write_text(bad_text, encoding="utf-8")
+        assert timings.main([str(bad_path), "--enforce"]) == 1
+
+    # Ambiguous timestamped log with no app/completion records requires explicit kind.
+    ambiguous = "[10:00:00.000Z] update/manager starting [elapsed 0.0s]\n[10:00:05.000Z] heartbeat\n"
+    with pytest.raises(ValueError, match="cannot infer update_kind"):
+        timings.parse_log_text(ambiguous)
+    explicit = timings.parse_log_text(ambiguous, update_kind="full_suite")
+    assert explicit["update_kind"] == "full_suite"
+
+    # Delayed/buffered child timestamps (out-of-order by a few seconds) must NOT
+    # trigger a false 86,400 s midnight rollover or fail timing budgets.
+    delayed_log = "\n".join([
+        "[08:00:00.000Z] update/engine starting [elapsed 0.0s]",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 10.0s]",
+        "[08:00:08.000Z] update/engine/runtime_reconcile/agent-bridge delayed child line",
+        "[08:00:14.000Z] update/engine done exit 0 [duration 14.0s]",
+    ])
+    delayed = timings.parse_log_text(delayed_log)
+    assert delayed["total_s"] == pytest.approx(14.0, abs=0.01)
+    assert delayed["max_log_silence_s"] == pytest.approx(10.0, abs=0.01)
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert bloat.check_timings_ledger(delayed, cfg) == []
+
+    # Retried app that succeeds clears prior failure from failed_apps (no double count).
+    retry_log = "\n".join([
+        "[10:10:00.000Z] update/engine/module_update/agent-bridge starting [elapsed 0.0s]",
+        "[10:10:10.000Z] update/engine/module_update/agent-bridge failed installer exited 1 [duration 10.0s]",
+        "[10:10:11.000Z] update/engine/module_update/agent-bridge starting [elapsed 0.0s]",
+        "[10:10:20.000Z] update/engine/module_update/agent-bridge done OK [duration 9.0s]",
+    ])
+    retried = timings.parse_log_text(retry_log)
+    assert retried["changed_apps"] == ["agent-bridge"]
+    assert retried["failed_apps"] == []
+    assert retried["update_kind"] == "incremental"
+
+
+def test_enforcer4_diagnostics_completeness_is_attempt_scoped_and_respects_result() -> None:
+    # 1. Reservation-only UNATTRIBUTED announcement must NOT mask a timeout.
+    reservation_only = "\n".join([
+        "[11:00:00.000Z] update/engine/engine_runtime/agent-worktrees starting [elapsed 0.0s]",
+        "Installer diagnostics (UNATTRIBUTED): /tmp/installer-diagnostics/abc123",
+        "[11:00:25.000Z] update/engine/engine_runtime/agent-worktrees failed timed out [duration 25.0s]",
+    ])
+    assert timings.parse_log_text(reservation_only)["missing_diagnostics"] is True
+
+    # 2. Mixed-app: App A writes complete diagnostics, App B times out without them.
+    mixed_app = "\n".join([
+        "[11:10:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:10:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+        "[11:10:06.000Z] update/engine/runtime_reconcile/agent-vault starting [elapsed 0.0s]",
+        "[11:10:15.000Z] update/engine/runtime_reconcile/agent-vault failed timed out [duration 9.0s]",
+    ])
+    assert timings.parse_log_text(mixed_app)["missing_diagnostics"] is True
+
+    # 3. Explicitly complete result satisfies completeness even without a log path.
+    timeout_only = "\n".join([
+        "[11:20:00.000Z] update/engine/runtime_reconcile/agent-vault starting [elapsed 0.0s]",
+        "[11:20:10.000Z] update/engine/runtime_reconcile/agent-vault failed timed out [duration 10.0s]",
+    ])
+    assert timings.parse_log_text(
+        timeout_only, result={"missing_diagnostics": False},
+    )["missing_diagnostics"] is False
+
+    # 4. Explicit missing marker in log cannot be overridden by result=False.
+    explicit_missing = timeout_only + "\nWARNING: Installer diagnostics unavailable; continuing with missing diagnostics.\n"
+    assert timings.parse_log_text(
+        explicit_missing, result={"missing_diagnostics": False},
+    )["missing_diagnostics"] is True
+
+    # 5. Terminal timeout line uses matched app identity (does not leak __global__),
+    #    and retry attempt #2 cannot reuse attempt #1's completed diagnostics.
+    single_complete = "\n".join([
+        "[11:30:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:30:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+    ])
+    assert timings.parse_log_text(single_complete)["missing_diagnostics"] is False
+
+    retry_missing = "\n".join([
+        "[11:30:00.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[11:30:05.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 5.0s]",
+        "[11:30:06.000Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[11:30:12.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 6.0s]",
+    ])
+    assert timings.parse_log_text(retry_missing)["missing_diagnostics"] is True
+
+
+# ── Enforcer 5: Deadline-isolation & diagnostics-completeness contract ──────
+
+
+def test_enforcer5_child_forwards_diagnostics_path_and_propagates_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _load_installer_engine(monkeypatch)
+    plugin = tmp_path / "plugin"
+    (plugin / "scripts").mkdir(parents=True)
+    diag_script = plugin / "scripts" / "installer_diagnostics.py"
+    diag_script.write_text("# fixture\n", encoding="utf-8")
+
+    @contextmanager
+    def _fake_procutil(*_args: Any, **_kwargs: Any) -> Iterator[object]:
+        yield object()
+
+    captured: list[dict[str, Any]] = []
+
+    def _timeout_run_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append({"argv": argv, **kwargs})
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="partial stdout")
+
+    monkeypatch.setattr(engine, "retained_procutil", _fake_procutil)
+    monkeypatch.setattr(engine, "run_owned", _timeout_run_owned)
+
+    inputs = engine.FrozenInputs(
+        plugin=plugin,
+        packages=(plugin,),
+        payload_hash="0" * 64,
+        diagnostics=True,
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        engine._child(
+            [str(tmp_path / "python.exe"), "-c", "pass"],
+            inputs=inputs,
+            descriptor=None,
+            timeout=180.0,
+            cwd=tmp_path,
+        )
+    assert len(captured) == 1
+    assert captured[0]["diagnostics_path"] == diag_script
+    assert captured[0]["timeout"] == pytest.approx(180.0, abs=0.01)
+
+
+def test_enforcer5_wheel_deadline_isolation_ratchet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _load_installer_engine(monkeypatch)
+    plugin = tmp_path / "plugin"
+    plugin.mkdir(parents=True)
+
+    @contextmanager
+    def _fake_procutil(*_args: Any, **_kwargs: Any) -> Iterator[object]:
+        yield object()
+
+    observed_timeouts: list[float] = []
+
+    def _ok_run_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        effective = float(kwargs["timeout"])
+        forwarded_deadline = kwargs.get("deadline")
+        if forwarded_deadline is not None:
+            effective = min(effective, float(forwarded_deadline) - time.monotonic())
+        observed_timeouts.append(effective)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(engine, "retained_procutil", _fake_procutil)
+    monkeypatch.setattr(engine, "run_owned", _ok_run_owned)
+
+    # Simulate a prior staging phase consuming wheel_inputs.deadline down to 40 s
+    # while requesting a 180 s dedicated child timeout (reproducing 0a19701a's
+    # 129.109 s starvation of __source-start).
+    tight_wheel_inputs = cast(Any, SimpleNamespace(deadline=time.monotonic() + 40.0))
+    inputs = engine.FrozenInputs(
+        plugin=plugin,
+        packages=(plugin,),
+        payload_hash="0" * 64,
+        wheel_inputs=tight_wheel_inputs,
+        diagnostics=True,
+    )
+    engine._child(
+        [str(tmp_path / "python.exe"), "-c", "pass"],
+        inputs=inputs,
+        descriptor=None,
+        timeout=180.0,
+        cwd=tmp_path,
+    )
+    assert len(observed_timeouts) == 1
+    clamps_ceiling = _budget_ceiling("deadline", "wheel_deadline_clamps_child_timeout")
+    if clamps_ceiling == 0:
+        assert observed_timeouts[0] >= 179.0, (
+            f"child timeout was starved by prior wheel_inputs.deadline "
+            f"(got {observed_timeouts[0]:.2f}s, expected full 180s)"
+        )
+    else:
+        assert 30.0 <= observed_timeouts[0] <= 41.0

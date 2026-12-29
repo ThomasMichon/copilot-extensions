@@ -234,4 +234,13 @@ def test_canonical_only_installer_engine_growth_triggers_byte_budget(
     assert any("application_resources.agent_worktrees.bytes=1,600,000 exceeds" in e for e in errors)
 
 
+def test_text_byte_audit_normalizes_crlf_across_platforms(tmp_path: Path) -> None:
+    lf = tmp_path / "sample_lf.py"
+    crlf = tmp_path / "sample_crlf.py"
+    lf.write_bytes(b"a = 1\nb = 2\n")
+    crlf.write_bytes(b"a = 1\r\nb = 2\r\n")
+    assert bloat._normalized_byte_size(lf) == bloat._normalized_byte_size(crlf) == 12
+
+
+
 
