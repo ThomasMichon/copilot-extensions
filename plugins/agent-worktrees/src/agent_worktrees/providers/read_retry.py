@@ -109,8 +109,7 @@ def validate_read_only_gh_metadata_args(
     ):
         raise ValueError("refusing read-only retry for non-allowlisted provider command")
     _, owner, repo = items[4].split("/")
-    invalid = owner in {".", ".."} or repo in {".", ".."}
-    if invalid or owner.startswith("-") or repo.startswith("-"):
+    if owner in {".", ".."} or repo in {".", ".."} or owner.startswith("-"):
         raise ValueError("refusing read-only retry for invalid repository metadata target")
 
 

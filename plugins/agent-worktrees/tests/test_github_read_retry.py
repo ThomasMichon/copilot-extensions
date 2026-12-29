@@ -174,6 +174,9 @@ def test_no_retry_on_writes_and_reject_non_allowlisted_read_only_commands() -> N
     validate_read_only_gh_metadata_args(
         ["gh", "api", "--hostname", "ghe.example.test", "repos/octo/demo"],
     )
+    validate_read_only_gh_metadata_args(
+        ["gh", "api", "--hostname", "github.com", "repos/octo/-demo"],
+    )
 
 
 def test_deadlines_prevent_expired_spawns_oversleep_and_preserve_last_failure() -> None:
