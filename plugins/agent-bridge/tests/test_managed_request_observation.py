@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_bridge.core_v2.session_view import CoreV2SessionView, SessionState
+from agent_bridge.core_v2.actor_types import SessionState
+from agent_bridge.core_v2.session_view import CoreV2SessionView
 from agent_bridge.session_current_requests import snapshot
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -44,13 +45,15 @@ async def test_actual_managed_permission_remains_visible_only_while_the_owner_is
             "unknown", "session-unavailable", [],
         )
         assert not task.done()
-        session.reattach_pending, session.stopping = False, True
+        session.reattach_pending = False
+        stop_marker = "stopping" if engine == "core_v2" else "_stop_settling"
+        setattr(session, stop_marker, True)
         stopping = snapshot(known)
         assert (stopping["availability"], stopping["reason"], stopping["requests"]) == (
             "unknown", "session-unavailable", [],
         )
         assert not task.done()
-        session.stopping = False
+        setattr(session, stop_marker, False)
         assert snapshot(known)["requests"] == pending["requests"]
     finally:
         task.cancel()

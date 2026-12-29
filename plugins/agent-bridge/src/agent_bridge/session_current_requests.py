@@ -30,6 +30,7 @@ def current_client(known: Any) -> AcpClient | None:
 def snapshot(known: Any) -> dict[str, Any]:
     """Qualify the current owner/transport/session before asserting any waiters."""
     client = current_client(known)
+    body: dict[str, Any]
     if client is None:
         body = {
             "version": 1, "client_incarnation": None, "revision": None,
@@ -44,6 +45,7 @@ def snapshot(known: Any) -> dict[str, Any]:
         elif (
             getattr(known.session, "status", None) not in {SessionStatus.RUNNING, SessionStatus.IDLE}
             or getattr(known.session, "_stop_requested", False)
+            or getattr(known.session, "_stop_settling", False)
             or getattr(known.session, "stopping", False)
             or getattr(known.session, "reattach_pending", False)
         ):
