@@ -235,10 +235,11 @@ class _StatusSegmentCache:
             if priority:
                 self._priority_waiters[project] = self._priority_waiters.get(project, 0) + 1
                 self._priority_waiter_keys[key] = self._priority_waiter_keys.get(key, 0) + 1
-            try:
-                while True:
-                    if should_yield is not None:
-                        should_yield()
+        try:
+            while True:
+                if should_yield is not None:
+                    should_yield()
+                with self._observation_changed:
                     if self._blocked(project, path, cleanup_only=True):
                         raise push_timeout.ObservationCleanupPending("project cleanup pending")
                     if self._closing_observations:
@@ -257,8 +258,9 @@ class _StatusSegmentCache:
                     if remaining <= 0:
                         raise push_timeout.ObservationCleanupPending("Git observation busy")
                     self._observation_changed.wait(timeout=min(remaining, 0.25))
-            finally:
-                if priority:
+        finally:
+            if priority:
+                with self._observation_changed:
                     remaining_proj = self._priority_waiters.get(project, 0) - 1
                     if remaining_proj > 0:
                         self._priority_waiters[project] = remaining_proj

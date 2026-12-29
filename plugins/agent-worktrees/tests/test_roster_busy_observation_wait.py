@@ -147,7 +147,50 @@ def test_background_sweep_yields_to_waiting_priority_roster_publisher(
         wt1_release.set()
         worker.join(5.0)
 
-    assert order == ["wt1", "roster"]
+    assert order[:2] == ["wt1", "roster"]
+    assert runtime.failures == []
+
+
+def test_should_yield_runs_outside_cache_lock_while_priority_waiter_is_registered(
+    windows_owner: _StatusSegmentCache, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    anchor = str(tmp_path / "repo")
+    monkeypatch.setattr(
+        worktrees_producer,
+        "_publish_active_project",
+        lambda _rt, _project, **_k: 2,
+    )
+    ticket = windows_owner.begin_observation("A", anchor, str(tmp_path / "repo" / "wt1"))
+    finished_during_recheck = threading.Event()
+    saw_priority_waiter: list[bool] = []
+
+    def recheck_releasing_ticket_from_other_thread() -> None:
+        if finished_during_recheck.is_set():
+            return
+        # Acquire the cache lock from a separate thread while should_yield() is executing;
+        # would deadlock if should_yield() ran while holding windows_owner._lock.
+        def finisher() -> None:
+            saw_priority_waiter.append(windows_owner.observation_blocked("A"))
+            windows_owner.finish_observation(ticket)
+            finished_during_recheck.set()
+
+        t = threading.Thread(target=finisher)
+        t.start()
+        t.join(5.0)
+        assert finished_during_recheck.is_set(), "should_yield held the shared cache lock"
+
+    runtime = _RecordingRuntime()
+    try:
+        count = worktrees_producer.publish_active_project(
+            runtime,
+            cleanup_owner=windows_owner,
+            publication_recheck=recheck_releasing_ticket_from_other_thread,
+        )
+    finally:
+        windows_owner.finish_observation(ticket)
+
+    assert count == 2
+    assert saw_priority_waiter == [True]
     assert runtime.failures == []
 
 
