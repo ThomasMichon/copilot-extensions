@@ -1,0 +1,9 @@
+{
+  "comment": "Prevent phantom CodeSpace claims on pre-ownership start_session failures and preserve AcquisitionRefused diagnostics in resolve_controller_cwd",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
