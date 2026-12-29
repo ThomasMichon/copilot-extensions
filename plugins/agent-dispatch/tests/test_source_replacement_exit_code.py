@@ -208,7 +208,7 @@ def test_supervisor_successor_uses_captured_windows_profile_and_path(
 def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_dispatch import install_paths, self_update, supervisor_daemon, supervisor_source
+    from agent_dispatch import install_paths, netinfo, self_update, supervisor_daemon, supervisor_source
 
     version = "fixture"
     monkeypatch.setattr(self_update, "read_current_version", lambda _root: version)
@@ -218,6 +218,13 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
     monkeypatch.setattr(supervisor_source, "_authority", lambda _daemon: "fixture")
     monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_kw: None)
     monkeypatch.delenv(install_paths.SUPERVISOR_PROFILE_SOURCE_ENV, raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(netinfo, "_resolve_bind_host_resilient", lambda *_a, **_kw: (
+        pytest.fail("resident handoff must not run the startup retry loop")
+    ))
     now = [0.0]
     attempt_times: list[float] = []
     spawn_times: list[float] = []
@@ -226,17 +233,18 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
         _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=10,
     )
 
-    def prepare(_root: Path, **_kw: object) -> dict[str, str]:
+    def probe(_env: object, *, timeout: float) -> tuple[str, str | None]:
+        assert timeout == 2.0
         attempt_times.append(now[0])
         if len(attempt_times) == 1:
-            raise RuntimeError("WSL NAT adapter unavailable")
-        return {}
+            return "unknown", None
+        return "present", "192.0.2.17"
 
     def spawn(*_a: object, **_kw: object) -> SimpleNamespace:
         spawn_times.append(now[0])
         return SimpleNamespace(instance_receipt=object())
 
-    monkeypatch.setattr(install_paths, "successor_supervisor_environment", prepare)
+    monkeypatch.setattr(netinfo, "_query_vethernet_wsl", probe)
     monkeypatch.setattr(supervisor_source, "spawn_candidate", spawn)
     for tick in (0.0, 5.0, 10.0):
         now[0] = tick

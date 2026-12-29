@@ -180,7 +180,9 @@ def _read_wslconfig_mode(path: str | os.PathLike[str]) -> str | None:
     return None
 
 
-def _query_vethernet_wsl(env: Mapping[str, str] | None = None) -> tuple[str, str | None]:
+def _query_vethernet_wsl(
+    env: Mapping[str, str] | None = None, *, timeout: float = 20.0,
+) -> tuple[str, str | None]:
     """Probe the Windows ``vEthernet (WSL)`` adapter's IPv4.
 
     Returns ``(status, ip)`` where ``status`` is:
@@ -213,7 +215,7 @@ def _query_vethernet_wsl(env: Mapping[str, str] | None = None) -> tuple[str, str
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv, exe via shutil.which
             [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-            check=False, capture_output=True, text=True, timeout=20, env=env,
+            check=False, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ("unknown", None)
@@ -254,6 +256,7 @@ def get_wsl_networking_mode(
 
 def resolve_bind_host(
     wslconfig_path: str | os.PathLike[str] | None = None, *, env: Mapping[str, str] | None = None,
+    probe_timeout: float | None = None,
 ) -> str:
     """The host the Windows coordinator binds -- evaluated **at startup**.
 
@@ -265,10 +268,24 @@ def resolve_bind_host(
     vEthernet IP it **fails loud** (raises :class:`RuntimeError`) so the launcher
     retries rather than silently binding the LAN.
     """
-    mode = get_wsl_networking_mode(wslconfig_path) if env is None else get_wsl_networking_mode(wslconfig_path, env=env)
+    if probe_timeout is None:
+        mode = get_wsl_networking_mode(wslconfig_path) if env is None else get_wsl_networking_mode(wslconfig_path, env=env)
+        if mode == "mirrored":
+            return "127.0.0.1"
+        status, ip = _query_vethernet_wsl() if env is None else _query_vethernet_wsl(env)
+        return _nat_bind_host(status, ip)
+
+    path = wslconfig_path if wslconfig_path is not None else _default_wslconfig_path(env)
+    mode = _read_wslconfig_mode(path) if path is not None else None
     if mode == "mirrored":
         return "127.0.0.1"
-    status, ip = _query_vethernet_wsl() if env is None else _query_vethernet_wsl(env)
+    status, ip = _query_vethernet_wsl(env, timeout=probe_timeout)
+    if mode != "nat" and status == "absent":
+        return "127.0.0.1"
+    return _nat_bind_host(status, ip)
+
+
+def _nat_bind_host(status: str, ip: str | None) -> str:
     if ip:
         return ip
     raise RuntimeError(
@@ -281,10 +298,14 @@ def resolve_bind_host(
 
 def resolve_coordinator_bind_host(
     default_host: str, pinned_host: str | None, *, env: Mapping[str, str] | None = None,
+    retry: bool = True,
 ) -> str:
     if pinned_host is not None:
         return pinned_host
     if sys.platform == "win32":
+        if not retry:
+            return resolve_bind_host(env=env, probe_timeout=2.0)
+
         def resolver() -> str:
             return resolve_bind_host() if env is None else resolve_bind_host(env=env)
 

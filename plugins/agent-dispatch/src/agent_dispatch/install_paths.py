@@ -477,7 +477,7 @@ def _config_from_env(env: Mapping[str, str], root: Path, bind_host: str | None) 
     install_root = Path(raw_install).expanduser() if raw_install else root
     return Config(
         host=(
-            resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(env), env=env)
+            resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(env), env=env, retry=False)
             if bind_host is None else bind_host
         ),
         db_path=_get_env_key(env, "AGENT_DISPATCH_DB") or str(install_root / "tasks.db"),
