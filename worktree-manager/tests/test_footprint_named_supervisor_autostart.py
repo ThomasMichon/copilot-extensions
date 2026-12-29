@@ -259,6 +259,52 @@ def test_changed_profile_prevents_boot_registration_commit(
     assert not publication.journal_path(home, selected.name).exists()
 
 
+@pytest.mark.parametrize("when", ["renderer", "after-enable"])
+def test_legacy_reenable_during_publication_rolls_back_only_selected_registration(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    selected = sd.selected("alpha")
+    old_link, new_link = sd.wants / legacy.name, sd.wants / selected.name
+    descriptor: list[int] = []
+
+    def reenable() -> None:
+        assert not old_link.is_symlink()
+        old_link.symlink_to(f"../{legacy.name}")
+        descriptor.append(os.open(old_link, os.O_PATH | os.O_NOFOLLOW))
+
+    if when == "renderer":
+        render = named._render
+
+        def reenable_during_render(home: Path, root: Path, name: str) -> bytes:
+            body = render(home, root, name)
+            reenable()
+            return body
+
+        monkeypatch.setattr(named, "_render", reenable_during_render)
+    else:
+        check_effective = named._check_effective
+
+        def reenable_after_publication(*args: Any, **kwargs: Any) -> None:
+            check_effective(*args, **kwargs)
+            assert new_link.is_symlink()
+            reenable()
+
+        monkeypatch.setattr(named, "_check_effective", reenable_after_publication)
+    try:
+        reply = execute(migration.apply)
+        assert reply["outcome"] == "failed"
+        assert "held legacy boot registration changed" in str(reply)
+        assert not new_link.is_symlink() and not selected.exists()
+        assert not publication.journal_path(home, selected.name).exists()
+        assert len(descriptor) == 1
+        assert os.path.samestat(old_link.lstat(), os.fstat(descriptor[0]))
+    finally:
+        for fd in descriptor:
+            os.close(fd)
+
+
 def test_enable_link_failure_does_not_strand_the_owned_unit(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

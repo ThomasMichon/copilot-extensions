@@ -27,7 +27,15 @@ _MARKER = "# agent-dispatch Source named supervisor v1\n"
 _APP = "agent-dispatch"
 
 
-class _ProfileChanged(ValueError):
+class _AdmissionChanged(ValueError):
+    pass
+
+
+class _ProfileChanged(_AdmissionChanged):
+    pass
+
+
+class _LegacyChanged(_AdmissionChanged):
     pass
 
 
@@ -95,14 +103,11 @@ def _show(backend: backends.SystemdBackend, unit: str) -> dict[str, str]:
 
 def _canonical_hold(
     unit_dir: Path, legacy: Path, name: str, unit: str, entry: Mapping[str, Any],
-    observed: backends.Registration | None,
 ) -> bool:
     command = entry.get("command")
     restore = entry.get("restore")
     if (
-        observed is None or observed.command != command or observed.enabled or observed.running
-        or not isinstance(command, str) or not isinstance(restore, dict)
-        or restore.get("active") is not False
+        not isinstance(command, str) or not isinstance(restore, dict) or restore.get("active") is not False
     ):
         return False
     links = restore.get("links")
@@ -156,6 +161,28 @@ def _canonical_hold(
         line.strip() for line in content.splitlines()
         if line.strip() and not line.lstrip().startswith(("#", ";"))
     ]
+
+
+def _require_legacy_hold(
+    backend: backends.SystemdBackend, old: Path, profile: str, legacy: str,
+    entry: Mapping[str, Any],
+) -> None:
+    fragment = backend.unit_dir / legacy
+    try:
+        state = _show(backend, legacy)
+        if (
+            state["LoadState"] == "loaded" and state["FragmentPath"] == str(fragment)
+            and state["UnitFileState"] == "disabled" and state["NeedDaemonReload"] == "no"
+            and not state["DropInPaths"]
+            and backend._states([legacy])[legacy] in {"inactive", "failed"}
+            and _canonical_hold(backend.unit_dir, old, profile, legacy, entry)
+        ):
+            return
+    except OwnedCleanupError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise _LegacyChanged("the held legacy boot registration could not be verified") from error
+    raise _LegacyChanged("the held legacy boot registration changed during publication")
 
 
 def _render(home: Path, root: Path, name: str) -> bytes:
@@ -236,7 +263,12 @@ def finalize_visible_before_registration_handoff(
         else:
             profile = match[1]
 
-            def validate_profile(witness: str | None, name: str = profile) -> None:
+            def validate_profile(
+                witness: str | None, name: str = profile, snapshot: Mapping[str, Any] = entry,
+            ) -> None:
+                _require_legacy_hold(
+                    backend, old, name, f"agent-dispatch-supervisor-{name}.service", snapshot,
+                )
                 _profile_witness(old, root, name, witness)
 
             def check_effective(
@@ -248,7 +280,7 @@ def finalize_visible_before_registration_handoff(
                 publication.publish(
                     check_effective, visible_only=True, validate_profile=validate_profile,
                 )
-            except _ProfileChanged:
+            except _AdmissionChanged:
                 publication.rollback(lambda: backend._call("daemon-reload"))
 
 
@@ -318,47 +350,17 @@ def reconcile(
     ]
     if not candidates:
         return report
-    observed = {unit.name: unit for unit in backend.scan()}
     old = services.install_root(home, _APP, registrations.LEGACY)
     root = services.install_root(home, _APP, registrations.NEW)
     for profile, legacy, entry in sorted(candidates):
         result = {"profile": profile, "status": "unsupported-legacy"}
         report["profiles"].append(result)
         try:
-            legacy_state = _show(backend, legacy)
-            if (
-                legacy_state["LoadState"] != "loaded" or legacy_state["DropInPaths"]
-                or legacy_state["FragmentPath"] != str(backend.unit_dir / legacy)
-                or legacy_state["NeedDaemonReload"] != "no"
-                or legacy_state["UnitFileState"] != "disabled"
-                or not _canonical_hold(
-                    backend.unit_dir, old, profile, legacy, entry, observed.get(legacy),
-                )
-            ):
-                continue
             selected = _selected_unit("agent-dispatch-supervisor", root).removesuffix(".service")
             target = f"{selected}-{profile}.service"
-            new_state = _show(backend, target)
             pending = os.path.lexists(journal_path(home, target))
-            if not pending and new_state["UnitFileState"] == "disabled":
-                result["status"] = "preserved-existing"
-                continue
-            if (
-                new_state["LoadState"] not in ("loaded", "not-found") or new_state["DropInPaths"]
-            ):
-                if pending:
-                    raise ValueError("pending registration conflicts with an operator unit")
-                result["status"] = "preserved-existing"
-                continue
             fragment = backend.unit_dir / target
-            if new_state["LoadState"] == "loaded" and (
-                new_state["FragmentPath"] != str(fragment) or not _ordinary(fragment)
-                or not _read(fragment).startswith(_MARKER.encode("ascii"))
-            ):
-                if pending:
-                    raise ValueError("pending registration fragment no longer qualifies")
-                result["status"] = "preserved-existing"
-                continue
+
             def validate(
                 legacy_name: str = legacy, snapshot: Mapping[str, Any] = entry,
             ) -> None:
@@ -369,13 +371,43 @@ def reconcile(
                 ):
                     raise ValueError("footprint or legacy hold changed during publication")
 
-            def validate_profile(witness: str | None, name: str = profile) -> None:
-                _profile_witness(old, root, name, witness)
-
             recovery = Publication(
                 home, fragment, backend.unit_dir / "default.target.wants" / target,
                 None, entry, validate,
             )
+            try:
+                _require_legacy_hold(backend, old, profile, legacy, entry)
+            except _LegacyChanged:
+                if pending:
+                    recovery.rollback(lambda: backend._call("daemon-reload"))
+                    raise
+                continue
+            new_state = _show(backend, target)
+            if not pending and new_state["UnitFileState"] == "disabled":
+                result["status"] = "preserved-existing"
+                continue
+            if (
+                new_state["LoadState"] not in ("loaded", "not-found") or new_state["DropInPaths"]
+            ):
+                if pending:
+                    raise ValueError("pending registration conflicts with an operator unit")
+                result["status"] = "preserved-existing"
+                continue
+            if new_state["LoadState"] == "loaded" and (
+                new_state["FragmentPath"] != str(fragment) or not _ordinary(fragment)
+                or not _read(fragment).startswith(_MARKER.encode("ascii"))
+            ):
+                if pending:
+                    raise ValueError("pending registration fragment no longer qualifies")
+                result["status"] = "preserved-existing"
+                continue
+            def validate_profile(
+                witness: str | None, name: str = profile, legacy_name: str = legacy,
+                captured: Mapping[str, Any] = entry,
+            ) -> None:
+                _require_legacy_hold(backend, old, name, legacy_name, captured)
+                _profile_witness(old, root, name, witness)
+
             try:
                 witness = recovery.profile_witness() if pending else None
                 if pending and (witness is None or recovery.rolling_back()):
@@ -385,7 +417,7 @@ def reconcile(
                 snapshot = _profile_witness(old, root, profile, witness)
                 body = _render(home, root, profile)
                 validate_profile(snapshot)
-            except _ProfileChanged:
+            except _AdmissionChanged:
                 if pending:
                     recovery.rollback(lambda: backend._call("daemon-reload"))
                 raise
