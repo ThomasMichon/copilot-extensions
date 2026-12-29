@@ -125,11 +125,51 @@ def test_started_receipt_requires_local_origin_before_probing_absence(
     )
 
     def process(pid: int, birth: str) -> str:
-        assert view == "reboot", "never interpret absence from a foreign namespace"
-        return "reused"
+        pytest.fail("origin proof must decide before probing local PID state")
 
     monkeypatch.setattr(script_scope_worker, "identity_state", process)
     assert script_scope_worker.verdict(path, scope) == ("gone" if view == "reboot" else "unknown")
+
+
+@pytest.mark.parametrize(("mount_root", "observed"), [
+    ("/", "gone"), ("/restricted", "unknown"), ("/overmounted", "unknown"),
+])
+def test_missing_scope_is_not_absence_from_a_restricted_cgroup_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mount_root: str, observed: str,
+) -> None:
+    mount = tmp_path / "cgroups"
+    mount.mkdir()
+    (mount / "cgroup.controllers").touch()
+    folder = tmp_path / ("c" * 32)
+    folder.mkdir(mode=0o700)
+    unit = f"agent-daemon-{folder.name}.scope"
+    scope = {"scope": unit}
+    domain = "linux:11111111-1111-1111-1111-111111111111:4026531836"
+    receipt = folder / "started.json"
+    info = mount.stat()
+    receipt.write_text(json.dumps({
+        "binding": scope, "pid": 42, "birth": f"{domain}:17", "cgroup": f"/test.slice/{unit}",
+        "host": "origin", "cgroup_ns": 10, "cgroup_view": [info.st_dev, info.st_ino],
+    }), encoding="utf-8")
+    receipt.chmod(0o600)
+    monkeypatch.setattr(script_scope_worker, "_CGROUP_ROOT", mount)
+    monkeypatch.setattr(script_scope_worker, "_failure_domain", lambda: domain)
+    monkeypatch.setattr(script_scope_worker, "_failure_host", lambda: "origin")
+    monkeypatch.setattr(script_scope_worker, "_cgroup_namespace", lambda: 10)
+    monkeypatch.setattr(script_scope_worker, "identity_state", lambda *_: "dead")
+    root = "/" if mount_root == "/overmounted" else mount_root
+    lines = f"24 2 0:27 {root} {mount} ro - cgroup2 cgroup rw\n"
+    if mount_root == "/overmounted":
+        lines += f"25 24 0:32 / {mount}/test.slice rw - tmpfs tmpfs rw\n"
+    read_text = Path.read_text
+
+    def mountinfo(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == Path("/proc/self/mountinfo"):
+            return lines
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", mountinfo)
+    assert script_scope_worker.verdict(folder / "task.json", scope) == observed
 
 
 def test_unpublished_sweep_reuses_inventory_and_backs_off_until_refresh(

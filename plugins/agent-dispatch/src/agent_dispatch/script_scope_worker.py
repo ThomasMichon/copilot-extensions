@@ -19,6 +19,7 @@ _NONCE = re.compile(r"[0-9a-f]{32}")
 _FAILED = "launch-failed.json"
 _LINUX_DOMAIN = re.compile(r"linux:([0-9a-f-]{36}):([1-9][0-9]*)")
 _INITIAL_PID_NS = 0xEFFFFFFC  # Linux procfs PROC_PID_INIT_INO
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 def _cgroup(pid: int) -> str:
@@ -30,13 +31,31 @@ def _cgroup(pid: int) -> str:
 
 
 def require_unified_cgroup() -> None:
-    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
-        raise ValueError("script worker requires a unified cgroup v2 mount")
+    _cgroup_view()
     _cgroup(os.getpid())
 
 
 def _cgroup_namespace() -> int:
     return Path("/proc/self/ns/cgroup").stat().st_ino
+
+
+def _cgroup_view() -> list[str | int]:
+    mount = str(_CGROUP_ROOT)
+    roots: list[tuple[str, str]] = []
+    for line in Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines():
+        left, separator, right = line.partition(" - ")
+        fields = left.split()
+        if not separator or len(fields) < 6:
+            raise ValueError("invalid script worker mount information")
+        target = fields[4]
+        if target.startswith(mount + "/"):
+            raise ValueError("script worker cannot qualify an overmounted cgroup tree")
+        if target == mount:
+            roots.append((fields[3], right.split(" ", 1)[0]))
+    if roots != [("/", "cgroup2")] or not (_CGROUP_ROOT / "cgroup.controllers").is_file():
+        raise ValueError("script worker requires a full unified cgroup v2 mount")
+    info = _CGROUP_ROOT.stat()
+    return [info.st_dev, info.st_ino]
 
 
 def _directory(task_file: Path) -> Path:
@@ -96,22 +115,30 @@ def verdict(task_file: Path, binding: dict[str, Any]) -> str:
         }
         if origin["host"] is None or not _same_receipt_origin(origin):
             return "unknown"
-        if origin["domain"] == _failure_domain() and entry.get("cgroup_ns") != _cgroup_namespace():
+        if origin["domain"] != _failure_domain():
+            return "gone"  # Exact origin checks above prove a reboot of the original host.
+        if entry.get("cgroup_ns") != _cgroup_namespace():
             return "unknown"
         state = identity_state(pid, birth)
         if state == "matching":
             exact = _cgroup(pid) == cgroup and identity_state(pid, birth) == state
             return "live" if exact else "unknown"
         if state in {"dead", "reused"}:
+            view = _cgroup_view()
+            if entry.get("cgroup_view") != view:
+                return "unknown"
+            events = _CGROUP_ROOT / cgroup.lstrip("/") / "cgroup.events"
             try:
-                events = Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.events"
-                status = events.read_text("ascii")
+                empty = "populated 0" in events.read_text("ascii").splitlines()
             except FileNotFoundError:
-                if Path("/sys/fs/cgroup/cgroup.controllers").is_file():
-                    return "gone"
-            else:
-                if "populated 0" in status.splitlines():
-                    return "gone"
+                try:
+                    events.parent.lstat()
+                except FileNotFoundError:
+                    empty = True
+                else:
+                    empty = False
+            if empty and _cgroup_view() == view:
+                return "gone"
     except (OSError, ValueError, RuntimeError):
         pass
     return "unknown"
@@ -223,7 +250,7 @@ def enter_worker(args: list[str]) -> None:
         raise ValueError("script worker was not placed in its reservation-owned scope")
     body = json.dumps({
         "binding": binding, "pid": pid, "birth": birth_identity(pid), "cgroup": cgroup,
-        "host": host, "cgroup_ns": _cgroup_namespace(),
+        "host": host, "cgroup_ns": _cgroup_namespace(), "cgroup_view": _cgroup_view(),
     })
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".started-") as stream:
         stream.write(body.encode())
