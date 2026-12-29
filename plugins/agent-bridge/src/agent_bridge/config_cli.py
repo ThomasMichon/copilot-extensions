@@ -152,24 +152,48 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
     from .cold_store_sources import scan_cold_store_registry
     from .provider_sources import scan_provider_registry
 
-    report = scan_provider_registry()
-    cold_report = scan_cold_store_registry()
+    do_fix = bool(getattr(args, "fix", False))
+    providers_removed: tuple[str, ...] = ()
+    cold_store_removed: tuple[str, ...] = ()
+    if do_fix:
+        from .doctor_remediation import prune_stale_provider_dropins
+
+        remediated = prune_stale_provider_dropins()
+        report = remediated.provider_report
+        cold_report = remediated.cold_store_report
+        providers_removed = remediated.providers_removed
+        cold_store_removed = remediated.cold_store_removed
+    else:
+        report = scan_provider_registry()
+        cold_report = scan_cold_store_registry()
+
     if args.json:
         from .__main__ import _json_out
 
-        _json_out(
-            {
-                "registry": "providers.d",
-                "authority": report.snapshot.authority.value,
-                "active": sorted(report.manifests),
-                "findings": [f.to_dict() for f in report.findings],
-                "cold_store_registry": "cold-store-providers.d",
-                "cold_store_authority": cold_report.snapshot.authority.value,
-                "cold_store_active": sorted(cold_report.manifests),
-                "cold_store_findings": [f.to_dict() for f in cold_report.findings],
-            }
-        )
+        payload: dict[str, object] = {
+            "registry": "providers.d",
+            "authority": report.snapshot.authority.value,
+            "active": sorted(report.manifests),
+            "findings": [f.to_dict() for f in report.findings],
+            "cold_store_registry": "cold-store-providers.d",
+            "cold_store_authority": cold_report.snapshot.authority.value,
+            "cold_store_active": sorted(cold_report.manifests),
+            "cold_store_findings": [f.to_dict() for f in cold_report.findings],
+        }
+        if do_fix:
+            payload["fixed"] = True
+            payload["removed"] = list(providers_removed)
+            payload["cold_store_removed"] = list(cold_store_removed)
+        _json_out(payload)
     else:
+        if do_fix:
+            total_removed = [*providers_removed, *cold_store_removed]
+            if total_removed:
+                print(f"[OK] Removed {len(total_removed)} stale drop-in(s):")
+                for path in total_removed:
+                    print(f"  - {path}")
+            else:
+                print("[OK] No stale schema-v1 drop-ins to remove.")
         _print_registry_findings("providers.d", report, "provider namespace(s)")
         _print_registry_findings("cold-store-providers.d", cold_report, "capability/capabilities")
     if report.findings or cold_report.findings:
@@ -187,6 +211,11 @@ def register_config_commands(sub: argparse._SubParsersAction[argparse.ArgumentPa
     telemetry_registrar(sub)
     doctor_p = sub.add_parser("doctor", help="Audit provider drop-ins and report exact stale-entry cleanup")
     doctor_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured provider findings")
+    doctor_p.add_argument(
+        "--fix",
+        action="store_true",
+        help="Remove verified stale schema-v1 drop-ins superseded by active plugin roots",
+    )
     doctor_p.set_defaults(func=_cmd_doctor)
 
     config_p = sub.add_parser("config", help="Manage configuration and topology profiles")
