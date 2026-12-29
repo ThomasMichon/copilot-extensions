@@ -1002,3 +1002,142 @@ def test_cli_reconcile_pending_requires_key_forwards_local_repo_rejects_remote_a
         )
     assert remote_exc.value.status == "unsupported"
     assert remote_effects == []
+
+
+@pytest.mark.guard
+def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_reread(
+    allocation: Allocation, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers transferred owner_ref, finalizing allocation/companion, mutation-authority validation
+    alongside validate_replay, non-blocking verification outside SQLite txn, and pending on vanished reread."""
+    from agent_worktrees import paired_claims, repos as repos_mod, state_root
+
+    config, base_facts, allocate, calls, records = allocation
+
+    def interrupt_with_nonce(reserve: Reserve) -> NoReturn:
+        allocate(lambda wt: reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"}))
+        raise OSError("lost before complete")
+
+    # 1. Transferred owner_ref -> conflict (even when record is finalized)!
+    owned_facts = {**base_facts, "owner_ref": "machine/controller/parent-a"}
+    with pytest.raises(OSError):
+        requests.create(config, "logical:owner-xfer", owned_facts, interrupt_with_nonce)
+    wt_xfer = calls[-1]
+    xfer_path = records / f"{wt_xfer['id']}.yaml"
+    xfer_data = json.loads(xfer_path.read_text())
+    xfer_data["owner_ref"] = "machine/controller/parent-b"
+    xfer_data["status"] = "finalized"
+    xfer_path.write_text(json.dumps(xfer_data))
+    with pytest.raises(requests.CreationRequestFailure) as xfer_exc:
+        requests.reconcile_pending(config, "logical:owner-xfer", owned_facts)
+    assert xfer_exc.value.status == "conflict"
+
+    # 2. Finalizing allocation -> stays pending (never promoted)!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:finalizing", base_facts, interrupt_with_nonce)
+    wt_fin = calls[-1]
+    fin_path = records / f"{wt_fin['id']}.yaml"
+    fin_data = json.loads(fin_path.read_text())
+    fin_data["status"] = "finalizing"
+    fin_path.write_text(json.dumps(fin_data))
+    with pytest.raises(requests.CreationRequestFailure) as fin_exc:
+        requests.reconcile_pending(config, "logical:finalizing", base_facts)
+    assert fin_exc.value.status == "pending"
+
+    # 2b. Companion in finalizing -> stays pending!
+    pair_facts = {**base_facts, "kind": "session", "no_pair": False}
+    with pytest.raises(OSError):
+        requests.create(config, "logical:fin-companion", pair_facts, interrupt_with_nonce)
+    wt_pair = calls[-1]
+    pair_path = records / f"{wt_pair['id']}.yaml"
+    pair_data = json.loads(pair_path.read_text())
+    pair_data.update({
+        "pair_id": "pair-1", "pair_role": "harness",
+        "pair_ref": "test/knowledge/comp-k", "pair_kind": "worktree",
+    })
+    pair_path.write_text(json.dumps(pair_data))
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent / "k-anchor"), source="knowledge_repo",
+            repo="knowledge", stateless=True, requires_external=True, bound=True,
+        ),
+    )
+    monkeypatch.setattr(
+        repos_mod, "find_repo", lambda _name: SimpleNamespace(repo_class="knowledge"),
+    )
+    monkeypatch.setattr(
+        paired_claims, "reciprocal_sibling",
+        lambda _rec: SimpleNamespace(status="finalizing"),
+    )
+    with pytest.raises(requests.CreationRequestFailure) as comp_exc:
+        requests.reconcile_pending(config, "logical:fin-companion", pair_facts)
+    assert comp_exc.value.status == "pending"
+
+    # 3. validate_record (mutation authority) runs EVEN when validate_replay is also provided!
+    no_pair_facts = {**base_facts, "no_pair": True}
+    with pytest.raises(OSError):
+        requests.create(config, "logical:mut-auth", no_pair_facts, interrupt_with_nonce)
+    mutation_checked: list[str] = []
+
+    def _reject_mutation(rec: tracking.WorktreeRecord) -> None:
+        mutation_checked.append(rec.worktree_id)
+        raise RuntimeError("mutation authority refused")
+
+    with pytest.raises(RuntimeError, match="mutation authority refused"):
+        requests.reconcile_pending(
+            config,
+            "logical:mut-auth",
+            no_pair_facts,
+            validate_record=_reject_mutation,
+            validate_replay=lambda _rec, _rcpt: None,
+        )
+    assert len(mutation_checked) == 1
+    assert requests.inspect(config, "logical:mut-auth")["status"] == "pending"  # type: ignore[index]
+
+    # 4. Pairing verification runs OUTSIDE SQLite writer transaction so unrelated keys never block!
+    entered_pair, release_pair = Event(), Event()
+
+    def _slow_state_root(_cfg: cfg.Config) -> state_root.StateRoot:
+        entered_pair.set()
+        assert release_pair.wait(5)
+        return state_root.StateRoot(
+            path=str(records.parent), source="launch_repo",
+            repo="worker", stateless=False, requires_external=False, bound=True,
+        )
+
+    monkeypatch.setattr(state_root, "resolve_state_root", _slow_state_root)
+    with pytest.raises(OSError):
+        requests.create(config, "logical:slow-pair", pair_facts, interrupt_with_nonce)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(requests.reconcile_pending, config, "logical:slow-pair", pair_facts)
+        assert entered_pair.wait(5)
+        try:
+            # While reconcile_pending is paused inside pairing check, an unrelated key writes cleanly!
+            unrelated = requests.create(config, "logical:unrelated-fast", no_pair_facts, allocate)
+            assert unrelated["creation"]["status"] == "complete"
+        finally:
+            release_pair.set()
+        reconciled_slow = fut.result()
+        assert reconciled_slow["creation"]["reconciled"] is True
+
+    # 5. Unverified reread where ledger disappears mid-reconcile -> stays pending (NEVER terminal)!
+    with pytest.raises(OSError):
+        requests.create(config, "logical:vanish-reread", no_pair_facts, interrupt_with_nonce)
+    wt_vanish = calls[-1]
+    vanish_path = records / f"{wt_vanish['id']}.yaml"
+    orig_verify_seed = requests._verify_pending_seed_ready
+
+    def _delete_before_reread(
+        rec_path: Path, orig_f: dict[str, Any], res_wt: dict[str, Any],
+    ) -> None:
+        orig_verify_seed(rec_path, orig_f, res_wt)
+        if rec_path == vanish_path and rec_path.exists():
+            rec_path.unlink()
+
+    monkeypatch.setattr(requests, "_verify_pending_seed_ready", _delete_before_reread)
+    with pytest.raises(requests.CreationRequestFailure) as vanish_exc:
+        requests.reconcile_pending(config, "logical:vanish-reread", no_pair_facts)
+    assert vanish_exc.value.status == "pending"
+    assert requests.inspect(config, "logical:vanish-reread")["status"] == "pending"  # type: ignore[index]

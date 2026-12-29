@@ -8,8 +8,11 @@ obligation / unmerged-work checks remain solely with ``agent-worktrees``.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import time
 import urllib.parse
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -23,6 +26,22 @@ from agent_dispatch.procutil import (
 _DEFAULT_TIMEOUT_S = 60.0
 _RECONCILE_TIMEOUT_S = 15.0
 _CREATE_TIMEOUT_S = 180.0
+_CAPABILITY_CACHE_TTL_S = 60.0
+
+
+def _runtime_generation_key(prefix: Sequence[str]) -> tuple[Any, ...]:
+    """Identify the currently selected agent-worktrees runtime generation for capability caching."""
+    tokens = tuple(prefix)
+    if not tokens:
+        return (tokens, None, None, None)
+    exe = tokens[0]
+    resolved = exe if os.path.isabs(exe) else (shutil.which(exe) or exe)
+    try:
+        real = os.path.realpath(resolved)
+        st = os.stat(real)
+        return (tokens, real, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (tokens, resolved, None, None)
 
 CommandRunner = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
 
@@ -178,6 +197,8 @@ class WorktreesWorkspaceAuthority:
         project_map: dict[str, str] | None = None,
         keyed_lookup: KeyedLookup | None = None,
         owner_ref: str | None = None,
+        capability_cache_ttl_s: float = _CAPABILITY_CACHE_TTL_S,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._explicit_prefix = list(launch_prefix) if launch_prefix is not None else None
         self._runner = runner or _default_runner
@@ -198,7 +219,9 @@ class WorktreesWorkspaceAuthority:
         self._path_map: dict[tuple[str, str], str | None] = {}
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
-        self._reconcile_pending_supported: bool | None = None
+        self._capability_cache_ttl_s = max(0.0, float(capability_cache_ttl_s))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._reconcile_cap_cache: tuple[tuple[Any, ...], bool, float] | None = None
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:
@@ -297,10 +320,14 @@ class WorktreesWorkspaceAuthority:
         )
 
     def _supports_reconcile_pending(self, project: str) -> bool:
-        """Discover whether the executing agent-worktrees runtime advertises --reconcile-pending."""
-        if self._reconcile_pending_supported is not None:
-            return self._reconcile_pending_supported
-        argv = [*self._prefix(), "-p", project, "create", "--capabilities"]
+        """Discover whether the currently selected agent-worktrees runtime advertises --reconcile-pending."""
+        prefix = self._prefix()
+        runtime_key = _runtime_generation_key(prefix)
+        now = self._clock()
+        cached = self._reconcile_cap_cache
+        if cached is not None and cached[0] == runtime_key and now < cached[2]:
+            return cached[1]
+        argv = [*prefix, "-p", project, "create", "--capabilities"]
         res = self._runner(argv, self._reconcile_timeout_s)
         payload = _extract_last_json_object(res.stdout or "")
         if (
@@ -309,11 +336,12 @@ class WorktreesWorkspaceAuthority:
             and payload.get("schema") == "agent-worktrees.create-capabilities.v1"
             and payload.get("reconcile_pending") is True
         ):
-            self._reconcile_pending_supported = True
+            self._reconcile_cap_cache = (runtime_key, True, now + self._capability_cache_ttl_s)
             return True
         if res.returncode == 2 or (res.returncode == 0 and isinstance(payload, dict)):
-            self._reconcile_pending_supported = False
+            self._reconcile_cap_cache = (runtime_key, False, now + self._capability_cache_ttl_s)
             return False
+        self._reconcile_cap_cache = None
         return False
 
     def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
@@ -365,6 +393,8 @@ class WorktreesWorkspaceAuthority:
                         f"task={task_id!r} (rc={rec_res.returncode}): {rec_detail}",
                         worktree_id=rec_wt_id,
                     )
+                if rec_res.returncode == 2:
+                    self._reconcile_cap_cache = None
                 raise WorkspaceAdapterError(
                     f"agent-worktrees reconcile-pending failed for project={project!r} "
                     f"task={task_id!r} (status={rec_status or 'unknown'}, rc={rec_res.returncode}): {rec_detail}"
@@ -616,6 +646,8 @@ class WorktreesWorkspaceAuthority:
             and c_status in {"terminal", "not_found", "refused"}
         ):
             return True
+        if res.returncode == 2:
+            self._reconcile_cap_cache = None
         return False
 
 

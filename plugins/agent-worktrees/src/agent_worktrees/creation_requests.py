@@ -214,6 +214,15 @@ def _check_facts_compatible(
     return changed
 
 
+def _normalized_owner_ref(owner_ref: str | None) -> str | None:
+    if not owner_ref:
+        return None
+    parsed = tracking.parse_claim_ref(owner_ref)
+    if parsed is not None and parsed.is_qualified:
+        return tracking.format_claim_ref(parsed.machine, parsed.project, parsed.worktree_id)
+    return owner_ref
+
+
 def _verify_pending_pair_ready(
     config: cfg.Config,
     record: tracking.WorktreeRecord,
@@ -271,10 +280,10 @@ def _verify_pending_pair_ready(
                 reserved,
             )
         sibling = paired_claims.reciprocal_sibling(record)
-        if sibling is None or sibling.status in ("finalized", "archived"):
+        if sibling is None or sibling.status in ("finalizing", "finalized", "archived"):
             raise CreationRequestFailure(
                 "pending",
-                "Original allocation lacks durable reciprocal companion record; inspect before retrying",
+                "Original allocation lacks durable active reciprocal companion record; inspect before retrying",
                 reserved,
             )
 
@@ -590,6 +599,40 @@ def create(
             connection.close()
 
 
+def _verify_pending_record_identity(
+    record: tracking.WorktreeRecord,
+    reserved: dict[str, Any],
+    reserved_nonce: str,
+    original_facts: dict[str, Any],
+    requested_facts: dict[str, Any],
+) -> None:
+    if (
+        record.worktree_id != reserved["id"]
+        or record.repo != reserved["repo"]
+        or record.branch != reserved["branch"]
+        or _canonical_path(record.worktree_path) != _canonical_path(reserved["path"])
+    ):
+        raise CreationRequestFailure("conflict", "The original allocation's owner identity changed", reserved)
+    if not record.creation_nonce:
+        raise CreationRequestFailure("pending", "The allocation has no authoritative creation nonce", reserved)
+    if record.creation_nonce != reserved_nonce:
+        raise CreationRequestFailure("conflict", "The original allocation was replaced", reserved)
+    if "owner_ref" in original_facts and (
+        _normalized_owner_ref(record.owner_ref) != _normalized_owner_ref(original_facts.get("owner_ref"))
+    ):
+        raise CreationRequestFailure("conflict", "The original allocation's owner_ref changed", reserved)
+    try:
+        creation_allocation.require_result_identity(record, reserved)
+    except ValueError as exc:
+        raise CreationRequestFailure("conflict", str(exc), reserved) from exc
+    dispatch_cohort.require_record(record, requested_facts)
+    if (
+        requested_facts.get("kind") == "bridge"
+        and record.caller_worktree != requested_facts.get("caller_worktree")
+    ):
+        raise CreationRequestFailure("conflict", "The original allocation's caller worktree differs", reserved)
+
+
 def reconcile_pending(
     config: cfg.Config,
     key: str,
@@ -622,6 +665,8 @@ def reconcile_pending(
             raise CreationRequestFailure("not_found", "No creation record exists for this key")
         connection = _connection(path)
         try:
+            # Phase 1: short snapshot transaction to inspect the journal row and release SQLite
+            # before running filesystem / git / pairing / mutation-authority checks.
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
@@ -671,123 +716,150 @@ def reconcile_pending(
                         "Original creation predates creator-lease locking; cannot prove creator inactivity safely",
                         reserved if isinstance(reserved, dict) else None,
                     )
-                if (
-                    not isinstance(reserved, dict)
-                    or any(
-                        not isinstance(reserved.get(f), str) or not reserved[f]
-                        for f in ("id", "repo", "branch", "path")
-                    )
-                    or Path(reserved["id"]).name != reserved["id"]
-                    or "/" in reserved["id"] or "\\" in reserved["id"]
-                    or reserved["repo"] != config.repo_name
-                ):
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original creation was interrupted before recording an allocation identity; inspect before retrying",
-                        reserved if isinstance(reserved, dict) else None,
-                    )
-                if changed == {"worktree_root"} and (
-                    not isinstance(original_facts.get("worktree_root"), str)
-                    or original_facts["worktree_root"] != _canonical_path(str(Path(reserved["path"]).parent))
-                ):
-                    raise CreationRequestFailure("conflict", "Original creation root has no retained allocation proof", reserved)
-                reserved_nonce = reserved.get("creation_nonce")
-                if not isinstance(reserved_nonce, str) or not reserved_nonce:
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original creation lacks a retained creation nonce; cannot verify allocation identity safely",
-                        reserved,
-                    )
-                record_path = records / f"{reserved['id']}.yaml"
-                if record_path.is_symlink() or record_path.resolve().parent != records.resolve():
-                    raise CreationRequestFailure("conflict", "The original allocation's ledger is redirected", reserved)
-                if not record_path.exists():
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original allocation has no durable tracking record; inspect before retrying",
-                        reserved,
-                    )
+
+            # Phase 2: verify identity, lifecycle, pairing, seeding, and mutation authority
+            # OUTSIDE any SQLite writer transaction while still holding the per-key creator lease.
+            if (
+                not isinstance(reserved, dict)
+                or any(
+                    not isinstance(reserved.get(f), str) or not reserved[f]
+                    for f in ("id", "repo", "branch", "path")
+                )
+                or Path(reserved["id"]).name != reserved["id"]
+                or "/" in reserved["id"] or "\\" in reserved["id"]
+                or reserved["repo"] != config.repo_name
+            ):
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original creation was interrupted before recording an allocation identity; inspect before retrying",
+                    reserved if isinstance(reserved, dict) else None,
+                )
+            if changed == {"worktree_root"} and (
+                not isinstance(original_facts.get("worktree_root"), str)
+                or original_facts["worktree_root"] != _canonical_path(str(Path(reserved["path"]).parent))
+            ):
+                raise CreationRequestFailure("conflict", "Original creation root has no retained allocation proof", reserved)
+            reserved_nonce = reserved.get("creation_nonce")
+            if not isinstance(reserved_nonce, str) or not reserved_nonce:
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original creation lacks a retained creation nonce; cannot verify allocation identity safely",
+                    reserved,
+                )
+            record_path = records / f"{reserved['id']}.yaml"
+            if record_path.is_symlink() or record_path.resolve().parent != records.resolve():
+                raise CreationRequestFailure("conflict", "The original allocation's ledger is redirected", reserved)
+            try:
                 record = tracking.load_record(record_path)
-                if (
-                    record.worktree_id != reserved["id"]
-                    or record.repo != reserved["repo"]
-                    or record.branch != reserved["branch"]
-                    or _canonical_path(record.worktree_path) != _canonical_path(reserved["path"])
-                ):
-                    raise CreationRequestFailure("conflict", "The original allocation's owner identity changed", reserved)
-                if not record.creation_nonce:
-                    raise CreationRequestFailure("pending", "The allocation has no authoritative creation nonce", reserved)
-                if record.creation_nonce != reserved_nonce:
-                    raise CreationRequestFailure("conflict", "The original allocation was replaced", reserved)
-                try:
-                    creation_allocation.require_result_identity(record, reserved)
-                except ValueError as exc:
-                    raise CreationRequestFailure("conflict", str(exc), reserved) from exc
-                dispatch_cohort.require_record(record, requested_facts)
-                if (
-                    requested_facts.get("kind") == "bridge"
-                    and record.caller_worktree != requested_facts.get("caller_worktree")
-                ):
-                    raise CreationRequestFailure("conflict", "The original allocation's caller worktree differs", reserved)
-                canonical_wt = {
-                    "id": record.worktree_id,
-                    "repo": record.repo,
-                    "branch": record.branch,
-                    "path": record.worktree_path,
-                }
-                if record.status in ("finalized", "archived"):
-                    terminal_receipt = {
-                        "worktree": canonical_wt,
-                        "creation_nonce": record.creation_nonce,
-                        "record_identity": creation_allocation.record_evidence(record),
-                        **({"execution_origin": creation_replay.execution_origin(config)}
-                           if validate_replay is not None else {}),
-                    }
-                    connection.execute(
-                        "UPDATE creations SET status='terminal', worktree=? WHERE key_digest=? AND status='pending'",
-                        (json.dumps(terminal_receipt, sort_keys=True), digest),
-                    )
-                    connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
-                    connection.commit()
-                    raise CreationRequestFailure(
-                        "terminal", "The original allocation was removed or retired", canonical_wt,
-                    )
-                try:
-                    checkout = Path(record.worktree_path).stat()
-                except FileNotFoundError:
-                    checkout = None
-                if checkout is None or not stat.S_ISDIR(checkout.st_mode):
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original allocation checkout is missing while tracking record is active; inspect before retrying",
-                        reserved,
-                    )
-                if original_facts.get("receiving_allocation") is not None and not isinstance(
-                    reserved.get("receiving_ready"), dict
-                ):
-                    raise CreationRequestFailure(
-                        "pending",
-                        "Original receiving allocation has not checkpointed tail readiness; inspect before retrying",
-                        reserved,
-                    )
-                _verify_pending_pair_ready(config, record, original_facts, reserved)
-                _verify_pending_seed_ready(record_path, original_facts, reserved)
-                verified = _owner_record(reserved, records, config.repo_name)
-                receipt = {
+            except FileNotFoundError:
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation has no durable tracking record; inspect before retrying",
+                    reserved,
+                ) from None
+            _verify_pending_record_identity(
+                record, reserved, reserved_nonce, original_facts, requested_facts,
+            )
+            canonical_wt = {
+                "id": record.worktree_id,
+                "repo": record.repo,
+                "branch": record.branch,
+                "path": record.worktree_path,
+            }
+            if record.status in ("finalized", "archived"):
+                terminal_receipt = {
                     "worktree": canonical_wt,
-                    "creation_nonce": verified.creation_nonce,
-                    "record_identity": creation_allocation.record_evidence(verified),
+                    "creation_nonce": record.creation_nonce,
+                    "record_identity": creation_allocation.record_evidence(record),
                     **({"execution_origin": creation_replay.execution_origin(config)}
                        if validate_replay is not None else {}),
                 }
-                if validate_replay is not None:
-                    validate_replay(verified, receipt)
-                elif validate_record is not None:
-                    validate_record(verified)
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        "UPDATE creations SET status='terminal', worktree=? "
+                        "WHERE key_digest=? AND status='pending' AND worktree=?",
+                        (json.dumps(terminal_receipt, sort_keys=True), digest, saved_worktree),
+                    )
+                    connection.execute("DELETE FROM creation_leases WHERE key_digest=?", (digest,))
+                raise CreationRequestFailure(
+                    "terminal", "The original allocation was removed or retired", canonical_wt,
+                )
+            if record.status == "finalizing":
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation is currently finalizing; wait for finalization to settle",
+                    reserved,
+                )
+            try:
+                checkout = Path(record.worktree_path).stat()
+            except FileNotFoundError:
+                checkout = None
+            if checkout is None or not stat.S_ISDIR(checkout.st_mode):
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation checkout is missing while tracking record is active; inspect before retrying",
+                    reserved,
+                )
+            if original_facts.get("receiving_allocation") is not None and not isinstance(
+                reserved.get("receiving_ready"), dict
+            ):
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original receiving allocation has not checkpointed tail readiness; inspect before retrying",
+                    reserved,
+                )
+            _verify_pending_pair_ready(config, record, original_facts, reserved)
+            _verify_pending_seed_ready(record_path, original_facts, reserved)
+
+            # Fresh reread immediately before publication: never publish if finalizing or
+            # disappeared mid-check (convert unverified terminal rereads to pending).
+            try:
+                fresh = tracking.load_record(record_path)
+            except FileNotFoundError:
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation ledger disappeared during reconciliation; inspect before retrying",
+                    reserved,
+                ) from None
+            _verify_pending_record_identity(
+                fresh, reserved, reserved_nonce, original_facts, requested_facts,
+            )
+            if fresh.status in ("finalizing", "finalized", "archived"):
+                raise CreationRequestFailure(
+                    "pending",
+                    "Original allocation entered finalization during reconciliation; inspect before retrying",
+                    reserved,
+                )
+            try:
+                verified = _owner_record(reserved, records, config.repo_name)
+            except CreationRequestFailure as exc:
+                if exc.status == "terminal":
+                    raise CreationRequestFailure(
+                        "pending",
+                        "Original allocation changed during reconciliation; inspect before retrying",
+                        reserved,
+                    ) from exc
+                raise
+            if validate_record is not None:
+                validate_record(verified)
+            receipt = {
+                "worktree": canonical_wt,
+                "creation_nonce": verified.creation_nonce,
+                "record_identity": creation_allocation.record_evidence(verified),
+                **({"execution_origin": creation_replay.execution_origin(config)}
+                   if validate_replay is not None else {}),
+            }
+            if validate_replay is not None:
+                validate_replay(verified, receipt)
+
+            # Phase 3: short conditional publish transaction.
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 updated = connection.execute(
                     "UPDATE creations SET status='complete', worktree=? "
-                    "WHERE key_digest=? AND status='pending'",
-                    (json.dumps(receipt, sort_keys=True), digest),
+                    "WHERE key_digest=? AND status='pending' AND worktree=?",
+                    (json.dumps(receipt, sort_keys=True), digest, saved_worktree),
                 ).rowcount
                 if updated != 1:
                     raise CreationRequestFailure("conflict", "Creation intent changed during reconciliation", reserved)

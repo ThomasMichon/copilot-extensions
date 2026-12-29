@@ -1170,6 +1170,95 @@ def test_worktrees_workspace_authority_mixed_version_capabilities_and_distinct_f
     assert new_auth.release_workspace_by_dedup_key("dk-rc2", task_id="t-rc2", repo="org/repo") is False
 
 
+def test_worktrees_workspace_authority_capability_cache_refreshes_on_upgrade_and_rollback(
+    tmp_path: Path,
+) -> None:
+    """Within the same WorktreesWorkspaceAuthority instance, cached --reconcile-pending capability
+    invalidates on runtime binary replacement, TTL expiry, and rc=2 rollback."""
+    from agent_dispatch.core_v2 import WorkspaceCreationPendingError
+
+    bin_path = tmp_path / "fake-agent-worktrees.bin"
+    bin_path.write_text("v1", encoding="utf-8")
+    now_box = {"t": 100.0}
+    runtime_state = {"supports_reconcile": False}
+    seen_cap_probes = 0
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        nonlocal seen_cap_probes
+        cmd = list(argv)
+        if "repos" in cmd and "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"repos": [{"name": "my-proj", "remote": "https://github.com/org/repo.git"}]}), "",
+            )
+        if "--capabilities" in cmd:
+            seen_cap_probes += 1
+            if runtime_state["supports_reconcile"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({
+                        "schema": "agent-worktrees.create-capabilities.v1",
+                        "version": 1,
+                        "reconcile_pending": True,
+                    }), "",
+                )
+            return subprocess.CompletedProcess(cmd, 2, "", "unrecognized arguments: --capabilities")
+        if "--reconcile-pending" in cmd:
+            if not runtime_state["supports_reconcile"]:
+                return subprocess.CompletedProcess(cmd, 2, "", "unrecognized arguments: --reconcile-pending")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "worktree": {"id": "wt-upgraded-1"},
+                    "creation": {"version": 1, "status": "complete", "replayed": True, "reconciled": True},
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            3,
+            json.dumps({
+                "error": "Creation is pending",
+                "creation": {"version": 1, "status": "pending", "repeat_new": False},
+                "worktree": {"id": "wt-upgraded-1"},
+            }),
+            "",
+        )
+
+    auth = WorktreesWorkspaceAuthority(
+        launch_prefix=[str(bin_path)],
+        runner=_runner,
+        capability_cache_ttl_s=60.0,
+        clock=lambda: now_box["t"],
+    )
+
+    # 1. Older runtime: caches False within TTL (only 1 probe across 2 calls).
+    with pytest.raises(WorkspaceCreationPendingError, match="does not advertise --reconcile-pending"):
+        auth.ensure_workspace(repo="org/repo", task_id="t1", dedup_key="dk-1")
+    assert auth.release_workspace_by_dedup_key("dk-1", task_id="t1", repo="org/repo") is False
+    assert seen_cap_probes == 1
+
+    # 2. In-place upgrade of the selected runtime binary (different size/mtime) -> immediately invalidates False!
+    runtime_state["supports_reconcile"] = True
+    bin_path.write_text("v2-upgraded-binary", encoding="utf-8")
+    assert auth.ensure_workspace(repo="org/repo", task_id="t1", dedup_key="dk-1") == "wt-upgraded-1"
+    assert seen_cap_probes == 2
+
+    # 3. Rollback while TTL has NOT expired yet (binary file unchanged, simulated rollback returning rc=2):
+    #    rc=2 immediately invalidates the cached True so the next cycle re-probes and stays False!
+    runtime_state["supports_reconcile"] = False
+    with pytest.raises(WorkspaceAdapterError, match="rc=2"):
+        auth.ensure_workspace(repo="org/repo", task_id="t2", dedup_key="dk-2")
+    with pytest.raises(WorkspaceCreationPendingError, match="does not advertise --reconcile-pending"):
+        auth.ensure_workspace(repo="org/repo", task_id="t2", dedup_key="dk-2")
+    assert seen_cap_probes == 3
+
+    # 4. Upgrade again without changing binary bytes -> TTL expiry (60s) forces a fresh capability probe!
+    runtime_state["supports_reconcile"] = True
+    now_box["t"] += 61.0
+    assert auth.ensure_workspace(repo="org/repo", task_id="t3", dedup_key="dk-3") == "wt-upgraded-1"
+    assert seen_cap_probes == 4
+
+
 def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_work(
     tmp_path: Path,
 ) -> None:
