@@ -1603,6 +1603,7 @@ def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_command
         r"""|"repos",\s*"gh"|agent-worktrees\s+(create-pr|pr-|repos\s+gh|push-changes|set-pr)"""
     )
     for name in (
+        "standalone_branch_discovery.py",
         "standalone_cli.py",
         "standalone_create_merge.py",
         "standalone_mutations.py",

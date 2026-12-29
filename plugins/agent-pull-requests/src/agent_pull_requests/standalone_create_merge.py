@@ -867,7 +867,7 @@ def run_merge(
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
-        repo, number, config, mc = resolve_pr_target_with_master(args, verb="merge", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="merge", state_root=root, allow_branch_discovery=not raw_key)
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
         explicit_now = bool(getattr(args, "now", False))
