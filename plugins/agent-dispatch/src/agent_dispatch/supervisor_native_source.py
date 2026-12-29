@@ -148,6 +148,7 @@ def primary_publisher(root: Path, binding: Any, guard: Any, args: Any, daemon: A
     from .client_authority import supervisor_authority_target
     from .source_start import require_selected_source
     from .supervisor_source import CandidateAdmission, _profile_current, read_prepared
+    from .supervisor_status_io import read_status
 
     receipt = CandidateAdmission(root, __version__, guard, lambda: None, probe=lambda: None)
     clients.callback(receipt.close)
@@ -172,15 +173,29 @@ def primary_publisher(root: Path, binding: Any, guard: Any, args: Any, daemon: A
                 receipt._publish(daemon, args=args, binding=binding, native={
                     "native_unit": unit, "native_profile_spelling": spelling,
                 })
+                registered_now = True
             else:
-                path, identity = receipt.artifact
-                if path_identity(path) != identity or receipt.record is None:
-                    raise NativeOwnershipUnconfirmed("native supervisor preparation file was replaced")
-                if read_prepared(
-                    root, __version__, receipt.record["scope"], instance_id=path.stem, pid=os.getpid(),
-                    authority=supervisor_authority_target(args), expected=receipt.record,
-                ) is None:
+                registered_now = False
+            assert receipt.artifact is not None and receipt.record is not None
+            path, identity = receipt.artifact
+            record = receipt.record
+            if path_identity(path) != identity or path.lstat().st_size > 16384:
+                raise NativeOwnershipUnconfirmed("native supervisor preparation file was replaced")
+            stored, error = read_status(path)
+            if error is not None or stored != record or path_identity(path) != identity:
+                raise NativeOwnershipUnconfirmed("native supervisor preparation payload changed")
+
+            def confirmed() -> bool:
+                return read_prepared(
+                    root, __version__, record["scope"], instance_id=path.stem, pid=os.getpid(),
+                    authority=supervisor_authority_target(args), expected=record,
+                ) == record
+
+            if not confirmed():
+                if not registered_now:
                     guard.add_artifact(path)
+                if not confirmed():
+                    raise NativeOwnershipUnconfirmed("native supervisor preparation custody is not confirmed")
             registered = True
         except (OSError, ValueError, RuntimeError):
             retry_after = time.monotonic() + retry_delay

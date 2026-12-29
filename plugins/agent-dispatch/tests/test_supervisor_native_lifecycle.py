@@ -244,6 +244,7 @@ def test_primary_unit_matches_the_posix_installer(
     "ready", "main-pid", "foreign-pid", "wrong-owner", "reused-birth", "missing-artifact", "wrong-settings",
     "wrong-profile", "wrong-cycle", "forward", "detached-coordinator", "foreign-unit-receipt",
     "trailing-slash", "trailing-slash-forward", "mismatched-unit-spelling", "registration-retry",
+    "registration-payload-change",
 ])
 def test_source_start_requires_the_native_primarys_own_completed_cycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observation: str,
@@ -293,7 +294,8 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     authoritative_pid = pid
     adds: list[Path] = []
     clock = [time.monotonic()]
-    if observation == "registration-retry":
+    retry = observation in {"registration-retry", "registration-payload-change"}
+    if retry:
         original_add = DaemonInstanceGuard.add_artifact
 
         def fail_then_register(guard: DaemonInstanceGuard, path: Path | str) -> None:
@@ -408,17 +410,27 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
                 callbacks["on_cycle"](ReconcileSummary())
                 assert not (root / "run" / "supervisor-candidates").exists()
                 publications.pop()()
-                if observation == "registration-retry":
+                if retry:
                     assert len(adds) == 1
                     with pytest.raises(RuntimeError, match="prepared owner and completed cycle remain unconfirmed"):
                         source_start.ensure_supervisor(root, plan=plan)
                     callbacks["on_cycle"](ReconcileSummary())
                     publications.pop()()
                     assert len(adds) == 1
+                    if observation == "registration-payload-change":
+                        path = adds[0]
+                        inode = path.stat().st_ino
+                        changed = json.loads(path.read_text())
+                        changed["settings"]["interval"] = 5
+                        path.write_text(json.dumps(changed))
+                        assert path.stat().st_ino == inode
                     clock[0] += 2
                     callbacks["on_cycle"](ReconcileSummary())
                     publications.pop()()
-                    assert len(adds) == 2 and adds[0] == adds[1]
+                    if observation == "registration-payload-change":
+                        assert len(adds) == 1
+                    else:
+                        assert len(adds) == 2 and adds[0] == adds[1]
             verify()
         return 0
 
