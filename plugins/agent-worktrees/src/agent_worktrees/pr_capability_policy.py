@@ -18,8 +18,8 @@ _POLICY_STAGES = frozenset({
     "config-yaml", "config-dropins", "config-dropin-entry", "inrepo-file", "inrepo-disk",
     "inrepo-yaml", "marketplace-config", "related-file", "related-candidate",
     "control-plane-discovery", "control-plane-related-pr", "config-source-anchors",
-    "installation-context", "plugin-activation", "plugin-contribution", "plugin-directory",
-    "repository-registry",
+    "installation-context", "plugin-activation", "activation-entry", "plugin-contribution",
+    "plugin-directory", "plugin-manifest", "repository-registry",
 })
 
 

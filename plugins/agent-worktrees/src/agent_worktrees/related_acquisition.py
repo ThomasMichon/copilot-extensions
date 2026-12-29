@@ -174,9 +174,13 @@ def read(
     anchor: str | Path, observations: list[SourceObservation] | None = None, *, strict: bool = False,
 ) -> RelatedConfig:
     from . import related as r
+    from .config_acquisition import current_observations
 
     root = Path(anchor)
     options: StrictOptions = {"strict": True} if strict else {}
+    if strict and observations is None:
+        observations = current_observations()
+    selected_plugin = strict and isinstance(anchor, r._PluginContributionAnchor)
     if isinstance(anchor, r._ConfigContributionAnchor) and anchor.directory_form:
         return parse_file(root / r.RELATED_FILENAME, observations, selected=True, **options)
     try:
@@ -187,7 +191,7 @@ def read(
         failed(observations, str(root), "related-anchor", "unreadable-source", type(exc).__name__)
         return r.RelatedConfig()
     if plugin_anchor:
-        return parse_file(r.legacy_related_path(root), observations, **options)
+        return parse_file(r.legacy_related_path(root), observations, selected=selected_plugin, **options)
     merged = r.RelatedConfig()
     layers = []
     for select in (base_path, overlay_path):
@@ -200,6 +204,9 @@ def read(
             continue
         if path is not None:
             layers.append(path)
+    if selected_plugin and not layers:
+        failed(observations, str(root), "related-file", "source-disappeared",
+               "selected plugin contribution disappeared before reading")
     for path in layers:
         loaded = parse_file(path, observations, selected=True, **options)
         if loaded.primary:
@@ -260,10 +267,10 @@ def installed(
     from . import related as r
     from .config_acquisition import current_observations
 
-    diagnostics = observations if observations is not None else current_observations()
+    observations = observations if observations is not None else current_observations()
     override = os.environ.get(r.INSTALLED_PLUGINS_ENV)
     if root is not None or override:
-        return filesystem_anchors(root or r.installed_plugins_root(), diagnostics)
+        return filesystem_anchors(root or r.installed_plugins_root(), observations)
     try:
         if report is None:
             override = os.environ.get("COPILOT_HOME", "").strip()
@@ -279,13 +286,8 @@ def installed(
             )
             report = r.resolve_active_plugins(home=home, copilot_home=copilot, **scope)
     except (OSError, ValueError) as exc:
-        failed(diagnostics, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
+        failed(observations, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
         return []
-    if observations is None and (report.authority is ScanAuthority.INDETERMINATE or any(
-        decision.status is EntryStatus.INDETERMINATE for decision in report.decisions.values()
-    )):
-        failed(diagnostics, "plugin-activation", "plugin-activation", "activation-indeterminate",
-               "plugin activation could not be resolved")
     observe(observations, "plugin-activation", "plugin-activation", report.authority, findings=owner_findings(report.findings))
     if observations is not None:
         if report.plugin_names is not None:

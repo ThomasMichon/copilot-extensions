@@ -74,6 +74,9 @@ def test_projectless_capabilities_refuse_missing_or_ambiguous_bindings(
 
 @pytest.fixture
 def layered_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+    from dropin_registry import ScanAuthority
+    from plugin_activation import ActivationReport
+
     anchor = tmp_path / "anchor"
     anchor.mkdir()
     repo_config = config.inrepo_config_path(anchor)
@@ -97,7 +100,8 @@ def layered_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Pat
     monkeypatch.setattr(config, "project_dir", lambda name=None: state / (name or config.project_name()))
     monkeypatch.setattr(config, "global_config_path", lambda: tmp_path / "global.yaml")
     monkeypatch.setattr(repos, "_repos_yaml_path", lambda: registry)
-    monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda: [])
+    monkeypatch.delenv(related.INSTALLED_PLUGINS_ENV, raising=False)
+    monkeypatch.setattr(related, "resolve_active_plugins", lambda **_: ActivationReport(ScanAuthority.ABSENT, {}))
     overlay = related.legacy_related_path(control)
     overlay.parent.mkdir(parents=True)
     return state / "widget" / "config.yaml", overlay
@@ -172,6 +176,43 @@ def test_projectless_capabilities_refuse_duplicate_control_plane_binding(
     assert result["provider"] == "github" and result["operations"]["qualified-create"] is False
 
     machines.write_text(machines.read_text("utf-8") + "control_plane: null\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
+@pytest.mark.parametrize("failure", ["stat", "read"])
+def test_projectless_capabilities_refuse_lost_active_contribution(
+    layered_policy: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], failure: str,
+) -> None:
+    from dropin_registry import EntryDecision, ScanAuthority
+    from plugin_activation import ActivationReport, ActivePlugin
+    from test_related import _deny_source_stat_with_loop
+
+    root = tmp_path / "plugin"
+    contribution = related.legacy_related_path(root)
+    contribution.parent.mkdir(parents=True)
+    (root / "plugin.json").write_text('{"name": "example"}', "utf-8")
+    contribution.write_text("related: {widget: {pr: {enabled: false, provider: github}}}\n", "utf-8")
+    active = ActivePlugin("example@sample", "example", "sample", root, ("global",))
+    activation = ActivationReport(ScanAuthority.COMPLETE, {active.source: EntryDecision.active(active)})
+    monkeypatch.setattr(related, "resolve_active_plugins", lambda **_: activation)
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["provider"] == "github" and result["operations"]["qualified-create"] is False
+
+    if failure == "stat":
+        _deny_source_stat_with_loop(monkeypatch, contribution)
+    else:
+        original_read = Path.read_text
+
+        def vanished(path: Path, *args: str, **kwargs: str) -> str:
+            if path == contribution:
+                raise FileNotFoundError(path)
+            return original_read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", vanished)
     assert cli.main(_ARGS) == 0
     result = json.loads(capfd.readouterr().out)
     assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
