@@ -947,7 +947,9 @@ def command(args: argparse.Namespace) -> int:
             plan = supervisor_plan(root, **plan_kwargs) if policy["primary_start_supervisor"] else supervisor_plan(root, profiles_only=True, **plan_kwargs)
     if not policy["start_coordinator"] and (plan is None or isinstance(plan, ClassicStartupPlan) and not plan.profiles):
         return 0
-    bind_host = resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(captured), env=captured)
+    bind_host = resolve_coordinator_bind_host(
+        DEFAULT_HOST, coordinator_host_pin(captured), env=captured, retry=False,
+    )
     coord_id = coordinator_config_identity(
         root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
         bind_host=bind_host,

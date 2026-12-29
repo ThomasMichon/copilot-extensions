@@ -168,6 +168,37 @@ def test_source_start_skips_bind_when_no_service_needs_starting(
     assert source_start.command(argparse.Namespace(json=True)) == 0
 
 
+def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import installation_policy, netinfo, windows_coordinator_owner
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(netinfo, "_resolve_bind_host_resilient", lambda *_a, **_kw: (
+        pytest.fail("installer callback must not run the startup retry loop")
+    ))
+    probes: list[float] = []
+
+    def slow_probe(_env: object, *, timeout: float) -> tuple[str, str | None]:
+        probes.append(timeout)
+        return "unknown", None
+
+    monkeypatch.setattr(netinfo, "_query_vethernet_wsl", slow_probe)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(windows_coordinator_owner, "require_routed_owner", lambda _root: None)
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda _root, **_kw: {
+        "windows_scheduled_task": "preserve", "start_coordinator": True,
+        "start_supervisor": False, "primary_start_supervisor": False,
+    })
+    monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_kw: None)
+    with pytest.raises(RuntimeError, match="no resolvable IPv4 address"):
+        source_start.command(argparse.Namespace(json=True))
+    assert probes == [2.0]
+
+
 def test_supervisor_successor_uses_captured_windows_profile_and_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
