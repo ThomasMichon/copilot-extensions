@@ -11,7 +11,10 @@ import re
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .windows_wsl_adapter import WslAdapterPoller
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
@@ -539,6 +542,7 @@ def successor_supervisor_environment(
     profile_values: dict[str, str] | None = None,
     profile_name: str = "supervisor.env",
     base: Mapping[str, str] | None = None,
+    bind_poller: WslAdapterPoller | None = None,
 ) -> dict[str, str]:
     """Refresh coordinator pins, config identity, and profile values for a successor."""
     source_env = os.environ if base is None else base
@@ -551,11 +555,20 @@ def successor_supervisor_environment(
     service_env = _validate_captured_root_pins(
         clean_base, service_env, root, source_name="service.env",
     )
+    bind_host = None
+    if bind_poller is not None:
+        from .config import DEFAULT_HOST
+        from .netinfo import resolve_coordinator_bind_host
+
+        bind_host = resolve_coordinator_bind_host(
+            DEFAULT_HOST, coordinator_host_pin(service_env), env=service_env, retry=False, poller=bind_poller,
+        )
     coord_id = coordinator_config_identity(
         root,
         load_config_fn=load_config_fn,
         config_identity_fn=config_identity_fn,
         captured=service_env,
+        bind_host=bind_host,
     )
     return capture_supervisor_environment(
         root,

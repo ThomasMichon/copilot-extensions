@@ -17,27 +17,27 @@ from .client import SessionHostClient
 from .protocol import MAX_MESSAGE_BYTES, ProtocolError
 
 
-class WebSocketTransport:
-    """Expose one existing Host, without allocating an ACP conversation."""
+class LoopbackWebSocket:
+    paths: tuple[str, ...] = ("/acp",)
+    max_message_bytes = MAX_MESSAGE_BYTES
 
-    def __init__(self, tcp_port: int, tcp_nonce: str) -> None:
-        if not tcp_nonce:
+    def __init__(self, nonce: str) -> None:
+        if not nonce:
             raise ValueError("ACP WebSocket requires its authenticated Host")
-        self.nonce = tcp_nonce
+        self.nonce = nonce
         self.port = 0
-        self._tcp_port = tcp_port
-        self._tcp_nonce = tcp_nonce
         self._server: Server | None = None
-        self._handlers: set[asyncio.Task[None]] = set()
 
     async def serve(self, port: int = 0) -> int:
         self._server = await serve(
             self._handle, "127.0.0.1", port,
             subprotocols=[Subprotocol("acp.v1")], process_request=self._authorize,
-            compression=None, max_size=MAX_MESSAGE_BYTES - 2,
+            compression=None, max_size=self.max_message_bytes, open_timeout=10,
             max_queue=4, write_limit=64 * 1024, close_timeout=2,
+            start_serving=False,
         )
         self.port = next(iter(self._server.sockets)).getsockname()[1]
+        await self._server.start_serving()
         return self.port
 
     def _authorize(self, connection: ServerConnection, request: Request) -> Response | None:
@@ -48,7 +48,8 @@ class WebSocketTransport:
         ]
         tokens = [item[7:] for item in offered if item.startswith("bearer.")]
         if (
-            request.path != "/acp"
+            request.path not in self.paths
+            or "acp.v1" not in offered
             or headers.get_all("Host") != [f"127.0.0.1:{self.port}"]
             or headers.get_all("Origin")
             or len(tokens) != 1
@@ -71,6 +72,18 @@ class WebSocketTransport:
                 await asyncio.wait_for(waiter, 3)
 
     async def _handle(self, websocket: ServerConnection) -> None:
+        raise NotImplementedError
+
+
+class WebSocketTransport(LoopbackWebSocket):
+    """Relay to a separately owned v1 Host (driver service and headed callers)."""
+
+    def __init__(self, tcp_port: int, tcp_nonce: str) -> None:
+        super().__init__(tcp_nonce)
+        self._tcp_port = tcp_port
+        self._handlers: set[asyncio.Task[None]] = set()
+
+    async def _handle(self, websocket: ServerConnection) -> None:
         await self.relay(websocket)
 
     async def relay(self, websocket: ServerConnection) -> None:
@@ -85,31 +98,19 @@ class WebSocketTransport:
                 client = await asyncio.wait_for(
                     SessionHostClient.connect(port=self._tcp_port), 10,
                 )
-                await asyncio.wait_for(client.attach(nonce=self._tcp_nonce.encode()), 10)
+                await asyncio.wait_for(client.attach(nonce=self.nonce.encode()), 10)
             except (OSError, ConnectionError, ProtocolError, asyncio.TimeoutError):
                 await websocket.close(1013, "Host controller unavailable")
                 return
 
             async def incoming() -> None:
                 async for text in websocket:
-                    if not isinstance(text, str):
-                        await websocket.close(1003, "ACP requires JSON-RPC text messages")
-                        return
                     try:
-                        message = json.loads(text)
-                        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                            raise ValueError("not a JSON-RPC object")
-                        payload = text.rstrip("\n").encode("utf-8")
-                        if b"\n" in payload or b"\r" in payload:
-                            # Pretty-printed JSON is valid WS input, but the
-                            # child consumes exactly one NDJSON frame per RPC.
-                            payload = json.dumps(message, separators=(",", ":")).encode()
-                        if len(payload) + 1 > MAX_MESSAGE_BYTES:
-                            raise ValueError("frame too large")
-                    except (ValueError, UnicodeError):
-                        await websocket.close(1007, "Invalid ACP JSON-RPC message")
+                        payload = acp_line(text)
+                    except WebSocketMessageError as error:
+                        await websocket.close(error.code, str(error))
                         return
-                    await client.write(payload + b"\n")
+                    await client.write(payload)
 
             async def outgoing() -> None:
                 async for sequence, frame in client.frames():
@@ -138,3 +139,26 @@ class WebSocketTransport:
                     await client.close()
             finally:
                 self._handlers.discard(handler)
+
+
+class WebSocketMessageError(ValueError):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def acp_line(text: str | bytes) -> bytes:
+    if not isinstance(text, str):
+        raise WebSocketMessageError(1003, "ACP requires JSON-RPC text messages")
+    try:
+        message = json.loads(text)
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise ValueError("not a JSON-RPC object")
+        payload = text.rstrip("\n").encode("utf-8")
+        if b"\n" in payload or b"\r" in payload:
+            payload = json.dumps(message, separators=(",", ":")).encode()
+        if len(payload) + 1 >= MAX_MESSAGE_BYTES:
+            raise ValueError("frame too large")
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise WebSocketMessageError(1007, "Invalid ACP JSON-RPC message") from error
+    return payload + b"\n"
