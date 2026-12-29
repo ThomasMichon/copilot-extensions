@@ -96,6 +96,16 @@ AGENDA_DEFAULT_OFF = "off"
 AGENDA_DEFAULT_EXPECTED = "expected"
 AGENDA_DEFAULT_VALUES: tuple[str, ...] = (AGENDA_DEFAULT_OFF, AGENDA_DEFAULT_EXPECTED)
 
+DEFAULT_UPDATE_PARALLELISM = 3
+MAX_UPDATE_PARALLELISM = 4
+
+
+def parse_update_parallelism(value: object) -> int:
+    """Return bounded worker count (1..4, default 3) from file-backed ``update_parallelism``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DEFAULT_UPDATE_PARALLELISM
+    return max(1, min(MAX_UPDATE_PARALLELISM, value))
+
 
 def agenda_policy_error(value: object) -> str | None:
     """Return a validation message for an ``agendas`` mapping, else ``None``."""
@@ -636,6 +646,8 @@ class Config:
     ThomasMichon/copilot-extensions#3296."""
     copilot_identity_switch_enabled: bool = False
     """Master switch for :mod:`copilot_identity`; default false, config-file based. See docs/config-reference.md."""
+    update_parallelism: int = DEFAULT_UPDATE_PARALLELISM
+    """Bounded worker count (1..4, default 3) for planned runtime updates; config-file based."""
     checkout_free_pr: dict[str, PRConfig] = field(default_factory=dict, kw_only=True)
     explicit_pr_target: RepoConfig | None = field(default=None, kw_only=True, repr=False)
     ordinary_provenance: dict[str, Any] = field(default_factory=dict, kw_only=True)
@@ -1173,6 +1185,9 @@ def _load_config_uncached(
             or ""
         ),
         copilot_identity_switch_enabled=bool(machine_raw.get("copilot_identity_switch_enabled", global_raw.get("copilot_identity_switch_enabled", False))),
+        update_parallelism=parse_update_parallelism(
+            machine_raw.get("update_parallelism", global_raw.get("update_parallelism")),
+        ),
     )
     config = config_acquisition.owner_call(
         config_acquisition.execution_config, config_acquisition.EXECUTION_CONFIG_OWNER,

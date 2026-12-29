@@ -1,0 +1,9 @@
+{
+  "comment": "Move runtime update parallelism control from the AGENT_WORKTREES_UPDATE_PARALLELISM environment variable into file-backed config.yaml (update_parallelism, bounded 1..4, default 3).",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -11,11 +11,11 @@ import threading
 import time
 from typing import Any
 
+from . import config as cfg
 from . import update_runtime_plan
 
-DEFAULT_RECONCILE_WORKERS = 3
-MAX_RECONCILE_WORKERS = 4
-PARALLELISM_ENV = "AGENT_WORKTREES_UPDATE_PARALLELISM"
+DEFAULT_RECONCILE_WORKERS = cfg.DEFAULT_UPDATE_PARALLELISM
+MAX_RECONCILE_WORKERS = cfg.MAX_UPDATE_PARALLELISM
 
 _CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "agent_worktrees_update_cancel_event", default=None,
@@ -172,15 +172,26 @@ def run_cancellable_subprocess(
 
 
 def reconcile_max_workers() -> int:
-    """Return bounded worker count (1..4, default 3) for independent runtime steps."""
-    raw = os.environ.get(PARALLELISM_ENV, "").strip()
-    if not raw:
-        return DEFAULT_RECONCILE_WORKERS
+    """Return bounded worker count (1..4, default 3) from file-backed ``config.yaml``.
+
+    Reads ``update_parallelism`` using the same machine-local > active ``config.d`` >
+    global ``config.yaml`` precedence as ``copilot_identity_switch_enabled``, without
+    requiring an active project or accepting environment-variable overrides.
+    """
+    global_raw: dict[str, Any] = {}
+    machine_raw: dict[str, Any] = {}
     try:
-        parsed = int(raw)
-    except ValueError:
+        if cfg.active_project():
+            global_raw, machine_raw = cfg._machine_config_layers(cfg.default_config_path())
+        else:
+            global_raw = cfg.config_migrations.migrate_loaded(
+                cfg._load_yaml_safe(cfg.global_config_path()),
+                cfg.config_migrations.SCHEMA_CONFIG,
+            )
+    except Exception:
         return DEFAULT_RECONCILE_WORKERS
-    return max(1, min(MAX_RECONCILE_WORKERS, parsed))
+    raw = machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))
+    return cfg.parse_update_parallelism(raw)
 
 
 def can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
