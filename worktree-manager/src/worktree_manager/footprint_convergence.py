@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Any, cast
 
+from agent_procutil import _short_runtime_slot
 from plugin_resolve import resolve_promoted_marketplace_override
 from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS, REMOTE_MARKETPLACE_SOURCE_KINDS, SETTINGS_RELS
 from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
@@ -237,15 +238,43 @@ def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str,
     return None
 
 
+def _short_frontdoor_selector(slot: Path, app: Path) -> tuple[Path, str] | None:
+    source = _short_runtime_slot.__file__
+    if source is None:
+        return None
+    reader = _read_file(Path(source), _MAX_FRONTDOOR_BYTES)
+    retained = _read_file(slot / ".runtime-bootstrap/_short_runtime_slot.py", _MAX_FRONTDOOR_BYTES)
+    if reader is None or retained != reader:
+        return None
+    bootstrap = (slot / ".venv/bin/python").resolve(strict=True)
+    if bootstrap.is_relative_to(app) or not bootstrap.is_file() or not os.access(bootstrap, os.X_OK):
+        return None
+    return bootstrap, reader.decode("utf-8")
+
+
+def _short_frontdoor_helper_matches(path: Path, expected: str) -> bool:
+    getuid = getattr(os, "getuid", None)
+    info = path.lstat()
+    return (
+        getuid is not None and info.st_uid == getuid() and not info.st_mode & 0o022
+        and _read_file(path, _MAX_FRONTDOOR_BYTES) == expected.encode("utf-8")
+    )
+
+
 def _expected_frontdoors(
     app: Path, current: dict[str, Any], renderer: Callable[..., dict[str, str]] | None,
+    global_bin: Path,
 ) -> tuple[set[str], dict[str, bytes]]:
     commands: set[str] = {app.name}
     if current["state"] != "observed":
         return commands, {}
-    declaration = app / "versions" / current["value"] / "application.json"
     try:
-        data = _read_file(declaration, promoted.MAX_METADATA_BYTES)
+        versions = app / "versions"
+        version = current["value"]
+        use_short = sys.platform == "linux" and app.name in ("agent-bridge", "agent-vault")
+        short = _short_runtime_slot.find_short_runtime_slot(versions, version) if use_short else None
+        slot = short if short is not None else versions / version
+        data = _read_file(slot / "application.json", promoted.MAX_METADATA_BYTES)
         if data is None:
             return commands, {}
         record = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
@@ -263,11 +292,23 @@ def _expected_frontdoors(
         commands.update(declared)
         if renderer is None or not isinstance(environment, str) or not isinstance(default, str):
             return commands, {}
-        return commands, {
-            filename: content.encode("utf-8")
-            for command in declared
-            for filename, content in renderer(command, environment, default, root=app).items()
-        }
+        selector = _short_frontdoor_selector(short, app) if short is not None else None
+        if short is not None and selector is None:
+            return commands, {}
+        rendered: dict[str, bytes] = {}
+        for command in declared:
+            if selector is None:
+                publication = renderer(command, environment, default, root=app)
+            else:
+                publication = renderer(command, environment, default, root=app, short_selector=selector)
+                helper = f"{command}-select-slot.py"
+                try:
+                    if not _short_frontdoor_helper_matches(global_bin / helper, publication[helper]):
+                        continue
+                except (KeyError, OSError, ValueError):
+                    continue
+            rendered.update((filename, content.encode("utf-8")) for filename, content in publication.items())
+        return commands, rendered
     except (OSError, ValueError):
         return commands, {}
 
@@ -287,7 +328,7 @@ def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, A
         app = root / "apps" / name
         found, slots_complete = _directories(app / "versions", _SLOT)
         current = _selector(app / "current-version", _SLOT)
-        commands, rendered = _expected_frontdoors(app, current, renderer)
+        commands, rendered = _expected_frontdoors(app, current, renderer, global_bin)
         aliases = {global_bin / (command + suffix) for command in commands for suffix in _FRONTDOORS}
         selected = {command: shutil.which(command) for command in sorted(commands)}
         aliases.update(Path(path).absolute() for path in selected.values() if path)

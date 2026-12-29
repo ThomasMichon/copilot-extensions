@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 import pytest
+from agent_procutil import _short_runtime_slot
 
 from worktree_manager import footprint_convergence as convergence
 from worktree_manager import footprint_follow as follow
@@ -315,8 +316,9 @@ def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
+@pytest.mark.parametrize("short", [False, True])
 def test_convergence_requires_the_published_bridge_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool,
 ) -> None:
     repo = Path(__file__).resolve().parents[2]
     source = repo / "plugins/agent-bridge/src/agent_bridge/boot_enrollment.py"
@@ -339,11 +341,29 @@ def test_convergence_requires_the_published_bridge_launcher(
         "NeedDaemonReload": "no", "DropInPaths": "",
     }
     _write(states.suite_root(home) / "install-footprint", "new\n")
-    _write(root / "current-version", "1.0\n")
-    _write(root / "versions/1.0/application.json", json.dumps({
+    version = "1.0"
+    _write(root / "current-version", version + "\n")
+    slot = root / "versions" / (_short_runtime_slot.short_runtime_name(version) if short else version)
+    _write(slot / "application.json", json.dumps({
         "name": "agent-bridge", "commands": ["agent-bridge"],
         "root_environment": "AGENT_BRIDGE_INSTALL_DIR", "default_directory": ".agent-bridge",
     }))
+    options: dict[str, tuple[Path, str]] = {}
+    companion = launcher.with_name("agent-bridge-select-slot.py")
+    if short:
+        _write(slot / ".runtime-slot-ownership.json", json.dumps({
+            "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+            "runtime": {"version": version, "root": str(slot)},
+        }))
+        source_reader = _short_runtime_slot.__file__
+        assert source_reader is not None
+        reader = Path(source_reader).read_text(encoding="utf-8")
+        _write(slot / ".runtime-bootstrap/_short_runtime_slot.py", reader)
+        python = slot / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        bootstrap = Path(sys.executable).resolve(strict=True)
+        python.symlink_to(bootstrap)
+        options["short_selector"] = (bootstrap, reader)
     trusted = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
     monkeypatch.setattr(convergence, "_launcher_renderer", lambda: trusted["global_binstubs"])
     monkeypatch.setattr(sys, "platform", "linux")
@@ -363,8 +383,8 @@ def test_convergence_requires_the_published_bridge_launcher(
 
     assert state() == "launcher-unverified"
     published = trusted["global_binstubs"](
-        "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root,
-    )[launcher.name]
+        "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root, **options,
+    )
     _write(launcher, "not the selected publication\n").chmod(0o700)
     assert state() == "launcher-unverified"
     other = states.suite_root(home) / "apps/fixture-tool"
@@ -384,9 +404,14 @@ def test_convergence_requires_the_published_bridge_launcher(
         and door["target"] == str(other) for door in other_row["global_frontdoors"]
     )
     assert state() == "launcher-unverified"
-    _write(launcher, published).chmod(0o600)
+    _write(launcher, published[launcher.name]).chmod(0o600)
     assert state() == "launcher-unverified"
     launcher.chmod(0o700)
+    if short:
+        assert state() == "launcher-unverified"
+        _write(companion, "not the selected companion\n").chmod(0o600)
+        assert state() == "launcher-unverified"
+        _write(companion, published[companion.name]).chmod(0o600)
     assert state() == "verified"
 
     _write(path, text.replace("KillMode=process", "KillMode=control-group"))
