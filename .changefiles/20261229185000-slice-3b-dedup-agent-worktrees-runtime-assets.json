@@ -1,0 +1,17 @@
+{
+  "comment": "Exclude cold-bootstrap scripts/_runtime_admission/ from embedded agent_worktrees APPLICATION_RESOURCES wheels (cutting 6.45 MB, 328 files, and all 63 duplicate .py names to 0) and ratchet installer-performance-budget.json baselines accordingly.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

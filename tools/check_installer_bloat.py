@@ -25,7 +25,7 @@ import argparse
 import ast
 from collections import Counter
 from collections.abc import Mapping, Sequence
-import fnmatch
+import re
 import importlib
 import json
 import math
@@ -178,9 +178,12 @@ def _materialized_file_projection(repo: Path) -> dict[Path, Path]:
 
 def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
     for pattern in patterns:
-        if fnmatch.fnmatch(rel_posix, pattern):
-            return True
-        if "/**/" in pattern and fnmatch.fnmatch(rel_posix, pattern.replace("/**/", "/")):
+        parts = pattern.split("/**/")
+        rendered = "(?:/|/.+/)".join(
+            re.escape(part).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+            for part in parts
+        )
+        if re.fullmatch(rendered, rel_posix):
             return True
     return False
 
