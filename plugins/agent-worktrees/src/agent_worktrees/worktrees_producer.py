@@ -130,8 +130,8 @@ def publish_active_project(
             from .status_segment_cache import run_project_roster_observation
 
             return run_project_roster_observation(
-                cleanup_owner, project, publish,
-                wait_timeout=_ROSTER_BUSY_WAIT_SECONDS, should_yield=publication_recheck,
+                cleanup_owner, project, publish, wait_timeout=_ROSTER_BUSY_WAIT_SECONDS,
+                wait_admitted=content_admitted, before_wait=publication_recheck,
             )
         return publish()
 

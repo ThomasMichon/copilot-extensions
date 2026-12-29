@@ -45,21 +45,29 @@ def run_project_roster_observation(
     publish: Callable[[], int],
     *,
     wait_timeout: float,
-    should_yield: Callable[[], None] | None = None,
+    wait_admitted: Callable[[], bool] | None = None,
+    before_wait: Callable[[], None] | None = None,
 ) -> int:
     """Run *publish* under *cleanup_owner* with priority wait over normal busy observations."""
     from . import failure_telemetry
+    from .worktrees_projection_index import ProjectionUnavailable
 
     def _load_anchor() -> str:
         return cfg.load_config(
             cfg.project_dir(project) / "config.yaml", project=project,
         ).default_repo.anchor
 
+    def _check_admitted() -> None:
+        if wait_admitted is not None and not wait_admitted():
+            raise ProjectionUnavailable("current-roster publication yielded to lifecycle priority")
+
     run_roster = getattr(cleanup_owner, "run_roster_observation", None)
     if callable(run_roster):
         return int(run_roster(
             project, _load_anchor, publish,
-            wait_timeout=wait_timeout, should_yield=should_yield,
+            wait_timeout=wait_timeout,
+            should_yield=_check_admitted if wait_admitted is not None else None,
+            before_wait=before_wait,
         ))
     if cleanup_owner.observation_blocked(project):
         failure_telemetry.emit_daemon_failure("roster_publish", "project_cleanup_pending")
@@ -212,6 +220,7 @@ class _StatusSegmentCache:
         *,
         wait_timeout: float = 0.0,
         should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
         priority: bool = False,
     ) -> _ObservationTicket:
         key = ("anchor", self._key(anchor)) if anchor else ("project", project)
@@ -236,6 +245,8 @@ class _StatusSegmentCache:
                 self._priority_waiters[project] = self._priority_waiters.get(project, 0) + 1
                 self._priority_waiter_keys[key] = self._priority_waiter_keys.get(key, 0) + 1
         try:
+            if before_wait is not None:
+                before_wait()
             while True:
                 if should_yield is not None:
                     should_yield()
@@ -257,7 +268,8 @@ class _StatusSegmentCache:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise push_timeout.ObservationCleanupPending("Git observation busy")
-                    self._observation_changed.wait(timeout=min(remaining, 0.25))
+                    wait_slice = min(remaining, 0.25) if should_yield is not None else remaining
+                    self._observation_changed.wait(timeout=wait_slice)
         finally:
             if priority:
                 with self._observation_changed:
@@ -328,13 +340,17 @@ class _StatusSegmentCache:
         *,
         wait_timeout: float = 0.0,
         should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
         priority: bool = False,
     ) -> _T:
         if not git_ops._windows_observation():
             return compute()
         ticket = self.begin_observation(
             project, anchor, path,
-            wait_timeout=wait_timeout, should_yield=should_yield, priority=priority,
+            wait_timeout=wait_timeout,
+            should_yield=should_yield,
+            before_wait=before_wait,
+            priority=priority,
         )
         try:
             return compute()
@@ -354,11 +370,15 @@ class _StatusSegmentCache:
         *,
         wait_timeout: float = 0.0,
         should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
     ) -> _T:
         """Acquire a project observation slot with priority over background sweeps."""
         return self.run_observation(
             project, anchor, path, compute,
-            wait_timeout=wait_timeout, should_yield=should_yield, priority=True,
+            wait_timeout=wait_timeout,
+            should_yield=should_yield,
+            before_wait=before_wait,
+            priority=True,
         )
 
     def run_roster_observation(
@@ -369,6 +389,7 @@ class _StatusSegmentCache:
         *,
         wait_timeout: float,
         should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
     ) -> _T:
         """Run roster publication with priority wait over normal busy observations."""
         from . import failure_telemetry
@@ -380,7 +401,9 @@ class _StatusSegmentCache:
         try:
             return self.run_priority_observation(
                 project, anchor, None, publish,
-                wait_timeout=wait_timeout, should_yield=should_yield,
+                wait_timeout=wait_timeout,
+                should_yield=should_yield,
+                before_wait=before_wait,
             )
         except push_timeout.ObservationCleanupPending as exc:
             reason = (

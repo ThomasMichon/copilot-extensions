@@ -289,11 +289,36 @@ def test_closing_admission_and_recheck_yield_wake_waiting_roster_promptly(
     anchor = str(tmp_path / "repo")
     ticket = windows_owner.begin_observation("A", anchor, str(tmp_path / "repo" / "wt1"))
     try:
-        # 1. Lifecycle priority / publication_recheck interrupts wait promptly.
+        # 1. Lifecycle priority via content_admitted interrupts wait promptly
+        #    without repeatedly invoking full governance recheck every 250ms.
+        recheck_calls = 0
+
+        def count_recheck() -> None:
+            nonlocal recheck_calls
+            recheck_calls += 1
+
+        admitted = threading.Event()
+        admitted.set()
+        trigger = threading.Timer(0.35, admitted.clear)
+        trigger.start()
+        runtime = _RecordingRuntime()
+        started = time.monotonic()
+        with pytest.raises(ProjectionUnavailable, match="lifecycle priority"):
+            worktrees_producer.publish_active_project(
+                runtime,
+                cleanup_owner=windows_owner,
+                content_admitted=admitted.is_set,
+                publication_recheck=count_recheck,
+            )
+        elapsed = time.monotonic() - started
+        trigger.join(5.0)
+        assert elapsed < 2.0
+        assert recheck_calls == 1
+
+        # 2. Immediate publication_recheck deferral still interrupts before waiting.
         def yield_immediately() -> None:
             raise ProjectionUnavailable("current-roster publication yielded to lifecycle priority")
 
-        runtime = _RecordingRuntime()
         started = time.monotonic()
         with pytest.raises(ProjectionUnavailable, match="lifecycle priority"):
             worktrees_producer.publish_active_project(
@@ -301,7 +326,7 @@ def test_closing_admission_and_recheck_yield_wake_waiting_roster_promptly(
             )
         assert time.monotonic() - started < 2.0
 
-        # 2. close_observation_admission wakes a waiting roster publisher promptly.
+        # 3. close_observation_admission wakes a waiting roster publisher promptly.
         closer = threading.Timer(0.06, windows_owner.close_observation_admission)
         closer.start()
         started = time.monotonic()
