@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded parallel worktree Git classification in status-monitor roster sweeps for 100+ worktree hosts (#17799)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

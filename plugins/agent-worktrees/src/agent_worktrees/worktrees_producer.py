@@ -14,6 +14,7 @@ from typing import Any, Protocol, TypeVar
 from . import config as cfg
 from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
 from . import loop_governance, worktrees_incremental, worktrees_incremental_liveness
+from .batch_classify import classify_records_for_producer, cleanup_error_scope
 from .monitor_projection_cache import SegmentOwner
 from .observation_progress import progress_scope
 from .status_monitor_content import ContentOwner, refresh_content_segments
@@ -116,15 +117,16 @@ def publish_active_project(
             content_paths.clear()
 
         def publish() -> int:
-            return _publish_active_project(
-                runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
-                on_progress=on_progress, content_paths=content_paths,
-                publication_guard=commit,
-                expected_epoch=epoch,
-                dep_epochs_snapshot=dep_epochs,
-                allow_incremental=allow_incremental,
-                sweep_mode=sweep_mode,
-            )
+            with cleanup_error_scope(None if cleanup_owner is None else (lambda exc: cleanup_owner.retain_unclaimed_cleanup(project, None, exc))):
+                return _publish_active_project(
+                    runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
+                    on_progress=on_progress, content_paths=content_paths,
+                    publication_guard=commit,
+                    expected_epoch=epoch,
+                    dep_epochs_snapshot=dep_epochs,
+                    allow_incremental=allow_incremental,
+                    sweep_mode=sweep_mode,
+                )
 
         if cleanup_owner is not None and git_ops._windows_observation():
             from .status_segment_cache import run_project_roster_observation
@@ -679,11 +681,11 @@ def _publish_active_project_incremental(
         unobserved_mux_ids=unobserved_mux_ids,
     )
     with progress_scope(on_progress), display_observation_memo.display_scope(reuse, fresh=refreshed):
-        dirty_state_map = core._classify_records_live(dirty_records, dirty_session_ctx, repo=repo) if dirty_records else {}
+        dirty_state_map = classify_records_for_producer(core, dirty_records, dirty_session_ctx, repo=repo) if dirty_records else {}
     from .downstream_obligations import expand_git_change_ancestors
     frozen_dirty_ids, dirty_records, dirty_session_ctx = expand_git_change_ancestors(
         project, dirty_ids, dirty_records, dirty_state_map, dirty_session_ctx, snapshot, records_by_id,
-        plan.removed_ids, sessions.scan_sessions_fast, lambda recs, ctx: core._classify_records_live(recs, ctx, repo=repo),
+        plan.removed_ids, sessions.scan_sessions_fast, lambda recs, ctx: classify_records_for_producer(core, recs, ctx, repo=repo),
     )
 
     descendant_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {}
@@ -886,7 +888,7 @@ def _publish_active_project_records(
     fresh_display = refreshed | ({r.worktree_id for r in records} if captured_refresh_ids else set())
     with display_observation_memo.display_scope(reuse, fresh=fresh_display):
         with progress_scope(on_progress):
-            state_map = core._classify_records_live(records, session_ctx, repo=repo)
+            state_map = classify_records_for_producer(core, records, session_ctx, repo=repo)
         active_claimed: set[tuple[str, str]] = set()
         active_claims_by_id: dict[str, frozenset[tuple[str, str]]] = {}
         claim_deps_by_id: dict[str, frozenset[str]] = {}
