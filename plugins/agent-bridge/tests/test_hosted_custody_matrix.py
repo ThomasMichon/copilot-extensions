@@ -89,7 +89,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(zdd.diagnostics, "terminate_pid_if_identity", w.terminate)
     monkeypatch.setattr(zdd.diagnostics, "process_start_time", lambda pid: w.current_host_token)
     monkeypatch.setattr(os, "kill", w.kill)
-    monkeypatch.setattr("agent_remote_driver.session_host.osutil.reap_zombie", lambda pid: None)
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.osutil.reap_zombie", lambda pid, *, attempts=1: None,
+    )
     monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
     monkeypatch.setattr(hosted_transport_launch, "ELEVATED_EXIT_GRACE_S", 0.1)
     return w
@@ -268,10 +270,13 @@ class _Index:
         return matched
 
 
-def _record(nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START) -> Any:
+def _record(
+    nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START,
+    child_start: str | None = _CHILD_START,
+) -> Any:
     return HostRecord(
         session_id="sid-r", port=0, nonce=nonce, host_pid=host_pid, child_pid=_CHILD,
-        extra={"hosted_transport": "ssh", "host_process_start": start},
+        extra={"hosted_transport": "ssh", "host_process_start": start, "child_process_start": child_start},
     )
 
 
@@ -291,9 +296,11 @@ def _custody() -> HostedLaunchCustody:
         (_record(), True, True),
         (_record(nonce="launch-2"), True, False),
         (_record(start="other-born"), True, False),
+        (_record(child_start="other-child"), True, False),
+        (_record(child_start=None), True, False),
         (_record(), False, None),
     ],
-    ids=["same launch", "replacement reusing the Host pid", "Host pid reused",
+    ids=["same launch", "replacement reusing the Host pid", "Host pid reused", "child pid reused", "child pin absent",
          "launch not confirmed gone"],
 )
 async def test_the_index_record_retires_only_for_the_confirmed_same_launch(

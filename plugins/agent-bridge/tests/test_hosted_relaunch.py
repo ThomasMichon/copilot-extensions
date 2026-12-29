@@ -108,7 +108,7 @@ def _settled(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     async def require(session_id: str) -> None:
         steps.append("require")
 
-    monkeypatch.setattr(hosted_relaunch, "_settle_unsettled", settle)
+    monkeypatch.setattr(hosted_relaunch, "settle_local_launch_for_admission", settle)
     monkeypatch.setattr(hosted_cleanup_pending, "require_settled_async", require)
     monkeypatch.setattr("agent_bridge.session_manager._venue_workspace_cwd", lambda _t: None)
     yield steps
@@ -236,14 +236,14 @@ async def test_a_command_relaunch_connects_its_prepared_child_under_the_round_cu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["_settle_unsettled", "require_settled_async"])
+@pytest.mark.parametrize("step", ["settle_local_launch_for_admission", "require_settled_async"])
 async def test_a_pending_cleanup_refuses_before_the_launch_is_retired(
     monkeypatch: pytest.MonkeyPatch, step: str,
 ) -> None:
     async def pending(*_: Any) -> None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
 
-    owner = hosted_relaunch if step == "_settle_unsettled" else hosted_cleanup_pending
+    owner = hosted_relaunch if step == "settle_local_launch_for_admission" else hosted_cleanup_pending
     monkeypatch.setattr(owner, step, pending)
     manager: Any = _Manager()
     relaunch = RelaunchRound(manager)

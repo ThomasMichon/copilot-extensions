@@ -279,6 +279,7 @@ class HostedRetirement:
     failed: list[int] = field(default_factory=list)
     refused: list[int] = field(default_factory=list)
     held_durably: bool = False
+    ledger_settled: bool = False
 
     @property
     def gone(self) -> bool:
@@ -392,8 +393,7 @@ def retire_launch(
         held_durably=held_durably,
     )
     if retired.gone:
-        if held_durably:
-            hosted_cleanup_pending.release(session_id, nonce)
+        retired = replace(retired, ledger_settled=hosted_cleanup_pending.release(session_id, nonce))
     else:
         log.warning(
             "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
@@ -478,6 +478,18 @@ def same_launch(record: Any, nonce: str, host_pid: int, host_start: str | None) 
         getattr(record, "boundary", "local") == "local"
         and str(getattr(record, "nonce", "") or "") == nonce
         and record.host_pid == host_pid and extra.get("host_process_start") == host_start
+    )
+
+
+def exact_hosted_index_record(record: Any, spawned: SpawnedHost) -> bool:
+    host_start, child_start, _ = pinned_identities(spawned)
+    return bool(
+        record is not None and host_start and child_start
+        and same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+        and record.child_pid == spawned.child_pid
+        and (record.extra or {}).get("child_process_start") == child_start
+        and (not getattr(spawned, "host_group_leader", False)
+             or (record.extra or {}).get("host_group_leader") is True)
     )
 
 
@@ -603,14 +615,16 @@ class HostedLaunchCustody(LocalSpawner):
         """The newest lines the transport child wrote to stderr."""
         return _read_stderr_tail(self.stderr_log, lines)
 
+    async def prepare_stderr(self, session_id: str) -> None:
+        if self.capture_stderr and self.stderr_log is None:
+            self.stderr_log = await asyncio.to_thread(
+                _new_stderr_log, session_id, self.index_path,
+            )
+
     async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
         env = settle_unset(dict(kwargs.get("env") or {}))
-        if self.capture_stderr:
-            # Creating and pruning the log directory is filesystem work; keep
-            # it off the event loop like the Host launch itself.
-            self.stderr_log = await asyncio.to_thread(
-                _new_stderr_log, str(kwargs.get("session_id") or "session"), self.index_path,
-            )
+        await self.prepare_stderr(str(kwargs.get("session_id") or "session"))
+        if self.stderr_log is not None:
             env[CHILD_STDERR_LOG_ENV] = self.stderr_log
         if kwargs.get("cwd"):
             # Every path handed to the Host is absolute: it resolves them
@@ -676,7 +690,7 @@ class HostedLaunchCustody(LocalSpawner):
         index = getattr(manager, "_host_index", None)
 
         def matches(record: Any) -> bool:
-            return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+            return exact_hosted_index_record(record, spawned)
 
         def retire() -> tuple[HostedRetirement, bool, bool | None]:
             # The marker, the hold, the one signal and the index settlement
@@ -684,6 +698,11 @@ class HostedLaunchCustody(LocalSpawner):
             # half-finished sequence.
             retired = self._retired
             marked: bool = True
+            if retired is not None and retired.gone and not retired.ledger_settled:
+                retired = replace(
+                    retired, ledger_settled=hosted_cleanup_pending.release(session_id, spawned.nonce),
+                )
+                self._retired = retired
             if retired is None or not retired.gone:
                 earlier = _stop_outcome(retired)
                 durable = True
@@ -698,7 +717,7 @@ class HostedLaunchCustody(LocalSpawner):
                     earlier_stop=earlier, signal=marked, record_durable=durable,
                 )
                 self._retired = retired
-            settled = retire_index_record(index, session_id, matches) if retired.gone else None
+            settled = retire_index_record(index, session_id, matches) if retired.gone and retired.ledger_settled else False
             return retired, marked, settled
 
         # A bare executor future, never a Task (see ``_reap_launch``): a

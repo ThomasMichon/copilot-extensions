@@ -1412,10 +1412,31 @@ are unchanged.
   start that fails before its index record exists has only the cleanup hold as
   durable intent: if the hold cannot be written (write failure or busy
   ledger), its Host is not signalled and the launch stays pending. The
-  bridge then keeps that launch's custody for the session in memory, and the
-  next launch of the session first retries its reap and is refused until
-  every member is confirmed gone, so an empty ledger never admits a second
-  launch beside it. A bridge exit in that double-failure window drops the
+  bridge keeps that launch's custody for the session in memory. Before a new
+  admission, if the retained local hosted launch has no usable exact index
+  row, the bridge refuses while any recorded member lacks positive exit
+  evidence. It records the original members in the cleanup ledger as an
+  `incomplete-index` receipt; no stop or replacement is attempted to resolve
+  that uncertainty. A known original group remains held even without a birth
+  pin; direct-process exits cannot substitute for confirmed group absence.
+  Admission observes but never reaps a retained holder. After asynchronous
+  evidence reads or writes, it releases only the exact observed holder
+  with positive exit proof. The retirement owner publishes a typed result
+  on the owning event loop to the exact captured `LocalRetirement`, before
+  its waiters resume. The result names the original launch, owner generation
+  and pinned Host, child and (on POSIX) group. Confirmed physical exit
+  without durable index and ledger settlement keeps the holder pending.
+  A changed holder, a replacement index record and empty rows without an
+  exact completion cannot authorize admission.
+  The empty-slot requirement survives a refusal and its retries; a successful
+  exact empty-slot Host registration or committed session end consumes it.
+  With a strictly absent index, explicit end can verify the retained
+  original pins and settle its ledger without attempting another stop.
+  A stopped index writer is incomplete evidence, not an admission failure
+  that authorizes another launch or cleanup.
+  A fresh frontend checks the receipt before launch, and
+  a failed write still refuses admission without discarding custody. A bridge
+  exit before the receipt can be persisted in that double-failure window drops the
   in-memory custody, and that is a residual limitation. The Host runs with
   the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
   sweep finds a Host that has no index record. That Host and its child keep
