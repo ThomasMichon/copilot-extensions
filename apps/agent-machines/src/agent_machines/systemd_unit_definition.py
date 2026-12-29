@@ -95,6 +95,13 @@ def _path(value: str) -> bool:
     )
 
 
+def literal_working_directory(value: str) -> str | None:
+    if "%" in value.replace("%%", ""):
+        return None
+    directory = value.replace("%%", "%")
+    return directory if _path(directory) else None
+
+
 def _rendered_fields(rendered: str, service: bool) -> tuple[str, str] | None:
     section = ""
     unit_sections = private_sections = 0
@@ -121,9 +128,8 @@ def _rendered_fields(rendered: str, service: bool) -> tuple[str, str] | None:
         return None
     if not service:
         return unit["Description"], ""
-    if len(directories) != 1 or not _path(directories[0]):
-        return None
-    return unit["Description"], directories[0]
+    directory = literal_working_directory(directories[0]) if len(directories) == 1 else None
+    return None if directory is None else (unit["Description"], directory)
 
 
 def _configured(

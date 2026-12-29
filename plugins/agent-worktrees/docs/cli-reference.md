@@ -2500,7 +2500,13 @@ to the effort after release.
 
 `repos gh <repo> -- <gh arguments...>` runs GitHub CLI with the repository's
 resolved account. Keep using this scoped entry rather than switching to an
-ambient `gh` account when a shell argument fails. For PR/issue creation,
+ambient `gh` account when a shell argument fails. For supported
+repository-scoped `pr`, `issue`, `run`, `release`, `workflow`, and `repo`
+command forms, `repos gh` supplies `-R <owner/repo>` (or positional
+`<owner/repo>` for `repo view`) from the selected repository whenever the
+forwarded command lacks an explicit repository selector; explicit selectors
+(`-R`/`--repo`, URL targets, or positional repository arguments) are preserved,
+and `api` and `auth` receive no repository flags. For PR/issue creation,
 description edits (`pr edit`, `issue edit`, and `api` `PATCH`), and PR/issue
 comments/reviews, `repos gh` automatically stamps source-worktree and
 controlling agent-worktree attribution (`<!-- agent-worktrees:source ... -->`)
@@ -2515,9 +2521,12 @@ the account and publication policy; it does not select the source worktree.
 **Windows PowerShell with a `.ps1` entry:** quote comma-joined values such as
 `--json 'number,title'` and `--label 'bug,triaged'`. PowerShell evaluates an
 unquoted literal `number,title` as an array before the script starts; forwarding
-`@args` cannot recover the lost grouping. This differs from a native `gh.exe`
-invocation and can also break a command that combines `--json` with a correctly
-quoted, spaced `--search` value.
+`@args` cannot recover the lost grouping. When a forwarded command fails with a
+GitHub CLI argument error matching a comma-split `--json` value, `repos gh`
+keeps the original failure output and exit status and prints one diagnostic line
+on stderr suggesting `--json 'field1,field2'`. This differs from a native
+`gh.exe` invocation and can also break a command that combines `--json` with a
+correctly quoted, spaced `--search` value.
 
 ```powershell
 $aw = '<agent-worktrees catalog argv[0]>'

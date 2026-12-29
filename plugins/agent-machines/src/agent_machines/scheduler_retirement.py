@@ -485,22 +485,20 @@ def owned_linux_service_bodies(
     allow_unscoped: bool = False,
 ) -> set[str]:
     """Render supported complete definitions, not merely matching actions."""
-    current = (
-        tasks.render_linux_service_unit(tier, home=home, machine=machine)
-        if kind == "self"
-        else tasks.render_linux_service_unit(tier, home=home)
-    )
-    bodies = {current}
-    if kind == "self" and allow_unscoped and machine is not None:
-        bodies.add(tasks.render_linux_service_unit(tier, home=home, machine=None))
     if kind == "fleet":
-        return bodies | historical_linux_bodies(tasks, home=home)
-    bodies.update(
-        "".join(
-            line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
+        return {tasks.render_linux_service_unit(tier, home=home)} | historical_linux_bodies(
+            tasks, home=home,
         )
-        for body in tuple(bodies)
-    )
+    selectors = (machine, None) if allow_unscoped and machine is not None else (machine,)
+    bodies: set[str] = set()
+    for selector in selectors:
+        bodies.add(tasks.render_linux_service_unit(tier, home=home, machine=selector))
+        legacy = tasks.render_linux_service_unit(tier, home=home, machine=selector, legacy=True)
+        bodies.add(legacy)
+        bodies.add("".join(
+            line for line in legacy.splitlines(keepends=True)
+            if not line.startswith("Environment=")
+        ))
     return bodies
 
 
