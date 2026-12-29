@@ -146,6 +146,52 @@ def test_projectless_capabilities_keep_the_effective_control_plane_policy(
     assert refused["policy_evidence"] == "incomplete" and not any(refused["operations"].values())
 
 
+@pytest.mark.parametrize("duplicate", [
+    "related:\n  widget: {pr: {enabled: false}}\n  widget: {summary: Example}\n",
+    "related:\n  widget:\n    pr: {enabled: false, enabled: true}\n",
+])
+def test_projectless_capabilities_refuse_duplicate_related_policy(
+    layered_policy: tuple[Path, Path], capfd: pytest.CaptureFixture[str], duplicate: str,
+) -> None:
+    _, overlay = layered_policy
+    overlay.write_text(duplicate, "utf-8")
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
+@pytest.mark.parametrize("source", ["machine", "related"])
+def test_projectless_capabilities_preserve_explicit_checkout_free_binding(
+    layered_policy: tuple[Path, Path], tmp_path: Path, capfd: pytest.CaptureFixture[str], source: str,
+) -> None:
+    machine, overlay = layered_policy
+    registry = tmp_path / "repos.yaml"
+    records = json.loads(registry.read_text("utf-8"))
+    for platform in ("wsl", "linux", "windows"):
+        del records["repos"]["widget"][platform]
+    registry.write_text(json.dumps(records), "utf-8")
+    binding = "widget: {pr: {enabled: true, provider: github, repository: owner/widget}}\n"
+    if source == "machine":
+        machine.write_text("repos:\n  " + binding, "utf-8")
+    else:
+        overlay.write_text("related:\n  " + binding, "utf-8")
+
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["provider"] == "github" and result["operations"]["qualified-create"] is True
+    assert "policy_evidence" not in result
+
+    machine.write_text(
+        json.dumps({"repos": {"widget": {
+            "anchor": str(tmp_path / "missing-checkout"),
+            "pr": {"enabled": True, "provider": "github", "repository": _TARGET},
+        }}}), "utf-8",
+    )
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
 def test_projectless_capabilities_accept_absent_optional_marketplace_config(
     layered_policy: tuple[Path, Path], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],

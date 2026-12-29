@@ -23,11 +23,13 @@ from .acquisition_report import (
     observe,
     owner_findings,
 )
+from .config_acquisition import StrictOptions
 from .source_probes import probe_source
 
 
 def parse_file(
     path: Path, observations: list[SourceObservation] | None = None, *, selected: bool = False,
+    strict: bool = False,
 ) -> RelatedConfig:
     from . import related as r
     from .config_acquisition import current_observations
@@ -35,7 +37,13 @@ def parse_file(
     diagnostics = observations if observations is not None else current_observations()
 
     try:
-        data = getattr(r, "yaml").safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if strict:
+            from .repos_configuration_sources import parse_mapping
+
+            data = parse_mapping(text)
+        else:
+            data = getattr(r, "yaml").safe_load(text)
     except FileNotFoundError:
         if selected:
             failed(diagnostics, str(path), "related-file", "source-disappeared", "selected file disappeared before reading")
@@ -58,6 +66,9 @@ def parse_file(
     raw_related = data.get("related", {})
     if isinstance(raw_related, dict):
         for name, entry in raw_related.items():
+            if strict and not isinstance(name, str):
+                failed(diagnostics, str(path), "related-file", "invalid-entry", "related name must be text")
+                continue
             # A bare ``name:`` (null value) is a valid minimal link.
             if entry is None:
                 entry = {}
@@ -159,12 +170,15 @@ def _overlay_entry(previous: RelatedEntry | None, entry: RelatedEntry) -> Relate
     return replace(entry, **updates) if updates else entry
 
 
-def read(anchor: str | Path, observations: list[SourceObservation] | None = None) -> RelatedConfig:
+def read(
+    anchor: str | Path, observations: list[SourceObservation] | None = None, *, strict: bool = False,
+) -> RelatedConfig:
     from . import related as r
 
     root = Path(anchor)
+    options: StrictOptions = {"strict": True} if strict else {}
     if isinstance(anchor, r._ConfigContributionAnchor) and anchor.directory_form:
-        return parse_file(root / r.RELATED_FILENAME, observations, selected=True)
+        return parse_file(root / r.RELATED_FILENAME, observations, selected=True, **options)
     try:
         plugin_anchor = r._looks_like_plugin_anchor(root) if observations is None else has_plugin_manifest(root, observations)
     except OSError as exc:
@@ -173,7 +187,7 @@ def read(anchor: str | Path, observations: list[SourceObservation] | None = None
         failed(observations, str(root), "related-anchor", "unreadable-source", type(exc).__name__)
         return r.RelatedConfig()
     if plugin_anchor:
-        return parse_file(r.legacy_related_path(root), observations)
+        return parse_file(r.legacy_related_path(root), observations, **options)
     merged = r.RelatedConfig()
     layers = []
     for select in (base_path, overlay_path):
@@ -187,7 +201,7 @@ def read(anchor: str | Path, observations: list[SourceObservation] | None = None
         if path is not None:
             layers.append(path)
     for path in layers:
-        loaded = parse_file(path, observations, selected=True)
+        loaded = parse_file(path, observations, selected=True, **options)
         if loaded.primary:
             merged.primary = loaded.primary
         for name, entry in loaded.related.items():
@@ -313,12 +327,16 @@ def installed_plugin_related_anchors_report(
 
 def grafted(
     anchors: Sequence[str | Path], observations: list[SourceObservation] | None = None,
+    *, strict: bool = False,
 ) -> RelatedConfig:
     from . import related as r
 
     merged = r.RelatedConfig()
     for anchor in anchors:
-        rc = r.read_related(anchor) if observations is None else read(anchor, observations)
+        if strict:
+            rc = read(anchor, observations, strict=True)
+        else:
+            rc = r.read_related(anchor) if observations is None else read(anchor, observations)
         direct = isinstance(anchor, r._ConfigContributionAnchor) and anchor.directory_form
         plugin_anchor = False if direct else (
             r._is_installed_plugin_anchor(anchor)

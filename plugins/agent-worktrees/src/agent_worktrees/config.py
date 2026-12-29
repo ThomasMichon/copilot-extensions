@@ -1693,7 +1693,7 @@ def _control_plane_related_pr_map(*, strict: bool = False) -> dict[str, dict[str
                 )
         if not anchors:
             return {}
-        rc = related.read_related_grafted(anchors)
+        rc = related.read_related_grafted(anchors, **strict_sources)
         return {
             name: entry.pr
             for name, entry in rc.related.items()

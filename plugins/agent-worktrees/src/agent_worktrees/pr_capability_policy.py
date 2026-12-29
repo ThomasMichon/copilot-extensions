@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dropin_registry import ScanAuthority
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
     from .repos import RepoEntry
 
 _POLICY_STAGES = frozenset({
-    "config-yaml", "config-dropins", "config-dropin-entry", "inrepo-file",
+    "config-yaml", "config-dropins", "config-dropin-entry", "inrepo-file", "inrepo-disk",
     "inrepo-yaml", "marketplace-config", "related-file", "related-candidate",
     "control-plane-discovery", "control-plane-related-pr", "config-source-anchors",
     "installation-context", "plugin-activation", "plugin-contribution", "plugin-directory",
@@ -65,12 +66,20 @@ def acquire(entry: RepoEntry) -> cfg.PRConfig | None:
                 return None
             selected = _selected_block(machine, name)
             anchor = selected.get("anchor") or entry.local_path(platform)
-            if not isinstance(anchor, str) or not anchor:
-                return None
-            base = _pr_block(cfg._load_inrepo_config(anchor, strict=True))
+            base = {}
+            if anchor:
+                if not Path(anchor).is_dir():
+                    return None
+                base = _pr_block(cfg._load_inrepo_config(anchor, strict=True))
             overlays = control_plane_pr_map(strict=True)
             related = _pr_block({"pr": overlays.get(name, {})})
-            policy = cfg._parse_pr(cfg._deep_merge(cfg._deep_merge(base, related), _pr_block(selected)))
+            effective = cfg._deep_merge(cfg._deep_merge(base, related), _pr_block(selected))
+            policy = cfg._parse_pr(effective)
+            if not anchor and (
+                "provider" not in effective or not policy.repository
+                or (policy.provider != "github" and not policy.api_base)
+            ):
+                return None
     except (OSError, ValueError, RuntimeError):
         return None
     if any(

@@ -897,7 +897,7 @@ def _anchor_key(anchor: str | Path) -> str:
     return related_acquisition.anchor_key(anchor)
 
 
-def read_related_grafted(anchors: list[str | Path]) -> RelatedConfig:
+def read_related_grafted(anchors: list[str | Path], *, strict: bool = False) -> RelatedConfig:
     """Union ``related.yaml`` across ordered config-source anchors.
 
     This is the E1e **knowledge overlay** (config-graft): a stateless harness
@@ -919,8 +919,7 @@ def read_related_grafted(anchors: list[str | Path]) -> RelatedConfig:
     A single-anchor list reproduces the pre-graft single-repo behavior exactly, so
     callers can always route reads through this function.
     """
-    grafted = cast(Callable[[list[str | Path]], RelatedConfig], related_acquisition.grafted)
-    return grafted(anchors)
+    return related_acquisition.grafted(anchors, strict=strict)
 
 
 def list_related_grafted(
