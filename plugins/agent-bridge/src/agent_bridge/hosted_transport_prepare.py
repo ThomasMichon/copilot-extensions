@@ -418,11 +418,21 @@ async def settle_local_launch_for_session_end(
     manager: SessionManager, session_id: str, *, exact: bool,
 ) -> None:
     """Do not treat an empty Host index as settlement of a cancelled launch."""
+    from .local_retirement_evidence import empty_slot_guard
+    from .session_host.index_writer import IndexWriterStoppedError
+    from .session_host_launch_fence import LaunchFencePendingError
     from .session_manager import RemoteHostRecoveryPendingError
 
     try:
         await _settle_unsettled(manager, session_id, allow_reap=not exact)
-    except hosted_cleanup_pending.HostedCleanupPendingError as exc:
+        guard = empty_slot_guard(session_id) if exact else None
+        if guard is not None:
+            if (
+                manager._host_index is None or await manager._admitted_record_off_loop(session_id) is not None
+                or empty_slot_guard(session_id) is not guard or _UNSETTLED.get(session_id) is not None
+            ):
+                raise hosted_cleanup_pending.HostedCleanupPendingError()
+    except (hosted_cleanup_pending.HostedCleanupPendingError, LaunchFencePendingError, IndexWriterStoppedError) as exc:
         message = "Session Host cleanup is unconfirmed; retained session and ownership"
         if exact:
             from .runtime_custody import RuntimeCustodyError

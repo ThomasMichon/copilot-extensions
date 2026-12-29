@@ -19,12 +19,13 @@ from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as cli
 from agent_bridge import managed_exact_end as exact
-from agent_bridge import hosted_transport_prepare
+from agent_bridge import hosted_transport_prepare, local_retirement_evidence
 from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.routes import health as health_routes
+from agent_bridge.session_host.host_index import HostIndex, HostRecord
 from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -132,6 +133,49 @@ def test_exact_end_refuses_unsettled_local_launch_before_quiescing(
     client.shutdown.assert_not_awaited()
     client.cancel_prompt.assert_not_awaited()
     custody.reap.assert_not_awaited()
+
+
+@pytest.mark.parametrize("index_state", ["replacement", "unreadable", "empty"])
+def test_exact_end_checks_guarded_index_before_quiescing(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, index_state: str,
+) -> None:
+    manager, session, client, _ = _make_local_session(tmp_path, tmp_db)
+    root = tmp_path / "hosts"
+    HostIndex.provision_root(root)
+    path = root / "index.json"
+    index = HostIndex(path)
+    manager._host_index = index
+    replacement = HostRecord(session.session_id, 1234, 123, 124, nonce="replacement")
+    index.register(replacement)
+    if index_state == "unreadable":
+        path.write_text("invalid index", encoding="utf-8")
+    elif index_state == "empty":
+        assert index.remove(session.session_id)
+    monkeypatch.setattr(local_retirement_evidence, "_empty_slot_guards", {})
+    local_retirement_evidence.keep_empty_slot_guard(session.session_id)
+    pending = tmp_db.enqueue_prompt(session.session_id, "preserve accepted prompt", time.time())
+    assert pending is not None
+    quiesce = AsyncMock(side_effect=AssertionError("guarded exact end may not quiesce"))
+    if index_state != "empty":
+        monkeypatch.setattr(manager, "_quiesce_session", quiesce)
+
+    with TestClient(_api(manager)) as api:
+        response = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": session.acp_session_id},
+        )
+    if index_state == "empty":
+        assert response.status_code == 200
+        assert local_retirement_evidence.empty_slot_guard(session.session_id) is None
+        assert tmp_db.get_session(session.session_id) is None
+        return
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "native_end_custody_held"
+    quiesce.assert_not_awaited()
+    client.shutdown.assert_not_awaited()
+    assert tmp_db.count_pending_prompts(session.session_id) == 1
+    assert manager._sessions[session.session_id] is session
+    assert local_retirement_evidence.empty_slot_guard(session.session_id) is not None
 
 
 def test_exact_end_releases_assignment_preserves_history_and_unrelated_owners(
