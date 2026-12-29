@@ -728,20 +728,18 @@ class GitHubProvider:
 
     def get_repo_policy(
         self, repo: str, *, default_branch: str = "", api_base: str = "",
-        token: str | None = None,
+        token: str | None = None, retry_transient: bool = False, timeout: float = 120.0,
     ) -> RepoPolicy:
         """Read GitHub repo settings + branch protection into a ``RepoPolicy``."""
+        from .read_retry import run_classified_cli
         host = self.authority_endpoint(api_base)
-        proc = run_cli(
-            ["gh", "api", "--hostname", host, f"repos/{repo}"],
-            env=self._env(token, host=host),
+        proc, failure = run_classified_cli(
+            ["gh", "api", "--hostname", host, f"repos/{repo}"], operation="gh api repos",
+            read_only=retry_transient, env=self._env(token, host=host), timeout=timeout,
+            private=(token,), runner=run_cli,
         )
-        if proc.returncode != 0:
-            return RepoPolicy(
-                supported=False,
-                error=f"gh api repos/{repo} failed: "
-                      f"{proc.stderr.strip() or proc.stdout.strip()}",
-            )
+        if failure is not None:
+            return RepoPolicy(supported=False, error=failure.one_line("gh api repos"))
         try:
             data = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
