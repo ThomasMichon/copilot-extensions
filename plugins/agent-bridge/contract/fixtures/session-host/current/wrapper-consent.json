@@ -1,13 +1,13 @@
 {
   "captured_from": {
-    "commit": "9f28dab6a6332ef7c45cc363502a8bea505b9dd2",
+    "commit": "84a560c43643bbe4f4f17dca4b5461c0b9b07ee9",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/session_host/preference_spawn.py",
     "source_git_blob": "de2b48c39c6534ceff21e3ef60920a2e2e7af74e",
     "source_sha256": "f55c1ae8cabd01a3703140a857b42ef83100e88adff3545bf2057bfbd1c0d89d"
   },
-  "component_digest": "f896876f77bc51c28d538888d655092a349ff634d9bcae7da8190dd80f7d1498",
+  "component_digest": "1acec0226c82ae9a150b9b7a95bae7c0e22365c2ffd3cf4aae4120ff8df8eedf",
   "release_metadata_normalized": "agent_remote_driver._FALLBACK_VERSION and agent_remote_driver.__version__",
   "authority_modules": [
     "agent_remote_driver",
