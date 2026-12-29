@@ -195,7 +195,8 @@ class ProducerTurnEvidence:
                     state, observed = None, True
                     continue
                 if kind == "tool.execution_start" and isinstance(tool_id, str) and tool_id:
-                    evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
+                    if not evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS):
+                        continue
                     tools_changed = True
                 if evidence.watermark is not None and stamp < evidence.watermark:
                     continue

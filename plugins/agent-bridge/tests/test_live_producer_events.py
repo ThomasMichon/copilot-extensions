@@ -292,6 +292,15 @@ def test_completion_received_first_does_not_reopen_the_tool(tmp_db: Database) ->
         client,
         SID,
         producer,
+        _event("tool.execution_complete", "equal-time-finish", 125, data=tool),
+        _event("assistant.idle", "equal-time-idle", 125),
+        _event("tool.execution_start", "equal-time-delayed-start", 125, data=tool),
+    )
+    assert client.get(ROOT).json()["turn_state"] == "idle"
+    _send(
+        client,
+        SID,
+        producer,
         _event("tool.execution_start", "actual-new-start", 130, data=tool),
         _event("assistant.turn_end", "segment-ended", 140),
     )

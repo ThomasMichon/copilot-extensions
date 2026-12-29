@@ -20,16 +20,18 @@ class ProducerTools:
             self.incomplete,
         )
 
-    def start(self, identity: str, stamp: float, *, cap: int) -> None:
+    def start(self, identity: str, stamp: float, *, cap: int) -> bool:
+        """Return false when an exact completion already covers this start."""
         if self.completed.get(identity, 0) >= stamp:
-            return
+            return False
         if stamp <= self.discarded_completion_through:
             self.incomplete = True
-            return
+            return True
         if identity not in self.open and len(self.open) >= cap:
             self.incomplete = True
-            return
+            return True
         self.open[identity] = max(stamp, self.open.get(identity, 0))
+        return True
 
     def settle(self, identity: str, stamp: float, *, cap: int) -> None:
         started = self.open.get(identity)
