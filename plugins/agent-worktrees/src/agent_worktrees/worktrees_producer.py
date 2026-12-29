@@ -264,6 +264,8 @@ def _observe_mux_state(
     runtime: WorktreesRuntime,
     managed_mux_cache: Any,
     refreshed: set[str],
+    *,
+    bypass_display_scope: bool = False,
 ) -> tuple[dict[str, sessions.MuxInfo], bool, set[str]]:
     unobserved_mux_ids: set[str] = set()
     try:
@@ -272,7 +274,7 @@ def _observe_mux_state(
         mux_ids = [rec.worktree_id for rec in records]
         mux_ctx = (
             psmux_observation.bypass_sweep_display_scope()
-            if refreshed
+            if refreshed or bypass_display_scope
             else contextlib.nullcontext()
         )
         with mux_ctx:
@@ -481,7 +483,7 @@ def _publish_active_project(
             else tracking.list_records(tracking_dir)
         )
         snapshot = runtime.incremental.get(project) if hasattr(runtime, "incremental") else None
-        inc_allowed = allow_incremental is not False and sweep_mode != "full"
+        inc_allowed = allow_incremental is not False and sweep_mode != "full" and not runtime.refreshes.has_pending_project(project, now=runtime.clock())
         if inc_allowed and snapshot is not None:
             has_targets, targeted_paths, untargeted = worktrees_incremental.changed_targets_for_runtime(
                 runtime, project,
@@ -812,67 +814,74 @@ def _publish_active_project_incremental(
 
 def _publish_active_project_records(
     runtime: WorktreesRuntime, project: str, records: list[tracking.WorktreeRecord], *,
-    collected_from: float,
-    observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None = None,
+    collected_from: float, observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None = None,
     managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
-    content_paths: set[str] | None = None,
-    publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
+    content_paths: set[str] | None = None, publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
     expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
     dep_epochs_snapshot: dict[str, int] | None = None,
     pre_refreshed: tuple[tuple[tuple[str, dict[str, Any]], ...], set[str]] | None = None,
     pre_mux: tuple[dict[str, sessions.MuxInfo], bool, set[str]] | None = None,
 ) -> int:
-    from . import __main__ as core
+    from . import __main__ as core, worktrees_refresh
 
+    with worktrees_refresh.project_refresh_scope(runtime.refreshes, project, now=runtime.clock()) as project_refresh_ids:
+        return _publish_active_project_records_body(
+            runtime, project, records, core=core, project_refresh_ids=project_refresh_ids,
+            collected_from=collected_from, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
+            on_progress=on_progress, content_paths=content_paths, publication_guard=publication_guard,
+            expected_epoch=expected_epoch, dep_epochs_snapshot=dep_epochs_snapshot,
+            pre_refreshed=pre_refreshed, pre_mux=pre_mux,
+        )
+
+
+def _publish_active_project_records_body(
+    runtime: WorktreesRuntime, project: str, records: list[tracking.WorktreeRecord], *,
+    core: Any, project_refresh_ids: list[str], collected_from: float,
+    observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None,
+    managed_mux_cache: Any, on_progress: Callable[[], None] | None, content_paths: set[str] | None,
+    publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None,
+    expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None,
+    dep_epochs_snapshot: dict[str, int] | None,
+    pre_refreshed: tuple[tuple[tuple[str, dict[str, Any]], ...], set[str]] | None,
+    pre_mux: tuple[dict[str, sessions.MuxInfo], bool, set[str]] | None,
+) -> int:
     if observe_records is not None:
         observe_records(project, records)
-    if pre_refreshed is not None:
-        refresh_requests, refreshed = pre_refreshed
-    else:
-        refresh_requests, refreshed = _apply_pending_refreshes(
-            runtime, project, records, managed_mux_cache,
-        )
+    refresh_requests, refreshed = (
+        pre_refreshed if pre_refreshed is not None
+        else _apply_pending_refreshes(runtime, project, records, managed_mux_cache)
+    )
     session_ctx = sessions.scan_sessions_fast(records)
     if pre_mux is not None:
         mux_map, mux_observed, unobserved_mux_ids = pre_mux
     else:
         mux_map, mux_observed, unobserved_mux_ids = _observe_mux_state(
-            records, project, runtime, managed_mux_cache, refreshed,
+            records, project, runtime, managed_mux_cache, refreshed, bypass_display_scope=bool(project_refresh_ids),
         )
         from . import psmux_observation
-
         if (mux_age := psmux_observation.last_display_snapshot_age()) is not None:
             collected_from = min(collected_from, runtime.clock() - mux_age)
     refresh_requests = _filter_refresh_requests_for_mux(runtime, refresh_requests, mux_observed, mux_map)
+    if project_refresh_ids and not mux_observed:
+        runtime.refreshes.reject_project_many(project_refresh_ids, "Project-refresh publication lacks a current mux observation")
+        project_refresh_ids.clear()
     if reclaim.bare_orphan_worktree_ids is _DEFAULT_BARE_ORPHAN_WTS:
-        bare_orphan_wts, bare_orphan_sessions = (
-            worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
-        )
+        bare_orphan_wts, bare_orphan_sessions = worktrees_incremental_liveness.collect_bare_orphan_observations(records=records)
     else:
-        bare_orphan_wts = reclaim.bare_orphan_worktree_ids()
-        bare_orphan_sessions = {}
+        bare_orphan_wts, bare_orphan_sessions = reclaim.bare_orphan_worktree_ids(), {}
     if reclaim.live_bridge_worktrees is _DEFAULT_LIVE_BRIDGE_WTS:
-        (
-            bridge_live_wts,
-            bridge_live_locks,
-            session_state_dir_mtime_ns,
-            known_bridge_dirs,
-        ) = worktrees_incremental_liveness.collect_bridge_live_observations()
+        bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = worktrees_incremental_liveness.collect_bridge_live_observations()
     else:
-        bridge_live_wts = reclaim.live_bridge_worktrees()
-        bridge_live_locks = {}
-        session_state_dir_mtime_ns = None
-        known_bridge_dirs = frozenset()
+        bridge_live_wts, bridge_live_locks, session_state_dir_mtime_ns, known_bridge_dirs = reclaim.live_bridge_worktrees(), {}, None, frozenset()
     repo = cfg.load_config(cfg.project_dir(project) / "config.yaml", project=project).default_repo
-    # Idle records reuse unchanged display observations; point refreshes do not.
+    # Idle records reuse unchanged display observations; point/project refreshes do not.
     reuse = display_observation_memo.tiers(
-        records, session_ctx, mux_map if mux_observed else None,
-        bridge_live_wts=bridge_live_wts,
-        bare_orphan_wts=bare_orphan_wts,
-        claimed_worktree_ids=runtime.active_claimed_worktrees(project),
+        records, session_ctx, mux_map if mux_observed else None, bridge_live_wts=bridge_live_wts,
+        bare_orphan_wts=bare_orphan_wts, claimed_worktree_ids=runtime.active_claimed_worktrees(project),
         unobserved_mux_ids=unobserved_mux_ids,
     )
-    with display_observation_memo.display_scope(reuse, fresh=refreshed):
+    fresh_display = refreshed | ({r.worktree_id for r in records} if project_refresh_ids else set())
+    with display_observation_memo.display_scope(reuse, fresh=fresh_display):
         with progress_scope(on_progress):
             state_map = core._classify_records_live(records, session_ctx, repo=repo)
         active_claimed: set[tuple[str, str]] = set()
@@ -953,14 +962,11 @@ def _publish_active_project_records(
 
         runtime.publish(
             project, rows, observed_at=observed_at, collected_from=collected_from,
-            refresh_requests=refresh_requests,
-            publication_guard=publication_guard,
-            expected_epoch=expected_epoch,
-            active_claimed=active_claimed,
-            claim_dependencies=claim_dependencies,
+            refresh_requests=refresh_requests, project_refresh_ids=tuple(project_refresh_ids),
+            publication_guard=publication_guard, expected_epoch=expected_epoch,
+            active_claimed=active_claimed, claim_dependencies=claim_dependencies,
             claim_edges=worktrees_sweep_tiers.cross_project_claim_edges(project, records, loaded_records=descendant_records),
-            dependency_epochs=dependency_epochs,
-            record_heads=record_heads,
+            dependency_epochs=dependency_epochs, record_heads=record_heads,
         )
         if hasattr(runtime, "incremental"):
             new_rev = runtime.store.current_revision(project)
@@ -969,29 +975,16 @@ def _publish_active_project_records(
                 runtime.incremental.put(
                     project,
                     worktrees_incremental.build_snapshot(
-                        project=project,
-                        generation=runtime.store.generation,
-                        revision=new_rev,
-                        wire_platform=runtime.store.wire_platform,
-                        repo=repo,
-                        records=records,
-                        rows=rows,
-                        selection_rows=selection_rows,
-                        state_map=state_map,
-                        mux_map=mux_map,
-                        mux_observed=mux_observed,
-                        unobserved_mux_ids=unobserved_mux_ids,
-                        bare_orphan_wts=bare_orphan_wts,
-                        bare_orphan_sessions=bare_orphan_sessions,
-                        bridge_live_wts=bridge_live_wts,
-                        bridge_live_locks=bridge_live_locks,
+                        project=project, generation=runtime.store.generation, revision=new_rev,
+                        wire_platform=runtime.store.wire_platform, repo=repo, records=records,
+                        rows=rows, selection_rows=selection_rows, state_map=state_map,
+                        mux_map=mux_map, mux_observed=mux_observed, unobserved_mux_ids=unobserved_mux_ids,
+                        bare_orphan_wts=bare_orphan_wts, bare_orphan_sessions=bare_orphan_sessions,
+                        bridge_live_wts=bridge_live_wts, bridge_live_locks=bridge_live_locks,
                         session_state_dir_mtime_ns=session_state_dir_mtime_ns,
-                        known_bridge_dirs=known_bridge_dirs,
-                        active_claims_by_id=active_claims_by_id,
-                        claim_deps_by_id=claim_deps_by_id,
-                        active_worktree_ids=active_worktree_ids,
-                        content_path_by_id=content_path_by_id,
-                        record_heads=record_heads,
+                        known_bridge_dirs=known_bridge_dirs, active_claims_by_id=active_claims_by_id,
+                        claim_deps_by_id=claim_deps_by_id, active_worktree_ids=active_worktree_ids,
+                        content_path_by_id=content_path_by_id, record_heads=record_heads,
                         last_activity_by_id={r.worktree_id: v for r in records if (v := session_ctx.last_activity.get(sessions._normalize_path(r.worktree_path)))},
                     ),
                     full=True,

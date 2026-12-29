@@ -1640,7 +1640,12 @@ writing or stamping liveness.
 Reusing a request ID with different filters also refuses.
 It never falls back to caller-side scans or saved rows and cannot be combined
 with `--follow` or `--passive`. `--fresh` alone is still a publication read,
-not this explicit reconciliation.
+not this explicit reconciliation. For a full project-wide publication barrier,
+`list --json --current --refresh` (without `--worktree-id`, `--codename`,
+`--stream`, `--follow`, `--cache-only`, or `--passive`) requires the resident's
+`worktrees-project-refresh-v1` capability, runs a coalesced full project sweep
+with fresh display observations, and returns a `project_refresh`
+`{request_id, generation, revision}` receipt.
 
 An installed tmux binary with no running server is a healthy empty session
 inventory, not a failed probe. Its recognized no-server responses do not block

@@ -218,6 +218,16 @@ def validate_result(
             or not receipt_matches(receipt, result)
         ):
             raise ProjectionUnavailable("resident did not prove the requested point refresh")
+    if "project_refresh_id" in request:
+        from .worktrees_refresh import project_refresh_receipt_matches
+
+        proj_receipt = result.get("project_refresh")
+        if (
+            not isinstance(proj_receipt, dict)
+            or proj_receipt.get("request_id") != request["project_refresh_id"]
+            or not project_refresh_receipt_matches(proj_receipt, result)
+        ):
+            raise ProjectionUnavailable("resident did not prove the requested project refresh")
     return result
 
 
@@ -359,11 +369,51 @@ def _wait_current(
         delay = min(delay * 2, 1.0)
 
 
+def _negotiate_project_refresh(deadline: float) -> bool:
+    """Resolve worktrees-project-refresh-v1, preserving refresh intent across cold start."""
+    from . import status_monitor_runtime as monitor
+    from .worktrees_refresh import PROJECT_REFRESH_CAPABILITY
+
+    next_recovery = 0.0
+    recovery_attempts = 0
+    delay = 0.05
+    last_reason: str | None = None
+    while True:
+        if list_watchdog.pipe_closed(sys.stdout):
+            raise BrokenPipeError("stdout pipe closed while negotiating project refresh")
+        try:
+            health = read_health()
+        except ConnectionError as exc:
+            last_reason = str(exc) or type(exc).__name__
+            now = time.monotonic()
+            if (
+                recovery_attempts < MAX_WAIT_RECOVERY_ATTEMPTS
+                and (deadline - now) >= MIN_RECOVERY_REMAINING_SECONDS
+                and now >= next_recovery
+                and monitor._status_monitor_enabled()
+            ):
+                recovery_attempts += 1
+                next_recovery = now + 5.0
+                monitor._ensure_status_monitor()
+        except TimeoutError as exc:
+            last_reason = str(exc) or type(exc).__name__
+        else:
+            capabilities = health.get("capabilities") if isinstance(health, dict) else None
+            return isinstance(capabilities, list) and PROJECT_REFRESH_CAPABILITY in capabilities
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProjectionUnavailable(
+                f"timed out waiting for current roster: {last_reason or 'resident unavailable'}"
+            )
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 1.0)
+
+
 def read_current(
     request: dict[str, Any], *, recover: bool = True, wait: bool = False,
     deadline_at: float | None = None,
 ) -> dict[str, Any]:
-    if wait or "refresh_id" in request:
+    if wait or "refresh_id" in request or "project_refresh_id" in request:
         return _wait_current(request, recover=recover, deadline_at=deadline_at)
     request_selection(request)
     unavailable = None
@@ -432,8 +482,6 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
 
     if getattr(args, "profile_assignment_history", False):
         return output._json_error("current-roster reads cannot include profile history")
-    if getattr(args, "refresh", False) and not getattr(args, "worktree_id", None):
-        return output._json_error("--refresh requires --worktree-id")
     passive = bool(getattr(args, "passive", False))
     if passive and any(getattr(args, flag, False) for flag in ("follow", "glance", "refresh")):
         return output._json_error("--passive cannot be combined with --follow, --glance or --refresh")
@@ -460,18 +508,40 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     if getattr(args, "refresh", False):
         import uuid
 
-        from .worktrees_refresh import CAPABILITY as REFRESH_CAPABILITY
+        if request["worktree_id"] is not None:
+            from .worktrees_refresh import CAPABILITY as REFRESH_CAPABILITY
 
-        try:
-            health = read_health()
-            capabilities = health.get("capabilities") if isinstance(health, dict) else None
-            if not isinstance(capabilities, list) or REFRESH_CAPABILITY not in capabilities:
-                raise ProjectionUnavailable(
-                    f"selected resident lacks {REFRESH_CAPABILITY}; update the engine and retry"
-                )
-        except (OSError, ValueError, RecursionError, ProjectionUnavailable) as exc:
-            return output._json_error(str(exc))
-        request["refresh_id"] = uuid.uuid4().hex
+            try:
+                health = read_health()
+                capabilities = health.get("capabilities") if isinstance(health, dict) else None
+                if not isinstance(capabilities, list) or REFRESH_CAPABILITY not in capabilities:
+                    raise ProjectionUnavailable(
+                        f"selected resident lacks {REFRESH_CAPABILITY}; update the engine and retry"
+                    )
+            except (OSError, ValueError, RecursionError, ProjectionUnavailable) as exc:
+                return output._json_error(str(exc))
+            request["refresh_id"] = uuid.uuid4().hex
+        else:
+            if request["codename"] is not None:
+                return output._json_error("--refresh requires --worktree-id when selecting one worktree")
+            if getattr(args, "stream", False) or getattr(args, "cache_only", False):
+                return output._json_error("--refresh without --worktree-id requires one-shot JSON output")
+            from .worktrees_refresh import PROJECT_REFRESH_CAPABILITY
+
+            shared_deadline = time.monotonic() + WAIT_TIMEOUT
+            if deadline_at is not None:
+                shared_deadline = min(shared_deadline, deadline_at)
+            try:
+                if not _negotiate_project_refresh(shared_deadline):
+                    raise ProjectionUnavailable(
+                        f"selected resident lacks {PROJECT_REFRESH_CAPABILITY}; update the engine and retry"
+                    )
+            except BrokenPipeError:
+                return 0
+            except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
+                return output._json_error(str(exc))
+            request["project_refresh_id"] = uuid.uuid4().hex
+            deadline_at = shared_deadline
     key = list_cache.cache_key(
         args, project=request["project"], tracking_status=args.tracking_status
     )
