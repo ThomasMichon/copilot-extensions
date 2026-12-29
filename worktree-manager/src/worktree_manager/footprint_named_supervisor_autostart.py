@@ -282,6 +282,9 @@ def reconcile(
             target = f"{selected}-{profile}.service"
             new_state = _show(backend, target)
             pending = os.path.lexists(journal_path(home, target))
+            if not pending and new_state["UnitFileState"] == "disabled":
+                result["status"] = "preserved-existing"
+                continue
             if (
                 new_state["LoadState"] not in ("loaded", "not-found") or new_state["DropInPaths"]
             ):

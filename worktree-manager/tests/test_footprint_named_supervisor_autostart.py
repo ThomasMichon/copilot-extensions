@@ -112,7 +112,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
         ]
         assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(cwd)
         rendered.append(argv[-1])
-        if argv[-1] == "older-payload":
+        if argv[-1] in {"older-payload", "disabled-older-payload"}:
             return subprocess.CompletedProcess(argv, 2, b"", b"unsupported command")
         return subprocess.CompletedProcess(argv, 0, (
             f"{named._MARKER}[Service]\nWorkingDirectory={cwd}\n"
@@ -163,17 +163,19 @@ def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(
     assert {argv[0] for argv in sd.calls} == {"is-active", "daemon-reload", "show"}
 
 
-@pytest.mark.parametrize("operator_state", ["masked", "disabled", "drop-in"])
+@pytest.mark.parametrize("operator_state", ["masked", "disabled", "marked-disabled", "drop-in"])
 def test_selected_operator_unit_is_never_replaced_or_enabled(
     setup: _Setup, operator_state: str,
 ) -> None:
     _, sd, rendered, execute = setup
-    sd.legacy("alpha")
-    selected = sd.selected("alpha")
+    profile = "disabled-older-payload" if operator_state == "marked-disabled" else "alpha"
+    sd.legacy(profile)
+    selected = sd.selected(profile)
     if operator_state == "masked":
         selected.symlink_to("/dev/null")
-    elif operator_state == "disabled":
-        write(selected, "[Service]\nExecStart=/bin/false\n")
+    elif operator_state in {"disabled", "marked-disabled"}:
+        marker = named._MARKER if operator_state == "marked-disabled" else ""
+        write(selected, marker + "[Service]\nExecStart=/bin/false\n")
     else:
         sd.dropins[selected.name] = str(selected) + ".d/override.conf"
 
@@ -183,8 +185,8 @@ def test_selected_operator_unit_is_never_replaced_or_enabled(
     assert not os.path.lexists(sd.wants / selected.name)
     if operator_state == "masked":
         assert os.readlink(selected) == "/dev/null"
-    elif operator_state == "disabled":
-        assert selected.read_text() == "[Service]\nExecStart=/bin/false\n"
+    elif operator_state in {"disabled", "marked-disabled"}:
+        assert selected.read_text() == marker + "[Service]\nExecStart=/bin/false\n"
     else:
         assert not selected.exists()
 

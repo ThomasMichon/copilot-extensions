@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +21,8 @@ from agent_dispatch import (
     supervisor_lane_status,
     supervisor_native_lifecycle,
 )
+from agent_dispatch.queue_records import SpawnState
+from tests._helpers import RepoDefaultingQueue as TaskQueue
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup receipts")
 
@@ -94,7 +97,10 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     finally:
         supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
 
-    replacement = SimpleNamespace(client=client, _pool_reservations=lambda **_: [current])
+    replacement = SimpleNamespace(
+        client=client,
+        _pool_reservations=lambda state: [current] if state == SpawnState.SPAWNED else [],
+    )
     assert spawn_script_body.complete_proved_script_startups(replacement) == int(admitted)
     assert ("complete" in events) is admitted
     if admitted:
@@ -103,3 +109,34 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         assert spawn_script_body.script_body_verdict(
             result["session"], 0, None, lambda *_: pytest.fail("lost native receipt"),
         ) == "unknown"
+
+
+@pytest.mark.parametrize("proved", [False, True])
+def test_replacement_completes_only_proved_startup_during_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proved: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    scope = {
+        "reservation": reservation.key, "task": task.id, "worker": "script-fixture",
+        "revision": reservation.startup_revision,
+    }
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-fixture", 0, None, task_file=str(tmp_path / "task.json"), scope=scope,
+    )
+    queue.record_spawn(
+        reservation.key, session_handle=handle, startup_revision=reservation.startup_revision,
+    )
+    released = queue.request_spawn_release(reservation.key, detail="concurrent release")
+    assert released.state == SpawnState.RELEASING and not released.startup_complete
+    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: "live" if proved else "unknown")
+    replacement = SimpleNamespace(
+        client=queue,
+        _pool_reservations=lambda state: [asdict(released)] if state == released.state else [],
+    )
+    assert spawn_script_body.complete_proved_script_startups(replacement) == int(proved)
+    current = queue.get_reservation(reservation.key)
+    assert current is not None
+    assert current.state == SpawnState.RELEASING and current.release_requested
+    assert current.startup_complete is proved and current.session_handle == handle

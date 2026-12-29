@@ -140,8 +140,12 @@ def complete_proved_script_startups(supervisor: Any) -> int:
     from .queue_records import SpawnState
 
     completed = 0
-    for row in supervisor._pool_reservations(state=SpawnState.SPAWNED):
-        if row.get("startup_complete") is True or row.get("release_requested"):
+    rows = (
+        row for state in (SpawnState.SPAWNED, SpawnState.RELEASING)
+        for row in supervisor._pool_reservations(state=state)
+    )
+    for row in rows:
+        if row.get("startup_complete") is True or row.get("startup_fenced") is True:
             continue
         handle = row.get("session_handle")
         scope, parsed = _scope_binding(handle), _parse_script_body_handle(handle)
