@@ -244,7 +244,7 @@ def test_primary_unit_matches_the_posix_installer(
     "ready", "main-pid", "foreign-pid", "wrong-owner", "reused-birth", "missing-artifact", "wrong-settings",
     "wrong-profile", "wrong-cycle", "forward", "detached-coordinator", "foreign-unit-receipt",
     "trailing-slash", "trailing-slash-forward", "mismatched-unit-spelling", "registration-retry",
-    "registration-payload-change",
+    "registration-payload-change", "launcher-path", "staging-retry",
 ])
 def test_source_start_requires_the_native_primarys_own_completed_cycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observation: str,
@@ -266,10 +266,13 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     suffix = hashlib.sha256(os.fsencode(spelling).lower()).hexdigest()[:12]
     unit = f"agent-dispatch-supervisor-{suffix}.service"
     profile = root / "supervisor.env"
-    profile.write_text(
-        "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_MACHINE=fixture\n",
-        encoding="utf-8",
-    )
+    profile_text = "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_MACHINE=fixture\n"
+    if observation == "launcher-path":
+        profile_path = "/opt/tools:/usr/bin:/bin"
+        profile_text += f"PATH={profile_path}\n"
+        home = os.environ["HOME"]
+        monkeypatch.setenv("PATH", f"{home}/.local/bin:{home}/.bun/bin:{profile_path}")
+    profile.write_text(profile_text, encoding="utf-8")
     version = f"1.2.3+source.{'a' * 40}.{'b' * 16}.profile.{'c' * 16}"
     (root / "current-version").write_text(version, encoding="utf-8")
     for module in (agent_dispatch, source_start, supervise_cli, supervisor_native_source, supervisor_source):
@@ -293,8 +296,21 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     pid = os.getpid()
     authoritative_pid = pid
     adds: list[Path] = []
+    staged: list[Path] = []
     clock = [time.monotonic()]
     retry = observation in {"registration-retry", "registration-payload-change"}
+    staging_retry = observation == "staging-retry"
+    if staging_retry:
+        original_rename = os.rename
+
+        def fail_then_rename(source: Path, target: Path) -> None:
+            if target.parent.name == "supervisor-candidates":
+                staged.append(source)
+                if len(staged) == 1:
+                    raise OSError("test transient rename refusal")
+            original_rename(source, target)
+
+        monkeypatch.setattr(os, "rename", fail_then_rename)
     if retry:
         original_add = DaemonInstanceGuard.add_artifact
 
@@ -305,6 +321,7 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
             original_add(guard, path)
 
         monkeypatch.setattr(DaemonInstanceGuard, "add_artifact", fail_then_register)
+    if retry or staging_retry:
         monkeypatch.setattr(supervisor_native_source, "time", SimpleNamespace(
             monotonic=lambda: clock[0], sleep=time.sleep,
         ))
@@ -388,7 +405,7 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
                 path.write_text(json.dumps(record))
             if observation in {"wrong-profile", "wrong-cycle", "forward", "trailing-slash-forward"}:
                 status_path.write_text(json.dumps(status))
-        if observation in {"ready", "trailing-slash", "registration-retry"}:
+        if observation in {"ready", "trailing-slash", "registration-retry", "launcher-path", "staging-retry"}:
             assert source_start.ensure_supervisor(root, plan=plan) == {"status": "ready", "pid": pid}
         else:
             message = {
@@ -410,6 +427,12 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
                 callbacks["on_cycle"](ReconcileSummary())
                 assert not (root / "run" / "supervisor-candidates").exists()
                 publications.pop()()
+                if staging_retry:
+                    assert len(staged) == 1 and not staged[0].exists()
+                    clock[0] += 2
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    assert len(staged) == 2 and staged[0] != staged[1] and not staged[1].exists()
                 if retry:
                     assert len(adds) == 1
                     with pytest.raises(RuntimeError, match="prepared owner and completed cycle remain unconfirmed"):

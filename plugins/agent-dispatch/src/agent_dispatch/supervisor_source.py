@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import inspect
-import json
 import hashlib
 import logging
 import os
@@ -19,7 +18,7 @@ from .supervisor_registration import supervisor_lease_scope
 from .supervisor_sources import _wait_step
 from .supervisor_status_io import (
     clear_profiled_withdrawing_phase, queue_profiled_withdrawing_phase,
-    read_status, settle_profiled_withdrawing_phase,
+    publish_prepared_status, read_status, settle_profiled_withdrawing_phase,
     unconfirmed_readiness_detail as unconfirmed_readiness_detail,
 )
 
@@ -175,7 +174,7 @@ class CandidateAdmission:
         )
 
     def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native: Mapping[str, str] | None = None) -> None:
-        from agent_procutil._daemon_instance_identity import birth_identity, path_identity
+        from agent_procutil._daemon_instance_identity import birth_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
         from .supervise_registration_cli import parse_supervisor_arguments
@@ -204,15 +203,7 @@ class CandidateAdmission:
             self.record["profile_binding"] = binding.preparation()
         if not self.record["generation"]["start_token"] or not self.record["birth"]:
             raise RuntimeError("supervisor preparation native birth is unavailable")
-        pending = path.with_suffix(".pending")
-        with pending.open("x", encoding="utf-8") as stream:
-            json.dump(self.record, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            raise RuntimeError("supervisor preparation already has a publisher")
-        os.rename(pending, path)
-        self.artifact = path, path_identity(path)
+        self.artifact = path, publish_prepared_status(path, self.record)
         self.guard.add_artifact(path)
 
     def check_selection(self) -> None:

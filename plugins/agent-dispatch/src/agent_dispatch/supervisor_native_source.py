@@ -118,7 +118,13 @@ def primary_binding(args: Any, arguments: list[str]) -> tuple[Path, Any] | None:
     if not isinstance(plan, SupervisorStartupPlan) or plan.profile != root / "supervisor.env":
         return None
     values = plan.profile_values or {}
-    if any(os.environ.get(key) != value for key, value in values.items()):
+    expected_env = dict(values)
+    if "PATH" in expected_env:
+        home = os.environ.get("HOME")
+        if not home:
+            return None
+        expected_env["PATH"] = f"{home}/.local/bin:{home}/.bun/bin:{expected_env['PATH']}"
+    if any(os.environ.get(key) != value for key, value in expected_env.items()):
         return None
     native_args = build_profile_parser().parse_args(_native_arguments(plan))
     if (
