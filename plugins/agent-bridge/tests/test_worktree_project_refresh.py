@@ -265,3 +265,81 @@ async def test_failed_command_json_error_classifies_and_caches_unsupported_refre
         assert all("--refresh" not in call for call in seen_args[count_after_first:])
     finally:
         await cache.stop()
+
+
+def test_delayed_project_refresh_sweep_does_not_double_count_wait_time() -> None:
+    now_mono = time.monotonic()
+    # 25s sweep + 0.5s transport against a 45s freshness bound must stay fresh.
+    env = _envelope(worktree_id="delayed-wt", age=25.5, include_receipt=True)
+    env["projection"]["freshness"] = {"refreshed_age_s": 25.0, "bound_s": 45.0}
+    env["project_refresh"]["wait_s"] = 25.0
+    observed, valid_until = refresh.inventory_window(
+        json.dumps(env), fresh=True, read_started=now_mono - 25.5,
+    )
+    assert observed is not None and valid_until is not None
+    assert valid_until - observed == pytest.approx(45.0)
+
+    # Stalled transport (22s after the 25s sweep -> 47s total) still fails closed as source-stale.
+    with pytest.raises(refresh.DiscoveryReadError, match="^source-stale$"):
+        refresh.inventory_window(json.dumps(env), fresh=True, read_started=now_mono - 47.0)
+
+    # Malformed wait_s fails closed as source-malformed.
+    bad_wait = _envelope(worktree_id="bad-wait", age=1.0, include_receipt=True)
+    bad_wait["project_refresh"]["wait_s"] = -1.0
+    with pytest.raises(refresh.DiscoveryReadError, match="^source-malformed$"):
+        refresh.inventory_window(json.dumps(bad_wait), fresh=True)
+
+
+@pytest.mark.asyncio
+async def test_in_place_resident_upgrade_clears_cached_unsupported_verdict_with_unchanged_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample")},
+        inventory_sources={},
+    )
+    cache._resolver = resolver
+    old_gen = "1" * 32
+    new_gen = "2" * 32
+    upgraded = False
+
+    async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str | None, str]:
+        if not upgraded:
+            if "--current" in args and "--refresh" in args:
+                return None, "selected resident lacks worktrees-project-refresh-v1; update the engine and retry"
+            return json.dumps(_envelope(worktree_id="old-wt", generation=old_gen, include_receipt=False)), ""
+        if "--current" in args and "--refresh" in args:
+            return json.dumps(_envelope(worktree_id="new-wt", generation=new_gen, include_receipt=True)), ""
+        return json.dumps(_envelope(worktree_id="new-wt", generation=new_gen, include_receipt=False)), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        first = await cache.refresh_live()
+        assert first["outcome"] == "partial"
+        assert "local" in cache._project_refresh_unsupported
+        # Upgrade resident in place (new projection.generation) without changing resolver.
+        upgraded = True
+        second = await cache.refresh_live()
+        assert second["outcome"] == "complete"
+        assert "local" not in cache._project_refresh_unsupported
+        assert "local" in cache._project_refresh_sources
+        assert cache.get_all()["local"][0].id == "new-wt"
+    finally:
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_exec_ex_preserves_stdout_json_error_with_stderr_warnings() -> None:
+    import sys
+
+    script = (
+        "import json, sys; "
+        "sys.stderr.write('warning: benign notice\\n'); "
+        "sys.stdout.write(json.dumps({'error': '--refresh requires --worktree-id'}) + '\\n'); "
+        "raise SystemExit(1)"
+    )
+    out, err = await wt._exec_ex([sys.executable, "-c", script], timeout=10.0)
+    assert out is None
+    assert "--refresh requires --worktree-id" in err
+    assert refresh.is_project_refresh_unsupported(err)

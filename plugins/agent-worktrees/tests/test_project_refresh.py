@@ -282,6 +282,8 @@ def test_emit_current_project_refresh_recovers_cold_resident_and_preserves_refre
     emitted = json.loads(capfd.readouterr().out)
     assert emitted["project_refresh"]["request_id"] == seen_requests[0]["project_refresh_id"]
     assert emitted["project_refresh"]["revision"] == 4
+    assert isinstance(emitted["project_refresh"]["wait_s"], float)
+    assert emitted["project_refresh"]["wait_s"] >= 0.0
 
 
 def test_emit_current_project_refresh_refuses_older_resident_lacking_capability(

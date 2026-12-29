@@ -505,6 +505,7 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     if passive:
         request["passive"] = True
     request["include_charter"] = True
+    refresh_wait_started: float | None = None
     if getattr(args, "refresh", False):
         import uuid
 
@@ -528,7 +529,8 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
                 return output._json_error("--refresh without --worktree-id requires one-shot JSON output")
             from .worktrees_refresh import PROJECT_REFRESH_CAPABILITY
 
-            shared_deadline = time.monotonic() + WAIT_TIMEOUT
+            refresh_wait_started = time.monotonic()
+            shared_deadline = refresh_wait_started + WAIT_TIMEOUT
             if deadline_at is not None:
                 shared_deadline = min(shared_deadline, deadline_at)
             try:
@@ -605,6 +607,11 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     inventory_selection = list_inventory.describe_inventory_selection(args)
     emitted = dict(result)
     emitted["worktrees"] = filtered_rows
+    if refresh_wait_started is not None and isinstance(emitted.get("project_refresh"), dict):
+        emitted["project_refresh"] = {
+            **emitted["project_refresh"],
+            "wait_s": round(max(0.0, time.monotonic() - refresh_wait_started), 3),
+        }
     if inventory_selection is not None:
         emitted["inventory_selection"] = inventory_selection
     if isinstance(result.get("projection"), dict):

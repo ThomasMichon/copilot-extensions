@@ -36,16 +36,10 @@ from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
 from .worktree_refresh import (
-    FRESH_SECONDS,
-    MAX_CRAWL_CONCURRENCY,
-    WORKTREE_TIMEOUT_SENTINEL,
-    DiscoveryReadError,
-    WorktreeRefreshOwner,
-    failed_command_error_text,
-    is_option_unsupported,
-    is_unacknowledged_current_roster,
-    run_project_refresh_source,
-    worktree_sources,
+    FRESH_SECONDS, MAX_CRAWL_CONCURRENCY, WORKTREE_TIMEOUT_SENTINEL,
+    DiscoveryReadError, WorktreeRefreshOwner, current_roster_generation,
+    failed_command_error_text, is_option_unsupported, is_unacknowledged_current_roster,
+    project_refresh_suppressed, run_project_refresh_source, worktree_sources,
 )
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
@@ -126,7 +120,7 @@ class WorktreeDiscoveryCache:
         self._fresh_unsupported: set[str] = set()
         self._passive_unsupported: set[str] = set()
         self._project_refresh_sources: set[str] = set()
-        self._project_refresh_unsupported: set[str] = set()
+        self._project_refresh_unsupported: dict[str, tuple[str | None, float]] = {}
         # Coalesce concurrent same-id archived probes onto one in-flight
         # task instead of an N-agent stampede per call.
         self._archive_probe_inflight: dict[
@@ -208,10 +202,14 @@ class WorktreeDiscoveryCache:
         return dict(self._cache)
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
+        prev_epoch = self._refresh.epoch
         self._cache = self._refresh.sync_sources(
             resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
-            self._passive_unsupported, self._project_refresh_sources, self._project_refresh_unsupported,
+            self._passive_unsupported, self._project_refresh_sources,
         )
+        if self._refresh.epoch != prev_epoch:
+            kept = set(self._refresh.sources)
+            self._project_refresh_unsupported = {k: v for k, v in self._project_refresh_unsupported.items() if k in kept}
 
     def render_snapshot(self) -> dict[str, Any]:
         self._sync_sources(self._resolver)
@@ -549,15 +547,17 @@ class WorktreeDiscoveryCache:
                         item.machine = canonical
             return entries
 
-        async def _run_project_refresh() -> list[_WorktreeEntry]:
+        async def _run_project_refresh(observed_gen: str | None = None) -> list[_WorktreeEntry]:
             nonlocal native_success
             def _mark_unsupported() -> None:
                 if self._refresh.current(epoch):
-                    self._project_refresh_sources.discard(agent_name); self._project_refresh_unsupported.add(agent_name)
+                    self._project_refresh_sources.discard(agent_name); self._project_refresh_unsupported[agent_name] = (observed_gen, time.monotonic())
+            def _mark_supported() -> None:
+                if self._refresh.current(epoch):
+                    self._project_refresh_unsupported.pop(agent_name, None); self._project_refresh_sources.add(agent_name)
             proj_raw, observed = await run_project_refresh_source(
                 _run, lambda text: _observe_worktree_list(text, agent_name, fresh=True, read_started=read_started, retain=True),
-                timeout=_CLASSIFY_CMD_TIMEOUT, on_unsupported=_mark_unsupported,
-                on_supported=lambda: self._project_refresh_sources.add(agent_name) if self._refresh.current(epoch) else None,
+                timeout=_CLASSIFY_CMD_TIMEOUT, on_unsupported=_mark_unsupported, on_supported=_mark_supported,
             )
             _canonicalize_local(proj_raw, observed)
             native_success = getattr(observed, "diagnostic", None) is None
@@ -568,12 +568,12 @@ class WorktreeDiscoveryCache:
             try:
                 observed = _observe_worktree_list(raw_text, agent_name, fresh=source_fresh, read_started=read_started, retain=True)
             except DiscoveryReadError as err:
-                retry_project = (
-                    str(err) == "source-refresh-unsupported"
-                    or (str(err) in {"source-stale", "source-degraded", "source-incomplete"} and is_unacknowledged_current_roster(raw_text))
+                retry_project = str(err) == "source-refresh-unsupported" or (
+                    str(err) in {"source-stale", "source-degraded", "source-incomplete"} and is_unacknowledged_current_roster(raw_text)
                 )
-                if source_fresh and retry_project and agent_name not in self._project_refresh_unsupported:
-                    return await _run_project_refresh()
+                observed_gen = current_roster_generation(raw_text) if retry_project else None
+                if source_fresh and retry_project and not project_refresh_suppressed(self._project_refresh_unsupported, agent_name, observed_gen):
+                    return await _run_project_refresh(observed_gen)
                 raise
             _canonicalize_local(raw_text, observed)
             native_success = observed.diagnostic is None and not passive_fb

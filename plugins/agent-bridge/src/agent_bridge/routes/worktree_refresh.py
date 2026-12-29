@@ -13,6 +13,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from .worktree_project_refresh import (
+    PROJECT_REFRESH_UNSUPPORTED_TTL_SECONDS as PROJECT_REFRESH_UNSUPPORTED_TTL_SECONDS,
+    current_roster_generation as current_roster_generation,
+    failed_command_error_text as failed_command_error_text,
+    is_project_refresh_unsupported as _is_project_refresh_unsupported_impl,
+    is_unacknowledged_current_roster as is_unacknowledged_current_roster,
+    project_refresh_suppressed as project_refresh_suppressed,
+    run_project_refresh_source as _run_project_refresh_source_impl,
+    validate_project_refresh_receipt as _validate_project_refresh_receipt,
+)
+
 if TYPE_CHECKING:
     from ..agent_registry import AgentResolver
     from ..agent_registry_common import AgentConfig
@@ -87,42 +98,7 @@ def is_classify_unsupported(stderr: str) -> bool:
 
 def is_project_refresh_unsupported(stderr: str) -> bool:
     """An older Worktrees source lacks project-wide ``--current --refresh``."""
-    return (
-        is_option_unsupported(stderr, "--refresh")
-        or "--refresh requires --worktree-id" in (stderr or "")
-        or "worktrees-project-refresh-v1" in (stderr or "")
-    )
-
-
-def is_unacknowledged_current_roster(raw: str) -> bool:
-    """Whether *raw* is a current-roster-v1 envelope without a project_refresh receipt."""
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return False
-    return (
-        isinstance(data, dict)
-        and type(data.get("contract_version")) is int
-        and data["contract_version"] == 1
-        and isinstance(data.get("projection"), dict)
-        and "project_refresh" not in data
-    )
-
-
-def failed_command_error_text(stdout: bytes, stderr_text: str) -> str:
-    """Preserve bounded JSON error details from stdout when stderr is empty."""
-    if stderr_text.strip() or not stdout:
-        return stderr_text
-    raw_out = stdout[:8192].decode(errors="replace").strip()
-    try:
-        payload = json.loads(raw_out)
-    except json.JSONDecodeError:
-        return stderr_text
-    if isinstance(payload, dict):
-        error_val = payload.get("error")
-        if isinstance(error_val, str) and error_val.strip():
-            return error_val[:4096]
-    return stderr_text
+    return _is_project_refresh_unsupported_impl(stderr, is_option_unsupported=is_option_unsupported)
 
 
 async def run_project_refresh_source(
@@ -134,22 +110,11 @@ async def run_project_refresh_source(
     on_supported: Callable[[], None],
 ) -> tuple[str, list[_Row]]:
     """Invoke ``list --json --current --refresh`` and classify capability support."""
-    proj_raw, proj_stderr = await run_cmd(
-        ["list", "--json", "--current", "--refresh"], timeout=timeout,
+    return await _run_project_refresh_source_impl(
+        run_cmd, observe, timeout=timeout, on_unsupported=on_unsupported,
+        on_supported=on_supported, is_unsupported=is_project_refresh_unsupported,
+        error_cls=DiscoveryReadError,
     )
-    if proj_raw is None:
-        if is_project_refresh_unsupported(proj_stderr):
-            on_unsupported()
-            raise DiscoveryReadError("source-refresh-unsupported")
-        raise DiscoveryReadError("source-read-failed")
-    try:
-        observed = observe(proj_raw)
-    except DiscoveryReadError as err:
-        if str(err) == "source-refresh-unsupported":
-            on_unsupported()
-        raise
-    on_supported()
-    return proj_raw, observed
 
 
 def validate_inventory(raw: str, *, fresh: bool = False) -> float | None:
@@ -199,6 +164,11 @@ def inventory_window(
             age = time.time() - timestamp_value
             source_age = max(0.0, age)
             bound = FRESH_SECONDS
+            wait_s = (
+                _validate_project_refresh_receipt(data, projection, error_cls=DiscoveryReadError)
+                if fresh and "project_refresh" in data
+                else 0.0
+            )
             freshness = projection.get("freshness")
             if freshness is not None:
                 if (
@@ -213,34 +183,16 @@ def inventory_window(
                     raise DiscoveryReadError("source-malformed")
                 bound = freshness["bound_s"]
                 read_elapsed = 0.0 if read_started is None else max(0.0, observed - read_started)
-                source_age = max(source_age, freshness["refreshed_age_s"] + read_elapsed)
+                transport_elapsed = max(0.0, read_elapsed - min(wait_s, read_elapsed))
+                source_age = max(source_age, freshness["refreshed_age_s"] + transport_elapsed)
                 if source_age >= bound:
                     raise DiscoveryReadError("source-stale")
             if timestamp_value < 0 or age < -1 or age >= bound:
                 raise DiscoveryReadError("source-stale")
-            if fresh:
+            if fresh and "project_refresh" not in data:
                 # Current-roster-v1 requires an explicit producer project_refresh
                 # receipt; an unacknowledged projection read is not a live refresh.
-                if "project_refresh" not in data:
-                    raise DiscoveryReadError("source-refresh-unsupported")
-                receipt = data["project_refresh"]
-                proj_gen = projection.get("generation")
-                proj_rev = projection.get("revision")
-                req_id = receipt.get("request_id") if isinstance(receipt, dict) else None
-                if (
-                    data.get("ok") is not True
-                    or not isinstance(receipt, dict)
-                    or not isinstance(req_id, str)
-                    or len(req_id) != 32
-                    or any(c not in "0123456789abcdef" for c in req_id)
-                    or not isinstance(proj_gen, str)
-                    or not proj_gen
-                    or receipt.get("generation") != proj_gen
-                    or type(proj_rev) is not int
-                    or type(receipt.get("revision")) is not int
-                    or not (1 <= receipt["revision"] <= proj_rev)
-                ):
-                    raise DiscoveryReadError("source-malformed")
+                raise DiscoveryReadError("source-refresh-unsupported")
             observed -= source_age
             valid_until = observed + bound
         data = data.get("worktrees")
