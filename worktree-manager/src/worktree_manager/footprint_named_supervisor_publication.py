@@ -44,7 +44,11 @@ def _sha(data: bytes) -> str:
 
 
 def journal_path(home: Path, name: str) -> Path:
-    return folder(home) / "named-supervisor-publications" / f"{name}.json"
+    return journal_directory(home) / f"{name}.json"
+
+
+def journal_directory(home: Path) -> Path:
+    return folder(home) / "named-supervisor-publications"
 
 
 class Publication:
@@ -151,7 +155,7 @@ class Publication:
                     raise ValueError("registration publication fragment was edited")
         return True
 
-    def publish(self, check_effective: Callable[[], None]) -> None:
+    def publish(self, check_effective: Callable[[], None], *, visible_only: bool = False) -> None:
         data = self._entry()
         if data["phase"] != "pending":
             raise ValueError("registration rollback must be completed before publication")
@@ -169,10 +173,13 @@ class Publication:
                 raise ValueError("registration publication lost its pending or published entry")
             if stage_exists:
                 pending.append((stage, path))
+        if visible_only and pending:
+            raise ValueError("registration has not published both entries before the hold")
         for stage, path in pending:
             self.validate()
             move_no_replace(stage, path)
             copying._sync_directory(path.parent)
+        self.validate()
         check_effective()
         self.validate()
         self._entry()

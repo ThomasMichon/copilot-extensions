@@ -293,6 +293,51 @@ def test_new_receiver_reconciles_only_its_durable_publication(
     assert {call[0] for call in sd.calls} <= {"daemon-reload", "show"}
 
 
+@pytest.mark.parametrize("operator_disable", [False, True])
+def test_link_publication_survives_actual_rollback_and_reapply(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, operator_disable: bool,
+) -> None:
+    home, sd, _, execute = setup
+    legacy = sd.legacy("alpha")
+    target = sd.selected("alpha")
+    link = sd.wants / target.name
+    record = publication.journal_path(home, target.name)
+    move = publication.move_no_replace
+
+    def interrupt_after_move(source: Path, destination: Path) -> None:
+        move(source, destination)
+        if destination == link:
+            raise _Interrupted()
+
+    with monkeypatch.context() as injected, pytest.raises(_Interrupted):
+        injected.setattr(publication, "move_no_replace", interrupt_after_move)
+        execute(migration.apply)
+    assert migration.read_selector(home) == "new"
+    assert record.is_file() and link.resolve(strict=True) == target
+    descriptor = os.open(link, getattr(os, "O_PATH", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        original_link = os.fstat(descriptor)
+        if operator_disable:
+            link.unlink()
+        reply = execute(migration.rollback)
+        assert reply["outcome"] == "rolled-back", reply
+        assert not link.is_symlink() and (sd.wants / legacy.name).is_symlink()
+        ledger = registrations.read_ledger(home)
+        selected_key = f"systemd-unit:{target.name}"
+        assert (selected_key in ledger) is not operator_disable
+        assert record.exists() is operator_disable
+        reply = execute(migration.apply)
+        if operator_disable:
+            assert reply["outcome"] == "failed", reply
+            assert not link.is_symlink() and record.is_file()
+        else:
+            assert reply["outcome"] == "applied", reply
+            assert not os.path.samestat(original_link, link.lstat())
+            assert link.resolve(strict=True) == target and not record.exists()
+    finally:
+        os.close(descriptor)
+
+
 def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(
     setup: _Setup,
 ) -> None:

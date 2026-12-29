@@ -94,7 +94,9 @@ units or named profiles owned by a master supervisor.
 
 An interrupted fragment/link publication resumes only with the same held
 legacy registration, prepared file identities, and selected unit. A missing
-published link is not recreated: it may be a deliberate disable. At boot, a
+published link is not recreated: it may be a deliberate disable. Before the
+registration hold ledger can move a visible link, the migration verifies and
+commits that publication so a later restore need not reuse its old inode. At boot, a
 named unit waits with bounded backoff only for a proven finite hold and
 revalidates its profile, runtime and native unit before accepting work.
 Script-backed workers run in their own proven systemd user scopes; an

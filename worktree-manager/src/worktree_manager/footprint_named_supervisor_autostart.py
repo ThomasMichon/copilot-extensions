@@ -17,7 +17,7 @@ from . import application_footprints
 from . import footprint_migration_registration_backends as backends
 from . import footprint_migration_registrations as registrations
 from . import footprint_migration_services as services
-from .footprint_named_supervisor_publication import Publication, journal_path
+from .footprint_named_supervisor_publication import Publication, journal_directory, journal_path
 from .footprint_posix_autostart import _PROPERTIES, _manager_rows, _selected_unit
 
 _LEGACY_UNIT = re.compile(r"agent-dispatch-supervisor-([A-Za-z0-9_-]+)\.service")
@@ -145,6 +145,61 @@ def _same_link(path: Path, fragment: Path) -> bool:
     return path.is_symlink() and os.readlink(path) in (str(fragment), f"../{fragment.name}")
 
 
+def _check_effective(
+    backend: backends.SystemdBackend, fragment: Path, link: Path, body: bytes,
+) -> None:
+    backend._call("daemon-reload")
+    effective = _show(backend, fragment.name)
+    if (
+        effective["LoadState"] != "loaded" or effective["FragmentPath"] != str(fragment)
+        or effective["DropInPaths"] or effective["UnitFileState"] != "enabled"
+        or effective["NeedDaemonReload"] != "no" or not _same_link(link, fragment)
+        or _read(fragment) != body
+    ):
+        raise ValueError("published registration did not match effective systemd state")
+
+
+def finalize_visible_before_registration_handoff(
+    home: Path, backend: backends.SystemdBackend,
+) -> None:
+    """Commit a proven visible link before the generic ledger can unlink it."""
+    directory = journal_directory(home)
+    if not os.path.lexists(directory):
+        return
+    if not _ordinary(directory, directory=True):
+        raise ValueError("redirected registration publication journal")
+    pending = sorted(directory.iterdir())
+    if not pending:
+        return
+    root = services.install_root(home, _APP, registrations.NEW)
+    prefix = _selected_unit("agent-dispatch-supervisor", root).removesuffix(".service")
+    selected = application_footprints.install_footprint(home)
+    held = registrations.read_ledger(home)
+    for path in pending:
+        match = re.fullmatch(rf"{re.escape(prefix)}-([A-Za-z0-9_-]+)\.service\.json", path.name)
+        if match is None:
+            continue
+        fragment = backend.unit_dir / path.name.removesuffix(".json")
+        link = backend.unit_dir / "default.target.wants" / fragment.name
+        if not os.path.lexists(link):
+            continue  # No visible link for the native registration ledger to consume.
+        hold_key = f"{backends.SYSTEMD_UNIT}:agent-dispatch-supervisor-{match[1]}.service"
+        entry = held.get(hold_key)
+        if entry is None or entry.get("side") != registrations.LEGACY:
+            raise ValueError("visible pending registration lacks an exact legacy hold")
+        body = _read(fragment)
+
+        def validate(key: str = hold_key, snapshot: Mapping[str, Any] = entry) -> None:
+            if (application_footprints.install_footprint(home) != selected
+                    or registrations.read_ledger(home).get(key) != snapshot):
+                raise ValueError("footprint or legacy hold changed before registration handoff")
+
+        publication = Publication(home, fragment, link, body, entry, validate)
+        publication.publish(
+            lambda: _check_effective(backend, fragment, link, body), visible_only=True,
+        )
+
+
 def _publish(
     home: Path, backend: backends.SystemdBackend, name: str, body: bytes,
     initial: Mapping[str, str], entry: Mapping[str, Any], validate: Callable[[], None],
@@ -156,17 +211,6 @@ def _publish(
     wants = directory / "default.target.wants"
     link = wants / name
     publication = Publication(home, fragment, link, body, entry, validate)
-
-    def check_effective() -> None:
-        backend._call("daemon-reload")
-        effective = _show(backend, name)
-        if (
-            effective["LoadState"] != "loaded" or effective["FragmentPath"] != str(fragment)
-            or effective["DropInPaths"] or effective["UnitFileState"] != "enabled"
-            or effective["NeedDaemonReload"] != "no" or not _same_link(link, fragment)
-            or _read(fragment) != body
-        ):
-            raise ValueError("published registration did not match effective systemd state")
 
     if publication.rolling_back():
         publication.rollback(lambda: backend._call("daemon-reload"))
@@ -192,7 +236,7 @@ def _publish(
     if not pending:
         publication.prepare()
     try:
-        publication.publish(check_effective)
+        publication.publish(lambda: _check_effective(backend, fragment, link, body))
     except (OSError, ValueError):
         publication.rollback(lambda: backend._call("daemon-reload"))
         raise
