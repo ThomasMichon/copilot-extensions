@@ -252,17 +252,16 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
         handle.write(data)
 
 
-def stderr_tail_records(data: bytes, split_header: re.Pattern[str]) -> bytes:
+def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     """Omit the uncertain boundary record and any split credential it introduces."""
-    first, _, rest = data.lstrip().partition(b"\n")
-    text = first.decode("utf-8", errors="replace")
-    compact = "".join(text.casefold().split())
+    first, _, rest = text.lstrip().partition("\n")
+    compact = "".join(first.casefold().split())
     markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
-    if split_header.search(text) or (compact and any(marker.endswith(compact) for marker in markers)):
+    if split_header.search(first) or (compact and any(marker.endswith(compact) for marker in markers)):
         # A possible value that looks like another split header can itself
         # introduce a value. Omit both instead of sending either to the log.
         while rest:
-            following, _, rest = rest.lstrip().partition(b"\n")
-            if not split_header.search(following.decode("utf-8", errors="replace")):
+            following, _, rest = rest.lstrip().partition("\n")
+            if not split_header.search(following):
                 break
     return rest

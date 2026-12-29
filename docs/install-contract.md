@@ -4721,7 +4721,8 @@ retains a separate redacted stderr tail from complete lines. It treats the
 first nonblank tail record as a possible fragment or credential continuation.
 The capture retains the leading fragment for this decision; the caller omits
 it once. If it is a split credential header, the caller also omits its possible
-value, even after blank separators or another split header.
+value, even after blank separators (including Unicode whitespace) or another
+split header.
 It drops the oldest complete records if redaction exceeds the 4 KiB limit.
 The caller does not archive opaque stdout.
 This evidence is not an

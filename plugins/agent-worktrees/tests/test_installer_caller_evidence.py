@@ -160,7 +160,7 @@ def test_module_failure_redacts_intact_split_header_at_start_of_tail(
     assert tail.endswith(b"callback failed\n")
 
 
-@pytest.mark.parametrize("separator", [b"\n", b"\r\n", b" \t\r\n"])
+@pytest.mark.parametrize("separator", [b"\n", b"\r\n", b" \t\r\n", "\u00a0\n".encode("utf-8")])
 def test_module_failure_omits_clipped_credential_after_blank_tail_records(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
     separator: bytes,
@@ -175,14 +175,17 @@ def test_module_failure_omits_clipped_credential_after_blank_tail_records(
     assert tail.endswith(ending)
 
 
-@pytest.mark.parametrize("nested_header", [b"", b"Author" + b"ization:\r\n\t\r\n"])
+@pytest.mark.parametrize(
+    "blank_records",
+    [b"\t\r\n", b"\t\r\nAuthor" + b"ization:\r\n\t\r\n", "\u2003\r\n".encode("utf-8")],
+)
 def test_module_failure_omits_value_after_partial_header_at_tail_boundary(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-    nested_header: bytes,
+    blank_records: bytes,
 ) -> None:
     opaque = b"-".join((b"fixture", b"opaque", b"value"))
     ending = b"callback failed\n"
-    records = b"orization:\r\n\t\r\n" + nested_header + opaque + b"\r\n"
+    records = b"orization:\r\n" + blank_records + opaque + b"\r\n"
     padding = b"p" * (4095 - len(records + ending))
     tail = _failed_stderr_tail(
         tmp_path, private_environment, monkeypatch, b"Auth" + records + padding + b"\n" + ending,
