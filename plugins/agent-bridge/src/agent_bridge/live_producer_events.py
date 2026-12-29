@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 _PIN_WHERE = (
     "session_id=? AND pid=? AND process_started_at=? AND registered_at=? AND status='live'"
 )
+_MERGE_COMPLETED = (
+    "last_turn_completed_at=CASE WHEN last_turn_completed_at IS NULL "
+    "OR last_turn_completed_at < ? THEN ? ELSE last_turn_completed_at END"
+)
 _MAX_WATERMARKS = 4096
 _MAX_OPEN_TOOLS = 128
 _RECLAIM_CHECKS = 8
@@ -69,11 +73,18 @@ class ProducerPin:
         return new if new.matches(db.get_live_session_exact(session_id)) else None
 
 
+@dataclass(frozen=True)
+class _Projection:
+    signal: str | None
+    activity: float | None
+    state: str | None
+
+
 @dataclass
 class _TurnEvidence:
     watermark: float | None = None
     tools: ProducerTools = field(default_factory=ProducerTools)
-    latest_live_signal: str | None = None
+    projection: _Projection | None = None
 
     def project(self, state: str | None) -> str | None:
         if state != "idle":
@@ -129,11 +140,7 @@ class ProducerTurnEvidence:
                 evidence = _TurnEvidence(
                     watermark=max((stamp for stamp in stamps if stamp is not None), default=None),
                     tools=evidence.tools.merge(new.tools, cap=_MAX_OPEN_TOOLS),
-                    latest_live_signal=(
-                        evidence.latest_live_signal
-                        if evidence.latest_live_signal == new.latest_live_signal
-                        else None
-                    ),
+                    projection=evidence.projection if evidence.projection == new.projection else None,
                 )
             del self._watermarks[old_id]
             self._remember(pin, evidence)
@@ -241,45 +248,46 @@ class ProducerTurnEvidence:
                     completed = stamp
             if not observed:
                 if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
-                    if (
-                        not alias_only
-                        and not replay
-                        and previous is not None
-                        and previous[0] == pin
-                    ):
-                        prior_evidence = previous[1]
-                        old = prior_evidence.project(prior_evidence.latest_live_signal)
-                        new = evidence.project(evidence.latest_live_signal)
-                        if old != new:
-                            db.execute_write(
-                                f"UPDATE live_sessions SET turn_state=? WHERE {_PIN_WHERE} "
-                                "AND last_activity_at IS ? AND turn_state IS ?",
-                                (new, *pin.parameters(), evidence.watermark, old),
-                            )
+                    projection = evidence.projection
+                    if not alias_only and not replay and projection is not None:
+                        new = evidence.project(projection.signal)
+                        if new != projection.state and db.execute_write(
+                            f"UPDATE live_sessions SET turn_state=? WHERE {_PIN_WHERE} "
+                            "AND last_activity_at IS ? AND turn_state IS ?",
+                            (new, *pin.parameters(), projection.activity, projection.state),
+                        ).rowcount == 1:
+                            evidence.projection = replace(projection, state=new)
                     self._remember(pin, evidence)
                 return
-            if not replay:
-                evidence.latest_live_signal = state
-            state = evidence.project(state)
-            changed = db.execute_write(
-                "UPDATE live_sessions SET "
-                "turn_state=CASE WHEN ? THEN COALESCE(turn_state, ?) ELSE ? END, "
-                "last_activity_at=CASE WHEN ? THEN COALESCE(last_activity_at, ?) "
-                "ELSE COALESCE(?, last_activity_at) END, "
-                "last_turn_completed_at=CASE WHEN last_turn_completed_at IS NULL "
-                "OR last_turn_completed_at < ? THEN ? ELSE last_turn_completed_at END "
-                f"WHERE {_PIN_WHERE}",
-                (
-                    replay,
-                    state,
-                    state,
-                    replay,
-                    activity,
-                    activity,
-                    completed,
-                    completed,
-                    *pin.parameters(),
-                ),
-            )
-            if changed.rowcount == 1:
+            projection = _Projection(state, activity, evidence.project(state))
+            if self._persist(db, pin, evidence, projection, completed, replay=replay):
                 self._remember(pin, evidence)
+
+    @staticmethod
+    def _persist(
+        db: Database,
+        pin: ProducerPin,
+        evidence: _TurnEvidence,
+        projection: _Projection,
+        completed: float | None,
+        *,
+        replay: bool,
+    ) -> bool:
+        if not replay or evidence.projection is None:
+            # A retained activity timestamp can qualify a live unknown, not just a known state.
+            unset = " AND turn_state IS NULL AND last_activity_at IS NULL" if replay else ""
+            if db.execute_write(
+                "UPDATE live_sessions SET turn_state=?, last_activity_at=COALESCE(?, last_activity_at), "
+                f"{_MERGE_COMPLETED} WHERE {_PIN_WHERE}{unset}",
+                (projection.state, projection.activity, completed, completed, *pin.parameters()),
+            ).rowcount == 1:
+                evidence.projection = projection
+                return True
+        if not replay:
+            return False
+        if completed is None:
+            return pin.matches(db.get_live_session_exact(pin.session_id))
+        return db.execute_write(
+            f"UPDATE live_sessions SET {_MERGE_COMPLETED} WHERE {_PIN_WHERE}",
+            (completed, completed, *pin.parameters()),
+        ).rowcount == 1

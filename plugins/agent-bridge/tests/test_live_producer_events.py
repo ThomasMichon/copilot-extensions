@@ -594,6 +594,57 @@ def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database)
     assert (row["turn_state"], row["last_turn_completed_at"]) == ("idle", 200)
 
 
+@pytest.mark.parametrize(
+    ("held_kind", "replay_has_start", "expected_state"),
+    [
+        ("tool.execution_start", False, "running"),
+        ("tool.execution_complete", True, "idle"),
+    ],
+)
+def test_an_older_held_tool_event_corrects_the_replay_projection(
+    tmp_db: Database, held_kind: str, replay_has_start: bool, expected_state: str,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    tool = {"toolCallId": "held-tool", "toolName": "example"}
+    held = client.post(
+        f"{ROOT}/events",
+        json={"producer": producer, "events": [_event(held_kind, "held", 100, data=tool)]},
+    )
+    assert held.is_success and held.json()["ingested"] == 0
+    replay_events = [_event("tool.execution_start", "replay-start", 90, data=tool)]
+    if not replay_has_start:
+        replay_events.clear()
+    replay_events.append(_event("assistant.turn_end", "replay-end", 130))
+    replay = client.post(
+        f"{ROOT}/events?replay=true", json={"producer": producer, "events": replay_events},
+    )
+    assert replay.is_success and replay.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"], row["last_turn_completed_at"]) == (
+        expected_state, 130, 130,
+    )
+
+
+@pytest.mark.parametrize("live_state", ["running", None])
+def test_replay_does_not_replace_an_existing_live_projection(
+    tmp_db: Database, live_state: str | None,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    tmp_db.execute_write(
+        "UPDATE live_sessions SET turn_state=?, last_activity_at=200 WHERE session_id=?",
+        (live_state, SID),
+    )
+    replay = client.post(
+        f"{ROOT}/events?replay=true",
+        json={"producer": producer, "events": [_event("assistant.turn_end", "prior-end", 130)]},
+    )
+    assert replay.is_success and replay.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"], row["last_turn_completed_at"]) == (
+        live_state, 200, 130,
+    )
+
+
 def test_untimed_replay_tail_preserves_completion_without_establishing_idle(
     tmp_db: Database,
 ) -> None:
