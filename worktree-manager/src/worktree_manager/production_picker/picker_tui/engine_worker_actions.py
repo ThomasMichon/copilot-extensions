@@ -11,15 +11,30 @@ Picker) and ``open-bridge-ui`` (the live-session web view).
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 WORKER_VERB_PREFIX = "Worker: "
 
 
-def venue_window_argv(argv, title, *, env=None, which=shutil.which, platform=None):
+def _sanitize_wt_title(title: object) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", str(title or "")).strip()[:120]
+    return clean.replace(";", r"\;")
+
+
+def venue_window_argv(
+    argv: Sequence[str],
+    title: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    platform: str | None = None,
+) -> list[str] | None:
     """The argv that runs ``argv`` in a NEW terminal window/tab, or ``None``
     when no supported way is available: a ``tmux new-window`` when the Picker
     runs inside tmux (psmux on Windows), else a Windows Terminal ``new-tab``.
@@ -32,17 +47,45 @@ def venue_window_argv(argv, title, *, env=None, which=shutil.which, platform=Non
         return [tmux, "new-window", "-n", title, joined]
     wt = which("wt") if platform == "win32" else None
     if wt:
-        return [wt, "-w", "0", "new-tab", "--title", title, *argv]
+        cmd = [wt, "-w", "0", "new-tab"]
+        safe_title = _sanitize_wt_title(title)
+        if safe_title:
+            cmd.extend(["--title", safe_title, "--suppressApplicationTitle"])
+        cmd.extend(["--", *argv])
+        return cmd
     return None
 
 
 class PickerScreenWorkerActionsMixin:
     """Supervised-worker menu entries and the venue-window internal verbs."""
 
-    def _worker_menu_verbs(self, rec):
+    pivots: list[dict[str, Any]]
+    htab: int
+    btn_idx: int
+    top: int
+    sel: tuple[str, int]
+    debug: str
+    app: Any
+
+    if TYPE_CHECKING:
+        def _worktree_supervised_workers(self, rec: dict[str, Any]) -> list[dict[str, Any]]: ...
+        def _reg_pivot(self) -> Any: ...
+        def _task_rows(self) -> list[dict[str, Any]]: ...
+        def default_sel(self) -> tuple[str, int]: ...
+        def refresh(self) -> None: ...
+        def _open_task_menu(self) -> None: ...
+        def _open_venue(self, ctx: dict[str, Any]) -> tuple[bool, str]: ...
+        def _run_bg(
+            self, label: str, work: Callable[[], Any], done: Callable[[Any], None],
+        ) -> None: ...
+
+    def _worker_menu_verbs(
+        self, rec: dict[str, Any],
+    ) -> tuple[list[str], dict[str, dict[str, Any]]]:
         """``(labels, {label: worker})`` for ``rec``'s supervised workers, one
         ``Worker: <venue>`` verb each (duplicates dropped). Engine state only."""
-        labels, by_label = [], {}
+        labels: list[str] = []
+        by_label: dict[str, dict[str, Any]] = {}
         for worker in self._worktree_supervised_workers(rec):
             label = WORKER_VERB_PREFIX + (worker.get("label") or worker.get("id") or worker["pivot"])
             if label not in by_label:
@@ -50,7 +93,7 @@ class PickerScreenWorkerActionsMixin:
                 by_label[label] = worker
         return labels, by_label
 
-    def _open_worker_row(self, worker):
+    def _open_worker_row(self, worker: dict[str, Any]) -> None:
         """Switch to the worker's venue pivot, focus its row, and open that
         row's own action menu. If the row isn't loaded in the current scope,
         land on the pivot and say so rather than guessing a row."""
@@ -75,7 +118,7 @@ class PickerScreenWorkerActionsMixin:
         self.refresh()
         self._open_task_menu()
 
-    def _open_venue_window(self, ctx):
+    def _open_venue_window(self, ctx: dict[str, Any]) -> tuple[bool, str]:
         """Internal verb ``open-venue-window``: attach the venue's session with
         its provider's ``copilot <id>`` verb in a NEW window (the Picker stays
         put). Carries the row's ``effort`` claim owner when present, so an
@@ -105,7 +148,7 @@ class PickerScreenWorkerActionsMixin:
             return False, f"could not open a new window: {exc}"
         return True, f"opened {venue} in a new window"
 
-    def _open_bridge_ui(self, _ctx):
+    def _open_bridge_ui(self, _ctx: dict[str, Any]) -> tuple[bool, str]:
         """Internal verb ``open-bridge-ui``: open agent-bridge's live-session
         web view (it signs the browser in with a one-time code)."""
         from ... import picker_review
@@ -122,7 +165,7 @@ class PickerScreenWorkerActionsMixin:
             return False, f"could not start agent-bridge ui: {exc}"
         return True, "opening the live-session view"
 
-    def _send_worker_message(self, ctx):
+    def _send_worker_message(self, ctx: dict[str, Any]) -> tuple[bool, str]:
         """Internal verb ``send-worker-message``: prompt for text and deliver it
         to the row's live session with ``agent-bridge send <sid> -`` (the text
         rides stdin, so no quoting reaches a shell shim), steering the running
@@ -141,18 +184,18 @@ class PickerScreenWorkerActionsMixin:
 
         target = str(ctx.get("title") or ctx.get("id") or sid)
 
-        def _after(result):
+        def _after(result: tuple[str, str] | None) -> None:
             if not result:
                 self.debug = "message cancelled"
                 return
             delivery, text = result
             argv = worker_message_argv(bridge, sid, delivery)
 
-            def _work():
+            def _work() -> tuple[bool, str]:
                 proc = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=60)
                 return proc.returncode == 0, (proc.stdout or proc.stderr or "").strip()
 
-            def _done(res):
+            def _done(res: tuple[bool, str] | None) -> None:
                 ok, out = res if res else (False, "send failed")
                 verb = "interrupted" if delivery == "interrupt" else "steered"
                 self.debug = (f"{verb} {target}" if ok
@@ -165,7 +208,7 @@ class PickerScreenWorkerActionsMixin:
         return True, f"message {target}"
 
 
-def worker_message_argv(bridge, sid, delivery):
+def worker_message_argv(bridge: str, sid: str, delivery: str) -> list[str]:
     """``agent-bridge send`` argv for a stdin-borne message with the chosen
     delivery (``interrupt`` aborts the turn; anything else steers it)."""
     flag = "--interrupt" if delivery == "interrupt" else "--steer"

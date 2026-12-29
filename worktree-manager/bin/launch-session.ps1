@@ -1320,6 +1320,21 @@ if ($plan.action -eq 'none') {
     exit ([int]($plan.exit_code))
 }
 
+# Stamp the console/tab title when running directly in a top-level terminal tab
+# (never inside an existing tmux/psmux pane) so the worktree stays identifiable
+# if Copilot displays a form over the CWD line or the mux status bar is absent.
+$earlySessionOptions = Join-Path $PSScriptRoot 'session-options.ps1'
+if (-not (Get-Command Set-AwConsoleWindowTitle -ErrorAction SilentlyContinue) -and (Test-Path $earlySessionOptions)) {
+    try { . $earlySessionOptions } catch {}
+}
+if (Get-Command Set-AwConsoleWindowTitle -ErrorAction SilentlyContinue) {
+    $null = Set-AwConsoleWindowTitle `
+        -Action ([string]$plan.action) `
+        -TabTitle ([string]$plan.tab_title) `
+        -Project ([string]$script:LaunchProject) `
+        -WorktreeId ([string]$plan.worktree_id)
+}
+
 # ── Remote machine handoff via SSH ───────────────────────────────────────
 if ($plan.action -eq 'remote') {
     $sshAlias = $plan.ssh_alias
