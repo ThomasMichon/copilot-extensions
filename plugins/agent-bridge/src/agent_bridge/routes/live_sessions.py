@@ -557,10 +557,6 @@ async def ingest_live_events(
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
     admission = _backfill.IngestAdmission()
-    def defer() -> None:
-        if pin is not None:
-            admission.held = True
-            pin.defer_activity(db, raw, already_seen)
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
                 held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
         if admission.capturing and original == pin and release_id == session_id:
@@ -574,8 +570,9 @@ async def ingest_live_events(
             )
 
     ingested, accepted = _backfill.ingest(
-        request, registration, raw, replay=replay, pin=pin, current=current, observed=observe,
-        deferred=defer if pin is not None and ingress_session_id == session_id else None,
+        request, registration, raw, replay=replay, pin=pin, current=current, observed=observe, admission=admission,
+        deferred=(lambda: pin.defer_activity(db, raw, already_seen))
+        if pin is not None and ingress_session_id == session_id else None,
     )
     admission.capturing = False
     if pin is not None and not current(pin, session_id):

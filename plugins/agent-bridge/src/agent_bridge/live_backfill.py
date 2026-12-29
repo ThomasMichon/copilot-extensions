@@ -345,7 +345,8 @@ class HistoryBackfill:
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None, pin: ProducerPin | None = None,
                current: _CurrentBatch | None = None,
-               observed: _ObserveBatch | None = None, deferred: Callable[[], None] | None = None) -> int:
+               observed: _ObserveBatch | None = None, deferred: Callable[[], None] | None = None,
+               admission: IngestAdmission | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
         batch = _Batch(raw, pin, current, observed, canonical_live=deferred is not None)
         with self._lock:
@@ -355,6 +356,8 @@ class HistoryBackfill:
                 self._held_order += 1
                 batch.held_order = self._held_order
                 pending["held"].append(batch)
+                if pin is not None and admission is not None:
+                    admission.held = True
                 self._bump(session_id)
         if pending is not None:
             if deferred is not None:
@@ -470,6 +473,7 @@ def latest_id(store: Any, session_id: str) -> int:
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
            replay: bool, pin: ProducerPin | None = None, current: _CurrentBatch | None = None,
            observed: _ObserveBatch | None = None, deferred: Callable[[], None] | None = None,
+           admission: IngestAdmission | None = None,
            ) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store
@@ -484,4 +488,4 @@ def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]]
         )
     bf.maybe_start(db, store, registration, now)
     return bf.ingest(store, sid, raw, worktree_id=wid, pin=pin, current=current,
-                     observed=observed, deferred=deferred), None
+                     observed=observed, deferred=deferred, admission=admission), None

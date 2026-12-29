@@ -945,20 +945,25 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
     )
 
 
-@pytest.mark.parametrize("ingress", ["predecessor", "successor"])
-@pytest.mark.parametrize("kind", ["tool", "subagent", "held-subagent", "before-admission"])
+@pytest.mark.parametrize(
+    ("ingress", "kind"),
+    [(ingress, kind) for ingress in ("predecessor", "successor")
+     for kind in ("tool", "subagent", "held-subagent", "before-admission")]
+    + [("alias", "held-subagent")],
+)
 def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str, kind: str,
 ) -> None:
     client, store, producer = _setup(tmp_db, cli=True, backfill=kind == "held-subagent")
-    successor = "renamed-producer"
+    previous = _rename(client, tmp_db, producer) if ingress == "alias" else SID
+    successor = "final-producer" if ingress == "alias" else "renamed-producer"
     target = f"/api/v1/live-sessions/{successor}"
     payload = {"session_id": successor, **producer}
     assert client.post("/api/v1/live-sessions", json=payload).is_success
     child = f"child-{kind}-{ingress}"
     if kind in {"subagent", "held-subagent"}:
-        _send(client, SID, producer, _event("subagent.started", f"{child}-start", 150, agentId=child))
-        assert active_live_subagents(SID) == [child]
+        _send(client, previous, producer, _event("subagent.started", f"{child}-start", 150, agentId=child))
+        assert active_live_subagents(previous) == [child]
     _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
     preparing, write_fold, committed = Event(), Event(), Event()
     original = store.ingest
@@ -1004,7 +1009,7 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
             fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={**payload, **_CLI_REGISTRATION}))
             assert await asyncio.to_thread(preparing.wait, 3)
-            source = ROOT if ingress == "predecessor" else target
+            source = target if ingress == "successor" else ROOT
             event = (
                 _event("subagent.completed", f"{child}-stop", 180, agentId=child)
                 if kind in {"subagent", "held-subagent"} else
