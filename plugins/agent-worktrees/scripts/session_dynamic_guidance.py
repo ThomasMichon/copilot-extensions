@@ -507,6 +507,20 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _retain_writer_until_exit(proc: subprocess.Popen[bytes]) -> None:
+    # A timeout/failure from the first wait did not transfer custody. Keep the
+    # original Popen owner alive; the outer hook wait is separately bounded.
+    while True:
+        try:
+            if proc.poll() is not None:
+                return
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
+        except (OSError, subprocess.SubprocessError):
+            time.sleep(0.25)
+
+
 def _run_dynamic_writer(
     spec: DynamicPluginSpec,
     plugin_dir: Path,
@@ -517,6 +531,7 @@ def _run_dynamic_writer(
     home_dir: Path,
     mono_deadline: float,
     wall_deadline: float,
+    retain_unconfirmed_exit: bool = False,
 ) -> str | None:
     """Execute a sibling writer into launch-private staging under an absolute deadline.
 
@@ -576,6 +591,9 @@ def _run_dynamic_writer(
         if proc is not None:
             _terminate_process_tree(proc)
         return None
+    finally:
+        if proc is not None and retain_unconfirmed_exit:
+            _retain_writer_until_exit(proc)
 
     if proc.returncode != 0:
         return None
@@ -754,6 +772,7 @@ def materialize_dynamic_session_guidance(
                             home_dir=home_dir,
                             mono_deadline=mono_deadline,
                             wall_deadline=wall_deadline,
+                            retain_unconfirmed_exit=register is not None,
                         )
                         futures[fut] = (spec, cache_file)
 
