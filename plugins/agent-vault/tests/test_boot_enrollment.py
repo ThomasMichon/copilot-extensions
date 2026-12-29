@@ -161,11 +161,15 @@ def test_rollback_and_reapply_preserve_both_boot_registrations(
             for fragment, state in ((selected, "enabled"), (legacy, "disabled"))
         )
 
-    summary = autostart.inspect(
-        tmp_path, systemctl=status, read_unit=lambda fragment, _limit: fragment.read_bytes(),
-        qualified_frontdoors=frozenset({launcher}),
-    )
-    vault_row = next(row for row in summary["units"] if row["role"] == "agent-vault")
+    def vault_boot_row(owner: Path) -> dict[str, str]:
+        summary = autostart.inspect(
+            tmp_path, systemctl=status, read_unit=lambda fragment, _limit: fragment.read_bytes(),
+            qualified_frontdoors=frozenset({(launcher, owner)}),
+        )
+        return dict(next(row for row in summary["units"] if row["role"] == "agent-vault"))
+
+    assert vault_boot_row(root.with_name("other-app"))["state"] == "launcher-unverified"
+    vault_row = vault_boot_row(root)
     assert vault_row["unit"] == selected.name and vault_row["state"] == "verified"
     assert vault_row["legacy_unit"] == legacy.name and vault_row["legacy_unit_state"] == "disabled"
     assert set(registrations.read_ledger(tmp_path)) == {f"systemd-unit:{legacy.name}"}
