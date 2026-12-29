@@ -269,7 +269,7 @@ class LockHolder:
             except ValueError:
                 pid = None
         if pid is None or pid <= 0:
-            return None
+            pid = -1
         raw_op = data.get("op")
         op = raw_op.strip() if isinstance(raw_op, str) else ""
         target = data["target"] if isinstance(data.get("target"), str) else ""
@@ -283,7 +283,7 @@ class LockHolder:
             else 0.0
         )
         protected = False
-        ambiguous = False
+        ambiguous = pid <= 0
         if "protected" in data:
             if type(data["protected"]) is bool:
                 protected = data["protected"]
@@ -487,6 +487,8 @@ class TargetLock:
                     else:
                         self._unlink_if_same(holder_stat, None)
                         continue
+                elif holder.pid <= 0:
+                    raise TargetBusyError(self.target, holder, force_refused=force) from None
                 elif holder.pid == os.getpid():
                     self._held = True
                     return self
@@ -531,19 +533,23 @@ class TargetLock:
         """Release the lock if this process holds it."""
         if not self._held:
             return
-        def _release_owned() -> None:
-            holder, holder_stat, _ = self._read_lock_state()
-            if holder is not None and holder.pid == os.getpid():
-                self._unlink_if_same(holder_stat, holder)
-
-        try:
-            with self._mutation_guard():
-                _release_owned()
-        except OSError:
-            _release_owned()
-        remaining = self.read_holder()
-        if remaining is None or remaining.pid != os.getpid():
-            self._held = False
+        last_error: OSError | None = None
+        for attempt in range(3):
+            try:
+                with self._mutation_guard():
+                    holder, holder_stat, _ = self._read_lock_state()
+                    if holder is not None and holder.pid == os.getpid():
+                        self._unlink_if_same(holder_stat, holder)
+                    remaining = self.read_holder()
+                    if remaining is None or remaining.pid != os.getpid():
+                        self._held = False
+                    return
+            except OSError as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        if last_error is not None:
+            raise last_error
 
     def __enter__(self) -> TargetLock:
         return self.acquire()

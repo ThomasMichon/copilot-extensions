@@ -247,9 +247,33 @@ def test_integral_numeric_and_string_pids_preserved_without_force(
     assert lock.path.read_text(encoding="utf-8") == raw
 
 
-def test_non_ascii_digit_pid_returns_none_without_raising() -> None:
-    assert locks_mod.LockHolder.from_json(json.dumps({"pid": "²", "op": "session-host"})) is None
-    assert locks_mod.LockHolder.from_json(json.dumps({"pid": "-424242", "op": "session-host"})) is None
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"pid": True, "op": "session-host", "protected": True},
+        {"op": "session-host", "protected": True},
+        {"pid": "²", "op": "session-host", "protected": True},
+        {"pid": -424242, "op": "session-host", "protected": True},
+    ],
+)
+@pytest.mark.parametrize("force", [False, True])
+def test_invalid_or_missing_pid_protected_lock_is_not_deleted(
+    tmp_path: Path,
+    payload: dict[str, Any],
+    force: bool,
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock = _make("cs-bad-pid", lock_dir)
+    raw = json.dumps(payload)
+    lock.path.write_text(raw, encoding="utf-8")
+
+    with pytest.raises(TargetBusyError) as exc_info:
+        lock.acquire(force=force)
+
+    assert exc_info.value.holder.pid == -1
+    assert exc_info.value.refusal_reason == "protected"
+    assert lock.path.read_text(encoding="utf-8") == raw
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -271,45 +295,59 @@ def test_paused_legacy_empty_reservation_is_not_deleted(
     assert lock.path.exists() and lock.path.read_text(encoding="utf-8") == ""
 
 
-def test_release_succeeds_when_guard_fails_and_preserves_held_when_unlink_fails(
+def test_release_retries_under_guard_and_never_deletes_unguarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import contextmanager
 
     lock_dir = tmp_path / "locks"
-    lock = _make("cs-release-fallback", lock_dir, op="session-host")
+    lock = _make("cs-release-retry", lock_dir, op="session-host")
     lock.acquire()
     assert lock.path.exists()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    # 1. Transient guard failure retries under the guard and completes cleanly.
+    original_guard = lock._mutation_guard
+    calls = 0
 
     @contextmanager
-    def failing_guard(*, timeout: float = 5.0) -> Any:
-        raise OSError("temporary guard contention")
-        yield  # pragma: no cover
+    def transient_guard(*, timeout: float = 5.0) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporary guard contention")
+        with original_guard(timeout=timeout):
+            yield
 
-    monkeypatch.setattr(lock, "_mutation_guard", failing_guard)
-    # Even when guard fails (e.g. caller suppresses exceptions), owned lock is released.
+    monkeypatch.setattr(lock, "_mutation_guard", transient_guard)
     lock.release()
+    assert calls == 2
     assert not lock.path.exists()
 
-    # If unlinking itself fails transiently, _held stays True so a retry releases it.
-    lock2 = _make("cs-release-retry", lock_dir, op="session-host")
+    # 2. Persistent guard failure never falls back to unguarded unlink and preserves _held.
+    lock2 = _make("cs-release-persistent", lock_dir, op="session-host")
     lock2.acquire()
-    original_unlink = lock2._force_unlink
-    fail_once = True
+    replacement = json.dumps({
+        "pid": 499999, "op": "session-host", "target": "cs-release-persistent",
+        "started_at": 200.0, "protected": True,
+    })
 
-    def flaky_unlink() -> None:
-        nonlocal fail_once
-        if fail_once:
-            fail_once = False
-            return
-        original_unlink()
+    @contextmanager
+    def always_fail_guard(*, timeout: float = 5.0) -> Any:
+        raise OSError("guard unavailable")
+        yield  # pragma: no cover
 
-    monkeypatch.setattr(lock2, "_force_unlink", flaky_unlink)
-    lock2.release()
+    monkeypatch.setattr(lock2, "_mutation_guard", always_fail_guard)
+    with pytest.raises(OSError, match="guard unavailable"):
+        lock2.release()
     assert lock2.path.exists()
+    # Even if a successor replaces the lock later, a guarded retry never removes the successor.
+    lock2.path.unlink()
+    lock2.path.write_text(replacement, encoding="utf-8")
+    monkeypatch.setattr(lock2, "_mutation_guard", lock2.__class__._mutation_guard.__get__(lock2, TargetLock))
     lock2.release()
-    assert not lock2.path.exists()
+    assert lock2.path.read_text(encoding="utf-8") == replacement
 
 
 def test_first_time_guard_initialization_serializes_concurrent_contenders(tmp_path: Path) -> None:
