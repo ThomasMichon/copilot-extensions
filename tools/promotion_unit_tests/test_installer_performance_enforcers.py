@@ -245,7 +245,7 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
     hash_passes = 0
     hashed_payload_bytes = 0
     monkeypatch.setattr(snapshot_mod, "_file_sig", _unavailable_win_sig)
-    monkeypatch.setattr(snapshot_mod.os, "name", "nt")
+    monkeypatch.setattr(snapshot_mod, "_IS_WINDOWS", True)
     dest_fallback = tmp_path / "frozen-fallback"
     frozen_fallback = engine.freeze_inputs(plugin, dest_fallback, closed_wheel_source=True)
     assert frozen_fallback.closed_wheel_source is True

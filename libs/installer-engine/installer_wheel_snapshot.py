@@ -671,6 +671,7 @@ def open_wheel_snapshot(
 
 _FileSig = tuple[int, int, int, int, int, int | None]
 _MUTATED = "Runtime input content changed while freezing inputs"
+_IS_WINDOWS = os.name == "nt"
 
 
 def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
@@ -724,7 +725,7 @@ def verify_closed_sources(
         bs, af = before[s], _file_sig(s, np)
         if af != bs or offs[s][1] != af[0]:
             raise RuntimeError(_MUTATED)
-        if os.name == "nt" and None in (bs[5], af[5]):
+        if _IS_WINDOWS and None in (bs[5], af[5]):
             needs_byte_recheck = True
         if on_progress:
             on_progress()
