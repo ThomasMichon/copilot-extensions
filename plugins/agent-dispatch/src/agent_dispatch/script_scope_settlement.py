@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +58,11 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
 
     receipt = path.parent / "started.json"
     try:
+        parent = path.parent.parent
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != getattr(os, "getuid", lambda: -1)()
+                or parent.resolve(strict=True) != parent):
+            return False
         if os.path.lexists(receipt):
             folder = _directory(path)
             if verdict(path, scope) != "gone":
@@ -79,12 +85,12 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
             sync_scope_dir(folder)
             receipt.unlink()
             folder.rmdir()
-            sync_scope_dir(folder.parent)
         elif not os.path.lexists(path):
             if os.path.lexists(path.parent):
                 _directory(path).rmdir()
         else:
             return False
+        sync_scope_dir(parent)
         return True
     except (OSError, ValueError):
         return False

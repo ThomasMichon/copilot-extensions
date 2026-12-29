@@ -366,3 +366,36 @@ def test_scoped_cleanup_rotates_past_newer_unknown_workers(
     assert sup.reconcile() == 0 and all(path.exists() for path in receipts)
     assert sup.reconcile() == 0 and not receipts[0].exists()
     assert all(path.exists() for path in receipts[1:])
+
+
+@pytest.mark.parametrize("already_empty", [False, True])
+def test_scoped_receipt_retries_final_parent_fsync_after_rmdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_empty: bool,
+) -> None:
+    from agent_dispatch import script_scope_settlement
+
+    parent = tmp_path / "script-worker-scopes"
+    folder = parent / ("c" * 32)
+    folder.mkdir(mode=0o700, parents=True)
+    task_file = folder / "task.json"
+    receipt = folder / "started.json"
+    if not already_empty:
+        task_file.write_text("{}", encoding="utf-8")
+        receipt.write_text("{}", encoding="utf-8")
+    sync = script_scope_worker.sync_scope_dir
+    parent_calls = 0
+
+    def fail_final(path: Path) -> None:
+        nonlocal parent_calls
+        if path == parent:
+            assert not folder.exists()
+            parent_calls += 1
+            if parent_calls == 1:
+                raise OSError("first parent fsync was interrupted")
+        sync(path)
+
+    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: "gone")
+    monkeypatch.setattr(script_scope_worker, "sync_scope_dir", fail_final)
+    assert not script_scope_settlement._retire_receipt(task_file, {})
+    assert not folder.exists() and parent_calls == 1
+    assert script_scope_settlement._retire_receipt(task_file, {}) and parent_calls == 2
