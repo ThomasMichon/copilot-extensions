@@ -946,17 +946,17 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
 
 
 @pytest.mark.parametrize("ingress", ["predecessor", "successor"])
-@pytest.mark.parametrize("kind", ["tool", "subagent", "before-admission"])
+@pytest.mark.parametrize("kind", ["tool", "subagent", "held-subagent", "before-admission"])
 def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str, kind: str,
 ) -> None:
-    client, store, producer = _setup(tmp_db, cli=True)
+    client, store, producer = _setup(tmp_db, cli=True, backfill=kind == "held-subagent")
     successor = "renamed-producer"
     target = f"/api/v1/live-sessions/{successor}"
     payload = {"session_id": successor, **producer}
     assert client.post("/api/v1/live-sessions", json=payload).is_success
-    child = f"child-{ingress}"
-    if kind == "subagent":
+    child = f"child-{kind}-{ingress}"
+    if kind in {"subagent", "held-subagent"}:
         _send(client, SID, producer, _event("subagent.started", f"{child}-start", 150, agentId=child))
         assert active_live_subagents(SID) == [child]
     _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
@@ -983,9 +983,18 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
         assert committed.wait(5)
         return original_backfill(*args, **kwargs)
 
+    def race_after_hold(*args: Any, **kwargs: Any) -> tuple[int, bool | None]:
+        result = original_backfill(*args, **kwargs)
+        assert result == (0, None)
+        write_fold.set()
+        assert committed.wait(5)
+        return result
+
     monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_before_fold)
     if kind == "before-admission":
         monkeypatch.setattr(live_backfill, "ingest", race_before_admission)
+    elif kind == "held-subagent":
+        monkeypatch.setattr(live_backfill, "ingest", race_after_hold)
     else:
         monkeypatch.setattr(store, "ingest", race_after_translation)
 
@@ -998,7 +1007,7 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
             source = ROOT if ingress == "predecessor" else target
             event = (
                 _event("subagent.completed", f"{child}-stop", 180, agentId=child)
-                if kind == "subagent" else
+                if kind in {"subagent", "held-subagent"} else
                 _event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})
             )
             landed = await api.post(f"{source}/events", json={
@@ -1014,7 +1023,7 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
                 assert idle.is_success and (await api.get(target)).json()["turn_state"] is None
                 return
             assert landed.is_success and landed.json()["session_id"] == successor
-            if kind == "subagent":
+            if kind in {"subagent", "held-subagent"}:
                 assert active_live_subagents(successor) == []
                 return
             assert (await api.get(target)).json()["turn_state"] != "idle"

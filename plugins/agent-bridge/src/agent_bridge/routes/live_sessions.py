@@ -556,18 +556,15 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    admitted: list[dict[str, Any]] | None = None
-    capturing = True
+    admission = _backfill.IngestAdmission()
     def defer() -> None:
-        nonlocal admitted
         if pin is not None:
-            admitted = []
+            admission.held = True
             pin.defer_activity(db, raw, already_seen)
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
                 held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
-        nonlocal admitted
-        if capturing and original == pin and release_id == session_id:
-            admitted = [*(admitted or []), *accepted_events]
+        if admission.capturing and original == pin and release_id == session_id:
+            admission.accepted = accepted_events
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
@@ -580,9 +577,9 @@ async def ingest_live_events(
         request, registration, raw, replay=replay, pin=pin, current=current, observed=observe,
         deferred=defer if pin is not None and ingress_session_id == session_id else None,
     )
-    capturing = False
+    admission.capturing = False
     if pin is not None and not current(pin, session_id):
-        destination = await bf.finish_ingest(db, pin, admitted, raw) if not replay else None
+        destination = await bf.finish_ingest(db, pin, admission, raw, already_seen) if not replay else None
         if destination is None:
             raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
         record_consumption(db, ingress_session_id, raw)

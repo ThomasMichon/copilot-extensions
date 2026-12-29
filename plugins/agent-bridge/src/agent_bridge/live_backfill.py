@@ -77,8 +77,16 @@ class _Batch:
 
 
 @dataclass
+class IngestAdmission:
+    accepted: list[dict[str, Any]] | None = None
+    held: bool = False
+    capturing: bool = True
+
+
+@dataclass
 class _FoldIngress:
     accepted: list[dict[str, Any]] = field(default_factory=list)
+    lifecycle: list[dict[str, Any]] = field(default_factory=list)
     lost_activity: bool = False
 
 
@@ -124,31 +132,35 @@ class HistoryBackfill:
 
     def _stage_ingest(
         self, original: ProducerPin, destination: ProducerPin, events: list[dict[str, Any]],
-        *, lost_activity: bool,
+        *, lifecycle: list[dict[str, Any]], lost_activity: bool,
     ) -> bool:
         with self._lock:
             for ready in self._folds.get(original.session_id, ()):
                 for fold, accumulated in self._fold_events[ready].items():
                     if original in (fold.predecessor, fold.successor) and destination == fold.destination:
                         accumulated.accepted.extend(events)
+                        accumulated.lifecycle.extend(lifecycle)
                         accumulated.lost_activity |= lost_activity
                         return True
         return False
 
     async def finish_ingest(
-        self, db: Any, original: ProducerPin, events: list[dict[str, Any]] | None,
-        raw: list[dict[str, Any]],
+        self, db: Any, original: ProducerPin, admission: IngestAdmission,
+        raw: list[dict[str, Any]], already_seen: frozenset[str],
     ) -> ProducerPin | None:
         from .live_producer_events import ProducerPin
 
         destination = ProducerPin.from_registration(db.get_live_session(original.session_id) or {})
+        admitted = admission.held or admission.accepted is not None
+        accepted = admission.accepted or []
+        lifecycle = [ev for ev in raw if ev.get("id") not in already_seen] if admission.held else accepted
         if destination is None or not self._stage_ingest(
-            original, destination, events or [],
-            lost_activity=events is None and derive_turn_state(raw)[1],
+            original, destination, accepted, lifecycle=lifecycle,
+            lost_activity=not admitted and derive_turn_state(raw)[1],
         ):
             return None
         row = await self.registration_row(db, destination.session_id)
-        return destination if events is not None and destination.matches(row) else None
+        return destination if admitted and destination.matches(row) else None
 
     def complete_fold(self, db: Any, store: Any, fold: ProducerFold, ready: asyncio.Event) -> None:
         from functools import partial
@@ -158,10 +170,10 @@ class HistoryBackfill:
         with self._lock:
             staged = self._fold_events.get(ready, {}).pop(fold, _FoldIngress())
         held, missing = self.rebind_alias(fold, settled=partial(evidence.settle_held, db, pin))
+        if pin.matches(db.get_live_session_exact(pin.session_id)):
+            record_live_subagent_events(pin.session_id, staged.lifecycle)
         evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing or staged.lost_activity,
                               folding=self.folding, in_flight=staged.accepted)
-        if pin.matches(db.get_live_session_exact(pin.session_id)):
-            record_live_subagent_events(pin.session_id, staged.accepted)
 
     def finish_folds(self, ready: asyncio.Event) -> None:
         if ready.is_set():
