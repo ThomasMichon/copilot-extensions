@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:
     from .live_producer_events import ProducerFold, ProducerPin
@@ -71,12 +72,49 @@ class HistoryBackfill:
 
     def __init__(self, started_at: float = GENERATION_STARTED_AT) -> None:
         self.started_at = started_at
-        self.admission = asyncio.Lock()
+        self._registrations: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._folds: dict[str, set[asyncio.Event]] = {}
         self._pending: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
         self._gen: dict[str, int] = {}
         self._held_order = 0
         self._lock = Lock()
+
+    def registration(self, key: str) -> asyncio.Lock:
+        lock = self._registrations.get(key)
+        if lock is None:
+            lock = self._registrations[key] = asyncio.Lock()
+        return lock
+
+    def preparing_fold(self, fold: ProducerFold, ready: asyncio.Event) -> None:
+        # The durable fold is still uncommitted. Publish only the affected IDs.
+        with self._lock:
+            for pin in (fold.predecessor, fold.successor):
+                self._folds.setdefault(pin.session_id, set()).add(ready)
+
+    def finish_folds(self, ready: asyncio.Event) -> None:
+        if ready.is_set():
+            return
+        with self._lock:
+            for sid, pending in list(self._folds.items()):
+                pending.discard(ready)
+                if not pending:
+                    del self._folds[sid]
+        ready.set()
+
+    def folding(self, sid: str) -> bool:
+        with self._lock:
+            return sid in self._folds
+
+    async def registration_row(self, db: Any, sid: str) -> dict[str, Any] | None:
+        while True:
+            row = cast("dict[str, Any] | None", db.get_live_session(sid))
+            with self._lock:
+                pending = self._folds.get(sid, set()) | self._folds.get(row["session_id"] if row else sid, set())
+            if not pending:
+                return row
+            for ready in pending:
+                await ready.wait()
 
     def _bump(self, sid: str) -> None:
         self._gen[sid] = self._gen.get(sid, 0) + 1
@@ -152,7 +190,10 @@ class HistoryBackfill:
     def release_expired(self, store: Any, now: float, worktree_of: Any = lambda sid: None) -> None:
         """Release the held events of every replay that didn't arrive in time."""
         with self._lock:
-            expired = [(sid, p) for sid, p in self._pending.items() if now >= p["deadline"]]
+            expired = [
+                (sid, p) for sid, p in self._pending.items()
+                if now >= p["deadline"] and sid not in self._folds
+            ]
             for sid, _p in expired:
                 self._pending.pop(sid, None)
                 self._done.add(sid)

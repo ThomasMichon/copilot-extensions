@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -120,14 +121,14 @@ class ProducerTurnEvidence:
         self._watermarks[pin.session_id] = (pin, evidence)
         self._watermarks.move_to_end(pin.session_id)
 
-    def _reserve_room(self, db: Database) -> bool:
+    def _reserve_room(self, db: Database, folding: Callable[[str], bool]) -> bool:
         if len(self._watermarks) < _MAX_WATERMARKS:
             return True
         for _ in range(min(_RECLAIM_CHECKS, len(self._watermarks))):
             sid = next(iter(self._watermarks))
             previous = self._watermarks[sid][0]
             row = db.get_live_session(sid)
-            if (
+            if folding(sid) or (
                 row is not None
                 and (row["pid"], row["process_started_at"], row["registered_at"])
                 == previous.parameters()[1:]
@@ -198,12 +199,14 @@ class ProducerTurnEvidence:
         ).rowcount == 1:
             evidence.projection = replace(projection, state=new)
 
-    def note_legacy_open_tool(self, db: Database, pin: ProducerPin) -> None:
+    def note_legacy_open_tool(
+        self, db: Database, pin: ProducerPin, *, folding: Callable[[str], bool],
+    ) -> None:
         with self._lock:
             if not pin.matches(db.get_live_session_exact(pin.session_id)):
                 return
             previous = self._watermarks.get(pin.session_id)
-            if previous is None and not self._reserve_room(db):
+            if previous is None and not self._reserve_room(db, folding):
                 self._record_skip(pin)
                 return
             evidence = (
@@ -226,6 +229,7 @@ class ProducerTurnEvidence:
         accepted_events: list[dict[str, Any]],
         *,
         replay: bool,
+        folding: Callable[[str], bool],
         alias_only: bool = False,
     ) -> None:
         if not accepted_events:
@@ -240,7 +244,7 @@ class ProducerTurnEvidence:
                     if previous[0] == pin
                     else _TurnEvidence()
                 )
-            elif not self._reserve_room(db):
+            elif not self._reserve_room(db, folding):
                 self._record_skip(pin)
                 if not replay and derive_turn_state(accepted_events)[0] is not None:
                     db.execute_write(

@@ -174,11 +174,18 @@ async def register_live_session(
 
 
 async def _register_and_rebind(body: RegisterLiveSessionRequest, request: Request) -> LiveSessionInfo:
-    async with _backfill.backfill(request.app.state).admission:
-        return await _register_inside_admission(body, request)
+    bf = _backfill.backfill(request.app.state)
+    async with bf.registration(body.worktree_id or body.session_id):
+        ready = asyncio.Event()
+        try:
+            return await _register_with_fold_receipt(body, request, bf, ready)
+        finally:
+            bf.finish_folds(ready)
 
 
-async def _register_inside_admission(body: RegisterLiveSessionRequest, request: Request) -> LiveSessionInfo:
+async def _register_with_fold_receipt(
+    body: RegisterLiveSessionRequest, request: Request, bf: _backfill.HistoryBackfill, ready: asyncio.Event,
+) -> LiveSessionInfo:
     from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
     from ..live_producer_events import ProducerFold
@@ -201,7 +208,7 @@ async def _register_inside_admission(body: RegisterLiveSessionRequest, request: 
             process_started_at=body.process_started_at,
             clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
             head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
-            producer_folds=producer_folds,
+            producer_folds=producer_folds, preparing_fold=lambda fold: bf.preparing_fold(fold, ready),
         )
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
@@ -231,11 +238,12 @@ async def _register_inside_admission(body: RegisterLiveSessionRequest, request: 
         for fold in producer_folds:
             if fold.destination.matches(row):
                 store.producer_turn_evidence.rebind_alias(db, fold)
-                _backfill.backfill(request.app.state).rebind_alias(fold)
+                bf.rebind_alias(fold)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
-    _backfill.on_registration(request, row)  # a session that lost its history in a restart replays it
+    bf.finish_folds(ready)
+    _backfill.on_registration(request, row)
     return _to_info(row)
 
 
@@ -523,20 +531,13 @@ async def ingest_live_events(
     below streams to viewers (e.g. Neuron Forge). 404 if ``session_id`` is not a
     registered live session -- representation follows registration.
     """
-    async with _backfill.backfill(request.app.state).admission:
-        return _ingest_inside_admission(session_id, body, request, replay)
-
-
-def _ingest_inside_admission(
-    session_id: str, body: IngestLiveEventsRequest, request: Request, replay: bool,
-) -> IngestLiveEventsResult:
     db = _db(request)
-    ingress_session_id = session_id
-    registration = db.get_live_session(session_id)
+    bf = _backfill.backfill(request.app.state)
+    registration = await bf.registration_row(db, session_id)
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    # A retired id forwards here: ingest, derive and report under the current id,
-    # while receipt consumption preserves the ingress id for retained custody rows.
+    ingress_session_id = session_id
+    # Represent under the current ID; retained receipts keep the ingress ID.
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
@@ -562,7 +563,7 @@ def _ingest_inside_admission(
 
     already_seen = (
         snapshot_seen_ids(store, session_id)
-        | _backfill.backfill(request.app.state).held_event_ids(session_id)
+        | bf.held_event_ids(session_id)
         if not replay
         else frozenset()
     )
@@ -575,7 +576,8 @@ def _ingest_inside_admission(
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
-                db, selected, accepted_events, replay=replay, alias_only=ingress_session_id != session_id,
+                db, selected, accepted_events, replay=replay, folding=bf.folding,
+                alias_only=ingress_session_id != session_id,
             )
 
     ingested, accepted = _backfill.ingest(
@@ -611,7 +613,7 @@ def _ingest_inside_admission(
     ) and log.active_tool_call(include_nested=False) is not None:
         legacy_pin = ProducerPin.from_registration(registration)
         if legacy_pin is not None and ingress_session_id == session_id:
-            store.producer_turn_evidence.note_legacy_open_tool(db, legacy_pin)
+            store.producer_turn_evidence.note_legacy_open_tool(db, legacy_pin, folding=bf.folding)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),
     )

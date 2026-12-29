@@ -21,12 +21,15 @@ POLL_SECONDS = 0.1
 
 
 def _exact(request: Request, session_id: str) -> dict[str, Any]:
-    row = request.app.state.db.get_live_session(session_id)
+    return _require_exact(session_id, request.app.state.db.get_live_session(session_id))
+
+
+def _require_exact(session_id: str, row: dict[str, Any] | None) -> dict[str, Any]:
     if row is None:
         raise HTTPException(404, "live session not found")
     if row["session_id"] != session_id:
         raise HTTPException(409, "question answers require the exact native session id, not an alias")
-    return cast(dict[str, Any], row)
+    return row
 
 
 def _questions(request: Request) -> LiveQuestions:
@@ -51,27 +54,25 @@ async def poll_questions(
     session_id: str, body: QuestionObservation, request: Request,
 ) -> dict[str, Any]:
     """The owning extension publishes current state before claiming only answers."""
-    row = _exact(request, session_id)
+    import asyncio
+    from .. import live_backfill as _backfill
+    from ..live_exact_end_state import claim_live_controls_fenced
+    from ..status_producers import question_snapshot
+
+    db = request.app.state.db
+    row = _require_exact(
+        session_id, await _backfill.backfill(request.app.state).registration_row(db, session_id),
+    )
     if not matches_process(row, body):
         raise HTTPException(409, "native extension incarnation changed")
     try:
         _questions(request).publish(session_id, body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    db = request.app.state.db
     if _questions(request).current(session_id, row) is None:
         raise HTTPException(409, "native registration is not current")
-    from .. import live_backfill as _backfill
-    from ..status_producers import question_snapshot
     question_snapshot(db, session_id, body)
-    async with _backfill.backfill(request.app.state).admission:
-        current = _exact(request, session_id)
-        if not matches_process(current, body):
-            raise HTTPException(409, "native extension incarnation changed")
-        _backfill.on_registration(request, current)
-    import asyncio
-    from ..live_exact_end_state import claim_live_controls_fenced
-
+    _backfill.on_registration(request, row)
     controls = await asyncio.to_thread(
         claim_live_controls_fenced, db, session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
         questions_only=True,

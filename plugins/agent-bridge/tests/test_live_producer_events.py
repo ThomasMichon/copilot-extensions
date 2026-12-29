@@ -312,11 +312,15 @@ def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Data
 def test_event_admission_cannot_discard_successor_evidence_between_commit_and_fold(
     tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(live_producer_events, "_MAX_WATERMARKS", 1)
     client, _store, producer = _setup(tmp_db, cli=True)
     successor = "renamed-producer"
     target = f"/api/v1/live-sessions/{successor}"
     payload = {"session_id": successor, **producer}
     assert client.post("/api/v1/live-sessions", json=payload).is_success
+    assert client.post(
+        "/api/v1/live-sessions", json={"session_id": "observer", **producer},
+    ).is_success
     _send(
         client, successor, producer,
         _event("tool.execution_start", "already-open", 300, data={"toolCallId": "root"}),
@@ -343,12 +347,49 @@ def test_event_admission_cannot_discard_successor_evidence_between_commit_and_fo
                 event = asyncio.create_task(api.post(f"{target}/events", json={
                     "producer": producer, "events": [_event("assistant.idle", "racing-idle", 250)],
                 }))
-                await asyncio.wait([event], timeout=0.1)
+                observer = await asyncio.wait_for(api.post("/api/v1/live-sessions/observer/events", json={
+                    "producer": producer, "events": [_event("assistant.turn_start", "observer", 300)],
+                }), timeout=1)
+                assert observer.is_success and not event.done()
             finally:
                 release.set()
             assert (await fold).is_success and (await event).is_success
             row = (await api.get(target)).json()
             assert (row["turn_state"], row["last_activity_at"]) == ("running", 300)
+
+    asyncio.run(race())
+
+
+def test_unrelated_ingest_continues_during_registration_preparation(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    preparing, release = Event(), Event()
+
+    def pause_before_registration(*args: Any, **kwargs: Any) -> str:
+        preparing.set()
+        assert release.wait(5)
+        return register_live_session_fenced(*args, **kwargs)
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_before_registration)
+
+    async def race() -> None:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            registration = asyncio.create_task(api.post("/api/v1/live-sessions", json={
+                "session_id": "unrelated", **producer,
+            }))
+            try:
+                assert await asyncio.to_thread(preparing.wait, 3)
+                result = await asyncio.wait_for(api.post(f"{ROOT}/events", json={
+                    "producer": producer, "events": [_event("assistant.turn_start", "independent", 200)],
+                }), timeout=1)
+                assert result.is_success
+                assert (await api.get(ROOT)).json()["turn_state"] == "running"
+            finally:
+                release.set()
+                assert (await registration).is_success
 
     asyncio.run(race())
 

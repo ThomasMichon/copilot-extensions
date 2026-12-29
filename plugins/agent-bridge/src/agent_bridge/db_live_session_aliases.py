@@ -259,6 +259,7 @@ def register_live_session_atomic(
     expected_head_session_id: str | None = None,
     head_lookup: Callable[[str], str | None] | None = None,
     producer_folds: list[ProducerFold] | None = None,
+    preparing_fold: Callable[[ProducerFold], None] | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -575,9 +576,12 @@ def register_live_session_atomic(
                     sync_cli_placement_assignment_in_tx(
                         conn, cur_sid, retired_session_id=folded.session_id if folded else None,
                     )
+                    proof = folded.producer if folded else None
+                    if proof is not None and preparing_fold is not None:
+                        preparing_fold(proof)
                     commit(conn, membership=membership_changed)
-                    if producer_folds is not None and folded is not None and folded.producer is not None:
-                        producer_folds.append(folded.producer)
+                    if proof is not None and producer_folds is not None:
+                        producer_folds.append(proof)
                     return "live"
             except Exception:
                 conn.rollback()
