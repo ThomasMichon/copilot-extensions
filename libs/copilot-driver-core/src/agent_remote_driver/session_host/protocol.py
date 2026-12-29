@@ -18,6 +18,7 @@ import contextlib
 import enum
 import struct
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -331,28 +332,30 @@ class ChildWritePump:
         """Return DETACH only after prior writes drain; admit ACK and stop meanwhile."""
         drained = asyncio.create_task(self._queue.join())
         incoming: asyncio.Task[Message | None] | None = None
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = monotonic() + 2.0
         try:
             while not drained.done():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return None
                 incoming = asyncio.create_task(front.channel.receive())
                 done, _ = await asyncio.wait(
-                    (drained, incoming), timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
-                    return_when=asyncio.FIRST_COMPLETED,
+                    (drained, incoming), timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
                 )
-                if not done:
+                if not done or monotonic() >= deadline:
                     return None
                 if incoming not in done:
                     break
                 message = incoming.result()
                 if message is None:
-                    await asyncio.wait((drained,), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+                    await asyncio.wait((drained,), timeout=max(0.0, deadline - monotonic()))
                     break
                 kind, payload = message
                 if kind == MsgType.TERMINATE:
                     return kind
                 if kind == MsgType.ACK:
                     ack(unpack_u64(payload))
-            return MsgType.DETACH if drained.done() else None
+            return MsgType.DETACH if drained.done() and monotonic() < deadline else None
         finally:
             tasks = (drained, incoming) if incoming is not None else (drained,)
             for task in tasks:

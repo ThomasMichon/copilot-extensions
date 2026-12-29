@@ -403,6 +403,46 @@ async def test_same_host_preserves_tcp_order_during_ws_opt_in(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", ["between_reads", "while_receiving"])
+async def test_tcp_detach_rejects_buffered_controls_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, expiry: str,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(protocol, "monotonic", lambda: now[0])
+    buffered: list[protocol.Message] = [
+        (protocol.MsgType.ACK, protocol.pack_u64(1)),
+        (protocol.MsgType.ACK, protocol.pack_u64(2)),
+        (protocol.MsgType.TERMINATE, b""),
+    ]
+    began = asyncio.Event()
+    acked: list[int] = []
+
+    async def receive() -> protocol.Message:
+        if expiry == "while_receiving":
+            now[0] = 102.0
+        return buffered.pop(0)
+
+    def ack(seq: int) -> None:
+        acked.append(seq)
+        now[0] = 102.0
+
+    async def write(_: bytes) -> None:
+        began.set()
+        await asyncio.Future[None]()
+
+    pump = protocol.ChildWritePump(write)
+    front = protocol.Front(SimpleNamespace(receive=receive))
+    try:
+        await pump.submit(b"pending\n")
+        await asyncio.wait_for(began.wait(), 1)
+        assert await pump.settle_detach(front, ack) is None
+        assert acked == ([1] if expiry == "between_reads" else [])
+        assert [kind for kind, _ in buffered] == [protocol.MsgType.ACK, protocol.MsgType.TERMINATE]
+    finally:
+        await pump.close()
+
+
+@pytest.mark.asyncio
 async def test_tcp_can_stop_while_ordered_detach_is_waiting_on_stdin(
     direct: Direct, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
