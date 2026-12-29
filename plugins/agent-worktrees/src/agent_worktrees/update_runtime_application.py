@@ -561,7 +561,9 @@ class PreparedApplication:
                 )
         if not supported:
             raise ValueError("Selected source lacks canonical application installation support")
-        result = subprocess.run(
+        from ._update_parallel import run_cancellable_subprocess
+
+        result = run_cancellable_subprocess(
             [
                 sys.executable,
                 "-I",
@@ -575,14 +577,8 @@ class PreparedApplication:
                 str(self.payload),
                 "--native-inputs",
             ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=600,
-            env=dict(environment),
-            check=False,
+            env=environment,
             **no_window_kwargs(),
         )
         if result.returncode:

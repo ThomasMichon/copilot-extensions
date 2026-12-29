@@ -10,15 +10,18 @@ from typing import TYPE_CHECKING
 from .filtered_state import Checkpoint, Document
 from .repository_contract import RepositoryIdentity
 from .repository_subscriptions import _integer, _page
+from .snapshot_batch_recovery import recovery_capacity_withholds_admission, recovery_slots_remaining
 from .snapshot_batch_state import STATE_FIELD, recovery_owns_cooldown, scope
 
 if TYPE_CHECKING:
     from .repository_projection import RepositoryProjection
 
 PROTOCOL = "agent-pull-requests.display-query/v1"
+_RECOVERY_CAPACITY = "snapshot_recovery_capacity"
 _REASONS = {
     "local-admission-deferred": "local_admission",
     "native-admission-pending": "unsettled_native_admission",
+    "native-admission-recovery-capacity": _RECOVERY_CAPACITY,
     "native-admission-recovery-cooldown": "native_recovery_cooldown",
     "owner-prelaunch-refused": "local_admission",
     "no-query-launched": "pre_send_unclassified",
@@ -72,7 +75,7 @@ class PassiveRepositoryView:
 
     def _coverage(
         self, identity: RepositoryIdentity, row: Document | None, now: int, batches: dict[str, Document],
-        recoveries: Sequence[Document],
+        recoveries: Sequence[Document], recovery_capacity: tuple[int, bool] | None,
     ) -> Document:
         inventory = row["inventory"] if row is not None else {}
         outcome = inventory.get("outcome", "unknown")
@@ -100,7 +103,11 @@ class PassiveRepositoryView:
             retry is not None and retry[:2] == (observed_at, reason) and retry[2] > now
         ) else None
         limit = _REASONS.get(reason, "unclassified") if reason else None
-        admission = batches.get(scope(identity)) if identity.key in self._batch_keys else None
+        selected = identity.key in self._batch_keys
+        admission = batches.get(scope(identity)) if selected else None
+        slots, withheld = recovery_capacity if selected and recovery_capacity is not None else (None, False)
+        if slots is not None and limit == _RECOVERY_CAPACITY:
+            limit, next_time = None, None
         if admission is not None:
             provider_resume = math.ceil(max(admission["primary_until"], admission["secondary_until"]))
             if admission["pending"] is not None:
@@ -109,6 +116,10 @@ class PassiveRepositoryView:
                 recovered = recovery_owns_cooldown(admission, recoveries)
                 limit = "native_recovery_cooldown" if recovered else "provider_throttle"
                 next_time = provider_resume
+        if (admission is not None and admission["pending"] is not None and slots == 0) or (
+            withheld and (admission is None or admission["pending"] is None)
+        ):
+            limit, next_time = _RECOVERY_CAPACITY, None
         complete = outcome == "complete" and self._fresh(observed_at, now) and not pending
         last_success = max(
             (stamp for stamp in (
@@ -132,7 +143,13 @@ class PassiveRepositoryView:
                 )
             ),
             "next_eligible_at": next_time,
+            **({"snapshot_recovery_slots_remaining": slots} if slots is not None else {}),
         }
+
+    def _recovery_capacity(self, state: Document) -> tuple[int, bool] | None:
+        if self.projection.store.stale_pending_cooldown_seconds is None or not state:
+            return None
+        return recovery_slots_remaining(state), recovery_capacity_withholds_admission(state)
 
     def coverage(self, *, expires_at: int, checkpoint: Checkpoint | None) -> list[Document]:
         def summarize(document: Document) -> list[Document]:
@@ -141,8 +158,9 @@ class PassiveRepositoryView:
             batch_state = document.get(STATE_FIELD, {})
             batches = {row["key"]: row for row in batch_state.get("scopes", ())}
             recoveries = batch_state.get("recoveries", ())
+            capacity = self._recovery_capacity(batch_state)
             rows = {RepositoryIdentity.parse(row["identity"]).key: row for row in state["repositories"]}
-            return [self._coverage(identity, rows.get(key), now, batches, recoveries)
+            return [self._coverage(identity, rows.get(key), now, batches, recoveries, capacity)
                     for key, identity in self.projection.identities.items()]
 
         return self.projection.store._review_transaction(
@@ -166,7 +184,10 @@ class PassiveRepositoryView:
             batches = {row["key"]: row for row in batch_state.get("scopes", ())}
             row = next((entry for entry in state["repositories"]
                         if RepositoryIdentity.parse(entry["identity"]).key == key), None)
-            coverage = self._coverage(identity, row, now, batches, batch_state.get("recoveries", ()))
+            coverage = self._coverage(
+                identity, row, now, batches, batch_state.get("recoveries", ()),
+                self._recovery_capacity(batch_state),
+            )
             page = _page(state, identity, after, limit, number, now)
             retained = [pull for pull in page["pulls"] if pull["facts"] is not None]
             complete = coverage["complete"] and not page["more"] and (

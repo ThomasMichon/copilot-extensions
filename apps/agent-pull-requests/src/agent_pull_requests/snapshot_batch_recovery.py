@@ -428,6 +428,18 @@ def read_recovery(
     return found
 
 
+def recovery_slots_remaining(state: Document) -> int:
+    return max(0, MAX_RECOVERIES - len(state.get("recoveries", ())))
+
+
+def recovery_capacity_withholds_admission(state: Document) -> bool:
+    # At full capacity, preserve the existing ability to run one query when
+    # nothing is pending; a stopped-owner archive requires an actual fence.
+    limit = max(1, recovery_slots_remaining(state))
+    scopes = state["scopes"]
+    return len(scopes) >= limit and sum(row["pending"] is not None for row in scopes) >= limit
+
+
 def stale_pending_eligible(
     document: Document, key: str, now: float, *, cooldown_seconds: int,
 ) -> str | None:
@@ -438,7 +450,7 @@ def stale_pending_eligible(
         return None
     if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
         return None
-    if len(state.get("recoveries", [])) >= MAX_RECOVERIES:
+    if not recovery_slots_remaining(state):
         return None
     return str(row["pending"])
 
