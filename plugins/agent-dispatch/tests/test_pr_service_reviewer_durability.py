@@ -1724,4 +1724,171 @@ def test_settle_unsettled_predecessors_resets_out_of_range_after_on_http_400(
         server.close()
 
 
+def test_subscribe_history_gap_updates_persisted_cursor_when_events_page_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When subscribe hits repository_history_gap and re-subscribes with after=None, run_tick() must
+    persist the replacement subscription cursor even when the first events page is empty."""
+    from agent_dispatch.pr_service_client import PRServiceHttpError
+    from agent_dispatch.producers import emitter as emitter_mod
+    from agent_dispatch.producers.pr_service_subscription import load_state, save_state
+
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.acknowledged_seq = 500
+    server.delivered_seq = 500
+    server.events_queue = []
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+        )
+        orig_subscribe = pr_client.subscribe
+
+        def gap_on_old_cursor(target: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("after") == 100:
+                raise PRServiceHttpError(410, "repository_history_gap")
+            return orig_subscribe(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "subscribe", gap_on_old_cursor)
+
+        emitter_id = "gap-empty-src"
+        with emitter_mod.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
+            save_state(
+                state_path,
+                {
+                    "version": 1,
+                    "registration_id": "reg-expired",
+                    "cursor": 100,
+                    "events_cursor": 105,
+                    "expires_at": now - 60,
+                    "last_baseline_at": now,
+                    "steered": {},
+                    "pending_steers": {},
+                    "unsettled_predecessors": [],
+                },
+            )
+
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+        out = run_tick(dispatch, cfg, emitter_id=emitter_id, clock=lambda: float(now), pr_client=pr_client)
+        assert out["events_received"] == 0
+        with emitter_mod.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
+            after_state = load_state(state_path)
+        assert after_state["cursor"] == 500
+        assert "events_cursor" not in after_state
+    finally:
+        server.close()
+
+
+def test_run_tick_http_400_retry_bound_and_second_page_preserves_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 400 recovery must stop after two calls when the after=None retry also fails, and a
+    second-page HTTP 400 must fail closed while preserving the page-1 checkpoint without replaying."""
+    from agent_dispatch.pr_service_client import PRServiceHttpError
+    from agent_dispatch.producers import emitter as emitter_mod
+    from agent_dispatch.producers.pr_service_subscription import load_state, save_state
+
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.acknowledged_seq = 100
+    server.delivered_seq = 100
+    server.events_page_size = 1
+    server.events_queue = [
+        {"sequence": 101, "event_id": "evt-101", "number": 42, "kind": "pr_opened"},
+        {"sequence": 102, "event_id": "evt-102", "number": 42, "kind": "pr_updated"},
+    ]
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+        )
+        dispatch = _MiniDispatchClient()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "subscription_ttl_seconds": 14400,
+        }
+
+        # 1. Both persisted events_cursor and the after=None retry return HTTP 400 -> stops after exactly 2 calls.
+        emitter_retry = "retry-bound-src"
+        with emitter_mod.locked_receipts_path(emitter_retry, name="pr-service-state.json") as state_path:
+            save_state(
+                state_path,
+                {
+                    "version": 1,
+                    "registration_id": "reg-active",
+                    "cursor": 100,
+                    "events_cursor": 999,
+                    "expires_at": now + 86400,
+                    "last_baseline_at": now,
+                    "steered": {},
+                    "pending_steers": {},
+                    "unsettled_predecessors": [],
+                },
+            )
+        seen_afters: list[int | None] = []
+
+        def always_400(target: str, **kwargs: Any) -> dict[str, Any]:
+            seen_afters.append(kwargs.get("after"))
+            raise PRServiceHttpError(400, "invalid_repository_request")
+
+        orig_events = pr_client.events
+        monkeypatch.setattr(pr_client, "events", always_400)
+        with pytest.raises(PRServiceHttpError, match="invalid_repository_request"):
+            run_tick(dispatch, cfg, emitter_id=emitter_retry, clock=lambda: float(now), pr_client=pr_client)
+        assert seen_afters == [999, None]
+        with emitter_mod.locked_receipts_path(emitter_retry, name="pr-service-state.json") as state_path:
+            st_retry = load_state(state_path)
+        assert "events_cursor" not in st_retry
+
+        # 2. Page 1 succeeds (checkpoints events_cursor=101, unacked_event_id=evt-101), page 2 raises HTTP 400 ->
+        #    MUST fail closed immediately without retrying from after=None, preserving checkpoint 101!
+        emitter_p2 = "second-page-400-src"
+        with emitter_mod.locked_receipts_path(emitter_p2, name="pr-service-state.json") as state_path:
+            save_state(
+                state_path,
+                {
+                    "version": 1,
+                    "registration_id": "reg-p2",
+                    "cursor": 100,
+                    "expires_at": now + 86400,
+                    "last_baseline_at": now,
+                    "steered": {},
+                    "pending_steers": {},
+                    "unsettled_predecessors": [],
+                },
+            )
+        p2_afters: list[int | None] = []
+
+        def fail_page_2(target: str, **kwargs: Any) -> dict[str, Any]:
+            after = kwargs.get("after")
+            p2_afters.append(after)
+            if after == 101:
+                raise PRServiceHttpError(400, "invalid_repository_request")
+            return orig_events(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "events", fail_page_2)
+        with pytest.raises(PRServiceHttpError, match="invalid_repository_request"):
+            run_tick(dispatch, cfg, emitter_id=emitter_p2, clock=lambda: float(now), pr_client=pr_client)
+        assert p2_afters == [None, 101]
+        with emitter_mod.locked_receipts_path(emitter_p2, name="pr-service-state.json") as state_path:
+            st_p2 = load_state(state_path)
+        assert st_p2["events_cursor"] == 101
+        assert st_p2["unacked_event_id"] == "evt-101"
+    finally:
+        server.close()
+
+
 
