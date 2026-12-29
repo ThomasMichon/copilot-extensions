@@ -60,6 +60,8 @@ from .supervisor import (
 )
 from .worktree_adapter import (
     WorkspaceAdapterError,
+    WorkspaceCreationPendingError,
+    WorkspaceCreationTerminalError,
     WorktreesWorkspaceAuthority,
 )
 
@@ -94,6 +96,8 @@ __all__ = [
     "WakeOrUpdateOutcome",
     "WorkspaceAdapterError",
     "WorkspaceAuthority",
+    "WorkspaceCreationPendingError",
+    "WorkspaceCreationTerminalError",
     "WorktreesWorkspaceAuthority",
     "build_authorization_header",
     "can_run_local_headless_lane_v2",

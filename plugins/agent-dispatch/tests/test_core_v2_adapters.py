@@ -881,3 +881,176 @@ def test_worktree_default_runner_terminates_descendant_tree_on_timeout(tmp_path:
             time.sleep(0.05)
         assert not alive, f"grandchild PID {grandchild_pid} survived runner timeout!"
 
+
+def test_worktrees_workspace_authority_creation_timeout_and_pending_vs_terminal_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """ensure_workspace uses the extended create timeout, reconciles rc=3 pending creations via
+    --reconcile-pending, distinguishes pending from terminal, and supervisor handles both cleanly."""
+    from agent_dispatch.core_v2 import (
+        SupervisorV2,
+        TaskStoreV2,
+        WorkspaceCreationPendingError,
+        WorkspaceCreationTerminalError,
+    )
+    from agent_dispatch.core_v2.worktree_adapter import _CREATE_TIMEOUT_S, _DEFAULT_TIMEOUT_S
+
+    seen_calls: list[tuple[list[str], float]] = []
+    mode = {"behavior": "reconcile_complete"}
+
+    def _runner(argv: Sequence[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        seen_calls.append((cmd, timeout_s))
+        if "repos" in cmd and "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"repos": [{"name": "my-proj", "remote": "https://github.com/org/repo.git"}]}),
+                "",
+            )
+        if "create" in cmd and "--reconcile-pending" not in cmd:
+            if mode["behavior"] == "direct_terminal":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({
+                        "error": "The original allocation is permanently terminal",
+                        "creation": {"version": 1, "status": "terminal", "repeat_new": False},
+                        "worktree": {"id": "wt-dead-1"},
+                    }),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                3,
+                json.dumps({
+                    "error": "Creation is pending or interrupted; reconcile the original allocation, never create again",
+                    "creation": {"version": 1, "status": "pending", "repeat_new": False},
+                    "worktree": {"id": "wt-orig-1", "path": str(tmp_path / "wt-orig-1")},
+                }),
+                "",
+            )
+        if "create" in cmd and "--reconcile-pending" in cmd:
+            if mode["behavior"] == "reconcile_complete":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "worktree": {"id": "wt-orig-1", "path": str(tmp_path / "wt-orig-1")},
+                        "creation": {"version": 1, "status": "complete", "replayed": True, "reconciled": True},
+                    }),
+                    "",
+                )
+            if mode["behavior"] == "reconcile_terminal":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({
+                        "error": "The original allocation was removed or retired",
+                        "creation": {"version": 1, "status": "terminal", "repeat_new": False},
+                        "worktree": {"id": "wt-orig-1"},
+                    }),
+                    "",
+                )
+            if mode["behavior"] == "reconcile_still_pending":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    3,
+                    json.dumps({
+                        "error": "Original creation is still active; wait before reconciling",
+                        "creation": {"version": 1, "status": "pending", "repeat_new": False},
+                        "worktree": {"id": "wt-orig-1"},
+                    }),
+                    "",
+                )
+        if "finalize" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"success": True, "status": "finalized"}), ""
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+    auth = WorktreesWorkspaceAuthority(launch_prefix=["agent-worktrees"], runner=_runner)
+
+    # 1. Create uses _CREATE_TIMEOUT_S (180s > 60s), while repos list / reconcile use _DEFAULT_TIMEOUT_S (60s),
+    #    and rc=3 pending reconciles cleanly to the original wt-orig-1 identity!
+    wt_id = auth.ensure_workspace(repo="org/repo", task_id="t1", dedup_key="dk-orig")
+    assert wt_id == "wt-orig-1"
+    assert auth.resolve_workspace_path("wt-orig-1", repo="org/repo") == str(tmp_path / "wt-orig-1")
+    create_timeouts = [t for cmd, t in seen_calls if "create" in cmd and "--reconcile-pending" not in cmd]
+    reconcile_timeouts = [t for cmd, t in seen_calls if "--reconcile-pending" in cmd]
+    assert create_timeouts == [_CREATE_TIMEOUT_S] and _CREATE_TIMEOUT_S > _DEFAULT_TIMEOUT_S
+    assert reconcile_timeouts == [_DEFAULT_TIMEOUT_S]
+
+    # 2. Still-pending raises WorkspaceCreationPendingError preserving worktree_id.
+    mode["behavior"] = "reconcile_still_pending"
+    with pytest.raises(WorkspaceCreationPendingError) as pend_err:
+        auth.ensure_workspace(repo="org/repo", task_id="t2", dedup_key="dk-pend")
+    assert pend_err.value.worktree_id == "wt-orig-1"
+    assert pend_err.value.creation_status == "pending"
+
+    # 3. Terminal (both direct and reconciled) raises WorkspaceCreationTerminalError preserving worktree_id.
+    mode["behavior"] = "reconcile_terminal"
+    with pytest.raises(WorkspaceCreationTerminalError) as term_err:
+        auth.ensure_workspace(repo="org/repo", task_id="t3", dedup_key="dk-term-rec")
+    assert term_err.value.worktree_id == "wt-orig-1"
+    assert term_err.value.creation_status == "terminal"
+
+    mode["behavior"] = "direct_terminal"
+    with pytest.raises(WorkspaceCreationTerminalError) as direct_term_err:
+        auth.ensure_workspace(repo="org/repo", task_id="t4", dedup_key="dk-term-dir")
+    assert direct_term_err.value.worktree_id == "wt-dead-1"
+
+    # 4. release_workspace_by_dedup_key resolves reconciled worktree, finalizes it, and returns True on terminal.
+    mode["behavior"] = "reconcile_complete"
+    assert auth.release_workspace_by_dedup_key("dk-orig", task_id="t1", repo="org/repo") is True
+    mode["behavior"] = "reconcile_terminal"
+    assert auth.release_workspace_by_dedup_key("dk-term-rec", task_id="t3", repo="org/repo") is True
+    mode["behavior"] = "reconcile_still_pending"
+    assert auth.release_workspace_by_dedup_key("dk-pend", task_id="t2", repo="org/repo") is False
+
+    # 5. SupervisorV2 distinguishes pending (preserves dedup_key without prematurely setting pending_worktree_id)
+    #    from terminal (immediately reclaims without enqueuing futile workspace-key cleanup).
+    store = TaskStoreV2(tmp_path / "sup_ws.db")
+    tok = "sup-tok"
+    bstate = _MiniBridgeState(tok)
+    bserver, burl = _start_mini_bridge(bstate)
+    try:
+        sup = SupervisorV2(
+            store=store,
+            bridge=HttpKeyedBridgeClient(base_url=burl, token=tok, timeout_s=5.0),
+            workspaces=auth,
+            supervisor_id="sup-ws",
+            repo="org/repo",
+            target="worker-a",
+            max_concurrent=1,
+            max_attempts=3,
+        )
+        t_pend = store.create_task(repo="org/repo", prompt="pending test", now=100.0).task
+        mode["behavior"] = "reconcile_still_pending"
+        rep1 = sup.run_cycle(now=100.0)
+        assert rep1.dispatched == []
+        row_p = store.get_task(t_pend.id)
+        assert row_p is not None and row_p.status is TaskStatusV2.QUEUED
+        assert row_p.pending_dedup_key is not None
+        assert row_p.pending_worktree_id is None
+
+        # Next cycle after original allocation finishes reconciling -> dispatches using wt-orig-1!
+        mode["behavior"] = "reconcile_complete"
+        rep2 = sup.run_cycle(now=200.0)
+        assert rep2.dispatched == [t_pend.id]
+        att = store.active_attachment(t_pend.id)
+        assert att is not None and att.worktree_id == "wt-orig-1"
+        store.complete_task(t_pend.id, worker="sup-ws", now=210.0)
+        sup.run_cycle(now=215.0)
+
+        # Terminal creation -> immediately reclaimed with no workspace-key cleanup queued!
+        t_term = store.create_task(repo="org/repo", prompt="terminal test", now=300.0).task
+        mode["behavior"] = "direct_terminal"
+        rep3 = sup.run_cycle(now=300.0)
+        assert rep3.timed_out_rounds == [t_term.id]
+        assert store.list_workspace_key_cleanups(repo="org/repo") == []
+    finally:
+        store.close()
+        bserver.shutdown()
+        bserver.server_close()
+

@@ -577,3 +577,120 @@ def test_native_fresh_owner_cli_replay_survives_process_restart(tmp_path: Path) 
     )
     assert record.repo == "fixture"
     assert record.sessions == []
+
+
+@pytest.mark.guard
+def test_reconcile_pending_recovers_durable_interrupted_creation_without_reallocating(
+    allocation: Allocation,
+) -> None:
+    """Interrupted creation whose checkout & tracking YAML exist reconciles to complete with original identity."""
+    config, facts, allocate, calls, _ = allocation
+
+    def interrupted_after_record(reserve: Reserve) -> NoReturn:
+        allocate(reserve)
+        raise OSError("caller timed out before completion commit")
+
+    with pytest.raises(OSError, match="timed out"):
+        requests.create(config, "logical:interrupted", facts, interrupted_after_record)
+    assert len(calls) == 1
+
+    # Ordinary create still reports pending (preserving existing contract).
+    with pytest.raises(requests.CreationRequestFailure) as pending_exc:
+        requests.create(config, "logical:interrupted", facts, allocate)
+    assert pending_exc.value.status == "pending"
+    assert pending_exc.value.worktree == calls[0]
+
+    # Explicit owner-native reconcile promotes the exact original allocation to complete without reallocating.
+    reconciled = requests.reconcile_pending(config, "logical:interrupted", facts)
+    assert reconciled["worktree"] == calls[0]
+    assert reconciled["creation"]["status"] == "complete"
+    assert reconciled["creation"]["replayed"] is True
+    assert reconciled["creation"]["reconciled"] is True
+    assert len(calls) == 1
+
+    # Subsequent ordinary create replays the now-complete journal entry cleanly.
+    replayed = requests.create(config, "logical:interrupted", facts, allocate)
+    assert replayed["worktree"] == calls[0]
+    assert replayed["creation"]["replayed"] is True
+    assert len(calls) == 1
+
+
+@pytest.mark.guard
+def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detects_terminal(
+    allocation: Allocation,
+) -> None:
+    """reconcile_pending never takes over a live creator, never infers terminal from absent paths,
+    and transitions authoritatively finalized records to terminal."""
+    config, facts, allocate, calls, records = allocation
+    entered, release = Event(), Event()
+
+    def live_creator(reserve: Reserve) -> dict[str, Any]:
+        out = allocate(reserve)
+        entered.set()
+        assert release.wait(5)
+        return out
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(requests.create, config, "logical:live", facts, live_creator)
+        assert entered.wait(5)
+        try:
+            with pytest.raises(requests.CreationRequestFailure) as live_exc:
+                requests.reconcile_pending(config, "logical:live", facts)
+            assert live_exc.value.status == "pending"
+        finally:
+            release.set()
+        assert fut.result()["creation"]["status"] == "complete"
+    assert len(calls) == 1
+
+    # Interrupted before reserving identity -> explicit pending uncertainty (never terminal or reallocated).
+    def crash_before_reserve(_reserve: Reserve) -> NoReturn:
+        raise BaseException("simulated kill before reserve")
+
+    with pytest.raises(BaseException, match="simulated kill"):
+        requests.create(config, "logical:no-id", facts, crash_before_reserve)
+    with pytest.raises(requests.CreationRequestFailure) as no_id_exc:
+        requests.reconcile_pending(config, "logical:no-id", facts)
+    assert no_id_exc.value.status == "pending"
+    assert no_id_exc.value.worktree is None
+
+    # Interrupted after reserving identity but before tracking YAML exists -> explicit pending uncertainty.
+    def crash_before_record(reserve: Reserve) -> NoReturn:
+        reserve({
+            "id": "no-yaml-1",
+            "repo": "worker",
+            "path": str(records.parent / "missing-checkout"),
+            "branch": "worktree/no-yaml-1",
+        })
+        raise BaseException("simulated kill before yaml")
+
+    with pytest.raises(BaseException, match="simulated kill"):
+        requests.create(config, "logical:no-yaml", facts, crash_before_record)
+    with pytest.raises(requests.CreationRequestFailure) as no_yaml_exc:
+        requests.reconcile_pending(config, "logical:no-yaml", facts)
+    assert no_yaml_exc.value.status == "pending"
+    assert no_yaml_exc.value.worktree is not None and no_yaml_exc.value.worktree["id"] == "no-yaml-1"
+
+    # Interrupted after record written, then authoritatively finalized -> transitions to terminal.
+    def interrupt_then_finalize(reserve: Reserve) -> NoReturn:
+        allocate(reserve)
+        raise OSError("lost completion")
+
+    with pytest.raises(OSError, match="lost completion"):
+        requests.create(config, "logical:term", facts, interrupt_then_finalize)
+    term_wt = calls[-1]
+    term_path = records / f"{term_wt['id']}.yaml"
+    term_rec = tracking.load_record(term_path)
+    term_rec.status = "finalized"
+    tracking.save_record(term_rec, term_path)
+    with pytest.raises(requests.CreationRequestFailure) as term_exc:
+        requests.reconcile_pending(config, "logical:term", facts)
+    assert term_exc.value.status == "terminal"
+    assert term_exc.value.worktree == term_wt
+
+    # Changed facts -> conflict; unknown key -> not_found.
+    with pytest.raises(requests.CreationRequestFailure) as conflict_exc:
+        requests.reconcile_pending(config, "logical:no-yaml", {**facts, "extra": "changed"})
+    assert conflict_exc.value.status == "conflict"
+    with pytest.raises(requests.CreationRequestFailure) as missing_exc:
+        requests.reconcile_pending(config, "logical:never-existed", facts)
+    assert missing_exc.value.status == "not_found"

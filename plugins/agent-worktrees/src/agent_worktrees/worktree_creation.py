@@ -481,6 +481,7 @@ def _create_worktree_core(
     allocation: tuple[str, str] | None = None,
     admitted_allocation: AdmittedAllocation | None = None,
     creation_key: str | None = None,
+    reconcile_pending: bool = False,
     creation_intent: CreationIntent | None = None,
     identity_mode: IdentityMode = "legacy",
     build_launch_plan: bool = True,
@@ -579,6 +580,14 @@ def _create_worktree_core(
             facts = {**facts, "model_selection": seed_facts}
         options["sparse_paths"] = None
         options["sparse_mode"] = None
+        if reconcile_pending:
+            return creation_requests.reconcile_pending(
+                config, creation_key, facts,
+                validate_record=lambda record: require_record_mutation(record, config),
+                validate_replay=lambda record, receipt: creation_replay.require_completed_record(
+                    record, config, receipt,
+                ),
+            )
         return creation_requests.create(
             config, creation_key, facts,
             lambda reserve: _create_worktree_core(

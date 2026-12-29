@@ -222,6 +222,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "launch that bypasses embody, will not deliver it.",
     )
     session_model_state.add_model_args(p)
+    p.add_argument("--reconcile-pending", action="store_true", help="Inspect/reconcile an interrupted --creation-key without creating a replacement")
     p.add_argument("--json", action="store_true", help="JSON output mode (stdout is JSON only)")
 
     p = sub.add_parser(
@@ -494,7 +495,7 @@ def cmd_create(args: argparse.Namespace) -> int:
                     no_pair=getattr(args, "no_pair", False),
                     pending_seed=getattr(args, "seed", None),
                     **({"copilot_args": _seed_args} if (_seed_args := session_model_state.cli_args_from_namespace(args)) else {}),
-                    creation_key=getattr(args, "creation_key", None),
+                    creation_key=getattr(args, "creation_key", None), reconcile_pending=bool(getattr(args, "reconcile_pending", False)),
                     build_launch_plan=False,
                     identity_mode="tuple-v1",
                 )
