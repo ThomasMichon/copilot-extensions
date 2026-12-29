@@ -235,3 +235,17 @@ def open_file(path: PathInput, create: bool = False) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
+    """Write redacted caller evidence, keeping only complete lines in the stderr tail."""
+    if not tail:
+        with os.fdopen(open_file(path, create=True), "w", encoding="utf-8") as handle:
+            handle.write(text[:4096] + "\n")
+        return
+    data = (text + "\n").encode("utf-8")
+    if len(data) > 4096:
+        # Include the preceding byte so a line starting exactly at the budget is kept.
+        data = data[-4097:].partition(b"\n")[2]
+    with os.fdopen(open_file(path, create=True), "wb") as handle:
+        handle.write(data)

@@ -25,6 +25,7 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Protoco
 class _FileAccess(Protocol):
     def open_file(self, path: Path, create: bool = False) -> int: ...
     def private_directory(self, path: Path, create: bool = False) -> Path: ...
+    def write_caller_stderr(self, path: Path, text: str, *, tail: bool) -> None: ...
 
 
 _FILES: _FileAccess | None = None
@@ -340,8 +341,7 @@ def _caller_output(directory: Path, prefix: Mapping[str, bytes], *, failed: bool
         records.feed(data.decode("utf-8", errors="replace"))
         records.finish()
         name = "caller-stderr-tail.log" if tail else "caller-stderr.log"
-        with os.fdopen(files().open_file(directory / name, create=True), "w", encoding="utf-8") as handle:
-            handle.write("\n".join(lines)[:4096] + "\n")
+        files().write_caller_stderr(directory / name, "\n".join(lines), tail=tail)
         result["stderr_tail_log" if tail else "stderr_log"] = name
     return result
 

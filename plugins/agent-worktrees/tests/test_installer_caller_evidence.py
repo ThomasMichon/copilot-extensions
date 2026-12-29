@@ -114,6 +114,29 @@ def test_module_failure_retains_complete_terminal_stderr_after_noisy_prefix(
         assert not (directory / "caller-stderr-tail.log").exists()
 
 
+@pytest.mark.parametrize("line", [b".\n", "é\n".encode("utf-8")])
+def test_module_failure_trims_redacted_stderr_tail_from_the_start(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    line: bytes,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({line!r} * 3000 + b'failed\\n'); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert result.rc == 1
+    assert result.diagnostics is not None
+    caller = result.diagnostics["caller_output"]
+    directory = Path(result.diagnostics["directory"])
+    tail = (directory / caller["stderr_tail_log"]).read_bytes()
+    assert len(tail) <= 4096
+    assert tail.endswith(b"failed\n")
+    assert set(tail.decode("utf-8").splitlines()) == {line.decode("utf-8").strip(), "failed"}
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
 @pytest.mark.parametrize("require_tree_exit", [False, True])
 def test_receiptless_relay_exit_does_not_invent_an_installer_exit(
