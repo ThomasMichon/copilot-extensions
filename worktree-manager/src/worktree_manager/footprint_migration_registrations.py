@@ -331,6 +331,7 @@ class Registrations:
         sides comes back when it is selected again. A failure re-enables what
         this call disabled before raising, so nothing is left half held.
         """
+        self._finalize_named_publications()
         held = read_ledger(self.home)
         done: list[tuple[Registration, dict[str, Any] | None]] = []
         try:
@@ -376,6 +377,7 @@ class Registrations:
         then re-enables the held ones belonging to ``selected``. Returns the result
         and the registrations that could not be re-enabled, which stay held.
         """
+        self._finalize_named_publications()
         held = read_ledger(self.home)
         matched = self._matched()
         result: dict[str, Any] = {"held": [], "enabled": [], "missing": [], "changed": []}
@@ -407,3 +409,11 @@ class Registrations:
                 held.pop(key)
         _write_ledger(self.home, held)
         return result, errors
+
+    def _finalize_named_publications(self) -> None:
+        if isinstance(self.backend, backends.SystemdBackend):
+            from .footprint_named_supervisor_autostart import (
+                finalize_visible_before_registration_handoff,
+            )
+
+            finalize_visible_before_registration_handoff(self.home, self.backend)

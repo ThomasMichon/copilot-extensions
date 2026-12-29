@@ -6,6 +6,8 @@ because their native process is alive.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import hashlib
 import inspect
 import json
@@ -29,6 +31,7 @@ PROFILE_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE"
 GENERATION_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION"
 CAPABILITY = "classic-completed-cycle-v1"
 HANDOFF_GRACE_SECONDS = 10.0
+RESTART_NATIVE_LANE: ContextVar[bool] = ContextVar("source_systemd_restart_native_lane", default=False)
 
 
 def classic_arguments(environment: dict[str, str]) -> list[str]:
@@ -101,8 +104,8 @@ def require_selected_runtime(root: Path) -> None:
         raise RuntimeError("classic readiness requires its physical selected runtime")
 
 
-class LaneSuperseded(KeyboardInterrupt):
-    """Leave the classic loop at a cycle boundary, without touching workers."""
+class LaneSuperseded(BaseException):
+    """Unwind a classic lane without treating the stop as an interrupt or cycle failure."""
 
 
 class LaneStatus:
@@ -302,7 +305,8 @@ def serve_classic(
                     on_cycle_failure=status.fail,
                 )
         except LaneSuperseded:
-            pass
+            if RESTART_NATIVE_LANE.get():
+                raise
 
 
 def observation(root: Path, profile: Path, arguments: list[str]) -> dict[str, Any] | None:
