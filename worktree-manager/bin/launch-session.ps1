@@ -1320,6 +1320,28 @@ if ($plan.action -eq 'none') {
     exit ([int]($plan.exit_code))
 }
 
+# Stamp the console/tab title when running directly in a top-level terminal tab
+# (never inside an existing tmux/psmux pane) so the worktree stays identifiable
+# if Copilot displays a form over the CWD line or the mux status bar is absent.
+if (-not $env:TMUX -and $plan.action -ne 'refresh') {
+    $rawTitle = if (-not [string]::IsNullOrWhiteSpace([string]$plan.tab_title)) {
+        [string]$plan.tab_title
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$plan.worktree_id)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:LaunchProject)) {
+            "$($script:LaunchProject):$($plan.worktree_id)"
+        } else {
+            [string]$plan.worktree_id
+        }
+    } else {
+        ''
+    }
+    $cleanTitle = ($rawTitle -replace '[\x00-\x1f\x7f]+', ' ').Trim()
+    if ($cleanTitle.Length -gt 120) { $cleanTitle = $cleanTitle.Substring(0, 120) }
+    if ($cleanTitle) {
+        try { $Host.UI.RawUI.WindowTitle = $cleanTitle } catch {}
+    }
+}
+
 # ── Remote machine handoff via SSH ───────────────────────────────────────
 if ($plan.action -eq 'remote') {
     $sshAlias = $plan.ssh_alias

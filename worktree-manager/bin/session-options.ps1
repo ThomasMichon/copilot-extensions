@@ -49,6 +49,7 @@ function Set-AwPsmuxSessionOptions {
     # scroll-enter-copy-mode off: wheel scrolls the inner app, not copy-mode.
     # pwsh-mouse-selection off: let the terminal emulator handle text selection.
     $opts = @(
+        @('status',                       'on'),
         @('status-interval',              '15'),
         @('status-left-length',           '100'),
         @('status-left',                  '#{@aw_ctx} '),

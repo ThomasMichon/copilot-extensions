@@ -32,7 +32,7 @@ _KEYBINDS_PS = _BIN / "apply-mux-keybinds.ps1"
 _LAUNCHER_PS = _BIN / "launch-session.ps1"
 
 
-def test_terminal_scripts_exist():
+def test_terminal_scripts_exist() -> None:
     assert _SESSION_OPTS.is_file(), "per-session options script must ship"
     assert _KEYBINDS.is_file(), "opt-in keybind script must ship"
     # The legacy global config must be gone.
@@ -40,7 +40,7 @@ def test_terminal_scripts_exist():
     assert not (_BIN / "psmux.conf").exists(), "global psmux.conf must not ship"
 
 
-def test_session_options_are_session_scoped():
+def test_session_options_are_session_scoped() -> None:
     text = _SESSION_OPTS.read_text(encoding="utf-8")
     assert "aw_apply_tmux_session_options" in text
     # Per-session: every `tmux set` targets a session (-t), never a global -g.
@@ -55,7 +55,7 @@ def test_session_options_are_session_scoped():
         assert " -g " not in ln, f"option must not be global: {ln}"
 
 
-def test_keybind_script_holds_only_server_global_bits():
+def test_keybind_script_holds_only_server_global_bits() -> None:
     text = _KEYBINDS.read_text(encoding="utf-8")
     # The things that cannot be session-scoped live here, and only here.
     assert "escape-time" in text
@@ -70,7 +70,7 @@ def test_keybind_script_holds_only_server_global_bits():
     assert not any("unbind-key" in ln for ln in code)
 
 
-def test_keybind_script_persists_managed_block():
+def test_keybind_script_persists_managed_block() -> None:
     text = _KEYBINDS.read_text(encoding="utf-8")
     # The opt-in script (and ONLY it) may touch ~/.tmux.conf, via a marked,
     # idempotently-replaceable managed block so it survives server restarts.
@@ -79,7 +79,7 @@ def test_keybind_script_persists_managed_block():
     assert "--no-persist" in text  # escape hatch: tune running server only
 
 
-def test_launcher_applies_session_options():
+def test_launcher_applies_session_options() -> None:
     text = _LAUNCHER.read_text(encoding="utf-8")
     assert "session-options.sh" in text, "launcher must source the options script"
     assert "aw_apply_tmux_session_options" in text or "_aw_apply_session_opts" in text
@@ -88,7 +88,7 @@ def test_launcher_applies_session_options():
 # --- Status bar reads precomputed @vars, not the CLI on the render path ---
 
 
-def test_status_bar_reads_at_vars_not_cli():
+def test_status_bar_reads_at_vars_not_cli() -> None:
     """The bar must reference precomputed #{@aw_ctx}/#{@aw_seg} session options,
     never invoke the heavy Python CLI (or a cache-file cat) on the render path."""
     text = _SESSION_OPTS.read_text(encoding="utf-8")
@@ -100,7 +100,7 @@ def test_status_bar_reads_at_vars_not_cli():
     assert "#(cat " not in text, "the cache-file reader is retired"
 
 
-def test_launcher_registers_managed_mux_sessions_instead_of_spawning_status_updater():
+def test_launcher_registers_managed_mux_sessions_instead_of_spawning_status_updater() -> None:
     text = _LAUNCHER.read_text(encoding="utf-8")
     assert "_aw_publish_managed_mux_live" in text
     assert 'aw_manager_callback "$wm_root" register' in text
@@ -108,7 +108,7 @@ def test_launcher_registers_managed_mux_sessions_instead_of_spawning_status_upda
     assert 'aw_apply_tmux_session_options "$1" "${WORKTREE_ID:-}"' in text
 
 
-def test_status_writer_retired():
+def test_status_writer_retired() -> None:
     assert not (_BIN / "status-writer.sh").exists(), (
         "the bash status-writer is superseded by the common status-updater"
     )
@@ -117,7 +117,7 @@ def test_status_writer_retired():
 # --- psmux (Windows) decoupling: the same invariants, ported to PowerShell ---
 
 
-def test_psmux_session_options_are_session_scoped():
+def test_psmux_session_options_are_session_scoped() -> None:
     text = _SESSION_OPTS_PS.read_text(encoding="utf-8")
     assert "Set-AwPsmuxSessionOptions" in text
     # Per-session: psmux options are stamped with `set-option -t <session>`.
@@ -136,7 +136,7 @@ def test_psmux_session_options_are_session_scoped():
     assert not any("prefix" in ln for ln in code)
 
 
-def test_psmux_keybind_script_holds_only_server_global_bits():
+def test_psmux_keybind_script_holds_only_server_global_bits() -> None:
     text = _KEYBINDS_PS.read_text(encoding="utf-8")
     # The things that cannot be session-scoped live here, and only here.
     assert "unbind-key -a -T root" in text
@@ -147,7 +147,7 @@ def test_psmux_keybind_script_holds_only_server_global_bits():
     assert "NoPersist" in text
 
 
-def test_psmux_keybind_trailing_blank_trim_never_infinite_loops_on_a_single_line():
+def test_psmux_keybind_trailing_blank_trim_never_infinite_loops_on_a_single_line() -> None:
     """``Persist-Block``'s trailing-blank-line trim used
     ``$lines[0..($lines.Count - 2)]`` unconditionally. When exactly one
     trailing blank line remains (``$lines.Count -eq 1``), PowerShell's
@@ -162,7 +162,52 @@ def test_psmux_keybind_trailing_blank_trim_never_infinite_loops_on_a_single_line
     )
 
 
-def test_psmux_launcher_applies_session_options():
+def test_psmux_launcher_applies_session_options() -> None:
     text = _LAUNCHER_PS.read_text(encoding="utf-8")
     assert "session-options.ps1" in text, "launcher must dot-source the options script"
     assert "Set-AwPsmuxSessionOptions" in text or "Set-AwSessionOptionsSafe" in text
+    assert "WindowTitle" in text, "launcher must stamp top-level console/tab title"
+
+
+def test_session_options_re_enable_status_bar_per_session() -> None:
+    sh_text = _SESSION_OPTS.read_text(encoding="utf-8")
+    assert 'tmux set -t "$sess" status on' in sh_text
+    ps_text = _SESSION_OPTS_PS.read_text(encoding="utf-8")
+    assert "@('status'," in ps_text and "'on')" in ps_text
+
+
+def test_session_options_ps1_enables_status_on_at_runtime(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    pwsh = shutil.which("pwsh.exe") or shutil.which("pwsh")
+    if not pwsh:
+        return
+    log_file = tmp_path / "psmux-status.log"
+    fake_mux = tmp_path / "fake-psmux.cmd"
+    fake_mux.write_text(
+        f'@echo off\r\necho %*>>"{log_file}"\r\nexit /b 0\r\n',
+        encoding="utf-8",
+    )
+    runner = tmp_path / "run.ps1"
+    runner.write_text(
+        f"$script:AwPsmuxBin = '{fake_mux}'\n"
+        f". '{_SESSION_OPTS_PS}'\n"
+        "Set-AwPsmuxSessionOptions 'wt-ident-check'\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(runner)],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("set-option -t wt-ident-check status on" in line for line in lines)
+    assert any("set-option -t wt-ident-check status-left" in line for line in lines)

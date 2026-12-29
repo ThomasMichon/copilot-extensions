@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve Windows Terminal worktree tab titles and session-scoped mux status bar visibility across launches and reattaches",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
