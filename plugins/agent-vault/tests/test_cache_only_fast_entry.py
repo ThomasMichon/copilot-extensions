@@ -1,0 +1,52 @@
+"""Regression tests for ``agent-vault get ... --cache-only`` fast entry (#17695)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def test_main_cache_only_get_skips_cli_import(tmp_path: Path) -> None:
+    """``agent-vault get <entry> password --cache-only`` skips importing ``agent_vault.cli``."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    libs = Path(__file__).resolve().parents[3] / "libs"
+    py_path = [str(src)]
+    for lib in sorted(libs.iterdir()):
+        candidate = lib / "src" if (lib / "src").is_dir() else lib
+        if candidate.is_dir():
+            py_path.append(str(candidate))
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(py_path),
+        "AGENT_VAULT_CACHE": "1",
+        "AGENT_VAULT_CACHE_DIR": str(tmp_path / "empty-cache"),
+        "AGENT_VAULT_PINNED_CONTEXT": json.dumps({
+            "version": 1,
+            "kpdb": str(tmp_path / "owner.kdbx"),
+            "group": "",
+            "vault_name": "",
+            "port": 19999,
+        }),
+    }
+    code = (
+        "import sys; "
+        "sys.argv = ['agent-vault', 'get', 'Identity/PR-attribution', "
+        "'password', '--cache-only']; "
+        "from agent_vault.__main__ import main; "
+        "rc = main(); "
+        "assert rc == 1, f'expected cache miss rc=1, got {rc}'; "
+        "assert 'agent_vault.cli' not in sys.modules, "
+        "'cache-only fast path imported agent_vault.cli'"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "cache_missing" in proc.stderr

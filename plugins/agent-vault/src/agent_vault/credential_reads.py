@@ -44,7 +44,6 @@ def legacy_cache_entry(entry: str, normalized: str) -> str | None:
 
 
 def read_credential(args: Any, *, non_persisting: bool = False) -> CredentialRead:
-    from . import cli
     from .cache import get_cache
 
     entry = args.entry
@@ -107,6 +106,7 @@ def read_credential(args: Any, *, non_persisting: bool = False) -> CredentialRea
             error = f"{entry} [{field}] not in cache"
         return CredentialRead(1, error=error, source="cache")
 
+    from . import cli
     from .read_client import ReadSession
 
     session = ReadSession(context=context)
