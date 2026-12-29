@@ -92,54 +92,73 @@ class _HookTermination:
         self.depth = 0
         self.received = False
         self.unwinding = False
+        self.exiting = False
 
     def __call__(self, _signum: int, _frame: FrameType | None) -> None:
         self.received = True
         self.deliver()
 
     def deliver(self) -> None:
-        if self.received and self.depth == 0 and not self.unwinding:
+        if self.received and self.depth == 0 and not self.unwinding and not self.exiting:
             self.unwinding = True
             raise SystemExit(128 + signal.SIGTERM)
 
     def restore_native_exit(self) -> None:
-        if self.unwinding:
+        if self.received:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.raise_signal(signal.SIGTERM)
 
-
-_linux_writer_handler: _HookTermination | None = None
+    @contextmanager
+    def standalone_writer_guard(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            self.deliver()
 
 
 def install_linux_writer_shutdown() -> None:
     """Unwind the standalone CLI on SIGTERM, without changing its native exit."""
-    global _linux_writer_handler
     if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
         return
     termination = _HookTermination()
     # The CLI registers this before it takes leases, so their atexit handlers run first.
     atexit.register(termination.restore_native_exit)
     signal.signal(signal.SIGTERM, termination)
-    _linux_writer_handler = termination
 
 
 @contextmanager
-def writer_termination_guard() -> Iterator[None]:
+def writer_termination_guard() -> Iterator[Callable[[Callable[[], None]], None]]:
     """Defer the CLI's SIGTERM until a newly published lease has exit custody."""
-    handler = _linux_writer_handler
-    if (
-        sys.platform != "linux" or handler is None
-        or signal.getsignal(signal.SIGTERM) is not handler
-        or threading.current_thread() is not threading.main_thread()
-    ):
-        yield
+    handler = _standalone_writer_handler()
+    if handler is None:
+        yield register_writer_release
+    else:
+        with handler.standalone_writer_guard():
+            yield register_writer_release
+
+
+def _standalone_writer_handler() -> Any:
+    if sys.platform != "linux" or threading.current_thread() is not threading.main_thread():
+        return None
+    handler = signal.getsignal(signal.SIGTERM)
+    # This file can be loaded under different names by standalone fallback paths.
+    return handler if callable(getattr(handler, "standalone_writer_guard", None)) else None
+
+
+def register_writer_release(release: Callable[[], None]) -> None:
+    """Keep normal interpreter exit from interrupting the existing owned release."""
+    handler = _standalone_writer_handler()
+    if handler is None:
+        atexit.register(release)
         return
-    handler.depth += 1
-    try:
-        yield
-    finally:
-        handler.depth -= 1
-        handler.deliver()
+
+    def settle() -> None:
+        handler.exiting = True
+        release()
+
+    atexit.register(settle)
 
 
 def _start_time_darwin(pid: int) -> str | None:

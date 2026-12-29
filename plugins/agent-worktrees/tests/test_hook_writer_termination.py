@@ -25,13 +25,18 @@ def existing(signum, frame):
 
 signal.signal(signal.SIGTERM, existing if mode == "custom" else signal.SIG_DFL)
 _writer_identity().install_linux_writer_shutdown()
+if mode == "fallback-registration":
+    from nudge_status import _hook_runtime
+    fallback = _hook_runtime()
+    assert fallback._writer_identity() is not _writer_identity()
+    _follow_lease = fallback._follow_lease
 
 def confirm_lease():
     leases = list((Path(suite) / "footprint-writers").iterdir())
     assert len(leases) == 1 and leases[0].is_file()
     print("lease held", flush=True)
 
-if mode == "during-registration":
+if mode in {"during-registration", "fallback-registration"}:
     register = atexit.register
     def interrupt(callback):
         confirm_lease()
@@ -40,14 +45,24 @@ if mode == "during-registration":
     atexit.register = interrupt
 
 assert _follow_lease(Path(suite)) is True
-assert mode != "during-registration", "pending termination should run after lease acquisition"
+assert not mode.endswith("registration"), "pending termination should run after lease acquisition"
 confirm_lease()
-signal.raise_signal(signal.SIGTERM)
+if mode == "during-cleanup":
+    unlink = Path.unlink
+    def interrupt_unlink(path, *args, **kwargs):
+        if path.parent.name == "footprint-writers":
+            signal.raise_signal(signal.SIGTERM)
+        return unlink(path, *args, **kwargs)
+    Path.unlink = interrupt_unlink
+else:
+    signal.raise_signal(signal.SIGTERM)
 """
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SIGTERM and owner-only writer lease")
-@pytest.mark.parametrize("mode", ["default", "during-registration", "custom"])
+@pytest.mark.parametrize("mode", [
+    "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
+])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
     result = subprocess.run(

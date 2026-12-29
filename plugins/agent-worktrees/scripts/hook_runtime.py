@@ -733,14 +733,14 @@ def resident_writer_scope(home: Path) -> Iterator[bool]:
 
 
 def _follow_lease(suite: Path) -> bool | None:
-    """True for a new lifetime lease, False if already leased, None on refusal."""
     key = _lease_key(suite)
     if key in _follow_lease_held or key in _resident_scope.get():
         return False
-    termination_guard = getattr(_writer_identity(), "writer_termination_guard", nullcontext)
-    with _lease_lock, termination_guard():
+    termination_guard = getattr(
+        _writer_identity(), "writer_termination_guard", lambda: nullcontext(atexit.register))
+    with _lease_lock, termination_guard() as register:
         if release := _scoped_leases.pop(key, None):
-            atexit.register(release)
+            register(release)
             _follow_lease_held.append(key)
             _lifetime_writers.add(key)
             return False
@@ -750,7 +750,7 @@ def _follow_lease(suite: Path) -> bool | None:
             return None
         if release is None:
             return False
-        atexit.register(release)
+        register(release)
         _follow_lease_held.append(key)
         return True
 
