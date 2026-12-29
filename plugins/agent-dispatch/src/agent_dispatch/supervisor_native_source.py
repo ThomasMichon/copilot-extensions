@@ -17,8 +17,21 @@ from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed
 if TYPE_CHECKING:
     from .source_start import SupervisorStartupPlan
 
-PRIMARY_UNIT = "agent-dispatch-supervisor.service"
 log = logging.getLogger(__name__)
+
+
+def primary_unit(root: Path) -> str:
+    """Match the POSIX installer's unit name, including its path normalization."""
+    from .install_paths import SCOPED_SERVICE_HASH_LENGTH, legacy_install_dir
+
+    def identity(path: Path) -> bytes:
+        return os.fsencode(path).replace(b"\\", b"/").lower()
+
+    selected = identity(root)
+    if selected == identity(legacy_install_dir()):
+        return "agent-dispatch-supervisor.service"
+    suffix = hashlib.sha256(selected).hexdigest()[:SCOPED_SERVICE_HASH_LENGTH]
+    return f"agent-dispatch-supervisor-{suffix}.service"
 
 
 def serve_entry(args: Any) -> int:
@@ -39,7 +52,7 @@ def serve_entry(args: Any) -> int:
         return _cmd_supervise_serve(args, native_source=(root, binding, guard))
 
 
-def in_primary_unit(pid: int) -> bool:
+def in_primary_unit(pid: int, unit: str) -> bool:
     if sys.platform != "linux" or pid <= 0:
         return False
     try:
@@ -48,18 +61,18 @@ def in_primary_unit(pid: int) -> bool:
         return False
     except OSError as error:
         raise NativeOwnershipUnconfirmed("native supervisor cgroup is unavailable") from error
-    return any(line.rsplit("/", 1)[-1] == PRIMARY_UNIT for line in cgroup.splitlines())
+    return any(line.rsplit("/", 1)[-1] == unit for line in cgroup.splitlines())
 
 
-def require_primary_main_pid(pid: int) -> None:
+def require_primary_main_pid(pid: int, unit: str) -> None:
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "show", "--property=MainPID", "--value", PRIMARY_UNIT],
+            ["systemctl", "--user", "show", "--property=MainPID", "--value", unit],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NativeOwnershipUnconfirmed("native primary supervisor MainPID is unavailable") from error
-    if result.returncode != 0 or result.stdout.strip() != str(pid) or not in_primary_unit(pid):
+    if result.returncode != 0 or result.stdout.strip() != str(pid) or not in_primary_unit(pid, unit):
         raise NativeOwnershipUnconfirmed("native primary supervisor MainPID does not match the owner")
 
 
@@ -82,15 +95,18 @@ def primary_binding(args: Any, arguments: list[str]) -> tuple[Path, Any] | None:
 
     if (
         sys.platform != "linux" or ".profile." not in __version__
-        or os.environ.get("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT") != PRIMARY_UNIT
+        or not os.environ.get("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT")
         or any(key in os.environ for key in (GENERATION_ENV, OWNER_ENV, PROFILE_ENV))
         or args.once or args.no_single_instance or args.source_candidate is not None
     ):
         return None
-    if native_restart_unit() != PRIMARY_UNIT:
+    unit = native_restart_unit()
+    if unit is None:
         return None
-    require_primary_main_pid(os.getpid())
     root = _path_name(require_selected_source())
+    if unit != primary_unit(root):
+        return None
+    require_primary_main_pid(os.getpid(), unit)
     plan = supervisor_plan(root)
     if not isinstance(plan, SupervisorStartupPlan) or plan.profile != root / "supervisor.env":
         return None
@@ -119,6 +135,7 @@ def primary_publisher(root: Path, binding: Any, guard: Any, args: Any, daemon: A
 
     receipt = CandidateAdmission(root, __version__, guard, lambda: None, probe=lambda: None)
     clients.callback(receipt.close)
+    unit = primary_unit(root)
 
     def publish() -> None:
         if receipt.artifact is not None:
@@ -129,8 +146,8 @@ def primary_publisher(root: Path, binding: Any, guard: Any, args: Any, daemon: A
             or not _profile_current(binding.preparation())
         ):
             return
-        require_primary_main_pid(os.getpid())
-        receipt._publish(daemon, args=args, binding=binding, native_unit=PRIMARY_UNIT)
+        require_primary_main_pid(os.getpid(), unit)
+        receipt._publish(daemon, args=args, binding=binding, native_unit=unit)
 
     return publish
 
@@ -152,14 +169,15 @@ def wait_for_primary(
     token = process_start_token(pid)
     if not token:
         raise NativeOwnershipUnconfirmed("native primary supervisor process birth is unavailable")
-    require_primary_main_pid(pid)
+    unit = primary_unit(plan.root)
+    require_primary_main_pid(pid, unit)
     arguments = _native_arguments(plan)
     args = build_profile_parser().parse_args(arguments)
     binding = MasterProfile(plan.profile, plan.profile_generation, arguments, source_primary=True)
     expected = {
         "settings": effective_settings(args),
         "profile_binding": binding.preparation(),
-        "native_unit": PRIMARY_UNIT,
+        "native_unit": unit,
     }
     authority = supervisor_authority_target(args)
     generation = {"pid": pid, "start_token": token}
@@ -188,7 +206,7 @@ def wait_for_primary(
                     plan.root, __version__, plan.scope, pid=pid, authority=authority, expected=expected,
                 )
                 if proof is not None and proof["generation"] == generation and proof["owner"] == owner:
-                    require_primary_main_pid(pid)
+                    require_primary_main_pid(pid, unit)
                     if (
                         is_locked(lock) and read_holder_pid(lock) == pid and process_start_token(pid) == token
                         and require_selected_source().samefile(plan.root)

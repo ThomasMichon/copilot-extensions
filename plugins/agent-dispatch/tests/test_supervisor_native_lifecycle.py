@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import runpy
 import shlex
@@ -29,15 +30,15 @@ _daemon = cast(Callable[..., SupervisorDaemon], _fake_daemon)
 _launcher = cast(Callable[[], FakeLauncher], FakeLauncher)
 
 
-def _native_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+def _native_identity(monkeypatch: pytest.MonkeyPatch, unit: str = UNIT) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT", UNIT)
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT", unit)
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_MAIN_PID", str(os.getpid()))
     read_text = Path.read_text
 
     def read(path: Path, *args: Any, **kwargs: Any) -> str:
         if path.as_posix() == "/proc/self/cgroup":
-            return f"0::/user.slice/app.slice/{UNIT}\n"
+            return f"0::/user.slice/app.slice/{unit}\n"
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
@@ -216,9 +217,31 @@ def test_stable_supervisor_launcher_resolves_active_slot_instead_of_installer_pi
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_primary_unit_matches_the_posix_installer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool,
+) -> None:
+    from agent_dispatch.supervisor_native_source import primary_unit
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / (".agent-dispatch" if legacy else "Test Space/apps/agent-dispatch")
+    installer = (PLUGIN / "scripts/install.sh").read_text()
+    start = installer.index('INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-dispatch}"')
+    suffix_script = installer[start:installer.index('VENV_DIR="$INSTALL_DIR/.venv"', start)]
+    unit_start = installer.index('SUPERVISOR_UNIT_BASE="agent-dispatch-supervisor')
+    unit_script = installer[unit_start:installer.index('UNIT_DIR="$HOME', unit_start)]
+    result = subprocess.run(
+        ["/bin/bash"], input=suffix_script + unit_script + 'printf "%s\\n" "$SUPERVISOR_UNIT"',
+        capture_output=True, check=True, text=True, timeout=5,
+        env={**os.environ, "INSTALL_DIR": str(root)},
+    )
+    assert primary_unit(root) == result.stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
 @pytest.mark.parametrize("observation", [
     "ready", "main-pid", "foreign-pid", "wrong-owner", "reused-birth", "missing-artifact", "wrong-settings",
-    "wrong-profile", "wrong-cycle", "forward", "detached-coordinator",
+    "wrong-profile", "wrong-cycle", "forward", "detached-coordinator", "foreign-unit-receipt",
 ])
 def test_source_start_requires_the_native_primarys_own_completed_cycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observation: str,
@@ -233,8 +256,10 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     from agent_dispatch.supervise_registration_cli import build_profile_parser
     from agent_dispatch.supervisor_registration import ReconcileSummary, supervisor_lease_scope
 
-    root = tmp_path / "install"
-    root.mkdir()
+    root = tmp_path / "Test Space" / "apps" / "agent-dispatch"
+    root.mkdir(parents=True)
+    suffix = hashlib.sha256(os.fsencode(root).lower()).hexdigest()[:12]
+    unit = f"agent-dispatch-supervisor-{suffix}.service"
     profile = root / "supervisor.env"
     profile.write_text(
         "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_MACHINE=fixture\n",
@@ -244,7 +269,7 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     (root / "current-version").write_text(version, encoding="utf-8")
     for module in (agent_dispatch, source_start, supervise_cli, supervisor_native_source, supervisor_source):
         monkeypatch.setattr(module, "__version__", version)
-    _native_identity(monkeypatch)
+    _native_identity(monkeypatch, unit)
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_ENV_FILE", str(profile))
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MODE", "serve")
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MACHINE", "fixture")
@@ -266,13 +291,13 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
 
     def read(path: Path, *args: Any, **kwargs: Any) -> str:
         if path == Path(f"/proc/{pid}/cgroup"):
-            return f"0::/user.slice/app.slice/{UNIT}\n"
+            return f"0::/user.slice/app.slice/{unit}\n"
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
 
     def systemctl(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        assert command == ["systemctl", "--user", "show", "--property=MainPID", "--value", UNIT]
+        assert command == ["systemctl", "--user", "show", "--property=MainPID", "--value", unit]
         return subprocess.CompletedProcess(command, 0, stdout=f"{authoritative_pid}\n", stderr="")
 
     monkeypatch.setattr(supervisor_native_source, "subprocess", SimpleNamespace(
@@ -325,13 +350,17 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
                 monkeypatch.setattr(daemon_instances, "inspect_instance", without_owned_artifact)
             elif observation == "wrong-settings":
                 record["settings"]["interval"] = 5
+            elif observation == "foreign-unit-receipt":
+                record["native_unit"] = UNIT
             elif observation == "wrong-profile":
                 status["profile_binding"]["generation"] = "wrong-profile"
             elif observation == "wrong-cycle":
                 status["completed_cycle"]["generation"]["start_token"] = "previous-process"
             elif observation == "forward":
                 status["runtime_version"] = "older-generation"
-            if observation in {"foreign-pid", "wrong-owner", "reused-birth", "wrong-settings"}:
+            if observation in {
+                "foreign-pid", "wrong-owner", "reused-birth", "wrong-settings", "foreign-unit-receipt",
+            }:
                 path.write_text(json.dumps(record))
             if observation in {"wrong-profile", "wrong-cycle", "forward"}:
                 status_path.write_text(json.dumps(status))

@@ -753,10 +753,10 @@ def ensure_supervisor(
     args, machine, env, scope = plan.args, plan.machine, plan.env, plan.scope
     lock = lock_path_for(run_dir(), scope)
     if plan.profile == root / "supervisor.env" and is_locked(lock):
-        from .supervisor_native_source import in_primary_unit, wait_for_primary
+        from .supervisor_native_source import in_primary_unit, primary_unit, wait_for_primary
 
         native_pid = read_holder_pid(lock)
-        if type(native_pid) is int and in_primary_unit(native_pid):
+        if type(native_pid) is int and in_primary_unit(native_pid, primary_unit(root)):
             return wait_for_primary(plan, lock, native_pid, timeout=_SUPERVISOR_READINESS_TIMEOUT_S)
     argv = [*target_cli_args(args), "supervise", "serve", "--interval", str(args.interval), "--env", env]
     if machine:
