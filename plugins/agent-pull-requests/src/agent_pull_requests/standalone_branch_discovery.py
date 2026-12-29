@@ -113,11 +113,9 @@ def _hint_matches_target(hint: PublicationHint | None, config: ResolvedRepoConfi
         return api_bases_match("github", hint.api_base, config.api_base)
     norm_hint = _normalize_api_base(hint.api_base) if hint.api_base else ""
     norm_cfg = _normalize_api_base(config.api_base) if config.api_base else ""
-    if norm_hint and norm_cfg:
-        return api_bases_match(config.protocol, norm_hint, norm_cfg)
-    if norm_hint and not norm_cfg:
+    if not norm_hint or not norm_cfg:
         return False
-    return True
+    return api_bases_match(config.protocol, norm_hint, norm_cfg)
 
 
 def tracked_entry_is_stale(

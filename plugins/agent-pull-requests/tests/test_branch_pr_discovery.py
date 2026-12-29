@@ -958,9 +958,18 @@ def test_review_round2_fixes_master_reuse_dry_run_terminal_ghe_identity_and_same
     assert cli.main(["merge", "--now", "--dry-run", "--json"]) == 0
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["dry_run"] is True
+    assert dry_out["steps"][0]["number"] == 11
     assert any(name == "get_checks" and p["number"] == 11 for name, p in drv.calls)
     assert rec.read_text(encoding="utf-8") == before_yaml
     assert not any(name == "merge_pull" for name, _ in drv.calls)
+
+    # Ambiguous replacement on `merge --dry-run` fails closed with dry_run envelope and no tracking write.
+    drv.open_pulls = [_open_pr_item(11, branch="feat/demo", base="main"), _open_pr_item(13, branch="feat/demo", base="dev")]
+    assert cli.main(["merge", "--now", "--dry-run", "--json"]) == 2
+    amb_dry = json.loads(capsys.readouterr().out)
+    assert amb_dry["ok"] is False and amb_dry["dry_run"] is True and "ambiguous" in amb_dry["error"]
+    assert rec.read_text(encoding="utf-8") == before_yaml
+    drv.open_pulls = [_open_pr_item(11, branch="feat/demo")]
 
     # 3. GHE origin preserves distinct same-number public github.com entry during reconciliation.
     wt_ghe = _init_git_repo(tmp_path / "wt-ghe", branch="feat/demo", remote_url="https://ghe.example.test/org/app.git")
@@ -1029,6 +1038,55 @@ def test_review_round2_fixes_master_reuse_dry_run_terminal_ghe_identity_and_same
     saved_ts = yaml.safe_load(rec_ts.read_text(encoding="utf-8"))
     assert saved_ts["prs"][0]["opened_at"] == "2026-12-28T10:00:06Z"
     assert standalone_worktree.resolve_active_tracked_pr(wt_ts, home=home) == ("org/app", 1)
+
+    # 5. Endpoint-less Gitea/ADO hints are rejected even when repo slug and protocol match.
+    gitea_cfg = ResolvedRepoConfig(repo="org/app", protocol="gitea", api_base="https://forge-b.example.test", perspective="author", default_branch="main")
+    ado_cfg = ResolvedRepoConfig(repo="Proj/App", protocol="azure-devops", api_base="https://dev.azure.com/org-b", perspective="author", default_branch="main")
+    assert standalone_branch_discovery._hint_matches_target(
+        standalone_branch_discovery.PublicationHint(branch="pr/x", repo="org/app", protocol="gitea", api_base=""),
+        gitea_cfg,
+    ) is False
+    assert standalone_branch_discovery._hint_matches_target(
+        standalone_branch_discovery.PublicationHint(branch="pr/x", repo="Proj/App", protocol="azure-devops", api_base=""),
+        ado_cfg,
+    ) is False
+    assert standalone_branch_discovery._hint_matches_target(
+        standalone_branch_discovery.PublicationHint(branch="pr/x", repo="org/app", protocol="gitea", api_base="https://forge-b.example.test"),
+        gitea_cfg,
+    ) is True
+
+    # 6. Case-sensitive Gitea deployment subpaths (/ForgeA vs /forgea) remain distinct during reconciliation.
+    wt_case = _init_git_repo(tmp_path / "wt-case", branch="feat/case", remote_url="https://git.example.test/forgea/org/app.git")
+    rec_case = _write_worktree_record(
+        home,
+        wt_case,
+        wt_id="case-wt",
+        prs=[{
+            "repo": "org/app",
+            "number": 7,
+            "state": "closed",
+            "provider": "gitea",
+            "url": "https://git.example.test/ForgeA/org/app/pulls/7",
+            "head_observed_api_base": "https://git.example.test/ForgeA",
+            "branch": "feat/case",
+            "opened_at": "2026-12-27T00:00:00Z",
+        }],
+    )
+    assert standalone_worktree.reconcile_discovered_tracked_pr(
+        wt_case,
+        repo="org/app",
+        number=7,
+        branch="feat/case",
+        url="https://git.example.test/forgea/org/app/pulls/7",
+        protocol="gitea",
+        api_base="https://git.example.test/forgea",
+        local_branch="feat/case",
+        home=home,
+    ) == "reconciled"
+    saved_case = yaml.safe_load(rec_case.read_text(encoding="utf-8"))
+    assert len(saved_case["prs"]) == 2
+    assert saved_case["prs"][0]["head_observed_api_base"] == "https://git.example.test/ForgeA"
+    assert saved_case["pr"]["head_observed_api_base"] == "https://git.example.test/forgea"
 
 
 def test_top_level_help_includes_three_line_quickstart_near_top() -> None:

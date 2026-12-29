@@ -501,7 +501,7 @@ def canonical_provider_authority(protocol: str, api_base: str) -> str:
         if segs:
             return f"{parsed.scheme.lower()}://{host}{port}/{segs[0].lower()}"
         return f"{parsed.scheme.lower()}://{host}{port}"
-    return norm.lower()
+    return norm
 
 
 def extract_tracked_pr_binding(entry: dict[str, Any]) -> tuple[str, str]:
