@@ -933,19 +933,10 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
-    if not policy["start_coordinator"] and not supervise:
-        return 0
-    with temporary_environment(captured):
-        bind_host = resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(captured), env=captured)
-    coord_id = coordinator_config_identity(
-        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
-        bind_host=bind_host,
-    )
-    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
     plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
-    supervisor_env = base_supervisor_env
     if supervise:
-        with temporary_environment(base_supervisor_env):
+        planning_env = capture_supervisor_environment(root, base=previous, service_env=captured)
+        with temporary_environment(planning_env):
             shared_activation = None
             try:
                 from ._registrar_plugin_cache import reconcile_stale_dropins_with_activation
@@ -954,6 +945,19 @@ def command(args: argparse.Namespace) -> int:
                 pass
             plan_kwargs: dict[str, Any] = {"activation_report": shared_activation} if shared_activation is not None else {}
             plan = supervisor_plan(root, **plan_kwargs) if policy["primary_start_supervisor"] else supervisor_plan(root, profiles_only=True, **plan_kwargs)
+    if not policy["start_coordinator"] and (plan is None or isinstance(plan, ClassicStartupPlan) and not plan.profiles):
+        return 0
+    bind_host = resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(captured), env=captured)
+    coord_id = coordinator_config_identity(
+        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
+        bind_host=bind_host,
+    )
+    supervisor_env: dict[str, str] | None = None
+    if supervise:
+        base_supervisor_env = capture_supervisor_environment(
+            root, base=previous, service_env=captured, coordinator_identity=coord_id,
+        )
+        with temporary_environment(base_supervisor_env):
             supervisor_env = resolve_plan_supervisor_environment(
                 root, plan, base=previous, service_env=captured, coordinator_identity=coord_id, default_env=base_supervisor_env,
             )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -36,10 +38,10 @@ def test_windows_source_replacement_preserves_effective_bind_and_incumbent_check
     monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
     if pin is None:
         monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
-        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: automatic_host)
+        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda **_kw: automatic_host)
     else:
         monkeypatch.setenv("AGENT_DISPATCH_HOST", pin)
-        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: pytest.fail("explicit host ignored"))
+        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda **_kw: pytest.fail("explicit host ignored"))
     env = install_paths.capture_service_environment(tmp_path)
     daemon_host = coordinator_cli._resolve_serve_host(
         argparse.Namespace(host=None), dispatch_config.load_config(),
@@ -112,7 +114,7 @@ def test_source_start_shares_one_resolved_bind_with_supervisor(
     monkeypatch.delenv(source_start.DEFER_SUPERVISOR_ENV, raising=False)
     monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
     hosts = iter(["192.0.2.17"])
-    monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: next(hosts))
+    monkeypatch.setattr(netinfo, "resolve_bind_host", lambda **_kw: next(hosts))
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(windows_coordinator_owner, "require_routed_owner", lambda _root: None)
     monkeypatch.setattr(installation_policy, "windows_policy", lambda _root, **_kw: {
@@ -144,6 +146,106 @@ def test_source_start_shares_one_resolved_bind_with_supervisor(
     monkeypatch.setattr(source_start, "ensure_supervisor", ensure)
     assert source_start.command(argparse.Namespace(json=True)) == 0
     assert calls == ["coordinator", "supervisor"]
+
+
+def test_source_start_skips_bind_when_no_service_needs_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import installation_policy, netinfo
+
+    monkeypatch.delenv(source_start.DEFER_SUPERVISOR_ENV, raising=False)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda _root, **_kw: {
+        "windows_scheduled_task": "preserve", "start_coordinator": False,
+        "start_supervisor": True, "primary_start_supervisor": True,
+    })
+    monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_kw: None)
+    monkeypatch.setattr(source_start, "supervisor_plan", lambda _root, **_kw: None)
+    monkeypatch.setattr(netinfo, "resolve_coordinator_bind_host", lambda *_a, **_kw: (
+        pytest.fail("no service needs a bind")
+    ))
+    monkeypatch.setattr(source_start, "ensure_supervisor", lambda *_a, **_kw: pytest.fail("unconfigured supervisor"))
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+
+
+def test_supervisor_successor_uses_captured_windows_profile_and_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import install_paths, netinfo
+
+    ambient = tmp_path / "ambient"
+    captured = tmp_path / "captured"
+    for profile, mode in ((ambient, "mirrored"), (captured, "nat")):
+        profile.mkdir()
+        (profile / ".wslconfig").write_text(f"[wsl2]\nnetworkingMode={mode}\n", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(ambient))
+    monkeypatch.setenv("PATH", str(ambient))
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    calls: list[str] = []
+
+    def which(executable: str, *, path: str | None = None) -> str:
+        assert path == str(captured)
+        return str(captured / executable)
+
+    def probe(_argv: list[str], *, env: dict[str, str], **_kw: object) -> SimpleNamespace:
+        assert env["USERPROFILE"] == str(captured)
+        calls.append(env["PATH"])
+        return SimpleNamespace(returncode=0, stdout="192.0.2.17\n")
+
+    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setattr(subprocess, "run", probe)
+    successor = install_paths.successor_supervisor_environment(
+        tmp_path, load_config_fn=dispatch_config.load_config, config_identity_fn=source_start.config_identity,
+        base={"USERPROFILE": str(captured), "PATH": str(captured), "AGENT_DISPATCH_INSTALL_DIR": str(tmp_path)},
+    )
+    expected = source_start.config_identity(dispatch_config.Config(
+        host="192.0.2.17", db_path=str(tmp_path / "tasks.db"),
+    ))
+    assert successor[install_paths.COORDINATOR_CONFIG_IDENTITY_ENV] == expected
+    assert calls == [str(captured)]
+
+
+def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import install_paths, self_update, supervisor_daemon, supervisor_source
+
+    version = "fixture"
+    monkeypatch.setattr(self_update, "read_current_version", lambda _root: version)
+    monkeypatch.setattr(supervisor_daemon, "native_restart_unit", lambda: None)
+    monkeypatch.setattr(supervisor_source, "_expected_preparation", lambda _daemon: {"profile_binding": None})
+    monkeypatch.setattr(supervisor_source, "_profile_current", lambda _binding: True)
+    monkeypatch.setattr(supervisor_source, "_authority", lambda _daemon: "fixture")
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_kw: None)
+    monkeypatch.delenv(install_paths.SUPERVISOR_PROFILE_SOURCE_ENV, raising=False)
+    now = [0.0]
+    attempt_times: list[float] = []
+    spawn_times: list[float] = []
+    daemon = SimpleNamespace(
+        _source_handoff=None, _self_update_argv=[], machine=None, env=None,
+        _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=10,
+    )
+
+    def prepare(_root: Path, **_kw: object) -> dict[str, str]:
+        attempt_times.append(now[0])
+        if len(attempt_times) == 1:
+            raise RuntimeError("WSL NAT adapter unavailable")
+        return {}
+
+    def spawn(*_a: object, **_kw: object) -> SimpleNamespace:
+        spawn_times.append(now[0])
+        return SimpleNamespace(instance_receipt=object())
+
+    monkeypatch.setattr(install_paths, "successor_supervisor_environment", prepare)
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", spawn)
+    for tick in (0.0, 5.0, 10.0):
+        now[0] = tick
+        assert not supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "py")
+        if tick < 10:
+            assert daemon._source_handoff is None
+    assert attempt_times == [0.0, 10.0]
+    assert spawn_times == [10.0]
+    assert daemon._source_handoff["phase"] == "preparing"
 
 
 @pytest.mark.parametrize(("state", "listener", "bind", "receipt_at", "accepted"), [
