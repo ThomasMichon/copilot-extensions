@@ -19,6 +19,11 @@ Subcommands:
 
 from __future__ import annotations
 
+if __name__ == "__main__":
+    from .fast_entry import run_module_if_selected
+
+    run_module_if_selected()
+
 import argparse
 import asyncio
 import functools

@@ -132,7 +132,7 @@ agent-cli-core = { path = "../../libs/cli-core", editable = true }
 agent-killswitch = { path = "../../libs/killswitch", editable = true }
 
 [project.scripts]
-agent-codespaces = "agent_codespaces.__main__:main"
+agent-codespaces = "agent_codespaces.fast_entry:console_entry"
 
 [tool.setuptools.packages.find]
 where = ["src"]
