@@ -14,11 +14,16 @@ import json
 import os
 import re
 import runpy
+import stat
 import sys
 import sysconfig
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+_MAX_METADATA_BYTES = 1_048_576
+_DEFAULT_FOOTPRINT_DEADLINE_S = 15.0
 
 _ISOLATED_PREFIXES = (
     "versioned_runtime",
@@ -74,6 +79,29 @@ def _trusted_interpreter_paths() -> list[str]:
     return trusted
 
 
+def _is_payload_module(name: str, module: object, payload_roots: tuple[Path, ...]) -> bool:
+    if _matches_isolated_prefix(name):
+        return True
+    origin = getattr(module, "__file__", None)
+    if not isinstance(origin, str) or not origin:
+        return False
+    try:
+        resolved = Path(origin).resolve()
+    except OSError:
+        return False
+    return any(resolved == root or resolved.is_relative_to(root) for root in payload_roots)
+
+
+def _read_ordinary_text(path: Path, *, max_bytes: int = _MAX_METADATA_BYTES) -> str:
+    """Read a regular, bounded UTF-8 file; reject FIFOs, sockets, devices, and symlinks."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
+        raise ValueError(f"metadata path is not an ordinary regular file: {path}")
+    if info.st_size > max_bytes:
+        raise ValueError(f"metadata file exceeds {max_bytes} bytes: {path}")
+    return path.read_text(encoding="utf-8-sig")
+
+
 @contextlib.contextmanager
 def isolated_preflight_context(
     script_dirs: Sequence[Path],
@@ -88,6 +116,16 @@ def isolated_preflight_context(
     saved_cwd = os.getcwd() if cwd is not None else None
     has_fork_reg = hasattr(os, "register_at_fork")
     saved_register_at_fork: Any = getattr(os, "register_at_fork", None)
+    payload_roots: list[Path] = []
+    for directory in script_dirs:
+        try:
+            resolved = directory.resolve()
+            payload_roots.append(resolved)
+            if resolved.parent != resolved:
+                payload_roots.append(resolved.parent)
+        except OSError:
+            pass
+    root_tuple = tuple(dict.fromkeys(payload_roots))
     try:
         for mod_name in list(sys.modules):
             if _matches_isolated_prefix(mod_name):
@@ -114,8 +152,12 @@ def isolated_preflight_context(
         os.environ.clear()
         os.environ.update(saved_env)
         sys.path[:] = saved_path
+        # Evict only payload-owned modules; retain newly imported stdlib/site-packages
+        # modules so repeated probes do not re-run interpreter shutdown registrations.
         for mod_name in list(sys.modules):
-            if mod_name not in saved_modules:
+            if mod_name not in saved_modules and _is_payload_module(
+                mod_name, sys.modules[mod_name], root_tuple,
+            ):
                 sys.modules.pop(mod_name, None)
         for mod_name, module in saved_modules.items():
             if sys.modules.get(mod_name) is not module:
@@ -169,8 +211,16 @@ def runtime_footprint_current(
     prepared: bool,
     promoted_commit: str,
     environment: Mapping[str, str],
+    deadline_s: float = _DEFAULT_FOOTPRINT_DEADLINE_S,
 ) -> bool:
     """Verify deployed runtime slot completeness in-process against deploy-manifest.json."""
+    if deadline_s <= 0:
+        return False
+    deadline = time.monotonic() + deadline_s
+
+    def _expired() -> bool:
+        return time.monotonic() > deadline
+
     if (
         not (scripts_dir / "versioned_runtime.py").is_file()
         or not (scripts_dir / "versioned_runtime_readiness.py").is_file()
@@ -179,10 +229,14 @@ def runtime_footprint_current(
     if not prepared and plugin == "agent-containers" and not (scripts_dir / "runtime_profile.py").is_file():
         return False
     try:
+        deployment = json.loads(_read_ordinary_text(root / "deploy-manifest.json"))
+        if _expired():
+            return False
         with isolated_preflight_context((scripts_dir,), environment=environment):
             runtime = importlib.import_module("versioned_runtime")
             readiness = importlib.import_module("versioned_runtime_readiness")
-            deployment = json.loads((root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
+            if _expired():
+                return False
             if prepared:
                 expected = deployment.get("runtime_version")
             elif plugin == "agent-containers":
@@ -209,6 +263,8 @@ def runtime_footprint_current(
                 ):
                     vrs = importlib.import_module("versioned_runtime_source")
                     digest = vrs.assembly_hash(payload)
+                    if _expired():
+                        return False
                     expected_base = vrs.runtime_version(package, promoted_commit, digest)
                     rv_ok = (
                         rs.get("assembly_hash") == digest
@@ -230,10 +286,15 @@ def runtime_footprint_current(
                     expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
             else:
                 expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
+            if _expired():
+                return False
             marker = root / "current-version"
             if marker.exists() or marker.is_symlink():
+                current_text = _read_ordinary_text(marker).strip()
+                if _expired():
+                    return False
                 return bool(
-                    marker.read_text(encoding="utf-8-sig").strip() == expected
+                    current_text == expected
                     and runtime.is_complete(root, expected)
                     and runtime.slot_python(root, expected) is not None
                 )

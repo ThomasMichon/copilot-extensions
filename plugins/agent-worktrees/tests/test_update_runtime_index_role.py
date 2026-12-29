@@ -234,3 +234,48 @@ def test_preflight_inprocess_isolates_colliding_payloads_and_restores_state_on_f
         assert sys.stdout is orig_stdout
         assert sys.stderr is orig_stderr
     assert fork_calls == []
+
+    # 3. Newly imported stdlib modules remain cached (no repeated eviction/shutdown leaks),
+    #    while non-regular metadata files and expired deadlines fail closed immediately.
+    stdlib_name = "colorsys"
+    monkeypatch.delitem(sys.modules, stdlib_name, raising=False)
+    stdlib_script = tmp_path / "import_stdlib.py"
+    stdlib_script.write_text(f"import {stdlib_name}\nprint('ok')\n", encoding="utf-8")
+    rc1, _ = _preflight_inprocess.run_preflight_script(
+        stdlib_script, [], cwd=tmp_path, environment={},
+    )
+    first_mod = sys.modules.get(stdlib_name)
+    rc2, _ = _preflight_inprocess.run_preflight_script(
+        stdlib_script, [], cwd=tmp_path, environment={},
+    )
+    assert (rc1, rc2) == (0, 0)
+    assert first_mod is not None and sys.modules.get(stdlib_name) is first_mod
+
+    # Non-regular deploy-manifest.json (e.g. directory/FIFO) and deadline_s<=0 fail closed.
+    bad_root = tmp_path / "nonregular-runtime"
+    (bad_root / "deploy-manifest.json").mkdir(parents=True)
+    ok_scripts = tmp_path / "ok-scripts"
+    ok_scripts.mkdir()
+    (ok_scripts / "versioned_runtime.py").write_text("", encoding="utf-8")
+    (ok_scripts / "versioned_runtime_readiness.py").write_text("", encoding="utf-8")
+    assert _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=ok_scripts,
+        payload=tmp_path,
+        root=bad_root,
+        package="1.0.0",
+        plugin="agent-example",
+        prepared=False,
+        promoted_commit="",
+        environment={},
+    ) is False
+    assert _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=ok_scripts,
+        payload=tmp_path,
+        root=bad_root,
+        package="1.0.0",
+        plugin="agent-example",
+        prepared=False,
+        promoted_commit="",
+        environment={},
+        deadline_s=0.0,
+    ) is False
