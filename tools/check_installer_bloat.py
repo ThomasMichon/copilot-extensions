@@ -25,6 +25,8 @@ import argparse
 import ast
 from collections import Counter
 from collections.abc import Mapping, Sequence
+import fnmatch
+import importlib
 import json
 import math
 from pathlib import Path
@@ -134,39 +136,87 @@ def _load_standalone_resource_declarations(
     return resources, metadata, fallbacks
 
 
-def _audit_application_resources(repo: Path) -> dict[str, dict[str, int]]:
+def _materialized_file_projection(repo: Path) -> dict[Path, Path]:
+    """Read-only map of derived destination path -> canonical source path."""
+    canonical_dir = repo / "libs" / "installer-engine"
+    if not canonical_dir.is_dir():
+        return {}
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    mie = importlib.import_module("materialize_installer_engine")
+
+    pairs: Any = mie.derived_file_pairs(repo, repo)
+    projection: dict[Path, Path] = {}
+    for item in pairs:
+        if isinstance(item, tuple) and len(item) == 2:
+            src, dest = item
+            if isinstance(src, Path) and isinstance(dest, Path) and src.is_file():
+                projection[dest.resolve()] = src
+    return projection
+
+
+def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
+    for pattern in patterns:
+        if fnmatch.fnmatch(rel_posix, pattern):
+            return True
+        if "/**/" in pattern and fnmatch.fnmatch(rel_posix, pattern.replace("/**/", "/")):
+            return True
+    return False
+
+
+def _audit_application_resources(
+    repo: Path, materialized: Mapping[Path, Path] | None = None,
+) -> dict[str, dict[str, int]]:
     patterns_by_pkg, meta_by_pkg, fallbacks_by_pkg = _load_standalone_resource_declarations(repo)
+    proj = materialized if materialized is not None else _materialized_file_projection(repo)
     audited: dict[str, dict[str, int]] = {}
     for pkg, rel_dir in sorted(APP_PROJECT_DIRS.items()):
-        project_dir = repo / rel_dir
+        project_dir = (repo / rel_dir).resolve()
         if not project_dir.is_dir():
             continue
+        res_patterns = patterns_by_pkg.get(pkg, ())
+        meta_patterns = meta_by_pkg.get(pkg, ())
         selected: dict[str, Path] = {}
-        for pattern in patterns_by_pkg.get(pkg, ()):
+        for pattern in res_patterns:
             for path in project_dir.glob(pattern):
                 if (
                     path.is_file()
                     and "__pycache__" not in path.parts
                     and path.suffix in _RESOURCE_SUFFIXES
                 ):
-                    selected[path.relative_to(project_dir).as_posix()] = path
-        for pattern in meta_by_pkg.get(pkg, ()):
+                    rel = path.relative_to(project_dir).as_posix()
+                    selected[rel] = proj.get(path.resolve(), path)
+        for pattern in meta_patterns:
             for path in project_dir.glob(pattern):
                 if path.is_file() and "__pycache__" not in path.parts:
-                    selected[path.relative_to(project_dir).as_posix()] = path
+                    rel = path.relative_to(project_dir).as_posix()
+                    selected[rel] = proj.get(path.resolve(), path)
+        for dest, src in proj.items():
+            if not dest.is_relative_to(project_dir):
+                continue
+            rel = dest.relative_to(project_dir).as_posix()
+            if "__pycache__" in dest.parts:
+                continue
+            if (
+                (dest.suffix in _RESOURCE_SUFFIXES and _matches_any_glob(rel, res_patterns))
+                or _matches_any_glob(rel, meta_patterns)
+            ):
+                selected[rel] = src
         if selected:
-            for dest, rel_src, fallback_names in fallbacks_by_pkg.get(pkg, ()):
+            for dest_prefix, rel_src, fallback_names in fallbacks_by_pkg.get(pkg, ()):
                 for name in fallback_names:
-                    key = f"{dest}/{name}"
+                    key = f"{dest_prefix}/{name}"
                     candidate = project_dir / rel_src / name
                     if key not in selected and candidate.is_file():
-                        selected[key] = candidate
+                        selected[key] = proj.get(candidate.resolve(), candidate)
         else:
             included = project_dir / "src" / pkg / "_runtime_assets"
             if included.is_dir():
                 for path in included.rglob("*"):
                     if path.is_file() and "__pycache__" not in path.parts:
-                        selected[path.relative_to(included).as_posix()] = path
+                        rel = path.relative_to(included).as_posix()
+                        selected[rel] = proj.get(path.resolve(), path)
         matched = [selected[k] for k in sorted(selected)]
         py_files = [path for path in matched if path.suffix == ".py"]
         py_name_counts = Counter(
@@ -184,10 +234,13 @@ def _audit_application_resources(repo: Path) -> dict[str, dict[str, int]]:
     return audited
 
 
-def _audit_plugin_scripts(repo: Path) -> dict[str, int]:
+def _audit_plugin_scripts(
+    repo: Path, materialized: Mapping[Path, Path] | None = None,
+) -> dict[str, int]:
     plugins_dir = repo / "plugins"
     if not plugins_dir.is_dir():
         return {metric: 0 for metric in SCRIPT_METRICS}
+    proj = materialized if materialized is not None else _materialized_file_projection(repo)
     total_files = 0
     total_bytes = 0
     max_plugin_files = 0
@@ -195,14 +248,22 @@ def _audit_plugin_scripts(repo: Path) -> dict[str, int]:
     for plugin in sorted(p for p in plugins_dir.iterdir() if p.is_dir()):
         if not (plugin / "pyproject.toml").is_file():
             continue
-        scripts_dir = plugin / "scripts"
-        if not scripts_dir.is_dir():
-            continue
-        py_files = [
-            path
-            for path in scripts_dir.rglob("*.py")
-            if path.is_file() and "__pycache__" not in path.parts
-        ]
+        scripts_dir = (plugin / "scripts").resolve()
+        selected: dict[str, Path] = {}
+        if scripts_dir.is_dir():
+            for path in scripts_dir.rglob("*.py"):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    rel = path.relative_to(scripts_dir).as_posix()
+                    selected[rel] = proj.get(path.resolve(), path)
+        for dest, src in proj.items():
+            if (
+                dest.suffix == ".py"
+                and "__pycache__" not in dest.parts
+                and dest.is_relative_to(scripts_dir)
+            ):
+                rel = dest.relative_to(scripts_dir).as_posix()
+                selected[rel] = src
+        py_files = [selected[k] for k in sorted(selected)]
         count = len(py_files)
         total_files += count
         total_bytes += sum(path.stat().st_size for path in py_files)
@@ -239,9 +300,10 @@ def _audit_preflight(repo: Path) -> dict[str, int]:
 
 def audit_repo(repo: Path = REPO) -> dict[str, Any]:
     """Compute current static installer bloat and preflight spawn metrics."""
+    materialized = _materialized_file_projection(repo)
     return {
-        "application_resources": _audit_application_resources(repo),
-        "plugin_scripts": _audit_plugin_scripts(repo),
+        "application_resources": _audit_application_resources(repo, materialized),
+        "plugin_scripts": _audit_plugin_scripts(repo, materialized),
         "preflight": _audit_preflight(repo),
     }
 

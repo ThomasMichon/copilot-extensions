@@ -193,3 +193,45 @@ def test_preflight_counts_all_subprocess_spawning_apis_and_sourceless_assets(
     assert any("preflight.subprocess_call_sites=3 exceeds target 0" in e for e in errors)
 
 
+def test_canonical_only_installer_engine_growth_triggers_byte_budget(
+    tmp_path: Path, monkeypatch: object,
+) -> None:
+    import pytest
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {"agent_worktrees": ("scripts/**/*",)}\n',
+        encoding="utf-8",
+    )
+    canonical = tmp_path / "libs" / "installer-engine" / "installer_engine.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(b"a" * 100)
+
+    aw_scripts = tmp_path / "plugins" / "agent-worktrees" / "scripts"
+    aw_scripts.mkdir(parents=True)
+    (tmp_path / "plugins" / "agent-worktrees" / "pyproject.toml").write_text(
+        '[project]\nname = "agent-worktrees"\n', encoding="utf-8",
+    )
+    local_copy = aw_scripts / "installer_engine.py"
+    local_copy.write_bytes(b"a" * 100)
+
+    mp.setattr(
+        bloat,
+        "_materialized_file_projection",
+        lambda _repo: {local_copy.resolve(): canonical},
+    )
+    before = bloat.audit_repo(tmp_path)
+    cfg = bloat.build_refreshed_config(before, initialize=True)
+    # Grow ONLY the canonical libs/installer-engine/installer_engine.py, leaving scripts/ untouched.
+    canonical.write_bytes(b"a" * 1_600_000)
+    after = bloat.audit_repo(tmp_path)
+    assert after["application_resources"]["agent_worktrees"]["bytes"] == 1_600_000
+    assert after["plugin_scripts"]["total_scripts_bytes"] == 1_600_000
+    errors = bloat.check_budget(after, cfg)
+    assert any("application_resources.agent_worktrees.bytes=1,600,000 exceeds" in e for e in errors)
+
+
+
