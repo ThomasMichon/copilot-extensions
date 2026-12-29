@@ -168,7 +168,7 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
     "after_wait", [
         "permit", "generation", "operator", "unit", "expiry", "staged-release", "between-reads",
         "standing-marker", "during-inspection", "first-observation", "open-race",
-        "first-release-gap", "first-no-completion",
+        "first-release-gap", "first-no-completion", "late-completion", "late-proved-completion",
     ],
 )
 def test_finite_maintenance_wait_and_exact_readmission(
@@ -226,9 +226,13 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return original
 
     def inspect(**kwargs: object) -> object:
-        if (after_wait, clock) in {("during-inspection", 31), ("first-observation", 0)}:
+        if (after_wait, clock) in {
+            ("during-inspection", 31), ("first-observation", 0), ("late-proved-completion", 31),
+        }:
             release_records()
-        elif after_wait in {"first-release-gap", "first-no-completion"} and clock == 0:
+        elif after_wait in {
+            "first-release-gap", "first-no-completion", "late-completion",
+        } and clock == 0:
             notice_path.unlink()
             marker.unlink()
         return inspect_maintenance(**kwargs)
@@ -238,6 +242,14 @@ def test_finite_maintenance_wait_and_exact_readmission(
         assert not starts
         waits.append(delay)
         clock += delay
+        if after_wait == "late-completion":
+            clock = 4
+            notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+            return
+        if after_wait == "late-proved-completion":
+            if delay < 1:
+                clock = 91
+            return
         if after_wait in {"first-release-gap", "first-no-completion"}:
             assert not marker.exists()
             if after_wait == "first-release-gap" and len(waits) == 2:
@@ -295,6 +307,12 @@ def test_finite_maintenance_wait_and_exact_readmission(
         return
     if after_wait == "first-no-completion":
         assert sum(waits) == pytest.approx(3.0) and not starts
+        return
+    if after_wait == "late-completion":
+        assert waits == [0.1] and clock == 4 and not starts
+        return
+    if after_wait == "late-proved-completion":
+        assert waits == [1, 2, 4, 8, 16, 0.1] and clock == 91 and not starts
         return
     if after_wait == "standing-marker":
         assert waits == [1, 2, 4, 8, 16] and marker.is_file() and not starts

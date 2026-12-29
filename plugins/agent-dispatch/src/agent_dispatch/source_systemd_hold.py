@@ -300,6 +300,10 @@ def await_release(
                 raise ValueError("hold snapshot did not settle") from release
             sleep(min(0.1, remaining))
             continue
+        if retry_deadline is not None and (
+            clock() >= retry_deadline or (proof.until is not None and wall() >= proof.until)
+        ):
+            raise ValueError("hold snapshot settled outside its wait budget")
         if snapshot_requires_notice:
             observed_owner = current.maintenance or completion
             if observed_owner is None:
