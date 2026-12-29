@@ -517,12 +517,14 @@ predates the control rejects it.
 **Event producer identity.** New extensions include their registration's
 process identity with live and replayed batches. Only root events with explicit
 SDK timestamps provide positive turn evidence for that exact registration.
-Untimed live turn signals make the current observation unknown rather than
-using receipt time. The bridge rechecks registration before admitting held
-batches and fences the turn write itself. Aliases still forward represented
-live events for the same process, but do not update the new registration's
-turn state. Older extensions without producer identity retain their existing
-compatibility behavior.
+Untimed signals cannot establish a current state or prove a tool finished.
+If the bounded tool census becomes incomplete, the bridge does not claim
+idle. The bridge rechecks registration before admitting held batches and
+fences the turn write itself. A confirmed same-process rename keeps the SDK
+ordering and tool evidence; delayed alias batches can still settle sub-agent
+lifecycle without updating the new registration's turn state. Older
+extensions without producer identity retain their existing compatibility
+behavior.
 
 **Session identity: `session_id` vs `durable_session_id`.** Every session
 response also carries `acp_session_id` (the durable Copilot session id) and

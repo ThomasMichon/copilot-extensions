@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,20 @@ class ProducerPin:
     process_started_at: float
     registered_at: float
 
+    @classmethod
+    def from_registration(cls, row: dict[str, Any]) -> ProducerPin | None:
+        sid, pid = row.get("session_id"), row.get("pid")
+        start, registered = row.get("process_started_at"), row.get("registered_at")
+        if (
+            row.get("status") == "live"
+            and isinstance(sid, str)
+            and isinstance(pid, int)
+            and isinstance(start, (int, float))
+            and isinstance(registered, (int, float))
+        ):
+            return cls(sid, pid, start, registered)
+        return None
+
     def matches(self, row: dict[str, Any] | None) -> bool:
         return bool(
             row
@@ -39,14 +53,54 @@ class ProducerPin:
         return self.session_id, self.pid, self.process_started_at, self.registered_at
 
 
+@dataclass
+class _TurnEvidence:
+    watermark: float | None = None
+    open_tools: dict[str, float] = field(default_factory=dict)
+    tools_incomplete: bool = False
+
+
 class ProducerTurnEvidence:
     """An SDK-only watermark per registration, reconstructed from accepted replay."""
 
     def __init__(self) -> None:
-        self._watermarks: OrderedDict[str, tuple[ProducerPin, float | None, dict[str, float]]] = (
-            OrderedDict()
-        )
+        self._watermarks: OrderedDict[str, tuple[ProducerPin, _TurnEvidence]] = OrderedDict()
         self._lock = Lock()
+
+    def _remember(self, pin: ProducerPin, evidence: _TurnEvidence) -> None:
+        self._watermarks[pin.session_id] = (pin, evidence)
+        self._watermarks.move_to_end(pin.session_id)
+        if len(self._watermarks) > _MAX_WATERMARKS:
+            self._watermarks.popitem(last=False)
+
+    def rebind_alias(self, old_id: str, pin: ProducerPin) -> None:
+        """The durable CLI rename keeps its exact process and registration epoch."""
+        if old_id == pin.session_id:
+            return
+        with self._lock:
+            previous = self._watermarks.get(old_id)
+            if previous is None or previous[0].parameters()[1:] != pin.parameters()[1:]:
+                return
+            evidence = previous[1]
+            current = self._watermarks.get(pin.session_id)
+            if current is not None and current[0] == pin:
+                new = current[1]
+                stamps = (evidence.watermark, new.watermark)
+                evidence = _TurnEvidence(
+                    watermark=max((stamp for stamp in stamps if stamp is not None), default=None),
+                    open_tools={
+                        tool: started
+                        for tool, started in evidence.open_tools.items()
+                        if new.open_tools.get(tool) == started
+                    },
+                    tools_incomplete=(
+                        evidence.tools_incomplete
+                        or new.tools_incomplete
+                        or evidence.open_tools != new.open_tools
+                    ),
+                )
+            del self._watermarks[old_id]
+            self._remember(pin, evidence)
 
     def apply(
         self,
@@ -59,9 +113,9 @@ class ProducerTurnEvidence:
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
             if previous is not None and previous[0] == pin:
-                watermark, open_tools = previous[1], previous[2].copy()
+                evidence = replace(previous[1], open_tools=previous[1].open_tools.copy())
             else:
-                watermark, open_tools = None, {}
+                evidence = _TurnEvidence()
             state = None
             activity, completed = None, None
             observed, tools_changed = False, False
@@ -80,29 +134,35 @@ class ProducerTurnEvidence:
                 kind = event["type"]
                 tool_id = event["data"].get("toolCallId")
                 if kind == "tool.execution_complete" and isinstance(tool_id, str):
-                    started = open_tools.get(tool_id)
-                    if started is not None and (stamp is None or stamp >= started):
-                        del open_tools[tool_id]
+                    started = evidence.open_tools.get(tool_id)
+                    if started is not None and stamp is not None and stamp >= started:
+                        del evidence.open_tools[tool_id]
                         tools_changed = True
                 if stamp is None:
-                    if not replay:
-                        state, observed = None, True
+                    state, observed = None, True
                     continue
-                if watermark is not None and stamp < watermark:
+                if evidence.watermark is not None and stamp < evidence.watermark:
                     continue
-                state, watermark, activity, observed = signal, stamp, stamp, True
+                state, evidence.watermark, activity, observed = signal, stamp, stamp, True
                 if kind == "tool.execution_start" and isinstance(tool_id, str) and tool_id:
-                    open_tools[tool_id] = stamp
-                    if len(open_tools) > _MAX_OPEN_TOOLS:
-                        del open_tools[next(iter(open_tools))]
+                    if (
+                        tool_id in evidence.open_tools
+                        or len(evidence.open_tools) < _MAX_OPEN_TOOLS
+                    ):
+                        evidence.open_tools[tool_id] = stamp
+                    else:
+                        evidence.tools_incomplete = True
                 if kind == "assistant.turn_end":
                     completed = stamp
             if not observed:
                 if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
-                    self._watermarks[pin.session_id] = (pin, watermark, open_tools)
+                    self._remember(pin, evidence)
                 return
-            if state == "idle" and open_tools:
-                state = "running"
+            if state == "idle":
+                if evidence.tools_incomplete:
+                    state = None
+                elif evidence.open_tools:
+                    state = "running"
             changed = db.execute_write(
                 "UPDATE live_sessions SET "
                 "turn_state=CASE WHEN ? THEN COALESCE(turn_state, ?) ELSE ? END, "
@@ -124,7 +184,4 @@ class ProducerTurnEvidence:
                 ),
             )
             if changed.rowcount == 1:
-                self._watermarks[pin.session_id] = (pin, watermark, open_tools)
-                self._watermarks.move_to_end(pin.session_id)
-                if len(self._watermarks) > _MAX_WATERMARKS:
-                    self._watermarks.popitem(last=False)
+                self._remember(pin, evidence)

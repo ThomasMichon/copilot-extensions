@@ -11,11 +11,13 @@ from fastapi.testclient import TestClient
 
 from agent_bridge.db import Database
 from agent_bridge.live_backfill import HistoryBackfill
+from agent_bridge.live_exact_end_state import active_live_subagents
 from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.routes import live_sessions
 
 SID = "producer"
 ROOT = f"/api/v1/live-sessions/{SID}"
+_CLI_REGISTRATION = {"machine": "fixture", "cwd": "/fixture", "worktree_id": "fixture-wt"}
 
 
 class _Producer(TypedDict):
@@ -23,7 +25,12 @@ class _Producer(TypedDict):
     process_started_at: float
 
 
-def _setup(db: Database, *, backfill: bool = False) -> tuple[TestClient, LiveEventStore, _Producer]:
+def _setup(
+    db: Database,
+    *,
+    backfill: bool = False,
+    cli: bool = False,
+) -> tuple[TestClient, LiveEventStore, _Producer]:
     app = FastAPI()
     app.include_router(live_sessions.router)
     app.state.db = db
@@ -32,12 +39,39 @@ def _setup(db: Database, *, backfill: bool = False) -> tuple[TestClient, LiveEve
     app.state.history_backfill = HistoryBackfill(started_at=now + 10 if backfill else 0)
     client = TestClient(app)
     producer = _Producer(pid=123, process_started_at=now - 10)
-    assert client.post("/api/v1/live-sessions", json={"session_id": SID, **producer}).is_success
+    identity = _CLI_REGISTRATION if cli else {}
+    if cli:
+        assert db.create_cli_mode_reservation(identity["worktree_id"], now=now)
+    assert client.post(
+        "/api/v1/live-sessions",
+        json={"session_id": SID, **producer, **identity},
+    ).is_success
     return client, store, producer
 
 
 def _event(kind: str, key: str, timestamp: Any = None, **fields: Any) -> dict[str, Any]:
     return {"type": kind, "id": key, "timestamp": timestamp, **fields}
+
+
+def _send(client: TestClient, sid: str, producer: _Producer, *events: dict[str, Any]) -> None:
+    response = client.post(
+        f"/api/v1/live-sessions/{sid}/events",
+        json={
+            "producer": producer,
+            "events": events,
+        },
+    )
+    assert response.is_success, response.text
+
+
+def _rename(client: TestClient, db: Database, producer: _Producer) -> str:
+    renamed = "renamed-producer"
+    assert client.post(
+        "/api/v1/live-sessions",
+        json={"session_id": renamed, **producer, **_CLI_REGISTRATION},
+    ).is_success
+    assert db.resolve_live_session_id(SID) == renamed
+    return renamed
 
 
 def test_only_ordered_root_sdk_events_are_positive_turn_evidence(tmp_db: Database) -> None:
@@ -133,6 +167,85 @@ def test_only_proven_tools_keep_a_qualified_turn_running(tmp_db: Database) -> No
     )
 
 
+def test_untimed_tool_settlement_cannot_establish_idle(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    tool = {"toolCallId": "root", "toolName": "example"}
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_start", "start", 100, data=tool),
+        _event("tool.execution_complete", "unknown-completion", data=tool),
+        _event("assistant.turn_end", "turn-end", 110),
+    )
+    assert client.get(ROOT).json()["turn_state"] != "idle"
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_complete", "known-completion", 120, data=tool),
+        _event("assistant.idle", "idle", 130),
+    )
+    assert client.get(ROOT).json()["turn_state"] == "idle"
+
+
+def test_tool_tracking_overflow_cannot_establish_idle(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    starts = [
+        _event(
+            "tool.execution_start",
+            f"start-{i}",
+            100 + i,
+            data={"toolCallId": f"tool-{i}", "toolName": "example"},
+        )
+        for i in range(129)
+    ]
+    _send(client, SID, producer, *starts)
+    ended = [
+        _event("tool.execution_complete", f"end-{i}", 300 + i, data={"toolCallId": f"tool-{i}"})
+        for i in range(1, 129)
+    ]
+    _send(client, SID, producer, *ended, _event("assistant.idle", "idle", 500))
+    assert client.get(ROOT).json()["turn_state"] is None
+
+
+def test_same_process_rename_keeps_sdk_watermark_and_open_tool_evidence(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    tool = {"toolCallId": "root", "toolName": "example"}
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_start", "start", 190, data=tool),
+        _event("assistant.turn_end", "turn-end", 200),
+    )
+    renamed = _rename(client, tmp_db, producer)
+    _send(client, renamed, producer, _event("assistant.idle", "too-old", 150))
+    row = client.get(f"/api/v1/live-sessions/{renamed}").json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
+    _send(client, renamed, producer, _event("assistant.turn_end", "next-end", 210))
+    assert client.get(f"/api/v1/live-sessions/{renamed}").json()["turn_state"] == "running"
+
+
+def test_same_process_alias_can_finish_transferred_subagent(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    _send(
+        client,
+        SID,
+        producer,
+        _event("subagent.started", "sub-start", 100, agentId="fixture-subagent"),
+    )
+    renamed = _rename(client, tmp_db, producer)
+    assert active_live_subagents(renamed) == ["fixture-subagent"]
+    _send(
+        client,
+        SID,
+        producer,
+        _event("subagent.completed", "sub-end", 110, agentId="fixture-subagent"),
+    )
+    assert active_live_subagents(renamed) == []
+
+
 def test_same_id_replacement_during_ingest_fences_the_turn_write(
     tmp_db: Database,
     monkeypatch: pytest.MonkeyPatch,
@@ -205,9 +318,12 @@ def test_backfill_folds_replay_before_held_live_uncertainty(tmp_db: Database) ->
 def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db, backfill=True)
     start = _event("assistant.turn_start", "overlapping-start", 200)
-    assert client.post(
-        f"{ROOT}/events", json={"producer": producer, "events": [start]}
-    ).json()["ingested"] == 0
+    assert (
+        client.post(f"{ROOT}/events", json={"producer": producer, "events": [start]}).json()[
+            "ingested"
+        ]
+        == 0
+    )
     replay = client.post(
         f"{ROOT}/events?replay=true",
         json={
@@ -218,6 +334,25 @@ def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database)
     assert replay.json()["replay_accepted"] is True
     row = client.get(ROOT).json()
     assert (row["turn_state"], row["last_turn_completed_at"]) == ("idle", 200)
+
+
+def test_untimed_replay_tail_preserves_completion_without_establishing_idle(
+    tmp_db: Database,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    replay = client.post(
+        f"{ROOT}/events?replay=true",
+        json={
+            "producer": producer,
+            "events": [
+                _event("assistant.turn_end", "previous-turn", 100),
+                _event("assistant.turn_start", "untimed-tail"),
+            ],
+        },
+    )
+    assert replay.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_turn_completed_at"]) == (None, 100)
 
 
 def test_replacement_does_not_inherit_a_predecessors_held_events(tmp_db: Database) -> None:
