@@ -244,39 +244,56 @@ def _expand_windows_command_assignments(
     return expanded
 
 
-def resolve_overlay_control_command(
+def apply_ordered_service_env(
+    env: dict[str, str],
     raw_bytes: bytes,
-    pre_overlay: Mapping[str, str],
     root: Path,
     *,
     windows: bool,
     strict: bool,
-) -> tuple[bool, str | None]:
-    """Resolve ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from raw ``service.env`` bytes."""
+    expand_ordinary: Callable[[str, dict[str, str]], str],
+) -> None:
+    """Overlay ``service.env`` in exact file order so repeated command declarations work natively."""
     items = _parse_service_env_assignments(raw_bytes, windows=windows, strict=strict)
     if items is None:
-        return False, None
-    target_idx = -1
-    for idx, (norm_key, _value) in enumerate(items):
-        if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-            target_idx = idx
-    if target_idx < 0:
-        return False, None
-    if windows:
-        expanded = _expand_windows_command_assignments(
-            items, target_idx, base_env=pre_overlay, root=root, reject_credentials=False,
-        )
-        if expanded is None:
-            if strict:
-                raise ValueError("control-token command exceeds expansion bounds in service.env")
-            return True, None
-        return True, expanded
-    parsed = _parse_systemd_env_value(items[target_idx][1])
-    if parsed is None:
         if strict:
-            raise ValueError("unsupported control-token command quoting in service.env")
-        return True, None
-    return True, parsed
+            raise ValueError("invalid service.env declaration")
+        return
+    win_cmd_env = {k.upper(): v for k, v in env.items()} if windows else {}
+    if windows:
+        win_cmd_env[INSTALL_DIR_ENV] = str(root)
+    for norm_key, raw_value in items:
+        if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+            if windows:
+                expanded = _expand_windows_percent_bounded(
+                    raw_value, win_cmd_env, max_len=_MAX_EXPANDED_VALUE_LEN,
+                )
+                if expanded is None:
+                    if strict:
+                        raise ValueError("control-token command exceeds expansion bounds in service.env")
+                    continue
+                env[norm_key] = expanded
+                if expanded == "":
+                    win_cmd_env.pop(norm_key, None)
+                else:
+                    win_cmd_env[norm_key] = expanded
+            else:
+                parsed = _parse_systemd_env_value(raw_value)
+                if parsed is None:
+                    if strict:
+                        raise ValueError("unsupported control-token command quoting in service.env")
+                    continue
+                env[norm_key] = parsed
+            continue
+        env[norm_key] = expand_ordinary(raw_value, env)
+        if windows:
+            win_val = _expand_windows_percent_bounded(
+                raw_value, win_cmd_env, max_len=_MAX_EXPANDED_VALUE_LEN,
+            )
+            if win_val == "":
+                win_cmd_env.pop(norm_key, None)
+            elif win_val is not None:
+                win_cmd_env[norm_key] = win_val
 
 
 def _stat_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:

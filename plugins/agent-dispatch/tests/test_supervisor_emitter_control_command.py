@@ -207,22 +207,48 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     ]
     # Coordinator lazy-startup/cutover overlay produces identical argv on Windows
     # (including BOM, indirect $LITERAL in helper var, post-command reassignment,
-    # empty-value deletion, and later settings referencing %AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%).
-    win_extended = (
+    # empty-value deletion, and repeated declarations with settings between them).
+    win_repeated = (
         bom_service_env
-        + "EMPTY_VAR=before\n"
-        + "EMPTY_VAR=\n"
-        + "MIRROR_CMD=%AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%\n"
+        + "MID_CMD=%AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%\n"
+        + 'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/second.exe" --final\n'
+        + "END_CMD=%AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%\n"
     )
-    (tmp_path / "service.env").write_bytes(win_extended.encode("utf-8"))
+    (tmp_path / "service.env").write_bytes(win_repeated.encode("utf-8"))
     for strict_mode in (False, True):
         overlay_win: dict[str, str] = {
             "SYSTEMROOT": "C:/Windows",
             "USERPROFILE": "C:/Users/sentinel",
         }
         install_paths.apply_service_env_overlay(overlay_win, tmp_path, strict=strict_mode)
-        assert shlex.split(overlay_win["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"]) == shlex.split(resolved_win)
-        assert overlay_win["MIRROR_CMD"] == resolved_win
+        assert overlay_win["MID_CMD"] == resolved_win
+        assert overlay_win["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"C:/Windows/second.exe" --final'
+        assert overlay_win["END_CMD"] == '"C:/Windows/second.exe" --final'
+
+    # Legacy Windows supervisor handoff scrubs BOTH old ($VAR-expanded) and new (%VAR%-only)
+    # control commands while preserving explicit supervisor-profile overrides.
+    _write_service_env(
+        tmp_path,
+        "LITERAL=old-expanded\n"
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=tool --lit "$LITERAL"\n',
+    )
+    handoff_old = {
+        "LITERAL": "old-expanded",
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": 'tool --lit "old-expanded"',
+    }
+    removed_old = install_paths.scrub_leaked_coordinator_env(handoff_old, tmp_path)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in removed_old
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in handoff_old
+    handoff_profile = {
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": 'tool --lit "old-expanded"',
+    }
+    removed_profile = install_paths.scrub_leaked_coordinator_env(
+        handoff_profile,
+        tmp_path,
+        profile_values={"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": 'tool --lit "old-expanded"'},
+    )
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in removed_profile
+    assert handoff_profile["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == 'tool --lit "old-expanded"'
 
     # Empty Windows assignment removes the variable from expansion (matching .NET SetEnvironmentVariable).
     _write_service_env(
@@ -411,6 +437,10 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32" and not sys.platform.startswith("linux"),
+    reason="automatic supervisor-to-emitter forwarding is supported only on Windows and Linux",
+)
 def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_relevance_emitters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -670,14 +700,45 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     assert launched[-1][1].get("env") is None
     monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND")
 
-    # 6. Unsupported macOS launch leaves BOTH env and command arguments (no --local) unchanged.
+
+def test_subprocess_launcher_skips_forwarding_on_unsupported_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported macOS launches leave BOTH env and command arguments (no --local) unchanged."""
+    _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    for var in (
+        "AGENT_DISPATCH_CONTROL_TOKEN",
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+        "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_ROUTING_DIR",
+        "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+        "AGENT_DISPATCH_TASK_AUTHORITY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    launched: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_spawn(command: list[str], *, instance: Any, **kwargs: Any) -> Any:
+        _ = instance
+        launched.append((list(command), dict(kwargs)))
+        return SimpleNamespace(pid=4242)
+
+    monkeypatch.setattr(supervisor_registration, "spawn_instance", _fake_spawn)
     orig_plat = sys.platform
     monkeypatch.setattr(sys, "platform", "darwin")
-    launcher.launch(pr_reg, pr_cmd)
-    mac_cmd, mac_kw = launched[-1]
-    assert mac_kw.get("env") is None
-    assert "--local" not in mac_cmd
-    monkeypatch.setattr(sys, "platform", orig_plat)
+    try:
+        pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
+        pr_cmd = supervisor_registration.build_command(
+            pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
+        )
+        supervisor_registration.SubprocessLauncher(cwd=str(tmp_path)).launch(pr_reg, pr_cmd)
+        mac_cmd, mac_kw = launched[-1]
+        assert mac_kw.get("env") is None
+        assert "--local" not in mac_cmd
+    finally:
+        monkeypatch.setattr(sys, "platform", orig_plat)
 
 
 @pytest.mark.skipif(

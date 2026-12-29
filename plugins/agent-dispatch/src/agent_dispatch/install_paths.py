@@ -207,12 +207,12 @@ def apply_service_env_overlay(
     """
     env_file = install_dir_path / "service.env"
     windows = os.name == "nt"
-    pre_overlay = dict(env)
     if strict:
         try:
             env_file.lstat()
         except FileNotFoundError:
             return env
+        from .emitter_control_env import apply_ordered_service_env
         from .registrar_discovery import _parse_env_file
 
         raw_bytes = env_file.read_bytes() if env_file.is_file() else None
@@ -224,43 +224,32 @@ def apply_service_env_overlay(
                 line for line in parse_bytes.decode("utf-8").splitlines()
                 if not line.lstrip().startswith(";")
             ).encode("utf-8")
-        found_cmd, resolved_cmd = (False, None)
+        _parse_env_file(env_file, strict=True, content=parse_bytes)
         if raw_bytes is not None:
-            from .emitter_control_env import resolve_overlay_control_command
-
-            found_cmd, resolved_cmd = resolve_overlay_control_command(
-                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
+            apply_ordered_service_env(
+                env,
+                raw_bytes,
+                install_dir_path,
+                windows=windows,
+                strict=True,
+                expand_ordinary=_expand_service_env_value,
             )
-        for key, value in _parse_env_file(env_file, strict=True, content=parse_bytes).items():
-            norm_key = key.upper() if windows else key
-            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-                if found_cmd and resolved_cmd is not None:
-                    env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
-                continue
-            env[norm_key] = _expand_service_env_value(value, env)
         return env
     if env_file.is_file():
         try:
             raw_bytes = env_file.read_bytes()
         except OSError:
             return env
-        from .emitter_control_env import resolve_overlay_control_command
+        from .emitter_control_env import apply_ordered_service_env
 
-        found_cmd, resolved_cmd = resolve_overlay_control_command(
-            raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
+        apply_ordered_service_env(
+            env,
+            raw_bytes,
+            install_dir_path,
+            windows=windows,
+            strict=False,
+            expand_ordinary=_expand_service_env_value,
         )
-        text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")
-        for line in text.splitlines():
-            s = line.strip()
-            if not s or s.startswith("#") or (not windows and s.startswith(";")) or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            norm_key = k.strip().upper() if windows else k.strip()
-            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-                if found_cmd and resolved_cmd is not None:
-                    env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
-                continue
-            env[norm_key] = _expand_service_env_value(v.strip(), env)
     return env
 
 
@@ -378,6 +367,11 @@ def scrub_leaked_coordinator_env(
 
         raw_service = _parse_env_file(env_file, strict=True)
         expanded = coordinator_service_environment(dict(env), root, strict=True)
+        legacy_expanded = dict(env)
+        for key, value in raw_service.items():
+            legacy_expanded[key.upper() if os.name == "nt" else key] = _expand_service_env_value(
+                value, legacy_expanded,
+            )
         preserved = {
             *(k.upper() for k in _COORDINATOR_SHARED_KEYS),
             *(k.upper() for k in (profile_values or ())),
@@ -391,7 +385,14 @@ def scrub_leaked_coordinator_env(
                 continue
             current = _get_env_key(env, key)
             leaked = _get_env_key(expanded, key)
-            if current is not None and current == leaked:
+            legacy_leaked = (
+                _get_env_key(legacy_expanded, key)
+                if key.upper() == CONTROL_TOKEN_COMMAND_ENV
+                else None
+            )
+            if current is not None and (
+                current == leaked or (legacy_leaked is not None and current == legacy_leaked)
+            ):
                 _del_env_key(env, key)
                 removed.append(key)
     _set_env_key(env, SUPERVISOR_ISOLATED_ENV, "1")

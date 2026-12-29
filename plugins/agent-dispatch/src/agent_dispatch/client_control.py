@@ -331,27 +331,47 @@ def _make_verified_local_transport(
     return transport
 
 
+_MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
+
+
 def _verified_transport_health_ok(
-    url: str, transport: Any, *, token: str | None, timeout: float = 1.0,
+    url: str, transport: Any, *, token: str | None, deadline: float,
 ) -> bool:
-    """Confirm the verified coordinator actively answers HTTP /health on its verified connection."""
+    """Confirm the verified coordinator answers HTTP /health within ``deadline`` and byte cap."""
+    import time
     import httpx
 
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
     scheme = "Bear" + "er "
     headers = {"Authorization": scheme + token} if token else {}
     req = httpx.Request(
         "GET",
         f"{url.rstrip('/')}/health",
         headers=headers,
-        extensions={"timeout": {"connect": timeout, "read": timeout, "write": timeout, "pool": timeout}},
+        extensions={
+            "timeout": {
+                "connect": remaining,
+                "read": remaining,
+                "write": remaining,
+                "pool": remaining,
+            }
+        },
     )
     try:
         resp = transport.handle_request(req)
     except Exception:
         return False
     try:
-        resp.read()
         status = int(resp.status_code)
+        total = 0
+        for chunk in resp.iter_bytes():
+            if time.monotonic() > deadline:
+                return False
+            total += len(chunk)
+            if total > _MAX_HEALTH_RESPONSE_BYTES:
+                return False
     except Exception:
         return False
     finally:
@@ -518,6 +538,8 @@ def ensure_or_resolve_forwarded_target(
     ensure_local: Callable[[argparse.Namespace], None],
 ) -> tuple[str, str | None, Any | None] | None:
     """Reuse verified readiness on healthy forwarded ticks; recover and rediscover if unresponsive."""
+    import time
+
     from . import config as cfg_mod
     from .config import CoordinatorStarting
     from .windows_application_endpoint import OwnerUnresolved
@@ -527,20 +549,24 @@ def ensure_or_resolve_forwarded_target(
         ensure_local(args)
         return None
     token = getattr(args, "token", None) or cfg_mod.client_token()
+    pass1_deadline = time.monotonic() + 1.0
     try:
         url, transport = _resolve_local_verified_target(bound_root, token=token)
     except (OwnerUnresolved, CoordinatorStarting):
         url, transport = "", None
     if transport is not None:
-        if _verified_transport_health_ok(url, transport, token=token):
+        if _verified_transport_health_ok(url, transport, token=token, deadline=pass1_deadline):
             return url, token, transport
         try:
             transport.close()
         except Exception:
             pass
     ensure_local(args)
+    pass2_deadline = time.monotonic() + 1.0
     url, transport = _resolve_local_verified_target(bound_root, token=token)
-    if transport is not None and not _verified_transport_health_ok(url, transport, token=token):
+    if transport is not None and not _verified_transport_health_ok(
+        url, transport, token=token, deadline=pass2_deadline,
+    ):
         try:
             transport.close()
         except Exception:
