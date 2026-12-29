@@ -95,7 +95,6 @@ class _StoreRefreshMixin:
         incarnation_floor = max(
             float(task.claimed_at or 0.0),
             float(task.round_started_at or 0.0),
-            float(task.updated_at or 0.0),
         )
         if cap_ts < incarnation_floor:
             raise TaskStoreError(

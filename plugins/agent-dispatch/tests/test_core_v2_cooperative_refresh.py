@@ -464,6 +464,7 @@ def test_worktree_sync_genuinely_unpaired_succeeds_on_initial_invocation_and_pai
                 "reason": "updated",
                 "behind": 2,
                 "fetch_verified": True,
+                "plugins": "ready",
             }),
             "",
         )
@@ -500,6 +501,28 @@ def test_worktree_sync_genuinely_unpaired_succeeds_on_initial_invocation_and_pai
     res_old = adapter_old.sync_workspace("wt-old", repo="owner/repo")
     assert res_old["ok"] is False
     assert res_old["reason"] == "sync-fetch-unverified"
+
+    # Unpaired sync with fetch_verified=True but missing plugins=ready MUST also fail closed.
+    def fake_unprepared_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            json.dumps({
+                "worktree_id": "wt-unprep", "updated": True, "reason": "updated",
+                "behind": 1, "fetch_verified": True,
+            }),
+            "",
+        )
+
+    adapter_unprep = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=fake_unprepared_runner,
+        default_project="demo",
+        project_map={"owner/repo": "demo"},
+    )
+    res_unprep = adapter_unprep.sync_workspace("wt-unprep", repo="owner/repo")
+    assert res_unprep["ok"] is False
+    assert res_unprep["reason"] == "plugin-preparation-unverified"
 
     # A configured pair returning pair-unavailable (missing sibling / broken binding) MUST
     # fail closed on the initial call and never retry without --paired.
@@ -1060,7 +1083,11 @@ def test_mixed_version_supervisor_without_refresh_capability_is_rejected_and_ord
 
     # Once a capable supervisor owns the task and it suspends on monitor_kind='update',
     # an ordinary same-owner /suspend retry MUST be rejected and preserve monitor_kind='update'.
+    # Heartbeat/progress updates advance tasks.updated_at WITHOUT invalidating a valid capability.
     store.record_supervisor_capability("legacy-sup-v0", supports_cooperative_refresh=True, now=1003.0)
+    with store._lock:
+        store._conn.execute("UPDATE tasks SET updated_at = 1500.0 WHERE id = ?", (tid_old,))
+        store._conn.commit()
     r_ok = client.post(
         f"/tasks/{tid_old}/refresh", json={"reason": "upgrade", "request_id": "req-protect"}
     )

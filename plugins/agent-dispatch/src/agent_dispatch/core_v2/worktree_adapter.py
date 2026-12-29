@@ -380,6 +380,15 @@ class WorktreesWorkspaceAuthority:
                     "paired": False,
                     "raw": payload,
                 }
+            if payload.get("plugins") != "ready":
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "plugin-preparation-unverified",
+                    "detail": "unpaired sync output lacked plugins=ready confirmation",
+                    "paired": False,
+                    "raw": payload,
+                }
             return {
                 "ok": True,
                 "updated": bool(payload.get("updated")),

@@ -281,6 +281,23 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                 )
                 if fetch_verified and not result.get("fetch_error"):
                     result["fetch_verified"] = True
+                    if getattr(args, "paired", False) and result.get("reason") in {"updated", "up-to-date"}:
+                        from . import local_cache_refresh
+
+                        if progress is not None:
+                            progress.stage("Preparing worktree instructions")
+                        prepared = local_cache_refresh.prepare_for_launch(
+                            Path(rec.worktree_path), config=config,
+                        )
+                        if prepared.status in {"ready", "skipped"}:
+                            result["plugins"] = "ready"
+                        else:
+                            result.update(
+                                ok=False,
+                                reason="plugin-preparation-failed",
+                                detail=prepared.detail,
+                                plugins="failed",
+                            )
         except Exception as error:
             if progress is None:
                 raise
