@@ -784,3 +784,123 @@ def test_supervisor_v2_reject_labels_excludes_rejected_tasks_and_cleanups(
     assert store.list_workspace_cleanups(repo=repo) == [("wt-rev-owned", t_rev.id)]
     store.close()
 
+
+def test_supervisor_v2_workspace_creation_pending_vs_terminal_and_launched_cleanup_invariants(
+    tmp_path: Path,
+) -> None:
+    """Socket-free promotion-gate invariants for WorkspaceCreationPendingError vs
+    WorkspaceCreationTerminalError transitions and already-attempted launch cleanup retention."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    wa_mod = _mod("agent_dispatch.core_v2.worktree_adapter")
+    Status = store_mod.TaskStatusV2
+
+    class _ControlledWorkspaces:
+        def __init__(self) -> None:
+            self.behavior: str = "pending"
+            self.seen_keys: list[str] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id)
+            self.seen_keys.append(dedup_key)
+            if self.behavior == "pending":
+                raise wa_mod.WorkspaceCreationPendingError("still pending", worktree_id="wt-orig-1")
+            if self.behavior == "terminal":
+                raise wa_mod.WorkspaceCreationTerminalError("retired", worktree_id="wt-dead-1")
+            return f"wt-ok-{len(self.seen_keys)}"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return False
+
+    store = store_mod.TaskStoreV2(tmp_path / "ws_states.db")
+    bridge = _FakeBridge()
+    workspaces = _ControlledWorkspaces()
+    repo = "forge.example/org/app"
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-ws-sm",
+        repo=repo,
+        target="worker-a",
+        max_concurrent=2,
+        max_attempts=3,
+    )
+
+    # 1. Pending preserves pending_dedup_key without prematurely setting pending_worktree_id or
+    #    queuing keyed cleanup; subsequent recovery reuses the exact preserved dedup_key.
+    t_pend = store.create_task(repo=repo, prompt="pending ws", target="worker-a", now=10.0).task
+    workspaces.behavior = "pending"
+    sup.run_cycle(now=10.0)
+    r_pend = store.get_task(t_pend.id)
+    assert r_pend is not None and r_pend.status is Status.QUEUED
+    assert r_pend.pending_dedup_key is not None and r_pend.pending_worktree_id is None
+    assert store.list_workspace_key_cleanups(repo=repo) == []
+    saved_key = r_pend.pending_dedup_key
+
+    workspaces.behavior = "ok"
+    rep_rec = sup.run_cycle(now=100.0)
+    assert rep_rec.dispatched == [t_pend.id]
+    assert workspaces.seen_keys[-1] == saved_key
+    store.complete_task(t_pend.id, worker="sup-ws-sm", now=105.0)
+    sup.run_cycle(now=110.0)
+
+    # 2. Unlaunched terminal creation immediately reclaims without keyed cleanup and gives the
+    #    next attempt a fresh dedup_key!
+    t_term = store.create_task(repo=repo, prompt="terminal ws", target="worker-a", now=200.0).task
+    workspaces.behavior = "terminal"
+    rep_term = sup.run_cycle(now=200.0)
+    assert rep_term.timed_out_rounds == [t_term.id]
+    r_term = store.get_task(t_term.id)
+    assert r_term is not None and r_term.status is Status.QUEUED
+    assert r_term.pending_dedup_key is None
+    assert store.list_workspace_key_cleanups(repo=repo) == []
+    dead_key = workspaces.seen_keys[-1]
+
+    workspaces.behavior = "ok"
+    rep_next = sup.run_cycle(now=230.0)
+    assert rep_next.dispatched == [t_term.id]
+    assert workspaces.seen_keys[-1] != dead_key
+    store.complete_task(t_term.id, worker="sup-ws-sm", now=235.0)
+    sup.run_cycle(now=240.0)
+
+    # 3. Already-attempted launch (pending_launch_attempted=1) retains BOTH session and keyed
+    #    workspace cleanup obligations even if a subsequent workspace lookup returns terminal!
+    t_launched = store.create_task(repo=repo, prompt="launched ws", target="worker-a", now=300.0).task
+    claimed = store.claim_next("sup-ws-sm", repo=repo, target="worker-a", now=300.0)
+    assert claimed is not None and claimed.id == t_launched.id
+    store.yield_claimed_attempt(
+        t_launched.id,
+        "sup-ws-sm",
+        expected_attempt=claimed.attempt,
+        retry_after=0.0,
+        preserve_pending=True,
+        launch_attempted=True,
+        note="bridge_timeout",
+        now=301.0,
+    )
+    t_la_row = store.get_task(t_launched.id)
+    assert t_la_row is not None and t_la_row.pending_launch_attempted and t_la_row.pending_dedup_key
+    launched_key = t_la_row.pending_dedup_key
+    # Exhaust retries while launched=True and ensure_workspace returns terminal -> cleanup MUST be retained!
+    workspaces.behavior = "terminal"
+    sup_exhaust = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-ws-sm",
+        repo=repo,
+        target="worker-a",
+        max_concurrent=2,
+        max_attempts=1,
+    )
+    rep_la = sup_exhaust.run_cycle(now=310.0)
+    assert rep_la.timed_out_rounds == [t_launched.id]
+    assert any(dk == launched_key for dk, _tid in store.list_workspace_key_cleanups(repo=repo))
+    store.close()
+
